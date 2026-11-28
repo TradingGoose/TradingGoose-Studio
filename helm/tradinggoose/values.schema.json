@@ -238,6 +238,10 @@
         }
       }
     },
+    "databaseCAConfigMap": {
+      "type": "string",
+      "description": "Name of the ConfigMap containing trusted PostgreSQL roots in ca.crt"
+    },
     "postgresql": {
       "type": "object",
       "properties": {

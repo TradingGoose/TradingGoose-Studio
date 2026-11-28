@@ -209,6 +209,8 @@ deployment strategy; autoscaling and pod disruption budget settings apply only t
 | `postgresql.persistence.accessModes` | PostgreSQL PVC access modes | `["ReadWriteOnce"]` |
 | `postgresql.tls.enabled` | Enable PostgreSQL SSL/TLS | `false` |
 | `postgresql.tls.certificatesSecret` | PostgreSQL TLS certificates secret | `postgres-tls-secret` |
+| `postgresql.tls.issuerRef.name` | Existing cert-manager issuer that signs the internal server certificate | `""` (required for internal TLS) |
+| `databaseCAConfigMap` | Release-namespace ConfigMap containing trusted public PEM roots in `ca.crt` | `""` (required for internal TLS, optional for external TLS) |
 | `postgresql.config.maxConnections` | PostgreSQL max connections | `1000` |
 | `postgresql.config.sharedBuffers` | PostgreSQL shared buffers | `"1280MB"` |
 | `postgresql.config.maxWalSize` | PostgreSQL max WAL size | `"4GB"` |
@@ -231,7 +233,19 @@ deployment strategy; autoscaling and pod disruption budget settings apply only t
 | `externalDatabase.database` | External database name | `tradinggoose` |
 | `externalDatabase.sslMode` | External database SSL mode | `verify-full` |
 
-For a separately supplied TLS `DATABASE_URL`, set `sslmode=verify-full` on Studio and on the worker. Use the hostname on the server certificate and trust its issuing CA in both runtimes.
+#### PostgreSQL certificate trust
+
+The production, AWS, Azure and GCP examples expect a CA-backed `ClusterIssuer` named `postgresql-ca-issuer` and a ConfigMap named `postgresql-client-ca`. Supply the issuer's trusted public root bundle in the release namespace before installation.
+
+```sh
+kubectl create configmap postgresql-client-ca --from-file=ca.crt=trusted-roots.pem --namespace "$NAMESPACE"
+```
+
+The issuer signs the database Service DNS names. A cert-manager `SelfSigned` issuer can bootstrap a CA for that signer. Using it directly on the server leaf would require redistributing trust on each renewal. When replacing a directly self-signed leaf, have PostgreSQL load the CA-issued chain before starting migrations or clients that trust the new root. The app, realtime and migrations mount only the ConfigMap's `ca.crt` and use it with `sslmode=verify-full`. PostgreSQL alone receives the server key. [cert-manager certificate management](https://cert-manager.io/docs/usage/certificate/)
+
+After leaf renewal, reload PostgreSQL when the new certificate and key appear in its volume. To rotate roots, publish both roots in the ConfigMap and restart the clients to load the bundle. Switch the server chain and reload PostgreSQL. Once new connections verify, retire the old root and restart the clients again. [PostgreSQL server TLS](https://www.postgresql.org/docs/current/ssl-tcp.html) · [cert-manager trust distribution](https://cert-manager.io/docs/trust/trust-manager/)
+
+External databases with a publicly trusted chain use the runtime trust store by default. Set `databaseCAConfigMap` for an external private CA. For a separately hosted Studio or worker, give its database client the same trusted roots and a `DATABASE_URL` with the certificate hostname and `sslmode=verify-full`. For a private CA, include `sslrootcert` pointing at the bundle in that runtime.
 
 ### Ollama Parameters
 
@@ -662,12 +676,15 @@ app:
     CRON_SECRET: "your-secure-cron-secret-here"
     API_ENCRYPTION_KEY: "your-64-char-hex-string-for-api-key-encryption"
 
+databaseCAConfigMap: postgresql-client-ca
 postgresql:
   auth:
     password: "your-secure-database-password"
   tls:
     enabled: true
     certificatesSecret: "postgres-tls-secret"
+    issuerRef:
+      name: postgresql-ca-issuer
 
 ingress:
   enabled: true

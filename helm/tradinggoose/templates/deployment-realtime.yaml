@@ -1,5 +1,6 @@
 {{- if .Values.realtime.enabled }}
 {{- include "tradinggoose.validateSecrets" . }}
+{{- $ca := include "tradinggoose.databaseCAConfigMap" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -88,12 +89,6 @@ spec:
           {{- end }}
           {{- include "tradinggoose.resources" .Values.realtime | nindent 10 }}
           {{- include "tradinggoose.securityContext" .Values.realtime | nindent 10 }}
-          {{- with .Values.extraVolumeMounts }}
-          volumeMounts:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-      {{- with .Values.extraVolumes }}
-      volumes:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+          {{- include "tradinggoose.databaseClientMounts" (dict "ca" $ca "extra" .Values.extraVolumeMounts) | nindent 10 }}
+      {{- include "tradinggoose.databaseClientVolumes" . | nindent 6 }}
 {{- end }}

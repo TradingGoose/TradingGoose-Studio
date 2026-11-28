@@ -71,7 +71,9 @@ start-collector.sh
 .vscode
 
 ## Helm Chart Tests
-helm/tradinggoose/test
+helm/tradinggoose/test/*
+!helm/tradinggoose/test/values-lint.yaml
+!helm/tradinggoose/test/postgresql-tls.test.ts
 i18n.cache
 i18n.lock
 *.react-email

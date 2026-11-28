@@ -159,7 +159,20 @@ Usage: {{ include "tradinggoose.image" (dict "context" . "image" .Values.app.ima
 {{- end }}
 
 {{/*
-Database URL for internal PostgreSQL
+Public CA bundle for clients of the selected database
+*/}}
+{{- define "tradinggoose.databaseCAConfigMap" -}}
+{{- if .Values.postgresql.enabled }}
+{{- if .Values.postgresql.tls.enabled }}
+{{- required "databaseCAConfigMap is required for internal PostgreSQL TLS" .Values.databaseCAConfigMap }}
+{{- end }}
+{{- else if and .Values.externalDatabase.enabled (ne .Values.externalDatabase.sslMode "disable") }}
+{{- .Values.databaseCAConfigMap }}
+{{- end }}
+{{- end }}
+
+{{/*
+Database URL shared by the application, realtime and migrations
 */}}
 {{- define "tradinggoose.databaseUrl" -}}
 {{- if .Values.postgresql.enabled }}
@@ -176,6 +189,39 @@ Database URL for internal PostgreSQL
 {{- $database := .Values.externalDatabase.database }}
 {{- $sslMode := .Values.externalDatabase.sslMode }}
 {{- printf "postgresql://%s:$(EXTERNAL_DB_PASSWORD)@%s:%v/%s?sslmode=%s" $username $host $port $database $sslMode }}
+{{- end }}
+{{- if include "tradinggoose.databaseCAConfigMap" . }}&sslrootcert=/etc/tradinggoose/postgresql-ca/ca.crt{{- end }}
+{{- end }}
+
+{{- define "tradinggoose.databaseClientVolumes" -}}
+{{- $ca := include "tradinggoose.databaseCAConfigMap" . }}
+{{- if or $ca .Values.extraVolumes }}
+volumes:
+  {{- if $ca }}
+  - name: postgresql-client-ca
+    configMap:
+      name: {{ $ca | quote }}
+      items:
+        - key: ca.crt
+          path: ca.crt
+  {{- end }}
+  {{- with .Values.extraVolumes }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "tradinggoose.databaseClientMounts" -}}
+{{- if or .ca .extra }}
+volumeMounts:
+  {{- if .ca }}
+  - name: postgresql-client-ca
+    mountPath: /etc/tradinggoose/postgresql-ca
+    readOnly: true
+  {{- end }}
+  {{- with .extra }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
 {{- end }}
 {{- end }}
 

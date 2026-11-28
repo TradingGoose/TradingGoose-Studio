@@ -24,7 +24,7 @@
     "format:check": "bunx biome format .",
     "lint": "bunx biome check --write --unsafe .",
     "lint:check": "bunx biome check --unsafe .",
-    "lint:helm": "helm lint ./helm/tradinggoose --strict --values ./helm/tradinggoose/test/values-lint.yaml",
+    "lint:helm": "helm lint ./helm/tradinggoose --strict --values ./helm/tradinggoose/test/values-lint.yaml && bun test ./helm/tradinggoose/test/postgresql-tls.test.ts",
     "lint:all": "bun run lint && bun run lint:helm",
     "check": "bunx biome check --files-ignore-unknown=true",
     "prepare": "bun husky",
