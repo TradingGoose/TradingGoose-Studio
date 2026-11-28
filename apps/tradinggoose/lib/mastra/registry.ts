@@ -26,6 +26,10 @@ export interface RegistryProvider {
 
 /** Check native text generation compatibility, including function tools when required. */
 export function isLanguageModel(provider: string, modelId: string, requireTools = false): boolean {
+  // Google Deep Research requires the Interactions API.
+  if (provider === 'google' && modelId.startsWith('deep-research-')) return false
+  // Tinfoil's encoder lacks a catalog type: https://docs.tinfoil.sh/models/embedding
+  if (provider === 'tinfoil' && modelId === 'nomic-embed-text') return false
   const model = modelCatalog[provider]?.models?.[modelId]
   if (requireTools && model?.tool_call === false) return false
   if (

@@ -86,10 +86,13 @@ it('excludes unsupported gateways and published non-chat APIs from generation', 
   const excluded = new Set([
     'netlify/openai/gpt-image-1.5',
     'netlify/openai/gpt-4.1',
+    'google/deep-research-preview-04-2026',
+    'google/deep-research-max-preview-04-2026',
     'google/lyria-3-clip-preview',
     'google/lyria-3-pro-preview',
     'openrouter/google/lyria-3-clip-preview',
     'poe/google/lyria',
+    'tinfoil/nomic-embed-text',
     'nvidia/nvidia/synthetic-video-detector',
   ])
   for (const [provider, config] of Object.entries(GatewayRegistry.getInstance().getProviders())) {
