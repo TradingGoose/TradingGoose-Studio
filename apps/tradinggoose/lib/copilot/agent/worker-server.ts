@@ -312,6 +312,21 @@ async function executeSavedTool(
   }
 }
 
+function watchCopilotCancellation(runId: string, ...sources: (AbortSignal | undefined)[]) {
+  const stop = new AbortController()
+  const signal = AbortSignal.any([stop.signal, ...sources.filter((source) => source !== undefined)])
+  let checking: Promise<void> | undefined
+  const timer = setInterval(() => {
+    if (!checking && !signal.aborted)
+      checking = assertCopilotRunActive(runId)
+        .catch((error) => stop.abort(error))
+        .finally(() => {
+          checking = undefined
+        })
+  }, COPILOT_CANCELLATION_POLL_INTERVAL)
+  return { signal, close: () => clearInterval(timer) }
+}
+
 async function ownStudioTool(
   identity: CopilotWorkerIdentity,
   input: ReturnType<typeof CopilotWorkerToolInputSchema.parse>,
@@ -325,21 +340,7 @@ async function ownStudioTool(
     identity.jobId,
     input.fence.generation
   )
-  const stop = new AbortController()
-  const signal = AbortSignal.any([
-    owner.signal,
-    stop.signal,
-    ...(requestSignal ? [requestSignal] : []),
-  ])
-  let checking: Promise<void> | undefined
-  const timer = setInterval(() => {
-    if (!checking && !signal.aborted)
-      checking = assertCopilotRunActive(identity.runId)
-        .catch((error) => stop.abort(error))
-        .finally(() => {
-          checking = undefined
-        })
-  }, COPILOT_CANCELLATION_POLL_INTERVAL)
+  const { signal, close } = watchCopilotCancellation(identity.runId, owner.signal, requestSignal)
   let handback = false
   try {
     const value = await owner.run(async () => {
@@ -388,7 +389,7 @@ async function ownStudioTool(
       })
     throw error
   } finally {
-    clearInterval(timer)
+    close()
     if (handback) await owner.handoff()
     else await owner.release()
   }
@@ -444,7 +445,14 @@ export async function handleCopilotWorkerOperation(
   await assertCopilotRunActive(identity.runId)
   if (operation === 'prepare') {
     if (!('request' in context)) throw new NativeTargetError('The original job is required', 422)
-    return prepare(context, signal)
+    const cancellation = watchCopilotCancellation(identity.runId, signal)
+    try {
+      return await prepare(context, cancellation.signal)
+    } finally {
+      cancellation.close()
+      // Context readers can translate Stop into a generic AbortError.
+      cancellation.signal.throwIfAborted()
+    }
   }
   if (operation === 'active') return
   if (operation === 'tool')

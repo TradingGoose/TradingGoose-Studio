@@ -44,6 +44,7 @@ import { cancelCopilotRun, claimCopilotWorkflowAdmission, isCopilotRunCancelled 
 import { executeCopilotCommand, finalizeCopilotJob } from './service'
 import { readCopilotThreadRun } from './state'
 import { executeCopilotJob } from './worker'
+import { COPILOT_CANCELLATION_POLL_INTERVAL } from './worker-contract'
 import { handleCopilotWorkerOperation } from './worker-server'
 
 const m = vi.hoisted(() => ({
@@ -840,6 +841,7 @@ describe('Copilot background execution and native history', () => {
         generationSignal = args.at(-1).signal
         preparing.resolve()
         await release.promise
+        if (generationSignal.aborted) throw new DOMException('Aborted', 'AbortError')
         return []
       })
       const request = new AbortController()
@@ -895,6 +897,8 @@ describe('Copilot background execution and native history', () => {
             runId: accepted.runId,
             data: {},
           })
+          await vi.advanceTimersByTimeAsync(COPILOT_CANCELLATION_POLL_INTERVAL)
+          expect(generationSignal.aborted).toBe(true)
           expect(acknowledged).toBe(false)
           expect(await readCopilotThreadOwnership(scope, threadId)).toMatchObject({
             ownerId: owner.ownerId,
@@ -928,6 +932,9 @@ describe('Copilot background execution and native history', () => {
         expect(m.contacts).toHaveLength(0)
         expect(m.accept).not.toHaveBeenCalled()
         if (interruption === 'Stop') {
+          expect((await m.memory.getThreadById({ threadId }))?.metadata?.copilotJob).toMatchObject({
+            status: 'aborted',
+          })
           expect(await pending(threadId)).toEqual([])
           setModel({ text: 'Continued after Stop' })
           expect((await message({ threadId })).result).toMatchObject({

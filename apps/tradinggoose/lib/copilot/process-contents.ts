@@ -168,8 +168,9 @@ export async function processContextsServer(
       }
       return null
     } catch (error) {
-      throwIfContextProcessingAborted(options.signal)
-      logger.error('Failed processing context (server)', { ctx, error })
+      // Report cancellation after every attached context has finished.
+      if (!options.signal?.aborted)
+        logger.error('Failed processing context (server)', { ctx, error })
       return null
     }
   })

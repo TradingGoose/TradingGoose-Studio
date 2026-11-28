@@ -667,9 +667,15 @@ describe('processContextsServer', () => {
       expect(mockDbSelect).not.toHaveBeenCalled()
       expect(mockGenerateSearchEmbedding).not.toHaveBeenCalled()
     })
-    it('mid-embedding cancellation escapes the per-context catch with no retry', async () => {
+    it('drains the other attached context before reporting mid-embedding cancellation', async () => {
       mockLogRowsQueue.push([indexed])
       const controller = new AbortController()
+      let finishSibling!: () => void
+      mockReadKnowledgeBaseExecute.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishSibling = resolve
+        })
+      )
       mockGenerateSearchEmbedding.mockImplementationOnce(async (_query, context) => {
         expect(context.signal).toBe(controller.signal)
         controller.abort()
@@ -677,9 +683,27 @@ describe('processContextsServer', () => {
         error.name = 'AbortError'
         throw error
       })
-      await expect(
-        processContexts([docsContext()], 'workspace-1', { signal: controller.signal })
-      ).rejects.toMatchObject({ name: 'AbortError' })
+      const rejected = vi.fn()
+      const read = processContexts(
+        [docsContext(), buildKnowledgeContext('workspace-1')],
+        'workspace-1',
+        {
+          signal: controller.signal,
+        }
+      ).catch(rejected)
+      try {
+        await vi.waitFor(() => {
+          expect(mockReadKnowledgeBaseExecute).toHaveBeenCalledOnce()
+          expect(controller.signal.aborted).toBe(true)
+        })
+        expect(rejected).not.toHaveBeenCalled()
+      } finally {
+        finishSibling()
+        await read
+      }
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: 'AbortError' })
+      )
       expect(mockGenerateSearchEmbedding).toHaveBeenCalledOnce()
       expect(mockDbSelect).toHaveBeenCalledOnce()
     })
