@@ -1018,6 +1018,11 @@ describe('processing-row reconciliation', () => {
     ok: false,
     error: { type: 'INTERNAL_ERROR', code },
   })
+  const failedWorkload = {
+    ...workloadIdentity,
+    ok: false,
+    error: { type: 'BUILT_IN_ERROR', name: 'Error', message: 'Workflow block failed' },
+  }
 
   function mockWorkloadResult(result: object | null = exitResult()) {
     const read = vi.fn(async (url: URL) => {
@@ -1072,6 +1077,19 @@ describe('processing-row reconciliation', () => {
 
   it.each([
     ['worker returned', 'COMPLETED', returnedWorkload, true],
+    [
+      'worker threw a string',
+      'FAILED',
+      { ...failedWorkload, error: { type: 'STRING_ERROR', raw: 'failed' } },
+      true,
+    ],
+    [
+      'worker threw an object',
+      'FAILED',
+      { ...failedWorkload, error: { type: 'CUSTOM_ERROR', raw: '{}' } },
+      true,
+    ],
+    ['crash without a confirmed exit', 'CRASHED', failedWorkload, false],
     [
       'completed without a worker acknowledgement',
       'COMPLETED',
@@ -1171,19 +1189,18 @@ describe('processing-row reconciliation', () => {
   })
 
   const stages = [
-    'before supervisor startup',
-    'before child startup',
-    'after forced child termination',
-  ]
-  it.each(stages)('releases a stopped slot %s', async (stage) => {
+    ['before supervisor startup', undefined],
+    ['before child startup', cancelledChild],
+    ['after forced child termination', exitedChild],
+    ['after the child reported an error', { ...exitedChild, status: 'FAILED' }],
+  ] as const
+  it.each(stages)('releases a stopped slot %s', async (_stage, child) => {
     const stopped = createPendingRow({
       id: 'stopped',
       status: 'processing',
       processingStartedAt: new Date(),
       payload:
-        stage === 'after forced child termination'
-          ? {}
-          : { cancelRequestedAt: new Date().toISOString() },
+        child?.status === 'SYSTEM_FAILURE' ? {} : { cancelRequestedAt: new Date().toISOString() },
     })
     const active = [stopped]
     deliverSettlement()
@@ -1194,24 +1211,18 @@ describe('processing-row reconciliation', () => {
     txSelectRowsMock.mockImplementation(async () => active)
     selectChain.orderBy.mockResolvedValueOnce(active)
     runsListMock.mockResolvedValue({
-      data: [
-        stage === 'before supervisor startup'
-          ? createTriggerRun('CANCELED', true, { durationMs: 0 })
-          : startedSupervisor,
-      ],
+      data: [child ? startedSupervisor : createTriggerRun('CANCELED', true, { durationMs: 0 })],
     })
     finalizePendingExecutionFailureMock.mockImplementationOnce((row) =>
       settlePendingExecutionOwner(row, { wake: false })
     )
     deleteReturningMock.mockImplementationOnce(async () => active.splice(0))
 
-    if (stage !== 'before supervisor startup') {
-      const forced = stage === 'after forced child termination'
-      const child = forced ? exitedChild : cancelledChild
+    if (child) {
       let workerAlive = true
-      if (forced) {
+      if (child.startedAt) {
         selectLimitMock.mockImplementation(async () => active)
-        mockWorkloadResult()
+        mockWorkloadResult(child.status === 'FAILED' ? failedWorkload : exitResult())
         txExecuteMock.mockImplementation(async (query) => {
           if (query.strings.join('').includes('pg_try_advisory_xact_lock')) {
             expect(
@@ -1223,7 +1234,9 @@ describe('processing-row reconciliation', () => {
       }
       runsRetrieveMock.mockResolvedValueOnce({
         relatedRuns: {
-          children: [{ ...child, status: forced ? 'EXECUTING' : 'QUEUED', isCompleted: false }],
+          children: [
+            { ...child, status: child.startedAt ? 'EXECUTING' : 'QUEUED', isCompleted: false },
+          ],
         },
       })
       await expect(dispatchNextPendingExecution(userBillingScope)).resolves.toEqual({
@@ -1232,7 +1245,7 @@ describe('processing-row reconciliation', () => {
       })
       expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
       expect(deleteWhereMock).not.toHaveBeenCalled()
-      if (forced) {
+      if (child.startedAt) {
         stopped.payload.cancelRequestedAt = new Date().toISOString()
       }
       workerAlive = false
@@ -1260,7 +1273,7 @@ describe('processing-row reconciliation', () => {
       expect.anything()
     )
     expect(runsRetrieveMock.mock.calls).toEqual(
-      stage === 'before supervisor startup' ? [] : [[startedSupervisor.id], [startedSupervisor.id]]
+      child ? [[startedSupervisor.id], [startedSupervisor.id]] : []
     )
     selectChain.where.mockResolvedValueOnce(active)
     readWorkflowCheckpointChildrenMock.mockResolvedValueOnce([])

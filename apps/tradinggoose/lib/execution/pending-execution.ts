@@ -870,11 +870,20 @@ async function hasWorkflowSettlementReceipt(
   if (response.status === 404) return false
   if (!response.ok) throw new Error(`Trigger workload result returned HTTP ${response.status}`)
   const result = await response.json()
-  if (result?.id !== workload.id || result.taskIdentifier !== backgroundTaskIds.workflow)
+  if (
+    result?.id !== workload.id ||
+    result.taskIdentifier !== backgroundTaskIds.workflow ||
+    result.ok !== false
+  )
     return false
+  // Trigger reports a task's thrown value after its run and failure cleanup have settled.
+  if (
+    workload.status === 'FAILED' &&
+    ['BUILT_IN_ERROR', 'STRING_ERROR', 'CUSTOM_ERROR'].includes(result.error?.type)
+  )
+    return true
   // These raw worker errors are emitted after the task process exits. A stall can also report OOM.
   return (
-    result.ok === false &&
     result.error?.type === 'INTERNAL_ERROR' &&
     (result.error.code === 'TASK_PROCESS_SIGTERM' ||
       result.error.code === 'TASK_PROCESS_MAYBE_OOM_KILLED' ||
