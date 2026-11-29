@@ -96,18 +96,27 @@ export class InputResolver {
       resolving.add(key)
       try {
         const matchingSubBlocks = subBlocks.filter((subBlock) => subBlock.id === key)
-        let value: unknown
-        if (
+        const isEffort = block.metadata?.id === 'agent' && key === 'reasoningEffort'
+        const visible =
           !matchingSubBlocks.length ||
           matchingSubBlocks.some((subBlock) =>
             evaluateSubBlockCondition(subBlock.condition, resolveField, getModel)
           )
-        ) {
-          value = this.resolveInputValue(key, inputs[key], block, context)
-          result[key] = value
+        const value =
+          visible || isEffort ? this.resolveInputValue(key, inputs[key], block, context) : undefined
+        if (isEffort) {
+          const model = resolveField('model')
+          if (typeof model === 'string') {
+            const options = (getModel ?? getRegistryModel)(model)?.reasoningOptions
+            const error = reasoningSelectionError(model, options, value)
+            if (error) throw new Error(error)
+          } else if (value != null && value !== '') {
+            throw new Error('A model is required to validate the selected reasoning level')
+          }
         }
-        resolved.set(key, value)
-        return value
+        if (visible) result[key] = value
+        resolved.set(key, visible ? value : undefined)
+        return resolved.get(key)
       } finally {
         resolving.delete(key)
       }
@@ -115,18 +124,6 @@ export class InputResolver {
 
     Object.keys(config?.inputs ?? block.inputs).forEach(resolveField)
     for (const field of subBlocks) resolveField(field.canonicalParamId ?? field.id)
-    if (block.metadata?.id === 'agent') {
-      const { model } = result
-      const options =
-        typeof model === 'string'
-          ? (getModel ?? getRegistryModel)(model)?.reasoningOptions
-          : undefined
-      const effort =
-        result.reasoningEffort ??
-        this.resolveInputValue('reasoningEffort', inputs.reasoningEffort, block, context)
-      const error = reasoningSelectionError(model, options, effort)
-      if (error) throw new Error(error)
-    }
     return result
   }
 

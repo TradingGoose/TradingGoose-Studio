@@ -2298,6 +2298,16 @@ describe('InputResolver', () => {
           model: id,
           reasoningEffort: 'high',
         })
+        mockContext.blockStates.get('trigger-block').output.level = 'medium'
+        expect(() => run('deepseek/deepseek-v4-pro', { reasoningEffort: 'medium' })).toThrow(
+          /unsupported/
+        )
+        expect(() => run('deepseek/deepseek-v4-pro', { reasoningEffort: '<start.level>' })).toThrow(
+          /unsupported/
+        )
+        expect(() => run('openai/gpt-4.1', { reasoningEffort: '<start.level>' })).toThrow(
+          /unsupported/
+        )
       }
     )
 
