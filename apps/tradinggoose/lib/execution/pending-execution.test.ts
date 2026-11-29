@@ -226,6 +226,7 @@ import {
   prepareWorkflowDispatch,
   reconcileStoppedWorkflowOwner,
   recoverTriggerDocumentOwner,
+  recoverTriggerDocumentOwners,
   requestCancelledWorkflowSettlement,
   settlePendingExecutionOwner,
   wakePendingExecution,
@@ -2970,6 +2971,132 @@ describe('terminal Trigger document recovery', () => {
   beforeEach(() => {
     detachedTriggerMock.mockReset()
   })
+  it.each([40, 51])('checks %i live documents in batches of fifty exact tags', async (count) => {
+    const rows = Array.from({ length: count }, (_, i) => ({ ...row, id: `document-${i}` }))
+    runsListMock.mockImplementation(async ({ tag }: { tag: string[] }) => ({
+      data: tag.map((tag) => ({
+        ...terminal,
+        tags: [tag],
+        isCompleted: false,
+        taskIdentifier: 'pending-execution',
+      })),
+      hasNextPage: () => false,
+    }))
+    await expect(recoverTriggerDocumentOwners(rows)).resolves.toBe(0)
+    expect(runsListMock).toHaveBeenCalledTimes(Math.ceil(count / 50))
+    expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+  })
+
+  it('refreshes a document when the independent recovery already retired its owner', async () => {
+    runsListMock.mockResolvedValueOnce({
+      data: [{ ...terminal, tags: [tag], taskIdentifier: 'pending-execution' }],
+      hasNextPage: () => false,
+    })
+    finalizePendingExecutionFailureMock.mockResolvedValueOnce('not_owned')
+    selectLimitMock.mockResolvedValueOnce([])
+    await expect(recoverTriggerDocumentOwners([row])).resolves.toBe(1)
+    expect(triggerMock).not.toHaveBeenCalled()
+    expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+  })
+  it('batches exact document tags and waits for pagination before retiring unique terminal owners', async () => {
+    const rows = ['first', 'duplicate', 'live', 'wrong-task', 'absent'].map((id) => ({
+      ...row,
+      id,
+    }))
+    const tags = rows.map(
+      ({ id }) => `pending-execution:${createHash('sha256').update(id).digest('hex')}`
+    )
+    let release!: () => void
+    const nextPage = vi.fn(
+      () =>
+        new Promise<object>((resolve) => {
+          release = () =>
+            resolve({
+              data: [
+                {
+                  ...terminal,
+                  id: 'second-duplicate',
+                  tags: [tags[1]],
+                  taskIdentifier: 'pending-execution',
+                },
+              ],
+              hasNextPage: () => false,
+            })
+        })
+    )
+    runsListMock.mockResolvedValueOnce({
+      data: [
+        { ...terminal, tags: [tags[0]], taskIdentifier: 'pending-execution' },
+        { ...terminal, tags: [tags[1]], taskIdentifier: 'pending-execution' },
+        { ...terminal, isCompleted: false, tags: [tags[2]], taskIdentifier: 'pending-execution' },
+        { ...terminal, tags: [tags[3]], taskIdentifier: 'document-execution' },
+      ],
+      hasNextPage: () => true,
+      getNextPage: nextPage,
+    })
+    finalizePendingExecutionFailureMock.mockResolvedValue('retired')
+    getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
+    const recovery = recoverTriggerDocumentOwners(rows)
+    await vi.waitFor(() => expect(nextPage).toHaveBeenCalledOnce())
+    expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+    release()
+    await expect(recovery).resolves.toBe(1)
+    expect(runsListMock).toHaveBeenCalledExactlyOnceWith({
+      tag: tags,
+      taskIdentifier: 'pending-execution',
+      limit: 100,
+      from: row.createdAt,
+    })
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
+      rows[0],
+      'Document processing was cancelled',
+      1000
+    )
+  })
+
+  it.each(['incomplete', 'lookup failed'])(
+    'keeps every document owner when the batched result is %s',
+    async (cause) => {
+      const data = [{ ...terminal, tags: [tag], taskIdentifier: 'pending-execution' }]
+      const nextPage = vi.fn()
+      if (cause === 'lookup failed') nextPage.mockRejectedValueOnce(new Error('lookup failed'))
+      else nextPage.mockResolvedValueOnce({ data, hasNextPage: () => true })
+      runsListMock.mockResolvedValueOnce({ data, hasNextPage: () => true, getNextPage: nextPage })
+      await expect(recoverTriggerDocumentOwners([row])).resolves.toBe(0)
+      expect(nextPage).toHaveBeenCalledOnce()
+      expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+      expect(detachedTriggerMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps an initial Trigger lookup failure nonfatal without starting cleanup', async () => {
+    runsListMock.mockRejectedValueOnce(new Error('Trigger lookup failed'))
+    await expect(recoverTriggerDocumentOwners([row])).resolves.toBe(0)
+    expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+    expect(detachedTriggerMock).not.toHaveBeenCalled()
+    expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['handoff', 'cleanup', 'wake'])(
+    'propagates a batched recovery %s failure after a terminal lookup',
+    async (phase) => {
+      const error = new Error(phase)
+      runsListMock.mockResolvedValueOnce({
+        data: [{ ...terminal, tags: [tag], taskIdentifier: 'pending-execution' }],
+        hasNextPage: () => false,
+      })
+      if (phase === 'handoff') detachedTriggerMock.mockRejectedValueOnce(error)
+      else if (phase === 'cleanup') finalizePendingExecutionFailureMock.mockRejectedValueOnce(error)
+      else {
+        finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+        getTriggerExecutionStateMock.mockRejectedValueOnce(error)
+      }
+      await expect(recoverTriggerDocumentOwners([row])).rejects.toBe(error)
+      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledTimes(phase === 'handoff' ? 0 : 1)
+      expect(getTriggerExecutionStateMock).toHaveBeenCalledTimes(phase === 'wake' ? 1 : 0)
+    }
+  )
+
   it.each([
     ['CANCELED', 'Document processing was cancelled'],
     ['FAILED', 'Document processing stopped before it could finish'],

@@ -968,6 +968,51 @@ export async function recoverTriggerDocumentOwner(
   return true
 }
 
+export async function recoverTriggerDocumentOwners(
+  saved: Array<typeof pendingExecution.$inferSelect | PendingExecutionClaim>
+) {
+  const rows = saved.map(asPendingExecutionClaim).filter(isTriggerDocumentOwner)
+  let recovered = 0
+  for (let offset = 0; offset < rows.length; offset += 50) {
+    const batch = rows.slice(offset, offset + 50)
+    const tagged = new Map(batch.map((row) => [getPendingExecutionTriggerKey(row.id), row]))
+    let results
+    try {
+      let page = await runs.list({
+        tag: [...tagged.keys()],
+        taskIdentifier: PENDING_EXECUTION_TASK_ID,
+        limit: 100,
+        from: new Date(Math.min(...batch.map((row) => row.createdAt.getTime()))),
+      })
+      results = [...page.data]
+      if (page.hasNextPage()) {
+        page = await page.getNextPage()
+        results.push(...page.data)
+      }
+      // Incomplete evidence cannot prove that a tagged supervisor is unique.
+      if (page.hasNextPage()) {
+        logger.warn('Document supervisor lookup exceeded its page allowance')
+        continue
+      }
+    } catch (error) {
+      logger.warn('Could not confirm Trigger document owners', { error })
+      continue
+    }
+    for (const [tag, row] of tagged) {
+      const matches = results.filter(
+        (run) => run.taskIdentifier === PENDING_EXECUTION_TASK_ID && run.tags.includes(tag)
+      )
+      const run = matches.length === 1 ? matches[0] : undefined
+      if (!run?.isCompleted) continue
+      if (await retireTerminalDocument(row, run)) {
+        await wakePendingExecution(row)
+        recovered++
+      } else if (!(await getProcessingPendingExecution(row.id))) recovered++
+    }
+  }
+  return recovered
+}
+
 export async function finishTriggerDocumentRecovery(
   pendingExecutionId: string,
   scope: Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>,

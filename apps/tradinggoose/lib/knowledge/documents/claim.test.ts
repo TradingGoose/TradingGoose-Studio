@@ -7,13 +7,26 @@ import { TriggerExecutionBusyError, upsertSystemSettings } from '@/lib/system-se
 import {
   failDocumentAttempt,
   recoverInterruptedDocuments,
+  recoverInterruptedDocumentsOnRead,
   reserveDocumentRetry,
   writeDocumentAttempt,
 } from './claim'
 
-const { transaction, remoteRows } = vi.hoisted(() => ({
+const { transaction, remoteRows, remoteRecovery, cached, cache, locked } = vi.hoisted(() => ({
   transaction: vi.fn(),
   remoteRows: vi.fn(),
+  remoteRecovery: vi.fn(),
+  cached: vi.fn(),
+  cache: vi.fn(),
+  locked: vi.fn(),
+}))
+vi.mock('@/lib/cache/server-json-cache', () => ({
+  readServerJsonCache: cached,
+  writeServerJsonCache: cache,
+}))
+vi.mock('@/lib/redis', () => ({ acquireLock: locked }))
+vi.mock('@/lib/execution/pending-execution', () => ({
+  recoverTriggerDocumentOwners: remoteRecovery,
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: { transaction, select: () => ({ from: () => ({ where: remoteRows }) }) },
@@ -47,9 +60,141 @@ const dialect = new PgDialect()
 beforeEach(() => {
   vi.clearAllMocks()
   remoteRows.mockReset().mockResolvedValue([])
+  remoteRecovery.mockReset().mockResolvedValue(0)
+  cached.mockReset().mockResolvedValue(null)
+  cache.mockReset().mockResolvedValue(undefined)
+  locked.mockReset().mockResolvedValue(true)
   selection.for.mockReset().mockResolvedValue([])
   mutation.returning.mockReset().mockResolvedValue([{ id }])
   transaction.mockReset().mockImplementation((write) => write(tx))
+})
+
+it('exposes a remote-owner database read failure to the authorized caller', async () => {
+  remoteRows.mockRejectedValueOnce(new Error('Document owner SELECT failed'))
+  await expect(recoverInterruptedDocumentsOnRead('database-read')).rejects.toThrow(
+    'Document owner SELECT failed'
+  )
+})
+
+it('batches synchronous remote recovery for Retry and mode changes', async () => {
+  const rows = [{ id: 'first' }, { id: 'second' }]
+  remoteRows.mockResolvedValueOnce(rows)
+  remoteRecovery.mockResolvedValueOnce(2)
+  await expect(recoverInterruptedDocuments('kb')).resolves.toBe(2)
+  expect(remoteRecovery).toHaveBeenCalledExactlyOnceWith(rows)
+  expect(cached).not.toHaveBeenCalled()
+})
+
+it('waits for the shared list/detail recovery before returning its result', async () => {
+  const rows = [{ id: 'processing' }]
+  remoteRows.mockResolvedValue(rows)
+  let release!: () => void
+  remoteRecovery.mockImplementationOnce(
+    () =>
+      new Promise<number>((resolve) => {
+        release = () => resolve(1)
+      })
+  )
+  const settled = vi.fn()
+  const first = recoverInterruptedDocumentsOnRead('shared-read', 'doc').then((result) => {
+    settled()
+    return result
+  })
+  await vi.waitFor(() => expect(remoteRecovery).toHaveBeenCalledOnce())
+  const second = recoverInterruptedDocumentsOnRead('shared-read').then((result) => {
+    settled()
+    return result
+  })
+  try {
+    await transaction.mock.results[1].value
+    expect(settled).not.toHaveBeenCalled()
+    expect(remoteRecovery).toHaveBeenCalledExactlyOnceWith(rows)
+    expect(locked).toHaveBeenCalledOnce()
+    expect(cache).toHaveBeenCalledWith(expect.any(String), true, 30)
+    expect(dialect.sqlToQuery(remoteRows.mock.calls[0][0]).params).not.toContain('doc')
+  } finally {
+    release()
+  }
+  await expect(Promise.all([first, second])).resolves.toEqual([1, 1])
+})
+
+it.each(['cached', 'another instance'])('keeps read recovery bounded when %s', async (caseName) => {
+  if (caseName === 'cached') cached.mockResolvedValueOnce(true)
+  if (caseName === 'another instance') locked.mockResolvedValueOnce(false)
+  await expect(recoverInterruptedDocumentsOnRead('kb')).resolves.toBe(0)
+  expect(remoteRecovery).not.toHaveBeenCalled()
+  await expect(recoverInterruptedDocuments('kb', 'doc')).resolves.toBe(0)
+})
+
+it('propagates the shared recovery failure to every awaiting reader', async () => {
+  const error = new Error('Document cleanup failed')
+  let fail!: () => void
+  remoteRows.mockResolvedValue([{ id: 'processing' }])
+  remoteRecovery.mockImplementationOnce(
+    () =>
+      new Promise<number>((_resolve, reject) => {
+        fail = () => reject(error)
+      })
+  )
+  const first = expect(recoverInterruptedDocumentsOnRead('shared-failure', 'doc')).rejects.toBe(
+    error
+  )
+  await vi.waitFor(() => expect(remoteRecovery).toHaveBeenCalledOnce())
+  const second = expect(recoverInterruptedDocumentsOnRead('shared-failure')).rejects.toBe(error)
+  try {
+    await transaction.mock.results[1].value
+    expect(locked).toHaveBeenCalledOnce()
+  } finally {
+    fail()
+  }
+  await Promise.all([first, second])
+})
+
+it.each(['vectors', 'retirement'])(
+  'exposes actual %s cleanup rejection on reads',
+  async (phase) => {
+    const error = new Error('Cleanup failed')
+    remoteRows.mockResolvedValueOnce([marker])
+    selection.for
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([marker])
+      .mockResolvedValueOnce([doc])
+    remoteRecovery.mockImplementationOnce(async () =>
+      Number(await failDocumentAttempt({ id }, 'Interrupted'))
+    )
+    if (phase === 'vectors')
+      mutation.where.mockReturnValueOnce(mutation).mockRejectedValueOnce(error)
+    else mutation.returning.mockRejectedValueOnce(error)
+    await expect(recoverInterruptedDocumentsOnRead(`cleanup-${phase}`)).rejects.toBe(error)
+    expect(tx.delete.mock.calls).toEqual(
+      phase === 'retirement' ? [[embedding], [pendingExecution]] : [[embedding]]
+    )
+  }
+)
+
+it('keeps failed read checks on a shared cooldown and retries after expiry', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  let expiresAt = 0
+  cached.mockImplementation(async () => (Date.now() < expiresAt ? true : null))
+  cache.mockImplementation(async (_key, _value, seconds) => {
+    expiresAt = Date.now() + seconds * 1000
+  })
+  remoteRows
+    .mockRejectedValueOnce(new Error('queue read failed'))
+    .mockResolvedValueOnce([{ id: 'retry' }])
+  try {
+    await expect(recoverInterruptedDocumentsOnRead('failed-read')).rejects.toThrow(
+      'queue read failed'
+    )
+    await expect(recoverInterruptedDocumentsOnRead('failed-read', 'doc')).resolves.toBe(0)
+    expect(remoteRows).toHaveBeenCalledOnce()
+    vi.setSystemTime(Date.now() + 30_001)
+    await recoverInterruptedDocumentsOnRead('failed-read')
+    expect(remoteRows).toHaveBeenCalledTimes(2)
+    expect(remoteRecovery).toHaveBeenCalledExactlyOnceWith([{ id: 'retry' }])
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it.each([

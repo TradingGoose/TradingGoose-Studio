@@ -6,6 +6,9 @@ import type {
   PendingExecutionTransaction,
 } from '@/lib/execution/pending-execution'
 
+const READ_RECOVERY_INTERVAL_SECONDS = 30
+const readRecoveries = new Map<string, Promise<number>>()
+
 export type DocumentProcessingPayload = {
   knowledgeBaseId: string
   documentId: string
@@ -209,8 +212,8 @@ export async function failDocumentAttempt(
   })
 }
 
-export async function recoverInterruptedDocuments(knowledgeBaseId?: string, documentId?: string) {
-  const scope = and(
+function documentRecoveryScope(knowledgeBaseId?: string, documentId?: string) {
+  return and(
     processingDocument,
     knowledgeBaseId !== undefined
       ? sql`${pendingExecution.payload}->>'knowledgeBaseId' = ${knowledgeBaseId}`
@@ -219,13 +222,16 @@ export async function recoverInterruptedDocuments(knowledgeBaseId?: string, docu
       ? sql`${pendingExecution.payload}->>'documentId' = ${documentId}`
       : undefined
   )
-  let recovered = await db.transaction(async (tx) => {
+}
+
+async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: string) {
+  return db.transaction(async (tx) => {
     const rows = await tx
       .select()
       .from(pendingExecution)
       .where(
         and(
-          scope,
+          documentRecoveryScope(knowledgeBaseId, documentId),
           eq(pendingExecution.billingScopeType, 'local'),
           sql`${pendingExecution.updatedAt} <= ${cutoff}`
         )
@@ -236,17 +242,53 @@ export async function recoverInterruptedDocuments(knowledgeBaseId?: string, docu
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
     return rows.length
   })
+}
+
+async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: string) {
   const remote = await db
     .select()
     .from(pendingExecution)
-    .where(and(scope, ne(pendingExecution.billingScopeType, 'local')))
-  if (remote.length) {
-    const { recoverTriggerDocumentOwner } = await import('@/lib/execution/pending-execution')
-    for (const row of remote) {
-      if (await recoverTriggerDocumentOwner(row)) recovered++
-    }
+    .where(
+      and(
+        documentRecoveryScope(knowledgeBaseId, documentId),
+        ne(pendingExecution.billingScopeType, 'local')
+      )
+    )
+  if (!remote.length) return 0
+  const { recoverTriggerDocumentOwners } = await import('@/lib/execution/pending-execution')
+  return recoverTriggerDocumentOwners(remote)
+}
+
+export async function recoverInterruptedDocuments(knowledgeBaseId?: string, documentId?: string) {
+  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  return recovered + (await recoverRemoteDocuments(knowledgeBaseId, documentId))
+}
+
+export async function recoverInterruptedDocumentsOnRead(
+  knowledgeBaseId: string,
+  documentId?: string
+) {
+  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  const key = `knowledge:document-recovery:${knowledgeBaseId}`
+  const pending = readRecoveries.get(key)
+  if (pending) return recovered + (await pending)
+  const recovery = (async () => {
+    const { readServerJsonCache, writeServerJsonCache } = await import(
+      '@/lib/cache/server-json-cache'
+    )
+    if (await readServerJsonCache(key)) return 0
+    const { acquireLock } = await import('@/lib/redis')
+    // Retain the shared lock for the cooldown, including when the remote request fails.
+    if (!(await acquireLock(`${key}:lock`, 'poll', READ_RECOVERY_INTERVAL_SECONDS))) return 0
+    await writeServerJsonCache(key, true, READ_RECOVERY_INTERVAL_SECONDS)
+    return recoverRemoteDocuments(knowledgeBaseId)
+  })()
+  readRecoveries.set(key, recovery)
+  try {
+    return recovered + (await recovery)
+  } finally {
+    readRecoveries.delete(key)
   }
-  return recovered
 }
 
 export async function reserveDocumentRetry(

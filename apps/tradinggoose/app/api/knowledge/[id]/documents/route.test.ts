@@ -14,7 +14,7 @@ import {
 
 mockKnowledgeSchemas()
 vi.mock('@/lib/knowledge/documents/claim', () => ({
-  recoverInterruptedDocuments: vi.fn(async () => 0),
+  recoverInterruptedDocumentsOnRead: vi.fn(async () => 0),
 }))
 
 vi.mock('@/lib/auth/hybrid', () => ({
@@ -134,52 +134,64 @@ describe('Knowledge Base Documents API Route', () => {
   describe('GET /api/knowledge/[id]/documents', () => {
     const mockParams = Promise.resolve({ id: 'kb-123' })
 
-    it('should retrieve documents successfully for authenticated user', async () => {
-      const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
-      const { getDocuments } = await import('@/lib/knowledge/documents/service')
+    it.each(['completed', 'processing'] as const)(
+      'returns saved %s documents for an authorized read',
+      async (processingStatus) => {
+        const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
+        const { getDocuments } = await import('@/lib/knowledge/documents/service')
+        const { recoverInterruptedDocumentsOnRead } = await import(
+          '@/lib/knowledge/documents/claim'
+        )
 
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase: {
-          id: 'kb-123',
-          userId: 'user-123',
-          workspaceId: 'workspace-123',
-          embeddingModel: 'text-embedding-3-small',
-        },
-      })
+        mockAuth$.mockAuthenticatedUser()
+        vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
+          hasAccess: true,
+          knowledgeBase: {
+            id: 'kb-123',
+            userId: 'user-123',
+            workspaceId: 'workspace-123',
+            embeddingModel: 'text-embedding-3-small',
+          },
+        })
 
-      vi.mocked(getDocuments).mockResolvedValue({
-        documents: [mockDocument],
-        pagination: {
-          total: 1,
-          limit: 50,
-          offset: 0,
-          hasMore: false,
-        },
-      })
+        vi.mocked(recoverInterruptedDocumentsOnRead).mockResolvedValueOnce(0)
+        vi.mocked(getDocuments).mockResolvedValue({
+          documents: [{ ...mockDocument, processingStatus }],
+          pagination: {
+            total: 1,
+            limit: 50,
+            offset: 0,
+            hasMore: false,
+          },
+        })
 
-      const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/documents/route')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
+        const req = createMockRequest('GET')
+        const { GET } = await import('@/app/api/knowledge/[id]/documents/route')
+        const response = await GET(req, { params: mockParams })
+        const data = await response.json()
 
-      expect(response.status).toBe(200)
-      expect(data.success).toBe(true)
-      expect(data.data.documents).toHaveLength(1)
-      expect(data.data.documents[0].id).toBe('doc-123')
-      expect(vi.mocked(checkKnowledgeBaseAccess)).toHaveBeenCalledWith('kb-123', 'user-123')
-      expect(vi.mocked(getDocuments)).toHaveBeenCalledWith(
-        'kb-123',
-        {
-          includeDisabled: false,
-          search: undefined,
-          limit: 50,
-          offset: 0,
-        },
-        expect.any(String)
-      )
-    })
+        expect(response.status).toBe(200)
+        expect(data.success).toBe(true)
+        expect(data.data.documents).toHaveLength(1)
+        expect(data.data.documents[0]).toMatchObject({
+          id: 'doc-123',
+          processingStatus,
+          processingError: null,
+        })
+        expect(recoverInterruptedDocumentsOnRead).toHaveBeenCalledExactlyOnceWith('kb-123')
+        expect(vi.mocked(checkKnowledgeBaseAccess)).toHaveBeenCalledWith('kb-123', 'user-123')
+        expect(vi.mocked(getDocuments)).toHaveBeenCalledWith(
+          'kb-123',
+          {
+            includeDisabled: false,
+            search: undefined,
+            limit: 50,
+            offset: 0,
+          },
+          expect.any(String)
+        )
+      }
+    )
 
     it('should filter disabled documents by default', async () => {
       const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
@@ -299,6 +311,7 @@ describe('Knowledge Base Documents API Route', () => {
 
     it('should return unauthorized for knowledge base without access', async () => {
       const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
+      const { recoverInterruptedDocumentsOnRead } = await import('@/lib/knowledge/documents/claim')
 
       mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: false })
@@ -310,6 +323,7 @@ describe('Knowledge Base Documents API Route', () => {
 
       expect(response.status).toBe(401)
       expect(data.error).toBe('Unauthorized')
+      expect(recoverInterruptedDocumentsOnRead).not.toHaveBeenCalled()
     })
 
     it('should handle database errors', async () => {
@@ -335,6 +349,30 @@ describe('Knowledge Base Documents API Route', () => {
 
       expect(response.status).toBe(500)
       expect(data.error).toBe('Failed to fetch documents')
+    })
+
+    it('returns an error when authorized read recovery fails', async () => {
+      const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
+      const { recoverInterruptedDocumentsOnRead } = await import('@/lib/knowledge/documents/claim')
+      const { getDocuments } = await import('@/lib/knowledge/documents/service')
+      mockAuth$.mockAuthenticatedUser()
+      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
+        hasAccess: true,
+        knowledgeBase: {
+          id: 'kb-123',
+          userId: 'user-123',
+          workspaceId: 'workspace-123',
+          embeddingModel: 'test',
+        },
+      })
+      vi.mocked(recoverInterruptedDocumentsOnRead).mockRejectedValueOnce(
+        new Error('Document recovery failed')
+      )
+      const { GET } = await import('./route')
+      const response = await GET(createMockRequest('GET'), { params: mockParams })
+      expect(response.status).toBe(500)
+      expect(await response.json()).toEqual({ error: 'Failed to fetch documents' })
+      expect(getDocuments).not.toHaveBeenCalled()
     })
   })
 
