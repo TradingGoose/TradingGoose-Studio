@@ -897,6 +897,95 @@ function drainedRunDuration(row: PendingExecutionClaim, runId: string) {
   return typeof duration === 'number' ? duration : undefined
 }
 
+function lookupPendingExecutionSupervisor(row: PendingExecutionClaim) {
+  return runs.list({
+    tag: getPendingExecutionTriggerKey(row.id),
+    taskIdentifier: PENDING_EXECUTION_TASK_ID,
+    limit: row.executionType === 'document' ? 2 : 1,
+  })
+}
+
+async function terminalDocumentSupervisor(row: PendingExecutionClaim, expectedRunId?: string) {
+  const { data } = await lookupPendingExecutionSupervisor(row)
+  const run = data.length === 1 ? data[0] : undefined
+  if (run?.isCompleted && (!expectedRunId || run.id === expectedRunId)) return run
+}
+
+function isTriggerDocumentOwner(row: PendingExecutionClaim) {
+  return (
+    row.executionType === 'document' &&
+    row.source === 'document_processing' &&
+    row.billingScopeType !== 'local' &&
+    row.status === 'processing'
+  )
+}
+
+async function retireTerminalDocument(
+  row: PendingExecutionClaim,
+  run: { id: string; status: string; isCompleted: boolean; durationMs: number },
+  { wakeScheduled = false } = {}
+) {
+  if (!run.isCompleted || !isTriggerDocumentOwner(row)) return false
+  // The retry owner must have the scope before the transaction can delete its last copy.
+  if (!wakeScheduled)
+    await new TriggerClient().tasks.trigger(
+      PENDING_EXECUTION_TASK_ID,
+      {
+        pendingExecutionId: row.id,
+        billingScopeId: row.billingScopeId,
+        billingScopeType: row.billingScopeType,
+        documentRecoveryRunId: run.id,
+      },
+      { idempotencyKey: `${getPendingExecutionTriggerKey(row.id)}:document-recovery` }
+    )
+  const message =
+    run.status === 'CANCELED'
+      ? 'Document processing was cancelled'
+      : run.status === 'EXPIRED'
+        ? 'Document processing expired before it started'
+        : 'Document processing stopped before it could finish'
+  const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
+  return (await finalizePendingExecutionFailure(row, message, run.durationMs)) === 'retired'
+}
+
+export async function recoverTriggerDocumentOwner(
+  saved: typeof pendingExecution.$inferSelect | PendingExecutionClaim,
+  expectedRunId?: string
+) {
+  const row = asPendingExecutionClaim(saved)
+  if (!isTriggerDocumentOwner(row)) return false
+  let run
+  try {
+    run = await terminalDocumentSupervisor(row, expectedRunId)
+  } catch (error) {
+    logger.warn('Could not confirm Trigger document owner', { pendingExecutionId: row.id, error })
+    return false
+  }
+  if (!run) return false
+  if (!(await retireTerminalDocument(row, run)))
+    return !(await getProcessingPendingExecution(row.id))
+  await wakePendingExecution(row)
+  return true
+}
+
+export async function finishTriggerDocumentRecovery(
+  pendingExecutionId: string,
+  scope: Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>,
+  runId: string
+) {
+  const row = await getProcessingPendingExecution(pendingExecutionId)
+  if (!row) return
+  if (
+    !isTriggerDocumentOwner(row) ||
+    row.billingScopeId !== scope.billingScopeId ||
+    row.billingScopeType !== scope.billingScopeType
+  )
+    throw new Error('Document recovery owner differs')
+  const run = await terminalDocumentSupervisor(row, runId)
+  if (!run) throw new Error('Terminal document supervisor could not be verified')
+  await retireTerminalDocument(row, run, { wakeScheduled: true })
+}
+
 async function reconcileProcessingPendingExecution(
   row: PendingExecutionClaim,
   capacityOwnerId: string,
@@ -904,14 +993,12 @@ async function reconcileProcessingPendingExecution(
 ) {
   if (row.billingScopeType === 'local') return false
   stopSignal?.throwIfAborted()
-  const page = await runs.list({
-    tag: getPendingExecutionTriggerKey(row.id),
-    taskIdentifier: PENDING_EXECUTION_TASK_ID,
-    limit: 1,
-  })
+  const page = await lookupPendingExecutionSupervisor(row)
+  if (page.data.length > 1) return false
   const run = page.data[0]
   stopSignal?.throwIfAborted()
   if (stopSignal && run?.status !== 'CANCELED') return false
+  if (row.executionType === 'document' && run) return retireTerminalDocument(row, run)
 
   if (
     typeof row.payload.ownerCompletedAt === 'string' ||
@@ -1074,7 +1161,9 @@ export async function settlePendingExecutionOwner(
   await completeOwnerWithoutChildren(row.id, options)
 }
 
-function asPendingExecutionClaim(row: typeof pendingExecution.$inferSelect): PendingExecutionClaim {
+function asPendingExecutionClaim(
+  row: typeof pendingExecution.$inferSelect | PendingExecutionClaim
+): PendingExecutionClaim {
   return {
     ...row,
     payload: isPendingExecutionPayload(row.payload) ? row.payload : {},

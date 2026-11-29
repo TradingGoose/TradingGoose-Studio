@@ -15,7 +15,7 @@ import {
 mockKnowledgeSchemas()
 
 vi.mock('@/lib/knowledge/documents/claim', () => ({
-  recoverInterruptedLocalDocuments: vi.fn(async () => 0),
+  recoverInterruptedDocuments: vi.fn(async () => 0),
 }))
 
 vi.mock('@/app/api/knowledge/utils', () => ({
@@ -138,7 +138,7 @@ describe('Document By ID API Route', () => {
     })
 
     it('reloads the document after authorized recovery', async () => {
-      const { recoverInterruptedLocalDocuments } = await import('@/lib/knowledge/documents/claim')
+      const { recoverInterruptedDocuments } = await import('@/lib/knowledge/documents/claim')
       const { checkDocumentAccess } = await import('@/app/api/knowledge/utils')
       mockAuth$.mockAuthenticatedUser()
       const allowed = {
@@ -160,11 +160,11 @@ describe('Document By ID API Route', () => {
           ...allowed,
           document: { ...mockDocument, processingStatus: 'failed' },
         })
-      vi.mocked(recoverInterruptedLocalDocuments).mockResolvedValueOnce(1)
+      vi.mocked(recoverInterruptedDocuments).mockResolvedValueOnce(1)
       const { GET } = await import('./route')
       const response = await GET(createMockRequest('GET'), { params: mockParams })
       expect((await response.json()).data.processingStatus).toBe('failed')
-      expect(recoverInterruptedLocalDocuments).toHaveBeenCalledExactlyOnceWith('kb-123', 'doc-123')
+      expect(recoverInterruptedDocuments).toHaveBeenCalledExactlyOnceWith('kb-123', 'doc-123')
     })
     it('should return unauthorized for unauthenticated user', async () => {
       mockAuth$.mockUnauthenticated()

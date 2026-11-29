@@ -9,6 +9,7 @@ import {
 } from '@/lib/execution/background-execution'
 import {
   finalizeCancelledPendingWorkflow,
+  finishTriggerDocumentRecovery,
   getProcessingPendingExecution,
   isWorkflowPendingExecution,
   listChildPendingWorkflowExecutions,
@@ -37,6 +38,7 @@ export type PendingExecutionTaskPayload = {
   executionType?: PendingExecutionType
   executionMaxDuration?: number
   cancelledWorkflowDurationMs?: number
+  documentRecoveryRunId?: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -174,11 +176,18 @@ export async function executePendingExecution(
   payload: PendingExecutionTaskPayload,
   dispatch?: { attempt: string; signal: AbortSignal }
 ) {
-  if (payload.cancelledWorkflowDurationMs !== undefined) {
-    await finalizeCancelledPendingWorkflow(
-      payload.pendingExecutionId,
-      payload.cancelledWorkflowDurationMs
-    )
+  if (payload.documentRecoveryRunId || payload.cancelledWorkflowDurationMs !== undefined) {
+    if (payload.documentRecoveryRunId)
+      await finishTriggerDocumentRecovery(
+        payload.pendingExecutionId,
+        payload,
+        payload.documentRecoveryRunId
+      )
+    else
+      await finalizeCancelledPendingWorkflow(
+        payload.pendingExecutionId,
+        payload.cancelledWorkflowDurationMs!
+      )
     await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, pendingExecutionId: payload.pendingExecutionId }
   }
@@ -404,13 +413,15 @@ export async function finalizePendingExecutionFailure(
   message: string,
   durationMs: number
 ) {
+  if (row.executionType === 'document') {
+    const { failDocumentAttempt } = await import('@/lib/knowledge/documents/claim')
+    return (await failDocumentAttempt({ id: row.id }, message, row))
+      ? ('retired' as const)
+      : undefined
+  }
   if (await recoverPendingExecutionCheckpoint(row)) {
     await settlePendingExecutionOwner(row, { wake: false })
     return true
-  }
-  if (row.executionType === 'document') {
-    const { failDocumentAttempt } = await import('@/lib/knowledge/documents/claim')
-    return (await failDocumentAttempt({ id: row.id }, message)) ? ('retired' as const) : undefined
   }
 
   if (isWorkflowPendingExecution(row)) {

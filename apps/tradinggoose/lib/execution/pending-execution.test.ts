@@ -1,6 +1,7 @@
 /**
  * @vitest-environment node
  */
+import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
@@ -224,6 +225,7 @@ import {
   type PendingExecutionClaim,
   prepareWorkflowDispatch,
   reconcileStoppedWorkflowOwner,
+  recoverTriggerDocumentOwner,
   requestCancelledWorkflowSettlement,
   settlePendingExecutionOwner,
   wakePendingExecution,
@@ -2949,4 +2951,144 @@ describe('cancelPendingWorkflowExecution', () => {
       expect.objectContaining({ payload: sqlMock.mock.results[cancellation]?.value })
     )
   })
+})
+
+describe('terminal Trigger document recovery', () => {
+  const row = createPendingRow({
+    executionType: 'document',
+    source: 'document_processing',
+    status: 'processing',
+  })
+  const terminal = { ...createTriggerRun('CANCELED', true), id: 'original-supervisor' }
+  const retry = {
+    pendingExecutionId: row.id,
+    billingScopeId: row.billingScopeId,
+    billingScopeType: row.billingScopeType,
+    documentRecoveryRunId: terminal.id,
+  }
+  const tag = `pending-execution:${createHash('sha256').update(row.id).digest('hex')}`
+  beforeEach(() => {
+    detachedTriggerMock.mockReset()
+  })
+  it.each([
+    ['CANCELED', 'Document processing was cancelled'],
+    ['FAILED', 'Document processing stopped before it could finish'],
+    ['EXPIRED', 'Document processing expired before it started'],
+    ['COMPLETED', 'Document processing stopped before it could finish'],
+  ])('sends a %s supervisor to the document finalizer before its wake', async (status, message) => {
+    runsListMock.mockResolvedValue({ data: [{ ...terminal, status, startedAt: new Date() }] })
+    finalizePendingExecutionFailureMock.mockResolvedValue('retired')
+    getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
+    await expect(recoverTriggerDocumentOwner(row)).resolves.toBe(true)
+    expect(runsListMock).toHaveBeenCalledWith({
+      tag,
+      taskIdentifier: 'pending-execution',
+      limit: 2,
+    })
+    expect(detachedTriggerMock).toHaveBeenCalledExactlyOnceWith('pending-execution', retry, {
+      idempotencyKey: `${tag}:document-recovery`,
+    })
+    expect(detachedTriggerMock).toHaveBeenCalledBefore(finalizePendingExecutionFailureMock)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(row, message, 1000)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledBefore(getTriggerExecutionStateMock)
+    expect(runsRetrieveMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'live', 'ambiguous', 'foreign run', 'lookup failed'])(
+    'retains the exact owner on %s without re-admission or wake',
+    async (evidence) => {
+      const ended = terminal
+      if (evidence === 'lookup failed')
+        runsListMock.mockRejectedValue(new Error('Trigger unavailable'))
+      else
+        runsListMock.mockResolvedValue({
+          data:
+            evidence === 'missing'
+              ? []
+              : evidence === 'live'
+                ? [createTriggerRun('EXECUTING', false)]
+                : evidence === 'ambiguous'
+                  ? [ended, ended]
+                  : [ended],
+        })
+      expect(
+        await recoverTriggerDocumentOwner(row, evidence === 'foreign run' ? 'unrelated' : undefined)
+      ).toBe(false)
+      expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+      expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+      expect(triggerMock).not.toHaveBeenCalled()
+      expect(detachedTriggerMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['handoff', 'cleanup'])(
+    'keeps a %s failure visible and does not wake prematurely',
+    async (phase) => {
+      runsListMock.mockResolvedValue({ data: [terminal] })
+      if (phase === 'handoff') detachedTriggerMock.mockRejectedValueOnce(new Error(phase))
+      else finalizePendingExecutionFailureMock.mockRejectedValueOnce(new Error(phase))
+      await expect(recoverTriggerDocumentOwner(row)).rejects.toThrow(phase)
+      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledTimes(phase === 'handoff' ? 0 : 1)
+      expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it('dispatches the next job from the saved scope after retirement and a failed wake', async () => {
+    runsListMock.mockResolvedValue({ data: [terminal] })
+    finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+    getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
+    await expect(recoverTriggerDocumentOwner(row)).rejects.toThrow('scope wake failed')
+    const [, payload] = detachedTriggerMock.mock.calls[0]
+    expect(payload).toEqual(retry)
+    const next = createPendingRow({ id: 'queued-successor' })
+    mockClaimableRow(next)
+    const { executePendingExecution } = await vi.importActual<
+      typeof import('@/background/pending-execution-worker')
+    >('@/background/pending-execution-worker')
+    await executePendingExecution(payload)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledOnce()
+    expect(runsListMock).toHaveBeenCalledOnce()
+    expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
+      'pending-execution',
+      createSupervisorPayload(next, TIMEOUT_NONE),
+      expect.anything()
+    )
+    expect(detachedTriggerMock).toHaveBeenCalledOnce()
+  })
+
+  it.each(['original', 'foreign scope', 'different supervisor'])(
+    'binds early settlement to its saved document and run (%s)',
+    async (caseName) => {
+      selectLimitMock.mockResolvedValueOnce([
+        { ...row, billingScopeId: caseName === 'foreign scope' ? 'other' : row.billingScopeId },
+      ])
+      runsListMock.mockResolvedValue({
+        data: [{ ...terminal, id: caseName === 'different supervisor' ? 'another' : terminal.id }],
+      })
+      finalizePendingExecutionFailureMock.mockResolvedValue('retired')
+      getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
+      const { executePendingExecution } = await vi.importActual<
+        typeof import('@/background/pending-execution-worker')
+      >('@/background/pending-execution-worker')
+      if (caseName === 'original') {
+        await expect(executePendingExecution(retry)).resolves.toMatchObject({ success: true })
+        expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
+          row,
+          expect.stringContaining('cancelled'),
+          terminal.durationMs
+        )
+        expect(finalizePendingExecutionFailureMock).toHaveBeenCalledBefore(
+          getTriggerExecutionStateMock
+        )
+      } else {
+        await expect(executePendingExecution(retry)).rejects.toThrow(
+          /owner differs|could not be verified/
+        )
+        expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+        expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+      }
+      expect(detachedTriggerMock).not.toHaveBeenCalled()
+      expect(triggerMock).not.toHaveBeenCalled()
+    }
+  )
 })

@@ -641,7 +641,7 @@ describe('pending execution worker', () => {
     commit()
     await settled
     expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
-    expect(mocks.failDocumentAttempt).toHaveBeenCalledWith({ id: row.id }, 'Execution failed')
+    expect(mocks.failDocumentAttempt).toHaveBeenCalledWith({ id: row.id }, 'Execution failed', row)
     expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
     expect(mocks.recoverWorkflowCheckpointSegment).not.toHaveBeenCalled()
     expect(mocks.loggingStart).not.toHaveBeenCalled()

@@ -14,7 +14,7 @@ import {
 
 mockKnowledgeSchemas()
 vi.mock('@/lib/knowledge/documents/claim', () => ({
-  recoverInterruptedLocalDocuments: vi.fn(async () => 0),
+  recoverInterruptedDocuments: vi.fn(async () => 0),
 }))
 
 vi.mock('@/lib/auth/hybrid', () => ({

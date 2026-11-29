@@ -15,6 +15,19 @@ export const pendingExecutionTask = task({
     )
   },
   onCancel: async ({ payload, ctx, runPromise }) => {
+    if (payload.executionType === 'document') {
+      const { getProcessingPendingExecution, recoverTriggerDocumentOwner } = await import(
+        '@/lib/execution/pending-execution'
+      )
+      const row = await getProcessingPendingExecution(payload.pendingExecutionId)
+      if (
+        row &&
+        row.billingScopeId === payload.billingScopeId &&
+        row.billingScopeType === payload.billingScopeType
+      )
+        await recoverTriggerDocumentOwner(row, ctx.run.id)
+      return
+    }
     if (payload.executionType !== 'workflow') return
     const result = await runPromise.catch(() => undefined)
     if (result?.skipped !== 'cancelled_before_dispatch') return

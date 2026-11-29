@@ -1,7 +1,10 @@
 import { db } from '@tradinggoose/db'
 import { document, embedding, knowledgeBase, pendingExecution } from '@tradinggoose/db/schema'
 import { and, eq, inArray, ne, sql } from 'drizzle-orm'
-import type { PendingExecutionTransaction } from '@/lib/execution/pending-execution'
+import type {
+  PendingExecutionClaim,
+  PendingExecutionTransaction,
+} from '@/lib/execution/pending-execution'
 
 export type DocumentProcessingPayload = {
   knowledgeBaseId: string
@@ -178,7 +181,11 @@ async function failLockedDocument(tx: PendingExecutionTransaction, row: Marker, 
   await retireMarker(tx, row.id)
 }
 
-export async function failDocumentAttempt(attempt: DocumentAttempt, message: string) {
+export async function failDocumentAttempt(
+  attempt: DocumentAttempt,
+  message: string,
+  expected?: PendingExecutionClaim
+) {
   return db.transaction(async (tx) => {
     const [row] = await tx
       .select()
@@ -186,30 +193,41 @@ export async function failDocumentAttempt(attempt: DocumentAttempt, message: str
       .where(ownerPredicate(attempt))
       .for('update')
     if (!row) return false
+    if (
+      expected &&
+      (row.billingScopeId !== expected.billingScopeId ||
+        row.billingScopeType !== expected.billingScopeType ||
+        row.workspaceId !== expected.workspaceId ||
+        row.userId !== expected.userId ||
+        (isDocumentProcessingPayload(expected.payload) &&
+          (boundPayload(row)?.knowledgeBaseId !== expected.payload.knowledgeBaseId ||
+            boundPayload(row)?.documentId !== expected.payload.documentId)))
+    )
+      return false
     await failLockedDocument(tx, row, message)
     return true
   })
 }
 
-export async function recoverInterruptedLocalDocuments(
-  knowledgeBaseId?: string,
-  documentId?: string
-) {
-  return db.transaction(async (tx) => {
+export async function recoverInterruptedDocuments(knowledgeBaseId?: string, documentId?: string) {
+  const scope = and(
+    processingDocument,
+    knowledgeBaseId !== undefined
+      ? sql`${pendingExecution.payload}->>'knowledgeBaseId' = ${knowledgeBaseId}`
+      : undefined,
+    documentId !== undefined
+      ? sql`${pendingExecution.payload}->>'documentId' = ${documentId}`
+      : undefined
+  )
+  let recovered = await db.transaction(async (tx) => {
     const rows = await tx
       .select()
       .from(pendingExecution)
       .where(
         and(
-          processingDocument,
+          scope,
           eq(pendingExecution.billingScopeType, 'local'),
-          sql`${pendingExecution.updatedAt} <= ${cutoff}`,
-          knowledgeBaseId !== undefined
-            ? sql`${pendingExecution.payload}->>'knowledgeBaseId' = ${knowledgeBaseId}`
-            : undefined,
-          documentId !== undefined
-            ? sql`${pendingExecution.payload}->>'documentId' = ${documentId}`
-            : undefined
+          sql`${pendingExecution.updatedAt} <= ${cutoff}`
         )
       )
       .orderBy(pendingExecution.id)
@@ -218,6 +236,17 @@ export async function recoverInterruptedLocalDocuments(
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
     return rows.length
   })
+  const remote = await db
+    .select()
+    .from(pendingExecution)
+    .where(and(scope, ne(pendingExecution.billingScopeType, 'local')))
+  if (remote.length) {
+    const { recoverTriggerDocumentOwner } = await import('@/lib/execution/pending-execution')
+    for (const row of remote) {
+      if (await recoverTriggerDocumentOwner(row)) recovered++
+    }
+  }
+  return recovered
 }
 
 export async function reserveDocumentRetry(

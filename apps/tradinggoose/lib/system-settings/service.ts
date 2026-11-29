@@ -135,8 +135,8 @@ export async function upsertSystemSettings(
   input: UpsertSystemSettingsInput
 ): Promise<ResolvedSystemSettings> {
   if (hasInputKey(input, 'triggerDevEnabled')) {
-    const { recoverInterruptedLocalDocuments } = await import('@/lib/knowledge/documents/claim')
-    await recoverInterruptedLocalDocuments()
+    const { recoverInterruptedDocuments } = await import('@/lib/knowledge/documents/claim')
+    await recoverInterruptedDocuments()
   }
   return db.transaction(async (tx) => {
     await lockPendingExecutionMode(tx)

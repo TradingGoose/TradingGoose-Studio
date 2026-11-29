@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
-import { recoverInterruptedLocalDocuments } from '@/lib/knowledge/documents/claim'
+import { recoverInterruptedDocuments } from '@/lib/knowledge/documents/claim'
 import {
   DocumentRetryConflictError,
   deleteDocument,
@@ -50,10 +50,7 @@ export async function GET(
     }
 
     let accessCheck = await checkDocumentAccess(knowledgeBaseId, documentId, session.user.id)
-    if (
-      accessCheck.hasAccess &&
-      (await recoverInterruptedLocalDocuments(knowledgeBaseId, documentId))
-    )
+    if (accessCheck.hasAccess && (await recoverInterruptedDocuments(knowledgeBaseId, documentId)))
       accessCheck = await checkDocumentAccess(knowledgeBaseId, documentId, session.user.id)
 
     if (!accessCheck.hasAccess) {
@@ -118,7 +115,7 @@ export async function PUT(
       const validatedData = UpdateDocumentSchema.parse(body)
 
       if (validatedData.retryProcessing) {
-        if (await recoverInterruptedLocalDocuments(knowledgeBaseId, documentId)) {
+        if (await recoverInterruptedDocuments(knowledgeBaseId, documentId)) {
           accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
           if (!accessCheck.hasAccess)
             return NextResponse.json(

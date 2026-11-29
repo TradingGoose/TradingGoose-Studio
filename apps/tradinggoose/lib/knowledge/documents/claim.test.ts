@@ -6,13 +6,18 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { TriggerExecutionBusyError, upsertSystemSettings } from '@/lib/system-settings/service'
 import {
   failDocumentAttempt,
-  recoverInterruptedLocalDocuments,
+  recoverInterruptedDocuments,
   reserveDocumentRetry,
   writeDocumentAttempt,
 } from './claim'
 
-const { transaction } = vi.hoisted(() => ({ transaction: vi.fn() }))
-vi.mock('@tradinggoose/db', () => ({ db: { transaction } }))
+const { transaction, remoteRows } = vi.hoisted(() => ({
+  transaction: vi.fn(),
+  remoteRows: vi.fn(),
+}))
+vi.mock('@tradinggoose/db', () => ({
+  db: { transaction, select: () => ({ from: () => ({ where: remoteRows }) }) },
+}))
 
 const selection = {
   from: vi.fn().mockReturnThis(),
@@ -41,6 +46,7 @@ const doc = { id: payload.documentId, processingStatus: 'processing' }
 const dialect = new PgDialect()
 beforeEach(() => {
   vi.clearAllMocks()
+  remoteRows.mockReset().mockResolvedValue([])
   selection.for.mockReset().mockResolvedValue([])
   mutation.returning.mockReset().mockResolvedValue([{ id }])
   transaction.mockReset().mockImplementation((write) => write(tx))
@@ -78,22 +84,22 @@ it.each([
 
 it('recovers only expired local claims for the requested document and skips locked owners', async () => {
   selection.for.mockResolvedValueOnce([marker]).mockResolvedValueOnce([doc])
-  await expect(recoverInterruptedLocalDocuments('kb', 'doc')).resolves.toBe(1)
+  await expect(recoverInterruptedDocuments('kb', 'doc')).resolves.toBe(1)
   const scope = dialect.sqlToQuery(selection.where.mock.calls[0][0])
   expect(scope.params).toEqual([
     'document',
     'processing',
     'document_processing',
-    'local',
     'kb',
     'doc',
+    'local',
   ])
   expect(scope.sql).toMatch(/updated_at" <= .*interval '90 seconds'/s)
   expect(selection.for).toHaveBeenCalledWith('update', { skipLocked: true })
   expect(tx.update).toHaveBeenCalledExactlyOnceWith(document)
   expect(mutation.set).toHaveBeenCalledWith(expect.objectContaining({ processingStatus: 'failed' }))
   expect(tx.delete.mock.calls).toEqual([[embedding], [pendingExecution]])
-  await expect(recoverInterruptedLocalDocuments('kb', 'doc')).resolves.toBe(0)
+  await expect(recoverInterruptedDocuments('kb', 'doc')).resolves.toBe(0)
 })
 
 it('waits for interrupted document cleanup to commit before other work blocks a mode switch', async () => {
