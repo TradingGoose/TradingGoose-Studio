@@ -163,7 +163,12 @@ export async function checkDocumentAttempt(attempt: DocumentAttempt) {
   if (!owner) throw new Error('Document processing attempt is no longer active')
 }
 
-async function failLockedDocument(tx: PendingExecutionTransaction, row: Marker, message: string) {
+// The caller holds the queue marker lock through this transaction's commit.
+export async function failLockedDocument(
+  tx: PendingExecutionTransaction,
+  row: Marker,
+  message: string
+) {
   const p = boundPayload(row)
   if (p) {
     const doc = await lockDocument(tx, p)
@@ -279,7 +284,10 @@ export async function recoverInterruptedDocumentsOnRead(
     if (await readServerJsonCache(key)) return 0
     const { acquireLock } = await import('@/lib/redis')
     // Retain the shared lock for the cooldown, including when the remote request fails.
-    if (!(await acquireLock(`${key}:lock`, 'poll', READ_RECOVERY_INTERVAL_SECONDS))) return 0
+    if (
+      !(await acquireLock(`${key}:lock`, 'poll', READ_RECOVERY_INTERVAL_SECONDS).catch(() => false))
+    )
+      return 0
     await writeServerJsonCache(key, true, READ_RECOVERY_INTERVAL_SECONDS)
     return recoverRemoteDocuments(knowledgeBaseId)
   })()

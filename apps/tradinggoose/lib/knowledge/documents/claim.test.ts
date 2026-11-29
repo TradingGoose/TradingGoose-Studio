@@ -6,6 +6,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { TriggerExecutionBusyError, upsertSystemSettings } from '@/lib/system-settings/service'
 import {
   failDocumentAttempt,
+  failLockedDocument,
   recoverInterruptedDocuments,
   recoverInterruptedDocumentsOnRead,
   reserveDocumentRetry,
@@ -74,6 +75,30 @@ it('exposes a remote-owner database read failure to the authorized caller', asyn
   await expect(recoverInterruptedDocumentsOnRead('database-read')).rejects.toThrow(
     'Document owner SELECT failed'
   )
+})
+
+it('returns saved state when optional Redis read coordination fails', async () => {
+  locked.mockRejectedValueOnce(new Error('Redis unavailable'))
+  await expect(recoverInterruptedDocumentsOnRead('redis-failure')).resolves.toBe(0)
+  expect(remoteRows).not.toHaveBeenCalled()
+  expect(remoteRecovery).not.toHaveBeenCalled()
+})
+
+it('atomically fails an expired queued document before reserving its retry', async () => {
+  selection.for.mockResolvedValueOnce([{ ...doc, processingStatus: 'pending' }])
+  await db.transaction(async (store) => {
+    await failLockedDocument(store, marker as Parameters<typeof failLockedDocument>[1], 'Expired')
+    expect(mutation.set).toHaveBeenCalledWith(
+      expect.objectContaining({ processingStatus: 'failed', processingError: 'Expired' })
+    )
+    expect(tx.delete.mock.calls).toEqual([[embedding], [pendingExecution]])
+    await expect(
+      reserveDocumentRetry(store, payload.knowledgeBaseId, payload.documentId)
+    ).resolves.toBe(true)
+  })
+  const reservation = dialect.sqlToQuery(mutation.where.mock.lastCall![0] as SQL)
+  expect(reservation.params).toContain('failed')
+  expect(reservation.sql).toContain('not exists')
 })
 
 it('batches synchronous remote recovery for Retry and mode changes', async () => {

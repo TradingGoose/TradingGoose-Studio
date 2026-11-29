@@ -433,16 +433,28 @@ export async function enqueuePendingExecution(
 
     if (limits.maxPendingAgeSeconds !== null) {
       const staleBefore = new Date(Date.now() - limits.maxPendingAgeSeconds * 1000)
-
-      await tx.delete(pendingExecution).where(
-        and(
-          eq(pendingExecution.billingScopeId, billingScopeId),
-          eq(pendingExecution.status, 'pending'),
-          // A continuation owns an existing paused execution, not an expiring new request.
-          ne(pendingExecution.source, 'human_in_the_loop'),
-          lte(pendingExecution.createdAt, staleBefore)
-        )
-      )
+      const expired = [
+        eq(pendingExecution.billingScopeId, billingScopeId),
+        eq(pendingExecution.status, 'pending'),
+        // A continuation owns an existing paused execution, not an expiring new request.
+        ne(pendingExecution.source, 'human_in_the_loop'),
+        lte(pendingExecution.createdAt, staleBefore),
+      ]
+      const expiredDocuments = await tx
+        .select()
+        .from(pendingExecution)
+        .where(and(...expired, eq(pendingExecution.executionType, 'document')))
+        .orderBy(pendingExecution.id)
+        .for('update')
+        .execute()
+      if (expiredDocuments.length) {
+        const { failLockedDocument } = await import('@/lib/knowledge/documents/claim')
+        for (const row of expiredDocuments)
+          await failLockedDocument(tx, row, 'Document processing expired before it started')
+      }
+      await tx
+        .delete(pendingExecution)
+        .where(and(...expired, ne(pendingExecution.executionType, 'document')))
     }
 
     const [existingRow] = await tx

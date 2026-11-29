@@ -15,6 +15,7 @@ const {
   idempotencyCreateMock,
   dispatchBackgroundExecutionMock,
   deleteWhereMock,
+  failLockedDocumentMock,
   getTriggerExecutionStateMock,
   resolveServerExecutionBillingContextMock,
   resolveServerExecutionBillingTierForScopeMock,
@@ -42,6 +43,7 @@ const {
   idempotencyCreateMock: vi.fn(),
   dispatchBackgroundExecutionMock: vi.fn(),
   deleteWhereMock: vi.fn(),
+  failLockedDocumentMock: vi.fn(),
   getTriggerExecutionStateMock: vi.fn(),
   resolveServerExecutionBillingContextMock: vi.fn(),
   resolveServerExecutionBillingTierForScopeMock: vi.fn(),
@@ -103,6 +105,11 @@ const deleteChain = {
 vi.mock('@/lib/knowledge/documents/local-heartbeat', () => ({
   armLocalDocument: vi.fn(async () => 'local-nonce'),
   disarmLocalDocument: vi.fn(),
+}))
+
+vi.mock('@/lib/knowledge/documents/claim', async (original) => ({
+  ...(await original<typeof import('@/lib/knowledge/documents/claim')>()),
+  failLockedDocument: failLockedDocumentMock,
 }))
 
 vi.mock('@tradinggoose/db', () => ({
@@ -309,6 +316,7 @@ beforeEach(() => {
   runsRetrieveMock.mockReset()
   runsCancelMock.mockReset().mockResolvedValue(undefined)
   finalizePendingExecutionFailureMock.mockReset()
+  failLockedDocumentMock.mockReset().mockResolvedValue(undefined)
   getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
   resolveServerExecutionBillingContextMock.mockResolvedValue(null)
   resolveServerExecutionBillingTierForScopeMock.mockResolvedValue(null)
@@ -1608,6 +1616,54 @@ describe('enqueuePendingExecution', () => {
         type: continuation ? 'fulfilled' : 'rejected',
       })
       expect(dispatchBackgroundExecutionMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([false, true])(
+    'finalizes aged documents inside queue admission (cleanup fails: %s)',
+    async (fails) => {
+      getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
+      resolveServerExecutionBillingContextMock.mockResolvedValueOnce({
+        scopeId: 'scope-1',
+        scopeType: 'user',
+        tier: { maxPendingAgeSeconds: 60, maxPendingCount: null },
+      })
+      const expired = createPendingRow({
+        executionType: 'document',
+        source: 'document_processing',
+        createdAt: new Date(Date.now() - 120_000),
+      })
+      txSelectRowsMock.mockResolvedValueOnce([expired])
+      const error = new Error('Expired document cleanup failed')
+      if (fails) failLockedDocumentMock.mockRejectedValueOnce(error)
+      const admission = enqueuePendingExecution({
+        executionType: 'workflow',
+        pendingExecutionId: 'new-request',
+        workflowId: 'workflow-1',
+        userId: 'user-1',
+        source: 'workflow_api',
+        payload: {},
+      })
+      if (fails) {
+        await expect(admission).rejects.toBe(error)
+        expect(txInsertValuesMock).not.toHaveBeenCalled()
+      } else {
+        await expect(admission).resolves.toMatchObject({ inserted: true })
+        expect(failLockedDocumentMock).toHaveBeenCalledBefore(txInsertValuesMock)
+        expect(deleteWhereMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            args: expect.arrayContaining([
+              { field: 'pendingExecution.executionType', value: 'document', operator: 'ne' },
+            ]),
+          })
+        )
+      }
+      expect(failLockedDocumentMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ execute: txExecuteMock }),
+        expired,
+        'Document processing expired before it started'
+      )
+      expect(txSelectChain.for).toHaveBeenCalledWith('update')
     }
   )
 
