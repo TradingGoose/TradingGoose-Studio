@@ -494,18 +494,12 @@ export async function executeTool(
           }
         }
 
-        const tokenRequestSignal = createToolRequestSignal(undefined, options?.signal)
-        let response: Response
-        try {
-          response = await fetch(new URL('/api/auth/oauth/token', baseUrl).toString(), {
-            method: 'POST',
-            headers: tokenHeaders,
-            body: JSON.stringify(tokenPayload),
-            signal: tokenRequestSignal.signal,
-          })
-        } finally {
-          tokenRequestSignal.cleanup()
-        }
+        const response = await fetch(new URL('/api/auth/oauth/token', baseUrl).toString(), {
+          method: 'POST',
+          headers: tokenHeaders,
+          body: JSON.stringify(tokenPayload),
+          signal: options?.signal,
+        })
 
         if (!response.ok) {
           const errorText = await response.text()
@@ -562,6 +556,7 @@ export async function executeTool(
 
     // Process file outputs if execution context is available
     finalResult = await processFileOutputs(finalResult, tool, executionContext)
+    throwIfToolRequestAborted(options?.signal, finalResult.output)
 
     // Add timing data to the result
     const endTime = new Date()
@@ -702,6 +697,8 @@ async function executeToolRequest(
 
   const requestParams = await formatRequestParams(tool, params)
 
+  let requestSignal: ReturnType<typeof createToolRequestSignal> | undefined
+  let timeout: number | undefined
   try {
     const baseUrl = getBaseUrl()
     const endpointUrl = requestParams.url
@@ -762,24 +759,14 @@ async function executeToolRequest(
       }
     }
 
-    const timeout = requestParams.timeout ?? (isInternalRoute ? 300000 : undefined)
-    const requestSignal = createToolRequestSignal(timeout, options?.signal)
-    let response: Response
-    try {
-      response = await fetch(fullUrl, {
-        method: requestParams.method,
-        headers,
-        body: requestParams.body,
-        signal: requestSignal.signal,
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError' && requestSignal.didTimeout()) {
-        throw new Error(`Request timed out after ${timeout}ms`)
-      }
-      throw error
-    } finally {
-      requestSignal.cleanup()
-    }
+    timeout = requestParams.timeout ?? (isInternalRoute ? 300000 : undefined)
+    requestSignal = createToolRequestSignal(timeout, options?.signal)
+    const response = await fetch(fullUrl, {
+      method: requestParams.method,
+      headers,
+      body: requestParams.body,
+      signal: requestSignal.signal,
+    })
 
     if (!response.ok) {
       if (response.status === 413) {
@@ -851,6 +838,7 @@ async function executeToolRequest(
         } as Response
 
         const data = await tool.transformResponse(mockResponse, params)
+        throwIfToolRequestAborted(requestSignal.signal, data.output)
         return data
       } catch (transformError) {
         logger.error(`[${requestId}] Transform response error for ${toolId}:`, {
@@ -862,12 +850,15 @@ async function executeToolRequest(
       }
     }
 
+    throwIfToolRequestAborted(requestSignal.signal, responseData?.output)
     return {
       success: true,
       output: responseData.output || responseData,
       error: undefined,
     }
   } catch (error: any) {
+    if (requestSignal?.didTimeout()) throw new Error(`Request timed out after ${timeout}ms`)
+    if (error?.name !== 'AbortError') throwIfToolRequestAborted(requestSignal?.signal)
     handleBodySizeLimitError(error, requestId, toolId)
 
     logger.error(`[${requestId}] Internal request error for ${toolId}:`, {
@@ -875,6 +866,8 @@ async function executeToolRequest(
     })
 
     throw error
+  } finally {
+    requestSignal?.cleanup()
   }
 }
 

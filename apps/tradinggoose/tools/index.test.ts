@@ -809,6 +809,94 @@ describe('executeTool Function', () => {
     expect(result.timing).toBeDefined()
   })
 
+  it.each([
+    ['application/json', 200, 'Stop'],
+    ['text/plain', 200, 'Stop'],
+    ['application/json', 503, 'Stop'],
+    ['text/plain', 200, 'timeout'],
+  ] as const)(
+    'keeps cancellation connected through the %s body (HTTP %i, %s)',
+    async (type, status, cause) => {
+      const source = new AbortController()
+      const remove = vi.spyOn(source.signal, 'removeEventListener')
+      let reading!: () => void
+      const bodyRead = new Promise<void>((resolve) => {
+        reading = resolve
+      })
+      vi.mocked(fetch).mockImplementationOnce(async (_url, options) => {
+        const signal = options!.signal!
+        const body = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              reading()
+              signal.addEventListener('abort', () => controller.error(signal.reason), {
+                once: true,
+              })
+            },
+          },
+          { highWaterMark: 0 }
+        )
+        return new Response(body, { status, headers: { 'content-type': type } })
+      })
+      const pending = executeTool(
+        'http_request',
+        { url: 'https://api.example.com/held', timeout: cause === 'timeout' ? 40 : 5000 },
+        false,
+        undefined,
+        { signal: source.signal }
+      )
+      await bodyRead
+      expect(remove).not.toHaveBeenCalled()
+      if (cause === 'Stop') source.abort(new Error('Stopped during body'))
+      await expect(pending).resolves.toMatchObject({
+        success: false,
+        error: cause === 'timeout' ? 'Request timed out after 40ms' : 'Aborted',
+      })
+      expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+    }
+  )
+
+  it('waits for an already running HTTP transformation and suppresses its late output', async () => {
+    const source = new AbortController()
+    const remove = vi.spyOn(source.signal, 'removeEventListener')
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const transform = vi
+      .spyOn(tools.http_request, 'transformResponse')
+      .mockImplementationOnce(async () => {
+        await held
+        return { success: true, output: { data: 'late', status: 200, headers: {} } }
+      })
+    const settled = vi.fn()
+    try {
+      const pending = executeTool(
+        'http_request',
+        { url: 'https://api.example.com/held', timeout: 5000 },
+        false,
+        undefined,
+        { signal: source.signal }
+      ).then((result) => {
+        settled(result)
+        return result
+      })
+      await vi.waitFor(() => expect(transform).toHaveBeenCalledOnce())
+      source.abort(new Error('Stopped during transform'))
+      await Promise.resolve()
+      expect(settled).not.toHaveBeenCalled()
+      expect(remove).not.toHaveBeenCalled()
+      release()
+      const result = await pending
+      expect(result).toMatchObject({ success: false, error: 'Aborted' })
+      expect(result.output).toEqual({})
+      expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
+    } finally {
+      release()
+      transform.mockRestore()
+    }
+  })
+
   it('should add timing information to results', async () => {
     const result = await executeTool('http_request', {
       url: 'https://api.example.com/data',
