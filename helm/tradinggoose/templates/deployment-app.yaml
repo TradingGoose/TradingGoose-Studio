@@ -25,6 +25,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.app.terminationGracePeriodSeconds }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -61,6 +62,10 @@ spec:
         - name: app
           image: {{ include "tradinggoose.image" (dict "context" . "image" .Values.app.image) }}
           imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 60"]
           ports:
             - name: http
               containerPort: {{ .Values.app.service.targetPort }}

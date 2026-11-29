@@ -734,3 +734,6 @@ kubectl logs job/<release>-migrations
 ### Copilot worker connectivity
 
 Local jobs call the long-running Studio listener on loopback. Trigger workers use the public Studio URL or a reachable `COPILOT_STUDIO_ORIGIN` configured on the worker. Run the same revision with shared Postgres, Redis, signing secrets, and business configuration. The Studio tool response sends a heartbeat every 25 seconds. Preserve streaming through NGINX and ALB. The GCE example attaches a 660-second BackendConfig to the app Service's `http` port to cover the 600-second worker budget and cancellation drainage.
+
+
+Studio app pods withdraw their endpoint for 60 seconds before SIGTERM closes HTTP admission, including loopback tool calls. The 750-second termination grace leaves 660 seconds for admitted effects and 30 seconds for cleanup. The GCE app backend and AWS app target both use 660-second connection draining. All three Compose recipes give Studio 750 seconds after SIGTERM. Next.js tracks the admitted operation through response disconnect and owned cleanup. If the host exits before the effect drains, its native target remains pending. Stop stays retryable and a successor must wait for verified drainage.

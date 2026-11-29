@@ -14,6 +14,7 @@ global:
 
 # Main TradingGoose application configuration
 app:
+  terminationGracePeriodSeconds: 750
   # Enable/disable the main application
   enabled: true
   
@@ -92,6 +93,7 @@ app:
   
   # Service configuration
   service:
+    annotations: {}
     type: ClusterIP
     port: 3000
     targetPort: 3000

@@ -64,4 +64,6 @@ metadata:
     {{- include "tradinggoose.app.labels" . | nindent 4 }}
 spec:
   timeoutSec: 660
+  connectionDraining:
+    drainingTimeoutSec: 660
 {{- end }}

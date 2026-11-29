@@ -8,6 +8,9 @@ global:
 
 # Main application
 app:
+  service:
+    annotations:
+      alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=660
   enabled: true
   replicaCount: 2
   
