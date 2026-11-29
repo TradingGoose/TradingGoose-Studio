@@ -42,6 +42,7 @@ export interface CopilotJobState {
   runId: string
   triggerRunId?: string
   admissionGeneration?: number
+  studioGeneration?: number | null
   status?: 'success' | 'suspended' | 'failed' | 'aborted'
   readbackRequestId?: string
   workflowObservation?: WorkflowObservation
@@ -98,6 +99,15 @@ export async function readCopilotThreadOwnership(scope: Scope, threadId: string)
   return (await getNativeWorkflowsStore()).getRunOwnership({
     runId: copilotThreadOwnerId(scope, threadId),
   })
+}
+
+export async function activeCopilotRunId(
+  job: CopilotJobState | undefined,
+  owner: Awaited<ReturnType<typeof readCopilotThreadOwnership>>
+) {
+  if (job?.studioGeneration != null) return job.runId
+  if (owner?.live) return owner.ownerId
+  if (job && (await isCopilotJobActive(job))) return job.runId
 }
 
 export function maintainCopilotThreadLease(
@@ -166,25 +176,50 @@ export async function claimCopilotThread(
   threadId: string,
   runId: string,
   jobId?: string,
-  expectedGeneration?: number
+  expectedGeneration?: number,
+  drainedStudioGeneration?: number
 ) {
+  // An expired lease cannot attest that its Studio tool finished.
+  const assertStudioDrained = (job: CopilotJobState | undefined) => {
+    if (
+      (job?.studioGeneration ?? undefined) !== drainedStudioGeneration ||
+      (drainedStudioGeneration !== undefined && (job?.id !== jobId || job?.runId !== runId))
+    )
+      throw new NativeTargetError('A Studio operation is still draining', 409)
+  }
   const [workflows, memory] = await Promise.all([getNativeWorkflowsStore(), getNativeMemoryStore()])
-  const leaseDeadline = performance.now() + THREAD_LEASE_MS
-  const claim = await workflows.claimRunOwnership({
+  const nativeClaim = {
     runId: copilotThreadOwnerId(scope, threadId),
     ownerId: runId,
     leaseMs: THREAD_LEASE_MS,
-    ...(expectedGeneration === undefined ? {} : { force: true, expectedGeneration }),
-  })
-  if (!claim.acquired)
-    throw new NativeTargetError(
-      'This conversation is still running. Stop it or wait for it to finish.',
-      409
-    )
+  }
+  let generationToClaim = expectedGeneration
+  let leaseDeadline
+  let claim
+  while (true) {
+    assertStudioDrained(await readCopilotJob(scope, threadId))
+    leaseDeadline = performance.now() + THREAD_LEASE_MS
+    claim = await workflows.claimRunOwnership({
+      ...nativeClaim,
+      ...(generationToClaim === undefined
+        ? {}
+        : { force: true, expectedGeneration: generationToClaim }),
+    })
+    if (claim.acquired) break
+    if (drainedStudioGeneration === undefined)
+      throw new NativeTargetError(
+        'This conversation is still running. Stop it or wait for it to finish.',
+        409
+      )
+    // A rejected claimant may have consumed the original generation. Wait for an ordinary claim.
+    generationToClaim = undefined
+    if (claim.record?.live) await delay(100)
+  }
   const { generation, ownerId } = claim.record
   const fence = { runId: claim.record.runId, generation, ownerId }
   try {
     const job = await readCopilotJob(scope, threadId)
+    assertStudioDrained(job)
     if (jobId ? job?.id !== jobId : job && (await isCopilotJobActive(job)))
       throw new NativeTargetError('This conversation has another active response', 409)
     // Advance the thread's native memory fence before admitting its next writer.
@@ -227,7 +262,8 @@ export async function saveCopilotJob(
   scope: Scope,
   threadId: string,
   jobId: string,
-  update: Partial<CopilotJobState>
+  update: Partial<CopilotJobState>,
+  expectedStudioGeneration?: number
 ) {
   const store = await getNativeMemoryStore()
   const thread = await store.getThreadById({
@@ -235,7 +271,12 @@ export async function saveCopilotJob(
     resourceId: nativeConversationIdentity(scope).resourceId,
   })
   const job = thread?.metadata?.copilotJob as CopilotJobState | undefined
-  if (!job || job.id !== jobId) throw new NativeTargetError('This Copilot turn has changed', 409)
+  if (
+    !job ||
+    job.id !== jobId ||
+    (expectedStudioGeneration !== undefined && job.studioGeneration !== expectedStudioGeneration)
+  )
+    throw new NativeTargetError('This Copilot turn has changed', 409)
   await store.updateThread({
     id: threadId,
     metadata: { ...thread!.metadata, copilotJob: { ...job, ...update } },
@@ -260,7 +301,10 @@ export async function waitForCopilotRunRelease(
 ) {
   while (true) {
     const owner = await readCopilotThreadOwnership(scope, threadId)
-    if (!owner?.live || owner.ownerId !== runId) break
+    if (!owner?.live || owner.ownerId !== runId) {
+      const job = await readCopilotJob(scope, threadId)
+      if (job?.runId !== runId || job.studioGeneration == null) break
+    }
     signal.throwIfAborted()
     await delay(500, undefined, { signal })
   }

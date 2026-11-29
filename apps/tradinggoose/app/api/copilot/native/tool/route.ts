@@ -1,3 +1,4 @@
+import { after } from 'next/server'
 import { verifyCopilotWorkerToken } from '@/lib/auth/internal-token'
 import { copilotFailure } from '@/lib/copilot/agent/errors'
 import {
@@ -51,7 +52,7 @@ export async function POST(request: Request) {
           }, 25_000)
           const clear = () => clearInterval(timer)
           signal.addEventListener('abort', clear, { once: true })
-          void handleCopilotWorkerOperation(authenticated, 'tool', input, signal)
+          const operation = handleCopilotWorkerOperation(authenticated, 'tool', input, signal)
             .then((frame) => {
               if (!signal.aborted) controller.enqueue(encodeSSE(frame))
             })
@@ -69,6 +70,7 @@ export async function POST(request: Request) {
               signal.removeEventListener('abort', clear)
               if (!connection.signal.aborted) controller.close()
             })
+          after(() => operation)
         },
         cancel(reason) {
           connection.abort(reason)

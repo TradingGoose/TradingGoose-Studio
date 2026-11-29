@@ -3,7 +3,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { generateCopilotWorkerToken, generateInternalToken } from '@/lib/auth/internal-token'
 import { POST } from './route'
 
-const handler = vi.hoisted(() => vi.fn())
+const { handler, after } = vi.hoisted(() => ({ handler: vi.fn(), after: vi.fn() }))
+vi.mock('next/server', async (original) => ({
+  ...(await original<typeof import('next/server')>()),
+  after,
+}))
 vi.mock('@/lib/copilot/agent/worker-server', () => ({ handleCopilotWorkerOperation: handler }))
 const identity = {
   actorUserId: 'actor',
@@ -13,9 +17,18 @@ const identity = {
   runId: 'run',
 }
 const fence = { runId: 'thread-owner', ownerId: identity.runId, generation: 1 }
+const target = {
+  threadId: identity.threadId,
+  runId: identity.runId,
+  resourceId: 'resource',
+  toolName: 'list_workflows',
+  toolCallId: 'selected-call',
+}
+const input = { stage: 'studio', fence, target }
 
 beforeEach(() => {
   vi.stubEnv('INTERNAL_API_SECRET', 'test-internal-signing-secret-123456')
+  after.mockClear()
   handler.mockReset().mockResolvedValue(undefined)
 })
 afterEach(() => vi.unstubAllEnvs())
@@ -91,14 +104,6 @@ it('uses the signed model for completion accounting without requiring a current 
 })
 
 it('binds the operation, generation, and target to the signed request', async () => {
-  const target = {
-    threadId: identity.threadId,
-    runId: identity.runId,
-    resourceId: 'resource',
-    toolName: 'list_workflows',
-    toolCallId: 'selected-call',
-  }
-  const input = { stage: 'studio', fence, target }
   const token = await generateCopilotWorkerToken(identity, envelope({ operation: 'tool', input }))
   for (const fields of [
     { operation: 'cancel', input: {} },
@@ -110,4 +115,28 @@ it('binds the operation, generation, and target to the signed request', async ()
   const signed = await generateCopilotWorkerToken(identity, envelope(forged))
   expect((await request(signed, forged)).status).toBe(422)
   expect(handler).not.toHaveBeenCalled()
+})
+
+it('registers the actual held operation for shutdown after its SSE observer disconnects', async () => {
+  let finish!: () => void
+  handler.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      finish = resolve
+    })
+  )
+  const body = { operation: 'tool', input }
+  const response = await request(await generateCopilotWorkerToken(identity, envelope(body)), body)
+  const reader = response.body!.getReader()
+  await reader.read()
+  await reader.cancel()
+  expect(handler.mock.calls[0][3].aborted).toBe(true)
+  expect(after).toHaveBeenCalledOnce()
+  const settled = vi.fn()
+  const drain = after.mock.calls[0][0]().then(settled)
+  await Promise.resolve()
+  expect(settled).not.toHaveBeenCalled()
+  finish()
+  await drain
+  expect(settled).toHaveBeenCalledOnce()
+  expect(handler).toHaveBeenCalledOnce()
 })

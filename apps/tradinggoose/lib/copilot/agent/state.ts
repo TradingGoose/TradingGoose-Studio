@@ -3,6 +3,7 @@ import { NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeConversationIdentity } from '@/lib/copilot/native/identity'
 import { deleteNativeThread, getCopilotAgent } from '@/lib/mastra/runtime'
 import {
+  activeCopilotRunId,
   claimCopilotThread,
   deleteCopilotRunSnapshot,
   hasPendingWorkflowReadback,
@@ -14,9 +15,9 @@ import { cancelCopilotRun, readCopilotCancellation } from './receipts'
 
 export async function readCopilotThreadRun(scope: Scope, threadId: string) {
   const owner = await readCopilotThreadOwnership(scope, threadId)
-  if (owner?.live) return owner.ownerId
   const job = await readCopilotJob(scope, threadId)
-  if (job && (await isCopilotJobActive(job))) return job.runId
+  const activeRunId = await activeCopilotRunId(job, owner)
+  if (activeRunId) return activeRunId
   const { runs } = await (await getCopilotAgent()).listSuspendedRuns({
     threadId,
     resourceId: nativeConversationIdentity(scope).resourceId,

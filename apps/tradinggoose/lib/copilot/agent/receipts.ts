@@ -5,7 +5,7 @@ import { and, eq, sql } from 'drizzle-orm'
 import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
-import { type CopilotRun, copilotThreadOwnerId } from './ownership'
+import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
 
 // Durable admission, cancellation and effect receipts prevent replay after interruption.
 const receiptId = (kind: string, key: unknown) =>
@@ -159,10 +159,14 @@ export async function cancelCopilotRunAfterWorkflows(
         .from(verification)
         .where(and(eq(verification.identifier, runOwner(run)), eq(verification.value, run.runId)))
       const ids = new Set(receipts.map(({ id }) => id).filter((id) => !checked.has(id)))
-      if (!ids.size) await cancelCopilotRun(run, tx, draining ? 'draining' : 'true')
+      if (!ids.size) {
+        const job = await readCopilotJob(run.scope, run.threadId)
+        const studioActive = job?.runId === run.runId && job.studioGeneration != null
+        await cancelCopilotRun(run, tx, draining || studioActive ? 'draining' : 'true')
+      }
       return ids
     })
-    if (!remaining.size) return
+    if (!remaining.size) return checked.size > 0
     if (await signalWorkflows((callId) => remaining.has(effectReceiptId(run, callId, 'browser'))))
       draining = true
     for (const id of remaining) checked.add(id)

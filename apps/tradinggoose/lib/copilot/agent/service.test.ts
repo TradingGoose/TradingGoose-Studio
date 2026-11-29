@@ -39,8 +39,19 @@ import { POST as handleStudioRequest } from '@/app/api/copilot/native/route'
 import { POST as handleWorkerRequest } from '@/app/api/copilot/native/tool/route'
 import { createCopilotAgent } from './agent'
 import { readCopilotRun } from './context'
-import { claimCopilotThread, readCopilotThreadOwnership, THREAD_LEASE_MS } from './ownership'
-import { cancelCopilotRun, claimCopilotWorkflowAdmission, isCopilotRunCancelled } from './receipts'
+import {
+  claimCopilotThread,
+  readCopilotJob,
+  readCopilotThreadOwnership,
+  saveCopilotJob,
+  THREAD_LEASE_MS,
+} from './ownership'
+import {
+  cancelCopilotRun,
+  claimCopilotWorkflowAdmission,
+  isCopilotRunCancelled,
+  readCopilotCancellation,
+} from './receipts'
 import { executeCopilotCommand, finalizeCopilotJob } from './service'
 import { readCopilotThreadRun } from './state'
 import { executeCopilotJob } from './worker'
@@ -58,6 +69,7 @@ const m = vi.hoisted(() => ({
   session: vi.fn(),
   access: vi.fn(),
   fetch: vi.fn(),
+  after: vi.fn((operation: () => Promise<void>) => operation()),
   admit: vi.fn(),
   accept: vi.fn(),
   route: vi.fn(),
@@ -125,6 +137,12 @@ vi.mock('@/lib/copilot/settings.server', () => ({
   resolveCopilotModel: m.resolve,
 }))
 vi.mock('@/lib/auth', () => ({ getSession: m.session, auth: { api: { getSession: vi.fn() } } }))
+vi.mock('next/server', async (original) => ({
+  ...(await original<typeof import('next/server')>()),
+  after: (callback: () => Promise<void>) => {
+    void m.after(callback)
+  },
+}))
 vi.mock('@/lib/copilot/process-contents', () => ({ processContextsServer: m.contexts }))
 vi.mock('@/lib/permissions/utils', () => ({
   checkWorkspaceAccess: (...args: unknown[]) => m.access(...args),
@@ -1004,6 +1022,23 @@ describe('Copilot background execution and native history', () => {
         .spyOn(await import('@/lib/copilot/native/target'), 'resolveNativePendingTarget')
         .mockResolvedValue({ target, originalArgs: args, stage: 'result' })
       const workflows = (await m.storage.getStore('workflows'))!
+      const contenderEntered = deferred()
+      const letContenderClaim = deferred()
+      let contender: Promise<unknown> | undefined
+      let markedGeneration: number | undefined
+      if (phase === 'periodic') {
+        vi.mocked(workflows.claimRunOwnership).mockRestore()
+        const nativeClaim = workflows.claimRunOwnership.bind(workflows)
+        vi.spyOn(workflows, 'claimRunOwnership').mockImplementation(async (claim) => {
+          if (claim.ownerId === 'competing-run') {
+            contenderEntered.resolve()
+            await letContenderClaim.promise
+          }
+          return nativeClaim(claim)
+        })
+        contender = claimCopilotThread(scope, threadId, 'competing-run').catch((error) => error)
+        await contenderEntered.promise
+      }
       const renew = workflows.renewRunOwnership.bind(workflows)
       const renewal = deferred()
       const receipt = deferred()
@@ -1051,6 +1086,7 @@ describe('Copilot background execution and native history', () => {
       try {
         if (phase === 'periodic') {
           await entered.promise
+          markedGeneration = (await readCopilotJob(scope, threadId))!.studioGeneration!
           receiptCheck = vi
             .spyOn(await import('./receipts'), 'assertCopilotRunActive')
             .mockReturnValue(receipt.promise)
@@ -1058,19 +1094,37 @@ describe('Copilot background execution and native history', () => {
         await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS - 1)
         expect(settled).toBe(false)
         await vi.advanceTimersByTimeAsync(2)
-        if (phase === 'periodic') expect(toolSignal?.aborted).toBe(true)
-        else expect(settled).toBe(true)
+        if (phase === 'periodic') {
+          expect(toolSignal?.aborted).toBe(true)
+          letContenderClaim.resolve()
+          expect(await contender).toMatchObject({ status: 409 })
+          expect((await readCopilotThreadOwnership(scope, threadId))!.generation).toBeGreaterThan(
+            markedGeneration!
+          )
+          expect((await readCopilotJob(scope, threadId))!.studioGeneration).toBe(markedGeneration)
+          await expect(
+            claimCopilotThread(scope, threadId, runId, 'different-job', undefined, markedGeneration)
+          ).rejects.toMatchObject({ status: 409 })
+        } else expect(settled).toBe(true)
         expect(mutated).toBe(false)
         await vi.advanceTimersByTimeAsync(1000)
         expect(mutated).toBe(false)
         expect(settled).toBe(true)
         expect(failure).toMatchObject({ status: 409 })
+        if (phase === 'periodic') {
+          expect((await readCopilotJob(scope, threadId))!.studioGeneration).toBeNull()
+          await expect(
+            claimCopilotThread(scope, threadId, runId, runId, undefined, markedGeneration)
+          ).rejects.toMatchObject({ status: 409 })
+        }
         renewal.resolve()
         receipt.resolve()
         await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS + 1000)
         expect(m.route).toHaveBeenCalledTimes(phase === 'initial' ? 0 : 1)
         expect(mutated).toBe(false)
       } finally {
+        letContenderClaim.resolve()
+        await contender
         renewal.resolve()
         receipt.resolve()
         await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS + 1000)
@@ -1199,6 +1253,167 @@ describe('Copilot background execution and native history', () => {
     } finally {
       finish.resolve()
       await restored.return(undefined)
+    }
+  })
+
+  it('keeps a marker-backed run visible to reconnect and Stop until Studio drains', async () => {
+    const threadId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const job = { id: runId, runId, studioGeneration: 3 }
+    await m.memory.createThread({
+      threadId,
+      ...nativeConversationIdentity(scope),
+      metadata: { copilotJob: job },
+    })
+    const polling = vi.spyOn(await import('./ownership'), 'readCopilotThreadOwnership')
+    const release = vi.spyOn(await import('./ownership'), 'waitForCopilotRunRelease')
+    const disconnected = new AbortController()
+    const response = await executeCopilotCommand(
+      { command: 'thread.observe', workspaceId: scope.workspaceId, threadId },
+      scope.actorUserId,
+      disconnected.signal
+    )
+    const observer = readEvents(response.body!)
+    try {
+      const first = (await observer.next()).value
+      expect(first).toMatchObject({ type: 'thread.history', activeRunId: runId })
+      expect(first).not.toHaveProperty('interruptedRunId')
+      const terminal = observer.next()
+      await vi.waitFor(() => expect(polling.mock.calls.length).toBeGreaterThan(1), {
+        timeout: 3 * COPILOT_CANCELLATION_POLL_INTERVAL,
+      })
+      expect(release).not.toHaveBeenCalled()
+      const stopped = vi.fn()
+      const stopping = command({ command: 'cancel', threadId, runId }).then(({ result }) =>
+        stopped(result)
+      )
+      await vi.waitFor(async () => expect(await isCopilotRunCancelled(runId)).toBe(true))
+      expect(stopped).not.toHaveBeenCalled()
+      expect((await readCopilotJob(scope, threadId))?.status).toBeUndefined()
+      await saveCopilotJob(scope, threadId, job.id, { studioGeneration: null })
+      await stopping
+      expect(stopped).toHaveBeenCalledWith({ status: 'cancel_requested', runId })
+      expect((await terminal).value).toMatchObject({
+        type: 'thread.status',
+        status: 'aborted',
+        runId,
+      })
+    } finally {
+      disconnected.abort()
+      await observer.return(undefined)
+      release.mockRestore()
+      polling.mockRestore()
+    }
+  })
+
+  it('holds Stop and successor work through Studio lease loss, observer disconnect and effect cleanup', async () => {
+    m.startJobs = false
+    setModel({ tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } })
+    const entered = deferred()
+    const effect = deferred()
+    const cleaning = deferred()
+    const cleanup = deferred()
+    m.route.mockImplementationOnce(async () => {
+      entered.resolve()
+      try {
+        await effect.promise
+        return {
+          success: true,
+          entityKind: 'workflow',
+          entityId: 'workflow',
+          entityName: 'Changed',
+          workspaceId: scope.workspaceId,
+        }
+      } finally {
+        cleaning.resolve()
+        await cleanup.promise
+      }
+    })
+    const disconnect = deferred()
+    const disconnected = deferred()
+    const nativeFetch = globalThis.fetch
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const response = await nativeFetch(input, init)
+      if (response.body && response.headers.get('content-type')?.includes('text/event-stream')) {
+        const reader = response.body.getReader()
+        await reader.read()
+        await disconnect.promise
+        await reader.cancel()
+        reader.releaseLock()
+        disconnected.resolve()
+      }
+      return response
+    })
+    const workflows = (await m.storage.getStore('workflows'))!
+    const renew = vi.spyOn(workflows, 'renewRunOwnership')
+    const ownerReads = vi.spyOn(workflows, 'getRunOwnership')
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setInterval', 'clearInterval'] })
+    let running: Promise<void> | undefined
+    let stopping: ReturnType<typeof command> | undefined
+    try {
+      const { result: accepted } = await message({ accessLevel: 'full' })
+      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const { threadId, runId } = accepted
+      running = executeJob(runId)
+      await entered.promise
+      const owner = (await readCopilotThreadOwnership(scope, threadId))!
+      const afterFinished = vi.fn()
+      expect(m.after).toHaveBeenCalledOnce()
+      const registered = m.after.mock.results[0].value!.then(afterFinished)
+      const leaseError = new Error('Lost Studio lease renewal')
+      renew.mockRejectedValueOnce(leaseError)
+      await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS / 2)
+      expect(m.route.mock.calls[0][2].signal.reason).toBe(leaseError)
+      restart()
+      const stopFinished = vi.fn()
+      stopping = command({ command: 'cancel', threadId, runId }).finally(stopFinished)
+      await vi.waitFor(async () => expect(await readCopilotCancellation(runId)).toBe('draining'))
+      expect(await readCopilotThreadOwnership(scope, threadId)).toMatchObject({ live: true })
+      await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS)
+      expect(await readCopilotThreadOwnership(scope, threadId)).toMatchObject({ live: false })
+      // Let Stop inspect the expired lease while the tool still owns the open response.
+      ownerReads.mockClear()
+      await vi.waitFor(() => expect(ownerReads).toHaveBeenCalled(), {
+        timeout: 3 * COPILOT_CANCELLATION_POLL_INTERVAL,
+      })
+      disconnect.resolve()
+      await disconnected.promise
+      expect((await message({ threadId })).response.status).toBe(409)
+      expect(stopFinished).not.toHaveBeenCalled()
+      expect(afterFinished).not.toHaveBeenCalled()
+      effect.resolve()
+      await cleaning.promise
+      const held = await readCopilotJob(scope, threadId)
+      expect(held).toMatchObject({ id: runId, studioGeneration: owner.generation })
+      expect(held?.status).toBeUndefined()
+      expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
+      expect((await message({ threadId })).response.status).toBe(409)
+      expect(await readCopilotCancellation(runId)).toBe('draining')
+      expect(stopFinished).not.toHaveBeenCalled()
+      expect(afterFinished).not.toHaveBeenCalled()
+      cleanup.resolve()
+      await Promise.all([registered, running, stopping])
+      expect((await stopping).result).toEqual({ status: 'cancel_requested', runId })
+      expect(await readCopilotCancellation(runId)).toBe('settled')
+      expect(await readCopilotJob(scope, threadId)).toMatchObject({
+        status: 'aborted',
+        studioGeneration: null,
+      })
+      expect(await workflows.getWorkflowRunById({ runId })).toBeNull()
+      expect(m.route).toHaveBeenCalledOnce()
+      expect(m.contacts).toHaveLength(1)
+      m.startJobs = true
+      setModel({ text: 'Ready after Stop' })
+      expect((await message({ threadId })).result).toMatchObject({ text: 'Ready after Stop' })
+    } finally {
+      disconnect.resolve()
+      effect.resolve()
+      cleanup.resolve()
+      await Promise.all([running, stopping])
+      ownerReads.mockRestore()
+      renew.mockRestore()
+      transport.mockRestore()
+      vi.useRealTimers()
     }
   })
 
@@ -1939,77 +2154,88 @@ describe('Copilot background execution and native history', () => {
     expect(await pending(initial.threadId)).toEqual([])
   })
 
-  it('cancels the attested queue task while Studio drains a resumed workflow readback', async () => {
-    const workflowId = workflowCall.args.entityId
-    const workspaceId = 'business-workspace'
-    const toolContext = { contextEntityKind: 'workflow', contextEntityId: workflowId, workspaceId }
-    setModel(workflowCall)
-    const { threadId, runId, pending } = suspended(
-      (await message({ accessLevel: 'full', toolContext })).result
-    )
-    const { target } = pending[0]
-    const executionId = nativeToolCallId(target)
-    await db.transaction((tx) =>
-      claimCopilotWorkflowAdmission({ scope, threadId, runId }, target.toolCallId, tx)
-    )
-    const entered = deferred()
-    const finish = deferred()
-    const child = deferred()
-    m.executionLog.mockImplementationOnce(async () => {
-      entered.resolve()
-      await finish.promise
-      return {
-        executionId,
-        level: 'error',
-        startedAt: new Date(),
-        endedAt: new Date(),
-        totalDurationMs: 1,
-        executionData: { errorMessage: 'Workflow execution was cancelled' },
+  it.each([false, true])(
+    'cancels the attested queue task while Studio drains a resumed readback (released lease: %s)',
+    async (releaseLease) => {
+      const workflowId = workflowCall.args.entityId
+      const workspaceId = 'business-workspace'
+      const toolContext = {
+        contextEntityKind: 'workflow',
+        contextEntityId: workflowId,
+        workspaceId,
       }
-    })
-    m.cancelWorkflow.mockResolvedValue({ status: 'finished', pendingExecutionId: executionId })
-    m.drainWorkflow.mockImplementationOnce(() => child.promise)
-    const workflows = (await m.storage.getStore('workflows'))!
-    const reading = command({ command: 'tool.execute', action: 'readback', target })
-    await entered.promise
-    const owner = await readCopilotThreadOwnership(scope, threadId)
-    const settled = vi.fn()
-    const stopping = command({ command: 'cancel', threadId, runId }).finally(settled)
-    try {
-      await vi.waitFor(async () => {
-        expect(await isCopilotRunCancelled(runId)).toBe(true)
-        expect(m.cancelWorkflow).toHaveBeenCalledExactlyOnceWith({
-          pendingExecutionId: executionId,
-          userId: scope.actorUserId,
-          workflowId,
-          workspaceId,
+      setModel(workflowCall)
+      const { threadId, runId, pending } = suspended(
+        (await message({ accessLevel: 'full', toolContext })).result
+      )
+      const { target } = pending[0]
+      const executionId = nativeToolCallId(target)
+      await db.transaction((tx) =>
+        claimCopilotWorkflowAdmission({ scope, threadId, runId }, target.toolCallId, tx)
+      )
+      const entered = deferred()
+      const finish = deferred()
+      const child = deferred()
+      m.executionLog.mockImplementationOnce(async () => {
+        entered.resolve()
+        await finish.promise
+        return {
+          executionId,
+          level: 'error',
+          startedAt: new Date(),
+          endedAt: new Date(),
+          totalDurationMs: 1,
+          executionData: { errorMessage: 'Workflow execution was cancelled' },
+        }
+      })
+      m.cancelWorkflow.mockResolvedValue({ status: 'finished', pendingExecutionId: executionId })
+      m.drainWorkflow.mockImplementationOnce(() => child.promise)
+      const workflows = (await m.storage.getStore('workflows'))!
+      const reading = command({ command: 'tool.execute', action: 'readback', target })
+      await entered.promise
+      const owner = await readCopilotThreadOwnership(scope, threadId)
+      if (releaseLease) {
+        const { runId, ownerId, generation } = owner!
+        expect(await workflows.releaseRunOwnership({ runId, ownerId, generation })).toBe(true)
+      }
+      const settled = vi.fn()
+      const stopping = command({ command: 'cancel', threadId, runId }).finally(settled)
+      try {
+        await vi.waitFor(async () => {
+          expect(await isCopilotRunCancelled(runId)).toBe(true)
+          expect(m.cancelWorkflow).toHaveBeenCalledExactlyOnceWith({
+            pendingExecutionId: executionId,
+            userId: scope.actorUserId,
+            workflowId,
+            workspaceId,
+          })
         })
-      })
-      expect((await message({ threadId })).result.status).toBe('refused')
-      expect(await readCopilotThreadOwnership(scope, threadId)).toMatchObject({
-        ownerId: runId,
-        generation: owner!.generation,
-        live: true,
-      })
-      expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
-      expect(settled).not.toHaveBeenCalled()
-      finish.resolve()
-      expect((await reading).result.status).toBe('aborted')
+        expect((await message({ threadId })).result.status).toBe('refused')
+        expect(await readCopilotThreadOwnership(scope, threadId)).toMatchObject({
+          ownerId: runId,
+          generation: owner!.generation,
+          live: !releaseLease,
+        })
+        expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
+        expect(settled).not.toHaveBeenCalled()
+        finish.resolve()
+        expect((await reading).result.status).toBe('aborted')
+        expect(m.contacts).toHaveLength(1)
+        expect((await message({ threadId })).result.status).toBe('refused')
+        expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
+        expect(settled).not.toHaveBeenCalled()
+      } finally {
+        finish.resolve()
+        child.resolve()
+        await Promise.all([reading, stopping])
+      }
+      expect((await stopping).result).toEqual({ status: 'cancel_requested', runId })
+      expect(await workflows.getWorkflowRunById({ runId })).toBeNull()
+      expect(await readCopilotThreadRun(scope, threadId)).toBeUndefined()
+      expect(m.cancelWorkflow).toHaveBeenCalledOnce()
       expect(m.contacts).toHaveLength(1)
-      expect((await message({ threadId })).result.status).toBe('refused')
-      expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
-      expect(settled).not.toHaveBeenCalled()
-    } finally {
-      finish.resolve()
-      child.resolve()
-      await Promise.all([reading, stopping])
     }
-    expect((await stopping).result).toEqual({ status: 'cancel_requested', runId })
-    expect(await workflows.getWorkflowRunById({ runId })).toBeNull()
-    expect(await readCopilotThreadRun(scope, threadId)).toBeUndefined()
-    expect(m.cancelWorkflow).toHaveBeenCalledOnce()
-    expect(m.contacts).toHaveLength(1)
-  })
+  )
 
   it.each(['cancelling', 'finished'])(
     'waits for an admitted workflow and child to retire after a %s queue response',
@@ -2108,6 +2334,58 @@ describe('Copilot background execution and native history', () => {
       expect(m.contacts).toHaveLength(2)
     }
   )
+
+  it('retries Stop after a completed workflow and a later Studio tool drains', async () => {
+    setModel(
+      workflowCall,
+      {
+        tool: 'list_workflows',
+        toolCallId: 'later-list',
+        args: { workspaceId: scope.workspaceId },
+      },
+      { text: 'Ready again' }
+    )
+    const { threadId, runId, pending } = suspended((await message({ accessLevel: 'full' })).result)
+    const { target } = pending[0]
+    await db.transaction((tx) =>
+      claimCopilotWorkflowAdmission({ scope, threadId, runId }, target.toolCallId, tx)
+    )
+    m.executionLog.mockResolvedValueOnce({
+      executionId: nativeToolCallId(target),
+      level: 'info',
+      startedAt: new Date(),
+      endedAt: new Date(),
+      totalDurationMs: 1,
+      executionData: { finalOutput: { done: true } },
+    })
+    const effect = deferred()
+    m.route.mockImplementationOnce(async () => {
+      await effect.promise
+      return { entityKind: 'workflow', entities: [], count: 0 }
+    })
+    const reading = command({ command: 'tool.execute', action: 'readback', target })
+    const stop = { command: 'cancel', threadId, runId }
+    const deadline = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    try {
+      await vi.waitFor(() => expect(m.route).toHaveBeenCalledOnce())
+      timeout.mockReturnValueOnce(deadline.signal)
+      const stopping = command(stop)
+      await vi.waitFor(async () => expect(await readCopilotCancellation(runId)).toBe('draining'))
+      deadline.abort(new DOMException('Timed out', 'TimeoutError'))
+      expect((await stopping).response.status).toBe(503)
+      expect((await message({ threadId })).result.status).toBe('refused')
+    } finally {
+      timeout.mockRestore()
+      effect.resolve()
+      await reading
+    }
+    restart()
+    expect((await command(stop)).result).toEqual({ status: 'cancel_requested', runId })
+    expect(await readCopilotCancellation(runId)).toBe('settled')
+    expect(m.cancelWorkflow).not.toHaveBeenCalled()
+    expect((await message({ threadId })).result).toMatchObject({ text: 'Ready again' })
+  })
 
   it('retries native Stop for a never-admitted workflow after restart without replay', async () => {
     setModel(workflowCall)

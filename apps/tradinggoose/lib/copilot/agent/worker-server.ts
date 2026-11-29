@@ -1,3 +1,4 @@
+import { RunFenceConflictError } from '@mastra/core/storage'
 import { z } from 'zod'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import { validateNativeBrowserAssertion } from '@/lib/copilot/native/browser-assertion'
@@ -333,7 +334,7 @@ async function ownStudioTool(
   requestSignal?: AbortSignal
 ) {
   const scope = scopeOf(identity)
-  const owner = await claimCopilotThread(
+  let owner = await claimCopilotThread(
     scope,
     identity.threadId,
     identity.runId,
@@ -341,13 +342,48 @@ async function ownStudioTool(
     input.fence.generation
   )
   const { signal, close } = watchCopilotCancellation(identity.runId, owner.signal, requestSignal)
-  let handback = false
+  const generation = owner.fence.generation
+  const clearMarker = () =>
+    owner.run(() =>
+      saveCopilotJob(
+        scope,
+        identity.threadId,
+        identity.jobId,
+        { studioGeneration: null },
+        generation
+      )
+    )
+  const retireMarker = async () => {
+    try {
+      owner.signal.throwIfAborted()
+      await clearMarker()
+    } catch (error) {
+      if (!owner.signal.aborted && !(error instanceof RunFenceConflictError)) throw error
+      // Only the completed invocation can retire this exact marker after losing its lease.
+      await owner.handoff()
+      owner = await claimCopilotThread(
+        scope,
+        identity.threadId,
+        identity.runId,
+        identity.jobId,
+        generation,
+        generation
+      )
+      await clearMarker()
+    }
+  }
+  let frame
+  let marked = false
   try {
     const value = await owner.run(async () => {
       await owner.renew()
       if ((await readCopilotJob(scope, identity.threadId))?.status)
         throw new NativeTargetError('This Copilot job has already ended', 409)
       await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
+      await saveCopilotJob(scope, identity.threadId, identity.jobId, {
+        studioGeneration: owner.fence.generation,
+      })
+      marked = true
       await assertCopilotRunActive(identity.runId)
       signal.throwIfAborted()
       try {
@@ -360,8 +396,7 @@ async function ownStudioTool(
     await assertCopilotRunActive(identity.runId)
     signal.throwIfAborted()
     await owner.renew()
-    handback = true
-    return { generation: owner.fence.generation, ...value }
+    frame = { generation: owner.fence.generation, ...value }
   } catch (error) {
     // A disconnected caller cannot acknowledge the effect. Settle only after the operation drained.
     if (!owner.signal.aborted)
@@ -390,9 +425,17 @@ async function ownStudioTool(
     throw error
   } finally {
     close()
-    if (handback) await owner.handoff()
-    else await owner.release()
+    try {
+      if (marked) await retireMarker()
+    } finally {
+      if (frame && generation === owner.fence.generation && !signal.aborted) await owner.handoff()
+      else await owner.release()
+    }
   }
+  signal.throwIfAborted()
+  if (generation !== owner.fence.generation)
+    throw new NativeTargetError('Copilot conversation ownership expired', 409)
+  return frame
 }
 
 export function handleCopilotWorkerOperation<K extends CopilotWorkerOperation>(

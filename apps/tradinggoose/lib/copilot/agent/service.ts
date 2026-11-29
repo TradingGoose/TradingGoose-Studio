@@ -46,12 +46,12 @@ import { SSE_HEADERS } from '@/lib/utils'
 import { readCopilotRun, resolveCopilotRunToolContext } from './context'
 import { copilotFailure } from './errors'
 import {
+  activeCopilotRunId,
   type CopilotJobState,
   type CopilotRun,
   claimCopilotThread,
   deleteCopilotRunSnapshot,
   hasPendingWorkflowReadback,
-  isCopilotJobActive,
   readCopilotJob,
   readCopilotThreadOwnership,
   saveCopilotJob,
@@ -269,7 +269,7 @@ async function* observeThread(
       if (!received) {
         const job = await readCopilotJob(scope, threadId)
         const owner = await readCopilotThreadOwnership(scope, threadId)
-        if (owner?.live || (job && (await isCopilotJobActive(job)))) continue
+        if (await activeCopilotRunId(job, owner)) continue
         if (job) {
           if (!job.status) {
             await interruptCopilotJob(
@@ -302,11 +302,7 @@ async function* observeThread(
       if (part.type === 'thread-history') {
         const job = await readCopilotJob(scope, threadId)
         const owner = await readCopilotThreadOwnership(scope, threadId)
-        const activeRunId = owner?.live
-          ? owner.ownerId
-          : job && (await isCopilotJobActive(job))
-            ? job.runId
-            : null
+        const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
         yield {
           type: 'thread.history',
           result: {
@@ -426,10 +422,11 @@ async function readCommand(
               // Studio keeps its readback generation until the effect drains.
               const liveReadback =
                 job?.readbackRequestId &&
-                !job.status &&
-                owner?.live &&
-                owner.ownerId === run.runId &&
-                expectedGeneration === undefined
+                (job.studioGeneration != null ||
+                  (!job.status &&
+                    owner?.live &&
+                    owner.ownerId === run.runId &&
+                    expectedGeneration === undefined))
               if (!liveReadback)
                 ownership = await claimCopilotThread(
                   scope,
@@ -475,10 +472,8 @@ async function readCommand(
         if (!ownership && expectedGeneration === undefined)
           await waitForCopilotRunRelease(scope, request.threadId, request.runId, waiting)
         waiting.throwIfAborted()
-        if (drainWorkflows.length) await finishCopilotWorkflowCancellation(run)
-        else if (currentRunId && (await readCopilotCancellation(run.runId)) === 'draining')
-          throw new NativeTargetError('Workflow cancellation could not be verified', 503)
         if (currentRunId) {
+          await finishCopilotWorkflowCancellation(run)
           const job = await readCopilotJob(scope, request.threadId)
           const owner = await readCopilotThreadOwnership(scope, request.threadId)
           if (
