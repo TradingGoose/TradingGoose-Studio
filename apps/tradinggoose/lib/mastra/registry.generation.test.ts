@@ -132,7 +132,7 @@ it('excludes unsupported gateways and insufficient native v1 metadata from gener
   const generation = new Set(
     (await getModelRegistry()).providers.flatMap(({ models }) => models.map(({ id }) => id))
   )
-  const excluded = new Set([
+  const excluded = [
     'netlify/openai/gpt-image-1.5',
     'netlify/openai/gpt-4.1',
     'poe/google/lyria',
@@ -141,15 +141,13 @@ it('excludes unsupported gateways and insufficient native v1 metadata from gener
     'google/gemini-embedding-2',
     'openai/text-embedding-3-small-unlisted',
     'gpt-4.1',
-  ])
+  ]
   for (const id of excluded) {
     expect(generation.has(id)).toBe(false)
     await expect(assertListedModel(id)).rejects.toThrowError(
       expect.objectContaining({ status: 400 })
     )
   }
-  expect(excluded).toContain('openai/gpt-image-1.5')
-  expect(excluded).toContain('google/gemini-embedding-2')
 })
 
 it('offers active installed reasoning models to Agent and Copilot editors while preserving ordinary generation', async () => {
