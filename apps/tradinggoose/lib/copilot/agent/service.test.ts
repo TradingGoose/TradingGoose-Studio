@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 
+import { EventEmitter } from 'node:events'
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from '@mastra/core/agent/durable'
 import { EventEmitterPubSub } from '@mastra/core/events'
 import { parseModelString } from '@mastra/core/llm'
@@ -44,7 +45,7 @@ import { POST as handleWorkerRequest } from '@/app/api/copilot/native/tool/route
 import { createDefaultDashboardLayoutProjection } from '@/widgets/layout-document'
 import { createCopilotAgent } from './agent'
 import { readCopilotRun } from './context'
-import { drainCopilotWork } from './lifecycle'
+import { assertCopilotAcceptingWork, drainCopilotWork, trackCopilotWork } from './lifecycle'
 import {
   type CopilotJobState,
   claimCopilotThread,
@@ -593,6 +594,42 @@ describe('Copilot background execution and native history', () => {
       })
     },
     THREAD_LEASE_MS + 10_000
+  )
+
+  it.each(['SIGTERM', 'SIGINT'] as const)(
+    'hands %s to Next after Copilot drains',
+    async (signal) => {
+      const { register } = await import('@/instrumentation.node')
+      const copilot = deferred()
+      const ordinaryRequest = deferred()
+      const exit = vi.fn()
+      const nextShutdown = vi.fn(async (signal: NodeJS.Signals) => {
+        await ordinaryRequest.promise
+        exit(signal)
+      })
+      const host = Object.assign(new EventEmitter(), {
+        env: { ...process.env, NODE_ENV: 'production' },
+        exit,
+      })
+      host.on('SIGTERM', nextShutdown)
+      host.on('SIGINT', nextShutdown)
+      vi.stubGlobal('__TRADINGGOOSE_OTEL__', { initialized: true, shutdownRegistered: false })
+      vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
+      vi.stubGlobal('process', host)
+      await register()
+      trackCopilotWork(copilot.promise)
+      host.emit(signal, signal)
+      expect(() => assertCopilotAcceptingWork()).toThrow('Studio is shutting down')
+      expect(nextShutdown).not.toHaveBeenCalled()
+      copilot.resolve()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(nextShutdown).toHaveBeenCalledExactlyOnceWith(signal)
+      host.emit(signal, signal)
+      expect(exit).not.toHaveBeenCalled()
+      ordinaryRequest.resolve()
+      await nextShutdown.mock.results[0].value
+      expect(exit).toHaveBeenCalledExactlyOnceWith(signal)
+    }
   )
 
   it('releases a command that is still acquiring thread ownership at the shutdown cutoff', async () => {

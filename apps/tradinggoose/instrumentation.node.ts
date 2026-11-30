@@ -31,18 +31,22 @@ export async function register() {
     shutdownRegistered: false,
   })
 
-  if (process.env.NEXT_MANUAL_SIG_HANDLE && !state.shutdownRegistered) {
+  if (process.env.NODE_ENV === 'production' && !state.shutdownRegistered) {
     let stopping = false
-    const shutdown = async (signal: NodeJS.Signals) => {
-      if (stopping) return
-      stopping = true
-      await drainCopilotWork()
-      await state.shutdown?.()
-      process.exit(signal === 'SIGINT' ? 130 : 143)
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      const listeners = process.listeners(signal)
+      if (!listeners.length) continue
+      // Next closes its listener and drains HTTP requests and after() callbacks on this signal.
+      for (const listener of listeners) process.off(signal, listener)
+      process.on(signal, async () => {
+        if (stopping) return
+        stopping = true
+        await drainCopilotWork()
+        await state.shutdown?.()
+        for (const listener of listeners) listener.call(process, signal)
+      })
+      state.shutdownRegistered = true
     }
-    process.on('SIGTERM', shutdown)
-    process.on('SIGINT', shutdown)
-    state.shutdownRegistered = true
   }
   if (env.NEXT_TELEMETRY_DISABLED === '1') {
     logger.info('OpenTelemetry disabled via NEXT_TELEMETRY_DISABLED=1')
