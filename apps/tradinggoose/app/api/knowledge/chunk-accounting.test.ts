@@ -26,7 +26,7 @@ vi.mock('@/lib/knowledge/chunks/service', () => ({
   deleteChunk: vi.fn(),
 }))
 vi.mock('@/app/api/knowledge/utils', () => ({
-  checkDocumentWriteAccess: async () => ({
+  checkDocumentAccess: async () => ({
     hasAccess: true,
     document: { processingStatus: 'completed' },
     knowledgeBase: { workspaceId: 'workspace-1', userId: 'different-owner' },
@@ -35,7 +35,6 @@ vi.mock('@/app/api/knowledge/utils', () => ({
     hasAccess: true,
     knowledgeBase: { workspaceId: 'workspace-1', userId: 'different-owner' },
   }),
-  checkDocumentAccess: vi.fn(),
 }))
 mockConsoleLogger()
 

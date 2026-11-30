@@ -15,7 +15,7 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 import { TriggerExecutionUnavailableError } from '@/lib/trigger/settings'
 import { generateRequestId } from '@/lib/utils'
-import { checkDocumentAccess, checkDocumentWriteAccess } from '@/app/api/knowledge/utils'
+import { checkDocumentAccess } from '@/app/api/knowledge/utils'
 
 const logger = createLogger('DocumentByIdAPI')
 
@@ -100,7 +100,12 @@ export async function PUT(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    let accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
+    let accessCheck = await checkDocumentAccess(
+      knowledgeBaseId,
+      documentId,
+      session.user.id,
+      'write'
+    )
 
     if (!accessCheck.hasAccess) {
       if (accessCheck.notFound) {
@@ -122,7 +127,12 @@ export async function PUT(
 
       if (validatedData.retryProcessing) {
         if (await recoverInterruptedDocuments(knowledgeBaseId, documentId)) {
-          accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
+          accessCheck = await checkDocumentAccess(
+            knowledgeBaseId,
+            documentId,
+            session.user.id,
+            'write'
+          )
           if (!accessCheck.hasAccess)
             return NextResponse.json(
               { error: accessCheck.reason },
@@ -207,7 +217,12 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
+    const accessCheck = await checkDocumentAccess(
+      knowledgeBaseId,
+      documentId,
+      session.user.id,
+      'write'
+    )
 
     if (!accessCheck.hasAccess) {
       if (accessCheck.notFound) {

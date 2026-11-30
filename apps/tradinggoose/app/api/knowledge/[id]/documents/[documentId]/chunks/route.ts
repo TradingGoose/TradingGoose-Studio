@@ -8,7 +8,7 @@ import { MAX_CHUNK_CONTENT_LENGTH } from '@/lib/knowledge/chunks/types'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getFailureAccounting } from '@/lib/mastra/errors'
 import { generateRequestId } from '@/lib/utils'
-import { checkDocumentAccess, checkDocumentWriteAccess } from '@/app/api/knowledge/utils'
+import { checkDocumentAccess } from '@/app/api/knowledge/utils'
 
 const logger = createLogger('DocumentChunksAPI')
 
@@ -133,7 +133,7 @@ export async function POST(
       executionId = scope.executionId
     }
 
-    const accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, userId)
+    const accessCheck = await checkDocumentAccess(knowledgeBaseId, documentId, userId, 'write')
 
     if (!accessCheck.hasAccess) {
       if (accessCheck.notFound) {

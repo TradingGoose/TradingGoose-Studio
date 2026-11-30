@@ -12,7 +12,7 @@ import type { EmbeddingScope } from '@/lib/embeddings/utils'
 import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
 import { createLogger } from '@/lib/logs/console/logger'
-import { checkKnowledgeBaseWriteAccess } from '@/app/api/knowledge/utils'
+import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
 import {
   checkDocumentAttempt,
   type DocumentAttempt,
@@ -255,7 +255,7 @@ export async function processDocumentAsync(
   }
   scope.signal?.throwIfAborted()
   const startTime = Date.now()
-  const access = await checkKnowledgeBaseWriteAccess(knowledgeBaseId, scope.actorUserId)
+  const access = await checkKnowledgeBaseAccess(knowledgeBaseId, scope.actorUserId, 'write')
   scope.signal?.throwIfAborted()
   if (!access.hasAccess || access.knowledgeBase?.workspaceId !== scope.workspaceId)
     throw Object.assign(new Error('Knowledge base access denied'), { status: 403 })
