@@ -7,13 +7,8 @@ import * as internalTokens from '@/lib/auth/internal-token'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { readSseData } from '@/lib/events/stream'
 import { createCopilotWorkerClient } from './worker-client'
-import {
-  type CopilotJob,
-  type CopilotWorkerPrepared,
-  type CopilotWorkerToolInput,
-  StudioPrepareFrameSchema,
-  StudioToolFrameSchema,
-} from './worker-contract'
+import type { CopilotJob, CopilotWorkerPrepared, CopilotWorkerToolInput } from './worker-contract'
+import * as workerContract from './worker-contract'
 
 const job: CopilotJob = {
   request: {
@@ -89,8 +84,7 @@ it('uses the deployment origin after Next compiles public environment variables'
     if (specifier === '@/lib/copilot/native/errors')
       return { CopilotRunCancelled, NativeTargetError }
     if (specifier === '@/lib/events/stream') return { readSseData }
-    if (specifier === './worker-contract')
-      return { StudioToolFrameSchema, StudioPrepareFrameSchema }
+    if (specifier === './worker-contract') return workerContract
     throw new Error(`Unexpected worker import: ${specifier}`)
   }, compiled)
   const fetcher = vi.fn(async (_url: unknown) => Response.json({ result: null }))
@@ -221,19 +215,13 @@ it.each([
     { name: NativeTargetError.name, status: 503 },
   ],
 ] as const)('rejects an unacknowledged tool outcome: %s', async (_name, response, expected) => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => response())
-  )
+  vi.stubGlobal('fetch', async () => response())
   await expect(createCopilotWorkerClient(job).call('tool', tool)).rejects.toMatchObject(expected)
 })
 
 it('returns an acknowledged Studio tool error for native tool recovery', async () => {
   const result = { generation: 2, response: { error: 'Server tool execution failed' } }
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => frame(result))
-  )
+  vi.stubGlobal('fetch', async () => frame(result))
   await expect(createCopilotWorkerClient(job).call('tool', tool)).resolves.toEqual(result)
 })
 
@@ -267,19 +255,15 @@ it.each([
     { name: NativeTargetError.name, status: 403, message: 'Current job refused' },
   ],
 ] as const)('rejects an unacknowledged preparation: %s', async (_name, response, expected) => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => response())
-  )
+  vi.stubGlobal('fetch', async () => response())
   await expect(createCopilotWorkerClient(job).call('prepare', { fence })).rejects.toMatchObject(
     expected
   )
 })
 
 it('preserves streamed preparation cancellation as CopilotRunCancelled', async () => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' }))
+  vi.stubGlobal('fetch', async () =>
+    frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' })
   )
   await expect(createCopilotWorkerClient(job).call('prepare', { fence })).rejects.toBeInstanceOf(
     CopilotRunCancelled
@@ -287,9 +271,8 @@ it('preserves streamed preparation cancellation as CopilotRunCancelled', async (
 })
 
 it('preserves the tool refusal class without publishing cancellation again', async () => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' }))
+  vi.stubGlobal('fetch', async () =>
+    frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' })
   )
   const error = await createCopilotWorkerClient(job)
     .call('tool', tool)

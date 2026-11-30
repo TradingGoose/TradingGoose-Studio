@@ -21,7 +21,7 @@ export const CopilotSuspendSchema = z.object({
   preview: z.record(z.string(), z.json()).optional(),
   reviewBaseStateHash: z.string().min(1).optional(),
 })
-export const CopilotWorkerToolResultSchema = z.union([
+const CopilotWorkerToolResultSchema = z.union([
   z.object({ result: z.unknown() }).strict(),
   z.object({ suspend: CopilotSuspendSchema }).strict(),
   z.object({ error: z.string().min(1) }).strict(),
@@ -43,16 +43,15 @@ export const CopilotJobSchema = z.object({
   messageId: z.string().min(1).optional(),
 })
 export type CopilotJob = z.infer<typeof CopilotJobSchema>
+export const CopilotRunFenceSchema = z.object({
+  runId: z.string().min(1),
+  ownerId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+})
 export const CopilotWorkerToolInputSchema = z
   .object({
     target: TargetSchema,
-    fence: z
-      .object({
-        runId: z.string().min(1),
-        ownerId: z.string().min(1),
-        generation: z.number().int().nonnegative(),
-      })
-      .strict(),
+    fence: CopilotRunFenceSchema.strict(),
     stage: z.enum(['studio', 'result']),
     admission: z
       .discriminatedUnion('command', [
@@ -80,7 +79,7 @@ export const StudioToolFrameSchema = z.union([
     .strict(),
   StudioOperationFailureSchema,
 ])
-export type StudioToolHandback = Exclude<z.infer<typeof StudioToolFrameSchema>, { failure: string }>
+type StudioToolHandback = Exclude<z.infer<typeof StudioToolFrameSchema>, { failure: string }>
 export type CopilotWorkerToolResult = z.infer<typeof CopilotWorkerToolResultSchema>
 export interface CopilotWorkerPrepared {
   run: CopilotRun
@@ -143,7 +142,7 @@ export interface CopilotWorkerOperations {
   }
 }
 export type CopilotWorkerOperation = keyof CopilotWorkerOperations
-export const CopilotWorkerOperationSchema = z.enum([
+const CopilotWorkerOperationSchema = z.enum([
   'prepare',
   'active',
   'cancel',
@@ -152,7 +151,7 @@ export const CopilotWorkerOperationSchema = z.enum([
   'usage.allow',
   'usage.record',
 ])
-export const CopilotWorkerIdentitySchema = z
+const CopilotWorkerIdentitySchema = z
   .object({
     actorUserId: z.string().min(1),
     workspaceId: z.string().min(1).nullable(),
@@ -163,6 +162,18 @@ export const CopilotWorkerIdentitySchema = z
   .strict()
 export type CopilotWorkerIdentity = z.infer<typeof CopilotWorkerIdentitySchema> & {
   model?: string
+}
+export function getCopilotWorkerIdentity(
+  context: CopilotJob | CopilotWorkerIdentity
+): CopilotWorkerIdentity {
+  if (!('request' in context)) return context
+  return {
+    actorUserId: context.actorUserId,
+    workspaceId: context.request.workspaceId,
+    threadId: context.threadId,
+    runId: context.runId,
+    jobId: context.jobId,
+  }
 }
 export const CopilotWorkerRequestSchema = z
   .object({

@@ -27,7 +27,11 @@ import {
 } from '@/lib/copilot/native/contract'
 import { NativeTargetError, ObserveWorkflowExecution } from '@/lib/copilot/native/errors'
 import { readNativeThreadHistory } from '@/lib/copilot/native/history'
-import { nativeConversationIdentity, nativeToolCallId } from '@/lib/copilot/native/identity'
+import {
+  nativeAdmissionId,
+  nativeConversationIdentity,
+  nativeToolCallId,
+} from '@/lib/copilot/native/identity'
 import { validateCopilotModel } from '@/lib/copilot/settings.server'
 import { assertAcceptedServerToolReviewBase } from '@/lib/copilot/tools/server/base-tool'
 import { readSseData } from '@/lib/events/stream'
@@ -40,6 +44,7 @@ import { POST as handleWorkerRequest } from '@/app/api/copilot/native/tool/route
 import { createDefaultDashboardLayoutProjection } from '@/widgets/layout-document'
 import { createCopilotAgent } from './agent'
 import { readCopilotRun } from './context'
+import { drainCopilotWork } from './lifecycle'
 import {
   type CopilotJobState,
   claimCopilotThread,
@@ -57,6 +62,7 @@ import {
 import { executeCopilotCommand, finalizeCopilotJob } from './service'
 import { readCopilotThreadRun } from './state'
 import { executeCopilotJob } from './worker'
+import { createCopilotWorkerClient } from './worker-client'
 import { COPILOT_CANCELLATION_POLL_INTERVAL } from './worker-contract'
 import { handleCopilotWorkerOperation } from './worker-server'
 
@@ -495,6 +501,156 @@ afterEach(() => {
 })
 
 describe('Copilot background execution and native history', () => {
+  it(
+    'drains local inference and signed accounting while refusing new work at shutdown',
+    async () => {
+      vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
+      m.startJobs = false
+      const { dispatchBackgroundExecution } = await vi.importActual<
+        typeof import('@/lib/execution/background-execution')
+      >('@/lib/execution/background-execution')
+      m.dispatch.mockImplementationOnce(dispatchBackgroundExecution)
+      const provider = deferred()
+      const accounting = deferred()
+      const usage = { inputTokens: 12, outputTokens: 3, totalTokens: 15 }
+      setModel({
+        text: (async function* () {
+          await provider.promise
+          yield 'Looking up workflows'
+        })(),
+        tool: 'list_workflows',
+        args: { workspaceId: 'workspace' },
+        usage,
+      })
+      m.accept.mockImplementationOnce(async (_scope, _usage, cost) => {
+        await accounting.promise
+        return cost
+      })
+      const { result } = await message({ model: 'openai/gpt-5', accessLevel: 'full' })
+      if (result.status !== 'accepted') throw new Error(JSON.stringify(result))
+      await vi.waitFor(() => expect(m.contacts).toHaveLength(1))
+      const worker = createCopilotWorkerClient(m.dispatch.mock.calls[0][0].payload, 'local')
+      const { runId, ownerId, generation } = (await readCopilotThreadOwnership(
+        scope,
+        result.threadId
+      ))!
+      const fence = { runId, ownerId, generation }
+      await worker.call('prepare', { fence })
+      const target = {
+        threadId: result.threadId,
+        runId: result.runId,
+        resourceId: nativeConversationIdentity(scope).resourceId,
+        toolCallId: 'original-tool-call',
+        toolName: 'list_workflows',
+      }
+      const finished = vi.fn()
+      const drain = drainCopilotWork().then(finished)
+      try {
+        expect((await message()).response.status).toBe(503)
+        expect((await command({ command: 'tool.approve', target })).response.status).toBe(503)
+        for (const operation of ['prepare', 'usage.allow'] as const)
+          await expect(worker.call(operation, { fence })).rejects.toMatchObject({ status: 503 })
+        await expect(worker.call('tool', { fence, target, stage: 'studio' })).rejects.toMatchObject(
+          {
+            status: 503,
+          }
+        )
+        await expect(
+          worker.call('usage.record', { attemptId: 'another-run:1', usage })
+        ).rejects.toMatchObject({ status: 403 })
+        expect(finished).not.toHaveBeenCalled()
+        provider.resolve()
+        await vi.waitFor(() => expect(m.accept).toHaveBeenCalledOnce())
+        expect(m.accept).toHaveBeenCalledWith(
+          expect.objectContaining({ ...scope, runId: result.runId, model: 'openai/gpt-5' }),
+          usage,
+          expect.objectContaining({ currency: 'USD', total: expect.closeTo(0.000045, 12) }),
+          expect.stringMatching(new RegExp(`^${result.runId}:[0-9a-f-]{36}:\\d+:0$`))
+        )
+        expect(finished).not.toHaveBeenCalled()
+      } finally {
+        provider.resolve()
+        accounting.resolve()
+        await drain
+      }
+      expect(finished).toHaveBeenCalledOnce()
+      expect(m.accept).toHaveBeenCalledOnce()
+      expect(m.contacts).toHaveLength(1)
+      expect(m.dispatch).toHaveBeenCalledOnce()
+      expect(m.route).not.toHaveBeenCalled()
+      expect([...m.receipts.keys()].filter((id) => id.startsWith('copilot:effect:'))).toEqual([])
+      expect(await threadClaims()).toHaveLength(0)
+      expect(await readCopilotJob(scope, result.threadId)).toMatchObject({
+        status: 'failed',
+        error: { message: expect.stringContaining('shutting down') },
+      })
+    },
+    THREAD_LEASE_MS + 10_000
+  )
+
+  it('releases a command that is still acquiring thread ownership at the shutdown cutoff', async () => {
+    vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
+    m.startJobs = false
+    const acquired = deferred()
+    const proceed = deferred()
+    const claim = claimCopilotThread
+    const spy = vi
+      .spyOn(await import('./ownership'), 'claimCopilotThread')
+      .mockImplementationOnce(async (...args) => {
+        const owner = await claim(...args)
+        acquired.resolve()
+        await proceed.promise
+        return owner
+      })
+    const requestId = crypto.randomUUID()
+    try {
+      const admission = message({ requestId })
+      await acquired.promise
+      const drain = drainCopilotWork()
+      proceed.resolve()
+      expect((await admission).response.status).toBe(503)
+      await drain
+      expect(
+        await m.memory.getThreadById({ threadId: nativeAdmissionId(scope, requestId) })
+      ).toBeNull()
+      expect(m.receipts.size).toBe(0)
+      expect(m.dispatch).not.toHaveBeenCalled()
+      expect(await threadClaims()).toHaveLength(0)
+    } finally {
+      proceed.resolve()
+      spy.mockRestore()
+    }
+  })
+
+  it.each([
+    { stage: 'business authorization', approval: m.business, modelCalls: 1 },
+    { stage: 'billing approval', approval: m.admit, modelCalls: 0 },
+  ])(
+    'refuses new work when $stage finishes after the shutdown cutoff',
+    async ({ approval, modelCalls }) => {
+      vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
+      m.startJobs = false
+      setModel({ tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } })
+      const { result } = await message({ accessLevel: 'full' })
+      if (result.status !== 'accepted') throw new Error(JSON.stringify(result))
+      const entered = deferred()
+      const proceed = deferred()
+      approval.mockImplementationOnce(() => {
+        entered.resolve()
+        return proceed.promise
+      })
+      const work = executeJob(result.runId)
+      await entered.promise
+      const drain = drainCopilotWork()
+      proceed.resolve()
+      await Promise.all([work, drain])
+      expect(m.route).not.toHaveBeenCalled()
+      expect([...m.receipts.keys()].filter((id) => id.startsWith('copilot:effect:'))).toEqual([])
+      expect(m.contacts).toHaveLength(modelCalls)
+      expect(m.accept).toHaveBeenCalledTimes(modelCalls)
+    }
+  )
+
   it('scopes admission identities to the authenticated actor', async () => {
     m.startJobs = false
     const requestId = crypto.randomUUID()
@@ -1562,13 +1718,12 @@ describe('Copilot background execution and native history', () => {
     const disconnect = deferred()
     const disconnected = deferred()
     const nativeFetch = globalThis.fetch
+    let toolCallback = 0
     const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (JSON.parse(String(init?.body)).operation !== 'tool') return nativeFetch(input, init)
+      toolCallback = m.after.mock.calls.length
       const response = await nativeFetch(input, init)
-      if (
-        JSON.parse(String(init?.body)).operation === 'tool' &&
-        response.body &&
-        response.headers.get('content-type')?.includes('text/event-stream')
-      ) {
+      if (response.body && response.headers.get('content-type')?.includes('text/event-stream')) {
         const reader = response.body.getReader()
         await reader.read()
         await disconnect.promise
@@ -1592,8 +1747,7 @@ describe('Copilot background execution and native history', () => {
       await entered.promise
       const owner = (await readCopilotThreadOwnership(scope, threadId))!
       const afterFinished = vi.fn()
-      expect(m.after).toHaveBeenCalledTimes(2)
-      const registered = m.after.mock.results.at(-1)!.value!.then(afterFinished)
+      const registered = m.after.mock.results[toolCallback].value!.then(afterFinished)
       const leaseError = new Error('Lost Studio lease renewal')
       renew.mockRejectedValueOnce(leaseError)
       await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS / 2)

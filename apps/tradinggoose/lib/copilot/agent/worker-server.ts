@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import { validateNativeBrowserAssertion } from '@/lib/copilot/native/browser-assertion'
 import { authorizeNativeBusinessResult } from '@/lib/copilot/native/business-access'
-import { COPILOT_CONTEXT_PART } from '@/lib/copilot/native/contract'
+import { COPILOT_CONTEXT_PART, type Scope } from '@/lib/copilot/native/contract'
 import { NativeTargetError, ObserveWorkflowExecution } from '@/lib/copilot/native/errors'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { readbackNativeToolResult } from '@/lib/copilot/native/readback'
@@ -22,6 +22,7 @@ import { createModelUsageAccounting } from '@/lib/mastra/request'
 import { getNativeMemoryStore } from '@/lib/mastra/runtime'
 import { type CopilotDecision, readCopilotRun } from './context'
 import { copilotFailure } from './errors'
+import { assertCopilotAcceptingWork } from './lifecycle'
 import {
   type CopilotRun,
   claimCopilotThread,
@@ -41,38 +42,39 @@ import {
 import {
   COPILOT_CANCELLATION_POLL_INTERVAL,
   type CopilotJob,
+  CopilotRunFenceSchema,
   type CopilotWorkerIdentity,
   type CopilotWorkerOperation,
   type CopilotWorkerOperations,
   type CopilotWorkerPrepared,
   CopilotWorkerToolInputSchema,
   type CopilotWorkerToolResult,
+  getCopilotWorkerIdentity,
 } from './worker-contract'
 
-const FenceSchema = z.object({
-  runId: z.string().min(1),
-  ownerId: z.string().min(1),
-  generation: z.number().int().nonnegative(),
-})
 type WorkerContext = CopilotJob | CopilotWorkerIdentity
-const identityOf = (context: WorkerContext): CopilotWorkerIdentity =>
-  'request' in context
-    ? {
-        actorUserId: context.actorUserId,
-        workspaceId: context.request.workspaceId,
-        threadId: context.threadId,
-        runId: context.runId,
-        jobId: context.jobId,
-      }
-    : context
-const scopeOf = (context: WorkerContext) => ({
-  actorUserId: context.actorUserId,
-  workspaceId: identityOf(context).workspaceId,
+const scopeOf = ({ actorUserId, workspaceId }: CopilotWorkerIdentity): Scope => ({
+  actorUserId,
+  workspaceId,
 })
 
-async function validateJob(context: WorkerContext) {
-  const identity = identityOf(context)
-  const scope = scopeOf(context)
+function workerUsage(
+  { actorUserId, workspaceId, model, runId }: CopilotWorkerIdentity,
+  signal?: AbortSignal
+) {
+  if (!model) throw new NativeTargetError('The admitted model is required', 403)
+  return createModelUsageAccounting({
+    actorUserId,
+    workspaceId: workspaceId ?? undefined,
+    model,
+    runId,
+    purpose: 'copilot',
+    funding: 'account',
+    signal,
+  })
+}
+
+async function validateJob(context: WorkerContext, scope: Scope) {
   if ('request' in context) {
     const request = context.request
     if (
@@ -87,14 +89,14 @@ async function validateJob(context: WorkerContext) {
     )
       throw new NativeTargetError('Copilot worker admission does not match its command', 403)
   }
-  const current = await readCopilotJob(scope, identity.threadId)
-  if (!current || current.id !== identity.jobId || current.runId !== identity.runId)
+  const current = await readCopilotJob(scope, context.threadId)
+  if (!current || current.id !== context.jobId || current.runId !== context.runId)
     throw new NativeTargetError('This Copilot turn has changed', 409)
   return current
 }
 
-async function validateFence(context: WorkerContext, value: unknown) {
-  const fence = FenceSchema.parse(value)
+async function validateFence(context: CopilotWorkerIdentity, value: unknown) {
+  const fence = CopilotRunFenceSchema.parse(value)
   const owner = await readCopilotThreadOwnership(scopeOf(context), context.threadId)
   if (
     !owner?.live ||
@@ -106,8 +108,11 @@ async function validateFence(context: WorkerContext, value: unknown) {
     throw new NativeTargetError('This Copilot turn no longer owns the conversation', 409)
 }
 
-async function prepare(job: CopilotJob, signal?: AbortSignal): Promise<CopilotWorkerPrepared> {
-  const scope = scopeOf(job)
+async function prepare(
+  job: CopilotJob,
+  scope: Scope,
+  signal?: AbortSignal
+): Promise<CopilotWorkerPrepared> {
   await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
   const request = job.request
   const run: CopilotRun =
@@ -469,30 +474,21 @@ export async function handleCopilotWorkerOperation(
   signal?: AbortSignal
 ): Promise<unknown> {
   const fields = z.record(z.string(), z.unknown()).parse(input)
-  const identity = identityOf(context)
-  const scope = scopeOf(context)
+  const identity = getCopilotWorkerIdentity(context)
+  const scope = scopeOf(identity)
   if ('request' in context && operation !== 'prepare' && operation !== 'finalize')
     throw new NativeTargetError('This operation requires its authenticated worker identity', 422)
   if (operation === 'usage.record') {
     const attemptId = z.string().min(1).parse(fields.attemptId)
     if (!attemptId.startsWith(`${identity.runId}:`))
       throw new NativeTargetError('Model attempt belongs to another run', 403)
-    const model = identity.model
-    if (!model) throw new NativeTargetError('The admitted model is required', 403)
-    return createModelUsageAccounting({
-      ...scope,
-      workspaceId: scope.workspaceId ?? undefined,
-      model,
-      runId: identity.runId,
-      purpose: 'copilot',
-      funding: 'account',
-    }).record(
+    return workerUsage(identity).record(
       z.record(z.string(), z.unknown()).parse(fields.usage),
       fields.providerMetadata as Record<string, unknown> | undefined,
       attemptId
     )
   }
-  const job = await validateJob(context)
+  const job = await validateJob(context, scope)
   if (operation === 'finalize') {
     if (!('request' in context)) throw new NativeTargetError('The original job is required', 422)
     await (await import('./service')).finalizeCopilotJob(context, z.string().parse(fields.message))
@@ -502,13 +498,14 @@ export async function handleCopilotWorkerOperation(
     if (await hasPendingWorkflowReadback(scope, identity.threadId, job)) return
     return cancelCopilotRun({ scope, threadId: identity.threadId, runId: identity.runId })
   }
-  await validateFence(context, fields.fence)
+  await validateFence(identity, fields.fence)
   await assertCopilotRunActive(identity.runId)
   if (operation === 'prepare') {
+    assertCopilotAcceptingWork()
     if (!('request' in context)) throw new NativeTargetError('The original job is required', 422)
     const cancellation = watchCopilotCancellation(identity.runId, signal)
     try {
-      return await prepare(context, cancellation.signal)
+      return await prepare(context, scope, cancellation.signal)
     } finally {
       cancellation.close()
       // Context readers can translate Stop into a generic AbortError.
@@ -516,19 +513,15 @@ export async function handleCopilotWorkerOperation(
     }
   }
   if (operation === 'active') return
-  if (operation === 'tool')
+  if (operation === 'tool') {
+    assertCopilotAcceptingWork()
     return ownStudioTool(identity, CopilotWorkerToolInputSchema.parse(fields), signal)
-  const model = identity.model
-  if (!model) throw new NativeTargetError('The admitted model is required', 403)
-  await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
-  const usage = createModelUsageAccounting({
-    ...scope,
-    workspaceId: scope.workspaceId ?? undefined,
-    model,
-    runId: identity.runId,
-    purpose: 'copilot',
-    funding: 'account',
-    signal,
-  })
-  if (operation === 'usage.allow') return usage.assertAllowed()
+  }
+  if (operation === 'usage.allow') {
+    const usage = workerUsage(identity, signal)
+    await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
+    assertCopilotAcceptingWork()
+    await usage.assertAllowed()
+    assertCopilotAcceptingWork()
+  }
 }

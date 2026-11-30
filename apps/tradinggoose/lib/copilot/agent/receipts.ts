@@ -5,6 +5,7 @@ import { and, eq, sql } from 'drizzle-orm'
 import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
+import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
 
 // Durable admission, cancellation and effect receipts prevent replay after interruption.
@@ -120,6 +121,7 @@ export async function claimCopilotEffect(
   store: Pick<typeof db, 'insert' | 'select'> = db,
   value = 'true'
 ) {
+  assertCopilotAcceptingWork()
   if (!(await insertReceipt(effectReceiptId(run, toolCallId, phase), runOwner(run), value, store)))
     throw new NativeTargetError(
       'This Copilot action was already dispatched; verify its result before continuing',

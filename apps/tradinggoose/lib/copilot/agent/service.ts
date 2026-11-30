@@ -45,6 +45,7 @@ import { getTriggerExecutionState } from '@/lib/trigger/settings'
 import { SSE_HEADERS } from '@/lib/utils'
 import { readCopilotRun, resolveCopilotRunToolContext } from './context'
 import { copilotFailure } from './errors'
+import { assertCopilotAcceptingWork, trackCopilotWork } from './lifecycle'
 import {
   activeCopilotRunId,
   type CopilotJobState,
@@ -544,6 +545,7 @@ async function dispatchCopilotCommand(
   toolContexts: CopilotToolContext[],
   signal?: AbortSignal
 ): Promise<CopilotResponse> {
+  assertCopilotAcceptingWork()
   if (!('requestId' in request))
     throw new NativeTargetError('This command does not generate a response', 422)
   if (request.command === 'message' && request.messageId && !request.threadId)
@@ -616,19 +618,23 @@ async function dispatchCopilotCommand(
     if (request.command === 'message') await assertCopilotThreadReady(scope, threadId)
     else await assertCopilotRunActive(runId)
     await ownership.run(async () => {
-      const store = await getNativeMemoryStore()
-      if (request.command === 'message' && !request.threadId) {
-        await (await getAgentMemory()).createThread({
+      const [store, memory] = await Promise.all([getNativeMemoryStore(), getAgentMemory()])
+      const thread =
+        request.command === 'message' && !request.threadId
+          ? undefined
+          : await requireThread(scope, threadId, signal)
+      assertCopilotAcceptingWork()
+      if (thread) {
+        await store.updateThread({
+          id: threadId,
+          metadata: { ...thread.metadata, copilotJob: job },
+        })
+      } else {
+        await memory.createThread({
           threadId,
           resourceId: nativeConversationIdentity(scope).resourceId,
           title: '',
           metadata: { copilotJob: job },
-        })
-      } else {
-        const thread = await requireThread(scope, threadId, signal)
-        await store.updateThread({
-          id: threadId,
-          metadata: { ...thread.metadata, copilotJob: job },
         })
       }
       if (request.command === 'message') {
@@ -779,9 +785,10 @@ export async function executeCopilotCommand(
     const result = await readCommand(request, scope, signal)
     if (result) return Response.json(result)
     if (request.command !== 'thread.observe')
-      return Response.json(await dispatchCopilotCommand(request, scope, toolContexts, signal), {
-        status: 202,
-      })
+      return Response.json(
+        await trackCopilotWork(dispatchCopilotCommand(request, scope, toolContexts, signal)),
+        { status: 202 }
+      )
   } catch (error) {
     return Response.json(copilotFailure(error), {
       status: isRunFenceConflictError(error)

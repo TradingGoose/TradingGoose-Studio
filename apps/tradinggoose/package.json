@@ -12,7 +12,7 @@
     "dev:sockets": "bun run socket-server/index.ts",
     "dev:full": "concurrently -n \"App,Realtime\" -c \"cyan,magenta\" \"NODE_OPTIONS='--no-deprecation' next dev --port 3000\" \"bun run socket-server/index.ts\"",
     "build": "NODE_OPTIONS='--max-old-space-size=8192' next build",
-    "start": "next start",
+    "start": "NEXT_MANUAL_SIG_HANDLE=true next start",
     "i18n": "bunx lingo.dev@latest run",
     "i18n:frozen": "bunx lingo.dev@latest run --frozen",
     "i18n:catalog": "bun run scripts/i18n-catalog/index.ts",

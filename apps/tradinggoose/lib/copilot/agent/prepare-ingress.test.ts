@@ -7,9 +7,11 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { text } from 'node:stream/consumers'
 import { pipeline } from 'node:stream/promises'
+import { TransformStream } from 'node:stream/web'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fetch as networkFetch } from 'undici'
+import { Response as NetworkResponse, fetch as networkFetch } from 'undici'
 import { expect, it, vi } from 'vitest'
 import { COPILOT_CONTEXT_PART } from '@/lib/copilot/native/contract'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
@@ -19,28 +21,22 @@ import type { CopilotJob } from './worker-contract'
 
 const m = vi.hoisted(() => ({
   after: vi.fn(),
-  authorize: vi.fn(),
-  active: vi.fn(),
-  job: vi.fn(),
-  owner: vi.fn(),
   messages: vi.fn(),
   embedding: vi.fn(),
-  select: vi.fn(),
+  limit: vi.fn(),
 }))
-vi.mock('next/server', async (original) => ({
-  ...(await original<typeof import('next/server')>()),
-  after: m.after,
-}))
-vi.mock('@tradinggoose/db', () => ({ db: { select: m.select } }))
+vi.mock('next/server', async (original) => ({ ...(await original<object>()), after: m.after }))
+vi.mock('@tradinggoose/db', () => {
+  const select = { from: () => select, orderBy: () => select, limit: m.limit }
+  return { db: { select: () => select } }
+})
 vi.mock('@/lib/embeddings/utils', () => ({ generateSearchEmbedding: m.embedding }))
-vi.mock('@/lib/copilot/native/target', () => ({
-  authorizeNativeConversationScope: m.authorize,
-}))
+vi.mock('@/lib/copilot/native/target', () => ({ authorizeNativeConversationScope: vi.fn() }))
+vi.mock('@/lib/copilot/agent/receipts', () => ({ assertCopilotRunActive: async () => {} }))
 vi.mock('@/lib/copilot/agent/ownership', () => ({
-  readCopilotJob: m.job,
-  readCopilotThreadOwnership: m.owner,
+  readCopilotJob: async () => ({ id: jobId, runId: jobId }),
+  readCopilotThreadOwnership: async () => ({ ...fence, live: true }),
 }))
-vi.mock('@/lib/copilot/agent/receipts', () => ({ assertCopilotRunActive: m.active }))
 vi.mock('@/lib/mastra/runtime', () => ({
   getNativeMemoryStore: async () => ({ listMessagesById: m.messages }),
 }))
@@ -48,9 +44,35 @@ vi.mock('@/lib/copilot/settings.server', () => ({
   resolveCopilotModel: async () => ({
     providerId: 'openai',
     modelId: 'gpt-5',
-    apiKey: 'synthetic-preparation-only-key',
+    apiKey: 'fixture-key',
   }),
 }))
+
+const scope = { actorUserId: 'actor', workspaceId: 'workspace' }
+const request = {
+  command: 'message',
+  requestId: '328ef60d-359d-4de0-99d4-5af8e5423c38',
+  workspaceId: scope.workspaceId,
+  model: 'openai/gpt-5',
+} as const
+const jobId = nativeAdmissionId(scope, request.requestId)
+const job: CopilotJob = {
+  request,
+  actorUserId: scope.actorUserId,
+  toolContexts: [],
+  threadId: jobId,
+  runId: jobId,
+  jobId,
+  messageId: jobId,
+}
+const fence = { runId: 'thread-owner', ownerId: jobId, generation: 1 }
+const doc = {
+  chunkId: 'indexed',
+  chunkText: 'Prepared documentation',
+  headerText: 'Agents',
+  sourceLink: 'https://docs.example.test/agents',
+  similarity: 1,
+}
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1')
@@ -58,32 +80,10 @@ async function listen(server: Server) {
   return (server.address() as AddressInfo).port
 }
 
-// Opt in: COPILOT_TEST_NGINX=/absolute/path/to/nginx bun run test prepare-ingress.test.ts
+// Opt in with COPILOT_TEST_NGINX=/absolute/path/to/nginx.
 it.skipIf(!process.env.COPILOT_TEST_NGINX)(
   'keeps authenticated @docs preparation alive for 90 seconds through a 60-second NGINX ingress',
   async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'copilot-prepare-ingress-'))
-    const scope = { actorUserId: 'actor', workspaceId: 'workspace' }
-    const requestId = '328ef60d-359d-4de0-99d4-5af8e5423c38'
-    const jobId = nativeAdmissionId(scope, requestId)
-    const job: CopilotJob = {
-      request: {
-        command: 'message',
-        requestId,
-        workspaceId: scope.workspaceId,
-        model: 'openai/gpt-5',
-      },
-      actorUserId: scope.actorUserId,
-      toolContexts: [],
-      threadId: jobId,
-      runId: jobId,
-      jobId,
-      messageId: jobId,
-    }
-    const fence = { runId: 'thread-owner', ownerId: jobId, generation: 1 }
-    m.active.mockResolvedValue(undefined)
-    m.job.mockResolvedValue({ id: jobId, runId: jobId })
-    m.owner.mockResolvedValue({ ...fence, live: true })
     m.messages.mockResolvedValue({
       messages: [
         {
@@ -96,42 +96,21 @@ it.skipIf(!process.env.COPILOT_TEST_NGINX)(
         },
       ],
     })
-    const chain = {
-      from: () => chain,
-      orderBy: () => chain,
-      limit: vi
-        .fn()
-        .mockResolvedValueOnce([{ chunkId: 'indexed' }])
-        .mockResolvedValueOnce([
-          {
-            chunkId: 'indexed',
-            chunkText: 'Prepared documentation',
-            headerText: 'Agents',
-            sourceLink: 'https://docs.example.test/agents',
-            similarity: 1,
-          },
-        ]),
-    }
-    m.select.mockReturnValue(chain)
-    let heldAt = 0
-    let releasedAt = 0
-    m.embedding.mockImplementation(async (_query, context) => {
-      heldAt = performance.now()
-      await delay(90_000, undefined, { signal: context.signal })
-      releasedAt = performance.now()
+    m.limit.mockResolvedValueOnce([{ chunkId: doc.chunkId }]).mockResolvedValueOnce([doc])
+    let heldMs = 0
+    m.embedding.mockImplementation(async (_query, { signal }) => {
+      const start = performance.now()
+      do {
+        await delay(Math.ceil(90_000 - heldMs), undefined, { signal })
+        heldMs = performance.now() - start
+      } while (heldMs < 90_000)
       return { embedding: [0.1], model: 'mock/embedding', tokens: {}, usage: {}, cost: {} }
     })
     const upstream = createServer(async (incoming, outgoing) => {
-      const connection = new AbortController()
-      outgoing.on('close', () => connection.abort())
+      if (incoming.url === '/silent') return // No upstream bytes before NGINX's idle deadline.
+      const abort = new AbortController()
+      outgoing.on('close', () => abort.abort())
       try {
-        if (incoming.url === '/silent') {
-          await delay(90_000, undefined, { signal: connection.signal })
-          outgoing.end('late')
-          return
-        }
-        const chunks: Buffer[] = []
-        for await (const chunk of incoming) chunks.push(Buffer.from(chunk))
         const response = await POST(
           new Request('http://studio.test/api/copilot/native/tool', {
             method: 'POST',
@@ -139,8 +118,8 @@ it.skipIf(!process.env.COPILOT_TEST_NGINX)(
               authorization: incoming.headers.authorization!,
               'content-type': 'application/json',
             },
-            body: Buffer.concat(chunks).toString(),
-            signal: connection.signal,
+            body: await text(incoming),
+            signal: abort.signal,
           })
         )
         outgoing.writeHead(response.status, Object.fromEntries(response.headers))
@@ -149,46 +128,38 @@ it.skipIf(!process.env.COPILOT_TEST_NGINX)(
           outgoing
         )
       } catch (error) {
-        if (!connection.signal.aborted) outgoing.destroy(error as Error)
+        if (!abort.signal.aborted) outgoing.destroy(error as Error)
       }
     })
-    const upstreamPort = await listen(upstream)
+    const directory = await mkdtemp(join(tmpdir(), 'copilot-prepare-ingress-'))
     const reservation = createServer()
-    const ingressPort = await listen(reservation)
+    const port = await listen(reservation)
     await new Promise<void>((resolve) => reservation.close(() => resolve()))
+    const origin = `http://127.0.0.1:${port}`
     await writeFile(
       join(directory, 'nginx.conf'),
       `
-      pid ${directory}/nginx.pid;
-      error_log ${directory}/error.log info;
+      pid nginx.pid; error_log ${directory}/error.log;
       events {}
       http {
-        access_log ${directory}/access.log;
-        client_body_temp_path ${directory}/body;
-        proxy_temp_path ${directory}/proxy;
-        fastcgi_temp_path ${directory}/fastcgi;
-        uwsgi_temp_path ${directory}/uwsgi;
-        scgi_temp_path ${directory}/scgi;
+        access_log off;
+        client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fastcgi;
+        uwsgi_temp_path uwsgi; scgi_temp_path scgi;
         server {
-          listen 127.0.0.1:${ingressPort};
-          location = /health { return 200 'ready'; }
-          location / {
-            proxy_pass http://127.0.0.1:${upstreamPort};
-            proxy_http_version 1.1;
-            proxy_read_timeout 60s;
-          }
+          listen 127.0.0.1:${port};
+          location = /health { return 200; }
+          location / { proxy_pass http://127.0.0.1:${await listen(upstream)}; proxy_read_timeout 60s; }
         }
-      }
-    `
+      }`
     )
-    const nginx = spawn(
-      process.env.COPILOT_TEST_NGINX!,
-      ['-p', directory, '-c', 'nginx.conf', '-g', 'daemon off;'],
-      { stdio: 'pipe' }
-    )
-    const origin = `http://127.0.0.1:${ingressPort}`
-    const receipts: { at: number; text: string }[] = []
-    const startedAt = performance.now()
+    const nginx = spawn(process.env.COPILOT_TEST_NGINX!, [
+      '-p',
+      directory,
+      '-c',
+      'nginx.conf',
+      '-g',
+      'daemon off;',
+    ])
     try {
       await vi.waitFor(
         async () => expect((await networkFetch(`${origin}/health`)).status).toBe(200),
@@ -196,37 +167,32 @@ it.skipIf(!process.env.COPILOT_TEST_NGINX)(
       )
       vi.stubEnv('INTERNAL_API_SECRET', 'synthetic-ingress-only-secret-123456')
       vi.stubEnv('COPILOT_STUDIO_ORIGIN', origin)
-      vi.stubGlobal('fetch', async (url: URL, options: RequestInit) => {
-        const response = await networkFetch(
-          String(url),
-          options as Parameters<typeof networkFetch>[1]
-        )
+      const startedAt = performance.now()
+      const heartbeats: number[] = []
+      let frames = ''
+      vi.stubGlobal('fetch', async (url: URL, options: Parameters<typeof networkFetch>[1]) => {
+        const response = await networkFetch(String(url), options)
         expect(response.status).toBe(200)
         expect(response.headers.get('content-type')).toContain('text/event-stream')
-        return new Response(
-          (response.body as unknown as ReadableStream<Uint8Array>).pipeThrough(
-            new TransformStream({
-              transform(chunk, controller) {
-                receipts.push({
-                  at: performance.now() - startedAt,
-                  text: new TextDecoder().decode(chunk),
-                })
-                controller.enqueue(chunk)
-              },
-            })
-          ),
-          { status: response.status, headers: Object.fromEntries(response.headers) }
+        const body = response.body!.pipeThrough(
+          new TransformStream({
+            transform(chunk, controller) {
+              frames += new TextDecoder().decode(chunk)
+              const count = frames.split(': keepalive\n\n').length - 1
+              while (heartbeats.length < count) heartbeats.push(performance.now() - startedAt)
+              controller.enqueue(chunk)
+            },
+          })
         )
+        return new NetworkResponse(body, { headers: response.headers })
       })
-      const silent = networkFetch(`${origin}/silent`).then(async (response) => ({
-        status: response.status,
-        at: performance.now() - startedAt,
-        text: await response.text(),
-      }))
-      const inference = vi.fn()
+      const silent = networkFetch(`${origin}/silent`).then(async (response) => {
+        await response.text()
+        return { status: response.status, ms: performance.now() - startedAt }
+      })
       const prepared = await createCopilotWorkerClient(job).call('prepare', { fence })
-      inference(prepared)
-      expect(releasedAt - heldAt).toBeGreaterThanOrEqual(90_000)
+      expect(heldMs).toBeGreaterThanOrEqual(90_000)
+      expect(prepared.run).toMatchObject({ scope, model: request.model })
       expect(prepared.contexts).toEqual([
         {
           type: 'docs',
@@ -234,51 +200,35 @@ it.skipIf(!process.env.COPILOT_TEST_NGINX)(
           content: JSON.stringify([
             {
               id: 1,
-              title: 'Agents',
-              url: 'https://docs.example.test/agents',
-              content: 'Prepared documentation',
-              similarity: 1,
+              title: doc.headerText,
+              url: doc.sourceLink,
+              content: doc.chunkText,
+              similarity: doc.similarity,
             },
           ]),
         },
       ])
-      expect(prepared.run.model).toBe('openai/gpt-5')
       expect(m.embedding).toHaveBeenCalledExactlyOnceWith(
         'How do workflow agents work?',
-        expect.objectContaining({
-          actorUserId: scope.actorUserId,
-          workspaceId: scope.workspaceId,
-          signal: expect.any(AbortSignal),
-        })
+        expect.objectContaining({ ...scope, signal: expect.any(AbortSignal) })
       )
-      expect(inference).toHaveBeenCalledOnce()
-      const text = receipts.map((item) => item.text).join('')
-      expect(text.match(/: keepalive\n\n/g)).toHaveLength(4)
-      expect(text.match(/^data: /gm)).toHaveLength(1)
-      expect(receipts[0].at).toBeLessThan(5000)
-      const heartbeats = receipts.filter((item) => item.text.includes(': keepalive'))
-      for (let index = 1; index < heartbeats.length; index++)
-        expect(heartbeats[index].at - heartbeats[index - 1].at).toBeLessThan(30_000)
+      expect(frames.match(/^data: /gm)).toHaveLength(1)
+      expect(heartbeats).toHaveLength(4)
+      expect(heartbeats[0]).toBeLessThan(5000)
+      expect(heartbeats.slice(1).every((at, i) => at - heartbeats[i] < 30_000)).toBe(true)
       const timeout = await silent
       expect(timeout.status).toBe(504)
-      expect(timeout.at).toBeGreaterThanOrEqual(60_000)
-      expect(timeout.at).toBeLessThan(65_000)
+      expect(Math.abs(timeout.ms - 60_000)).toBeLessThan(5000)
       expect(await readFile(join(directory, 'error.log'), 'utf8')).toContain('upstream timed out')
-      await Promise.all(m.after.mock.calls.map(([callback]) => callback()))
-      console.info(
-        'NGINX prepare receipt',
-        JSON.stringify({
-          idleTimeoutMs: 60_000,
-          heldMs: Math.round(releasedAt - heldAt),
-          heartbeatMs: heartbeats.map((item) => Math.round(item.at)),
-          completionMs: Math.round(performance.now() - startedAt),
-          preparedResults: 1,
-          silentStatus: timeout.status,
-          silentTimeoutMs: Math.round(timeout.at),
-        })
-      )
+      await m.after.mock.calls[0][0]()
+      console.info('NGINX prepare receipt', {
+        heldMs,
+        heartbeats,
+        completionMs: performance.now() - startedAt,
+        silent: timeout,
+      })
     } finally {
-      if (nginx.exitCode === null) {
+      if (nginx.exitCode === null && nginx.signalCode === null) {
         nginx.kill('SIGTERM')
         await once(nginx, 'exit')
       }

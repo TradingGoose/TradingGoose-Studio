@@ -77,7 +77,7 @@ WORKDIR /app
 # Install Python runtime for guardrails PII detection
 RUN apk add --no-cache python3
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production NEXT_MANUAL_SIG_HANDLE=true
 
 # Create non-root user and group
 RUN addgroup -g 1001 -S nodejs && \

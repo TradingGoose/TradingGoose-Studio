@@ -3,21 +3,15 @@ import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/err
 import { readSseData } from '@/lib/events/stream'
 import {
   type CopilotJob,
-  type CopilotWorkerIdentity,
   type CopilotWorkerOperation,
   type CopilotWorkerOperations,
+  getCopilotWorkerIdentity,
   StudioPrepareFrameSchema,
   StudioToolFrameSchema,
 } from './worker-contract'
 
 export function createCopilotWorkerClient(job: CopilotJob, mode: 'local' | 'trigger' = 'trigger') {
-  const identity: CopilotWorkerIdentity = {
-    actorUserId: job.actorUserId,
-    workspaceId: job.request.workspaceId,
-    threadId: job.threadId,
-    runId: job.runId,
-    jobId: job.jobId,
-  }
+  const identity = getCopilotWorkerIdentity(job)
   let model: string | undefined
   return {
     async call<K extends CopilotWorkerOperation>(

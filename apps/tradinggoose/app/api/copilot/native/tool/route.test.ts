@@ -1,6 +1,7 @@
 /** @vitest-environment node */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { generateCopilotWorkerToken, generateInternalToken } from '@/lib/auth/internal-token'
+import { drainCopilotWork } from '@/lib/copilot/agent/lifecycle'
 import type { CopilotJob, CopilotWorkerPrepared } from '@/lib/copilot/agent/worker-contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { readSseData } from '@/lib/events/stream'
@@ -56,11 +57,13 @@ const prepared: CopilotWorkerPrepared = {
 const preparation = { operation: 'prepare', input: { fence }, job }
 
 beforeEach(() => {
+  vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
   vi.stubEnv('INTERNAL_API_SECRET', 'test-internal-signing-secret-123456')
   after.mockClear()
   handler.mockReset().mockResolvedValue(undefined)
 })
 afterEach(() => {
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.useRealTimers()
   vi.unstubAllEnvs()
@@ -169,15 +172,31 @@ it.each([{ operation: 'tool', input }, preparation])(
     expect(vi.getTimerCount()).toBe(0)
     expect(after).toHaveBeenCalledOnce()
     const settled = vi.fn()
-    const drain = after.mock.calls[0][0]().then(settled)
+    const drain = drainCopilotWork().then(settled)
+    const afterDrain = after.mock.calls[0][0]()
     await Promise.resolve()
     expect(settled).not.toHaveBeenCalled()
     finish()
-    await drain
+    await Promise.all([drain, afterDrain])
     expect(settled).toHaveBeenCalledOnce()
     expect(handler).toHaveBeenCalledOnce()
   }
 )
+
+it('holds a completed tool handback until Next finishes its HTTP response', async () => {
+  const frame = { generation: 2, response: { result: 'finished' } }
+  handler.mockResolvedValueOnce(frame)
+  const body = { operation: 'tool', input }
+  const response = await request(await generateCopilotWorkerToken(identity, envelope(body)), body)
+  expect(await response.text()).toContain(`data: ${JSON.stringify(frame)}\n\n`)
+  const settled = vi.fn()
+  const drain = drainCopilotWork().then(settled)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(settled).not.toHaveBeenCalled()
+  await after.mock.calls[0][0]()
+  await drain
+  expect(settled).toHaveBeenCalledOnce()
+})
 
 it('streams initial and periodic preparation heartbeats before exactly one result and cleans up', async () => {
   vi.useFakeTimers()
@@ -211,8 +230,9 @@ it('streams initial and periodic preparation heartbeats before exactly one resul
   await vi.advanceTimersByTimeAsync(15_000)
   finish(prepared)
   expect(new TextDecoder().decode((await reader.read()).value)).toBe(
-    `data: ${JSON.stringify({ result: prepared })}\n\n`
+    `data: ${JSON.stringify({ result: prepared })}`
   )
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe('\n\n')
   expect((await reader.read()).done).toBe(true)
   expect(vi.getTimerCount()).toBe(0)
   expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))

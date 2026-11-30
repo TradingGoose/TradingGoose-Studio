@@ -110,7 +110,7 @@ export async function activeCopilotRunId(
   if (job && (await isCopilotJobActive(job))) return job.runId
 }
 
-export function maintainCopilotThreadLease(
+function maintainCopilotThreadLease(
   workflows: WorkflowsStorage,
   fence: RunFence,
   initialDeadline: number

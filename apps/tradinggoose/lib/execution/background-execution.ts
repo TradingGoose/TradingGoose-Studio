@@ -87,8 +87,13 @@ export async function dispatchBackgroundExecution(
       }
     }
   }
-  void runLocal().catch(async (error) => {
+  const trackCopilotWork =
+    payload.executionType === 'copilot'
+      ? (await import('@/lib/copilot/agent/lifecycle')).trackCopilotWork
+      : undefined
+  const work = runLocal().catch(async (error) => {
     const { createLogger } = await import('@/lib/logs/console/logger')
     createLogger('BackgroundExecution').error('Local execution cleanup failed', { id, error })
   })
+  trackCopilotWork?.(work)
 }
