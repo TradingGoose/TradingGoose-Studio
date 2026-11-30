@@ -531,7 +531,13 @@ export async function persistStagedDocuments<T>(
   persist: (staged: Y.Doc[]) => Promise<T>,
   requestId?: string
 ): Promise<T> {
-  const generations = await Promise.all(targets.map(({ doc }) => flushDocumentPersistence(doc)))
+  const persistenceResults = await Promise.allSettled(
+    targets.map(({ doc }) => flushDocumentPersistence(doc))
+  )
+  const generations = persistenceResults.map((result) => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
   const liveStates = targets.map(({ doc }) => Y.encodeStateVector(doc))
   const staging = targets.map(({ doc }) => {
     const staged = new Y.Doc()
@@ -769,7 +775,9 @@ export async function drainYjsSessionTargets(target: YjsRevocationTarget): Promi
   const targetDocuments = Array.from(docs.values()).filter(
     (doc) => sessionIds.has(doc.name) || (!!doc.workspaceId && workspaceIds.has(doc.workspaceId))
   )
-  await Promise.all(targetDocuments.map(discardDocument))
+  const discarded = await Promise.allSettled(targetDocuments.map(discardDocument))
+  const failure = discarded.find((result) => result.status === 'rejected')
+  if (failure?.status === 'rejected') throw failure.reason
 }
 
 async function reconcileConnection(

@@ -112,6 +112,11 @@ vi.doMock('@/lib/logs/console/logger', () => ({
 const mockReconcilePublishedChatsForDeploymentTx = vi.fn()
 const mockReadBootstrappedReviewTargetSnapshot = vi.fn()
 const mockRefreshEntityListSession = vi.fn()
+const mockBeginRealtimeMutation = vi.fn()
+
+vi.doMock('@/lib/yjs/server/mutation-idempotency', () => ({
+  beginRealtimeMutationTransaction: mockBeginRealtimeMutation,
+}))
 
 vi.doMock('@/lib/yjs/server/bootstrap-review-target', () => ({
   readBootstrappedReviewTargetSnapshot: mockReadBootstrappedReviewTargetSnapshot,
@@ -575,6 +580,92 @@ describe('Database Helpers', () => {
   })
 
   describe('saveWorkflowToNormalizedTables', () => {
+    it('commits a workflow mutation receipt with its normalized writes', async () => {
+      const events: string[] = []
+      const tx = createMockTx({ execute: vi.fn(async () => void events.push('write')) })
+      const mutation = {
+        requestId: crypto.randomUUID(),
+        fingerprint: 'bound',
+        deadlineAt: Date.now() + 35_000,
+      }
+      mockBeginRealtimeMutation.mockImplementation(async (store, bound, maximumMs) => {
+        expect(store).toBe(tx)
+        expect(bound).toMatchObject(mutation)
+        expect(maximumMs).toBe(30_000)
+        expect(tx.execute).not.toHaveBeenCalled()
+        events.push('claim')
+        return async (result: unknown) => {
+          expect(tx.update).toHaveBeenCalledOnce()
+          expect(bound.serializeResult(result)).toBe('{"success":true}')
+          events.push('receipt')
+          return result
+        }
+      })
+      mockDb.transaction.mockImplementation(async (run) => {
+        const result = await run(tx)
+        events.push('commit')
+        return result
+      })
+      const doc = new Y.Doc()
+      setWorkflowState(doc, mockWorkflowState)
+      try {
+        await dbHelpers.saveWorkflowYjsDocToDb(mockWorkflowId, doc, mutation)
+        expect(events).toEqual(['claim', 'write', 'receipt', 'commit'])
+        expect(mockBeginRealtimeMutation).toHaveBeenCalledOnce()
+      } finally {
+        doc.destroy()
+      }
+    })
+
+    it.each([
+      ['claim', 425],
+      ['claim', 409],
+      ['write', 500],
+      ['receipt', 500],
+    ])('rolls back a failed %s mutation (%s) without publishing Yjs', async (phase, status) => {
+      const error = Object.assign(new Error('Mutation did not commit'), { status })
+      const tx = createMockTx()
+      const complete = vi.fn(async () => {
+        if (phase === 'receipt') throw error
+      })
+      mockBeginRealtimeMutation.mockImplementation(async () => {
+        if (phase === 'claim') throw error
+        return complete
+      })
+      if (phase === 'write') tx.execute.mockRejectedValueOnce(error)
+      const committed = vi.fn()
+      const rolledBack = vi.fn()
+      mockDb.transaction.mockImplementation(async (run) => {
+        try {
+          const result = await run(tx)
+          committed()
+          return result
+        } catch (error) {
+          rolledBack()
+          throw error
+        }
+      })
+      const doc = new Y.Doc()
+      setWorkflowState(doc, mockWorkflowState)
+      const before = readWorkflowSnapshot(doc)
+      try {
+        await expect(
+          dbHelpers.saveWorkflowYjsDocToDb(mockWorkflowId, doc, {
+            requestId: crypto.randomUUID(),
+            fingerprint: 'bound',
+            deadlineAt: Date.now() + 35_000,
+          })
+        ).rejects.toBe(error)
+        expect(rolledBack).toHaveBeenCalledOnce()
+        expect(committed).not.toHaveBeenCalled()
+        expect(readWorkflowSnapshot(doc)).toEqual(before)
+        if (phase === 'claim') expect(tx.execute).not.toHaveBeenCalled()
+        expect(complete).toHaveBeenCalledTimes(phase === 'receipt' ? 1 : 0)
+      } finally {
+        doc.destroy()
+      }
+    })
+
     beforeEach(() => {
       mockNoConflictingBlockIds()
     })
@@ -612,6 +703,7 @@ describe('Database Helpers', () => {
 
       // Verify transaction was called
       expect(mockTransaction).toHaveBeenCalledTimes(1)
+      expect(mockBeginRealtimeMutation).not.toHaveBeenCalled()
     })
 
     it('should handle empty workflow state gracefully', async () => {

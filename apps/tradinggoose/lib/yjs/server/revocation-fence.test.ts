@@ -79,6 +79,51 @@ describe('Yjs revocation fence', () => {
     expect(statements[1]).toContain('workspace:workspace-1')
   })
 
+  it('waits for the actual drain after its transaction connection rejects', async () => {
+    const { runYjsRevocationTransaction } = await import('./revocation-fence')
+    vi.useFakeTimers()
+    let entered!: () => void
+    const started = new Promise<void>((resolve) => (entered = resolve))
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => (finish = resolve))
+    let disconnect!: (error: Error) => void
+    const closed = new Promise<never>((_, reject) => (disconnect = reject))
+    const tx = { execute: vi.fn(async () => []) }
+    let callback: Promise<unknown> | undefined
+    mockTransaction.mockImplementation((run) => {
+      callback = run(tx)
+      return Promise.race([callback, closed])
+    })
+    const drain = vi.fn(async () => {
+      entered()
+      await held
+    })
+    const mutate = vi.fn().mockRejectedValue(new Error('Mutation failed after connection loss'))
+    const returned = vi.fn()
+    const operation = runYjsRevocationTransaction(
+      { sessionIds: ['held-revocation'] },
+      drain,
+      mutate
+    ).catch(returned)
+    const failure = new Error('Revocation lock connection closed')
+    try {
+      await started
+      disconnect(failure)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(returned).not.toHaveBeenCalled()
+      expect(mutate).not.toHaveBeenCalled()
+      finish()
+      await operation
+      expect(returned).toHaveBeenCalledExactlyOnceWith(failure)
+      expect(drain).toHaveBeenCalledOnce()
+      expect(mutate).toHaveBeenCalledExactlyOnceWith(tx)
+    } finally {
+      finish()
+      await Promise.all([operation, callback?.catch(() => undefined)])
+      vi.useRealTimers()
+    }
+  })
+
   it('rejects a fresh runtime admission while another process owns the exclusive fence', async () => {
     mockTransaction.mockImplementation((run) =>
       run({ execute: vi.fn(async () => [{ acquired: false }]) })

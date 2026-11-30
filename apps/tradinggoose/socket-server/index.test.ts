@@ -34,11 +34,15 @@ import {
 const {
   mockSaveSavedEntityYjsDocToDb,
   mockSaveWorkflowYjsDocToDb,
+  mockClaimRealtimeMutation,
+  mockCompleteRealtimeMutation,
   savedEntityStates,
   savedWorkflowStates,
 } = vi.hoisted(() => ({
   mockSaveSavedEntityYjsDocToDb: vi.fn(),
   mockSaveWorkflowYjsDocToDb: vi.fn(),
+  mockClaimRealtimeMutation: vi.fn(),
+  mockCompleteRealtimeMutation: vi.fn(),
   savedEntityStates: [] as Array<{
     entityKind: string
     entityId: string
@@ -89,6 +93,13 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', async (importOriginal) => ({
     doc.destroy()
     return { state, workspaceId: descriptor.workspaceId }
   }),
+}))
+
+vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
+  ...(await original<object>()),
+  inspectRealtimeMutation: vi.fn(async () => null),
+  claimRealtimeMutation: mockClaimRealtimeMutation,
+  completeRealtimeMutation: mockCompleteRealtimeMutation,
 }))
 
 vi.mock('@/lib/auth', () => ({
@@ -396,7 +407,19 @@ describe('Socket Server Index Integration', () => {
       })
 
       expect(response.statusCode).toBe(200)
-      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith('workflow-1', expect.any(Y.Doc))
+      expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
+        mockClaimRealtimeMutation.mock.calls[0]![0]
+      )
+      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith(
+        'workflow-1',
+        expect.any(Y.Doc),
+        expect.objectContaining({
+          requestId: INTERNAL_MUTATION_HEADERS['x-yjs-request-id'],
+          deadlineAt: Number(INTERNAL_MUTATION_HEADERS['x-yjs-deadline']),
+          fingerprint: expect.any(String),
+        })
+      )
       expect(savedWorkflowStates[0]?.blocks['block-1']).toEqual(
         expect.objectContaining({
           id: 'block-1',
@@ -435,6 +458,10 @@ describe('Socket Server Index Integration', () => {
       )
 
       expect(response.statusCode).toBe(200)
+      expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
+        mockClaimRealtimeMutation.mock.calls[0]![0]
+      )
       expect(JSON.parse(response.body)).toEqual({
         success: true,
         fields: {

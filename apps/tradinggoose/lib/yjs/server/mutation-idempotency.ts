@@ -54,14 +54,18 @@ export function createRealtimeMutation(input: {
 
 async function recordedMutation(
   store: Pick<MutationStore, 'select'>,
-  requestId: string
-): Promise<{ fingerprint?: unknown; result?: unknown } | undefined> {
-  const [recorded] = await store
+  requestId: string,
+  lock = false
+): Promise<{ fingerprint?: unknown; result?: unknown; completed?: unknown } | undefined> {
+  const query = store
     .select({ result: idempotencyKey.result })
     .from(idempotencyKey)
     .where(and(eq(idempotencyKey.key, requestId), eq(idempotencyKey.namespace, MUTATION_NAMESPACE)))
     .limit(1)
-  return recorded?.result as { fingerprint?: unknown; result?: unknown } | undefined
+  const [recorded] = await (lock ? query.for('update') : query)
+  return recorded?.result as
+    | { fingerprint?: unknown; result?: unknown; completed?: unknown }
+    | undefined
 }
 
 export function getRealtimeMutationTransactionTimeout(
@@ -75,9 +79,13 @@ export function getRealtimeMutationTransactionTimeout(
   return Math.min(maximumMs, remaining)
 }
 
-export async function inspectRealtimeMutation(mutation: RealtimeMutation): Promise<string | null> {
-  const recorded = await recordedMutation(db, mutation.requestId)
+export async function inspectRealtimeMutation(
+  mutation: RealtimeMutation,
+  store: Pick<MutationStore, 'select'> = db
+): Promise<string | null> {
+  const recorded = await recordedMutation(store, mutation.requestId)
   if (recorded?.fingerprint === mutation.fingerprint) {
+    if (recorded.completed !== true) fail(425, 'Realtime mutation is still running')
     if (typeof recorded.result !== 'string') fail(500, 'Realtime mutation result is incomplete')
     return recorded.result
   }
@@ -86,6 +94,67 @@ export async function inspectRealtimeMutation(mutation: RealtimeMutation): Promi
   }
   getRealtimeMutationTransactionTimeout(mutation.deadlineAt, Number.POSITIVE_INFINITY)
   return null
+}
+
+export async function settleRealtimeMutation(
+  mutation: RealtimeMutation,
+  failureResult: string
+): Promise<string> {
+  return db.transaction(async (tx) => {
+    // A conflicting insert waits for the writer before the next statement reads its outcome.
+    await tx
+      .insert(idempotencyKey)
+      .values({
+        key: mutation.requestId,
+        namespace: MUTATION_NAMESPACE,
+        result: { fingerprint: mutation.fingerprint, result: failureResult, completed: true },
+      })
+      .onConflictDoNothing({ target: [idempotencyKey.key, idempotencyKey.namespace] })
+    const result = await inspectRealtimeMutation(mutation, tx)
+    if (result === null) fail(500, 'Realtime mutation outcome is unavailable')
+    return result
+  })
+}
+
+export async function claimRealtimeMutation(mutation: RealtimeMutation): Promise<void> {
+  getRealtimeMutationTransactionTimeout(mutation.deadlineAt, Number.POSITIVE_INFINITY)
+  const inserted = await db
+    .insert(idempotencyKey)
+    .values({
+      key: mutation.requestId,
+      namespace: MUTATION_NAMESPACE,
+      result: { fingerprint: mutation.fingerprint },
+    })
+    .onConflictDoNothing({ target: [idempotencyKey.key, idempotencyKey.namespace] })
+    .returning({ key: idempotencyKey.key })
+  if (inserted.length === 0) {
+    await inspectRealtimeMutation(mutation)
+    fail(425, 'Realtime mutation replay required')
+  }
+}
+
+export async function completeRealtimeMutation(mutation: RealtimeMutation): Promise<void> {
+  await db.transaction(async (tx) => {
+    const recorded = await recordedMutation(tx, mutation.requestId, true)
+    if (recorded?.fingerprint !== mutation.fingerprint)
+      fail(409, 'Realtime mutation admission is unavailable')
+    if (recorded.completed === true) return
+    await tx
+      .update(idempotencyKey)
+      .set({
+        result: {
+          fingerprint: mutation.fingerprint,
+          result: recorded.result ?? JSON.stringify({ success: false }),
+          completed: true,
+        },
+      })
+      .where(
+        and(
+          eq(idempotencyKey.key, mutation.requestId),
+          eq(idempotencyKey.namespace, MUTATION_NAMESPACE)
+        )
+      )
+  })
 }
 
 export async function beginRealtimeMutationTransaction(
@@ -100,26 +169,11 @@ export async function beginRealtimeMutationTransaction(
     sql`select set_config('transaction_timeout', ${String(Math.floor(timeoutMs))}, true)`
   )
   if (mutation) {
-    const inserted = await store
-      .insert(idempotencyKey)
-      .values({
-        key: mutation.requestId,
-        namespace: MUTATION_NAMESPACE,
-        result: { fingerprint: mutation.fingerprint },
-      })
-      .onConflictDoNothing({
-        target: [idempotencyKey.key, idempotencyKey.namespace],
-      })
-      .returning({ key: idempotencyKey.key })
-    if (inserted.length === 0) {
-      const recorded = await recordedMutation(store, mutation.requestId)
-      fail(
-        recorded?.fingerprint === mutation.fingerprint ? 425 : 409,
-        recorded?.fingerprint === mutation.fingerprint
-          ? 'Realtime mutation replay required'
-          : 'Realtime mutation request ID was reused'
-      )
-    }
+    const recorded = await recordedMutation(store, mutation.requestId, true)
+    if (recorded?.fingerprint !== mutation.fingerprint)
+      fail(409, 'Realtime mutation admission is unavailable')
+    if (recorded.completed === true || recorded.result !== undefined)
+      fail(425, 'Realtime mutation replay required')
   }
   return async (result) => {
     if (mutation) {

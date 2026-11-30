@@ -4,9 +4,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { mockDbTransaction, mockFetch, mockLogger } = vi.hoisted(() => ({
+const { mockDbTransaction, mockFetch, mockSettle, mockLogger } = vi.hoisted(() => ({
   mockDbTransaction: vi.fn(),
   mockFetch: vi.fn(),
+  mockSettle: vi.fn(),
   mockLogger: {
     warn: vi.fn(),
     error: vi.fn(),
@@ -15,6 +16,11 @@ const { mockDbTransaction, mockFetch, mockLogger } = vi.hoisted(() => ({
 
 vi.mock('@tradinggoose/db', () => ({
   db: { transaction: mockDbTransaction },
+}))
+
+vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
+  ...(await original<object>()),
+  settleRealtimeMutation: mockSettle,
 }))
 
 vi.mock('@/lib/env', () => ({
@@ -29,6 +35,7 @@ vi.mock('@/lib/logs/console/logger', () => ({
 beforeEach(() => {
   vi.resetModules()
   mockFetch.mockReset()
+  mockSettle.mockReset().mockResolvedValue(JSON.stringify({ success: false }))
   mockDbTransaction.mockReset()
   mockLogger.warn.mockReset()
   mockLogger.error.mockReset()
@@ -183,7 +190,133 @@ describe('applyEntityStateInSocketServer', () => {
   })
 })
 
+describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
+  '%s mutation settlement',
+  (kind) => {
+    it.each([true, false])(
+      'waits for confirmation after expiry (committed: %s)',
+      async (committed) => {
+        vi.useFakeTimers()
+        const timeout = vi
+          .spyOn(AbortSignal, 'timeout')
+          .mockReturnValue(new AbortController().signal)
+        const bridge = await import('./snapshot-bridge')
+        const { createDefaultDashboardLayoutProjection } = await import('@/widgets/layout-document')
+        const content = createDefaultDashboardLayoutProjection()
+        const fields = { description: 'Committed', content: 'Saved text' }
+        const raw = kind === 'entity' ? fields : kind === 'structure' ? null : content
+        let confirm!: () => void
+        const receipt = new Promise<void>((resolve) => (confirm = resolve))
+        mockFetch.mockRejectedValue(new DOMException('Response expired', 'TimeoutError'))
+        mockSettle
+          .mockRejectedValueOnce(new Error('Confirmation read failed'))
+          .mockImplementationOnce(async () => {
+            await receipt
+            return JSON.stringify(committed ? raw : { success: false })
+          })
+        const layout = {
+          entityId: 'layout-1',
+          workspaceId: 'workspace-1',
+          ownerUserId: 'user-1',
+          expectedReviewBaseStateHash: 'reviewed',
+        }
+        const operation =
+          kind === 'entity'
+            ? bridge.applyEntityStateInSocketServer(
+                'skill-1',
+                'skill',
+                'workspace-1',
+                'user-1',
+                fields
+              )
+            : kind === 'layout'
+              ? bridge.applyDashboardLayoutEditInSocketServer({
+                  ...layout,
+                  entityDocument: 'layout',
+                  removedPanelIds: [],
+                })
+              : kind === 'widget'
+                ? bridge.applyDashboardWidgetEditInSocketServer({
+                    ...layout,
+                    panelId: 'panel-1',
+                    patch: { params: {} },
+                  })
+                : bridge.applyDashboardStructureMutationInSocketServer({ ...layout, mutation: {} })
+        let outcome: { value?: unknown; error?: unknown } | undefined
+        const settled = operation.then(
+          (value) => {
+            outcome = { value }
+          },
+          (error) => {
+            outcome = { error }
+          }
+        )
+        try {
+          await vi.advanceTimersByTimeAsync((kind === 'entity' ? 40_000 : 70_000) + 500)
+          expect(outcome).toBeUndefined()
+          expect(mockSettle).toHaveBeenCalledTimes(2)
+          const headers = mockFetch.mock.calls.map(([, init]) => new Headers(init.headers))
+          expect(new Set(headers.map((value) => value.get('x-yjs-request-id'))).size).toBe(1)
+          expect(new Set(headers.map((value) => value.get('x-yjs-deadline'))).size).toBe(1)
+          const [url, init] = mockFetch.mock.calls[0]!
+          const { createRealtimeMutation } = await import('./mutation-idempotency')
+          expect(mockSettle).toHaveBeenLastCalledWith(
+            createRealtimeMutation({
+              requestId: headers[0]!.get('x-yjs-request-id')!,
+              deadline: headers[0]!.get('x-yjs-deadline')!,
+              method: 'POST',
+              pathname: new URL(url).pathname,
+              actorUserId: 'user-1',
+              body: JSON.parse(init.body),
+            }),
+            JSON.stringify({ success: false })
+          )
+          confirm()
+          await settled
+          if (committed) expect(outcome).toEqual({ value: kind === 'structure' ? undefined : raw })
+          else
+            expect(outcome).toMatchObject({
+              error: expect.objectContaining({ message: 'Response expired' }),
+            })
+        } finally {
+          confirm()
+          await settled
+          timeout.mockRestore()
+        }
+      }
+    )
+  }
+)
+
 describe('applyWorkflowPatchInSocketServer', () => {
+  it.each([true, false])(
+    'confirms a lost response before reporting commit %s',
+    async (committed) => {
+      mockFetch.mockRejectedValueOnce(new TypeError('response lost'))
+      mockSettle.mockResolvedValueOnce(JSON.stringify({ success: committed }))
+      const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
+      const patch = { variables: {} }
+      const result = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', patch)
+      if (committed) await expect(result).resolves.toBeUndefined()
+      else await expect(result).rejects.toThrow('response lost')
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(mockSettle).toHaveBeenCalledOnce()
+      const headers = new Headers(mockFetch.mock.calls[0]![1].headers)
+      const { createRealtimeMutation } = await import('./mutation-idempotency')
+      expect(mockSettle).toHaveBeenCalledWith(
+        createRealtimeMutation({
+          requestId: headers.get('x-yjs-request-id')!,
+          deadline: headers.get('x-yjs-deadline')!,
+          method: 'POST',
+          pathname: '/internal/yjs/workflows/workflow-1/apply-state',
+          actorUserId: 'user-1',
+          body: patch,
+        }),
+        JSON.stringify({ success: false })
+      )
+    }
+  )
+
   it('returns a socket writer’s stale review without retrying the patch', async () => {
     mockFetch.mockResolvedValueOnce(
       new Response(
@@ -203,6 +336,7 @@ describe('applyWorkflowPatchInSocketServer', () => {
       })
     ).rejects.toMatchObject({ status: 409, code: 'stale_server_tool_review', retryable: true })
     expect(mockFetch).toHaveBeenCalledOnce()
+    expect(mockFetch.mock.calls[0]![1].signal).toBeUndefined()
   })
 
   it('retries only transient admission conflicts without an attempt budget', async () => {

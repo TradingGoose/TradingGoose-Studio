@@ -37,6 +37,7 @@ import * as runtime from '@/lib/mastra/runtime'
 import { type NativeUsage, sumNativeUsage } from '@/lib/mastra/usage'
 import { POST as handleStudioRequest } from '@/app/api/copilot/native/route'
 import { POST as handleWorkerRequest } from '@/app/api/copilot/native/tool/route'
+import { createDefaultDashboardLayoutProjection } from '@/widgets/layout-document'
 import { createCopilotAgent } from './agent'
 import { readCopilotRun } from './context'
 import {
@@ -70,6 +71,7 @@ const m = vi.hoisted(() => ({
   session: vi.fn(),
   access: vi.fn(),
   fetch: vi.fn(),
+  settleMutation: vi.fn(),
   after: vi.fn((operation: () => Promise<void>) => operation()),
   admit: vi.fn(),
   accept: vi.fn(),
@@ -89,6 +91,7 @@ const m = vi.hoisted(() => ({
   executions: new Map<string, Promise<void>>(),
   startJobs: true,
   receipts: new Map<string, { id: string; identifier: string; value: string }>(),
+  mutations: new Map<string, { key: string; namespace: string; result: unknown }>(),
 }))
 vi.mock('@/lib/mastra/runtime', () => ({
   getMastra: async () => m.mastra,
@@ -170,31 +173,53 @@ vi.mock('@tradinggoose/db', () => {
     select: () => ({
       from: () => ({
         where: (matches: (row: unknown) => boolean) => {
-          const rows = [...m.receipts.values()].filter(matches)
+          const rows = [...m.receipts.values(), ...m.mutations.values()].filter(matches)
           return Object.assign(Promise.resolve(rows), {
-            limit: async (n: number) => rows.slice(0, n),
+            limit: (n: number) => {
+              const result = Promise.resolve(rows.slice(0, n))
+              return Object.assign(result, { for: () => result })
+            },
           })
         },
       }),
     }),
     update: () => ({
-      set: ({ value }: { value: string }) => ({
+      set: (values: { value?: string; result?: unknown }) => ({
         where: async (matches: (row: unknown) => boolean) => {
           for (const row of m.receipts.values())
-            if (matches(row)) m.receipts.set(row.id, { ...row, value })
+            if (matches(row) && values.value !== undefined)
+              m.receipts.set(row.id, { ...row, value: values.value })
+          for (const [key, row] of m.mutations)
+            if (matches(row) && 'result' in values)
+              m.mutations.set(key, { ...row, result: values.result })
         },
       }),
     }),
     insert: () => ({
-      values: (row: { id: string; identifier: string; value: string }) => ({
-        onConflictDoNothing: () => ({
-          returning: async () => {
+      values: (
+        row:
+          | { id: string; identifier: string; value: string }
+          | { key: string; namespace: string; result: unknown }
+      ) => ({
+        onConflictDoNothing: () => {
+          const returning = async () => {
+            if ('key' in row) {
+              const key = `${row.namespace}:${row.key}`
+              if (m.mutations.has(key)) return []
+              m.mutations.set(key, row)
+              return [{ key: row.key }]
+            }
             if (row.id.startsWith('copilot:cancel:')) await m.cancelInsert()
             if (m.receipts.has(row.id)) return []
             m.receipts.set(row.id, row)
             return [{ id: row.id }]
-          },
-        }),
+          }
+          return {
+            returning,
+            then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) =>
+              returning().then(resolve, reject),
+          }
+        },
       }),
     }),
   }
@@ -210,6 +235,10 @@ vi.mock('@tradinggoose/db', () => {
     },
   }
 })
+vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
+  ...(await original<object>()),
+  settleRealtimeMutation: m.settleMutation,
+}))
 vi.mock('drizzle-orm', async (original) => ({
   ...(await original<object>()),
   eq: (field: { name: string }, value: unknown) => (row: Record<string, unknown>) =>
@@ -420,6 +449,7 @@ beforeEach(async () => {
   })
   m.contacts.length = 0
   m.receipts.clear()
+  m.mutations.clear()
   m.jobs.clear()
   m.executions.clear()
   m.startJobs = true
@@ -436,6 +466,7 @@ beforeEach(async () => {
   })
   m.access.mockResolvedValue({ hasAccess: true })
   m.fetch.mockRejectedValue(new Error('Unexpected network request'))
+  m.settleMutation.mockReset().mockResolvedValue(JSON.stringify({ success: false }))
   vi.stubEnv('INTERNAL_API_SECRET', 'copilot-service-test-signing-secret-123456')
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://studio.example.test')
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1615,6 +1646,302 @@ describe('Copilot background execution and native history', () => {
       vi.useRealTimers()
     }
   })
+
+  it.each([
+    { kind: 'workflow', phase: 'write', delivery: 'received', committed: true },
+    { kind: 'workflow', phase: 'write', delivery: 'lost', committed: true },
+    { kind: 'workflow', phase: 'write', delivery: 'lost', committed: false },
+    { kind: 'entity', phase: 'write', delivery: 'expired', committed: true },
+    { kind: 'entity', phase: 'write', delivery: 'expired', committed: false },
+    { kind: 'dashboard', phase: 'write', delivery: 'expired', committed: true },
+    { kind: 'dashboard', phase: 'write', delivery: 'expired', committed: false },
+    { kind: 'workflow', phase: 'pre-claim flush', delivery: 'lost', committed: false },
+    { kind: 'dashboard', phase: 'pre-claim drain', delivery: 'expired', committed: false },
+    { kind: 'dashboard', phase: 'post-commit cleanup', delivery: 'expired', committed: true },
+  ])(
+    'retains a $kind edit until settlement (phase: $phase, response: $delivery, commit: $committed)',
+    async ({ kind, phase, delivery, committed }) => {
+      m.startJobs = false
+      const fields = { description: 'Updated skill', content: 'Use the updated process.' }
+      const content = createDefaultDashboardLayoutProjection()
+      const entityId = kind === 'entity' ? 'skill' : kind === 'dashboard' ? 'layout' : 'workflow'
+      const entityDocument =
+        kind === 'entity'
+          ? JSON.stringify(fields)
+          : kind === 'dashboard'
+            ? JSON.stringify({ layout: { type: 'panel', widget: { key: 'data_chart' } } })
+            : 'flowchart TD\n  fn1[Function]'
+      setModel({
+        tool:
+          kind === 'entity' ? 'edit_skill' : kind === 'dashboard' ? 'edit_layout' : 'edit_workflow',
+        args: { entityId, entityDocument },
+      })
+      const entered = deferred()
+      const finish = deferred()
+      const persisted = vi.fn()
+      const lost = deferred()
+      const admission = deferred()
+      const actual =
+        phase === 'write'
+          ? undefined
+          : await vi.importActual<typeof import('@/lib/yjs/server/mutation-idempotency')>(
+              '@/lib/yjs/server/mutation-idempotency'
+            )
+      let mutation: import('@/lib/yjs/server/mutation-idempotency').RealtimeMutation | undefined
+      const result = !committed
+        ? { success: false }
+        : kind === 'entity'
+          ? fields
+          : kind === 'dashboard'
+            ? content
+            : { success: true }
+      const writing = (async () => {
+        if (!actual) {
+          await finish.promise
+          if (committed) persisted()
+          return result
+        }
+        await admission.promise
+        if (!mutation) throw new Error('Missing remote mutation identity')
+        await actual.claimRealtimeMutation(mutation)
+        entered.resolve()
+        try {
+          if (phase !== 'post-commit cleanup') await finish.promise
+          try {
+            await db.transaction(async (tx) => {
+              const complete = await actual.beginRealtimeMutationTransaction(
+                tx,
+                { ...mutation!, serializeResult: () => JSON.stringify(result) },
+                30_000
+              )
+              if (committed) persisted()
+              return complete(result)
+            })
+          } catch (error) {
+            if (committed) throw error
+            expect(error).toMatchObject({ status: 408 })
+          }
+          if (phase === 'post-commit cleanup') await finish.promise
+          return result
+        } finally {
+          await actual.completeRealtimeMutation(mutation)
+        }
+      })()
+      m.fetch.mockImplementation((url, init: RequestInit) => {
+        if (actual && !mutation) {
+          const headers = new Headers(init.headers)
+          mutation = actual.createRealtimeMutation({
+            requestId: headers.get('x-yjs-request-id')!,
+            deadline: headers.get('x-yjs-deadline')!,
+            method: init.method!,
+            pathname: new URL(String(url)).pathname,
+            actorUserId: headers.get('x-yjs-actor-user-id')!,
+            body: JSON.parse(String(init.body)),
+          })
+          admission.resolve()
+        }
+        if (!actual) entered.resolve()
+        return new Promise<Response>((resolve, reject) => {
+          if (delivery === 'lost') lost.promise.then(() => reject(new TypeError('response lost')))
+          else
+            writing.then(
+              (result) =>
+                resolve(
+                  Response.json(
+                    kind === 'entity'
+                      ? { fields: result }
+                      : kind === 'dashboard'
+                        ? { content: result }
+                        : result
+                  )
+                ),
+              reject
+            )
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      })
+      if (actual) m.settleMutation.mockImplementation(actual.settleRealtimeMutation)
+      else if (delivery !== 'received')
+        m.settleMutation
+          .mockRejectedValueOnce(new Error('confirmation unavailable'))
+          .mockImplementationOnce(async () => JSON.stringify(await writing))
+      const {
+        applyWorkflowPatchInSocketServer,
+        applyEntityStateInSocketServer,
+        applyDashboardLayoutEditInSocketServer,
+      } = await import('@/lib/yjs/server/snapshot-bridge')
+      m.route.mockImplementationOnce(async (_name, _args, context) => {
+        if (kind === 'entity') {
+          const saved = await applyEntityStateInSocketServer(
+            entityId,
+            'skill',
+            scope.workspaceId!,
+            context.userId,
+            fields
+          )
+          return {
+            success: true,
+            workspaceId: scope.workspaceId,
+            entityKind: 'skill',
+            entityId,
+            entityName: 'Changed',
+            documentFormat: 'tg-skill-document-v1',
+            entityDocument: JSON.stringify(saved),
+          }
+        }
+        if (kind === 'dashboard') {
+          const saved = await applyDashboardLayoutEditInSocketServer({
+            entityId,
+            workspaceId: scope.workspaceId!,
+            ownerUserId: context.userId,
+            entityDocument,
+            removedPanelIds: [],
+            expectedReviewBaseStateHash: 'reviewed',
+          })
+          return {
+            success: true,
+            workspaceId: scope.workspaceId,
+            ownerUserId: context.userId,
+            entityKind: 'dashboard_layout',
+            entityId,
+            entityName: 'Changed',
+            documentFormat: 'tg-dashboard-layout-document-v3',
+            entityDocument: JSON.stringify(saved),
+          }
+        }
+        await applyWorkflowPatchInSocketServer(entityId, context.userId, { variables: {} })
+        return {
+          entityKind: 'workflow',
+          entityId,
+          entityName: 'Changed',
+          documentFormat: 'tg-workflow-graph-mermaid-v1',
+          entityDocument,
+        }
+      })
+      const { result: accepted } = await message({ accessLevel: 'full' })
+      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const { threadId, runId } = accepted
+      vi.useFakeTimers({
+        toFake: [
+          'Date',
+          'performance',
+          'setInterval',
+          'clearInterval',
+          'setTimeout',
+          'clearTimeout',
+        ],
+      })
+      const nativeTimeout = AbortSignal.timeout
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((milliseconds) => {
+        if (milliseconds !== 10_000 && kind === 'workflow' && !actual)
+          return nativeTimeout(milliseconds)
+        const controller = new AbortController()
+        setTimeout(
+          () => controller.abort(new DOMException('Timed out', 'TimeoutError')),
+          milliseconds
+        )
+        return controller.signal
+      })
+      let running: Promise<void> | undefined
+      let stopping: ReturnType<typeof command> | undefined
+      const stopped = vi.fn()
+      try {
+        running = executeJob(runId)
+        await entered.promise
+        if (delivery === 'expired') {
+          await vi.advanceTimersByTimeAsync((kind === 'entity' ? 40_000 : 70_000) + 251)
+        } else if (actual) {
+          lost.resolve()
+          await vi.advanceTimersByTimeAsync(10_001)
+        } else {
+          stopping = command({ command: 'cancel', threadId, runId }).finally(stopped)
+          await vi.waitFor(async () =>
+            expect(await readCopilotCancellation(runId)).toBe('draining')
+          )
+          if (delivery === 'lost') lost.resolve()
+          await vi.advanceTimersByTimeAsync(10_001)
+        }
+        const owner = await readCopilotThreadOwnership(scope, threadId)
+        expect(owner).toMatchObject({ live: true, ownerId: runId })
+        expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBe(owner!.generation)
+        if (delivery === 'expired' || actual) {
+          stopping = command({ command: 'cancel', threadId, runId }).finally(stopped)
+          await vi.waitFor(async () =>
+            expect(await readCopilotCancellation(runId)).toBe('draining')
+          )
+        }
+        const workflows = (await m.storage.getStore('workflows'))!
+        expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
+        expect((await message({ threadId })).response.status).toBe(409)
+        expect(stopped).not.toHaveBeenCalled()
+        expect(persisted).toHaveBeenCalledTimes(phase === 'post-commit cleanup' ? 1 : 0)
+        if (actual) {
+          expect(m.settleMutation).toHaveBeenCalled()
+          await expect(actual.inspectRealtimeMutation(mutation!)).rejects.toMatchObject({
+            status: 425,
+          })
+        } else expect(m.settleMutation).toHaveBeenCalledTimes(delivery === 'received' ? 0 : 2)
+        const path =
+          kind === 'entity'
+            ? '/internal/yjs/entities/skill/apply-state'
+            : kind === 'dashboard'
+              ? '/internal/yjs/dashboard-layouts/layout/edit'
+              : '/internal/yjs/workflows/workflow/apply-state'
+        const headers = m.fetch.mock.calls.map(([, init]) => new Headers(init.headers))
+        expect(new Set(headers.map((value) => value.get('x-yjs-request-id'))).size).toBe(1)
+        expect(new Set(headers.map((value) => value.get('x-yjs-deadline'))).size).toBe(1)
+        for (const [url, init] of m.fetch.mock.calls) {
+          expect(new URL(String(url)).pathname).toBe(path)
+          expect(new Headers(init.headers).get('x-yjs-actor-user-id')).toBe(scope.actorUserId)
+          expect(init.method).toBe('POST')
+          if (kind !== 'workflow')
+            expect(JSON.parse(init.body)).toMatchObject({ workspaceId: scope.workspaceId })
+          if (kind === 'dashboard')
+            expect(JSON.parse(init.body)).toMatchObject({ ownerUserId: scope.actorUserId })
+        }
+        if (actual) {
+          await vi.advanceTimersByTimeAsync(30_001)
+          expect((await stopping)?.response.status).toBe(503)
+          expect(await readCopilotCancellation(runId)).toBe('draining')
+          expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBe(owner!.generation)
+          expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
+          expect((await message({ threadId })).response.status).toBe(409)
+          await expect(actual.inspectRealtimeMutation(mutation!)).rejects.toMatchObject({
+            status: 425,
+          })
+          stopping = command({ command: 'cancel', threadId, runId })
+        }
+        finish.resolve()
+        if (actual) await vi.advanceTimersByTimeAsync(250)
+        await Promise.all([running, stopping])
+        expect((await stopping)?.result).toEqual({ status: 'cancel_requested', runId })
+        expect(await readCopilotCancellation(runId)).toBe('settled')
+        expect(await workflows.getWorkflowRunById({ runId })).toBeNull()
+        expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBeNull()
+        expect(persisted).toHaveBeenCalledTimes(committed ? 1 : 0)
+        if (actual)
+          await expect(actual.inspectRealtimeMutation(mutation!)).resolves.toBe(
+            JSON.stringify(result)
+          )
+        expect(m.fetch).toHaveBeenCalledTimes(delivery === 'expired' ? 2 : 1)
+        expect(m.route).toHaveBeenCalledOnce()
+        expect(m.dispatch).toHaveBeenCalledOnce()
+        expect(m.cancelInsert).toHaveBeenCalledTimes(actual ? 2 : 1)
+        expect(m.contacts).toHaveLength(1)
+        m.startJobs = true
+        setModel({ text: 'Ready after the workflow save' })
+        expect((await message({ threadId })).result).toMatchObject({
+          text: 'Ready after the workflow save',
+        })
+      } finally {
+        lost.resolve()
+        finish.resolve()
+        await Promise.all([running, stopping])
+        timeout.mockRestore()
+        vi.useRealTimers()
+      }
+    }
+  )
 
   it.each(['expired before observation', 'expired after preflight', 'released after preflight'])(
     'settles a preflight owner %s and continues the same conversation without replay',

@@ -24,6 +24,7 @@ import {
 import { SavedEntityRealtimeRequiredError } from '@/lib/yjs/entity-state'
 import { applyWorkflowState } from '@/lib/yjs/server/apply-workflow-state'
 import { ReviewTargetBootstrapError } from '@/lib/yjs/server/bootstrap-review-target'
+import { createRealtimeMutation } from '@/lib/yjs/server/mutation-idempotency'
 import {
   getVariablesSnapshot,
   readWorkflowSnapshot,
@@ -48,6 +49,9 @@ const mocks = vi.hoisted(() => ({
   commitDashboardStructure: vi.fn(),
   drainTargets: vi.fn(),
   inspectRealtimeMutation: vi.fn(),
+  claimRealtimeMutation: vi.fn(),
+  completeRealtimeMutation: vi.fn(),
+  settleRealtimeMutation: vi.fn(),
   runRevocation: vi.fn(),
 }))
 
@@ -83,6 +87,9 @@ vi.mock('@/lib/yjs/server/revocation-fence', async (importOriginal) => ({
 vi.mock('@/lib/yjs/server/mutation-idempotency', async (importOriginal) => ({
   ...(await importOriginal()),
   inspectRealtimeMutation: mocks.inspectRealtimeMutation,
+  claimRealtimeMutation: mocks.claimRealtimeMutation,
+  completeRealtimeMutation: mocks.completeRealtimeMutation,
+  settleRealtimeMutation: mocks.settleRealtimeMutation,
 }))
 
 vi.mock('@/socket-server/yjs/entity-list-session', () => ({
@@ -277,6 +284,9 @@ describe('socket internal HTTP Yjs routes', () => {
     mocks.refreshActiveEntityList.mockResolvedValue(null)
     mocks.saveDashboard.mockResolvedValue({})
     mocks.inspectRealtimeMutation.mockResolvedValue(null)
+    mocks.claimRealtimeMutation.mockResolvedValue(undefined)
+    mocks.completeRealtimeMutation.mockResolvedValue(undefined)
+    mocks.settleRealtimeMutation.mockResolvedValue('{"success":false}')
     mocks.drainTargets.mockResolvedValue(undefined)
     mocks.runRevocation.mockImplementation(async (target, drain, mutation) => {
       await drain(target)
@@ -412,6 +422,199 @@ describe('socket internal HTTP Yjs routes', () => {
     expect(mocks.acquireDocument).not.toHaveBeenCalled()
   })
 
+  it.each([true, false])(
+    'replays an authorized workflow outcome (%s) before stale review validation',
+    async (success) => {
+      const doc = new Y.Doc()
+      setVariables(doc, { risk: { value: 20 } })
+      documents.set('workflow-1', doc)
+      mocks.inspectRealtimeMutation.mockResolvedValueOnce(JSON.stringify({ success }))
+      const response = await invoke('POST', '/internal/yjs/workflows/workflow-1/apply-state', {
+        variables: { risk: { value: 10 } },
+        expectedReviewBaseStateHash: 'stale',
+      })
+      if (success) expect(response).toEqual({ status: 200, body: { success: true } })
+      else expect(response).toMatchObject({ status: 409 })
+      expect(mocks.inspectRealtimeMutation.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.acquireDocument.mock.invocationCallOrder[0]!
+      )
+      expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+      expect(mocks.claimRealtimeMutation).not.toHaveBeenCalled()
+      expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+      expect(getVariablesSnapshot(doc)).toEqual({ risk: { value: 20 } })
+    }
+  )
+
+  it('authorizes workflow writes before reading a mutation receipt', async () => {
+    mocks.acquireDocument.mockRejectedValueOnce(
+      new ReviewTargetBootstrapError(403, 'Access denied')
+    )
+    await expect(
+      invoke('POST', '/internal/yjs/workflows/workflow-1/apply-state', { variables: {} })
+    ).resolves.toMatchObject({ status: 403 })
+    expect(mocks.inspectRealtimeMutation).not.toHaveBeenCalled()
+    expect(mocks.claimRealtimeMutation).not.toHaveBeenCalled()
+    expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+    expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('does not execute or complete an unconfirmed mutation claim', async () => {
+    mocks.claimRealtimeMutation.mockRejectedValueOnce(
+      Object.assign(new Error('Claim response lost'), { status: 503 })
+    )
+    await expect(
+      invoke('POST', '/internal/yjs/workflows/workflow-1/apply-state', { variables: {} })
+    ).resolves.toMatchObject({ status: 503 })
+    expect(mocks.claimRealtimeMutation).toHaveBeenCalledOnce()
+    expect(mocks.persistStaged).not.toHaveBeenCalled()
+    expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+    expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+  })
+
+  it.each(['workflow', 'entity', 'dashboard'])(
+    'owns the %s mutation through preparation, document cleanup and confirmation retry',
+    async (kind) => {
+      const events: string[] = []
+      let prepared!: () => void
+      let prepare!: () => void
+      let cleaning!: () => void
+      let cleanup!: () => void
+      let confirm!: () => void
+      const preparation = new Promise<void>((resolve) => (prepare = resolve))
+      const entered = new Promise<void>((resolve) => (prepared = resolve))
+      const cleaned = new Promise<void>((resolve) => (cleanup = resolve))
+      const cleanupEntered = new Promise<void>((resolve) => (cleaning = resolve))
+      const confirmation = new Promise<void>((resolve) => (confirm = resolve))
+      const acquire = mocks.acquireDocument.getMockImplementation()!
+      const persist = mocks.persistStaged.getMockImplementation()!
+      mocks.acquireDocument.mockImplementationOnce(async (id, options, use) => {
+        try {
+          return await acquire(id, options, (doc: Y.Doc, admission?: DocumentAdmission) => {
+            events.push('authorized')
+            return use(doc, admission)
+          })
+        } finally {
+          events.push('cleanup')
+          cleaning()
+          await cleaned
+          events.push('cleaned')
+        }
+      })
+      mocks.persistStaged.mockImplementationOnce(async (...args) => {
+        events.push('prepare')
+        prepared()
+        await preparation
+        const value = await persist(...args)
+        events.push('persisted')
+        return value
+      })
+      mocks.claimRealtimeMutation.mockImplementationOnce(async () => void events.push('claim'))
+      mocks.completeRealtimeMutation
+        .mockRejectedValueOnce(new Error('Completion unavailable'))
+        .mockImplementationOnce(async () => {
+          events.push('confirm')
+          await confirmation
+        })
+      setDashboardDocuments()
+      const responded = vi.fn()
+      const request = (
+        kind === 'workflow'
+          ? invoke('POST', '/internal/yjs/workflows/workflow-1/apply-state', { variables: {} })
+          : kind === 'entity'
+            ? invoke('POST', '/internal/yjs/entities/skill-1/apply-state', {
+                entityKind: 'skill',
+                workspaceId: 'workspace-1',
+                fields: { description: '', content: 'Saved' },
+              })
+            : invokeDashboardEdit({
+                mutation: 'structure',
+                structure: { type: 'replace', panelId: 'panel-1', widgetKey: 'watchlist' },
+              })
+      ).then((result) => {
+        responded(result)
+        return result
+      })
+      try {
+        await entered
+        expect(events).toEqual(['authorized', 'claim', 'prepare'])
+        expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+        expect(mocks.saveEntity).not.toHaveBeenCalled()
+        expect(mocks.commitDashboardStructure).not.toHaveBeenCalled()
+        expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+        prepare()
+        await cleanupEntered
+        expect(events).toEqual(['authorized', 'claim', 'prepare', 'persisted', 'cleanup'])
+        expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+        expect(responded).not.toHaveBeenCalled()
+        cleanup()
+        await vi.waitFor(() => expect(mocks.completeRealtimeMutation).toHaveBeenCalledTimes(2))
+        expect(responded).not.toHaveBeenCalled()
+        expect(mocks.completeRealtimeMutation).toHaveBeenLastCalledWith(
+          mocks.claimRealtimeMutation.mock.calls[0]![0]
+        )
+        confirm()
+        expect(await request).toMatchObject({ status: 200 })
+        expect(events).toEqual([
+          'authorized',
+          'claim',
+          'prepare',
+          'persisted',
+          'cleanup',
+          'cleaned',
+          'confirm',
+        ])
+      } finally {
+        prepare()
+        cleanup()
+        confirm()
+        await request
+        mocks.persistStaged.mockImplementation(persist)
+      }
+    }
+  )
+
+  it.each(['actor', 'body'])(
+    'binds a workflow mutation to its raw %s before writing',
+    async (changed) => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+      const body = { variables: { risk: { value: 10 } }, clientVersion: 1 }
+      let fingerprint: string | undefined
+      mocks.inspectRealtimeMutation.mockImplementation(async (mutation) => {
+        if (fingerprint && mutation.fingerprint !== fingerprint)
+          throw Object.assign(new Error('Realtime mutation request ID was reused'), { status: 409 })
+        fingerprint = mutation.fingerprint
+        return null
+      })
+      try {
+        await expect(
+          invoke('POST', '/internal/yjs/workflows/workflow-1/apply-state', body)
+        ).resolves.toMatchObject({ status: 200 })
+        const mutation = createRealtimeMutation({
+          requestId: '00000000-0000-4000-8000-000000000001',
+          deadline: String(Date.now() + 65_000),
+          method: 'POST',
+          pathname: '/internal/yjs/workflows/workflow-1/apply-state',
+          actorUserId: 'user-1',
+          body,
+        })
+        expect(mocks.inspectRealtimeMutation).toHaveBeenCalledWith(mutation)
+        expect(mocks.saveWorkflow).toHaveBeenCalledWith('workflow-1', expect.any(Y.Doc), mutation)
+        mocks.saveWorkflow.mockClear()
+        await expect(
+          invoke(
+            'POST',
+            '/internal/yjs/workflows/workflow-1/apply-state',
+            changed === 'body' ? { ...body, clientVersion: 2 } : body,
+            changed === 'actor' ? 'user-2' : 'user-1'
+          )
+        ).resolves.toMatchObject({ status: 409 })
+        expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+      } finally {
+        clock.mockRestore()
+      }
+    }
+  )
+
   it('compares approved variables with the acquired document before replacing them', async () => {
     const doc = new Y.Doc()
     documents.set('workflow-1', doc)
@@ -477,6 +680,7 @@ describe('socket internal HTTP Yjs routes', () => {
         })
         expect(current()).toEqual(edited)
         expect(mocks.saveWorkflow).not.toHaveBeenCalled()
+        expect(mocks.settleRealtimeMutation).toHaveBeenCalledOnce()
         await apply(edited)
         expect(current()).toMatchObject({ direction: 'TD', variables: edited.variables })
         expect(mocks.saveWorkflow).toHaveBeenCalledOnce()
@@ -540,20 +744,55 @@ describe('socket internal HTTP Yjs routes', () => {
     expect(documents.has('layout-1')).toBe(false)
   })
 
-  it('replays the recorded dashboard document without reading newer child owners', async () => {
+  it.each(['entity', 'layout', 'widget', 'structure'])(
+    'refuses a failed %s receipt before response wrapping',
+    async (mutation) => {
+      setDashboardDocuments()
+      mocks.inspectRealtimeMutation.mockResolvedValueOnce('{"success":false}')
+      const response =
+        mutation === 'entity'
+          ? await invoke('POST', '/internal/yjs/entities/skill-1/apply-state', {
+              entityKind: 'skill',
+              workspaceId: 'workspace-1',
+              fields: { description: 'Changed', content: 'Content' },
+            })
+          : await invokeDashboardEdit({ mutation, expectedReviewBaseStateHash: 'accepted' })
+      expect(response).toMatchObject({ status: 409 })
+      expect(response.body).not.toHaveProperty('fields')
+      expect(response.body).not.toHaveProperty('content')
+      expect(mocks.acquireDocument).toHaveBeenCalledOnce()
+      expect(mocks.saveEntity).not.toHaveBeenCalled()
+      expect(mocks.saveDashboard).not.toHaveBeenCalled()
+      expect(mocks.commitDashboardStructure).not.toHaveBeenCalled()
+    }
+  )
+
+  it('replays a committed structure null without treating it as an absent receipt', async () => {
     setDashboardDocuments()
-    const content = { layout: 'original committed result' }
-    mocks.inspectRealtimeMutation.mockResolvedValueOnce(JSON.stringify(content))
-
-    const response = await invokeDashboardEdit({
-      mutation: 'layout',
-      expectedReviewBaseStateHash: 'already-accepted',
-    })
-
-    expect(response).toEqual({ status: 200, body: { success: true, content } })
+    mocks.inspectRealtimeMutation.mockResolvedValueOnce('null')
+    const response = await invokeDashboardEdit({ mutation: 'structure' })
+    expect(response).toEqual({ status: 200, body: { success: true } })
     expect(mocks.commitDashboardStructure).not.toHaveBeenCalled()
-    expect(mocks.acquireDocument.mock.calls.map(([sessionId]) => sessionId)).toEqual(['layout-1'])
+    expect(mocks.acquireDocument).toHaveBeenCalledOnce()
   })
+
+  it.each(['layout', 'widget'])(
+    'replays the recorded %s document without reading newer child owners',
+    async (mutation) => {
+      setDashboardDocuments()
+      const content = { layout: 'original committed result' }
+      mocks.inspectRealtimeMutation.mockResolvedValueOnce(JSON.stringify(content))
+
+      const response = await invokeDashboardEdit({
+        mutation,
+        expectedReviewBaseStateHash: 'already-accepted',
+      })
+
+      expect(response).toEqual({ status: 200, body: { success: true, content } })
+      expect(mocks.commitDashboardStructure).not.toHaveBeenCalled()
+      expect(mocks.acquireDocument.mock.calls.map(([sessionId]) => sessionId)).toEqual(['layout-1'])
+    }
+  )
 
   it('lets a topology review commit after an independent widget changes', async () => {
     setDashboardDocuments({
