@@ -56,7 +56,9 @@ async function recordedMutation(
   store: Pick<MutationStore, 'select'>,
   requestId: string,
   lock = false
-): Promise<{ fingerprint?: unknown; result?: unknown; completed?: unknown } | undefined> {
+): Promise<
+  { fingerprint?: unknown; claimId?: unknown; result?: unknown; completed?: unknown } | undefined
+> {
   const query = store
     .select({ result: idempotencyKey.result })
     .from(idempotencyKey)
@@ -64,7 +66,7 @@ async function recordedMutation(
     .limit(1)
   const [recorded] = await (lock ? query.for('update') : query)
   return recorded?.result as
-    | { fingerprint?: unknown; result?: unknown; completed?: unknown }
+    | { fingerprint?: unknown; claimId?: unknown; result?: unknown; completed?: unknown }
     | undefined
 }
 
@@ -116,14 +118,17 @@ export async function settleRealtimeMutation(
   })
 }
 
-export async function claimRealtimeMutation(mutation: RealtimeMutation): Promise<void> {
+export async function claimRealtimeMutation(
+  mutation: RealtimeMutation,
+  claimId: string
+): Promise<void> {
   getRealtimeMutationTransactionTimeout(mutation.deadlineAt, Number.POSITIVE_INFINITY)
   const inserted = await db
     .insert(idempotencyKey)
     .values({
       key: mutation.requestId,
       namespace: MUTATION_NAMESPACE,
-      result: { fingerprint: mutation.fingerprint },
+      result: { fingerprint: mutation.fingerprint, claimId },
     })
     .onConflictDoNothing({ target: [idempotencyKey.key, idempotencyKey.namespace] })
     .returning({ key: idempotencyKey.key })
@@ -133,17 +138,35 @@ export async function claimRealtimeMutation(mutation: RealtimeMutation): Promise
   }
 }
 
-export async function completeRealtimeMutation(mutation: RealtimeMutation): Promise<void> {
+export async function completeRealtimeMutation(
+  mutation: RealtimeMutation,
+  claimId: string
+): Promise<void> {
   await db.transaction(async (tx) => {
+    // Fence a delayed admission before acknowledging this invocation's completion.
+    await tx
+      .insert(idempotencyKey)
+      .values({
+        key: mutation.requestId,
+        namespace: MUTATION_NAMESPACE,
+        result: {
+          fingerprint: mutation.fingerprint,
+          claimId,
+          result: JSON.stringify({ success: false }),
+          completed: true,
+        },
+      })
+      .onConflictDoNothing({ target: [idempotencyKey.key, idempotencyKey.namespace] })
     const recorded = await recordedMutation(tx, mutation.requestId, true)
-    if (recorded?.fingerprint !== mutation.fingerprint)
-      fail(409, 'Realtime mutation admission is unavailable')
+    if (!recorded) fail(500, 'Realtime mutation admission is unavailable')
+    if (recorded.fingerprint !== mutation.fingerprint || recorded.claimId !== claimId) return
     if (recorded.completed === true) return
     await tx
       .update(idempotencyKey)
       .set({
         result: {
           fingerprint: mutation.fingerprint,
+          claimId,
           result: recorded.result ?? JSON.stringify({ success: false }),
           completed: true,
         },
@@ -168,12 +191,16 @@ export async function beginRealtimeMutationTransaction(
   await store.execute(
     sql`select set_config('transaction_timeout', ${String(Math.floor(timeoutMs))}, true)`
   )
+  let claimId: string | undefined
   if (mutation) {
     const recorded = await recordedMutation(store, mutation.requestId, true)
     if (recorded?.fingerprint !== mutation.fingerprint)
       fail(409, 'Realtime mutation admission is unavailable')
     if (recorded.completed === true || recorded.result !== undefined)
       fail(425, 'Realtime mutation replay required')
+    if (typeof recorded.claimId !== 'string')
+      fail(409, 'Realtime mutation admission is unavailable')
+    claimId = recorded.claimId
   }
   return async (result) => {
     if (mutation) {
@@ -182,7 +209,7 @@ export async function beginRealtimeMutationTransaction(
       await store
         .update(idempotencyKey)
         .set({
-          result: { fingerprint: mutation.fingerprint, result: serialized },
+          result: { fingerprint: mutation.fingerprint, claimId, result: serialized },
         })
         .where(
           and(

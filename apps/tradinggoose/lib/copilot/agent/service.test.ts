@@ -1703,7 +1703,8 @@ describe('Copilot background execution and native history', () => {
         }
         await admission.promise
         if (!mutation) throw new Error('Missing remote mutation identity')
-        await actual.claimRealtimeMutation(mutation)
+        const claimId = crypto.randomUUID()
+        await actual.claimRealtimeMutation(mutation, claimId)
         entered.resolve()
         try {
           if (phase !== 'post-commit cleanup') await finish.promise
@@ -1724,7 +1725,7 @@ describe('Copilot background execution and native history', () => {
           if (phase === 'post-commit cleanup') await finish.promise
           return result
         } finally {
-          await actual.completeRealtimeMutation(mutation)
+          await actual.completeRealtimeMutation(mutation, claimId)
         }
       })()
       m.fetch.mockImplementation((url, init: RequestInit) => {

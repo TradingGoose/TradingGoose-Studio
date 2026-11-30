@@ -458,7 +458,7 @@ describe('socket internal HTTP Yjs routes', () => {
     expect(mocks.saveWorkflow).not.toHaveBeenCalled()
   })
 
-  it('does not execute or complete an unconfirmed mutation claim', async () => {
+  it('cleans up its uncertain mutation claim without executing the operation', async () => {
     mocks.claimRealtimeMutation.mockRejectedValueOnce(
       Object.assign(new Error('Claim response lost'), { status: 503 })
     )
@@ -468,7 +468,9 @@ describe('socket internal HTTP Yjs routes', () => {
     expect(mocks.claimRealtimeMutation).toHaveBeenCalledOnce()
     expect(mocks.persistStaged).not.toHaveBeenCalled()
     expect(mocks.saveWorkflow).not.toHaveBeenCalled()
-    expect(mocks.completeRealtimeMutation).not.toHaveBeenCalled()
+    expect(mocks.completeRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
+      ...mocks.claimRealtimeMutation.mock.calls[0]!
+    )
   })
 
   it.each(['workflow', 'entity', 'dashboard'])(
@@ -550,7 +552,7 @@ describe('socket internal HTTP Yjs routes', () => {
         await vi.waitFor(() => expect(mocks.completeRealtimeMutation).toHaveBeenCalledTimes(2))
         expect(responded).not.toHaveBeenCalled()
         expect(mocks.completeRealtimeMutation).toHaveBeenLastCalledWith(
-          mocks.claimRealtimeMutation.mock.calls[0]![0]
+          ...mocks.claimRealtimeMutation.mock.calls[0]!
         )
         confirm()
         expect(await request).toMatchObject({ status: 200 })

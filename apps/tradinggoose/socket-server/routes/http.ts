@@ -437,22 +437,20 @@ async function withSavedDocument<T>(
         initializeSavedReviewTargetDocument(admission?.descriptor ?? descriptor, readStore),
     },
     async (doc) => {
-      if (mutation) {
-        const replay = await readRealtimeMutationReplay(mutation)
-        if (replay !== undefined) return replay ?? undefined
-        await claimRealtimeMutation(mutation)
-      }
+      if (!mutation) return use(doc)
+      const replay = await readRealtimeMutationReplay(mutation)
+      if (replay !== undefined) return replay ?? undefined
+      const claimId = crypto.randomUUID()
       try {
+        await claimRealtimeMutation(mutation, claimId)
         return await use(doc)
       } finally {
-        if (mutation) {
-          for (;;) {
-            try {
-              await completeRealtimeMutation(mutation)
-              break
-            } catch {
-              await new Promise((resolve) => setTimeout(resolve, 250))
-            }
+        for (;;) {
+          try {
+            await completeRealtimeMutation(mutation, claimId)
+            break
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 250))
           }
         }
       }
