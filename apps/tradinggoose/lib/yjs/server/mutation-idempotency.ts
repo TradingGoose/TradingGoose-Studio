@@ -140,7 +140,8 @@ export async function claimRealtimeMutation(
 
 export async function completeRealtimeMutation(
   mutation: RealtimeMutation,
-  claimId: string
+  claimId: string,
+  failureResult = JSON.stringify({ success: false })
 ): Promise<void> {
   await db.transaction(async (tx) => {
     // Fence a delayed admission before acknowledging this invocation's completion.
@@ -152,7 +153,7 @@ export async function completeRealtimeMutation(
         result: {
           fingerprint: mutation.fingerprint,
           claimId,
-          result: JSON.stringify({ success: false }),
+          result: failureResult,
           completed: true,
         },
       })
@@ -167,7 +168,7 @@ export async function completeRealtimeMutation(
         result: {
           fingerprint: mutation.fingerprint,
           claimId,
-          result: recorded.result ?? JSON.stringify({ success: false }),
+          result: recorded.result ?? failureResult,
           completed: true,
         },
       })

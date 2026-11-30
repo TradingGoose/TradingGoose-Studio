@@ -386,6 +386,60 @@ describe('socket internal HTTP Yjs routes', () => {
     })
   })
 
+  it('keeps driver credentials out of the MCP failure receipt and replay', async () => {
+    const fields = {
+      description: 'MCP server',
+      transport: 'http',
+      url: 'https://mcp.example.test',
+      headers: { Authorization: 'Bearer synthetic-header-secret' },
+      command: '',
+      args: [],
+      env: { TOKEN: 'synthetic-env-secret' },
+      timeout: 30_000,
+      retries: 0,
+      enabled: true,
+    }
+    const query = `insert into mcp_servers values (${JSON.stringify(fields)})`
+    mocks.saveEntity.mockRejectedValueOnce(
+      Object.assign(new Error(`Driver rejected ${query}`), {
+        status: 409,
+        query,
+        cause: new Error('synthetic-private-cause'),
+      })
+    )
+    let recorded: string | undefined
+    mocks.completeRealtimeMutation.mockImplementationOnce(async (_mutation, _claimId, failure) => {
+      recorded = failure
+    })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    const apply = () =>
+      invoke('POST', '/internal/yjs/entities/mcp-1/apply-state', {
+        entityKind: 'mcp_server',
+        workspaceId: 'workspace-1',
+        fields,
+      })
+    try {
+      const first = await apply()
+      expect(first).toEqual({ status: 409, body: { error: 'Failed to apply entity state' } })
+      expect(JSON.parse(recorded!)).toEqual({ success: false, response: first })
+      expect(recorded).not.toContain('synthetic-header-secret')
+      expect(recorded).not.toContain('synthetic-env-secret')
+      expect(recorded).not.toContain(query)
+      expect(recorded).not.toContain('stack')
+      expect(recorded).not.toContain('cause')
+      mocks.inspectRealtimeMutation.mockResolvedValueOnce(recorded)
+      await expect(apply()).resolves.toEqual(first)
+      expect(mocks.inspectRealtimeMutation).toHaveBeenLastCalledWith(
+        mocks.claimRealtimeMutation.mock.calls[0]![0]
+      )
+      expect(mocks.claimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mocks.completeRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mocks.saveEntity).toHaveBeenCalledOnce()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('binds workflow snapshots and actor-aware applies through canonical acquisition', async () => {
     const descriptor = buildSavedEntityDescriptor('workflow', 'workflow-1', null)
     const source = new Y.Doc()
@@ -469,7 +523,11 @@ describe('socket internal HTTP Yjs routes', () => {
     expect(mocks.persistStaged).not.toHaveBeenCalled()
     expect(mocks.saveWorkflow).not.toHaveBeenCalled()
     expect(mocks.completeRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
-      ...mocks.claimRealtimeMutation.mock.calls[0]!
+      ...mocks.claimRealtimeMutation.mock.calls[0]!,
+      JSON.stringify({
+        success: false,
+        response: { status: 503, body: { error: 'Failed to apply workflow state' } },
+      })
     )
   })
 
@@ -552,7 +610,8 @@ describe('socket internal HTTP Yjs routes', () => {
         await vi.waitFor(() => expect(mocks.completeRealtimeMutation).toHaveBeenCalledTimes(2))
         expect(responded).not.toHaveBeenCalled()
         expect(mocks.completeRealtimeMutation).toHaveBeenLastCalledWith(
-          ...mocks.claimRealtimeMutation.mock.calls[0]!
+          ...mocks.claimRealtimeMutation.mock.calls[0]!,
+          undefined
         )
         confirm()
         expect(await request).toMatchObject({ status: 200 })
@@ -632,10 +691,34 @@ describe('socket internal HTTP Yjs routes', () => {
     const reviewed = hashServerToolReviewBase(getVariablesSnapshot(doc))
     await expect(apply(20)).resolves.toMatchObject({ status: 200 })
     mocks.saveWorkflow.mockClear()
-    await expect(apply(11, reviewed)).resolves.toMatchObject({
-      status: 409,
-      body: { code: 'stale_server_tool_review', retryable: true },
+    mocks.claimRealtimeMutation.mockClear()
+    mocks.completeRealtimeMutation.mockClear()
+    let recorded = JSON.stringify({ success: false })
+    mocks.completeRealtimeMutation.mockImplementationOnce(async (_mutation, _claimId, failure) => {
+      recorded = failure ?? recorded
     })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    try {
+      const failure = await apply(11, reviewed)
+      expect(failure).toMatchObject({
+        status: 409,
+        body: {
+          code: 'stale_server_tool_review',
+          error: expect.any(String),
+          hint: expect.any(String),
+          retryable: true,
+        },
+      })
+      mocks.inspectRealtimeMutation.mockResolvedValueOnce(recorded)
+      await expect(apply(11, reviewed)).resolves.toEqual(failure)
+      expect(mocks.inspectRealtimeMutation).toHaveBeenLastCalledWith(
+        mocks.claimRealtimeMutation.mock.calls[0]![0]
+      )
+      expect(mocks.claimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mocks.completeRealtimeMutation).toHaveBeenCalledOnce()
+    } finally {
+      clock.mockRestore()
+    }
     expect(getVariablesSnapshot(doc)).toEqual(variables(20))
     expect(mocks.saveWorkflow).not.toHaveBeenCalled()
 
@@ -1001,7 +1084,10 @@ describe('socket internal HTTP Yjs routes', () => {
 
     const response = await invokeWidgetEdit(patch, expectedReviewBaseStateHash)
 
-    expect(response).toMatchObject({ status: 500, body: { error: 'database offline' } })
+    expect(response).toMatchObject({
+      status: 500,
+      body: { error: 'Failed to apply dashboard edit' },
+    })
     expect(mocks.saveDashboard).toHaveBeenCalledOnce()
     expect(readDashboardWidgetDocument(widgetDoc, 'data_chart')).toEqual(beforeWidget)
     expect(readDashboardColorPairDocument(pairDoc)).toEqual(beforePair)

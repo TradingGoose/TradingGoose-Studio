@@ -95,6 +95,18 @@ beforeEach(() => {
 })
 
 const claimId = 'invocation-1'
+const staleFailure = JSON.stringify({
+  success: false,
+  response: {
+    status: 409,
+    body: {
+      code: 'stale_server_tool_review',
+      error: 'This reviewed edit is stale.',
+      hint: 'Read the current target and prepare the edit again.',
+      retryable: true,
+    },
+  },
+})
 
 const mutation = (body: unknown = {}, suffix = '1') =>
   createRealtimeMutation({
@@ -139,7 +151,7 @@ it('reconciles committed, expired, conflicting, and rolled-back realtime mutatio
   await complete({})
 
   await expect(inspectRealtimeMutation(claimed)).rejects.toMatchObject({ status: 425 })
-  await completeRealtimeMutation(claimed, claimId)
+  await completeRealtimeMutation(claimed, claimId, staleFailure)
   const recorded = { fingerprint: claimed.fingerprint, claimId, result, completed: true }
   expect(database.state.record).toEqual(recorded)
   expect(JSON.stringify(recorded)).not.toContain('secret-token')
@@ -316,17 +328,45 @@ it('keeps an admitted pre-claim operation pending after expiry and rejects dupli
   )
 })
 
-it.each(['read', 'commit'] as const)(
-  'retries a drained acknowledgement after uncertain %s without changing its committed result',
-  async (stage) => {
+it.each([
+  ['read', true],
+  ['commit', true],
+  ['read', false],
+  ['commit', false],
+] as const)(
+  'retries an uncertain %s acknowledgement with committed result %s',
+  async (stage, committed) => {
     const request = mutation()
     await claimRealtimeMutation(request, claimId)
-    const finish = await begin(request, () => 'null')
-    await finish(undefined)
+    if (committed) {
+      const finish = await begin(request, () => 'null')
+      await finish(undefined)
+    }
     database[stage].mockRejectedValueOnce(new Error('Acknowledgement lost'))
-    await expect(completeRealtimeMutation(request, claimId)).rejects.toThrow('Acknowledgement lost')
-    await completeRealtimeMutation(request, claimId)
-    await expect(inspectRealtimeMutation(request)).resolves.toBe('null')
+    await expect(completeRealtimeMutation(request, claimId, staleFailure)).rejects.toThrow(
+      'Acknowledgement lost'
+    )
+    await completeRealtimeMutation(request, claimId, staleFailure)
+    await expect(inspectRealtimeMutation(request)).resolves.toBe(committed ? 'null' : staleFailure)
+  }
+)
+
+it.each([true, false])(
+  'preserves the first failed response with existing admission %s',
+  async (admitted) => {
+    const request = mutation()
+    if (admitted) await claimRealtimeMutation(request, claimId)
+    await completeRealtimeMutation(request, claimId, staleFailure)
+    await expect(inspectRealtimeMutation(request)).resolves.toBe(staleFailure)
+    await expect(settleRealtimeMutation(request, '{"success":false}')).resolves.toBe(staleFailure)
+    await completeRealtimeMutation(request, claimId, '{"success":false}')
+    expect(database.state.record).toEqual({
+      fingerprint: request.fingerprint,
+      claimId,
+      result: staleFailure,
+      completed: true,
+    })
+    await expect(begin(request)).rejects.toMatchObject({ status: 425 })
   }
 )
 
@@ -385,7 +425,7 @@ it.each(['before write', 'after commit'] as const)(
     }
     const before = structuredClone(database.state.record)
     await expect(claimRealtimeMutation(request, 'duplicate')).rejects.toMatchObject({ status: 425 })
-    await completeRealtimeMutation(request, 'duplicate')
+    await completeRealtimeMutation(request, 'duplicate', staleFailure)
     expect(database.state.record).toEqual(before)
     await expect(inspectRealtimeMutation(request)).rejects.toMatchObject({ status: 425 })
     await completeRealtimeMutation(request, claimId)

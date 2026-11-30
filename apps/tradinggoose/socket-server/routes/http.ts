@@ -28,7 +28,10 @@ import {
   assertAcceptedServerToolReviewBase,
   hashServerToolReviewBase,
 } from '@/lib/copilot/tools/server/base-tool'
-import { commitDashboardLayoutStructure } from '@/lib/dashboard-layouts/operations'
+import {
+  commitDashboardLayoutStructure,
+  DashboardLayoutOperationError,
+} from '@/lib/dashboard-layouts/operations'
 import {
   preserveDashboardLayoutCredentialPlaceholders,
   redactDashboardLayoutCredentials,
@@ -57,6 +60,7 @@ import {
 import {
   assembleDashboardLayoutProjection,
   initializeSavedReviewTargetDocument,
+  ReviewTargetBootstrapError,
 } from '@/lib/yjs/server/bootstrap-review-target'
 import {
   claimRealtimeMutation,
@@ -68,8 +72,9 @@ import {
 import {
   runYjsRevocationTransaction,
   type YjsRevocationTransaction,
+  YjsSessionAdmissionError,
 } from '@/lib/yjs/server/revocation-fence'
-import type { WorkflowPatch } from '@/lib/yjs/server/snapshot-bridge'
+import { SocketServerBridgeError, type WorkflowPatch } from '@/lib/yjs/server/snapshot-bridge'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
   getVariablesSnapshot,
@@ -79,11 +84,13 @@ import {
 } from '@/lib/yjs/workflow-session'
 import { replaceWorkflowVariables } from '@/lib/yjs/workflow-variables'
 import { getMonitorRuntimeLockHealth } from '@/socket-server/monitor-runtime-lock'
+import { YjsAuthError } from '@/socket-server/yjs/auth'
 import { refreshActiveEntityListSession } from '@/socket-server/yjs/entity-list-session'
 import {
   acquireDocument,
   drainYjsSessionTargets,
   persistStagedDocuments,
+  YjsDocumentDrainingError,
 } from '@/socket-server/yjs/upstream-utils'
 import {
   applyDashboardLayoutEditPlan,
@@ -203,8 +210,14 @@ async function readRealtimeMutationReplay(mutation: RealtimeMutation) {
   const recorded = await inspectRealtimeMutation(mutation)
   if (recorded === null) return undefined
   const result = JSON.parse(recorded)
-  if (result?.success === false)
+  if (result?.success === false) {
+    if (result.response)
+      throw new SocketServerBridgeError(
+        result.response.status,
+        JSON.stringify(result.response.body)
+      )
     throw Object.assign(new Error('Realtime mutation did not commit'), { status: 409 })
+  }
   return result
 }
 
@@ -213,23 +226,37 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
-function sendYjsRequestError(res: ServerResponse, error: unknown, fallback: string): void {
+function getYjsRequestErrorResponse(error: unknown, fallback?: string) {
   if (
     error instanceof StructuredServerToolError ||
     error instanceof DashboardLayoutValidationError ||
     error instanceof WidgetConfigValidationError
   ) {
-    const response = buildCopilotServerToolErrorResponse(undefined, error)
-    sendJson(res, response.status, response.body)
+    return buildCopilotServerToolErrorResponse(undefined, error)
+  }
+  const status = getYjsRequestErrorStatus(error)
+  if (error instanceof SavedEntityPersistenceError) return { status, body: error.responseBody() }
+  if (
+    error instanceof InvalidInternalYjsRequestError ||
+    error instanceof McpServerSecretPlaceholderError ||
+    error instanceof ReviewTargetBootstrapError ||
+    error instanceof YjsAuthError ||
+    error instanceof YjsSessionAdmissionError ||
+    error instanceof YjsDocumentDrainingError ||
+    (error instanceof DashboardLayoutOperationError && status < 500)
+  )
+    return { status, body: { error: error.message } }
+  return { status, body: { error: fallback } }
+}
+
+function sendYjsRequestError(res: ServerResponse, error: unknown, fallback: string): void {
+  if (error instanceof SocketServerBridgeError) {
+    res.writeHead(error.status, { 'Content-Type': 'application/json' })
+    res.end(error.body)
     return
   }
-  sendJson(
-    res,
-    getYjsRequestErrorStatus(error),
-    error instanceof SavedEntityPersistenceError
-      ? error.responseBody()
-      : { error: error instanceof Error ? error.message : fallback }
-  )
+  const response = getYjsRequestErrorResponse(error, fallback)
+  sendJson(res, response.status, response.body)
 }
 
 function rejectUnauthorizedRequest(
@@ -421,7 +448,8 @@ async function withSavedDocument<T>(
   descriptor: ReturnType<typeof buildReviewTargetDescriptorFromEnvelope>,
   actorUserId: string | null,
   mutation: RealtimeMutation | undefined,
-  use: (doc: Y.Doc) => Promise<T> | T
+  use: (doc: Y.Doc) => Promise<T> | T,
+  failureMessage?: string
 ): Promise<T> {
   if (!descriptor.entityId) {
     throw new InvalidInternalYjsRequestError('Saved Yjs session required')
@@ -441,13 +469,20 @@ async function withSavedDocument<T>(
       const replay = await readRealtimeMutationReplay(mutation)
       if (replay !== undefined) return replay ?? undefined
       const claimId = crypto.randomUUID()
+      let failureResult: string | undefined
       try {
         await claimRealtimeMutation(mutation, claimId)
         return await use(doc)
+      } catch (error) {
+        failureResult = JSON.stringify({
+          success: false,
+          response: getYjsRequestErrorResponse(error, failureMessage),
+        })
+        throw error
       } finally {
         for (;;) {
           try {
-            await completeRealtimeMutation(mutation, claimId)
+            await completeRealtimeMutation(mutation, claimId, failureResult)
             break
           } catch {
             await new Promise((resolve) => setTimeout(resolve, 250))
@@ -543,13 +578,19 @@ async function handleInternalYjsWorkflowApplyRequest(
     const body = parseApplyWorkflowStateRequest(rawBody)
     const mutation = requireRealtimeMutation(req, actorUserId, rawBody)
     const descriptor = buildSavedEntityDescriptor('workflow', workflowId, null)
-    const result = await withSavedDocument(descriptor, actorUserId, mutation, async (doc) => {
-      await persistStagedDocuments(
-        [{ doc, mutate: (target) => applyWorkflowApplyRequest(target, body, actorUserId) }],
-        ([staged]) => saveWorkflowYjsDocToDb(workflowId, staged!, mutation)
-      )
-      return { success: true }
-    })
+    const result = await withSavedDocument(
+      descriptor,
+      actorUserId,
+      mutation,
+      async (doc) => {
+        await persistStagedDocuments(
+          [{ doc, mutate: (target) => applyWorkflowApplyRequest(target, body, actorUserId) }],
+          ([staged]) => saveWorkflowYjsDocToDb(workflowId, staged!, mutation)
+        )
+        return { success: true }
+      },
+      'Failed to apply workflow state'
+    )
     sendJson(res, 200, result)
   } catch (error) {
     logger.error('Error applying workflow state', { error, workflowId })
@@ -577,42 +618,48 @@ async function handleInternalYjsEntityApplyRequest(
       )
     }
     const descriptor = buildSavedEntityDescriptor(body.entityKind, entityId, body.workspaceId)
-    const fields = await withSavedDocument(descriptor, actorUserId, mutation, async (doc) => {
-      return applySavedEntityThroughStaging({
-        doc,
-        entityId,
-        entityKind: body.entityKind,
-        workspaceId: body.workspaceId,
-        mutation,
-        identity: body.identity,
-        validate: body.expectedReviewBaseStateHash
-          ? (current) =>
-              assertAcceptedServerToolReviewBase(
-                {
-                  userId: 'internal-realtime',
-                  acceptedReviewBaseStateHash: body.expectedReviewBaseStateHash,
-                },
-                hashServerToolReviewBase(getEntityFields(current, body.entityKind))
-              )
-          : undefined,
-        mutate: (staged) => {
-          seedEntitySession(
-            staged,
-            {
-              entityKind: body.entityKind,
-              payload:
-                body.entityKind === 'mcp_server'
-                  ? resolveMcpServerSecretPlaceholders(
-                      normalizedFields,
-                      getEntityFields(staged, body.entityKind)
-                    )
-                  : normalizedFields,
-            },
-            YJS_ORIGINS.SAVE
-          )
-        },
-      })
-    })
+    const fields = await withSavedDocument(
+      descriptor,
+      actorUserId,
+      mutation,
+      async (doc) => {
+        return applySavedEntityThroughStaging({
+          doc,
+          entityId,
+          entityKind: body.entityKind,
+          workspaceId: body.workspaceId,
+          mutation,
+          identity: body.identity,
+          validate: body.expectedReviewBaseStateHash
+            ? (current) =>
+                assertAcceptedServerToolReviewBase(
+                  {
+                    userId: 'internal-realtime',
+                    acceptedReviewBaseStateHash: body.expectedReviewBaseStateHash,
+                  },
+                  hashServerToolReviewBase(getEntityFields(current, body.entityKind))
+                )
+            : undefined,
+          mutate: (staged) => {
+            seedEntitySession(
+              staged,
+              {
+                entityKind: body.entityKind,
+                payload:
+                  body.entityKind === 'mcp_server'
+                    ? resolveMcpServerSecretPlaceholders(
+                        normalizedFields,
+                        getEntityFields(staged, body.entityKind)
+                      )
+                    : normalizedFields,
+              },
+              YJS_ORIGINS.SAVE
+            )
+          },
+        })
+      },
+      'Failed to apply entity state'
+    )
     sendJson(res, 200, { success: true, fields })
   } catch (error) {
     logger.error('Error applying entity state', { error, entityId })
@@ -949,7 +996,8 @@ async function handleInternalDashboardEditRequest(
           })
         }
         throw new InvalidInternalYjsRequestError('Unknown dashboard mutation')
-      }
+      },
+      'Failed to apply dashboard edit'
     )
     sendJson(res, 200, { success: true, content: committed })
   } catch (error) {

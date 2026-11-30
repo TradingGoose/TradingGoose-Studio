@@ -4,9 +4,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { mockDbTransaction, mockFetch, mockSettle, mockLogger } = vi.hoisted(() => ({
+const { mockDbTransaction, mockFetch, mockInspect, mockSettle, mockLogger } = vi.hoisted(() => ({
   mockDbTransaction: vi.fn(),
   mockFetch: vi.fn(),
+  mockInspect: vi.fn(),
   mockSettle: vi.fn(),
   mockLogger: {
     warn: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock('@tradinggoose/db', () => ({
 
 vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
   ...(await original<object>()),
+  inspectRealtimeMutation: mockInspect,
   settleRealtimeMutation: mockSettle,
 }))
 
@@ -35,6 +37,7 @@ vi.mock('@/lib/logs/console/logger', () => ({
 beforeEach(() => {
   vi.resetModules()
   mockFetch.mockReset()
+  mockInspect.mockReset().mockResolvedValue(null)
   mockSettle.mockReset().mockResolvedValue(JSON.stringify({ success: false }))
   mockDbTransaction.mockReset()
   mockLogger.warn.mockReset()
@@ -190,6 +193,69 @@ describe('applyEntityStateInSocketServer', () => {
   })
 })
 
+it.each([
+  { kind: 'entity', committed: false },
+  { kind: 'dashboard', committed: false },
+  { kind: 'entity', committed: true },
+  { kind: 'dashboard', committed: true },
+])(
+  'uses a completed $kind receipt before HTTP backoff (committed: $committed)',
+  async ({ kind, committed }) => {
+    vi.useFakeTimers()
+    const started = Date.now()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal)
+    const bridge = await import('./snapshot-bridge')
+    const { createDefaultDashboardLayoutProjection } = await import('@/widgets/layout-document')
+    const fields = { description: 'Committed', content: 'Saved text' }
+    const content = createDefaultDashboardLayoutProjection()
+    const raw = kind === 'entity' ? fields : content
+    const response = { status: 500, body: { error: 'Write failed' } }
+    const receipt = JSON.stringify(committed ? raw : { success: false, response })
+    mockFetch.mockImplementation(async () =>
+      Response.json(response.body, { status: response.status })
+    )
+    mockInspect.mockResolvedValue(receipt)
+    mockSettle.mockResolvedValue(receipt)
+    const operation =
+      kind === 'entity'
+        ? bridge.applyEntityStateInSocketServer('skill-1', 'skill', 'workspace-1', 'user-1', fields)
+        : bridge.applyDashboardLayoutEditInSocketServer({
+            entityId: 'layout-1',
+            workspaceId: 'workspace-1',
+            ownerUserId: 'user-1',
+            entityDocument: 'layout',
+            removedPanelIds: [],
+            expectedReviewBaseStateHash: 'reviewed',
+          })
+    let outcome: { value?: unknown; error?: unknown } | undefined
+    const settled = operation.then(
+      (value) => {
+        outcome = { value }
+      },
+      (error) => {
+        outcome = { error }
+      }
+    )
+    try {
+      await vi.runAllTimersAsync()
+      await settled
+      expect(Date.now() - started).toBe(0)
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(mockInspect).toHaveBeenCalledOnce()
+      expect(mockSettle).toHaveBeenCalledOnce()
+      expect(mockInspect).toHaveBeenCalledWith(mockSettle.mock.calls[0]![0])
+      if (committed) expect(outcome).toEqual({ value: raw })
+      else
+        expect(outcome).toMatchObject({
+          error: { status: response.status, message: response.body.error },
+        })
+    } finally {
+      timeout.mockRestore()
+      await settled
+    }
+  }
+)
+
 describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
   '%s mutation settlement',
   (kind) => {
@@ -317,49 +383,83 @@ describe('applyWorkflowPatchInSocketServer', () => {
     }
   )
 
-  it('returns a socket writer’s stale review without retrying the patch', async () => {
-    mockFetch.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          error: 'Reviewed edit is stale',
+  it.each(['received', 'lost'] as const)(
+    'restores a socket writer’s stale review after a %s response without replaying the patch',
+    async (delivery) => {
+      const response = {
+        status: 409,
+        body: {
+          error: 'This reviewed Copilot edit is stale because the target changed after review.',
           code: 'stale_server_tool_review',
+          hint: 'Ask Copilot to read the current target and prepare the edit again.',
           retryable: true,
-        }),
-        { status: 409 }
-      )
-    )
-    const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
-    await expect(
-      applyWorkflowPatchInSocketServer('workflow-1', 'user-1', {
-        variables: {},
-        expectedReviewBaseStateHash: 'reviewed',
+        },
+      }
+      if (delivery === 'received')
+        mockFetch.mockResolvedValueOnce(Response.json(response.body, { status: response.status }))
+      else mockFetch.mockRejectedValueOnce(new TypeError('Response lost'))
+      mockSettle
+        .mockRejectedValueOnce(new Error('Confirmation read failed'))
+        .mockResolvedValueOnce(JSON.stringify({ success: false, response }))
+      const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
+      await expect(
+        applyWorkflowPatchInSocketServer('workflow-1', 'user-1', {
+          variables: {},
+          expectedReviewBaseStateHash: 'reviewed',
+        })
+      ).rejects.toMatchObject({
+        status: response.status,
+        message: response.body.error,
+        code: response.body.code,
+        hint: response.body.hint,
+        retryable: response.body.retryable,
       })
-    ).rejects.toMatchObject({ status: 409, code: 'stale_server_tool_review', retryable: true })
-    expect(mockFetch).toHaveBeenCalledOnce()
-    expect(mockFetch.mock.calls[0]![1].signal).toBeUndefined()
-  })
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(mockSettle).toHaveBeenCalledTimes(2)
+      expect(mockFetch.mock.calls[0]![1].signal).toBeUndefined()
+    }
+  )
 
-  it('retries only transient admission conflicts without an attempt budget', async () => {
-    vi.useFakeTimers()
-    mockFetch
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: 'Drain active' }), { status: 425 })
-      )
-      .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
+  it.each(['pending', 'absent', 'read failure'] as const)(
+    'retries transient admission while its receipt is %s',
+    async (receipt) => {
+      vi.useFakeTimers()
+      if (receipt === 'pending')
+        mockInspect.mockRejectedValueOnce(
+          Object.assign(new Error('Still running'), { status: 425 })
+        )
+      else if (receipt === 'read failure')
+        mockInspect.mockRejectedValueOnce(new Error('Read failed'))
+      mockFetch
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: 'Drain active' }), { status: 425 })
+        )
+        .mockResolvedValueOnce(new Response(JSON.stringify({ success: true }), { status: 200 }))
 
-    const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
-    const applied = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', { variables: {} })
-    await vi.runAllTimersAsync()
+      const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
+      const applied = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', { variables: {} })
+      await vi.runAllTimersAsync()
 
-    await expect(applied).resolves.toBeUndefined()
-    expect(mockFetch).toHaveBeenCalledTimes(2)
+      await expect(applied).resolves.toBeUndefined()
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(mockInspect).toHaveBeenCalledOnce()
+      expect(mockSettle).not.toHaveBeenCalled()
+      const first = new Headers(mockFetch.mock.calls[0]![1].headers)
+      const second = new Headers(mockFetch.mock.calls[1]![1].headers)
+      expect(second.get('x-yjs-request-id')).toBe(first.get('x-yjs-request-id'))
+      expect(second.get('x-yjs-deadline')).toBe(first.get('x-yjs-deadline'))
+    }
+  )
 
-    mockFetch.mockClear()
+  it('confirms a non-retried transport failure through the existing settlement path', async () => {
     mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'))
+    const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
     await expect(
       applyWorkflowPatchInSocketServer('workflow-1', 'user-1', { variables: {} })
     ).rejects.toThrow('fetch failed')
     expect(mockFetch).toHaveBeenCalledOnce()
+    expect(mockInspect).not.toHaveBeenCalled()
+    expect(mockSettle).toHaveBeenCalledOnce()
   })
 })
 

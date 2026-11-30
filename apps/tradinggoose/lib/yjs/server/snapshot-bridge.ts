@@ -18,6 +18,7 @@ import type { SavedEntityIdentityMutation } from '@/lib/saved-entities/identity'
 import { type SavedEntityKind, SavedEntityRealtimeRequiredError } from '@/lib/yjs/entity-state'
 import {
   createRealtimeMutation,
+  inspectRealtimeMutation,
   type RealtimeMutation,
   settleRealtimeMutation,
 } from '@/lib/yjs/server/mutation-idempotency'
@@ -87,7 +88,8 @@ async function fetchFromSocketServer<T = Response>(
   init: RequestInit,
   timeoutMs?: number,
   attempts = 1,
-  decode?: (response: Response) => Promise<T>
+  decode?: (response: Response) => Promise<T>,
+  mutation?: RealtimeMutation
 ): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('x-internal-secret', getInternalSecret())
@@ -138,6 +140,8 @@ async function fetchFromSocketServer<T = Response>(
       if (!canRetry) {
         throw error
       }
+      if (mutation && (await inspectRealtimeMutation(mutation).catch(() => null)) !== null)
+        throw error
       await new Promise((resolve) => setTimeout(resolve, backoffMs))
     }
   }
@@ -189,17 +193,26 @@ async function postJsonToSocketServer<T = unknown>(
         if (mutation && result?.success !== true)
           throw new SocketServerBridgeError(502, 'Socket server write not committed')
         return result as T
-      }
+      },
+      mutation
     )
   } catch (error) {
     if (!mutation) throw error
+    let failure = error
     // A lost response is not proof that the remote write has drained.
     for (;;) {
       try {
         const result = JSON.parse(
           await settleRealtimeMutation(mutation, JSON.stringify({ success: false }))
         )
-        if (result?.success === false) break
+        if (result?.success === false) {
+          if (result.response)
+            failure = new SocketServerBridgeError(
+              result.response.status,
+              JSON.stringify(result.response.body)
+            )
+          break
+        }
         if (options?.restoreReceipt) return options.restoreReceipt(result)
         if (result?.success !== true) throw new Error('Mutation settlement is unknown')
         return result as T
@@ -207,7 +220,7 @@ async function postJsonToSocketServer<T = unknown>(
         await new Promise((resolve) => setTimeout(resolve, SOCKET_SERVER_RETRY_BACKOFF_BASE_MS))
       }
     }
-    throw error
+    throw failure
   }
 }
 

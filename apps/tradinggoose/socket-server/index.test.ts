@@ -404,13 +404,19 @@ describe('Socket Server Index Integration', () => {
           expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
           expect(mockClaimRealtimeMutation.mock.calls[0]![1]).toEqual(expect.any(String))
           expect(mockCompleteRealtimeMutation).toHaveBeenLastCalledWith(
-            ...mockClaimRealtimeMutation.mock.calls[0]!
+            ...mockClaimRealtimeMutation.mock.calls[0]!,
+            admission === 'confirmed'
+              ? undefined
+              : JSON.stringify({
+                  success: false,
+                  response: { status: 503, body: { error: 'Failed to apply workflow state' } },
+                })
           )
           confirm()
           const response = await request
           expect(response.statusCode).toBe(admission === 'confirmed' ? 200 : 503)
           if (admission === 'unacknowledged') {
-            expect(JSON.parse(response.body)).toEqual({ error: 'Claim response lost' })
+            expect(JSON.parse(response.body)).toEqual({ error: 'Failed to apply workflow state' })
           }
           await draining
           expect(drained).toHaveBeenCalledOnce()
@@ -470,7 +476,8 @@ describe('Socket Server Index Integration', () => {
       expect(response.statusCode).toBe(200)
       expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
       expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
-        ...mockClaimRealtimeMutation.mock.calls[0]!
+        ...mockClaimRealtimeMutation.mock.calls[0]!,
+        undefined
       )
       expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith(
         'workflow-1',
@@ -521,7 +528,8 @@ describe('Socket Server Index Integration', () => {
       expect(response.statusCode).toBe(200)
       expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
       expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
-        ...mockClaimRealtimeMutation.mock.calls[0]!
+        ...mockClaimRealtimeMutation.mock.calls[0]!,
+        undefined
       )
       expect(JSON.parse(response.body)).toEqual({
         success: true,
