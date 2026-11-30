@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { AdminSystemSettingsEditableFields } from '@/lib/admin/system-settings/types'
+import '@/lib/mastra/__test-utils__/managed-services'
+import { getNativeModel } from '@/lib/mastra/registry'
 import { useModelRegistry } from '@/stores/model-registry'
 import { AdminSystemSettingsSection } from './system-settings-section'
 
@@ -21,7 +23,7 @@ const fixture = vi.hoisted(() => ({
     emailDomain: 'tradinggoose.ai',
     fromEmailAddress: '',
     copilot: {
-      models: [{ provider: 'openai' as const, model: 'current-model' }],
+      models: [{ provider: 'openai' as const, model: 'gpt-5' }],
     },
   },
 }))
@@ -56,10 +58,7 @@ beforeEach(async () => {
       {
         id: 'openai',
         name: 'OpenAI',
-        models: [
-          { id: 'openai/current-model', toolCall: true },
-          { id: 'openai/second-model', toolCall: true },
-        ],
+        models: ['openai/gpt-5', 'openai/gpt-5.1'].map(getNativeModel),
       },
     ],
     isLoading: false,
@@ -104,13 +103,13 @@ it('saves the catalog atomically and refreshes public model and admin service qu
     const input = document.querySelector<HTMLInputElement>('input[aria-label="Model"]')!
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
       input,
-      'openai/second-model'
+      'openai/gpt-5.1'
     )
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
   const candidate = [
     ...document.querySelectorAll<HTMLButtonElement>('button[data-option-index]'),
-  ].find((button) => button.textContent?.trim() === 'second-model')!
+  ].find((button) => button.textContent?.trim() === 'gpt-5.1')!
   expect(candidate).toBeDefined()
   await act(async () => candidate.click())
   expect(button('Save system settings')).toBeEnabled()
@@ -119,8 +118,8 @@ it('saves the catalog atomically and refreshes public model and admin service qu
   expect(fixture.update.mock.calls[0][0]).toEqual({
     copilot: {
       models: [
-        { provider: 'openai', model: 'current-model' },
-        { provider: 'openai', model: 'second-model' },
+        { provider: 'openai', model: 'gpt-5' },
+        { provider: 'openai', model: 'gpt-5.1' },
       ],
     },
   })

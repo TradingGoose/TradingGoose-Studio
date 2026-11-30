@@ -19,22 +19,6 @@ const boundary = vi.hoisted(() => ({
   owner: vi.fn(),
   requests: [] as NextRequest[],
 }))
-vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
-  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
-  const providers = { ...native.providers }
-  // Execution fixtures declare admission metadata independently of installed catalog gaps.
-  for (const [provider, model] of [['openai', 'gpt-4.1']] as const) {
-    providers[provider] = {
-      ...providers[provider],
-      models: {
-        ...providers[provider].models,
-        [model]: { ...providers[provider].models[model], type: 'chat' },
-      },
-    }
-  }
-  return { ...native, providers }
-})
-
 vi.mock('@/lib/auth/hybrid', () => ({
   checkHybridAuth: async () => ({ success: true, userId: 'authenticated-actor' }),
 }))

@@ -124,22 +124,18 @@ describe('getBlocksMetadataServerTool', () => {
 
   it.each([
     [' OPENROUTER/OPENAI/GPT-AUDIO ', 'openrouter/openai/gpt-audio'],
-    ['openai/gpt-4.1', undefined],
-    ['google/deep-research-preview-04-2026', undefined],
-    ['google/deep-research-max-preview-04-2026', undefined],
-    ['tinfoil/nomic-embed-text', undefined],
+    ['openai/gpt-4.1', 'openai/gpt-4.1'],
+    ['google/deep-research-preview-04-2026', 'google/deep-research-preview-04-2026'],
+    ['google/deep-research-max-preview-04-2026', 'google/deep-research-max-preview-04-2026'],
+    ['tinfoil/nomic-embed-text', 'tinfoil/nomic-embed-text'],
     ['openai/text-embedding-3-small', undefined],
     ['missing-provider/nonexistent-model', undefined],
   ])('searches the native language catalog for %s', async (modelQuery, firstId) => {
     managedServices.credentials.openrouter = { apiKey: 'managed-model-key' }
-    const result = await getBlocksMetadataServerTool.execute({ blockTypes: ['agent'], modelQuery })
+    const result = await getBlocksMetadataServerTool.execute({ blockTypes: ['router'], modelQuery })
     expect(result.modelSearch?.models[0]?.id).toBe(firstId)
     if (!firstId) expect(result.modelSearch).toEqual({ models: [], total: 0 })
-    else
-      expect(result.modelSearch?.models[0]).toMatchObject({
-        temperature: true,
-        structuredOutput: true,
-      })
+    else expect(result.modelSearch?.models[0]).toMatchObject(modelRegistry.getNativeModel(firstId))
     expect(managedServices.listServices).toHaveBeenCalledOnce()
     expect(managedServices.readConfig).not.toHaveBeenCalled()
     expect(JSON.stringify(result)).not.toMatch(/managed-model-key|apiKeyEnvVar/)

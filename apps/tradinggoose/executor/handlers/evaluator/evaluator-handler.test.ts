@@ -1,24 +1,5 @@
 import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
 
-vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
-  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
-  const providers = { ...native.providers }
-  // Execution fixtures declare admission metadata independently of installed catalog gaps.
-  for (const [provider, model] of [
-    ['openai', 'gpt-4.1'],
-    ['groq', 'llama-3.3-70b-versatile'],
-  ] as const) {
-    providers[provider] = {
-      ...providers[provider],
-      models: {
-        ...providers[provider].models,
-        [model]: { ...providers[provider].models[model], type: 'chat' },
-      },
-    }
-  }
-  return { ...native, providers }
-})
-
 vi.mock('@/lib/mastra/usage-processors', () => ({
   usageProcessors: async (scope: unknown) => {
     native.finance(scope)

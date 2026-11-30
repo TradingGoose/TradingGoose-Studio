@@ -5,7 +5,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
+import '@/lib/mastra/__test-utils__/managed-services'
 import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
+import { getNativeModel, isLanguageModel } from '@/lib/mastra/registry'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import { readWorkflowSnapshot, setWorkflowState } from '@/lib/yjs/workflow-session'
@@ -141,13 +143,14 @@ describe('late registry defaults and registry feedback', () => {
   const deepseek = 'deepseek/deepseek-v4-pro'
   function loadModel(id = 'openai/gpt-5') {
     const [provider] = id.split('/')
+    expect(isLanguageModel(provider, id.slice(provider.length + 1), true)).toBe(true)
     act(() =>
       useModelRegistry.setState({
         providers: [
           {
             id: provider,
             name: provider,
-            models: [{ id, toolCall: true, reasoningOptions: getReasoningOptions(id) }],
+            models: [getNativeModel(id)],
           },
         ],
       })
@@ -278,16 +281,10 @@ describe('late registry defaults and registry feedback', () => {
     expect(input.value).toBe(saved)
     act(() =>
       useModelRegistry.setState({
-        providers: ['deepseek', 'opencode'].map((id) => ({
+        providers: ['deepseek', 'alibaba-cn'].map((id) => ({
           id,
           name: id,
-          models: [
-            {
-              id: `${id}/deepseek-v4-pro`,
-              toolCall: true,
-              reasoningOptions: getReasoningOptions(deepseek),
-            },
-          ],
+          models: [getNativeModel(`${id}/deepseek-v4-pro`)],
         })),
       })
     )
@@ -297,12 +294,12 @@ describe('late registry defaults and registry feedback', () => {
     expect(input.value).toBe(saved)
     expect(container.querySelector('[data-option-index]')).toBeNull()
     expect(document.querySelector('[data-option-index] .lucide-check')).not.toBeNull()
-    act(() => document.querySelector<HTMLButtonElement>('[aria-label="opencode"]')!.click())
+    act(() => document.querySelector<HTMLButtonElement>('[aria-label="alibaba-cn"]')!.click())
     expect(document.querySelector('[data-option-index] .lucide-check')).toBeNull()
     act(() => document.querySelector<HTMLButtonElement>('[data-option-index]')!.click())
-    expect(input.value).toBe('opencode/deepseek-v4-pro')
+    expect(input.value).toBe('alibaba-cn/deepseek-v4-pro')
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(
-      'opencode/deepseek-v4-pro'
+      'alibaba-cn/deepseek-v4-pro'
     )
   })
   it('refreshes provider group names and icons when the registry arrives after opening', () => {
@@ -315,24 +312,12 @@ describe('late registry defaults and registry feedback', () => {
           {
             id: 'openai',
             name: 'OpenAI',
-            models: [
-              {
-                id: 'openai/gpt-5',
-                toolCall: true,
-                reasoningOptions: getReasoningOptions('openai/gpt-5'),
-              },
-            ],
+            models: [getNativeModel('openai/gpt-5')],
           },
           {
             id: 'anthropic',
             name: 'Anthropic',
-            models: [
-              {
-                id: 'anthropic/claude-sonnet-5-5',
-                toolCall: true,
-                reasoningOptions: getReasoningOptions('anthropic/claude-sonnet-5-5'),
-              },
-            ],
+            models: [getNativeModel('anthropic/claude-sonnet-5-5')],
           },
         ],
       })

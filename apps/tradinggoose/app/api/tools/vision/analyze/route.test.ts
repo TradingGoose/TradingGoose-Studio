@@ -1,25 +1,6 @@
 import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
 import type { NativeModelConnection } from '@/lib/mastra/connections'
 
-vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
-  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
-  const providers = { ...native.providers }
-  // Execution fixtures declare admission metadata independently of installed catalog gaps.
-  for (const [provider, model] of [
-    ['openai', 'gpt-4o'],
-    ['anthropic', 'claude-opus-4-6'],
-  ] as const) {
-    providers[provider] = {
-      ...providers[provider],
-      models: {
-        ...providers[provider].models,
-        [model]: { ...providers[provider].models[model], type: 'chat' },
-      },
-    }
-  }
-  return { ...native, providers }
-})
-
 vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
   ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),
   createNativeModel: (connection: NativeModelConnection) => connection,
@@ -423,7 +404,7 @@ describe('Vision failure accounting boundary', () => {
 })
 
 it('refuses insufficient generation metadata before admission or model contact', async () => {
-  const model = 'tinfoil/nomic-embed-text'
+  const model = 'openai/text-embedding-3-small'
   const response = await POST(request({ model, imageUrl: 'https://example.com/image.png' }))
   expect(response.status).toBe(400)
   expect(await response.json()).toMatchObject({
