@@ -55,7 +55,11 @@ The access-level toggle in the input bar controls how much autonomy Copilot has.
 
 Your system administrator chooses the available provider/model pairs in **Admin → System settings → Copilot models**. Switch the active model from the input bar. The first configured model is used for the initial model selection and Wand.
 
-Administrators enter exact model IDs accepted by the selected provider; the list is not limited to Studio’s model registry. Configure each provider’s API key in **Admin → Services**. Keys stay encrypted on the server and are shared by that provider’s configured Copilot models. Copilot is unavailable until a model and its provider key are configured.
+Administrators select eligible models from Studio’s shared Mastra catalog. Copilot requires metadata explicitly declaring chat, text input/output and function-tool support. Models missing this metadata are omitted, so the available list may be smaller than a provider’s full catalog. Unlisted model IDs cannot be added.
+
+Configure the selected providers’ API keys in **Admin → Services**. Keys stay encrypted on the server and are shared by that provider’s configured Copilot models. Copilot is unavailable until an eligible model and its provider key are configured.
+
+When the selected model has active Mastra reasoning levels, the effort selector appears beside the model control in the input bar. Models without active levels have no effort selector.
 
 ## Setup
 
@@ -63,7 +67,7 @@ Administrators enter exact model IDs accepted by the selected provider; the list
   <Step>
     ### Hosted (tradinggoose.ai)
 
-    Copilot works out of the box. Open any workspace, use the **Copilot** control in the global sidebar to open the workspace panel, and start chatting.
+    Open any workspace, use the **Copilot** control in the global sidebar to open the workspace panel, select an available configured model, and start chatting.
   </Step>
   <Step>
     ### Self-hosted
@@ -71,7 +75,7 @@ Administrators enter exact model IDs accepted by the selected provider; the list
     Copilot uses your configured model connections and Studio database.
 
     1. Run `bun run db:migrate` from the repository root with Studio’s `DATABASE_URL`. This applies application migrations. Conversation storage is initialized automatically.
-    2. In **Admin → Services**, configure the API keys for the providers you want to use. In **Admin → System settings → Copilot models**, add provider/model rows and save.
+    2. In **Admin → System settings → Copilot models**, select eligible catalog models and save. Then configure their provider API keys in **Admin → Services**.
     3. Open a workspace, select a configured model, and start chatting.
   </Step>
 </Steps>

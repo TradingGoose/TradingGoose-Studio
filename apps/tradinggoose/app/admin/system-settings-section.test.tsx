@@ -52,7 +52,16 @@ beforeEach(async () => {
   environment.IS_REACT_ACT_ENVIRONMENT = true
   vi.clearAllMocks()
   useModelRegistry.setState({
-    providers: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'openai/current-model' }] }],
+    providers: [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        models: [
+          { id: 'openai/current-model', toolCall: true },
+          { id: 'openai/second-model', toolCall: true },
+        ],
+      },
+    ],
     isLoading: false,
     error: undefined,
     load: async () => {},
@@ -95,13 +104,13 @@ it('saves the catalog atomically and refreshes public model and admin service qu
     const input = document.querySelector<HTMLInputElement>('input[aria-label="Model"]')!
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
       input,
-      'openai/future-model-not-in-registry'
+      'openai/second-model'
     )
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
   const candidate = [
     ...document.querySelectorAll<HTMLButtonElement>('button[data-option-index]'),
-  ].find((button) => button.textContent?.trim() === 'future-model-not-in-registry')!
+  ].find((button) => button.textContent?.trim() === 'second-model')!
   expect(candidate).toBeDefined()
   await act(async () => candidate.click())
   expect(button('Save system settings')).toBeEnabled()
@@ -111,7 +120,7 @@ it('saves the catalog atomically and refreshes public model and admin service qu
     copilot: {
       models: [
         { provider: 'openai', model: 'current-model' },
-        { provider: 'openai', model: 'future-model-not-in-registry' },
+        { provider: 'openai', model: 'second-model' },
       ],
     },
   })

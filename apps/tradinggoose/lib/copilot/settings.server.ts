@@ -1,4 +1,3 @@
-import { providers } from '@opencode-ai/models/snapshot'
 import { resolveConfiguredModel } from '@/lib/mastra/connections'
 import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
 import { getModelProviders } from '@/lib/mastra/providers'
@@ -59,9 +58,7 @@ export async function getPublicCopilotModels(): Promise<{
       const id = getCopilotModelId(row)
       return {
         id,
-        label:
-          providers[row.provider]?.models?.[row.model]?.canonical_model_id ??
-          (row.model.includes('/') ? row.model : id),
+        label: id,
         reasoningOptions: getReasoningOptions(id),
       }
     })

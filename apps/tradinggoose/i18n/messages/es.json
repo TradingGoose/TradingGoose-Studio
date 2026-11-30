@@ -22924,14 +22924,14 @@
       },
       "copilot": {
         "title": "Modelos de Copilot",
-        "description": "Elige los modelos disponibles para todos los usuarios de Copilot. Busca en el catálogo o introduce un ID exacto de proveedor/modelo. La selección inicial del modelo y Wand utilizan el primer modelo.",
+        "description": "Elige modelos del catálogo para todos los usuarios de Copilot. Solo están disponibles los modelos cuyos metadatos confirman chat, entrada/salida de texto y compatibilidad con herramientas. La selección inicial y Wand usan el primer modelo.",
         "manageKeys": "Gestionar claves de API de proveedores",
         "model": "Modelo",
-        "modelPlaceholder": "Buscar modelos o introducir proveedor/modelo",
+        "modelPlaceholder": "Buscar modelos",
         "addModel": "Añadir modelo",
         "removeModel": "Eliminar fila de modelo {number}",
         "empty": "No hay modelos configurados. Añade un modelo y configura la clave de API de su proveedor para habilitar Copilot.",
-        "invalidModels": "Introduce un ID de modelo en cada fila y elimina los pares proveedor/modelo duplicados."
+        "invalidModels": "Selecciona un modelo del catálogo en cada fila y elimina los pares proveedor/modelo duplicados."
       },
       "emailIdentity": {
         "title": "Identidad de correo",

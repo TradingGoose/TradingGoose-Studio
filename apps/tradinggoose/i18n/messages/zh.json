@@ -22911,14 +22911,14 @@
       },
       "copilot": {
         "title": "Copilot 模型",
-        "description": "选择所有 Copilot 用户可用的模型。搜索模型目录，或输入完整的提供商/模型 ID。初始模型选择和 Wand 使用第一个模型。",
+        "description": "为所有 Copilot 用户选择目录中的模型。仅提供元数据明确支持聊天、文本输入/输出和工具调用的模型。初始模型选择和 Wand 使用第一个模型。",
         "manageKeys": "管理提供商 API 密钥",
         "model": "模型",
-        "modelPlaceholder": "搜索模型或输入提供商/模型",
+        "modelPlaceholder": "搜索模型",
         "addModel": "添加模型",
         "removeModel": "删除第 {number} 行模型",
         "empty": "尚未配置模型。添加模型并配置其提供商 API 密钥以启用 Copilot。",
-        "invalidModels": "请为每行填写模型 ID，并删除重复的提供商/模型组合。"
+        "invalidModels": "请为每行选择目录中的模型，并删除重复的提供商/模型组合。"
       },
       "emailIdentity": {
         "title": "邮件身份",

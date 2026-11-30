@@ -436,7 +436,7 @@ describe('/api/admin/system-settings route', () => {
   })
 
   it.each(['deepseek', 'mistral'])(
-    'saves exact future model IDs for native provider %s without credential prerequisites',
+    'rejects unknown model IDs for native provider %s before saving',
     async (provider) => {
       const copilot = {
         models: [{ provider, model: 'future-model' }],
@@ -451,10 +451,12 @@ describe('/api/admin/system-settings route', () => {
         }) as any
       )
 
-      expect(response.status).toBe(200)
+      expect(response.status).toBe(400)
       expect(response.headers.get('Cache-Control')).toBe('no-store')
-      await expect(response.json()).resolves.toMatchObject({ copilot })
-      expect(mockUpsertSystemSettings).toHaveBeenCalledWith({ copilot })
+      await expect(response.json()).resolves.toMatchObject({
+        details: [{ path: ['copilot', 'models', 0, 'model'] }],
+      })
+      expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
     }
   )
 
@@ -507,7 +509,7 @@ describe('/api/admin/system-settings route', () => {
 
   it('accepts a published multimodal chat model', async () => {
     const copilot = {
-      models: [{ provider: 'openai', model: 'gpt-4.1' }],
+      models: [{ provider: 'openrouter', model: 'openai/gpt-audio' }],
     }
     mockUpsertSystemSettings.mockResolvedValueOnce({ copilot })
     const { PATCH } = await import('./route')

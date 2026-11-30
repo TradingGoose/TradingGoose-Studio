@@ -22924,14 +22924,14 @@
       },
       "copilot": {
         "title": "Copilot models",
-        "description": "Choose the models available to every Copilot user. Search the catalog or enter an exact provider/model ID. Initial model selection and Wand use the first model.",
+        "description": "Choose models from the catalog for all Copilot users. Only models with metadata confirming chat, text input/output and tool support are available. Initial model selection and Wand use the first model.",
         "manageKeys": "Manage provider API keys",
         "model": "Model",
-        "modelPlaceholder": "Search models or enter provider/model",
+        "modelPlaceholder": "Search models",
         "addModel": "Add model",
         "removeModel": "Remove model row {number}",
         "empty": "No models configured. Add a model and configure its provider API key to enable Copilot.",
-        "invalidModels": "Enter a model ID for every row and remove duplicate provider/model pairs."
+        "invalidModels": "Select a catalog model for every row and remove duplicate provider/model pairs."
       },
       "emailIdentity": {
         "title": "Email identity",
