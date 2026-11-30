@@ -103,38 +103,40 @@ it('batches synchronous remote recovery for Retry and mode changes', async () =>
   expect(cached).not.toHaveBeenCalled()
 })
 
-it('waits for the shared list/detail recovery before returning its result', async () => {
-  const rows = [{ id: 'processing' }]
-  remoteRows.mockResolvedValue(rows)
-  let release!: () => void
-  remoteRecovery.mockImplementationOnce(
-    () =>
-      new Promise<number>((resolve) => {
-        release = () => resolve(1)
+it.each(['success', 'failure'])(
+  'shares a held recovery %s across list and detail reads',
+  async (outcome) => {
+    const rows = [{ id: 'processing' }]
+    remoteRows.mockResolvedValue(rows)
+    const error = new Error('Document cleanup failed')
+    let finish!: () => void
+    remoteRecovery.mockReturnValueOnce(
+      new Promise<number>((resolve, reject) => {
+        finish = () => (outcome === 'success' ? resolve(1) : reject(error))
       })
-  )
-  const settled = vi.fn()
-  const first = recoverInterruptedDocumentsOnRead('shared-read', 'doc').then((result) => {
-    settled()
-    return result
-  })
-  await vi.waitFor(() => expect(remoteRecovery).toHaveBeenCalledOnce())
-  const second = recoverInterruptedDocumentsOnRead('shared-read').then((result) => {
-    settled()
-    return result
-  })
-  try {
-    await transaction.mock.results[1].value
-    expect(settled).not.toHaveBeenCalled()
-    expect(remoteRecovery).toHaveBeenCalledExactlyOnceWith(rows)
-    expect(locked).toHaveBeenCalledOnce()
-    expect(cache).toHaveBeenCalledWith(expect.any(String), true, 30)
-    expect(dialect.sqlToQuery(remoteRows.mock.calls[0][0]).params).not.toContain('doc')
-  } finally {
-    release()
+    )
+    const settled = vi.fn()
+    const observe = (documentId?: string) =>
+      recoverInterruptedDocumentsOnRead('kb', documentId).finally(settled)
+    const first = observe('doc')
+    await vi.waitFor(() => expect(remoteRecovery).toHaveBeenCalledOnce())
+    const results = Promise.allSettled([first, observe()])
+    try {
+      await transaction.mock.results[1].value
+      expect(settled).not.toHaveBeenCalled()
+      expect(remoteRecovery).toHaveBeenCalledExactlyOnceWith(rows)
+      expect(locked).toHaveBeenCalledOnce()
+      expect(cache).toHaveBeenCalledWith(expect.any(String), true, 30)
+      expect(dialect.sqlToQuery(remoteRows.mock.calls[0][0]).params).not.toContain('doc')
+    } finally {
+      finish()
+    }
+    for (const result of await results) {
+      if (outcome === 'failure') expect(result.status === 'rejected' && result.reason).toBe(error)
+      else expect(result).toEqual({ status: 'fulfilled', value: 1 })
+    }
   }
-  await expect(Promise.all([first, second])).resolves.toEqual([1, 1])
-})
+)
 
 it.each(['cached', 'another instance'])('keeps read recovery bounded when %s', async (caseName) => {
   if (caseName === 'cached') cached.mockResolvedValueOnce(true)
@@ -142,30 +144,6 @@ it.each(['cached', 'another instance'])('keeps read recovery bounded when %s', a
   await expect(recoverInterruptedDocumentsOnRead('kb')).resolves.toBe(0)
   expect(remoteRecovery).not.toHaveBeenCalled()
   await expect(recoverInterruptedDocuments('kb', 'doc')).resolves.toBe(0)
-})
-
-it('propagates the shared recovery failure to every awaiting reader', async () => {
-  const error = new Error('Document cleanup failed')
-  let fail!: () => void
-  remoteRows.mockResolvedValue([{ id: 'processing' }])
-  remoteRecovery.mockImplementationOnce(
-    () =>
-      new Promise<number>((_resolve, reject) => {
-        fail = () => reject(error)
-      })
-  )
-  const first = expect(recoverInterruptedDocumentsOnRead('shared-failure', 'doc')).rejects.toBe(
-    error
-  )
-  await vi.waitFor(() => expect(remoteRecovery).toHaveBeenCalledOnce())
-  const second = expect(recoverInterruptedDocumentsOnRead('shared-failure')).rejects.toBe(error)
-  try {
-    await transaction.mock.results[1].value
-    expect(locked).toHaveBeenCalledOnce()
-  } finally {
-    fail()
-  }
-  await Promise.all([first, second])
 })
 
 it.each(['vectors', 'retirement'])(
