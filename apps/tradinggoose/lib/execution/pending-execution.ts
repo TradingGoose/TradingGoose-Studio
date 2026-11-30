@@ -927,10 +927,10 @@ function lookupPendingExecutionSupervisor(row: PendingExecutionClaim) {
   })
 }
 
-async function terminalDocumentSupervisor(row: PendingExecutionClaim, expectedRunId?: string) {
+async function terminalDocumentSupervisor(row: PendingExecutionClaim, expectedRunId: string) {
   const { data } = await lookupPendingExecutionSupervisor(row)
   const run = data.length === 1 ? data[0] : undefined
-  if (run?.isCompleted && (!expectedRunId || run.id === expectedRunId)) return run
+  if (run?.isCompleted && run.id === expectedRunId) return run
 }
 
 function isTriggerDocumentOwner(row: PendingExecutionClaim) {
@@ -972,22 +972,18 @@ async function retireTerminalDocument(
 
 export async function recoverTriggerDocumentOwner(
   saved: typeof pendingExecution.$inferSelect | PendingExecutionClaim,
-  expectedRunId?: string
+  expectedRunId: string
 ) {
   const row = asPendingExecutionClaim(saved)
-  if (!isTriggerDocumentOwner(row)) return false
+  if (!isTriggerDocumentOwner(row)) return
   let run
   try {
     run = await terminalDocumentSupervisor(row, expectedRunId)
   } catch (error) {
     logger.warn('Could not confirm Trigger document owner', { pendingExecutionId: row.id, error })
-    return false
+    return
   }
-  if (!run) return false
-  if (!(await retireTerminalDocument(row, run)))
-    return !(await getProcessingPendingExecution(row.id))
-  await wakePendingExecution(row)
-  return true
+  if (run && (await retireTerminalDocument(row, run))) await wakePendingExecution(row)
 }
 
 export async function recoverTriggerDocumentOwners(

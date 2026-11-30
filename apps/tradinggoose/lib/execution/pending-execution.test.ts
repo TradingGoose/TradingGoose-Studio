@@ -3151,25 +3151,32 @@ describe('terminal Trigger document recovery', () => {
     expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
   })
 
-  it.each(['handoff', 'cleanup', 'wake'])(
-    'propagates a batched recovery %s failure after a terminal lookup',
-    async (phase) => {
-      const error = new Error(phase)
-      runsListMock.mockResolvedValueOnce({
-        data: [{ ...terminal, tags: [tag], taskIdentifier: 'pending-execution' }],
-        hasNextPage: () => false,
-      })
-      if (phase === 'handoff') detachedTriggerMock.mockRejectedValueOnce(error)
-      else if (phase === 'cleanup') finalizePendingExecutionFailureMock.mockRejectedValueOnce(error)
-      else {
-        finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
-        getTriggerExecutionStateMock.mockRejectedValueOnce(error)
-      }
-      await expect(recoverTriggerDocumentOwners([row])).rejects.toBe(error)
-      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledTimes(phase === 'handoff' ? 0 : 1)
-      expect(getTriggerExecutionStateMock).toHaveBeenCalledTimes(phase === 'wake' ? 1 : 0)
+  it.each([
+    ['batch', 'handoff'],
+    ['batch', 'cleanup'],
+    ['batch', 'wake'],
+    ['supervisor', 'handoff'],
+    ['supervisor', 'cleanup'],
+  ])('propagates a %s recovery %s failure after a terminal lookup', async (source, phase) => {
+    const error = new Error(phase)
+    runsListMock.mockResolvedValueOnce({
+      data: [{ ...terminal, tags: [tag], taskIdentifier: 'pending-execution' }],
+      hasNextPage: () => false,
+    })
+    if (phase === 'handoff') detachedTriggerMock.mockRejectedValueOnce(error)
+    else if (phase === 'cleanup') finalizePendingExecutionFailureMock.mockRejectedValueOnce(error)
+    else {
+      finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+      getTriggerExecutionStateMock.mockRejectedValueOnce(error)
     }
-  )
+    const recovery =
+      source === 'batch'
+        ? recoverTriggerDocumentOwners([row])
+        : recoverTriggerDocumentOwner(row, terminal.id)
+    await expect(recovery).rejects.toBe(error)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledTimes(phase === 'handoff' ? 0 : 1)
+    expect(getTriggerExecutionStateMock).toHaveBeenCalledTimes(phase === 'wake' ? 1 : 0)
+  })
 
   it.each([
     ['CANCELED', 'Document processing was cancelled'],
@@ -3180,7 +3187,7 @@ describe('terminal Trigger document recovery', () => {
     runsListMock.mockResolvedValue({ data: [{ ...terminal, status, startedAt: new Date() }] })
     finalizePendingExecutionFailureMock.mockResolvedValue('retired')
     getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
-    await expect(recoverTriggerDocumentOwner(row)).resolves.toBe(true)
+    await recoverTriggerDocumentOwner(row, terminal.id)
     expect(runsListMock).toHaveBeenCalledWith({
       tag,
       taskIdentifier: 'pending-execution',
@@ -3212,9 +3219,7 @@ describe('terminal Trigger document recovery', () => {
                   ? [ended, ended]
                   : [ended],
         })
-      expect(
-        await recoverTriggerDocumentOwner(row, evidence === 'foreign run' ? 'unrelated' : undefined)
-      ).toBe(false)
+      await recoverTriggerDocumentOwner(row, evidence === 'foreign run' ? 'unrelated' : terminal.id)
       expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
       expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
       expect(triggerMock).not.toHaveBeenCalled()
@@ -3222,23 +3227,11 @@ describe('terminal Trigger document recovery', () => {
     }
   )
 
-  it.each(['handoff', 'cleanup'])(
-    'keeps a %s failure visible and does not wake prematurely',
-    async (phase) => {
-      runsListMock.mockResolvedValue({ data: [terminal] })
-      if (phase === 'handoff') detachedTriggerMock.mockRejectedValueOnce(new Error(phase))
-      else finalizePendingExecutionFailureMock.mockRejectedValueOnce(new Error(phase))
-      await expect(recoverTriggerDocumentOwner(row)).rejects.toThrow(phase)
-      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledTimes(phase === 'handoff' ? 0 : 1)
-      expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
-    }
-  )
-
   it('dispatches the next job from the saved scope after retirement and a failed wake', async () => {
     runsListMock.mockResolvedValue({ data: [terminal] })
     finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
     getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
-    await expect(recoverTriggerDocumentOwner(row)).rejects.toThrow('scope wake failed')
+    await expect(recoverTriggerDocumentOwner(row, terminal.id)).rejects.toThrow('scope wake failed')
     const [, payload] = detachedTriggerMock.mock.calls[0]
     expect(payload).toEqual(retry)
     const next = createPendingRow({ id: 'queued-successor' })
