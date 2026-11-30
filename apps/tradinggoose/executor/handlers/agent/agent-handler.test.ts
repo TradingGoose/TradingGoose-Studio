@@ -12,27 +12,6 @@ import { mcpService } from '@/lib/mcp/service'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
 import { createChatOutputEventReader } from '@/lib/workflows/chat-output'
 
-vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
-  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
-  const providers = { ...native.providers }
-  // Execution fixtures declare admission metadata independently of installed catalog gaps.
-  for (const [provider, model] of [
-    ['openai', 'gpt-4.1'],
-    ['openai', 'gpt-5'],
-    ['google', 'gemini-2.5-flash'],
-    ['google', 'gemini-3-flash-preview'],
-  ] as const) {
-    providers[provider] = {
-      ...providers[provider],
-      models: {
-        ...providers[provider].models,
-        [model]: { ...providers[provider].models[model], type: 'chat' },
-      },
-    }
-  }
-  return { ...native, providers }
-})
-
 vi.mock('@/lib/mastra/connections', { spy: true })
 vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
   ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),
@@ -262,6 +241,19 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('native Agent workflow execution', () => {
+  it.each(['openai/gpt-4o', 'openrouter/openai/gpt-audio'])(
+    'rejects a listed tool model without active reasoning levels before preparation: %s',
+    async (model) => {
+      await expect(
+        new AgentBlockHandler().execute(block, { model, tools: [customTool] }, context())
+      ).rejects.toThrow('Select an Agent model with active reasoning levels')
+      expect(resolveConfiguredModel).not.toHaveBeenCalled()
+      expect(getToolAsync).not.toHaveBeenCalled()
+      expect(state.finance).not.toHaveBeenCalled()
+      expect(state.configurations).toHaveLength(0)
+    }
+  )
+
   it('rejects an unsupported workflow reasoning choice before admitting inference', async () => {
     await expect(
       new AgentBlockHandler().execute(
@@ -280,7 +272,9 @@ describe('native Agent workflow execution', () => {
     ['openai/gpt-5', '', 'low'],
     ['openai/gpt-5', 'low', 'low'],
     ['openai/gpt-5', 'high', 'high'],
+    ['google/gemini-2.5-pro', 'high', 'high'],
     ['google/gemini-2.5-flash', 'medium', 'medium'],
+    ['deepseek/deepseek-v4-pro', 'max', 'max'],
   ] as const)('passes %s workflow choice %s to Mastra as %s', async (model, value, expected) => {
     const [providerId, modelId] = model.split('/')
     await new AgentBlockHandler().execute(
@@ -310,13 +304,13 @@ describe('native Agent workflow execution', () => {
     async ({ apiKey, expectedKey, funding }) => {
       await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', apiKey, userPrompt: 'Answer' },
+        { model: 'openai/gpt-5', apiKey, userPrompt: 'Answer' },
         context()
       )
       expect(state.finance).toHaveBeenCalledWith(
         expect.objectContaining({ funding, actorUserId: 'user-1', workflowId: 'workflow-1' })
       )
-      expect(resolveConfiguredModel).toHaveBeenCalledWith('openai/gpt-4.1', expectedKey)
+      expect(resolveConfiguredModel).toHaveBeenCalledWith('openai/gpt-5', expectedKey)
       expect(JSON.stringify(state.finance.mock.calls)).not.toContain('caller-key')
     }
   )
@@ -328,7 +322,7 @@ describe('native Agent workflow execution', () => {
         new AgentBlockHandler().execute(
           block,
           {
-            model: 'openai/gpt-4.1',
+            model: 'openai/gpt-5',
             tools: [{ type: 'missing-block', usageControl }],
           },
           context()
@@ -343,7 +337,7 @@ describe('native Agent workflow execution', () => {
   it('omits disabled tools before resolving or exposing them to the model', async () => {
     await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', tools: [{ type: 'missing-block', usageControl: 'none' }] },
+      { model: 'openai/gpt-5', tools: [{ type: 'missing-block', usageControl: 'none' }] },
       context()
     )
     expect(state.model.doGenerateCalls.every((call: any) => !call.tools?.length)).toBe(true)
@@ -369,7 +363,7 @@ describe('native Agent workflow execution', () => {
       const result = new AgentBlockHandler().execute(
         block,
         {
-          model: 'openai/gpt-4.1',
+          model: 'openai/gpt-5',
           tools: [{ type: 'search', operation, usageControl: 'force' }],
         },
         context()
@@ -406,7 +400,7 @@ describe('native Agent workflow execution', () => {
     const handler = new AgentBlockHandler()
     const first = await handler.execute(
       block,
-      { model: 'openai/gpt-4.1', memories, userPrompt: userText },
+      { model: 'openai/gpt-5', memories, userPrompt: userText },
       context()
     )
     if (first === null || typeof first !== 'object' || !('content' in first))
@@ -430,7 +424,7 @@ describe('native Agent workflow execution', () => {
     const later = await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         memories: { memories: [{ data: laterMemories }] },
         userPrompt: nextUserText,
       },
@@ -463,7 +457,7 @@ describe('native Agent workflow execution', () => {
     const result = await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         systemPrompt: 'Follow the policy',
         userPrompt: 'Current question',
         memories: [
@@ -475,7 +469,7 @@ describe('native Agent workflow execution', () => {
     )
     expect(result).toMatchObject({
       content: 'Native response',
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       tokens: { prompt: 2, completion: 3, total: 5 },
       cost: { status: 'unavailable' },
     })
@@ -490,7 +484,7 @@ describe('native Agent workflow execution', () => {
     const output = await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Return answer',
         responseFormat: {
           name: 'answer',
@@ -504,7 +498,7 @@ describe('native Agent workflow execution', () => {
       },
       context()
     )
-    expect(output).toMatchObject({ answer: 42, model: 'openai/gpt-4.1', tokens: { total: 5 } })
+    expect(output).toMatchObject({ answer: 42, model: 'openai/gpt-5', tokens: { total: 5 } })
     expect(output).not.toHaveProperty('content')
   })
 
@@ -525,12 +519,12 @@ describe('native Agent workflow execution', () => {
     await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         apiKey: 'tenant-one',
       },
       context()
     )
-    await handler.execute(block, { model: 'openai/gpt-4.1', apiKey: 'tenant-two' }, context())
+    await handler.execute(block, { model: 'openai/gpt-5', apiKey: 'tenant-two' }, context())
     expect(vi.mocked(resolveConfiguredModel).mock.calls.map(([_model, apiKey]) => apiKey)).toEqual([
       'tenant-one',
       'tenant-two',
@@ -542,7 +536,7 @@ describe('native Agent workflow execution', () => {
     const result = (await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Stream it',
       },
       context({ stream: true })
@@ -598,7 +592,7 @@ describe('native Agent workflow execution', () => {
     const result = (await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Answer using available information',
         tools: scenario.tools ? [{ ...customTool, usageControl: scenario.usageControl }] : [],
         responseFormat: scenario.structured
@@ -657,8 +651,8 @@ describe('native Agent workflow execution', () => {
           new AgentBlockHandler().execute(
             block,
             {
-              model: 'openai/gpt-4.1',
-              ...(failure === 'reasoning effort' ? { reasoningEffort: 'high' } : {}),
+              model: 'openai/gpt-5',
+              ...(failure === 'reasoning effort' ? { reasoningEffort: 'max' } : {}),
               ...(failure === 'schema' ? { responseFormat: { schema: [] } } : {}),
             },
             context({ shouldCancelExecution })
@@ -718,7 +712,7 @@ describe('native Agent MCP integration', () => {
       })
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: selections },
+        { model: 'openai/gpt-5', tools: selections },
         context()
       )
       expect(result).toMatchObject({ content: 'Customers found' })
@@ -829,7 +823,7 @@ describe('native Agent MCP integration', () => {
             }
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [configured] },
+        { model: 'openai/gpt-5', tools: [configured] },
         context()
       )
       expect(result).toMatchObject({ content: 'Done', tokens: { total: 10 } })
@@ -885,7 +879,7 @@ describe('native Agent MCP integration', () => {
       const result = await new AgentBlockHandler().execute(
         block,
         {
-          model: 'openai/gpt-4.1',
+          model: 'openai/gpt-5',
           tools: [{ ...mcpTool, usageControl, params: { ...mcpTool.params, toolName } }],
         },
         context()
@@ -913,7 +907,7 @@ describe('native Agent MCP integration', () => {
       vi.stubGlobal('fetch', fetcher)
       await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
+        { model: 'openai/gpt-5', tools: [mcpTool] },
         context({ isDeployedContext })
       )
       expect(getUserEntityPermissions).toHaveBeenCalledWith('user-1', 'workspace', 'workspace-1')
@@ -960,11 +954,7 @@ describe('native Agent MCP integration', () => {
       },
     ])
     await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
-        context()
-      )
+      new AgentBlockHandler().execute(block, { model: 'openai/gpt-5', tools: [mcpTool] }, context())
     ).rejects.toThrow('MCP input schema must be an object')
     expect(executeTool).not.toHaveBeenCalled()
     expect(state.model.doGenerateCalls).toEqual([])
@@ -972,11 +962,7 @@ describe('native Agent MCP integration', () => {
   it('rejects revoked workspace access before discovery', async () => {
     vi.mocked(getUserEntityPermissions).mockResolvedValueOnce(null)
     await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
-        context()
-      )
+      new AgentBlockHandler().execute(block, { model: 'openai/gpt-5', tools: [mcpTool] }, context())
     ).rejects.toThrow('Workspace access required')
     expect(mcpService.discoverServerTools).not.toHaveBeenCalled()
     expect(executeTool).not.toHaveBeenCalled()
@@ -1222,7 +1208,7 @@ describe('native forced sequence failures and completion accounting', () => {
         const result = new AgentBlockHandler()
           .execute(
             block,
-            { model: 'openai/gpt-4.1', tools: [customTool], userPrompt: 'Lookup' },
+            { model: 'openai/gpt-5', tools: [customTool], userPrompt: 'Lookup' },
             context({ shouldCancelExecution })
           )
           .catch((error) => error)
@@ -1304,7 +1290,7 @@ describe('native forced sequence failures and completion accounting', () => {
         .execute(
           block,
           {
-            model: 'openai/gpt-4.1',
+            model: 'openai/gpt-5',
             systemPrompt: 'Respect the original policy',
             userPrompt: 'Search until done',
             tools: forcedCount
@@ -1365,7 +1351,7 @@ describe('native forced sequence failures and completion accounting', () => {
       state.model = fixture(' \n\t ')
       const generate = new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1' },
+        { model: 'openai/gpt-5' },
         context({ stream })
       )
       if (stream) {
@@ -1388,7 +1374,7 @@ describe('native forced sequence failures and completion accounting', () => {
     await expect(
       new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [customTool] },
+        { model: 'openai/gpt-5', tools: [customTool] },
         context()
       )
     ).rejects.toMatchObject({
@@ -1439,7 +1425,7 @@ describe('native forced sequence failures and completion accounting', () => {
     await expect(
       new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [customTool], userPrompt: 'Lookup' },
+        { model: 'openai/gpt-5', tools: [customTool], userPrompt: 'Lookup' },
         context({ shouldCancelExecution })
       )
     ).rejects.toMatchObject({ tokens: { total: 5 }, cost: { status: 'unavailable' } })
@@ -1560,7 +1546,7 @@ describe('native history for repeated workflow Agents', () => {
     const workflow = createMinimalWorkflow()
     const agent = workflow.blocks[1]
     agent.metadata!.id = 'agent'
-    agent.config.params = { model: 'openai/gpt-4.1', userPrompt: 'Reply' }
+    agent.config.params = { model: 'openai/gpt-5', userPrompt: 'Reply' }
     workflow.blocks.push({ ...agent, id: 'container', metadata: { id: kind, name: kind } })
     workflow.connections = [
       { source: 'trigger', target: 'container' },
@@ -1623,7 +1609,7 @@ describe('native structured streams through the workflow executor', () => {
     workflow.blocks[1].config = {
       tool: 'llm_chat',
       params: {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Lookup then answer',
         temperature: '{{RETIRED_AGENT_SETTING}}',
         tools: [customTool],
@@ -1660,7 +1646,7 @@ describe('native structured streams through the workflow executor', () => {
     expect(log?.input).not.toHaveProperty('temperature')
     const output = log?.output
     expect(output).toMatchObject({
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       cost: { total: 0.006 },
     })
     expect(output).not.toHaveProperty('toolResults')
@@ -1710,7 +1696,7 @@ it.each(['no-tools', 'forced-tool', 'final-answer', 'terminal-error'])(
     const workflow = createMinimalWorkflow()
     workflow.blocks[1].metadata!.id = 'agent'
     workflow.blocks[1].config.params = {
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       userPrompt: 'Answer after any required tool',
       tools: withTools ? [customTool] : [],
     }
@@ -1794,7 +1780,7 @@ it.each(
     if (phase === 'accounting') state.outputStep.mockImplementationOnce(hold)
     const result = (await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', userPrompt: 'Finish the request' },
+      { model: 'openai/gpt-5', userPrompt: 'Finish the request' },
       context({
         stream: true,
         shouldCancelExecution: async () => {
@@ -1859,7 +1845,7 @@ it('aborts an in-flight model request and retains earlier work', async () => {
   const result = (await new AgentBlockHandler().execute(
     block,
     {
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       userPrompt: 'Lookup then stream',
       tools: [customTool],
     },
@@ -1913,7 +1899,7 @@ it.each([false, true])(
     workflow.blocks[1].config = {
       tool: 'llm_chat',
       params: {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'return structured data',
         responseFormat: {
           schema: {
@@ -1961,7 +1947,7 @@ it.each([false, true])(
     expect(log.success).toBe(true)
     expect(log.output).toMatchObject(business)
     expect(log.inference).toMatchObject({
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       tokens: { total: 5 },
       cost: { status: 'unavailable' },
     })
@@ -1987,7 +1973,7 @@ it('removes a request-local key from failed-turn errors and canonical history wi
   try {
     await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', apiKey: key, memories, userPrompt: userText },
+      { model: 'openai/gpt-5', apiKey: key, memories, userPrompt: userText },
       context()
     )
   } catch (error) {
@@ -2053,7 +2039,7 @@ it.each([false, true])(
     vi.stubGlobal('fetch', vi.fn())
     let output = await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', userPrompt: 'Use one tool result', tools: [mcpTool] },
+      { model: 'openai/gpt-5', userPrompt: 'Use one tool result', tools: [mcpTool] },
       context({ stream })
     )
     if (stream) {
@@ -2141,7 +2127,7 @@ it.each([false, true])(
     try {
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', userPrompt: 'Create a report', tools: [customTool] },
+        { model: 'openai/gpt-5', userPrompt: 'Create a report', tools: [customTool] },
         context({ stream })
       )
       if (stream) {
@@ -2187,7 +2173,7 @@ it.each(
     let output = await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Use one result',
         tools: [customTool],
       },

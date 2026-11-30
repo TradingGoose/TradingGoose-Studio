@@ -63,6 +63,9 @@ export class AgentBlockHandler implements BlockHandler {
     const model = inputs.model
     if (!model) throw new Error('Agent model is required')
     await assertListedModel(model, true)
+    const reasoningOptions = getReasoningOptions(model)
+    if (!reasoningOptions?.[0]?.values.length)
+      throw new Error('Select an Agent model with active reasoning levels')
     const responseFormat = this.parseResponseFormat(inputs.responseFormat)
     const formattedTools = await this.formatTools(inputs.tools || [], context)
     const skillInputs = Array.isArray(inputs.skills)
@@ -116,7 +119,7 @@ export class AgentBlockHandler implements BlockHandler {
       },
       {
         apiKey: inputs.apiKey,
-        reasoning: reasoningFromChoice(inputs.reasoningEffort, getReasoningOptions(model)),
+        reasoning: reasoningFromChoice(inputs.reasoningEffort, reasoningOptions),
       }
     )
     const agent = new Agent({

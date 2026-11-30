@@ -8,6 +8,7 @@ import {
 import { backfillDefaultUserSubscriptions } from '@/lib/billing/core/subscription'
 import { getBillingGateState, isBillingConfigurationReady } from '@/lib/billing/settings'
 import { createLogger } from '@/lib/logs/console/logger'
+import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
 import { getModelProviders } from '@/lib/mastra/providers'
 import { isLanguageModel } from '@/lib/mastra/registry'
 import {
@@ -140,7 +141,9 @@ export async function PATCH(request: NextRequest) {
       const issues = payload.copilot.models.flatMap((row, index) => {
         const field = !Object.hasOwn(providers, row.provider)
           ? 'provider'
-          : !isLanguageModel(row.provider, row.model, true)
+          : !providers[row.provider].models.includes(row.model) ||
+              !isLanguageModel(row.provider, row.model, true) ||
+              !getReasoningOptions(`${row.provider}/${row.model}`)?.[0]?.values.length
             ? 'model'
             : undefined
         return field
@@ -150,7 +153,7 @@ export async function PATCH(request: NextRequest) {
                 message:
                   field === 'provider'
                     ? 'Select an available model provider'
-                    : 'Select a language model that supports function tools for Copilot',
+                    : 'Select a language model with function tools and active reasoning levels for Copilot',
                 path: ['copilot', 'models', index, field],
               },
             ]

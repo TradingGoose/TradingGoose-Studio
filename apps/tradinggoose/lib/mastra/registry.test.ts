@@ -141,10 +141,14 @@ describe('public Mastra registry transport', () => {
   })
 })
 
-it.each([
+it.each<readonly [string, unknown, boolean, boolean]>([
   ['missing record', undefined, false, false],
-  ['missing type', { modalities: chat.modalities }, false, false],
+  ['missing type', { modalities: chat.modalities }, true, false],
+  ['missing type with tools', { modalities: chat.modalities, tool_call: true }, true, true],
   ['non-chat type', { ...chat, type: 'embedding' }, false, false],
+  ...['image', 'video', 'reranking', 'decision', 'transcription', 'speech', 'realtime'].map(
+    (type) => [type, { ...chat, type, tool_call: true }, false, false] as const
+  ),
   ['missing modalities', { type: 'chat' }, false, false],
   ['missing input', { ...chat, modalities: { output: ['text'] } }, false, false],
   ['missing output', { ...chat, modalities: { input: ['text'] } }, false, false],

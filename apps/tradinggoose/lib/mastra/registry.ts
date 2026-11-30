@@ -28,8 +28,8 @@ export interface RegistryProvider {
 export function isLanguageModel(provider: string, modelId: string, requireTools = false): boolean {
   const model = modelCatalog[provider]?.models?.[modelId]
   return (
-    model?.type === 'chat' &&
-    model.modalities?.input?.includes('text') === true &&
+    (model?.type === undefined || model.type === 'chat') &&
+    model?.modalities?.input?.includes('text') === true &&
     model.modalities?.output?.includes('text') === true &&
     (!requireTools || model.tool_call === true)
   )

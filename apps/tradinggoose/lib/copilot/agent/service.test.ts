@@ -1564,7 +1564,11 @@ describe('Copilot background execution and native history', () => {
     const nativeFetch = globalThis.fetch
     const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const response = await nativeFetch(input, init)
-      if (response.body && response.headers.get('content-type')?.includes('text/event-stream')) {
+      if (
+        JSON.parse(String(init?.body)).operation === 'tool' &&
+        response.body &&
+        response.headers.get('content-type')?.includes('text/event-stream')
+      ) {
         const reader = response.body.getReader()
         await reader.read()
         await disconnect.promise
@@ -1588,8 +1592,8 @@ describe('Copilot background execution and native history', () => {
       await entered.promise
       const owner = (await readCopilotThreadOwnership(scope, threadId))!
       const afterFinished = vi.fn()
-      expect(m.after).toHaveBeenCalledOnce()
-      const registered = m.after.mock.results[0].value!.then(afterFinished)
+      expect(m.after).toHaveBeenCalledTimes(2)
+      const registered = m.after.mock.results.at(-1)!.value!.then(afterFinished)
       const leaseError = new Error('Lost Studio lease renewal')
       renew.mockRejectedValueOnce(leaseError)
       await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS / 2)

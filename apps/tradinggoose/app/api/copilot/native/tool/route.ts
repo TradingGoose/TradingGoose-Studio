@@ -39,8 +39,9 @@ export async function POST(request: Request) {
         body.job.runId !== identity.runId)
     )
       throw new NativeTargetError('Copilot job belongs to another scope', 403)
-    if (body.operation === 'tool') {
-      const input = CopilotWorkerToolInputSchema.parse(body.input)
+    if (body.operation === 'tool' || body.operation === 'prepare') {
+      const input =
+        body.operation === 'tool' ? CopilotWorkerToolInputSchema.parse(body.input) : body.input
       const connection = new AbortController()
       const signal = AbortSignal.any([request.signal, connection.signal])
       const heartbeat = new TextEncoder().encode(': keepalive\n\n')
@@ -52,16 +53,32 @@ export async function POST(request: Request) {
           }, 25_000)
           const clear = () => clearInterval(timer)
           signal.addEventListener('abort', clear, { once: true })
-          const operation = handleCopilotWorkerOperation(authenticated, 'tool', input, signal)
+          if (signal.aborted) clear()
+          const operation = handleCopilotWorkerOperation(
+            body.job ?? authenticated,
+            body.operation,
+            input as never,
+            signal
+          )
             .then((frame) => {
-              if (!signal.aborted) controller.enqueue(encodeSSE(frame))
+              if (!signal.aborted)
+                controller.enqueue(
+                  encodeSSE(body.operation === 'prepare' ? { result: frame } : frame)
+                )
             })
             .catch((error) => {
+              const failure = copilotFailure(error)
               if (!signal.aborted)
                 controller.enqueue(
                   encodeSSE({
-                    failure: copilotFailure(error).error.message,
-                    status: error instanceof NativeTargetError ? error.status : 503,
+                    failure: failure.error.message,
+                    code: failure.error.code,
+                    status:
+                      error instanceof NativeTargetError
+                        ? error.status
+                        : error instanceof Error && error.name === 'ZodError'
+                          ? 422
+                          : 503,
                   })
                 )
             })

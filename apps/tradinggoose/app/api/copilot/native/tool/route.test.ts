@@ -1,6 +1,9 @@
 /** @vitest-environment node */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { generateCopilotWorkerToken, generateInternalToken } from '@/lib/auth/internal-token'
+import type { CopilotJob, CopilotWorkerPrepared } from '@/lib/copilot/agent/worker-contract'
+import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
+import { readSseData } from '@/lib/events/stream'
 import { POST } from './route'
 
 const { handler, after } = vi.hoisted(() => ({ handler: vi.fn(), after: vi.fn() }))
@@ -25,18 +28,48 @@ const target = {
   toolCallId: 'selected-call',
 }
 const input = { stage: 'studio', fence, target }
+const job: CopilotJob = {
+  actorUserId: identity.actorUserId,
+  jobId: identity.jobId,
+  threadId: identity.threadId,
+  runId: identity.runId,
+  messageId: 'message',
+  toolContexts: [],
+  request: {
+    command: 'message',
+    requestId: '328ef60d-359d-4de0-99d4-5af8e5423c38',
+    workspaceId: identity.workspaceId,
+    model: 'openai/gpt-5',
+  },
+}
+const prepared: CopilotWorkerPrepared = {
+  run: {
+    runId: identity.runId,
+    threadId: identity.threadId,
+    scope: { actorUserId: identity.actorUserId, workspaceId: identity.workspaceId },
+    model: 'openai/gpt-5',
+    accessLevel: 'limited',
+  },
+  contexts: [{ type: 'docs', tag: '@docs', content: '[]' }],
+  model: { providerId: 'openai', modelId: 'gpt-5', apiKey: 'synthetic-turn-key' },
+}
+const preparation = { operation: 'prepare', input: { fence }, job }
 
 beforeEach(() => {
   vi.stubEnv('INTERNAL_API_SECRET', 'test-internal-signing-secret-123456')
   after.mockClear()
   handler.mockReset().mockResolvedValue(undefined)
 })
-afterEach(() => vi.unstubAllEnvs())
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllEnvs()
+})
 
 const envelope = (fields: Record<string, unknown> = {}) =>
   JSON.stringify({ identity, operation: 'active', input: { fence }, ...fields })
 
-async function request(token?: string, body: Record<string, unknown> = {}) {
+async function request(token?: string, body: Record<string, unknown> = {}, signal?: AbortSignal) {
   return POST(
     new Request('https://studio.example.test/api/copilot/native/tool', {
       method: 'POST',
@@ -45,6 +78,7 @@ async function request(token?: string, body: Record<string, unknown> = {}) {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: envelope(body),
+      signal,
     })
   )
 }
@@ -117,26 +151,125 @@ it('binds the operation, generation, and target to the signed request', async ()
   expect(handler).not.toHaveBeenCalled()
 })
 
-it('registers the actual held operation for shutdown after its SSE observer disconnects', async () => {
-  let finish!: () => void
+it.each([{ operation: 'tool', input }, preparation])(
+  'registers the held $operation for shutdown after its SSE observer disconnects',
+  async (body) => {
+    vi.useFakeTimers()
+    let finish!: () => void
+    handler.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      })
+    )
+    const response = await request(await generateCopilotWorkerToken(identity, envelope(body)), body)
+    const reader = response.body!.getReader()
+    await reader.read()
+    await reader.cancel()
+    expect(handler.mock.calls[0][3].aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(after).toHaveBeenCalledOnce()
+    const settled = vi.fn()
+    const drain = after.mock.calls[0][0]().then(settled)
+    await Promise.resolve()
+    expect(settled).not.toHaveBeenCalled()
+    finish()
+    await drain
+    expect(settled).toHaveBeenCalledOnce()
+    expect(handler).toHaveBeenCalledOnce()
+  }
+)
+
+it('streams initial and periodic preparation heartbeats before exactly one result and cleans up', async () => {
+  vi.useFakeTimers()
+  let finish!: (value: CopilotWorkerPrepared) => void
   handler.mockReturnValueOnce(
-    new Promise<void>((resolve) => {
+    new Promise<CopilotWorkerPrepared>((resolve) => {
       finish = resolve
     })
   )
-  const body = { operation: 'tool', input }
-  const response = await request(await generateCopilotWorkerToken(identity, envelope(body)), body)
+  const response = await request(
+    await generateCopilotWorkerToken(identity, envelope(preparation)),
+    preparation
+  )
+  expect(response.headers.get('content-type')).toBe('text/event-stream')
+  expect(response.headers.get('cache-control')).toBe('no-store, no-transform')
+  expect(response.headers.get('x-accel-buffering')).toBe('no')
+  expect(handler).toHaveBeenCalledExactlyOnceWith(
+    job,
+    'prepare',
+    { fence },
+    expect.any(AbortSignal)
+  )
+  const signal = handler.mock.calls[0][3] as AbortSignal
+  const removeListener = vi.spyOn(signal, 'removeEventListener')
   const reader = response.body!.getReader()
-  await reader.read()
-  await reader.cancel()
-  expect(handler.mock.calls[0][3].aborted).toBe(true)
-  expect(after).toHaveBeenCalledOnce()
-  const settled = vi.fn()
-  const drain = after.mock.calls[0][0]().then(settled)
-  await Promise.resolve()
-  expect(settled).not.toHaveBeenCalled()
-  finish()
-  await drain
-  expect(settled).toHaveBeenCalledOnce()
-  expect(handler).toHaveBeenCalledOnce()
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe(': keepalive\n\n')
+  for (let elapsed = 25_000; elapsed <= 75_000; elapsed += 25_000) {
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe(': keepalive\n\n')
+  }
+  await vi.advanceTimersByTimeAsync(15_000)
+  finish(prepared)
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe(
+    `data: ${JSON.stringify({ result: prepared })}\n\n`
+  )
+  expect((await reader.read()).done).toBe(true)
+  expect(vi.getTimerCount()).toBe(0)
+  expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function))
+})
+
+it.each([
+  [new NativeTargetError('Current job refused', 403), 'FORBIDDEN', 403],
+  [new CopilotRunCancelled(), 'RUN_CANCELLED', 409],
+  [new Error('Preparation failed'), 'GENERATION_FAILED', 503],
+] as const)('streams preparation failure codes and status for %s', async (error, code, status) => {
+  vi.useFakeTimers()
+  handler.mockRejectedValueOnce(error)
+  const response = await request(
+    await generateCopilotWorkerToken(identity, envelope(preparation)),
+    preparation
+  )
+  const frames = []
+  for await (const event of readSseData(response.body!)) frames.push(JSON.parse(event))
+  expect(frames).toEqual([{ failure: expect.any(String), code, status }])
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['before preparation', 'during preparation'] as const)(
+  'stops heartbeats on abort %s and drains preparation',
+  async (when) => {
+    vi.useFakeTimers()
+    let finish!: () => void
+    handler.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve
+      })
+    )
+    const abort = new AbortController()
+    if (when === 'before preparation') abort.abort()
+    const response = await request(
+      await generateCopilotWorkerToken(identity, envelope(preparation)),
+      preparation,
+      abort.signal
+    )
+    const reader = response.body!.getReader()
+    await reader.read()
+    abort.abort()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(handler.mock.calls[0][3].aborted).toBe(true)
+    finish()
+    await after.mock.calls[0][0]()
+    expect((await reader.read()).done).toBe(true)
+  }
+)
+
+it.each([
+  [{ ...preparation, job: undefined }, 422],
+  [{ ...preparation, job: { ...job, actorUserId: 'other-actor' } }, 403],
+] as const)('rejects invalid preparation scope before streaming', async (body, status) => {
+  const response = await request(await generateCopilotWorkerToken(identity, envelope(body)), body)
+  expect(response.status).toBe(status)
+  expect(response.headers.get('content-type')).toContain('application/json')
+  expect(handler).not.toHaveBeenCalled()
+  expect(after).not.toHaveBeenCalled()
 })

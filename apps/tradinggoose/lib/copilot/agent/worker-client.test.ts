@@ -4,13 +4,14 @@ import { decodeJwt } from 'jose'
 import { transformSync } from 'next/dist/build/swc'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as internalTokens from '@/lib/auth/internal-token'
-import { NativeTargetError } from '@/lib/copilot/native/errors'
+import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { readSseData } from '@/lib/events/stream'
 import { createCopilotWorkerClient } from './worker-client'
 import {
   type CopilotJob,
   type CopilotWorkerPrepared,
   type CopilotWorkerToolInput,
+  StudioPrepareFrameSchema,
   StudioToolFrameSchema,
 } from './worker-contract'
 
@@ -85,9 +86,11 @@ it('uses the deployment origin after Next compiles public environment variables'
   const compiled = {} as typeof import('./worker-client')
   new Function('require', 'exports', code)((specifier: string) => {
     if (specifier === '@/lib/auth/internal-token') return internalTokens
-    if (specifier === '@/lib/copilot/native/errors') return { NativeTargetError }
+    if (specifier === '@/lib/copilot/native/errors')
+      return { CopilotRunCancelled, NativeTargetError }
     if (specifier === '@/lib/events/stream') return { readSseData }
-    if (specifier === './worker-contract') return { StudioToolFrameSchema }
+    if (specifier === './worker-contract')
+      return { StudioToolFrameSchema, StudioPrepareFrameSchema }
     throw new Error(`Unexpected worker import: ${specifier}`)
   }, compiled)
   const fetcher = vi.fn(async (_url: unknown) => Response.json({ result: null }))
@@ -114,7 +117,7 @@ it('signs each callback for its saved-message job without transferring input or 
     const { operation } = JSON.parse(init!.body as string)
     if (operation === 'tool')
       return frame({ generation: 2, response: { result: { success: true } } })
-    return Response.json({ result: operation === 'prepare' ? prepared : null })
+    return operation === 'prepare' ? frame({ result: prepared }) : Response.json({ result: null })
   })
   vi.stubGlobal('fetch', fetcher)
   const client = createCopilotWorkerClient(job)
@@ -233,6 +236,110 @@ it('returns an acknowledged Studio tool error for native tool recovery', async (
   )
   await expect(createCopilotWorkerClient(job).call('tool', tool)).resolves.toEqual(result)
 })
+
+it.each([
+  ['missing result', () => frame({}), { name: 'ZodError' }],
+  ['null result', () => frame({ result: null }), { name: 'ZodError' }],
+  ['incomplete result', () => frame({ result: { run: prepared.run } }), { name: 'ZodError' }],
+  [
+    'missing connection',
+    () => frame({ result: { ...prepared, model: { providerId: 'openai' } } }),
+    { name: 'ZodError' },
+  ],
+  [
+    'early EOF',
+    () => new Response(': keepalive\n\n', { headers: { 'content-type': 'text/event-stream' } }),
+    { message: 'Studio prepare response ended before acknowledgment' },
+  ],
+  [
+    'unexpected JSON',
+    () => Response.json({ result: prepared }),
+    { message: 'Studio prepare response ended before acknowledgment' },
+  ],
+  [
+    'HTTP failure',
+    () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 }),
+    { name: NativeTargetError.name, status: 503 },
+  ],
+  [
+    'streamed refusal',
+    () => frame({ failure: 'Current job refused', status: 403, code: 'FORBIDDEN' }),
+    { name: NativeTargetError.name, status: 403, message: 'Current job refused' },
+  ],
+] as const)('rejects an unacknowledged preparation: %s', async (_name, response, expected) => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => response())
+  )
+  await expect(createCopilotWorkerClient(job).call('prepare', { fence })).rejects.toMatchObject(
+    expected
+  )
+})
+
+it('preserves streamed preparation cancellation as CopilotRunCancelled', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' }))
+  )
+  await expect(createCopilotWorkerClient(job).call('prepare', { fence })).rejects.toBeInstanceOf(
+    CopilotRunCancelled
+  )
+})
+
+it('preserves the tool refusal class without publishing cancellation again', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => frame({ failure: 'Cancelled', status: 409, code: 'RUN_CANCELLED' }))
+  )
+  const error = await createCopilotWorkerClient(job)
+    .call('tool', tool)
+    .catch((error) => error)
+  expect(error).toBeInstanceOf(NativeTargetError)
+  expect(error).not.toBeInstanceOf(CopilotRunCancelled)
+  expect(error).toMatchObject({ message: 'Cancelled', status: 409 })
+})
+
+it.each(['complete', 'abort', 'already aborted'] as const)(
+  'cleans up the preparation stream and abort listener on %s',
+  async (outcome) => {
+    const abort = new AbortController()
+    const addListener = vi.spyOn(abort.signal, 'addEventListener')
+    const removeListener = vi.spyOn(abort.signal, 'removeEventListener')
+    const cancel = vi.fn()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const stream = new ReadableStream<Uint8Array>({
+      start(value) {
+        controller = value
+        controller.enqueue(new TextEncoder().encode(': keepalive\n\n'))
+      },
+      cancel,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { headers: { 'content-type': 'text/event-stream' } }))
+    )
+    if (outcome === 'already aborted') abort.abort()
+    const pending = createCopilotWorkerClient(job).call('prepare', { fence }, abort.signal)
+    const rejected =
+      outcome === 'complete'
+        ? undefined
+        : expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() =>
+      expect(addListener).toHaveBeenCalledWith('abort', expect.any(Function), { once: true })
+    )
+    if (outcome === 'complete') {
+      controller.enqueue(
+        new TextEncoder().encode(`data: ${JSON.stringify({ result: prepared })}\n\n`)
+      )
+      await expect(pending).resolves.toEqual(prepared)
+    } else {
+      abort.abort()
+      await rejected
+    }
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+    expect(removeListener).toHaveBeenCalledWith('abort', addListener.mock.calls[0][1])
+  }
+)
 
 function frame(value: unknown) {
   return new Response(`data: ${JSON.stringify(value)}\n\n`, {

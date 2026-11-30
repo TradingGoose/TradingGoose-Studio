@@ -1,6 +1,10 @@
 /** @vitest-environment node */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
+import { getModelProviders } from '@/lib/mastra/providers'
 import { type CopilotSettings, DEFAULT_COPILOT_SETTINGS } from './settings'
+
+vi.mock('@/lib/mastra/providers', { spy: true })
 
 const { mockGetResolvedSystemSettings, mockResolveSystemServiceConfig } = vi.hoisted(() => ({
   mockGetResolvedSystemSettings: vi.fn(),
@@ -22,8 +26,8 @@ import {
 
 const configured: CopilotSettings = {
   models: [
-    { provider: 'openrouter', model: 'openai/gpt-audio' },
-    { provider: 'kilo', model: 'openai/gpt-audio-mini' },
+    { provider: 'openai', model: 'gpt-5' },
+    { provider: 'deepseek', model: 'deepseek-v4-pro' },
   ],
 }
 
@@ -31,27 +35,27 @@ describe('server Copilot settings', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockGetResolvedSystemSettings.mockResolvedValue({ copilot: configured })
-    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'openrouter-key' })
+    mockResolveSystemServiceConfig.mockResolvedValue({ defaultApiKey: 'openai-key' })
   })
   afterEach(() => vi.unstubAllEnvs())
 
   it('resolves the first configured model with its existing credential', async () => {
     await expect(resolveCopilotModel()).resolves.toEqual({
-      providerId: 'openrouter',
-      modelId: 'openai/gpt-audio',
-      apiKey: 'openrouter-key',
+      providerId: 'openai',
+      modelId: 'gpt-5',
+      apiKey: 'openai-key',
     })
-    expect(mockResolveSystemServiceConfig).toHaveBeenCalledWith('openrouter')
+    expect(mockResolveSystemServiceConfig).toHaveBeenCalledWith('openai')
     mockGetResolvedSystemSettings.mockResolvedValue({
       copilot: { models: [...configured.models].reverse() },
     })
-    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'kilo-key' })
+    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'deepseek-key' })
     await expect(resolveCopilotModel()).resolves.toEqual({
-      providerId: 'kilo',
-      modelId: 'openai/gpt-audio-mini',
-      apiKey: 'kilo-key',
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
+      apiKey: 'deepseek-key',
     })
-    expect(mockResolveSystemServiceConfig).toHaveBeenLastCalledWith('kilo')
+    expect(mockResolveSystemServiceConfig).toHaveBeenLastCalledWith('deepseek')
   })
 
   it('resolves the selected provider key and reads fresh keys for subsequent requests', async () => {
@@ -59,27 +63,27 @@ describe('server Copilot settings', () => {
       .mockResolvedValueOnce({ apiKey: 'first-key' })
       .mockResolvedValueOnce({ apiKey: 'rotated-key' })
 
-    await expect(resolveCopilotModel('kilo/openai/gpt-audio-mini')).resolves.toEqual({
-      providerId: 'kilo',
-      modelId: 'openai/gpt-audio-mini',
+    await expect(resolveCopilotModel('deepseek/deepseek-v4-pro')).resolves.toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
       apiKey: 'first-key',
     })
-    await expect(resolveCopilotModel('kilo/openai/gpt-audio-mini')).resolves.toEqual({
-      providerId: 'kilo',
-      modelId: 'openai/gpt-audio-mini',
+    await expect(resolveCopilotModel('deepseek/deepseek-v4-pro')).resolves.toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
       apiKey: 'rotated-key',
     })
-    expect(mockResolveSystemServiceConfig).toHaveBeenNthCalledWith(2, 'kilo')
+    expect(mockResolveSystemServiceConfig).toHaveBeenNthCalledWith(2, 'deepseek')
     expect(mockGetResolvedSystemSettings).toHaveBeenCalledTimes(2)
   })
 
   it.each([
     ['unknown-provider', 'future-model'],
-    ['openrouter', 'vendor/family/future-model'],
-    ['openai', 'gpt-5'],
-    ['openai', 'gpt-5.4'],
-    ['google', 'gemini-2.5-pro'],
-    ['deepseek', 'deepseek-v4-pro'],
+    ['openai', 'vendor/family/future-model'],
+    ['openai', 'gpt-4o'],
+    ['openrouter', 'openai/gpt-audio'],
+    ['openai', 'gpt-image-1.5'],
+    ['google', 'gemini-embedding-2'],
   ])(
     'rejects the unsupported model %s/%s before resolving credentials',
     async (provider, model) => {
@@ -96,10 +100,10 @@ describe('server Copilot settings', () => {
       copilot: {
         models: [
           configured.models[1],
-          { provider: 'openai', model: 'gpt-5' },
+          { provider: 'openai', model: 'gpt-4o' },
           { provider: 'google', model: 'gemini-2.5-pro' },
-          { provider: 'deepseek', model: 'deepseek-v4-pro' },
-          { provider: 'openrouter', model: 'vendor/family/future-model' },
+          { provider: 'openrouter', model: 'openai/gpt-audio' },
+          { provider: 'openai', model: 'vendor/family/future-model' },
           { provider: 'unknown-provider', model: 'future-model' },
           configured.models[0],
         ],
@@ -108,14 +112,19 @@ describe('server Copilot settings', () => {
     expect(await getPublicCopilotModels()).toEqual({
       models: [
         {
-          id: 'kilo/openai/gpt-audio-mini',
-          label: 'kilo/openai/gpt-audio-mini',
-          reasoningOptions: [],
+          id: 'deepseek/deepseek-v4-pro',
+          label: 'deepseek/deepseek-v4-pro',
+          reasoningOptions: getReasoningOptions('deepseek/deepseek-v4-pro'),
         },
         {
-          id: 'openrouter/openai/gpt-audio',
-          label: 'openrouter/openai/gpt-audio',
-          reasoningOptions: [],
+          id: 'google/gemini-2.5-pro',
+          label: 'google/gemini-2.5-pro',
+          reasoningOptions: getReasoningOptions('google/gemini-2.5-pro'),
+        },
+        {
+          id: 'openai/gpt-5',
+          label: 'openai/gpt-5',
+          reasoningOptions: getReasoningOptions('openai/gpt-5'),
         },
       ],
     })
@@ -123,7 +132,7 @@ describe('server Copilot settings', () => {
   })
 
   it('keeps credential errors generic and refuses environment fallback when the managed key is missing', async () => {
-    vi.stubEnv('OPENROUTER_API_KEY', 'environment-key')
+    vi.stubEnv('OPENAI_API_KEY', 'environment-key')
     mockResolveSystemServiceConfig.mockResolvedValue({})
     await expect(resolveCopilotModel()).rejects.toMatchObject({
       status: 409,
@@ -131,17 +140,41 @@ describe('server Copilot settings', () => {
     })
   })
 
-  it('keeps a qualified model usable without levels and rejects an unsupported explicit effort before credential lookup', async () => {
-    const model = 'openrouter/openai/gpt-audio'
-    await expect(validateCopilotModel(model)).resolves.toEqual({
-      model,
-      reasoning: undefined,
+  it.each(['openai/gpt-5', 'google/gemini-2.5-pro', 'deepseek/deepseek-v4-pro'])(
+    'defaults and validates active reasoning for %s before resolving credentials',
+    async (model) => {
+      const [provider, modelId] = model.split('/')
+      mockGetResolvedSystemSettings.mockResolvedValue({
+        copilot: { models: [{ provider, model: modelId }] },
+      })
+      await expect(validateCopilotModel(model)).resolves.toEqual({
+        model,
+        reasoning: { type: 'effort', value: getReasoningOptions(model)![0].defaultValue },
+      })
+      await expect(
+        resolveCopilotModel(model, { type: 'effort', value: 'off' as never })
+      ).rejects.toMatchObject({ status: 422 })
+      expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    }
+  )
+
+  it('requires exact native membership even when catalog metadata exists', async () => {
+    const available = getModelProviders()
+    vi.mocked(getModelProviders).mockReturnValueOnce({
+      ...available,
+      openai: { ...available.openai, models: [] },
     })
-    await expect(
-      resolveCopilotModel(model, { type: 'effort', value: 'low' })
-    ).rejects.toMatchObject({ status: 422 })
+    await expect(resolveCopilotModel('openai/gpt-5')).rejects.toMatchObject({ status: 422 })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    vi.mocked(getModelProviders).mockReturnValueOnce({
+      ...available,
+      openai: { ...available.openai, models: [] },
+    })
+    expect((await getPublicCopilotModels()).models.map(({ id }) => id)).toEqual([
+      'deepseek/deepseek-v4-pro',
+    ])
   })
+
   it('reports an unconfigured Copilot with no built-in fallback', async () => {
     mockGetResolvedSystemSettings.mockResolvedValue({ copilot: DEFAULT_COPILOT_SETTINGS })
 
@@ -158,7 +191,7 @@ describe('server Copilot settings', () => {
         models: [configured.models[1]],
       },
     })
-    await expect(resolveCopilotModel('openrouter/openai/gpt-audio')).rejects.toMatchObject({
+    await expect(resolveCopilotModel('openai/gpt-5')).rejects.toMatchObject({
       status: 422,
     })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()

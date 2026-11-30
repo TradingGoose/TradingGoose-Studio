@@ -19,14 +19,17 @@ export async function validateCopilotModel(modelId?: string, reasoning?: Reasoni
   }
   const selected = modelId ?? getCopilotModelId(first)
   const row = settings.models.find((candidate) => getCopilotModelId(candidate) === selected)
+  const options = getReasoningOptions(selected)
+  const available = getModelProviders()
   if (
     !row ||
-    !Object.hasOwn(getModelProviders(), row.provider) ||
-    !isLanguageModel(row.provider, row.model, true)
+    !Object.hasOwn(available, row.provider) ||
+    !available[row.provider].models.includes(row.model) ||
+    !isLanguageModel(row.provider, row.model, true) ||
+    !options?.[0]?.values.length
   ) {
     throw new NativeTargetError('The selected Copilot model is no longer available', 422)
   }
-  const options = getReasoningOptions(selected)
   const error = reasoningSelectionError(selected, options, reasoning?.value)
   if (error) throw new NativeTargetError(error, 422)
   return { model: selected, reasoning: reasoning ?? reasoningFromChoice(undefined, options) }
@@ -52,7 +55,9 @@ export async function getPublicCopilotModels(): Promise<{
   const models = settings.models
     .filter(
       (row) =>
-        Object.hasOwn(available, row.provider) && isLanguageModel(row.provider, row.model, true)
+        Object.hasOwn(available, row.provider) &&
+        available[row.provider].models.includes(row.model) &&
+        isLanguageModel(row.provider, row.model, true)
     )
     .map((row) => {
       const id = getCopilotModelId(row)
@@ -62,5 +67,6 @@ export async function getPublicCopilotModels(): Promise<{
         reasoningOptions: getReasoningOptions(id),
       }
     })
+    .filter(({ reasoningOptions }) => reasoningOptions?.[0]?.values.length)
   return { models }
 }

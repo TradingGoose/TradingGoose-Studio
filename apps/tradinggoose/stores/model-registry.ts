@@ -48,11 +48,14 @@ export function getModelProvider(model: string): string | undefined {
     .providers.find((provider) => provider.models.some(({ id }) => id === model))?.id
 }
 
-export function getModelOptions(requireTools = false) {
+export function getModelOptions(forAgent = false) {
   return useModelRegistry.getState().providers.flatMap((provider) => {
     const icon = getProviderIcon(provider.id)
     return provider.models
-      .filter(({ toolCall }) => !requireTools || toolCall === true)
+      .filter(
+        ({ toolCall, reasoningOptions }) =>
+          !forAgent || (toolCall === true && Boolean(reasoningOptions?.[0]?.values.length))
+      )
       .map(({ id }) => ({
         id,
         label: id.slice(provider.id.length + 1),

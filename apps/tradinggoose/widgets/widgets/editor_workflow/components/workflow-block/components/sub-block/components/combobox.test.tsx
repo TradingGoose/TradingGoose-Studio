@@ -139,7 +139,7 @@ describe('late registry defaults and registry feedback', () => {
     return setDisabled
   }
   const deepseek = 'deepseek/deepseek-v4-pro'
-  function loadModel(id = 'openai/gpt-4.1') {
+  function loadModel(id = 'openai/gpt-5') {
     const [provider] = id.split('/')
     act(() =>
       useModelRegistry.setState({
@@ -161,12 +161,12 @@ describe('late registry defaults and registry feedback', () => {
     })
   }
   it('applies an explicitly configured default when metadata arrives for an untouched field', () => {
-    configOverride = { ...modelField, value: () => getRegistryModel('openai/gpt-4.1')?.id }
+    configOverride = { ...modelField, value: () => getRegistryModel('openai/gpt-5')?.id }
     mount()
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBeNull()
     loadModel()
-    expect(container.querySelector('input')!.value).toBe('openai/gpt-4.1')
-    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-4.1')
+    expect(container.querySelector('input')!.value).toBe('openai/gpt-5')
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
   })
   it('keeps the actual Model field unselected when metadata arrives', () => {
     expect(modelField.value).toBeUndefined()
@@ -243,13 +243,13 @@ describe('late registry defaults and registry feedback', () => {
   it('clears a stale saved level from the Model field when the model has no active levels', () => {
     mount('openai/gpt-4.1', 'model', 'medium')
     expect(savedEffort()).toBe('medium')
-    loadModel()
+    loadModel('openai/gpt-4.1')
     expect(container.querySelector('input')!.value).toBe('openai/gpt-4.1')
     expect(savedEffort()).toBe('')
   })
   it('retains effort on an unresolved model and clears it when switching to a known no-level model', () => {
     mount('unknown/model', 'model', 'high')
-    loadModel()
+    loadModel('openai/gpt-4.1')
     expect(savedEffort()).toBe('high')
     const input = container.querySelector('input')!
     type(input, 'openai/gpt-4.1')
@@ -264,6 +264,13 @@ describe('late registry defaults and registry feedback', () => {
       expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(initial)
     }
   )
+  it('omits a listed tool model without active reasoning from Agent choices', () => {
+    mount('')
+    loadModel('openai/gpt-4.1')
+    act(() => container.querySelector('input')!.focus())
+    expect(document.querySelector('[data-option-index]')).toBeNull()
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('')
+  })
   it('restores an exact saved ID and distinguishes identical model names across providers', () => {
     const saved = 'deepseek/deepseek-v4-pro'
     mount(saved)
@@ -274,7 +281,13 @@ describe('late registry defaults and registry feedback', () => {
         providers: ['deepseek', 'opencode'].map((id) => ({
           id,
           name: id,
-          models: [{ id: `${id}/deepseek-v4-pro`, toolCall: true }],
+          models: [
+            {
+              id: `${id}/deepseek-v4-pro`,
+              toolCall: true,
+              reasoningOptions: getReasoningOptions(deepseek),
+            },
+          ],
         })),
       })
     )
@@ -299,11 +312,27 @@ describe('late registry defaults and registry feedback', () => {
     act(() =>
       useModelRegistry.setState({
         providers: [
-          { id: 'openai', name: 'OpenAI', models: [{ id: 'openai/gpt-4.1', toolCall: true }] },
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            models: [
+              {
+                id: 'openai/gpt-5',
+                toolCall: true,
+                reasoningOptions: getReasoningOptions('openai/gpt-5'),
+              },
+            ],
+          },
           {
             id: 'anthropic',
             name: 'Anthropic',
-            models: [{ id: 'anthropic/claude-sonnet-5-5', toolCall: true }],
+            models: [
+              {
+                id: 'anthropic/claude-sonnet-5-5',
+                toolCall: true,
+                reasoningOptions: getReasoningOptions('anthropic/claude-sonnet-5-5'),
+              },
+            ],
           },
         ],
       })
@@ -314,9 +343,7 @@ describe('late registry defaults and registry feedback', () => {
       expect(group).not.toBeNull()
       expect(group!.querySelector('svg, img')).not.toBeNull()
     }
-    expect(document.querySelector('[data-option-index] > span.truncate')!.textContent).toBe(
-      'gpt-4.1'
-    )
+    expect(document.querySelector('[data-option-index] > span.truncate')!.textContent).toBe('gpt-5')
     act(() =>
       document
         .querySelector('button[aria-label="Anthropic"]')!
@@ -342,7 +369,7 @@ describe('late registry defaults and registry feedback', () => {
     expect(document.querySelector('[role="dialog"][data-open]')).toBeNull()
     expect(input).toHaveFocus()
     act(() => input.click())
-    expect(document.querySelector('[data-option-index]')).toHaveTextContent('gpt-4.1')
+    expect(document.querySelector('[data-option-index]')).toHaveTextContent('gpt-5')
     expect(input.value).toBe('{{MODEL}}')
   })
   it('opens all choices for a stale value and filters only while typing', () => {
@@ -350,13 +377,13 @@ describe('late registry defaults and registry feedback', () => {
     loadModel()
     const input = container.querySelector('input')!
     act(() => input.focus())
-    expect(document.querySelector('[data-option-index]')).toHaveTextContent('gpt-4.1')
+    expect(document.querySelector('[data-option-index]')).toHaveTextContent('gpt-5')
     type(input, 'zzz')
     expect(document.querySelector('[data-option-index]')).toBeNull()
     act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     act(() => input.click())
     act(() => document.querySelector<HTMLButtonElement>('[data-option-index]')!.click())
-    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-4.1')
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
   })
   it('announces loading and errors and retries through the existing registry action', () => {
     const load = vi.fn(async () => {})

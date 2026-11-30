@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { CopilotSettings } from '@/lib/copilot/settings'
+import type { ReasoningOption } from '@/lib/mastra/reasoning'
 import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
 import { CopilotSettingsFields } from './copilot-settings-fields'
 
@@ -15,6 +16,9 @@ let settings: CopilotSettings
 const environment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 const originalRegistry = useModelRegistry.getState()
 const loadRegistry = vi.fn(async () => {})
+const reasoningOptions: ReasoningOption[] = [
+  { type: 'effort', values: ['low', 'high'], defaultValue: 'low' },
+]
 const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 
 function Harness({ initial }: { initial: CopilotSettings }) {
@@ -83,25 +87,27 @@ beforeEach(() => {
         id: 'openai',
         name: 'OpenAI',
         models: [
-          { id: 'openai/first', toolCall: true },
-          { id: 'openai/second', toolCall: true },
-          { id: 'openai/listed-model', toolCall: true },
+          { id: 'openai/first', toolCall: true, reasoningOptions },
+          { id: 'openai/second', toolCall: true, reasoningOptions },
+          { id: 'openai/listed-model', toolCall: true, reasoningOptions },
           { id: 'openai/no-tools', toolCall: false },
           { id: 'openai/unknown-tools' },
+          { id: 'openai/no-reasoning', toolCall: true, reasoningOptions: [] },
+          { id: 'openai/unknown-reasoning', toolCall: true },
         ],
       },
       {
         id: 'anthropic',
         name: 'Anthropic',
         models: [
-          { id: 'anthropic/first', toolCall: true },
-          { id: 'anthropic/second', toolCall: true },
+          { id: 'anthropic/first', toolCall: true, reasoningOptions },
+          { id: 'anthropic/second', toolCall: true, reasoningOptions },
         ],
       },
       {
         id: 'deepseek',
         name: 'DeepSeek',
-        models: [{ id: 'deepseek/deepseek-chat', toolCall: true }],
+        models: [{ id: 'deepseek/deepseek-chat', toolCall: true, reasoningOptions }],
       },
     ],
     isLoading: false,
@@ -152,14 +158,22 @@ it('refuses an unlisted typed ID and still selects a listed model', async () => 
   expect(loadRegistry).toHaveBeenCalledOnce()
 })
 
-it('requires affirmative tools only for the shared tool-model projection', () => {
+it('requires affirmative tools and active reasoning only for the Agent and Copilot projection', () => {
   const toolModels = getModelOptions(true).map(({ id }) => id)
   const allModels = getModelOptions().map(({ id }) => id)
   expect(toolModels).toContain('openai/first')
   expect(toolModels).not.toContain('openai/no-tools')
   expect(toolModels).not.toContain('openai/unknown-tools')
+  expect(toolModels).not.toContain('openai/no-reasoning')
+  expect(toolModels).not.toContain('openai/unknown-reasoning')
   expect(allModels).toEqual(
-    expect.arrayContaining(['openai/first', 'openai/no-tools', 'openai/unknown-tools'])
+    expect.arrayContaining([
+      'openai/first',
+      'openai/no-tools',
+      'openai/unknown-tools',
+      'openai/no-reasoning',
+      'openai/unknown-reasoning',
+    ])
   )
 })
 
@@ -179,12 +193,12 @@ it('uses native provider sidebar choices and searches provider names with full m
   })
 })
 
-it('omits false and unknown tool support without reinserting manual choices', async () => {
+it('omits missing tools or active reasoning without reinserting manual choices', async () => {
   await render({ models: [{ provider: 'openai', model: 'first' }] })
   await openPicker(0)
   expect(candidate('no-tools')).toBeUndefined()
   expect(candidate('first')).toBeDefined()
-  for (const id of ['no-tools', 'unknown-tools']) {
+  for (const id of ['no-tools', 'unknown-tools', 'no-reasoning', 'unknown-reasoning']) {
     await search(`openai/${id}`)
     expect(candidate(id)).toBeUndefined()
     await key('Enter')
@@ -195,11 +209,21 @@ it('omits false and unknown tool support without reinserting manual choices', as
 it('preserves namespaced provider and model IDs using the longest known provider prefix', async () => {
   useModelRegistry.setState({
     providers: [
-      { id: 'private', name: 'Private', models: [{ id: 'private/other', toolCall: true }] },
+      {
+        id: 'private',
+        name: 'Private',
+        models: [{ id: 'private/other', toolCall: true, reasoningOptions }],
+      },
       {
         id: 'private/inference',
         name: 'Private inference',
-        models: [{ id: 'private/inference/accounts/team/models/exact-model', toolCall: true }],
+        models: [
+          {
+            id: 'private/inference/accounts/team/models/exact-model',
+            toolCall: true,
+            reasoningOptions,
+          },
+        ],
       },
     ],
   })
@@ -229,14 +253,16 @@ it('commits the exact qualified listed ID ahead of a longer matching gateway mod
       {
         id: 'openrouter',
         name: 'OpenRouter',
-        models: [{ id: 'openrouter/anthropic/future-model-preview', toolCall: true }],
+        models: [
+          { id: 'openrouter/anthropic/future-model-preview', toolCall: true, reasoningOptions },
+        ],
       },
       {
         id: 'anthropic',
         name: 'Anthropic',
         models: [
-          { id: 'anthropic/listed', toolCall: true },
-          { id: 'anthropic/future-model', toolCall: true },
+          { id: 'anthropic/listed', toolCall: true, reasoningOptions },
+          { id: 'anthropic/future-model', toolCall: true, reasoningOptions },
         ],
       },
     ],
@@ -265,8 +291,8 @@ it('commits the exact listed ID when a longer model appears first in the same pr
         id: 'openai',
         name: 'OpenAI',
         models: [
-          { id: 'openai/future-model-preview', toolCall: true },
-          { id: 'openai/future-model', toolCall: true },
+          { id: 'openai/future-model-preview', toolCall: true, reasoningOptions },
+          { id: 'openai/future-model', toolCall: true, reasoningOptions },
         ],
       },
     ],

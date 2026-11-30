@@ -1,6 +1,7 @@
 import type { RunFence } from '@mastra/core/storage'
 import type { LanguageModelUsage } from '@mastra/core/stream'
 import { z } from 'zod'
+import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import {
   CopilotRequestSchema,
   TargetSchema,
@@ -64,6 +65,9 @@ export const CopilotWorkerToolInputSchema = z
   })
   .strict()
 export type CopilotWorkerToolInput = z.infer<typeof CopilotWorkerToolInputSchema>
+const StudioOperationFailureSchema = z
+  .object({ failure: z.string().min(1), status: z.number().int(), code: z.string().optional() })
+  .strict()
 export const StudioToolFrameSchema = z.union([
   z
     .object({ generation: z.number().int().positive(), response: CopilotWorkerToolResultSchema })
@@ -74,7 +78,7 @@ export const StudioToolFrameSchema = z.union([
       observe: WorkflowObservationSchema.shape.handle,
     })
     .strict(),
-  z.object({ failure: z.string().min(1), status: z.number().int() }).strict(),
+  StudioOperationFailureSchema,
 ])
 export type StudioToolHandback = Exclude<z.infer<typeof StudioToolFrameSchema>, { failure: string }>
 export type CopilotWorkerToolResult = z.infer<typeof CopilotWorkerToolResultSchema>
@@ -84,6 +88,44 @@ export interface CopilotWorkerPrepared {
   contexts: Awaited<ReturnType<typeof processContextsServer>>
   model: import('@/lib/mastra/connections').NativeModelConnection
 }
+const CopilotWorkerPreparedSchema = z.object({
+  run: z.object({
+    runId: z.string().min(1),
+    threadId: z.string().min(1),
+    scope: z.object({ actorUserId: z.string().min(1), workspaceId: z.string().min(1).nullable() }),
+    model: messageCommand.shape.model,
+    reasoning: messageCommand.shape.reasoning,
+    accessLevel: messageCommand.shape.accessLevel.unwrap(),
+    toolContext: ToolContextSchema.optional(),
+    toolContexts: z.array(ToolContextSchema).optional(),
+  }),
+  pending: z
+    .object({
+      target: TargetSchema,
+      stage: z.enum(['approval', 'result']),
+      originalArgs: z.record(z.string(), z.json()),
+      context: ToolContextSchema.optional(),
+      preview: z.record(z.string(), z.json()).optional(),
+      reviewBaseStateHash: z.string().optional(),
+    })
+    .optional(),
+  contexts: z.array(
+    z.object({
+      type: z.enum(ChatContextSchema.options.map((context) => context.shape.kind.value)),
+      tag: z.string().optional(),
+      content: z.string(),
+    })
+  ),
+  model: z.object({
+    providerId: z.string().min(1),
+    modelId: z.string().min(1),
+    apiKey: z.string().min(1),
+  }),
+}) satisfies z.ZodType<CopilotWorkerPrepared>
+export const StudioPrepareFrameSchema = z.union([
+  z.object({ result: CopilotWorkerPreparedSchema }).strict(),
+  StudioOperationFailureSchema,
+])
 export interface CopilotWorkerOperations {
   prepare: { input: { fence: RunFence }; output: CopilotWorkerPrepared }
   active: { input: { fence: RunFence }; output: undefined }

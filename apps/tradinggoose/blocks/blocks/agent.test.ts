@@ -36,6 +36,7 @@ const providers = [
         reasoningOptions: [],
       },
       { id: 'example/unknown' },
+      { id: 'example/tools-only', toolCall: true, reasoningOptions: [] },
     ],
   },
 ]
@@ -72,7 +73,7 @@ describe('registry-backed model interaction', () => {
       expect(options.map(({ id }) => id)).toEqual(
         block === AgentBlock
           ? ['example/capable']
-          : ['example/capable', 'example/plain', 'example/unknown']
+          : ['example/capable', 'example/plain', 'example/unknown', 'example/tools-only']
       )
       expect(options[0]).toMatchObject({
         label: 'capable',

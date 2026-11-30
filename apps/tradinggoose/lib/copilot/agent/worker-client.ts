@@ -6,6 +6,7 @@ import {
   type CopilotWorkerIdentity,
   type CopilotWorkerOperation,
   type CopilotWorkerOperations,
+  StudioPrepareFrameSchema,
   StudioToolFrameSchema,
 } from './worker-contract'
 
@@ -47,15 +48,26 @@ export function createCopilotWorkerClient(job: CopilotJob, mode: 'local' | 'trig
         redirect: 'error',
         body: payload,
       })
-      if (operation === 'tool' && response.ok) {
+      if ((operation === 'tool' || operation === 'prepare') && response.ok) {
         if (response.body && response.headers.get('content-type')?.includes('text/event-stream')) {
           for await (const event of readSseData(response.body, { signal })) {
-            const frame = StudioToolFrameSchema.parse(JSON.parse(event))
-            if ('failure' in frame) throw new NativeTargetError(frame.failure, frame.status)
+            const frame =
+              operation === 'prepare'
+                ? StudioPrepareFrameSchema.parse(JSON.parse(event))
+                : StudioToolFrameSchema.parse(JSON.parse(event))
+            if ('failure' in frame) {
+              if (operation === 'prepare' && frame.code === 'RUN_CANCELLED')
+                throw new CopilotRunCancelled()
+              throw new NativeTargetError(frame.failure, frame.status)
+            }
+            if ('result' in frame) {
+              model = frame.result.run.model
+              return frame.result as CopilotWorkerOperations[K]['output']
+            }
             return frame as CopilotWorkerOperations[K]['output']
           }
         }
-        throw new Error('Studio tool response ended before acknowledgment')
+        throw new Error(`Studio ${operation} response ended before acknowledgment`)
       }
       const body = await response.json()
       if (!response.ok) {
@@ -65,7 +77,6 @@ export function createCopilotWorkerClient(job: CopilotJob, mode: 'local' | 'trig
           response.status
         )
       }
-      if (operation === 'prepare') model = body.result.run.model
       return body.result
     },
   }
