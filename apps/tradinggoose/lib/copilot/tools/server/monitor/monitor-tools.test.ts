@@ -234,17 +234,20 @@ describe('Copilot monitor presentation resolution', () => {
     expectIdentityOnlyDocument(result.monitorDocument)
   })
 
+  const actor = { userId: 'user-1', accessLevel: 'full' as const }
+  type MonitorEdit = Parameters<typeof editMonitorServerTool.execute>[0]
+  const previewEdit = (args: MonitorEdit) =>
+    editMonitorServerTool.execute(args, { ...actor, accessLevel: 'limited' })
+  const acceptEdit = (args: MonitorEdit, acceptedReviewBaseStateHash: string) =>
+    editMonitorServerTool.execute(args, { ...actor, acceptedReviewBaseStateHash })
+
   it.each([
     'before the writer reads',
     'during configuration preparation',
     'during an activation change',
   ])('preserves an ordinary monitor edit made %s and accepts a fresh review', async (timing) => {
     const args = { monitorId: current.id, monitorDocument: MONITOR_DOCUMENT }
-    const context = { userId: 'user-1', accessLevel: 'full' as const }
-    const stage = () => editMonitorServerTool.execute(args, { ...context, accessLevel: 'limited' })
-    const accept = (acceptedReviewBaseStateHash: string) =>
-      editMonitorServerTool.execute(args, { ...context, acceptedReviewBaseStateHash })
-    const preview = await stage()
+    const preview = await previewEdit(args)
     const editorSave = () =>
       updateMonitorForUser({
         monitorId: current.id,
@@ -268,7 +271,7 @@ describe('Copilot monitor presentation resolution', () => {
       })
     }
 
-    await expect(accept(preview.reviewBaseStateHash)).rejects.toMatchObject({
+    await expect(acceptEdit(args, preview.reviewBaseStateHash)).rejects.toMatchObject({
       status: 409,
       code: 'stale_server_tool_review',
     })
@@ -279,8 +282,10 @@ describe('Copilot monitor presentation resolution', () => {
     expect(mocks.reconcile).toHaveBeenCalledOnce()
     expect(mocks.access).toHaveBeenCalledWith('workspace-1', 'editor')
 
-    const fresh = await stage()
-    await expect(accept(fresh.reviewBaseStateHash)).resolves.toMatchObject({ success: true })
+    const fresh = await previewEdit(args)
+    await expect(acceptEdit(args, fresh.reviewBaseStateHash)).resolves.toMatchObject({
+      success: true,
+    })
     expect(current.isActive).toBe(true)
     expect(current.providerConfig.monitor.interval).toBe('1m')
     expect(mocks.reconcile).toHaveBeenCalledTimes(2)
@@ -309,10 +314,9 @@ describe('Copilot monitor presentation resolution', () => {
       provider: PORTFOLIO_MONITOR_PROVIDER,
       providerConfig: { ...providerConfig, runtimeState: { wasTrue: false } },
     }
-    const context = { userId: 'user-1', accessLevel: 'full' as const }
     const { monitorDocument } = await readMonitorServerTool.execute(
       { monitorId: current.id },
-      context
+      actor
     )
     const args = {
       monitorId: current.id,
@@ -322,10 +326,7 @@ describe('Copilot monitor presentation resolution', () => {
         pollIntervalSeconds,
       }),
     }
-    const preview = await editMonitorServerTool.execute(args, {
-      ...context,
-      accessLevel: 'limited',
-    })
+    const preview = await previewEdit(args)
     const progress = { wasTrue: true, lastFiredAt: '2026-11-26T00:01:00Z' }
     mocks.workflow.mockImplementationOnce(async () => {
       current = {
@@ -336,12 +337,9 @@ describe('Copilot monitor presentation resolution', () => {
       return { isDeployed: true }
     })
 
-    await expect(
-      editMonitorServerTool.execute(args, {
-        ...context,
-        acceptedReviewBaseStateHash: preview.reviewBaseStateHash,
-      })
-    ).resolves.toMatchObject({ success: true })
+    await expect(acceptEdit(args, preview.reviewBaseStateHash)).resolves.toMatchObject({
+      success: true,
+    })
     expect(current.isActive).toBe(false)
     expect(current.providerConfig.monitor.pollIntervalSeconds).toBe(pollIntervalSeconds)
     expect(current.providerConfig.runtimeState).toEqual(
@@ -358,10 +356,7 @@ describe('Copilot monitor presentation resolution', () => {
         auth: { secrets: { apiKey: 'proposal-key', apiSecret: 'proposal-secret' } },
       }),
     }
-    const preview = await editMonitorServerTool.execute(args, {
-      userId: 'user-1',
-      accessLevel: 'limited',
-    })
+    const preview = await previewEdit(args)
     expect(preview.preview.documentDiff.before).not.toContain('fixture-secret')
     await updateMonitorForUser({
       monitorId: current.id,
@@ -374,31 +369,19 @@ describe('Copilot monitor presentation resolution', () => {
       },
     })
     const edited = structuredClone(current.providerConfig)
-    await expect(
-      editMonitorServerTool.execute(args, {
-        userId: 'user-1',
-        accessLevel: 'full',
-        acceptedReviewBaseStateHash: preview.reviewBaseStateHash,
-      })
-    ).rejects.toMatchObject({ status: 409, code: 'stale_server_tool_review' })
+    await expect(acceptEdit(args, preview.reviewBaseStateHash)).rejects.toMatchObject({
+      status: 409,
+      code: 'stale_server_tool_review',
+    })
     expect(current.providerConfig).toEqual(edited)
     expect(mocks.reconcile).toHaveBeenCalledOnce()
   })
 
   it('retains the writer’s workspace authorization on an accepted review', async () => {
     const args = { monitorId: current.id, monitorDocument: MONITOR_DOCUMENT }
-    const { reviewBaseStateHash } = await editMonitorServerTool.execute(args, {
-      userId: 'user-1',
-      accessLevel: 'limited',
-    })
+    const { reviewBaseStateHash } = await previewEdit(args)
     mocks.access.mockResolvedValueOnce({ exists: true, hasAccess: true, canWrite: false })
-    await expect(
-      editMonitorServerTool.execute(args, {
-        userId: 'user-1',
-        accessLevel: 'full',
-        acceptedReviewBaseStateHash: reviewBaseStateHash,
-      })
-    ).rejects.toMatchObject({ status: 403 })
+    await expect(acceptEdit(args, reviewBaseStateHash)).rejects.toMatchObject({ status: 403 })
     expect(mocks.update).not.toHaveBeenCalled()
     expect(mocks.reconcile).not.toHaveBeenCalled()
   })

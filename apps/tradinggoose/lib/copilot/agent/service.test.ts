@@ -431,6 +431,14 @@ async function message(extra: Record<string, unknown> = {}) {
     ...extra,
   })
 }
+async function admittedMessage(extra?: Record<string, unknown>) {
+  const { result } = await message(extra)
+  if (result.status !== 'accepted') throw new Error(JSON.stringify(result))
+  return result
+}
+function stopRun({ threadId, runId }: { threadId: string; runId: string }) {
+  return command({ command: 'cancel', threadId, runId })
+}
 function suspended(result: TestResult) {
   expect(result.status).toBe('suspended')
   if (result.status !== 'suspended') throw new Error(JSON.stringify(result))
@@ -526,8 +534,7 @@ describe('Copilot background execution and native history', () => {
         await accounting.promise
         return cost
       })
-      const { result } = await message({ model: 'openai/gpt-5', accessLevel: 'full' })
-      if (result.status !== 'accepted') throw new Error(JSON.stringify(result))
+      const result = await admittedMessage({ model: 'openai/gpt-5', accessLevel: 'full' })
       await vi.waitFor(() => expect(m.contacts).toHaveLength(1))
       const worker = createCopilotWorkerClient(m.dispatch.mock.calls[0][0].payload, 'local')
       const { runId, ownerId, generation } = (await readCopilotThreadOwnership(
@@ -631,8 +638,7 @@ describe('Copilot background execution and native history', () => {
       vi.stubGlobal('__TRADINGGOOSE_COPILOT__', undefined)
       m.startJobs = false
       setModel({ tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } })
-      const { result } = await message({ accessLevel: 'full' })
-      if (result.status !== 'accepted') throw new Error(JSON.stringify(result))
+      const result = await admittedMessage({ accessLevel: 'full' })
       const entered = deferred()
       const proceed = deferred()
       approval.mockImplementationOnce(() => {
@@ -833,8 +839,7 @@ describe('Copilot background execution and native history', () => {
     async (otherInstance) => {
       m.startJobs = false
       setModel({ text: 'Next turn' })
-      const { result: accepted } = await message()
-      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const accepted = await admittedMessage()
       const [job] = m.jobs.values()
       if (otherInstance) restart()
       expect(
@@ -856,8 +861,7 @@ describe('Copilot background execution and native history', () => {
   it('does not let a delayed local worker take over a successor generation', async () => {
     m.startJobs = false
     setModel({ text: 'Must not run' })
-    const { result: accepted } = await message()
-    if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+    const accepted = await admittedMessage()
     const [job] = m.jobs.values()
     const admission = (await readCopilotThreadOwnership(scope, accepted.threadId))!
     expect(admission.live).toBe(true)
@@ -1509,8 +1513,7 @@ describe('Copilot background execution and native history', () => {
         { tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } },
         { text: 'Effect completed once' }
       )
-      const { result: accepted } = await message({ accessLevel: 'full' })
-      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const accepted = await admittedMessage({ accessLevel: 'full' })
       const { threadId, runId } = accepted
       const entered = deferred()
       const effect = deferred()
@@ -1740,8 +1743,7 @@ describe('Copilot background execution and native history', () => {
     let running: Promise<void> | undefined
     let stopping: ReturnType<typeof command> | undefined
     try {
-      const { result: accepted } = await message({ accessLevel: 'full' })
-      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const accepted = await admittedMessage({ accessLevel: 'full' })
       const { threadId, runId } = accepted
       running = executeJob(runId)
       await entered.promise
@@ -1977,8 +1979,7 @@ describe('Copilot background execution and native history', () => {
           entityDocument,
         }
       })
-      const { result: accepted } = await message({ accessLevel: 'full' })
-      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const accepted = await admittedMessage({ accessLevel: 'full' })
       const { threadId, runId } = accepted
       vi.useFakeTimers({
         toFake: [
@@ -2004,6 +2005,10 @@ describe('Copilot background execution and native history', () => {
       let running: Promise<void> | undefined
       let stopping: ReturnType<typeof command> | undefined
       const stopped = vi.fn()
+      const requestStop = async () => {
+        stopping = stopRun(accepted).finally(stopped)
+        await vi.waitFor(async () => expect(await readCopilotCancellation(runId)).toBe('draining'))
+      }
       try {
         running = executeJob(runId)
         await entered.promise
@@ -2013,10 +2018,7 @@ describe('Copilot background execution and native history', () => {
           lost.resolve()
           await vi.advanceTimersByTimeAsync(10_001)
         } else {
-          stopping = command({ command: 'cancel', threadId, runId }).finally(stopped)
-          await vi.waitFor(async () =>
-            expect(await readCopilotCancellation(runId)).toBe('draining')
-          )
+          await requestStop()
           if (delivery === 'lost') lost.resolve()
           await vi.advanceTimersByTimeAsync(10_001)
         }
@@ -2024,10 +2026,7 @@ describe('Copilot background execution and native history', () => {
         expect(owner).toMatchObject({ live: true, ownerId: runId })
         expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBe(owner!.generation)
         if (delivery === 'expired' || actual) {
-          stopping = command({ command: 'cancel', threadId, runId }).finally(stopped)
-          await vi.waitFor(async () =>
-            expect(await readCopilotCancellation(runId)).toBe('draining')
-          )
+          await requestStop()
         }
         const workflows = (await m.storage.getStore('workflows'))!
         expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
@@ -3118,11 +3117,7 @@ describe('Copilot background execution and native history', () => {
       return { status: 'cancelling' }
     })
     try {
-      const { result } = await command({
-        command: 'cancel',
-        threadId: run.threadId,
-        runId: run.runId,
-      })
+      const { result } = await stopRun(run)
       expect(result).toEqual({ status: 'cancel_requested', runId: run.runId })
     } finally {
       discovery.mockRestore()
@@ -3155,7 +3150,7 @@ describe('Copilot background execution and native history', () => {
     await generating.promise
     const [runId] = m.jobs.keys()
     const run = { scope, threadId: runId, runId }
-    const stopping = command({ command: 'cancel', threadId: run.threadId, runId: run.runId })
+    const stopping = stopRun(run)
     try {
       await writing.promise
       expect((await m.agent.listSuspendedRuns({ threadId: run.threadId })).runs).toEqual([])
@@ -3908,8 +3903,7 @@ describe('Copilot background execution and native history', () => {
       toolSignal?.throwIfAborted()
       return { results: [], query: 'test', type: 'search', totalResults: 0, source: 'exa' }
     })
-    const { result: accepted } = await message({ accessLevel: 'full' })
-    if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+    const accepted = await admittedMessage({ accessLevel: 'full' })
     const controller = new AbortController()
     let settled = false
     const running = executeCopilotJob(
@@ -3978,8 +3972,7 @@ describe('Copilot background execution and native history', () => {
           : Response.json({ result: {} })
       })
       vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
-      const { result: accepted } = await message({ accessLevel: 'full' })
-      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const accepted = await admittedMessage({ accessLevel: 'full' })
       const running = executeCopilotJob(m.jobs.get(accepted.runId)!.payload)
       try {
         await entered.promise
@@ -4167,9 +4160,7 @@ describe('Copilot background execution and native history', () => {
       restart()
       expect(await pending(run.threadId)).toEqual(initial.pending)
       m.cancelWorkflow.mockResolvedValue({ status: 'cancelling' })
-      expect(
-        (await command({ command: 'cancel', threadId: run.threadId, runId: run.runId })).result
-      ).toEqual({ status: 'cancel_requested', runId: run.runId })
+      expect((await stopRun(run)).result).toEqual({ status: 'cancel_requested', runId: run.runId })
       expect(m.cancelWorkflow).toHaveBeenCalledExactlyOnceWith({
         pendingExecutionId: nativeToolCallId(target),
         userId: scope.actorUserId,
