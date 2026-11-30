@@ -342,6 +342,7 @@ describe('applyWorkflowPatchInSocketServer', () => {
       if (committed) await expect(result).resolves.toBeUndefined()
       else await expect(result).rejects.toThrow('response lost')
       expect(mockFetch).toHaveBeenCalledOnce()
+      expect(mockInspect).not.toHaveBeenCalled()
       expect(mockSettle).toHaveBeenCalledOnce()
       const headers = new Headers(mockFetch.mock.calls[0]![1].headers)
       const { createRealtimeMutation } = await import('./mutation-idempotency')
@@ -426,17 +427,6 @@ describe('applyWorkflowPatchInSocketServer', () => {
       expect(second.get('x-yjs-deadline')).toBe(first.get('x-yjs-deadline'))
     }
   )
-
-  it('confirms a non-retried transport failure through the existing settlement path', async () => {
-    mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'))
-    const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
-    await expect(
-      applyWorkflowPatchInSocketServer('workflow-1', 'user-1', { variables: {} })
-    ).rejects.toThrow('fetch failed')
-    expect(mockFetch).toHaveBeenCalledOnce()
-    expect(mockInspect).not.toHaveBeenCalled()
-    expect(mockSettle).toHaveBeenCalledOnce()
-  })
 })
 
 describe('refreshEntityListSession', () => {

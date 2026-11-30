@@ -154,24 +154,25 @@ async function postJsonToSocketServer<T = unknown>(
   options?: {
     timeoutMs?: number
     attempts?: number
-    responseDeadlineMs?: number
-    mutation?: RealtimeMutation
     restoreReceipt?: (value: unknown) => T
   }
 ): Promise<T> {
   const url = new URL(path, getInternalRealtimeUrl())
   const mutation =
-    options?.mutation ??
-    (options?.responseDeadlineMs !== undefined && actorUserId
+    actorUserId !== null
       ? createRealtimeMutation({
           requestId: randomUUID(),
-          deadline: String(Date.now() + options.responseDeadlineMs - REPLAY_RESERVE_MS),
+          deadline: String(
+            Date.now() +
+              (options?.timeoutMs ?? SAVED_ENTITY_RESPONSE_DEADLINE_MS) -
+              REPLAY_RESERVE_MS
+          ),
           method: 'POST',
           pathname: url.pathname,
           actorUserId,
           body,
         })
-      : undefined)
+      : undefined
   const headers = new Headers({ 'Content-Type': 'application/json' })
   if (actorUserId) headers.set(INTERNAL_YJS_ACTOR_HEADER, actorUserId)
   if (mutation) {
@@ -186,7 +187,7 @@ async function postJsonToSocketServer<T = unknown>(
         headers,
         body: JSON.stringify(body),
       },
-      options?.timeoutMs ?? options?.responseDeadlineMs,
+      options?.timeoutMs,
       options?.attempts,
       async (response) => {
         const result = await response.json()
@@ -252,18 +253,11 @@ export async function applyWorkflowPatchInSocketServer(
   actorUserId: string,
   patch: WorkflowPatch
 ): Promise<void> {
-  const path = `/internal/yjs/workflows/${encodeURIComponent(workflowId)}/apply-state`
-  const mutation = createRealtimeMutation({
-    requestId: randomUUID(),
-    deadline: String(Date.now() + SAVED_ENTITY_RESPONSE_DEADLINE_MS - REPLAY_RESERVE_MS),
-    method: 'POST',
-    pathname: path,
-    actorUserId,
-    body: patch,
-  })
-  await postJsonToSocketServer(path, patch, actorUserId, { mutation }).catch(
-    rethrowStructuredBridgeError
-  )
+  await postJsonToSocketServer(
+    `/internal/yjs/workflows/${encodeURIComponent(workflowId)}/apply-state`,
+    patch,
+    actorUserId
+  ).catch(rethrowStructuredBridgeError)
 }
 
 export async function applyEntityStateInSocketServer(
@@ -293,7 +287,7 @@ export async function applyEntityStateInSocketServer(
       },
       actorUserId,
       {
-        responseDeadlineMs: SAVED_ENTITY_RESPONSE_DEADLINE_MS,
+        timeoutMs: SAVED_ENTITY_RESPONSE_DEADLINE_MS,
         restoreReceipt: (fields) => ({ success: true, fields }),
       }
     )
@@ -344,7 +338,7 @@ async function applyDashboardEditInSocketServer(
     const response = await postJsonToSocketServer<{
       content?: unknown
     }>(`/internal/yjs/dashboard-layouts/${encodeURIComponent(entityId)}/edit`, body, actorUserId, {
-      responseDeadlineMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      timeoutMs: DASHBOARD_RESPONSE_DEADLINE_MS,
       restoreReceipt: (content) => ({ success: true, content }),
     })
     if (!response.content) {
@@ -408,7 +402,7 @@ export function applyDashboardStructureMutationInSocketServer(input: {
     },
     input.ownerUserId,
     {
-      responseDeadlineMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      timeoutMs: DASHBOARD_RESPONSE_DEADLINE_MS,
       restoreReceipt: () => undefined,
     }
   )
