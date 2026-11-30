@@ -9,6 +9,7 @@ import { createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
 import type { ExecutionContext } from '@/executor/types'
 import { executeTool } from '@/tools'
+import { visionTool } from '@/tools/vision/tool'
 import { POST } from './route'
 
 const boundary = vi.hoisted(() => ({
@@ -18,6 +19,22 @@ const boundary = vi.hoisted(() => ({
   owner: vi.fn(),
   requests: [] as NextRequest[],
 }))
+vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
+  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
+  const providers = { ...native.providers }
+  // Execution fixtures declare admission metadata independently of installed catalog gaps.
+  for (const [provider, model] of [['openai', 'gpt-4.1']] as const) {
+    providers[provider] = {
+      ...providers[provider],
+      models: {
+        ...providers[provider].models,
+        [model]: { ...providers[provider].models[model], type: 'chat' },
+      },
+    }
+  }
+  return { ...native, providers }
+})
+
 vi.mock('@/lib/auth/hybrid', () => ({
   checkHybridAuth: async () => ({ success: true, userId: 'authenticated-actor' }),
 }))
@@ -124,7 +141,10 @@ it('carries the actual vision_tool URL-only scope through real route, Agent and 
     context
   )
   expect(output).toMatchObject({ success: true, output: { content: 'exact scoped output' } })
-  expect(await boundary.requests[0].json()).not.toHaveProperty('workspaceId')
+  expect(visionTool.params.model.required).toBe(true)
+  const body = await boundary.requests[0].json()
+  expect(body.model).toBe('openai/gpt-4.1')
+  expect(body).not.toHaveProperty('workspaceId')
   assertScope()
 })
 it('retains Vision generic execution scope through the same vision_tool path', async () => {

@@ -4,7 +4,7 @@ export interface VisionParams {
   apiKey?: string
   imageUrl?: string
   imageFile?: any
-  model?: string
+  model: string
   prompt?: string
 }
 

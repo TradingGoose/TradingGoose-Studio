@@ -1,6 +1,25 @@
 import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
 import type { NativeModelConnection } from '@/lib/mastra/connections'
 
+vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
+  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
+  const providers = { ...native.providers }
+  // Execution fixtures declare admission metadata independently of installed catalog gaps.
+  for (const [provider, model] of [
+    ['openai', 'gpt-4o'],
+    ['anthropic', 'claude-opus-4-6'],
+  ] as const) {
+    providers[provider] = {
+      ...providers[provider],
+      models: {
+        ...providers[provider].models,
+        [model]: { ...providers[provider].models[model], type: 'chat' },
+      },
+    }
+  }
+  return { ...native, providers }
+})
+
 vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
   ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),
   createNativeModel: (connection: NativeModelConnection) => connection,
@@ -24,7 +43,6 @@ vi.mock('@/lib/mastra/usage-processors', () => ({
 vi.mock('@/lib/mastra/runtime', () => ({ getMastra: async () => undefined }))
 
 /** @vitest-environment node */
-import { EMBEDDING_MODELS } from '@mastra/core/llm'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -106,13 +124,30 @@ afterEach(() => {
 })
 
 describe('native Vision input and authorization', () => {
+  it.each([undefined, '', null])(
+    'requires an explicit nonempty model %j before execution',
+    async (model) => {
+      const response = await POST(request({ model, imageUrl: 'https://example.com/image.png' }))
+      expect(response.status).toBe(400)
+      expect(managedServices.readConfig).not.toHaveBeenCalled()
+      expect(mocks.mediaFetch).not.toHaveBeenCalled()
+      expect(mocks.processFile).not.toHaveBeenCalled()
+      expect(mocks.download).not.toHaveBeenCalled()
+      expect(mocks.finance).not.toHaveBeenCalled()
+      expect(mocks.generate).not.toHaveBeenCalled()
+      expect(mocks.configurations).toEqual([])
+    }
+  )
+
   it.each([
     '?workflowId=',
     '?workspaceId=%20',
     '?workflowId=a&workflowId=b',
     '?workspaceId=a&workspaceId=a',
   ])('refuses malformed query scope %s before finance, uploads or model contact', async (query) => {
-    const response = await POST(request({ imageFile: { name: 'image.png' } }, query))
+    const response = await POST(
+      request({ model: 'openai/gpt-4o', imageFile: { name: 'image.png' } }, query)
+    )
     expect(response.status).toBe(400)
     expect(mocks.finance).not.toHaveBeenCalled()
     expect(mocks.processFile).not.toHaveBeenCalled()
@@ -121,7 +156,10 @@ describe('native Vision input and authorization', () => {
 
   it('refuses a workspace API key conflict before contact instead of replacing its authority', async () => {
     const response = await POST(
-      request({ imageUrl: 'https://example.com/image.png' }, '?workspaceId=other')
+      request(
+        { model: 'openai/gpt-4o', imageUrl: 'https://example.com/image.png' },
+        '?workspaceId=other'
+      )
     )
     expect(response.status).toBe(403)
     expect(mocks.finance).not.toHaveBeenCalled()
@@ -135,7 +173,9 @@ describe('native Vision input and authorization', () => {
     'retains normalized query or genuinely personal scope %s',
     async (query, workflowId, workspaceId) => {
       mocks.auth.mockResolvedValue({ success: true, userId: 'user-1', authType: 'internal' })
-      const response = await POST(request({ imageUrl: 'https://example.com/image.png' }, query))
+      const response = await POST(
+        request({ model: 'openai/gpt-4o', imageUrl: 'https://example.com/image.png' }, query)
+      )
       expect(response.status).toBe(200)
       expect(mocks.finance).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -152,7 +192,7 @@ describe('native Vision input and authorization', () => {
   it('retains matching authoritative API key and query workspace with workflow provenance', async () => {
     const response = await POST(
       request(
-        { imageUrl: 'https://example.com/image.png' },
+        { model: 'openai/gpt-4o', imageUrl: 'https://example.com/image.png' },
         '?workspaceId=workspace-1&workflowId=workflow-1'
       )
     )
@@ -181,7 +221,7 @@ describe('native Vision input and authorization', () => {
         })
       const response = await POST(
         request(
-          { imageUrl: 'https://example.com/image.png' },
+          { model: 'openai/gpt-4o', imageUrl: 'https://example.com/image.png' },
           scope === 'workspace' ? '' : '?workflowId=workflow-1'
         )
       )
@@ -272,7 +312,9 @@ describe('native Vision input and authorization', () => {
   it.each(['/api/files/serve/%252fprivate'])(
     'refuses malformed media %s before finance/model/fetch',
     async (imageUrl) => {
-      const response = await POST(request({ imageUrl, apiKey: 'request-key' }))
+      const response = await POST(
+        request({ model: 'openai/gpt-4o', imageUrl, apiKey: 'request-key' })
+      )
       expect(response.status).toBe(403)
       expect(mocks.mediaFetch).not.toHaveBeenCalled()
       expect(mocks.finance).not.toHaveBeenCalled()
@@ -290,7 +332,9 @@ describe('native Vision input and authorization', () => {
           headers: { location: 'file:///private.png' },
         })
     )
-    const response = await POST(request({ imageUrl: 'https://public.fixture/redirect' }))
+    const response = await POST(
+      request({ model: 'openai/gpt-4o', imageUrl: 'https://public.fixture/redirect' })
+    )
     expect(response.status).toBe(403)
     expect(cancel).toHaveBeenCalledTimes(1)
     expect(mocks.mediaFetch).toHaveBeenCalledTimes(1)
@@ -306,7 +350,9 @@ describe('native Vision input and authorization', () => {
           headers: { 'content-type': 'text/plain' },
         })
     )
-    const response = await POST(request({ imageUrl: 'https://public.fixture/not-image' }))
+    const response = await POST(
+      request({ model: 'openai/gpt-4o', imageUrl: 'https://public.fixture/not-image' })
+    )
     expect(response.status).toBe(400)
     expect(cancel).toHaveBeenCalledTimes(1)
     expect(mocks.finance).not.toHaveBeenCalled()
@@ -376,20 +422,19 @@ describe('Vision failure accounting boundary', () => {
   })
 })
 
-it.each(EMBEDDING_MODELS.map(({ provider, id }) => `${provider}/${id}`))(
-  'refuses native-known embedding model %s before generation admission or model contact',
-  async (model) => {
-    const response = await POST(request({ model, imageUrl: 'https://example.com/image.png' }))
-    expect(response.status).toBe(400)
-    expect(await response.json()).toMatchObject({
-      success: false,
-      error: expect.stringContaining('Select a listed provider/model'),
-    })
-    expect(mocks.finance).not.toHaveBeenCalled()
-    expect(mocks.processFile).not.toHaveBeenCalled()
-    expect(mocks.download).not.toHaveBeenCalled()
-    expect(mocks.generate).not.toHaveBeenCalled()
-    expect(mocks.configurations).toEqual([])
-    expect(mocks.usage).not.toHaveBeenCalled()
-  }
-)
+it('refuses insufficient generation metadata before admission or model contact', async () => {
+  const model = 'tinfoil/nomic-embed-text'
+  const response = await POST(request({ model, imageUrl: 'https://example.com/image.png' }))
+  expect(response.status).toBe(400)
+  expect(await response.json()).toMatchObject({
+    success: false,
+    error: expect.stringContaining('Select a listed provider/model'),
+  })
+  expect(mocks.finance).not.toHaveBeenCalled()
+  expect(managedServices.readConfig).not.toHaveBeenCalled()
+  expect(mocks.processFile).not.toHaveBeenCalled()
+  expect(mocks.download).not.toHaveBeenCalled()
+  expect(mocks.generate).not.toHaveBeenCalled()
+  expect(mocks.configurations).toEqual([])
+  expect(mocks.usage).not.toHaveBeenCalled()
+})

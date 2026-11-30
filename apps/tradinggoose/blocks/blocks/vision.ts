@@ -51,7 +51,6 @@ export const VisionBlock: BlockConfig<VisionResponse> = {
       ...modelField,
       title: 'Vision Model',
       placeholder: undefined,
-      required: false,
     },
     {
       id: 'prompt',
