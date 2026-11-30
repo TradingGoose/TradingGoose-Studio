@@ -487,26 +487,26 @@ describe('socket internal HTTP Yjs routes', () => {
       const confirmation = new Promise<void>((resolve) => (confirm = resolve))
       const acquire = mocks.acquireDocument.getMockImplementation()!
       const persist = mocks.persistStaged.getMockImplementation()!
-      mocks.acquireDocument.mockImplementationOnce(async (id, options, use) => {
+      mocks.acquireDocument.mockImplementationOnce((id, options, use) =>
+        acquire(id, options, (doc: Y.Doc, admission?: DocumentAdmission) => {
+          events.push('authorized')
+          return use(doc, admission)
+        })
+      )
+      mocks.persistStaged.mockImplementationOnce(async (...args) => {
+        events.push('prepare')
+        prepared()
+        await preparation
         try {
-          return await acquire(id, options, (doc: Y.Doc, admission?: DocumentAdmission) => {
-            events.push('authorized')
-            return use(doc, admission)
-          })
+          const value = await persist(...args)
+          events.push('persisted')
+          return value
         } finally {
           events.push('cleanup')
           cleaning()
           await cleaned
           events.push('cleaned')
         }
-      })
-      mocks.persistStaged.mockImplementationOnce(async (...args) => {
-        events.push('prepare')
-        prepared()
-        await preparation
-        const value = await persist(...args)
-        events.push('persisted')
-        return value
       })
       mocks.claimRealtimeMutation.mockImplementationOnce(async () => void events.push('claim'))
       mocks.completeRealtimeMutation

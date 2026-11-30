@@ -426,40 +426,38 @@ async function withSavedDocument<T>(
   if (!descriptor.entityId) {
     throw new InvalidInternalYjsRequestError('Saved Yjs session required')
   }
-  let admitted = false
-  try {
-    return await acquireDocument(
-      descriptor.yjsSessionId,
-      {
-        workspaceId: descriptor.workspaceId,
-        ...(actorUserId
-          ? { admission: { userId: actorUserId, accessMode: 'write' as const, descriptor } }
-          : {}),
-        initialize: (_doc, admission, readStore) =>
-          initializeSavedReviewTargetDocument(admission?.descriptor ?? descriptor, readStore),
-      },
-      async (doc) => {
-        if (mutation) {
-          const replay = await readRealtimeMutationReplay(mutation)
-          if (replay !== undefined) return replay ?? undefined
-          await claimRealtimeMutation(mutation)
-          admitted = true
-        }
-        return use(doc)
+  return acquireDocument(
+    descriptor.yjsSessionId,
+    {
+      workspaceId: descriptor.workspaceId,
+      ...(actorUserId
+        ? { admission: { userId: actorUserId, accessMode: 'write' as const, descriptor } }
+        : {}),
+      initialize: (_doc, admission, readStore) =>
+        initializeSavedReviewTargetDocument(admission?.descriptor ?? descriptor, readStore),
+    },
+    async (doc) => {
+      if (mutation) {
+        const replay = await readRealtimeMutationReplay(mutation)
+        if (replay !== undefined) return replay ?? undefined
+        await claimRealtimeMutation(mutation)
       }
-    )
-  } finally {
-    if (admitted && mutation) {
-      for (;;) {
-        try {
-          await completeRealtimeMutation(mutation)
-          break
-        } catch {
-          await new Promise((resolve) => setTimeout(resolve, 250))
+      try {
+        return await use(doc)
+      } finally {
+        if (mutation) {
+          for (;;) {
+            try {
+              await completeRealtimeMutation(mutation)
+              break
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 250))
+            }
+          }
         }
       }
     }
-  }
+  )
 }
 
 function applyWorkflowApplyRequest(doc: Y.Doc, body: WorkflowPatch, actorUserId: string): void {
