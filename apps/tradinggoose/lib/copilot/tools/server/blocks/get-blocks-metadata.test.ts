@@ -1,6 +1,7 @@
 import { getEncoding } from 'js-tiktoken'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
+import * as modelRegistry from '@/lib/mastra/registry'
 import { useModelRegistry } from '@/stores/model-registry'
 
 const mockGetOAuthProviderAvailability = vi.hoisted(() => vi.fn())
@@ -21,6 +22,7 @@ describe('getBlocksMetadataServerTool', () => {
       Object.fromEntries(providerIds.map((providerId) => [providerId, providerId === 'slack']))
     )
   })
+  afterEach(() => vi.restoreAllMocks())
 
   it('serializes historical range modes and latest range choices', async () => {
     const result = await getBlocksMetadataServerTool.execute({ blockTypes: ['historical_data'] })
@@ -88,30 +90,48 @@ describe('getBlocksMetadataServerTool', () => {
 
   it('returns one bounded native model search without duplicating options or exposing credentials', async () => {
     managedServices.credentials.openai = { defaultApiKey: 'managed-model-key' }
+    const registry = vi.spyOn(modelRegistry, 'getModelRegistry').mockResolvedValue({
+      providers: [
+        {
+          id: 'openrouter',
+          name: 'OpenRouter',
+          models: Array.from({ length: 21 }, (_, index) => ({
+            id: `openrouter/fixture-${index}`,
+            toolCall: true,
+          })),
+        },
+      ],
+      managedProviders: ['openrouter'],
+    })
     const result = await getBlocksMetadataServerTool.execute({
       blockTypes: ['agent', 'router', 'evaluator'],
-      modelQuery: 'openai/',
+      modelQuery: 'openrouter/',
     })
     expect(result.modelSearch?.models).toHaveLength(20)
-    expect(result.modelSearch?.total).toBeGreaterThan(20)
+    expect(result.modelSearch?.total).toBe(21)
     for (const model of result.modelSearch!.models) {
-      expect(model.id.toLowerCase()).toContain('openai/')
+      expect(model.id.toLowerCase()).toContain('openrouter/')
       expect(model).not.toHaveProperty('label')
       expect(typeof model.toolCall).toBe('boolean')
     }
     for (const block of Object.values(result.metadata))
       expect(block.subBlocks?.find((field) => field.id === 'model')?.options).toBeUndefined()
-    expect(managedServices.listServices).toHaveBeenCalledOnce()
+    expect(registry).toHaveBeenCalledOnce()
     expect(managedServices.readConfig).not.toHaveBeenCalled()
     expect(useModelRegistry.getState().providers).toEqual([])
     expect(JSON.stringify(result)).not.toMatch(/managed-model-key|apiKeyEnvVar/)
   })
 
   it.each([
-    [' OPENAI/GPT-4.1 ', 'openai/gpt-4.1'],
+    [' OPENROUTER/OPENAI/GPT-AUDIO ', 'openrouter/openai/gpt-audio'],
+    ['openai/gpt-4.1', undefined],
+    ['google/deep-research-preview-04-2026', undefined],
+    ['google/deep-research-max-preview-04-2026', undefined],
+    ['tinfoil/nomic-embed-text', undefined],
     ['openai/text-embedding-3-small', undefined],
     ['missing-provider/nonexistent-model', undefined],
   ])('searches the native language catalog for %s', async (modelQuery, firstId) => {
+    managedServices.credentials.openrouter = { apiKey: 'managed-model-key' }
     const result = await getBlocksMetadataServerTool.execute({ blockTypes: ['agent'], modelQuery })
     expect(result.modelSearch?.models[0]?.id).toBe(firstId)
     if (!firstId) expect(result.modelSearch).toEqual({ models: [], total: 0 })
@@ -120,6 +140,9 @@ describe('getBlocksMetadataServerTool', () => {
         temperature: true,
         structuredOutput: true,
       })
+    expect(managedServices.listServices).toHaveBeenCalledOnce()
+    expect(managedServices.readConfig).not.toHaveBeenCalled()
+    expect(JSON.stringify(result)).not.toMatch(/managed-model-key|apiKeyEnvVar/)
   })
 
   it('excludes native entries published as image models', async () => {

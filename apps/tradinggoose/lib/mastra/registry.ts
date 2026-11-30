@@ -27,16 +27,12 @@ export interface RegistryProvider {
 /** Check native text generation compatibility, including function tools when required. */
 export function isLanguageModel(provider: string, modelId: string, requireTools = false): boolean {
   const model = modelCatalog[provider]?.models?.[modelId]
-  if (requireTools && model?.tool_call === false) return false
-  if (
-    model &&
-    ((model.type && model.type !== 'chat') ||
-      !model.modalities.input.includes('text') ||
-      !model.modalities.output.includes('text') ||
-      (model.modalities.output.includes('audio') && !model.tool_call))
+  return (
+    model?.type === 'chat' &&
+    model.modalities?.input?.includes('text') === true &&
+    model.modalities?.output?.includes('text') === true &&
+    (!requireTools || model.tool_call === true)
   )
-    return false
-  return !EMBEDDING_MODELS.some((entry) => entry.provider === provider && entry.id === modelId)
 }
 
 /** Validate only after workflow and environment references have resolved. */
@@ -64,19 +60,23 @@ export async function getModelRegistry(): Promise<{
   providers: RegistryProvider[]
   managedProviders: string[]
 }> {
-  const providers = getModelProviders()
-  const services = await listSystemServices()
-  return {
-    providers: Object.entries(providers).map(([id, provider]) => ({
+  const providers = Object.entries(getModelProviders())
+    .map(([id, provider]) => ({
       id,
       name: provider.name,
       models: provider.models
         .filter((modelId) => isLanguageModel(id, modelId))
         .map((modelId) => getNativeModel(`${id}/${modelId}`)),
-    })),
-    managedProviders: Object.keys(providers).filter((id) =>
-      services.some((service) => service.id === id && service.credentials[0]?.hasValue)
-    ),
+    }))
+    .filter(({ models }) => models.length > 0)
+  const services = await listSystemServices()
+  return {
+    providers,
+    managedProviders: providers
+      .filter(({ id }) =>
+        services.some((service) => service.id === id && service.credentials[0]?.hasValue)
+      )
+      .map(({ id }) => id),
   }
 }
 

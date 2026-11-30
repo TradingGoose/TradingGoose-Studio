@@ -10,6 +10,14 @@ const provider = vi.hoisted(() => ({
   url: 'https://private.invalid',
   headers: { Authorization: 'secret' },
 }))
+const catalog = vi.hoisted(() => ({ models: {} as Record<string, unknown> }))
+vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
+  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
+  return {
+    ...native,
+    providers: { ...native.providers, configured: { models: catalog.models } },
+  }
+})
 vi.mock('@mastra/core/llm', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@mastra/core/llm')>()),
   GatewayRegistry: { getInstance: () => ({ getProviders: () => ({ configured: provider }) }) },
@@ -37,12 +45,22 @@ import {
   getEmbeddingModelRegistry,
   getModelRegistry,
   getNativeModel,
+  isLanguageModel,
 } from './registry'
+
+const chat = { type: 'chat', modalities: { input: ['text'], output: ['text'] } }
 
 beforeEach(() => {
   managedServices.credentials.configured = { apiKey: 'managed-provider-secret' }
   provider.models = ['listed', 'other', 'embedding']
   provider.url = 'https://private.invalid'
+  for (const id of Object.keys(catalog.models)) delete catalog.models[id]
+  Object.assign(catalog.models, {
+    listed: { ...chat, tool_call: true },
+    other: { ...chat, tool_call: false },
+    embedding: { ...chat, type: 'embedding' },
+    'not-native': { ...chat, tool_call: true },
+  })
 })
 afterEach(() => {
   expect(managedServices.readConfig).not.toHaveBeenCalled()
@@ -82,8 +100,9 @@ describe('public Mastra registry transport', () => {
               id: 'configured/listed',
               temperature: false,
               structuredOutput: true,
+              toolCall: true,
             },
-            { id: 'configured/other', structuredOutput: true },
+            { id: 'configured/other', structuredOutput: true, toolCall: false },
           ],
         },
       ],
@@ -93,7 +112,8 @@ describe('public Mastra registry transport', () => {
       /PRIVATE_KEY_NAME|secret|private.invalid|apiKey|headers/
     )
     expect(managedServices.listServices).toHaveBeenCalledOnce()
-    await expect(assertListedModel('configured/listed')).resolves.toBeUndefined()
+    await expect(assertListedModel('configured/listed', true)).resolves.toBeUndefined()
+    await expect(assertListedModel('configured/other', true)).rejects.toMatchObject({ status: 400 })
   })
   it('reads current managed credentials each time and does not treat native URLs as keyless', async () => {
     for (const present of [true, false, true]) {
@@ -104,6 +124,7 @@ describe('public Mastra registry transport', () => {
   it.each([
     'listed',
     'configured/missing',
+    'configured/not-native',
     'unknown/listed',
     '{{MODEL}}',
     'configured/',
@@ -118,6 +139,40 @@ describe('public Mastra registry transport', () => {
       })
     )
   })
+})
+
+it.each([
+  ['missing record', undefined, false, false],
+  ['missing type', { modalities: chat.modalities }, false, false],
+  ['non-chat type', { ...chat, type: 'embedding' }, false, false],
+  ['missing modalities', { type: 'chat' }, false, false],
+  ['missing input', { ...chat, modalities: { output: ['text'] } }, false, false],
+  ['missing output', { ...chat, modalities: { input: ['text'] } }, false, false],
+  ['non-text input', { ...chat, modalities: { input: ['image'], output: ['text'] } }, false, false],
+  [
+    'non-text output',
+    { ...chat, modalities: { input: ['text'], output: ['image'] } },
+    false,
+    false,
+  ],
+  ['unknown tools', chat, true, false],
+  ['false tools', { ...chat, tool_call: false }, true, false],
+  ['affirmative tools', { ...chat, tool_call: true }, true, true],
+  [
+    'text and audio output without tools',
+    { ...chat, modalities: { input: ['text'], output: ['text', 'audio'] } },
+    true,
+    false,
+  ],
+])('requires sufficient native metadata: %s', (_label, metadata, generation, tools) => {
+  catalog.models.listed = metadata
+  expect(isLanguageModel('configured', 'listed')).toBe(generation)
+  expect(isLanguageModel('configured', 'listed', true)).toBe(tools)
+})
+
+it('omits a provider and its managed flag when no native model qualifies', async () => {
+  provider.models = ['missing', 'embedding']
+  expect(await getModelRegistry()).toEqual({ providers: [], managedProviders: [] })
 })
 
 it('distinguishes native reasoning controls, known absence, and missing metadata', () => {

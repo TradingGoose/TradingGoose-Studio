@@ -71,7 +71,7 @@ describe('registry-backed model interaction', () => {
       const options = typeof field.options === 'function' ? field.options() : []
       expect(options.map(({ id }) => id)).toEqual(
         block === AgentBlock
-          ? ['example/capable', 'example/unknown']
+          ? ['example/capable']
           : ['example/capable', 'example/plain', 'example/unknown']
       )
       expect(options[0]).toMatchObject({

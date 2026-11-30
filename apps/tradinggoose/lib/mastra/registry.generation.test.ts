@@ -1,5 +1,5 @@
 import { getCatalogThinkingLevels } from '@mastra/code-sdk/thinking-catalog'
-import { EMBEDDING_MODELS, GatewayRegistry } from '@mastra/core/llm'
+import { EMBEDDING_MODELS } from '@mastra/core/llm'
 import { providers as modelCatalog } from '@opencode-ai/models/snapshot'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -49,37 +49,39 @@ it('excludes every exact installed native embedding identity from generation and
   }
 })
 
-it('retains exact native generation identities and capabilities', async () => {
+it('retains sufficient native v1 generation identities and capabilities', async () => {
   const generation = (await getModelRegistry()).providers.flatMap(({ models }) => models)
-  for (const id of [
-    'openai/gpt-4.1',
-    'deepseek/deepseek-v4-pro',
-    'openai/gpt-5',
-    'google/gemini-2.5-pro',
-    'perplexity/sonar-deep-research',
-    'openai/gpt-4o-mini',
-    'openrouter/openai/gpt-audio',
-    'poe/openai/gpt-5.4',
-    'tinfoil/gpt-oss-120b',
-    'xai/grok-4.20-multi-agent-0309',
-  ]) {
+  for (const [id, toolCall] of [
+    ['openrouter/openai/gpt-audio', true],
+    ['openrouter/openai/gpt-audio-mini', true],
+    ['edenai/openai/gpt-5-search-api', true],
+    ['merge-gateway/openai/gpt-5-search-api', true],
+    ['merge-gateway/openai/gpt-audio', true],
+    ['merge-gateway/openai/gpt-audio-mini', true],
+    ['nano-gpt/gemini-3-pro-image-preview', false],
+    ['kilo/openai/gpt-audio', true],
+    ['kilo/openai/gpt-audio-mini', true],
+  ] as const) {
+    const separator = id.indexOf('/')
+    expect(modelCatalog[id.slice(0, separator)].models[id.slice(separator + 1)]).toMatchObject({
+      type: 'chat',
+      tool_call: toolCall,
+      modalities: {
+        input: expect.arrayContaining(['text']),
+        output: expect.arrayContaining(['text']),
+      },
+    })
     await expect(assertListedModel(id)).resolves.toBeUndefined()
-    expect(generation).toContainEqual(expect.objectContaining({ id }))
-  }
-  await expect(assertListedModel('openai/text-embedding-3-small-unlisted')).rejects.toThrow()
-  await expect(assertListedModel('gpt-4.1')).rejects.toThrow()
-  expect(generation.find(({ id }) => id === 'xai/grok-4.20-multi-agent-0309')).toMatchObject({
-    toolCall: false,
-  })
-  expect(generation.find(({ id }) => id === 'openai/gpt-4.1')).toMatchObject({ toolCall: true })
-  for (const id of ['openai/gpt-5', 'deepseek/deepseek-v4-pro', 'google/gemini-2.5-pro']) {
-    expect(generation.find((entry) => entry.id === id)?.reasoningOptions?.[0]?.values).toEqual(
-      getCatalogThinkingLevels(id).filter((level) => level !== 'off')
-    )
+    expect(generation).toContainEqual(expect.objectContaining({ id, toolCall }))
+    if (toolCall) await expect(assertListedModel(id, true)).resolves.toBeUndefined()
+    else await expect(assertListedModel(id, true)).rejects.toMatchObject({ status: 400 })
+    expect(
+      generation.find((entry) => entry.id === id)?.reasoningOptions?.[0]?.values ?? []
+    ).toEqual(getCatalogThinkingLevels(id).filter((level) => level !== 'off'))
   }
 })
 
-it('excludes unsupported gateways and published non-chat APIs from generation', async () => {
+it('excludes unsupported gateways and insufficient native v1 metadata from generation', async () => {
   const generation = new Set(
     (await getModelRegistry()).providers.flatMap(({ models }) => models.map(({ id }) => id))
   )
@@ -91,19 +93,16 @@ it('excludes unsupported gateways and published non-chat APIs from generation', 
     'openrouter/google/lyria-3-clip-preview',
     'poe/google/lyria',
     'nvidia/nvidia/synthetic-video-detector',
+    'openai/gpt-image-1.5',
+    'google/gemini-embedding-2',
+    'google/deep-research-preview-04-2026',
+    'google/deep-research-max-preview-04-2026',
+    'tinfoil/nomic-embed-text',
+    'openai/gpt-5',
+    'google/gemini-2.5-pro',
+    'openai/text-embedding-3-small-unlisted',
+    'gpt-4.1',
   ])
-  for (const [provider, config] of Object.entries(GatewayRegistry.getInstance().getProviders())) {
-    for (const modelId of config.models) {
-      const model = modelCatalog[provider]?.models[modelId]
-      if (
-        model &&
-        ((model.type && model.type !== 'chat') ||
-          !model.modalities.input.includes('text') ||
-          !model.modalities.output.includes('text'))
-      )
-        excluded.add(`${provider}/${modelId}`)
-    }
-  }
   for (const id of excluded) {
     expect(generation.has(id)).toBe(false)
     await expect(assertListedModel(id)).rejects.toThrowError(

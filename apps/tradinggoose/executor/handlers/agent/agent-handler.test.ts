@@ -12,6 +12,27 @@ import { mcpService } from '@/lib/mcp/service'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
 import { createChatOutputEventReader } from '@/lib/workflows/chat-output'
 
+vi.mock('@opencode-ai/models/snapshot', async (importOriginal) => {
+  const native = await importOriginal<typeof import('@opencode-ai/models/snapshot')>()
+  const providers = { ...native.providers }
+  // Execution fixtures declare admission metadata independently of installed catalog gaps.
+  for (const [provider, model] of [
+    ['openai', 'gpt-4.1'],
+    ['openai', 'gpt-5'],
+    ['google', 'gemini-2.5-flash'],
+    ['google', 'gemini-3-flash-preview'],
+  ] as const) {
+    providers[provider] = {
+      ...providers[provider],
+      models: {
+        ...providers[provider].models,
+        [model]: { ...providers[provider].models[model], type: 'chat' },
+      },
+    }
+  }
+  return { ...native, providers }
+})
+
 vi.mock('@/lib/mastra/connections', { spy: true })
 vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
   ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),

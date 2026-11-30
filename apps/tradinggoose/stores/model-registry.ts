@@ -52,7 +52,7 @@ export function getModelOptions(requireTools = false) {
   return useModelRegistry.getState().providers.flatMap((provider) => {
     const icon = getProviderIcon(provider.id)
     return provider.models
-      .filter(({ toolCall }) => !requireTools || toolCall !== false)
+      .filter(({ toolCall }) => !requireTools || toolCall === true)
       .map(({ id }) => ({
         id,
         label: id.slice(provider.id.length + 1),
@@ -80,7 +80,6 @@ export const modelField: SubBlockConfig = {
   autoSelectFirstOption: false,
   optionGroups: getModelGroups,
   options: () => getModelOptions(),
-  value: () => (getRegistryModel('openai/gpt-4.1') ? 'openai/gpt-4.1' : undefined),
 }
 
 export const modelApiKeyField: SubBlockConfig = {

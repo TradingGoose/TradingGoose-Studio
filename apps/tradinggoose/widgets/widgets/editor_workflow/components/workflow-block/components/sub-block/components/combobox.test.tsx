@@ -11,7 +11,8 @@ import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import { readWorkflowSnapshot, setWorkflowState } from '@/lib/yjs/workflow-session'
 import type { WorkflowSessionContextValue } from '@/lib/yjs/workflow-session-host'
 import { AgentBlock } from '@/blocks/blocks/agent'
-import { useModelRegistry } from '@/stores/model-registry'
+import type { SubBlockConfig } from '@/blocks/types'
+import { getRegistryModel, modelField, useModelRegistry } from '@/stores/model-registry'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import { ComboBox } from './combobox'
 
@@ -46,6 +47,7 @@ describe('late registry defaults and registry feedback', () => {
   let root: Root
   let doc: Y.Doc
   let queryClient: QueryClient
+  let configOverride: SubBlockConfig | undefined
   const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   function Picker({
     fieldId,
@@ -57,7 +59,10 @@ describe('late registry defaults and registry feedback', () => {
     disabled?: boolean
   }) {
     useModelRegistry((state) => state.providers)
-    const config = AgentBlock.subBlocks.find(({ id }) => id === fieldId)!
+    const config =
+      configOverride?.id === fieldId
+        ? configOverride
+        : AgentBlock.subBlocks.find(({ id }) => id === fieldId)!
     if (!evaluateSubBlockConditionValues(config.condition, { model })) return null
     return (
       <ComboBox
@@ -73,6 +78,7 @@ describe('late registry defaults and registry feedback', () => {
     )
   }
   beforeEach(() => {
+    configOverride = undefined
     environment.IS_REACT_ACT_ENVIRONMENT = true
     queryClient = new QueryClient()
     queryClient.setQueryData(['provider-icons'], {})
@@ -107,10 +113,12 @@ describe('late registry defaults and registry feedback', () => {
           position: { x: 0, y: 0 },
           enabled: true,
           outputs: {},
-          subBlocks: buildInitialSubBlockStates(AgentBlock.subBlocks, {
-            model: initial,
-            reasoningEffort,
-          }) as BlockState['subBlocks'],
+          subBlocks: buildInitialSubBlockStates(
+            AgentBlock.subBlocks.map((config) =>
+              configOverride?.id === config.id ? configOverride : config
+            ),
+            { model: initial, reasoningEffort }
+          ) as BlockState['subBlocks'],
         },
       },
       edges: [],
@@ -139,7 +147,7 @@ describe('late registry defaults and registry feedback', () => {
           {
             id: provider,
             name: provider,
-            models: [{ id, reasoningOptions: getReasoningOptions(id) }],
+            models: [{ id, toolCall: true, reasoningOptions: getReasoningOptions(id) }],
           },
         ],
       })
@@ -152,12 +160,20 @@ describe('late registry defaults and registry feedback', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
-  it('applies the listed default when metadata arrives for a new untouched field', () => {
+  it('applies an explicitly configured default when metadata arrives for an untouched field', () => {
+    configOverride = { ...modelField, value: () => getRegistryModel('openai/gpt-4.1')?.id }
     mount()
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBeNull()
     loadModel()
     expect(container.querySelector('input')!.value).toBe('openai/gpt-4.1')
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-4.1')
+  })
+  it('keeps the actual Model field unselected when metadata arrives', () => {
+    expect(modelField.value).toBeUndefined()
+    mount()
+    loadModel()
+    expect(container.querySelector('input')).toHaveValue('')
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('')
   })
   it('stores an available level on creation and restores it after clearing', () => {
     loadModel(deepseek)
@@ -258,7 +274,7 @@ describe('late registry defaults and registry feedback', () => {
         providers: ['deepseek', 'opencode'].map((id) => ({
           id,
           name: id,
-          models: [{ id: `${id}/deepseek-v4-pro` }],
+          models: [{ id: `${id}/deepseek-v4-pro`, toolCall: true }],
         })),
       })
     )
@@ -283,11 +299,11 @@ describe('late registry defaults and registry feedback', () => {
     act(() =>
       useModelRegistry.setState({
         providers: [
-          { id: 'openai', name: 'OpenAI', models: [{ id: 'openai/gpt-4.1' }] },
+          { id: 'openai', name: 'OpenAI', models: [{ id: 'openai/gpt-4.1', toolCall: true }] },
           {
             id: 'anthropic',
             name: 'Anthropic',
-            models: [{ id: 'anthropic/claude-sonnet-5-5' }],
+            models: [{ id: 'anthropic/claude-sonnet-5-5', toolCall: true }],
           },
         ],
       })
