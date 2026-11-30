@@ -1,3 +1,4 @@
+import * as mastraLlm from '@mastra/core/llm'
 import { InMemoryStore } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
@@ -12,6 +13,7 @@ import { mcpService } from '@/lib/mcp/service'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
 import { createChatOutputEventReader } from '@/lib/workflows/chat-output'
 
+vi.mock('@mastra/core/llm', { spy: true })
 vi.mock('@/lib/mastra/connections', { spy: true })
 vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
   ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),
@@ -253,6 +255,23 @@ describe('native Agent workflow execution', () => {
       expect(state.configurations).toHaveLength(0)
     }
   )
+
+  it('rejects an eligible model with no published reasoning controls before preparation', async () => {
+    const model = 'google/gemini-2.5-pro'
+    const options = vi.mocked(mastraLlm.getModelReasoningOptions).mockReturnValue([])
+    try {
+      await expect(
+        new AgentBlockHandler().execute(block, { model, tools: [customTool] }, context())
+      ).rejects.toThrow('Select an Agent model with active reasoning levels')
+      expect(options).toHaveBeenCalledWith(model)
+      expect(resolveConfiguredModel).not.toHaveBeenCalled()
+      expect(getToolAsync).not.toHaveBeenCalled()
+      expect(state.finance).not.toHaveBeenCalled()
+      expect(state.configurations).toHaveLength(0)
+    } finally {
+      options.mockRestore()
+    }
+  })
 
   it('rejects an unsupported workflow reasoning choice before admitting inference', async () => {
     await expect(

@@ -14,6 +14,7 @@ let sessionDefault: ThinkingLevelSetting | undefined
 export function getReasoningOptions(model: string): ReasoningOption[] | undefined {
   const options = getModelReasoningOptions(model)
   if (!options) return undefined
+  if (!options.length) return []
   const values = getAvailableThinkingLevelsForModel(model, options).filter(
     (level) => level !== 'off'
   )

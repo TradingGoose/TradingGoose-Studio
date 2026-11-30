@@ -1,9 +1,13 @@
 /** @vitest-environment node */
+import { getAvailableThinkingLevelsForModel } from '@mastra/code-sdk/thinking'
+import * as nativeCatalog from '@mastra/core/llm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
 import { getModelProviders } from '@/lib/mastra/providers'
+import { isLanguageModel } from '@/lib/mastra/registry'
 import { type CopilotSettings, DEFAULT_COPILOT_SETTINGS } from './settings'
 
+vi.mock('@mastra/core/llm', { spy: true })
 vi.mock('@/lib/mastra/providers', { spy: true })
 
 const { mockGetResolvedSystemSettings, mockResolveSystemServiceConfig } = vi.hoisted(() => ({
@@ -129,6 +133,28 @@ describe('server Copilot settings', () => {
       ],
     })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+  })
+
+  it('omits published-absence reasoning routes and rejects their SDK fallback before credentials', async () => {
+    const model = 'google/gemini-2.5-pro'
+    expect(isLanguageModel('google', 'gemini-2.5-pro', true)).toBe(true)
+    expect(nativeCatalog.getModelReasoningOptions(model)?.length).toBeGreaterThan(0)
+    mockGetResolvedSystemSettings.mockResolvedValue({
+      copilot: { models: [{ provider: 'google', model: 'gemini-2.5-pro' }] },
+    })
+    const published = vi.spyOn(nativeCatalog, 'getModelReasoningOptions').mockReturnValue([])
+    try {
+      expect(getAvailableThinkingLevelsForModel(model, [])).toEqual(
+        expect.arrayContaining(['low', 'high'])
+      )
+      expect(await getPublicCopilotModels()).toEqual({ models: [] })
+      await expect(
+        resolveCopilotModel(model, { type: 'effort', value: 'high' })
+      ).rejects.toMatchObject({ status: 422 })
+      expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    } finally {
+      published.mockRestore()
+    }
   })
 
   it('keeps credential errors generic and refuses environment fallback when the managed key is missing', async () => {

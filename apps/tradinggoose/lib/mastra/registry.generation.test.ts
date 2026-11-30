@@ -1,10 +1,14 @@
+import { getAvailableThinkingLevelsForModel } from '@mastra/code-sdk/thinking'
 import { getCatalogThinkingLevels } from '@mastra/code-sdk/thinking-catalog'
+import * as nativeCatalog from '@mastra/core/llm'
 import { EMBEDDING_MODELS } from '@mastra/core/llm'
 import { providers as modelCatalog } from '@opencode-ai/models/snapshot'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
 import { managedServices } from './__test-utils__/managed-services'
+
+vi.mock('@mastra/core/llm', { spy: true })
 
 const auth = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/auth/hybrid', () => ({ checkSessionOrInternalAuth: auth }))
@@ -91,6 +95,36 @@ it('retains sufficient native v1 generation identities and capabilities', async 
     expect(
       generation.find((entry) => entry.id === id)?.reasoningOptions?.[0]?.values ?? []
     ).toEqual(getCatalogThinkingLevels(id).filter((level) => level !== 'off'))
+  }
+})
+
+it('preserves an actual published empty reasoning list before SDK fallback', () => {
+  const model = 'google/gemini-2.5-flash-image'
+  expect(nativeCatalog.getModelReasoningOptions(model)).toEqual([])
+  expect(getCatalogThinkingLevels(model)).toEqual(expect.arrayContaining(['low', 'high']))
+  expect(registry.getNativeModel(model).reasoningOptions).toEqual([])
+})
+
+it('keeps ordinary generation available without advertising unpublished reasoning levels', async () => {
+  const model = 'google/gemini-2.5-pro'
+  await expect(assertListedModel(model, true)).resolves.toBeUndefined()
+  expect(nativeCatalog.getModelReasoningOptions(model)?.length).toBeGreaterThan(0)
+  const published = vi.spyOn(nativeCatalog, 'getModelReasoningOptions').mockReturnValue([])
+  try {
+    expect(getAvailableThinkingLevelsForModel(model, [])).toEqual(
+      expect.arrayContaining(['low', 'high'])
+    )
+    const catalog = await getModelRegistry()
+    expect(
+      catalog.providers.find(({ id }) => id === 'google')?.models.find(({ id }) => id === model)
+        ?.reasoningOptions
+    ).toEqual([])
+    useModelRegistry.setState(catalog)
+    expect(getModelOptions(true).map(({ id }) => id)).not.toContain(model)
+    expect(getModelOptions().map(({ id }) => id)).toContain(model)
+    await expect(assertListedModel(model, true)).resolves.toBeUndefined()
+  } finally {
+    published.mockRestore()
   }
 })
 
