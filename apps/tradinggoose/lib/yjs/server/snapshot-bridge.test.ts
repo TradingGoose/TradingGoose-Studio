@@ -193,12 +193,39 @@ describe('applyEntityStateInSocketServer', () => {
   })
 })
 
+const fields = { description: 'Committed', content: 'Saved text' }
+const layout = {
+  entityId: 'layout-1',
+  workspaceId: 'workspace-1',
+  ownerUserId: 'user-1',
+  expectedReviewBaseStateHash: 'reviewed',
+}
+type Bridge = typeof import('./snapshot-bridge')
+const mutations = {
+  entity: (bridge: Bridge) =>
+    bridge.applyEntityStateInSocketServer('skill-1', 'skill', 'workspace-1', 'user-1', fields),
+  layout: (bridge: Bridge) =>
+    bridge.applyDashboardLayoutEditInSocketServer({
+      ...layout,
+      entityDocument: 'layout',
+      removedPanelIds: [],
+    }),
+  widget: (bridge: Bridge) =>
+    bridge.applyDashboardWidgetEditInSocketServer({
+      ...layout,
+      panelId: 'panel-1',
+      patch: { params: {} },
+    }),
+  structure: (bridge: Bridge) =>
+    bridge.applyDashboardStructureMutationInSocketServer({ ...layout, mutation: {} }),
+}
+
 it.each([
   { kind: 'entity', committed: false },
-  { kind: 'dashboard', committed: false },
+  { kind: 'layout', committed: false },
   { kind: 'entity', committed: true },
-  { kind: 'dashboard', committed: true },
-])(
+  { kind: 'layout', committed: true },
+] as const)(
   'uses a completed $kind receipt before HTTP backoff (committed: $committed)',
   async ({ kind, committed }) => {
     vi.useFakeTimers()
@@ -206,7 +233,6 @@ it.each([
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(new AbortController().signal)
     const bridge = await import('./snapshot-bridge')
     const { createDefaultDashboardLayoutProjection } = await import('@/widgets/layout-document')
-    const fields = { description: 'Committed', content: 'Saved text' }
     const content = createDefaultDashboardLayoutProjection()
     const raw = kind === 'entity' ? fields : content
     const response = { status: 500, body: { error: 'Write failed' } }
@@ -216,26 +242,13 @@ it.each([
     )
     mockInspect.mockResolvedValue(receipt)
     mockSettle.mockResolvedValue(receipt)
-    const operation =
-      kind === 'entity'
-        ? bridge.applyEntityStateInSocketServer('skill-1', 'skill', 'workspace-1', 'user-1', fields)
-        : bridge.applyDashboardLayoutEditInSocketServer({
-            entityId: 'layout-1',
-            workspaceId: 'workspace-1',
-            ownerUserId: 'user-1',
-            entityDocument: 'layout',
-            removedPanelIds: [],
-            expectedReviewBaseStateHash: 'reviewed',
-          })
-    let outcome: { value?: unknown; error?: unknown } | undefined
-    const settled = operation.then(
-      (value) => {
-        outcome = { value }
-      },
-      (error) => {
-        outcome = { error }
-      }
-    )
+    const operation = mutations[kind](bridge)
+    const settled = committed
+      ? expect(operation).resolves.toEqual(raw)
+      : expect(operation).rejects.toMatchObject({
+          status: response.status,
+          message: response.body.error,
+        })
     try {
       await vi.runAllTimersAsync()
       await settled
@@ -244,14 +257,8 @@ it.each([
       expect(mockInspect).toHaveBeenCalledOnce()
       expect(mockSettle).toHaveBeenCalledOnce()
       expect(mockInspect).toHaveBeenCalledWith(mockSettle.mock.calls[0]![0])
-      if (committed) expect(outcome).toEqual({ value: raw })
-      else
-        expect(outcome).toMatchObject({
-          error: { status: response.status, message: response.body.error },
-        })
     } finally {
       timeout.mockRestore()
-      await settled
     }
   }
 )
@@ -269,7 +276,6 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
         const bridge = await import('./snapshot-bridge')
         const { createDefaultDashboardLayoutProjection } = await import('@/widgets/layout-document')
         const content = createDefaultDashboardLayoutProjection()
-        const fields = { description: 'Committed', content: 'Saved text' }
         const raw = kind === 'entity' ? fields : kind === 'structure' ? null : content
         let confirm!: () => void
         const receipt = new Promise<void>((resolve) => (confirm = resolve))
@@ -280,46 +286,13 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
             await receipt
             return JSON.stringify(committed ? raw : { success: false })
           })
-        const layout = {
-          entityId: 'layout-1',
-          workspaceId: 'workspace-1',
-          ownerUserId: 'user-1',
-          expectedReviewBaseStateHash: 'reviewed',
-        }
-        const operation =
-          kind === 'entity'
-            ? bridge.applyEntityStateInSocketServer(
-                'skill-1',
-                'skill',
-                'workspace-1',
-                'user-1',
-                fields
-              )
-            : kind === 'layout'
-              ? bridge.applyDashboardLayoutEditInSocketServer({
-                  ...layout,
-                  entityDocument: 'layout',
-                  removedPanelIds: [],
-                })
-              : kind === 'widget'
-                ? bridge.applyDashboardWidgetEditInSocketServer({
-                    ...layout,
-                    panelId: 'panel-1',
-                    patch: { params: {} },
-                  })
-                : bridge.applyDashboardStructureMutationInSocketServer({ ...layout, mutation: {} })
-        let outcome: { value?: unknown; error?: unknown } | undefined
-        const settled = operation.then(
-          (value) => {
-            outcome = { value }
-          },
-          (error) => {
-            outcome = { error }
-          }
+        const finished = vi.fn()
+        const settled = Promise.allSettled([mutations[kind](bridge)]).then(([result]) =>
+          finished(result)
         )
         try {
           await vi.advanceTimersByTimeAsync((kind === 'entity' ? 40_000 : 70_000) + 500)
-          expect(outcome).toBeUndefined()
+          expect(finished).not.toHaveBeenCalled()
           expect(mockSettle).toHaveBeenCalledTimes(2)
           const headers = mockFetch.mock.calls.map(([, init]) => new Headers(init.headers))
           expect(new Set(headers.map((value) => value.get('x-yjs-request-id'))).size).toBe(1)
@@ -339,11 +312,14 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
           )
           confirm()
           await settled
-          if (committed) expect(outcome).toEqual({ value: kind === 'structure' ? undefined : raw })
-          else
-            expect(outcome).toMatchObject({
-              error: expect.objectContaining({ message: 'Response expired' }),
-            })
+          expect(finished).toHaveBeenCalledExactlyOnceWith(
+            committed
+              ? { status: 'fulfilled', value: kind === 'structure' ? undefined : raw }
+              : {
+                  status: 'rejected',
+                  reason: expect.objectContaining({ message: 'Response expired' }),
+                }
+          )
         } finally {
           confirm()
           await settled
