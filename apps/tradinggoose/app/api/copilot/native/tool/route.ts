@@ -1,3 +1,4 @@
+import { isRunFenceConflictError } from '@mastra/core/storage'
 import { after } from 'next/server'
 import { verifyCopilotWorkerToken } from '@/lib/auth/internal-token'
 import { copilotFailure } from '@/lib/copilot/agent/errors'
@@ -24,6 +25,7 @@ function trackWorkerResponse<T>(operation: Promise<T>): Promise<T> {
 }
 
 function failureStatus(error: unknown) {
+  if (isRunFenceConflictError(error)) return 409
   if (error instanceof NativeTargetError) return error.status
   return error instanceof Error && error.name === 'ZodError' ? 422 : 503
 }

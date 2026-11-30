@@ -1,4 +1,5 @@
 /** @vitest-environment node */
+import { RunFenceConflictError } from '@mastra/core/storage'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { generateCopilotWorkerToken, generateInternalToken } from '@/lib/auth/internal-token'
 import { drainCopilotWork } from '@/lib/copilot/agent/lifecycle'
@@ -121,6 +122,17 @@ it('admits an authenticated scope and disables caching', async () => {
     expect.any(AbortSignal)
   )
 })
+it('returns HTTP 409 for a stale worker ownership claim', async () => {
+  handler.mockRejectedValueOnce(
+    new Error('Ownership lost', { cause: new RunFenceConflictError(fence, 'active') })
+  )
+  const response = await request(await generateCopilotWorkerToken(identity, envelope()))
+  expect(await response.json()).toMatchObject({
+    status: 'refused',
+    error: { code: 'STALE_TARGET' },
+  })
+  expect(response.status).toBe(409)
+})
 it('uses the signed model for completion accounting without requiring a current lease in its envelope', async () => {
   const input = { attemptId: 'run:attempt:1:0', usage: { inputTokens: 12, outputTokens: 3 } }
   const token = await generateCopilotWorkerToken(
@@ -241,6 +253,7 @@ it('streams initial and periodic preparation heartbeats before exactly one resul
 it.each([
   [new NativeTargetError('Current job refused', 403), 'FORBIDDEN', 403],
   [new CopilotRunCancelled(), 'RUN_CANCELLED', 409],
+  [new RunFenceConflictError(fence, 'prepare'), 'STALE_TARGET', 409],
   [new Error('Preparation failed'), 'GENERATION_FAILED', 503],
 ] as const)('streams preparation failure codes and status for %s', async (error, code, status) => {
   vi.useFakeTimers()
