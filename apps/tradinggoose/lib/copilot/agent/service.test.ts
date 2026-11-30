@@ -40,6 +40,7 @@ import { POST as handleWorkerRequest } from '@/app/api/copilot/native/tool/route
 import { createCopilotAgent } from './agent'
 import { readCopilotRun } from './context'
 import {
+  type CopilotJobState,
   claimCopilotThread,
   readCopilotJob,
   readCopilotThreadOwnership,
@@ -1303,6 +1304,204 @@ describe('Copilot background execution and native history', () => {
       await observer.return(undefined)
       release.mockRestore()
       polling.mockRestore()
+    }
+  })
+
+  it.each([
+    { phase: 'admission', committed: false, cancel: false },
+    { phase: 'admission', committed: true, cancel: true },
+    { phase: 'retirement', committed: false, cancel: true },
+    { phase: 'retirement', committed: true, cancel: true },
+    { phase: 'retirement', committed: false, cancel: false },
+    { phase: 'retirement', committed: true, cancel: false },
+  ])(
+    'retires a drained Studio marker after $phase fails (committed: $committed, Stop: $cancel)',
+    async ({ phase, committed, cancel }) => {
+      m.startJobs = false
+      setModel(
+        { tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } },
+        { text: 'Effect completed once' }
+      )
+      const { result: accepted } = await message({ accessLevel: 'full' })
+      if (accepted.status !== 'accepted') throw new Error(JSON.stringify(accepted))
+      const { threadId, runId } = accepted
+      const entered = deferred()
+      const effect = deferred()
+      const failedWrite = deferred()
+      const response = deferred()
+      m.route.mockImplementationOnce(async () => {
+        entered.resolve()
+        await effect.promise
+        return {
+          success: true,
+          entityKind: 'workflow',
+          entityId: 'workflow',
+          entityName: 'Changed',
+          workspaceId: scope.workspaceId,
+        }
+      })
+      const memory = (await m.storage.getStore('memory'))!
+      const update = memory.updateThread.bind(memory)
+      let injected = false
+      const fault = vi.spyOn(memory, 'updateThread').mockImplementation(async (input) => {
+        const marker = (input.metadata?.copilotJob as CopilotJobState | undefined)?.studioGeneration
+        if (!injected && (phase === 'admission' ? typeof marker === 'number' : marker === null)) {
+          injected = true
+          if (committed) await update(input)
+          failedWrite.resolve()
+          await response.promise
+          throw new Error('Studio marker response failed')
+        }
+        return update(input)
+      })
+      const running = executeJob(runId)
+      let stopping: ReturnType<typeof command> | undefined
+      const stopFinished = vi.fn()
+      try {
+        await (phase === 'admission' ? failedWrite.promise : entered.promise)
+        expect((await message({ threadId })).response.status).toBe(409)
+        if (cancel) {
+          stopping = command({ command: 'cancel', threadId, runId }).finally(stopFinished)
+          await vi.waitFor(async () =>
+            expect(await readCopilotCancellation(runId)).toBe('draining')
+          )
+        }
+        expect(stopFinished).not.toHaveBeenCalled()
+        if (phase === 'retirement') {
+          expect((await readCopilotJob(scope, threadId))?.studioGeneration).toEqual(
+            expect.any(Number)
+          )
+          effect.resolve()
+          await failedWrite.promise
+        }
+        expect(stopFinished).not.toHaveBeenCalled()
+        response.resolve()
+        await vi.waitFor(async () => {
+          expect((await readCopilotJob(scope, threadId))?.studioGeneration ?? null).toBeNull()
+        })
+        await Promise.all([running, stopping])
+        if (stopping) {
+          expect((await stopping).result).toEqual({ status: 'cancel_requested', runId })
+          expect(await readCopilotCancellation(runId)).toBe('settled')
+        }
+        expect(await readCopilotJob(scope, threadId)).toMatchObject({
+          status: cancel ? 'aborted' : phase === 'admission' ? 'failed' : 'success',
+        })
+        expect(m.route).toHaveBeenCalledTimes(phase === 'retirement' ? 1 : 0)
+        expect(m.contacts).toHaveLength(phase === 'retirement' && !cancel ? 2 : 1)
+        m.startJobs = true
+        setModel({ text: 'Ready after marker retirement' })
+        expect((await message({ threadId })).result).toMatchObject({
+          text: 'Ready after marker retirement',
+        })
+      } finally {
+        effect.resolve()
+        response.resolve()
+        fault.mockRestore()
+        if ((await readCopilotJob(scope, threadId))?.studioGeneration != null)
+          await saveCopilotJob(scope, threadId, runId, { studioGeneration: null })
+        await Promise.all([running, stopping])
+      }
+    }
+  )
+
+  it('retires an admission marker whose commit outlives its failed response and lease', async () => {
+    const threadId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    await m.memory.createThread({
+      threadId,
+      ...nativeConversationIdentity(scope),
+      metadata: { copilotJob: { id: runId, runId } },
+    })
+    const worker = await claimCopilotThread(scope, threadId, runId, runId)
+    await worker.handoff()
+    const memory = (await m.storage.getStore('memory'))!
+    const workflows = (await m.storage.getStore('workflows'))!
+    const update = memory.updateThread.bind(memory)
+    const checked = deferred()
+    const response = deferred()
+    const commit = deferred()
+    let pendingCommit: Promise<unknown> | undefined
+    const write = vi.spyOn(memory, 'updateThread').mockImplementation(async (input) => {
+      if (
+        !pendingCommit &&
+        typeof (input.metadata?.copilotJob as CopilotJobState)?.studioGeneration === 'number'
+      ) {
+        // Model a native PG write already holding its fence's FOR SHARE lock through commit.
+        pendingCommit = commit.promise.then(() => update(input))
+        checked.resolve()
+        await response.promise
+        throw new Error('Admission response lost before commit')
+      }
+      return update(input)
+    })
+    const barrierEntered = deferred()
+    const barriers = (['raiseRunFence', 'retireRunFence'] as const).map((method) => {
+      const native = memory[method].bind(memory)
+      return vi.spyOn(memory, method).mockImplementation(async (fence) => {
+        if (pendingCommit) {
+          barrierEntered.resolve()
+          await pendingCommit
+        }
+        return native(fence)
+      })
+    })
+    const claimed = vi.spyOn(await import('./ownership'), 'claimCopilotThread')
+    const renew = vi.spyOn(workflows, 'renewRunOwnership')
+    const finished = vi.fn()
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setInterval', 'clearInterval'] })
+    const operation = handleCopilotWorkerOperation(
+      { ...scope, threadId, runId, jobId: runId },
+      'tool',
+      {
+        target: {
+          threadId,
+          runId,
+          ...nativeConversationIdentity(scope),
+          toolName: 'rename_workflow',
+          toolCallId: 'pending-admission',
+        },
+        stage: 'studio',
+        fence: worker.fence,
+      }
+    ).catch(finished)
+    try {
+      await checked.promise
+      const studio = await claimed.mock.results[0].value
+      const error = new Error('Studio lease renewal failed')
+      renew.mockRejectedValueOnce(error)
+      await vi.advanceTimersByTimeAsync(THREAD_LEASE_MS / 3)
+      expect(studio.signal.reason).toBe(error)
+      expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBeUndefined()
+      response.resolve()
+      await barrierEntered.promise
+      expect(finished).not.toHaveBeenCalled()
+      commit.resolve()
+      await pendingCommit
+      await operation
+      expect(finished).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ message: 'Admission response lost before commit' })
+      )
+      expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBeNull()
+      expect(m.route).not.toHaveBeenCalled()
+      expect((await command({ command: 'cancel', threadId, runId })).result).toEqual({
+        status: 'cancel_requested',
+        runId,
+      })
+      setModel({ text: 'Ready after pending commit' })
+      expect((await message({ threadId })).result).toMatchObject({
+        text: 'Ready after pending commit',
+      })
+    } finally {
+      response.resolve()
+      commit.resolve()
+      await operation
+      write.mockRestore()
+      barriers.forEach((spy) => spy.mockRestore())
+      claimed.mockRestore()
+      renew.mockRestore()
+      await worker.release()
+      vi.useRealTimers()
     }
   })
 

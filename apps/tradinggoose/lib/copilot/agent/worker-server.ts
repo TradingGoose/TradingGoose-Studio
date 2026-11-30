@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { RunFenceConflictError } from '@mastra/core/storage'
 import { z } from 'zod'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
@@ -354,22 +355,39 @@ async function ownStudioTool(
       )
     )
   const retireMarker = async () => {
-    try {
-      owner.signal.throwIfAborted()
-      await clearMarker()
-    } catch (error) {
-      if (!owner.signal.aborted && !(error instanceof RunFenceConflictError)) throw error
-      // Only the completed invocation can retire this exact marker after losing its lease.
-      await owner.handoff()
-      owner = await claimCopilotThread(
-        scope,
-        identity.threadId,
-        identity.runId,
-        identity.jobId,
-        generation,
-        generation
-      )
-      await clearMarker()
+    while (true) {
+      try {
+        // Wait for pending fenced commits before accepting a missing marker.
+        await (await getNativeMemoryStore()).raiseRunFence(owner.fence)
+        const job = await readCopilotJob(scope, identity.threadId)
+        if (
+          job?.id !== identity.jobId ||
+          job.runId !== identity.runId ||
+          job.studioGeneration !== generation
+        )
+          return
+        try {
+          owner.signal.throwIfAborted()
+          await clearMarker()
+        } catch (error) {
+          if (!owner.signal.aborted && !(error instanceof RunFenceConflictError)) throw error
+          // Only the completed invocation can retire this exact marker after losing its lease.
+          await owner.handoff()
+          owner = await claimCopilotThread(
+            scope,
+            identity.threadId,
+            identity.runId,
+            identity.jobId,
+            generation,
+            generation
+          )
+          await clearMarker()
+        }
+        return
+      } catch {
+        // A failed response cannot establish whether the exact marker write committed.
+        await delay(COPILOT_CANCELLATION_POLL_INTERVAL)
+      }
     }
   }
   let frame
@@ -380,10 +398,10 @@ async function ownStudioTool(
       if ((await readCopilotJob(scope, identity.threadId))?.status)
         throw new NativeTargetError('This Copilot job has already ended', 409)
       await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
+      marked = true
       await saveCopilotJob(scope, identity.threadId, identity.jobId, {
         studioGeneration: owner.fence.generation,
       })
-      marked = true
       await assertCopilotRunActive(identity.runId)
       signal.throwIfAborted()
       try {
