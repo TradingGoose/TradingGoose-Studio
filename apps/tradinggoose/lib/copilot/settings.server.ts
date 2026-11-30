@@ -9,7 +9,22 @@ import {
 import { isLanguageModel } from '@/lib/mastra/registry'
 import { getCopilotSettings } from '@/lib/system-settings/service'
 import { NativeTargetError } from './native/errors'
-import { type CopilotModelOption, getCopilotModelId } from './settings'
+import { type CopilotSettings, getCopilotModelId } from './settings'
+
+export function getAvailableCopilotModel(
+  row: CopilotSettings['models'][number],
+  providers: ReturnType<typeof getModelProviders>
+) {
+  if (
+    !Object.hasOwn(providers, row.provider) ||
+    !providers[row.provider].models.includes(row.model) ||
+    !isLanguageModel(row.provider, row.model, true)
+  )
+    return
+  const id = getCopilotModelId(row)
+  const reasoningOptions = getReasoningOptions(id)
+  if (reasoningOptions?.[0]?.values.length) return { id, label: id, reasoningOptions }
+}
 
 export async function validateCopilotModel(modelId?: string, reasoning?: Reasoning) {
   const settings = await getCopilotSettings()
@@ -19,15 +34,8 @@ export async function validateCopilotModel(modelId?: string, reasoning?: Reasoni
   }
   const selected = modelId ?? getCopilotModelId(first)
   const row = settings.models.find((candidate) => getCopilotModelId(candidate) === selected)
-  const options = getReasoningOptions(selected)
-  const available = getModelProviders()
-  if (
-    !row ||
-    !Object.hasOwn(available, row.provider) ||
-    !available[row.provider].models.includes(row.model) ||
-    !isLanguageModel(row.provider, row.model, true) ||
-    !options?.[0]?.values.length
-  ) {
+  const options = row && getAvailableCopilotModel(row, getModelProviders())?.reasoningOptions
+  if (!options) {
     throw new NativeTargetError('The selected Copilot model is no longer available', 422)
   }
   const error = reasoningSelectionError(selected, options, reasoning?.value)
@@ -47,26 +55,10 @@ export async function resolveCopilotModel(modelId?: string, reasoning?: Reasonin
   }
 }
 
-export async function getPublicCopilotModels(): Promise<{
-  models: CopilotModelOption[]
-}> {
+export async function getPublicCopilotModels() {
   const settings = await getCopilotSettings()
   const available = getModelProviders()
-  const models = settings.models
-    .filter(
-      (row) =>
-        Object.hasOwn(available, row.provider) &&
-        available[row.provider].models.includes(row.model) &&
-        isLanguageModel(row.provider, row.model, true)
-    )
-    .map((row) => {
-      const id = getCopilotModelId(row)
-      return {
-        id,
-        label: id,
-        reasoningOptions: getReasoningOptions(id),
-      }
-    })
-    .filter(({ reasoningOptions }) => reasoningOptions?.[0]?.values.length)
-  return { models }
+  return {
+    models: settings.models.flatMap((row) => getAvailableCopilotModel(row, available) ?? []),
+  }
 }

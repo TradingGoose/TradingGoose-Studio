@@ -114,23 +114,11 @@ describe('server Copilot settings', () => {
       },
     })
     expect(await getPublicCopilotModels()).toEqual({
-      models: [
-        {
-          id: 'deepseek/deepseek-v4-pro',
-          label: 'deepseek/deepseek-v4-pro',
-          reasoningOptions: getReasoningOptions('deepseek/deepseek-v4-pro'),
-        },
-        {
-          id: 'google/gemini-2.5-pro',
-          label: 'google/gemini-2.5-pro',
-          reasoningOptions: getReasoningOptions('google/gemini-2.5-pro'),
-        },
-        {
-          id: 'openai/gpt-5',
-          label: 'openai/gpt-5',
-          reasoningOptions: getReasoningOptions('openai/gpt-5'),
-        },
-      ],
+      models: ['deepseek/deepseek-v4-pro', 'google/gemini-2.5-pro', 'openai/gpt-5'].map((id) => ({
+        id,
+        label: id,
+        reasoningOptions: getReasoningOptions(id),
+      })),
     })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
   })
@@ -186,16 +174,11 @@ describe('server Copilot settings', () => {
 
   it('requires exact native membership even when catalog metadata exists', async () => {
     const available = getModelProviders()
-    vi.mocked(getModelProviders).mockReturnValueOnce({
-      ...available,
-      openai: { ...available.openai, models: [] },
-    })
+    const missingModel = { ...available, openai: { ...available.openai, models: [] } }
+    vi.mocked(getModelProviders).mockReturnValueOnce(missingModel)
     await expect(resolveCopilotModel('openai/gpt-5')).rejects.toMatchObject({ status: 422 })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
-    vi.mocked(getModelProviders).mockReturnValueOnce({
-      ...available,
-      openai: { ...available.openai, models: [] },
-    })
+    vi.mocked(getModelProviders).mockReturnValueOnce(missingModel)
     expect((await getPublicCopilotModels()).models.map(({ id }) => id)).toEqual([
       'deepseek/deepseek-v4-pro',
     ])
