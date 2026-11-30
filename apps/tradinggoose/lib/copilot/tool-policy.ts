@@ -1,27 +1,9 @@
-import { CopilotTool, isToolId, type ToolId } from './registry'
-
-const WORKSPACE_AGNOSTIC_SERVER_TOOL_IDS = [
-  CopilotTool.search_documentation,
-  CopilotTool.search_listing,
-  CopilotTool.get_available_widgets,
-  CopilotTool.get_widgets_metadata,
-] as const satisfies readonly ToolId[]
-
-type WorkspaceAgnosticServerToolId = (typeof WORKSPACE_AGNOSTIC_SERVER_TOOL_IDS)[number]
-
-const WORKSPACE_AGNOSTIC_SERVER_TOOL_ID_SET: ReadonlySet<ToolId> = new Set(
-  WORKSPACE_AGNOSTIC_SERVER_TOOL_IDS
-)
-
-export function isWorkspaceAgnosticServerTool(
-  toolName: string
-): toolName is WorkspaceAgnosticServerToolId {
-  return isToolId(toolName) && WORKSPACE_AGNOSTIC_SERVER_TOOL_ID_SET.has(toolName)
-}
+import type { ToolId } from './registry'
 
 type ToolPolicy = {
   execution: 'client' | 'server'
   gated: boolean
+  workspaceAgnostic?: boolean
   resultAuthority:
     | 'studio_result'
     | 'workflow_execution'
@@ -37,6 +19,7 @@ const serverTool: ToolPolicy = {
   resultAuthority: 'studio_result',
 }
 const serverGated: ToolPolicy = { ...serverTool, gated: true }
+const workspaceAgnostic: ToolPolicy = { ...serverTool, workspaceAgnostic: true }
 const browserLocal: ToolPolicy = {
   execution: 'client',
   gated: false,
@@ -57,8 +40,8 @@ const policies = {
   get_indicator_catalog: serverTool,
   get_indicator_metadata: serverTool,
   search_online: serverTool,
-  search_documentation: serverTool,
-  search_listing: serverTool,
+  search_documentation: workspaceAgnostic,
+  search_listing: workspaceAgnostic,
   read_environment_variables: serverTool,
   set_environment_variables: serverGated,
   read_credentials: serverTool,
@@ -102,8 +85,8 @@ const policies = {
   edit_layout: serverTool,
   rename_layout: serverTool,
   edit_widget: serverTool,
-  get_available_widgets: serverTool,
-  get_widgets_metadata: serverTool,
+  get_available_widgets: workspaceAgnostic,
+  get_widgets_metadata: workspaceAgnostic,
   list_gdrive_files: serverTool,
   read_gdrive_file: serverTool,
   read_oauth_credentials: serverTool,

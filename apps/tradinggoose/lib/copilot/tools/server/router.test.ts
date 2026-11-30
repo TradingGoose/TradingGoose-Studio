@@ -4,7 +4,7 @@ import {
   KNOWLEDGE_BASE_DOCUMENT_FORMAT,
   WORKFLOW_VARIABLE_DOCUMENT_FORMAT,
 } from '@/lib/copilot/document-formats'
-import { getCopilotToolPolicy, isWorkspaceAgnosticServerTool } from '@/lib/copilot/tool-policy'
+import { getCopilotToolPolicy } from '@/lib/copilot/tool-policy'
 import { getFailureAccounting } from '@/lib/mastra/errors'
 import { getInferenceFacts, withInferenceFacts } from '@/lib/mastra/result'
 import {
@@ -561,11 +561,16 @@ describe('copilot contract registry', () => {
 })
 
 describe('routeExecution', () => {
-  it('identifies workspace-agnostic server tools from arbitrary strings', () => {
-    expect(isWorkspaceAgnosticServerTool('search_listing')).toBe(true)
-    expect(isWorkspaceAgnosticServerTool('search_documentation')).toBe(true)
-    expect(isWorkspaceAgnosticServerTool('list_watchlist')).toBe(false)
-    expect(isWorkspaceAgnosticServerTool('not_a_tool')).toBe(false)
+  it('keeps workspace-agnostic tools explicit and refuses unknown tools', async () => {
+    expect(
+      ToolIds.options.filter((name) => getCopilotToolPolicy(name).workspaceAgnostic).sort()
+    ).toEqual([
+      'get_available_widgets',
+      'get_widgets_metadata',
+      'search_documentation',
+      'search_listing',
+    ])
+    await expect(routeExecution('not_a_tool', {})).rejects.toThrow('Unknown server tool')
   })
 
   it('stops aborted server tool execution before invoking the tool', async () => {

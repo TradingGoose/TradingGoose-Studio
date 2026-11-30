@@ -1,5 +1,5 @@
 import { isToolId, ToolArgSchemas, type ToolId, ToolResultSchemas } from '@/lib/copilot/registry'
-import { isWorkspaceAgnosticServerTool } from '@/lib/copilot/tool-policy'
+import { getCopilotToolPolicy } from '@/lib/copilot/tool-policy'
 import {
   type BaseServerTool,
   type ServerToolExecutionContext,
@@ -181,17 +181,12 @@ export async function routeExecution(
 ): Promise<any> {
   throwIfServerToolAborted(context)
 
-  if (!isToolId(toolName)) {
-    throw new Error(`Unknown server tool: ${toolName}`)
-  }
-
-  const loadTool = serverToolLoaders[toolName]
-  if (!loadTool) {
+  if (!isToolId(toolName) || !serverToolLoaders[toolName]) {
     throw new Error(`Unknown server tool: ${toolName}`)
   }
 
   const args = ToolArgSchemas[toolName].parse(payload ?? {})
-  const executionContext = isWorkspaceAgnosticServerTool(toolName)
+  const executionContext = getCopilotToolPolicy(toolName).workspaceAgnostic
     ? context && {
         userId: context.userId,
         workspaceId: context.workspaceId,
@@ -204,7 +199,7 @@ export async function routeExecution(
         'workspaceId' in args ? { workspaceId: args.workspaceId } : undefined
       )
   throwIfServerToolAborted(executionContext)
-  const tool = await loadTool()
+  const tool = await serverToolLoaders[toolName]()
   throwIfServerToolAborted(executionContext)
   logger.debug('Routing to tool', { toolName })
   const result = await tool.execute(args, executionContext)

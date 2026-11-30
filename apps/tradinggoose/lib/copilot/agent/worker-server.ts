@@ -16,7 +16,7 @@ import {
 import { isToolId, ToolArgSchemas, ToolResultSchemas } from '@/lib/copilot/registry'
 import { buildCopilotServerToolErrorResponse } from '@/lib/copilot/server-tool-errors'
 import { resolveCopilotModel } from '@/lib/copilot/settings.server'
-import { getCopilotToolPolicy, isWorkspaceAgnosticServerTool } from '@/lib/copilot/tool-policy'
+import { getCopilotToolPolicy } from '@/lib/copilot/tool-policy'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createModelUsageAccounting } from '@/lib/mastra/request'
 import { getNativeMemoryStore } from '@/lib/mastra/runtime'
@@ -179,7 +179,8 @@ export async function executeCopilotWorkerTool(
   signal?.throwIfAborted()
   await authorizeNativeConversationScope(run.scope.actorUserId, run.scope.workspaceId)
   await assertCopilotRunActive(run.runId)
-  const context = isWorkspaceAgnosticServerTool(name)
+  const policy = getCopilotToolPolicy(name)
+  const context = policy.workspaceAgnostic
     ? { workspaceId: run.scope.workspaceId ?? undefined }
     : pending.context
   const businessContext = {
@@ -192,7 +193,7 @@ export async function executeCopilotWorkerTool(
     await authorizeNativeBusinessResult(run.scope, pending, undefined, businessContext)
   let result: unknown
   if (decision?.action === 'result') result = decision.result
-  else if (pending.preview || getCopilotToolPolicy(name).execution === 'server') {
+  else if (pending.preview || policy.execution === 'server') {
     const { routeExecution } = await import('@/lib/copilot/tools/server/router')
     if (pending.preview) {
       const baseStateHash = pending.reviewBaseStateHash
