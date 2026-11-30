@@ -70,13 +70,6 @@ beforeEach(() => {
   transaction.mockReset().mockImplementation((write) => write(tx))
 })
 
-it('exposes a remote-owner database read failure to the authorized caller', async () => {
-  remoteRows.mockRejectedValueOnce(new Error('Document owner SELECT failed'))
-  await expect(recoverInterruptedDocumentsOnRead('database-read')).rejects.toThrow(
-    'Document owner SELECT failed'
-  )
-})
-
 it('returns saved state when optional Redis read coordination fails', async () => {
   locked.mockRejectedValueOnce(new Error('Redis unavailable'))
   await expect(recoverInterruptedDocumentsOnRead('redis-failure')).resolves.toBe(0)
@@ -197,20 +190,17 @@ it.each(['vectors', 'retirement'])(
   }
 )
 
-it('keeps failed read checks on a shared cooldown and retries after expiry', async () => {
+it('exposes the failed document owner read, shares its cooldown and retries after expiry', async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   let expiresAt = 0
   cached.mockImplementation(async () => (Date.now() < expiresAt ? true : null))
   cache.mockImplementation(async (_key, _value, seconds) => {
     expiresAt = Date.now() + seconds * 1000
   })
-  remoteRows
-    .mockRejectedValueOnce(new Error('queue read failed'))
-    .mockResolvedValueOnce([{ id: 'retry' }])
+  const error = new Error('Document owner SELECT failed')
+  remoteRows.mockRejectedValueOnce(error).mockResolvedValueOnce([{ id: 'retry' }])
   try {
-    await expect(recoverInterruptedDocumentsOnRead('failed-read')).rejects.toThrow(
-      'queue read failed'
-    )
+    await expect(recoverInterruptedDocumentsOnRead('failed-read')).rejects.toBe(error)
     await expect(recoverInterruptedDocumentsOnRead('failed-read', 'doc')).resolves.toBe(0)
     expect(remoteRows).toHaveBeenCalledOnce()
     vi.setSystemTime(Date.now() + 30_001)
