@@ -86,7 +86,6 @@ Evaluate the consistency and provide your score and reasoning.`
       contextChunks: ragContext.length,
     })
 
-    await assertListedModel(model)
     const signal = AbortSignal.any([
       AbortSignal.timeout(120000),
       ...(externalSignal ? [externalSignal] : []),
@@ -196,6 +195,7 @@ export async function validateHallucination(
       }
     }
 
+    await assertListedModel(model)
     const headers = new Headers({ 'Content-Type': 'application/json' })
     for (const name of ['authorization', 'cookie', 'x-api-key']) {
       const value = authHeaders.get(name)
