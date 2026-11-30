@@ -894,12 +894,22 @@ async function hasWorkflowSettlementReceipt(
     ['BUILT_IN_ERROR', 'STRING_ERROR', 'CUSTOM_ERROR'].includes(result.error?.type)
   )
     return true
+  if (result.error?.type !== 'INTERNAL_ERROR') return false
+  if (result.error.code === 'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE') {
+    const exit =
+      typeof result.error.message === 'string'
+        ? /^Process exited with code (-?\d+) after signal (null|SIG[A-Z]+)\.$/.exec(
+            result.error.message
+          )
+        : null
+    // Trigger also formats an unobserved IPC disconnect as code -1 with signal null.
+    return exit !== null && (Number(exit[1]) >= 0 || exit[2] !== 'null')
+  }
   // These raw worker errors are emitted after the task process exits. A stall can also report OOM.
   return (
-    result.error?.type === 'INTERNAL_ERROR' &&
-    (result.error.code === 'TASK_PROCESS_SIGTERM' ||
-      result.error.code === 'TASK_PROCESS_MAYBE_OOM_KILLED' ||
-      result.error.code === 'GRACEFUL_EXIT_TIMEOUT')
+    result.error.code === 'TASK_PROCESS_SIGTERM' ||
+    result.error.code === 'TASK_PROCESS_MAYBE_OOM_KILLED' ||
+    result.error.code === 'GRACEFUL_EXIT_TIMEOUT'
   )
 }
 

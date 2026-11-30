@@ -1024,16 +1024,25 @@ describe('processing-row reconciliation', () => {
     status: 'COMPLETED',
     output: { success: true, pendingExecutionId: 'pending-1' },
   }
-  const exitResult = (code = 'TASK_PROCESS_SIGTERM') => ({
+  const exitResult = (code = 'TASK_PROCESS_SIGTERM', message?: string) => ({
     ...workloadIdentity,
     ok: false,
-    error: { type: 'INTERNAL_ERROR', code },
+    error: { type: 'INTERNAL_ERROR', code, message },
   })
   const failedWorkload = {
     ...workloadIdentity,
     ok: false,
     error: { type: 'BUILT_IN_ERROR', name: 'Error', message: 'Workflow block failed' },
   }
+
+  const nonzeroExit = exitResult(
+    'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+    'Process exited with code 1 after signal null.'
+  )
+  const abortedExit = exitResult(
+    'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+    'Process exited with code -1 after signal SIGABRT.'
+  )
 
   function mockWorkloadResult(result: object | null = exitResult()) {
     const read = vi.fn(async (url: URL) => {
@@ -1125,6 +1134,26 @@ describe('processing-row reconciliation', () => {
       exitResult('TASK_PROCESS_MAYBE_OOM_KILLED'),
       true,
     ],
+    ['process exited with status 1', 'CRASHED', nonzeroExit, true],
+    ['process aborted with SIGABRT', 'CRASHED', abortedExit, true],
+    [
+      'disconnected without an observed exit',
+      'CRASHED',
+      exitResult(
+        'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+        'Process exited with code -1 after signal null.'
+      ),
+      false,
+    ],
+    [
+      'unknown process status and signal',
+      'CRASHED',
+      exitResult(
+        'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+        'Process exited with code -1 after signal undefined.'
+      ),
+      false,
+    ],
     ['heartbeat classified as OOM', 'CRASHED', exitResult('TASK_PROCESS_OOM_KILLED'), false],
     [
       'disconnected process channel',
@@ -1200,12 +1229,14 @@ describe('processing-row reconciliation', () => {
   })
 
   const stages = [
-    ['before supervisor startup', undefined],
-    ['before child startup', cancelledChild],
-    ['after forced child termination', exitedChild],
-    ['after the child reported an error', { ...exitedChild, status: 'FAILED' }],
+    ['before supervisor startup', undefined, undefined],
+    ['before child startup', cancelledChild, undefined],
+    ['after forced child termination', exitedChild, undefined],
+    ['after the child reported an error', { ...exitedChild, status: 'FAILED' }, undefined],
+    ['after process exit status 1', { ...exitedChild, status: 'CRASHED' }, nonzeroExit],
+    ['after process SIGABRT', { ...exitedChild, status: 'CRASHED' }, abortedExit],
   ] as const
-  it.each(stages)('releases a stopped slot %s', async (_stage, child) => {
+  it.each(stages)('releases a stopped slot %s', async (_stage, child, receipt) => {
     const stopped = createPendingRow({
       id: 'stopped',
       status: 'processing',
@@ -1233,7 +1264,7 @@ describe('processing-row reconciliation', () => {
       let workerAlive = true
       if (child.startedAt) {
         selectLimitMock.mockImplementation(async () => active)
-        mockWorkloadResult(child.status === 'FAILED' ? failedWorkload : exitResult())
+        mockWorkloadResult(receipt ?? (child.status === 'FAILED' ? failedWorkload : exitResult()))
         txExecuteMock.mockImplementation(async (query) => {
           if (query.strings.join('').includes('pg_try_advisory_xact_lock')) {
             expect(
