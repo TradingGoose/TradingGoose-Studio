@@ -187,17 +187,9 @@ vi.mock('@/lib/execution/execution-concurrency-limit', () => ({
   resolveServerExecutionBillingTierForScope: resolveServerExecutionBillingTierForScopeMock,
 }))
 
-vi.mock('@/lib/trigger/settings', () => ({
+vi.mock('@/lib/trigger/settings', async (original) => ({
+  ...(await original<typeof import('@/lib/trigger/settings')>()),
   getTriggerExecutionState: getTriggerExecutionStateMock,
-  TriggerExecutionUnavailableError: class TriggerExecutionUnavailableError extends Error {
-    statusCode = 503
-    code = 'TRIGGER_EXECUTION_DISABLED'
-
-    constructor(message = 'Trigger.dev execution is disabled or not configured.') {
-      super(message)
-      this.name = 'TriggerExecutionUnavailableError'
-    }
-  },
 }))
 
 vi.mock('@/lib/execution/background-execution', async (importOriginal) => ({
@@ -304,6 +296,21 @@ function mockClaimableRow(row: ReturnType<typeof createPendingRow>) {
       processingStartedAt: new Date(),
     },
   ])
+}
+
+function mockRejectedDocumentAndSuccessor() {
+  const rejected = createPendingRow({
+    id: 'doc',
+    executionType: 'document',
+    source: 'document_processing',
+  })
+  const next = createPendingRow({ id: 'next' })
+  const error = new ApiError(422, undefined, 'Invalid job', undefined)
+  triggerMock.mockRejectedValueOnce(error)
+  finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+  mockClaimableRow(rejected)
+  mockClaimableRow(next)
+  return error
 }
 
 beforeEach(() => {
@@ -745,17 +752,7 @@ describe('wakePendingExecution', () => {
   })
 
   it('continues the bounded wake after permanent document rejection before reporting the error', async () => {
-    const rejected = createPendingRow({
-      id: 'doc',
-      executionType: 'document',
-      source: 'document_processing',
-    })
-    const next = createPendingRow({ id: 'next' })
-    const error = new ApiError(422, undefined, 'Invalid job', undefined)
-    triggerMock.mockRejectedValueOnce(error)
-    finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
-    mockClaimableRow(rejected)
-    mockClaimableRow(next)
+    const error = mockRejectedDocumentAndSuccessor()
     await expect(wakePendingExecution(userBillingScope)).rejects.toBe(error)
     expect(triggerMock.mock.calls.map((call) => call[1].pendingExecutionId)).toEqual([
       'doc',
@@ -1860,18 +1857,8 @@ describe('enqueuePendingExecution', () => {
 
   it('reports a permanent document admission rejection after waking its successor', async () => {
     getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
-    const rejected = createPendingRow({
-      id: 'doc',
-      executionType: 'document',
-      source: 'document_processing',
-    })
-    const next = createPendingRow({ id: 'next' })
-    const error = new ApiError(422, undefined, 'Invalid job', undefined)
-    triggerMock.mockRejectedValueOnce(error)
-    finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
     txSelectLimitMock.mockResolvedValueOnce([])
-    mockClaimableRow(rejected)
-    mockClaimableRow(next)
+    const error = mockRejectedDocumentAndSuccessor()
     await expect(
       enqueuePendingExecution({
         pendingExecutionId: 'doc',
