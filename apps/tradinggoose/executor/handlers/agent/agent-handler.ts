@@ -88,6 +88,7 @@ export class AgentBlockHandler implements BlockHandler {
     const { signal } = abortController
     const { tools, files } = createAgentToolSet(formattedTools, block, context, abortController)
     const policy = createForcedToolPolicy(formattedTools)
+    const maxSteps = Math.max(MASTRA_DEFAULT_MAX_STEPS, policy.forcedCount + 1)
     const runId = crypto.randomUUID()
     if (
       !context.workspaceId ||
@@ -137,6 +138,7 @@ export class AgentBlockHandler implements BlockHandler {
     })
     const options: AgentExecutionOptions = {
       ...work.options,
+      maxSteps,
       memory: {
         resource: history.resourceId,
         thread: {
@@ -155,8 +157,7 @@ export class AgentBlockHandler implements BlockHandler {
       },
       prepareStep: async (step) => {
         await cancellation.check()
-        if (step.stepNumber === MASTRA_DEFAULT_MAX_STEPS - 1)
-          return { tools: {}, toolChoice: 'none' }
+        if (step.stepNumber === maxSteps - 1) return { tools: {}, toolChoice: 'none' }
         return policy.prepareStep(step)
       },
     }
@@ -531,6 +532,7 @@ export function createForcedToolPolicy(tools: AgentToolConfig[]) {
     return count
   }
   return {
+    forcedCount: forcedIds.length,
     prepareStep({ steps, tools }: { steps: any[]; tools?: Record<string, unknown> }) {
       const names = Object.keys(tools ?? {})
       const pending = forcedIds[completedCount(steps)]

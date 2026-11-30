@@ -1253,58 +1253,108 @@ describe('native forced sequence failures and completion accounting', () => {
       }
     }
   )
-  it.each([false, true])(
-    'reserves the final native step for an answer when the model keeps calling tools (stream=%s)',
-    async (stream) => {
-      const steps = 5
-      const toolCall = () => ({
+  it.each([
+    { name: 'Auto text', stream: false, forcedCount: 0, structured: false },
+    { name: 'streamed Auto text', stream: true, forcedCount: 0, structured: false },
+    { name: 'four forced tools', stream: false, forcedCount: 4, structured: false },
+    {
+      name: 'five forced tools and streamed text',
+      stream: true,
+      forcedCount: 5,
+      structured: false,
+    },
+    {
+      name: 'six forced tools and structured output',
+      stream: false,
+      forcedCount: 6,
+      structured: true,
+    },
+  ])(
+    'reserves the final native step for an answer after $name',
+    async ({ stream, forcedCount, structured }) => {
+      const steps = Math.max(5, forcedCount + 1)
+      const answer = structured ? '{"answer":42}' : 'Final answer from available results'
+      const toolCall = (toolName: string) => ({
         type: 'tool-call' as const,
         toolCallId: crypto.randomUUID(),
-        toolName: 'custom_lookup',
-        input: '{"query":"keep searching"}',
+        toolName,
+        input: forcedCount ? '{}' : '{"query":"keep searching"}',
       })
       state.model = new MastraLanguageModelV2Mock({
         doGenerate: async (options) => {
           const final = options.toolChoice?.type === 'none'
           return {
             content: final
-              ? [{ type: 'text', text: 'Final answer from available results' }]
-              : [{ type: 'text', text: 'Still searching' }, toolCall()],
+              ? [{ type: 'text', text: answer }]
+              : [
+                  { type: 'text', text: 'Still searching' },
+                  toolCall(
+                    options.toolChoice?.type === 'tool'
+                      ? options.toolChoice.toolName
+                      : 'custom_lookup'
+                  ),
+                ],
             finishReason: final ? 'stop' : 'tool-calls',
             usage,
             warnings: [],
           }
         },
       })
-      const result = await new AgentBlockHandler().execute(
-        block,
-        {
-          model: 'openai/gpt-4.1',
-          systemPrompt: 'Respect the original policy',
-          userPrompt: 'Search until done',
-          tools: [{ ...customTool, usageControl: 'auto' }],
-        },
-        context({ stream })
-      )
-      let output: any
+      const result = await new AgentBlockHandler()
+        .execute(
+          block,
+          {
+            model: 'openai/gpt-4.1',
+            systemPrompt: 'Respect the original policy',
+            userPrompt: 'Search until done',
+            tools: forcedCount
+              ? Array.from({ length: forcedCount }, (_, index) => ({
+                  ...customTool,
+                  params: { query: `required-${index}` },
+                }))
+              : [{ ...customTool, usageControl: 'auto' }],
+            responseFormat: structured
+              ? {
+                  schema: {
+                    type: 'object',
+                    properties: { answer: { type: 'number' } },
+                    required: ['answer'],
+                    additionalProperties: false,
+                  },
+                }
+              : undefined,
+          },
+          context({ stream })
+        )
+        .catch((error) => error)
+      let output: any = result
+      let text: unknown
       if (stream) {
         const streamed = result as StreamingExecution
-        expect(await new Response(streamed.stream).text()).toBe(
-          'Final answer from available results'
-        )
+        text = await new Response(streamed.stream).text().catch((error) => error)
         output = streamed.execution.output
-      } else output = result
+      }
+      if (forcedCount)
+        expect(vi.mocked(executeTool).mock.calls.map(([, params]) => params.query)).toEqual(
+          Array.from({ length: forcedCount }, (_, index) => `required-${index}`)
+        )
+      expect(executeTool).toHaveBeenCalledTimes(steps - 1)
+      if (stream) expect(text).toBe(answer)
       expect(output).toMatchObject({
-        content: 'Final answer from available results',
+        ...(structured ? { answer: 42 } : { content: answer }),
         tokens: { prompt: steps * 2, completion: steps * 3, total: steps * 5 },
       })
       const calls = state.model.doGenerateCalls
       expect(calls).toHaveLength(steps)
-      expect(executeTool).toHaveBeenCalledTimes(steps - 1)
       expect(calls.at(-1)).toMatchObject({ toolChoice: { type: 'none' }, tools: undefined })
       expect(JSON.stringify(calls.at(-1).prompt)).toContain('Respect the original policy')
       for (const call of calls.slice(0, -1)) {
-        expect(call.tools).toContainEqual(expect.objectContaining({ name: 'custom_lookup' }))
+        expect(call.toolChoice?.type).toBe(forcedCount ? 'tool' : 'auto')
+        expect(call.tools).toContainEqual(
+          expect.objectContaining({
+            name: forcedCount ? call.toolChoice.toolName : 'custom_lookup',
+          })
+        )
       }
     }
   )
