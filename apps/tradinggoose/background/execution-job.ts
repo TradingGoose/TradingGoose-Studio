@@ -19,7 +19,6 @@ export function createBackgroundExecutionTask(
   return task({
     id: backgroundTaskIds[executionType],
     ...options,
-    retry: { maxAttempts: 1 },
     run: async (
       payload: Pick<
         PendingExecutionTaskPayload,

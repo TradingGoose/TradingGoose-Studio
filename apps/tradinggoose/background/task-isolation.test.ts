@@ -11,7 +11,6 @@ vi.mock('@trigger.dev/sdk', () => ({
   timeout: { None: 2_147_483_647 },
   defineConfig: (config: unknown) => config,
 }))
-vi.mock('@/lib/env', () => ({ env: {} }))
 vi.mock('@/lib/execution/pending-execution', () => ({
   withPendingWorkflowExecution: (_id: string, execute: () => Promise<unknown>) => execute(),
 }))
@@ -75,7 +74,9 @@ it('indexes the configured registration directory without loading any execution 
   vi.resetModules()
   m.registered.mockClear()
   m.businessImports.mockClear()
-  expect((await import('../trigger.config')).default.dirs).toEqual(['./background/tasks'])
+  const config = (await import('../trigger.config')).default
+  expect(config.dirs).toEqual(['./background/tasks'])
+  expect(config.retries?.default?.maxAttempts).toBe(1)
   for (const load of Object.values(entries)) await load()
   expect(m.registered.mock.calls.map(([id]) => id).sort()).toEqual(taskIds)
   expect(m.businessImports).not.toHaveBeenCalled()

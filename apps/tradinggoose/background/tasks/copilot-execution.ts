@@ -6,7 +6,6 @@ import type {
 
 export const copilotExecutionTask = task({
   id: 'copilot-execution' satisfies typeof backgroundTaskIds.copilot,
-  retry: { maxAttempts: 1 },
   run: async (
     payload: Extract<BackgroundExecutionTaskPayload, { executionType: 'copilot' }>,
     { signal }

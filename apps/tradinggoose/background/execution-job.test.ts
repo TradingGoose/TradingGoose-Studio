@@ -166,7 +166,6 @@ describe('background execution job', () => {
       'Copilot execution was cancelled'
     )
     expect(task).not.toHaveProperty('maxDuration')
-    expect(task.retry).toEqual({ maxAttempts: 1 })
   })
 
   it('propagates direct document failures to the local caller', async () => {
