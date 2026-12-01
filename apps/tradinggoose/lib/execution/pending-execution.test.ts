@@ -418,6 +418,7 @@ describe('dispatchNextPendingExecution', () => {
     expect(triggerMock).toHaveBeenCalledOnce()
     const triggerKey = idempotencyCreateMock.mock.calls[0]?.[0]
     expect(runsListMock).toHaveBeenCalledWith({
+      from: row.createdAt,
       tag: triggerKey,
       taskIdentifier: 'pending-execution',
       limit: 1,
@@ -1532,6 +1533,7 @@ describe('processing-row reconciliation', () => {
     })
 
     expect(runsListMock).toHaveBeenCalledWith({
+      from: cancelled.createdAt,
       tag: expect.stringMatching(/^pending-execution:[a-f0-9]{64}$/),
       taskIdentifier: 'pending-execution',
       limit: 1,
@@ -3189,6 +3191,7 @@ describe('terminal Trigger document recovery', () => {
     getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
     await recoverTriggerDocumentOwner(row, terminal.id)
     expect(runsListMock).toHaveBeenCalledWith({
+      from: row.createdAt,
       tag,
       taskIdentifier: 'pending-execution',
       limit: 2,
@@ -3251,14 +3254,24 @@ describe('terminal Trigger document recovery', () => {
   })
 
   it.each(['original', 'foreign scope', 'different supervisor'])(
-    'binds early settlement to its saved document and run (%s)',
+    'binds settlement to its saved document and eight-day-old supervisor (%s)',
     async (caseName) => {
-      selectLimitMock.mockResolvedValueOnce([
-        { ...row, billingScopeId: caseName === 'foreign scope' ? 'other' : row.billingScopeId },
-      ])
-      runsListMock.mockResolvedValue({
-        data: [{ ...terminal, id: caseName === 'different supervisor' ? 'another' : terminal.id }],
-      })
+      const day = 24 * 60 * 60 * 1000
+      const now = Date.now()
+      const saved = {
+        ...row,
+        createdAt: new Date(now - 9 * day),
+        billingScopeId: caseName === 'foreign scope' ? 'other' : row.billingScopeId,
+      }
+      const run = {
+        ...terminal,
+        createdAt: new Date(now - 8 * day),
+        id: caseName === 'different supervisor' ? 'another' : terminal.id,
+      }
+      selectLimitMock.mockResolvedValueOnce([saved])
+      runsListMock.mockImplementation(({ from = new Date(now - 7 * day) }) => ({
+        data: run.createdAt >= from ? [run] : [],
+      }))
       finalizePendingExecutionFailureMock.mockResolvedValue('retired')
       getTriggerExecutionStateMock.mockResolvedValue(directExecutionState)
       const { executePendingExecution } = await vi.importActual<
@@ -3267,7 +3280,7 @@ describe('terminal Trigger document recovery', () => {
       if (caseName === 'original') {
         await expect(executePendingExecution(retry)).resolves.toMatchObject({ success: true })
         expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
-          row,
+          saved,
           expect.stringContaining('cancelled'),
           terminal.durationMs
         )

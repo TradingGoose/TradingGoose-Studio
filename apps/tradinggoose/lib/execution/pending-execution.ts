@@ -921,6 +921,7 @@ function drainedRunDuration(row: PendingExecutionClaim, runId: string) {
 
 function lookupPendingExecutionSupervisor(row: PendingExecutionClaim) {
   return runs.list({
+    from: row.createdAt,
     tag: getPendingExecutionTriggerKey(row.id),
     taskIdentifier: PENDING_EXECUTION_TASK_ID,
     limit: row.executionType === 'document' ? 2 : 1,
