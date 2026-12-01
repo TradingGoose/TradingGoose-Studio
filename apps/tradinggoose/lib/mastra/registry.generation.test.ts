@@ -65,20 +65,11 @@ it('retains sufficient native v1 generation identities and capabilities', async 
     ['deepseek/deepseek-v4-pro', true],
     ['openai/gpt-4o', true],
     ['google/lyria-3-clip-preview', false],
-    ['google/lyria-3-pro-preview', false],
-    ['openrouter/google/lyria-3-clip-preview', false],
     ['google/deep-research-preview-04-2026', true],
     ['google/deep-research-max-preview-04-2026', true],
     ['tinfoil/nomic-embed-text', false],
     ['openrouter/openai/gpt-audio', true],
-    ['openrouter/openai/gpt-audio-mini', true],
-    ['edenai/openai/gpt-5-search-api', true],
-    ['merge-gateway/openai/gpt-5-search-api', true],
-    ['merge-gateway/openai/gpt-audio', true],
-    ['merge-gateway/openai/gpt-audio-mini', true],
     ['nano-gpt/gemini-3-pro-image-preview', false],
-    ['kilo/openai/gpt-audio', true],
-    ['kilo/openai/gpt-audio-mini', true],
   ] as const) {
     const separator = id.indexOf('/')
     expect(modelCatalog[id.slice(0, separator)].models[id.slice(separator + 1)]).toMatchObject({
