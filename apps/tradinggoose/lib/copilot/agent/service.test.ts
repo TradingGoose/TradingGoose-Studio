@@ -257,6 +257,13 @@ vi.mock('drizzle-orm', async (original) => ({
 }))
 
 const scope: Scope = { actorUserId: 'actor', workspaceId: 'workspace' }
+const renamedWorkflow = {
+  success: true,
+  entityKind: 'workflow',
+  entityId: 'workflow',
+  entityName: 'Changed',
+  workspaceId: scope.workspaceId,
+}
 const workflowCall = {
   tool: 'run_workflow',
   args: { entityId: 'workflow', triggerBlockId: 'trigger' },
@@ -1287,13 +1294,7 @@ describe('Copilot background execution and native history', () => {
         await new Promise((resolve) => setTimeout(resolve, THREAD_LEASE_MS + 1000))
         toolSignal!.throwIfAborted()
         mutated = true
-        return {
-          success: true,
-          entityKind: 'workflow',
-          entityId: 'workflow',
-          entityName: 'Changed',
-          workspaceId: scope.workspaceId,
-        }
+        return renamedWorkflow
       })
       let settled = false
       let failure: unknown
@@ -1559,13 +1560,7 @@ describe('Copilot background execution and native history', () => {
       m.route.mockImplementationOnce(async () => {
         entered.resolve()
         await effect.promise
-        return {
-          success: true,
-          entityKind: 'workflow',
-          entityId: 'workflow',
-          entityName: 'Changed',
-          workspaceId: scope.workspaceId,
-        }
+        return renamedWorkflow
       })
       const memory = (await m.storage.getStore('memory'))!
       const update = memory.updateThread.bind(memory)
@@ -1743,13 +1738,7 @@ describe('Copilot background execution and native history', () => {
       entered.resolve()
       try {
         await effect.promise
-        return {
-          success: true,
-          entityKind: 'workflow',
-          entityId: 'workflow',
-          entityName: 'Changed',
-          workspaceId: scope.workspaceId,
-        }
+        return renamedWorkflow
       } finally {
         cleaning.resolve()
         await cleanup.promise
@@ -3986,13 +3975,7 @@ describe('Copilot background execution and native history', () => {
       m.route.mockImplementationOnce(async () => {
         entered.resolve()
         await finish.promise
-        return {
-          success: true,
-          entityKind: 'workflow',
-          entityId: 'workflow',
-          entityName: 'Changed',
-          workspaceId: scope.workspaceId,
-        }
+        return renamedWorkflow
       })
       const nativeFetch = globalThis.fetch
       const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -4079,13 +4062,7 @@ describe('Copilot background execution and native history', () => {
         entered.resolve()
         await effect.promise
         settled = true
-        return {
-          success: true,
-          entityKind: 'workflow',
-          entityId: 'workflow',
-          entityName: 'Changed',
-          workspaceId: scope.workspaceId,
-        }
+        return renamedWorkflow
       })
       let acknowledged = false
       const stoppingAbort = vi.spyOn(m.pubsub, 'publish')
@@ -4257,13 +4234,7 @@ describe('Copilot background execution and native history', () => {
     m.route.mockImplementationOnce(async () => {
       executing.resolve()
       await effect.promise
-      return {
-        success: true,
-        entityKind: 'workflow',
-        entityId: 'workflow',
-        entityName: 'Changed',
-        workspaceId: scope.workspaceId,
-      }
+      return renamedWorkflow
     })
     const statuses: string[] = []
     const attempts = [0, 1].map(() =>

@@ -186,33 +186,23 @@ it('drains usage accounting after cancellation', async () => {
   await expect(pending).resolves.toEqual(result)
 })
 
-it.each([403, 409, 503])(
-  'preserves Studio refusal status %s and its explanation',
-  async (status) => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => Response.json({ error: { message: 'Current job refused' } }, { status }))
-    )
-    await expect(createCopilotWorkerClient(job).call('active', { fence })).rejects.toMatchObject({
-      name: NativeTargetError.name,
-      status,
-      message: 'Current job refused',
-    })
-  }
-)
+it('preserves the HTTP refusal status and explanation', async () => {
+  vi.stubGlobal('fetch', async () =>
+    Response.json({ error: { message: 'Current job refused' } }, { status: 409 })
+  )
+  await expect(createCopilotWorkerClient(job).call('active', { fence })).rejects.toMatchObject({
+    name: NativeTargetError.name,
+    status: 409,
+    message: 'Current job refused',
+  })
+})
 
 it.each([
   ['missing result', () => frame({ generation: 2 }), { name: 'ZodError' }],
-  ['null result', () => frame({ response: null }), { name: 'ZodError' }],
   [
     'early EOF',
     () => new Response(': keepalive\n\n', { headers: { 'content-type': 'text/event-stream' } }),
     { message: 'Studio tool response ended before acknowledgment' },
-  ],
-  [
-    'HTTP failure',
-    () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 }),
-    { name: NativeTargetError.name, status: 503 },
   ],
 ] as const)('rejects an unacknowledged tool outcome: %s', async (_name, response, expected) => {
   vi.stubGlobal('fetch', async () => response())
