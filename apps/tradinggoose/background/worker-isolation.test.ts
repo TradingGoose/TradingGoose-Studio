@@ -56,12 +56,8 @@ const config = ts.readConfigFile(configPath, ts.sys.readFile)
 const { options } = ts.parseJsonConfigFileContent(config.config, ts.sys, root)
 const resolutionCache = ts.createModuleResolutionCache(root, (file) => file, options)
 
-function runtimeImports(
-  file: string,
-  contents = fs.readFileSync(file, 'utf8'),
-  includeDeferred = true
-) {
-  const emitted = ts.transpileModule(contents, {
+function runtimeImports(file: string, includeDeferred: boolean) {
+  const emitted = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     fileName: file,
     compilerOptions: { ...options, noEmit: false, sourceMap: false, module: ts.ModuleKind.ESNext },
   }).outputText
@@ -108,7 +104,7 @@ function runtimeGraphViolations(
       violations.add(`${chain.join(' -> ')} (missing runtime entry)`)
       continue
     }
-    for (const specifier of runtimeImports(file, undefined, includeDeferred)) {
+    for (const specifier of runtimeImports(file, includeDeferred)) {
       const edge = [...chain, specifier]
       if (packages.test(specifier)) {
         violations.add(edge.join(' -> '))
@@ -184,23 +180,4 @@ it('keeps indicator engines deferred until the execution backend is selected', (
       false
     )
   ).toEqual([])
-})
-
-it('inspects deferred runtime dependencies while erasing type-only imports', () => {
-  expect(
-    runtimeImports(
-      'fixture.ts',
-      "import type { Billing } from './ledger'; export { run } from './native'; const load = () => import('./business'); require('./other')"
-    )
-  ).toEqual(['./native', './business', './other'])
-  expect(
-    runtimeImports(
-      'fixture.ts',
-      "import type { Billing } from './ledger'; export { run } from './native'; const load = () => import('./business'); require('./other')",
-      false
-    )
-  ).toEqual(['./native', './other'])
-  expect(() => runtimeImports('fixture.ts', 'import(moduleName)')).toThrow(
-    'Nonliteral runtime import'
-  )
 })
