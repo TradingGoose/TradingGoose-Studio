@@ -12,6 +12,7 @@ const triggerProjectId = process.env.TRIGGER_PROJECT_ID
 export default defineConfig({
   project: triggerProjectId!,
   runtime: 'node-24',
+  machine: 'small-2x',
   logLevel: 'log',
   maxDuration: 600,
   retries: {

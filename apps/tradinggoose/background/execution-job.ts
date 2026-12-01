@@ -1,4 +1,4 @@
-import { task } from '@trigger.dev/sdk'
+import { type TaskOptions, task } from '@trigger.dev/sdk'
 import { backgroundTaskIds } from '@/lib/execution/background-execution'
 import type {
   PendingExecutionPayload,
@@ -14,7 +14,7 @@ type BackgroundExecutionJob = {
 
 export function createBackgroundExecutionTask(
   executionType: PendingExecutionType,
-  options: { machine?: 'large-1x' } = {}
+  options: Pick<TaskOptions<string>, 'machine'> = {}
 ) {
   return task({
     id: backgroundTaskIds[executionType],

@@ -3,6 +3,7 @@ import type { PendingExecutionTaskPayload } from '../pending-execution-worker'
 
 export const pendingExecutionTask = task({
   id: 'pending-execution',
+  machine: 'small-1x',
   maxDuration: timeout.None,
   retry: { maxAttempts: 10 },
   run: async (payload: PendingExecutionTaskPayload, { ctx, signal }) => {

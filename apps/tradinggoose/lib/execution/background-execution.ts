@@ -7,6 +7,8 @@ import type {
   PendingExecutionType,
 } from './pending-execution'
 
+export const INDICATOR_MONITOR_CALCULATION_SOURCE = 'monitor:indicator:calculation'
+
 export const backgroundTaskIds = {
   workflow: 'workflow-execution',
   webhook: 'webhook-execution',
@@ -23,7 +25,10 @@ export type BackgroundExecutionTaskPayload =
 type PendingTask = ReturnType<typeof createBackgroundExecutionTask>
 
 export function waitForBackgroundExecution(
-  job: Pick<PendingExecutionClaim, 'id' | 'executionType' | 'billingScopeId' | 'billingScopeType'>,
+  job: Pick<
+    PendingExecutionClaim,
+    'id' | 'executionType' | 'source' | 'billingScopeId' | 'billingScopeType'
+  >,
   maxDuration?: number
 ) {
   const taskId = backgroundTaskIds[job.executionType]
@@ -34,7 +39,14 @@ export function waitForBackgroundExecution(
       billingScopeId: job.billingScopeId,
       billingScopeType: job.billingScopeType,
     },
-    { idempotencyKey: `${taskId}:${job.id}`, maxDuration }
+    {
+      idempotencyKey: `${taskId}:${job.id}`,
+      maxDuration,
+      machine:
+        job.executionType === 'monitor' && job.source === INDICATOR_MONITOR_CALCULATION_SOURCE
+          ? 'small-1x'
+          : undefined,
+    }
   )
 }
 

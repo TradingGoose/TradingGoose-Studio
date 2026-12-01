@@ -4,8 +4,8 @@ import { expect, it, vi } from 'vitest'
 
 const m = vi.hoisted(() => ({ businessImports: vi.fn(), registered: vi.fn(), run: vi.fn() }))
 vi.mock('@trigger.dev/sdk', () => ({
-  task: (definition: { id: string }) => {
-    m.registered(definition.id)
+  task: (definition: { id: string; machine?: string }) => {
+    m.registered(definition.id, definition.machine)
     return definition
   },
   timeout: { None: 2_147_483_647 },
@@ -59,15 +59,15 @@ vi.mock('./logs-webhook-delivery', () => {
 })
 
 const entries = import.meta.glob('./tasks/*.ts')
-const taskIds = [
-  'copilot-execution',
-  'knowledge-process-document',
-  'logs-webhook-delivery',
-  'monitor-execution',
-  'pending-execution',
-  'schedule-execution',
-  'webhook-execution',
-  'workflow-execution',
+const taskMachines = [
+  ['copilot-execution', undefined],
+  ['knowledge-process-document', 'large-1x'],
+  ['logs-webhook-delivery', 'small-1x'],
+  ['monitor-execution', undefined],
+  ['pending-execution', 'small-1x'],
+  ['schedule-execution', undefined],
+  ['webhook-execution', undefined],
+  ['workflow-execution', undefined],
 ]
 
 it('indexes the configured registration directory without loading any execution runner', async () => {
@@ -76,12 +76,12 @@ it('indexes the configured registration directory without loading any execution 
   m.businessImports.mockClear()
   const config = (await import('../trigger.config')).default
   expect(config.dirs).toEqual(['./background/tasks'])
+  expect(config.machine).toBe('small-2x')
   expect(config.retries?.default?.maxAttempts).toBe(1)
   for (const load of Object.values(entries)) await load()
-  expect(m.registered.mock.calls.map(([id]) => id).sort()).toEqual(taskIds)
+  expect([...m.registered.mock.calls].sort(([a], [b]) => a.localeCompare(b))).toEqual(taskMachines)
   expect(m.businessImports).not.toHaveBeenCalled()
   const { documentExecutionTask } = await import('./tasks/document-execution')
-  expect(documentExecutionTask).toMatchObject({ machine: 'large-1x' })
   expect(documentExecutionTask).not.toHaveProperty('maxDuration')
 })
 

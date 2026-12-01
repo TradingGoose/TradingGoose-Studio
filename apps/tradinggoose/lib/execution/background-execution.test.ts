@@ -35,20 +35,21 @@ afterEach(() => vi.clearAllMocks())
 
 describe('shared background dispatch', () => {
   it.each([
-    ['workflow', 'workflow-execution'],
-    ['webhook', 'webhook-execution'],
-    ['schedule', 'schedule-execution'],
-    ['monitor', 'monitor-execution'],
-    ['document', 'knowledge-process-document'],
+    ['workflow', 'monitor:indicator', 'workflow-execution', undefined],
+    ['webhook', 'webhook:generic', 'webhook-execution', undefined],
+    ['schedule', 'schedule', 'schedule-execution', undefined],
+    ['monitor', 'monitor:portfolio', 'monitor-execution', undefined],
+    ['monitor', 'monitor:indicator:calculation', 'monitor-execution', 'small-1x'],
+    ['document', 'document_processing', 'knowledge-process-document', undefined],
   ] as const)(
-    'passes the admitted %s ID and tier duration to its own task',
-    (executionType, taskId) => {
+    'dispatches %s from %s with its admitted ID, tier duration and machine',
+    (executionType, source, taskId, machine) => {
       const scope = { billingScopeId: 'scope', billingScopeType: 'user' }
-      waitForBackgroundExecution({ id: 'row', executionType, ...scope }, 1800)
+      waitForBackgroundExecution({ id: 'row', executionType, source, ...scope }, 1800)
       expect(m.triggerAndWait).toHaveBeenCalledWith(
         taskId,
         { pendingExecutionId: 'row', ...scope },
-        { idempotencyKey: `${taskId}:row`, maxDuration: 1800 }
+        { idempotencyKey: `${taskId}:row`, maxDuration: 1800, machine }
       )
     }
   )
