@@ -215,23 +215,14 @@ export function CopilotHeader({ workspaceId }: { workspaceId: string }) {
   const retry = useTranslations('workspace.widgets.stateMessage')('retry')
   const { currentChat, chats, chatsError, chatsWorkspaceId, isLoadingChats, isSendingMessage } =
     useCopilotStore(
-      useShallow(
-        ({
-          currentChat,
-          chats,
-          chatsError,
-          chatsWorkspaceId,
-          isLoadingChats,
-          isSendingMessage,
-        }) => ({
-          currentChat,
-          chats,
-          chatsError,
-          chatsWorkspaceId,
-          isLoadingChats,
-          isSendingMessage,
-        })
-      )
+      useShallow((state) => ({
+        currentChat: state.currentChat,
+        chats: state.chats,
+        chatsError: state.chatsError,
+        chatsWorkspaceId: state.chatsWorkspaceId,
+        isLoadingChats: state.isLoadingChats,
+        isSendingMessage: state.isSendingMessage,
+      }))
     )
   const listInScope = chatsWorkspaceId === workspaceId
   const grouped = useMemo(
