@@ -21,11 +21,6 @@ const RETRY_DELAYS = [
   3 * 60 * 1000, // 3 minutes (4th retry)
 ]
 
-function getRetryDelayWithJitter(baseDelay: number): number {
-  const jitter = Math.random() * 0.1 * baseDelay
-  return Math.floor(baseDelay + jitter)
-}
-
 interface WebhookPayload {
   id: string
   type: 'workflow.execution.completed'
@@ -252,6 +247,32 @@ export async function executeLogsWebhookDelivery(
       executionId: log.executionId,
     })
 
+    const retryDelivery = async (
+      failureReason: string,
+      response?: { responseStatus: number; responseBody: string }
+    ) => {
+      const delay = RETRY_DELAYS[attempts - 1]
+      const nextAttemptAt = new Date(Date.now() + Math.floor(delay + Math.random() * 0.1 * delay))
+      await db
+        .update(workflowLogWebhookDelivery)
+        .set({
+          status: 'pending',
+          attempts,
+          lastAttemptAt: new Date(),
+          nextAttemptAt,
+          ...response,
+          failureReason,
+          updatedAt: new Date(),
+        })
+        .where(inProgressDelivery)
+      await tasks.trigger<typeof logsWebhookDelivery>(
+        'logs-webhook-delivery',
+        { deliveryId },
+        { delay: nextAttemptAt }
+      )
+      return { success: false, retrying: true }
+    }
+
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), 30000)
 
@@ -289,78 +310,35 @@ export async function executeLogsWebhookDelivery(
       }
       signal?.throwIfAborted()
 
-      if (response.ok) {
-        await db
-          .update(workflowLogWebhookDelivery)
-          .set({
-            status: 'success',
-            attempts,
-            lastAttemptAt: new Date(),
-            responseStatus: response.status,
-            responseBody: truncatedBody,
-            failureReason: null,
-            updatedAt: new Date(),
-          })
-          .where(inProgressDelivery)
+      const diagnostic = { responseStatus: response.status, responseBody: truncatedBody }
+      if ((response.status >= 500 || response.status === 429) && attempts < MAX_ATTEMPTS)
+        return await retryDelivery(`HTTP ${response.status} - will retry`, diagnostic)
 
+      await db
+        .update(workflowLogWebhookDelivery)
+        .set({
+          status: response.ok ? 'success' : 'failed',
+          attempts,
+          lastAttemptAt: new Date(),
+          ...diagnostic,
+          failureReason: response.ok ? null : `HTTP ${response.status}`,
+          updatedAt: new Date(),
+        })
+        .where(inProgressDelivery)
+
+      if (response.ok) {
         logger.info(`Webhook delivery ${deliveryId} succeeded`, {
           status: response.status,
           executionId: log.executionId,
         })
-
-        return { success: true }
-      }
-
-      const isRetryable = response.status >= 500 || response.status === 429
-
-      if (!isRetryable || attempts >= MAX_ATTEMPTS) {
-        await db
-          .update(workflowLogWebhookDelivery)
-          .set({
-            status: 'failed',
-            attempts,
-            lastAttemptAt: new Date(),
-            responseStatus: response.status,
-            responseBody: truncatedBody,
-            failureReason: `HTTP ${response.status}`,
-            updatedAt: new Date(),
-          })
-          .where(inProgressDelivery)
-
+      } else {
         logger.warn(`Webhook delivery ${deliveryId} failed permanently`, {
           status: response.status,
           attempts,
           executionId: log.executionId,
         })
-
-        return { success: false }
       }
-
-      const baseDelay = RETRY_DELAYS[Math.min(attempts - 1, RETRY_DELAYS.length - 1)]
-      const delayWithJitter = getRetryDelayWithJitter(baseDelay)
-      const nextAttemptAt = new Date(Date.now() + delayWithJitter)
-
-      await db
-        .update(workflowLogWebhookDelivery)
-        .set({
-          status: 'pending',
-          attempts,
-          lastAttemptAt: new Date(),
-          nextAttemptAt,
-          responseStatus: response.status,
-          responseBody: truncatedBody,
-          failureReason: `HTTP ${response.status} - will retry`,
-          updatedAt: new Date(),
-        })
-        .where(inProgressDelivery)
-
-      await tasks.trigger<typeof logsWebhookDelivery>(
-        'logs-webhook-delivery',
-        { deliveryId },
-        { delay: nextAttemptAt }
-      )
-
-      return { success: false, retrying: true }
+      return { success: response.ok }
     } catch (error: any) {
       clearTimeout(timeoutId)
       signal?.throwIfAborted()
@@ -374,37 +352,24 @@ export async function executeLogsWebhookDelivery(
         })
       }
 
-      const baseDelay = RETRY_DELAYS[Math.min(attempts - 1, RETRY_DELAYS.length - 1)]
-      const delayWithJitter = getRetryDelayWithJitter(baseDelay)
-      const nextAttemptAt = new Date(Date.now() + delayWithJitter)
+      if (attempts < MAX_ATTEMPTS) return await retryDelivery(message)
 
       await db
         .update(workflowLogWebhookDelivery)
         .set({
-          status: attempts >= MAX_ATTEMPTS ? 'failed' : 'pending',
+          status: 'failed',
           attempts,
           lastAttemptAt: new Date(),
-          nextAttemptAt: attempts >= MAX_ATTEMPTS ? null : nextAttemptAt,
+          nextAttemptAt: null,
           failureReason: message,
           updatedAt: new Date(),
         })
         .where(inProgressDelivery)
-
-      if (attempts >= MAX_ATTEMPTS) {
-        logger.error(`Webhook delivery ${deliveryId} failed after ${attempts} attempts`, {
-          error: message,
-          executionId: log.executionId,
-        })
-        return { success: false }
-      }
-
-      await tasks.trigger<typeof logsWebhookDelivery>(
-        'logs-webhook-delivery',
-        { deliveryId },
-        { delay: nextAttemptAt }
-      )
-
-      return { success: false, retrying: true }
+      logger.error(`Webhook delivery ${deliveryId} failed after ${attempts} attempts`, {
+        error: message,
+        executionId: log.executionId,
+      })
+      return { success: false }
     }
   } catch (error: any) {
     logger.error(`Webhook delivery ${deliveryId} encountered unexpected error`, {

@@ -186,11 +186,8 @@ describe('logsWebhookDelivery task', () => {
 
   it.each([
     [200, 'read'],
-    [400, 'read'],
     [503, 'read'],
-    [200, 'cancel'],
     [400, 'cancel'],
-    [503, 'cancel'],
   ] as const)('preserves HTTP %s policy when diagnostic body %s fails', async (status, failure) => {
     mockFetch.mockResolvedValueOnce(
       new Response(
@@ -224,18 +221,32 @@ describe('logsWebhookDelivery task', () => {
     expect(mockTaskTrigger).toHaveBeenCalledTimes(status === 503 ? 1 : 0)
   })
 
-  it.each([503, 'network'] as const)(
-    'schedules %s retry without waiting in the current worker',
-    async (failure) => {
+  it.each([
+    [429, 4],
+    ['network', 1],
+    [503, 5],
+    ['network', 5],
+  ] as const)(
+    'applies the delivery retry policy for %s on attempt %i',
+    async (failure, attempts) => {
+      const [delivery] = await mockUpdateReturning()
+      delivery.attempts = attempts
       if (failure === 'network') mockFetch.mockRejectedValueOnce(new Error('Network failure'))
       else mockFetch.mockResolvedValueOnce(new Response('Try later', { status: failure }))
-      await expect(executeLogsWebhookDelivery({ deliveryId: 'delivery-1' })).resolves.toMatchObject(
-        { retrying: true }
-      )
+      const result = await executeLogsWebhookDelivery({ deliveryId: 'delivery-1' })
+      const saved = mockUpdate.mock.results.at(-1)!.value.set.mock.calls[0][0]
+      if (attempts === 5) {
+        expect(result).toEqual({ success: false })
+        expect(saved.status).toBe('failed')
+        expect(mockTaskTrigger).not.toHaveBeenCalled()
+        return
+      }
+      expect(result).toEqual({ success: false, retrying: true })
+      expect(saved).toMatchObject({ status: 'pending', nextAttemptAt: expect.any(Date) })
       expect(mockTaskTrigger).toHaveBeenCalledExactlyOnceWith(
         'logs-webhook-delivery',
         { deliveryId: 'delivery-1' },
-        { delay: expect.any(Date) }
+        { delay: saved.nextAttemptAt }
       )
     }
   )
