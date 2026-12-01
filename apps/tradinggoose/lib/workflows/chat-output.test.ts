@@ -293,15 +293,19 @@ describe('createChatOutputEventReader', () => {
 
   it('treats empty selections as streamable content and errors by selected block', () => {
     const allOutputsReader = createChatOutputEventReader([])
+    const completed = {
+      type: 'block:completed',
+      data: { blockId: 'agent-1', output: { content: '{"summary":"quoted"}', summary: 'actual' } },
+    } as const
 
-    expect(
-      allOutputsReader.readEvent({
-        type: 'block:completed',
-        data: { blockId: 'agent-1', output: { content: 'visible', summary: 'hidden' } },
-      } as any)
-    ).toEqual([{ type: 'content', blockId: 'agent-1', content: 'visible' }])
+    expect(allOutputsReader.readEvent(completed as WorkflowExecutionEvent)).toEqual([
+      { type: 'content', blockId: 'agent-1', content: completed.data.output.content },
+    ])
 
     const selectedReader = createChatOutputEventReader(['agent-1_summary'])
+    expect(selectedReader.readEvent(completed as WorkflowExecutionEvent)).toEqual([
+      { type: 'content', blockId: 'agent-1', content: 'actual' },
+    ])
 
     expect(
       selectedReader.readEvent({

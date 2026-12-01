@@ -60,8 +60,8 @@ export function parseResponseFormatSafely(responseFormatValue: any, blockId: str
       return JSON.parse(trimmedValue)
     }
     return responseFormatValue
-  } catch (error) {
-    logger.warn(`Failed to parse response format for block ${blockId}:`, error)
+  } catch {
+    logger.warn(`Failed to parse response format for block ${blockId}`)
     return null
   }
 }
@@ -81,58 +81,8 @@ export function extractPathFromOutputId(outputId: string, blockId: string): stri
   return outputId.substring(blockId.length + 1)
 }
 
-/**
- * Parse JSON content from output safely
- * Handles both string and object formats with proper error handling
- */
-export function parseOutputContentSafely(output: any): any {
-  if (!output?.content) {
-    return output
-  }
-
-  if (typeof output.content === 'string') {
-    try {
-      return JSON.parse(output.content)
-    } catch (e) {
-      // Fallback to original structure if parsing fails
-      return output
-    }
-  }
-
-  return output
-}
-
-/**
- * Internal helper to traverse an object path without parsing
- * @param obj The object to traverse
- * @param path The dot-separated path (e.g., "result.data.value")
- * @returns The value at the path, or undefined if path doesn't exist
- */
-function traverseObjectPathInternal(obj: any, path: string): any {
-  if (!path) return obj
-
-  let current = obj
-  const parts = path.split('.')
-
-  for (const part of parts) {
-    if (current?.[part] !== undefined) {
-      current = current[part]
-    } else {
-      return undefined
-    }
-  }
-
-  return current
-}
-
-/**
- * Traverses an object path safely, returning undefined if any part doesn't exist
- * Automatically handles parsing of output content if needed
- * @param obj The object to traverse (may contain unparsed content)
- * @param path The dot-separated path (e.g., "result.data.value")
- * @returns The value at the path, or undefined if path doesn't exist
- */
-export function traverseObjectPath(obj: any, path: string): any {
-  const parsed = parseOutputContentSafely(obj)
-  return traverseObjectPathInternal(parsed, path)
+export function traverseObjectPath(value: any, path: string): any {
+  if (!path) return value
+  for (const key of path.split('.')) value = value?.[key]
+  return value
 }

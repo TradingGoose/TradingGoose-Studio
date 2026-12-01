@@ -1,5 +1,4 @@
-import { describe, expect, it } from 'vitest'
-import { extractAgentOutput } from '@/executor/handlers/agent/agent-handler'
+import { expect, it } from 'vitest'
 import {
   assertNativeCompletion,
   getInferenceFacts,
@@ -30,51 +29,18 @@ it('requires a final native step and returns its exact untrimmed answer', () => 
   expect(getNativeFinalText({ steps: [{ text: 'Intermediate commentary' }, { text }] })).toBe(text)
 })
 
-describe('structured business roots and trusted facts', () => {
-  it('preserves every schema-owned root without granting it accounting or control authority', () => {
-    const object = {
-      model: 'Corolla',
-      tokens: { total: 9000 },
-      cost: { total: 0 },
-      toolCalls: 'schema',
-      toolResults: ['schema'],
-      providerTiming: 'schema',
-      toolCost: 99,
-      unavailableToolCosts: 0,
-      error: 'ordinary data',
-      stream: 'ordinary data',
-      execution: { success: false },
-    }
-    const output = extractAgentOutput(
-      { object, steps: [{ text: JSON.stringify(object) }], finishReason: 'stop' },
-      'openai/gpt-4.1',
-      { tokens: { total: 5 }, cost: { status: 'unavailable' } },
-      true
-    )
-    expect(Object.fromEntries(Object.entries(output))).toEqual(object)
-    expect(getInferenceFacts(output)).toMatchObject({
-      model: 'openai/gpt-4.1',
-      tokens: { total: 5 },
-      cost: { status: 'unavailable' },
-    })
-    const streamed = Object.assign({}, output)
-    expect(getInferenceFacts(streamed)).toBe(getInferenceFacts(output))
-    expect(JSON.parse(JSON.stringify(output))).toEqual(object)
-  })
-
-  it('requires an own private brand while retaining ordinary completion copies', () => {
-    const facts = {
-      tokens: { total: 5 },
-      cost: { status: 'unavailable' as const },
-      generatedFields: [],
-    }
-    const output = withInferenceFacts({ business: true }, facts)
-    const inherited = Object.create(output)
-    expect(getInferenceFacts(inherited)).toBeUndefined()
-    expect(getInferenceFacts({ ...output })).toBe(facts)
-    expect(getInferenceFacts(Object.assign({}, output))).toBe(facts)
-    const cold = JSON.parse(JSON.stringify(output))
-    expect(cold).toEqual({ business: true })
-    expect(getInferenceFacts(cold)).toBeUndefined()
-  })
+it('requires an own private brand while retaining ordinary completion copies', () => {
+  const facts = {
+    tokens: { total: 5 },
+    cost: { status: 'unavailable' as const },
+    generatedFields: [],
+  }
+  const output = withInferenceFacts({ business: true }, facts)
+  const inherited = Object.create(output)
+  expect(getInferenceFacts(inherited)).toBeUndefined()
+  expect(getInferenceFacts({ ...output })).toBe(facts)
+  expect(getInferenceFacts(Object.assign({}, output))).toBe(facts)
+  const cold = JSON.parse(JSON.stringify(output))
+  expect(cold).toEqual({ business: true })
+  expect(getInferenceFacts(cold)).toBeUndefined()
 })

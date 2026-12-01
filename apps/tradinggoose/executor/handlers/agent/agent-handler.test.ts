@@ -70,6 +70,7 @@ import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getBlock } from '@/blocks'
 import { AgentBlock } from '@/blocks/blocks/agent'
+import { ExaBlock } from '@/blocks/blocks/exa'
 import { Executor } from '@/executor'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import {
@@ -80,6 +81,7 @@ import {
 import type { ExecutionContext, StreamingExecution } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
+import { exaGetContentsTool, exaSearchTool } from '@/tools/exa'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
 
@@ -130,6 +132,14 @@ const schema = {
   type: 'object' as const,
   properties: { query: { type: 'string' as const } },
   required: ['query'],
+}
+const answerFormat = {
+  schema: {
+    type: 'object',
+    properties: { answer: { type: 'number' } },
+    required: ['answer'],
+    additionalProperties: false,
+  },
 }
 const customTool = {
   type: 'custom-tool',
@@ -505,15 +515,7 @@ describe('native Agent workflow execution', () => {
       {
         model: 'openai/gpt-5',
         userPrompt: 'Return answer',
-        responseFormat: {
-          name: 'answer',
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: JSON.stringify({ ...answerFormat, name: 'answer' }),
       },
       context()
     )
@@ -551,52 +553,13 @@ describe('native Agent workflow execution', () => {
     expect(process.env.OPENAI_API_KEY).toBe(original)
   })
 
-  it('publishes the selected Agent answer from one non-streaming model request', async () => {
-    const result = (await new AgentBlockHandler().execute(
-      block,
-      {
-        model: 'openai/gpt-5',
-        userPrompt: 'Stream it',
-      },
-      context({ stream: true })
-    )) as StreamingExecution
-    expect(await new Response(result.stream).text()).toBe('Native response')
-    expect(state.model.doGenerateCalls).toHaveLength(1)
-    expect(state.model.doStreamCalls).toHaveLength(0)
-    expect(result.execution.output).toMatchObject({
-      content: 'Native response',
-      tokens: { total: 5 },
-      cost: { status: 'unavailable' },
-    })
-  })
-
   it.each([
-    {
-      name: 'tool-free text',
-      tools: false,
-      usageControl: 'auto',
-      structured: false,
-    },
-    {
-      name: 'completed forced tool',
-      tools: true,
-      usageControl: 'force',
-      structured: false,
-    },
-    {
-      name: 'early tool-enabled answer',
-      tools: true,
-      usageControl: 'auto',
-      structured: false,
-    },
-    {
-      name: 'structured answer',
-      tools: false,
-      usageControl: 'auto',
-      structured: true,
-    },
-  ] as const)('delivers $name after native completion and validation', async (scenario) => {
-    const answer = scenario.structured ? '{"answer":42}' : 'Final answer'
+    ['tool-free text', undefined, false],
+    ['completed forced tool', 'force', false],
+    ['early tool-enabled answer', 'auto', false],
+    ['structured answer', undefined, true],
+  ] as const)('publishes %s after validation', async (_name, usageControl, structured) => {
+    const answer = structured ? '{"answer":42}' : 'Final answer'
     const model = fixture(answer, 'Searching...')
     let finish: (() => void) | undefined
     state.model = new MastraLanguageModelV2Mock({
@@ -613,17 +576,8 @@ describe('native Agent workflow execution', () => {
       {
         model: 'openai/gpt-5',
         userPrompt: 'Answer using available information',
-        tools: scenario.tools ? [{ ...customTool, usageControl: scenario.usageControl }] : [],
-        responseFormat: scenario.structured
-          ? {
-              schema: {
-                type: 'object',
-                properties: { answer: { type: 'number' } },
-                required: ['answer'],
-                additionalProperties: false,
-              },
-            }
-          : undefined,
+        tools: usageControl ? [{ ...customTool, usageControl }] : [],
+        responseFormat: structured ? answerFormat : undefined,
       },
       context({ stream: true })
     )) as StreamingExecution
@@ -651,15 +605,17 @@ describe('native Agent workflow execution', () => {
     }
     expect(text).toBe(answer)
     expect(text).not.toContain('Searching...')
-    expect(result.execution.output).toMatchObject(
-      scenario.structured ? { answer: 42 } : { content: 'Final answer' }
-    )
-    expect(result.execution.output.tokens).toMatchObject({
-      total: scenario.usageControl === 'force' ? 10 : 5,
+    const turns = usageControl === 'force' ? 2 : 1
+    expect(state.model.doGenerateCalls).toHaveLength(turns)
+    expect(state.model.doStreamCalls).toHaveLength(0)
+    expect(result.execution.output).toMatchObject({
+      ...(structured ? { answer: 42 } : { content: answer }),
+      tokens: { total: turns * 5 },
+      cost: { status: 'unavailable' },
     })
   })
 
-  it.each(['reasoning effort', 'schema', 'native setup'])(
+  it.each(['reasoning effort', 'schema', 'malformed JSON', 'native setup'])(
     'does not start cancellation polling when %s rejects before generation',
     async (failure) => {
       vi.useFakeTimers()
@@ -673,6 +629,7 @@ describe('native Agent workflow execution', () => {
               model: 'openai/gpt-5',
               ...(failure === 'reasoning effort' ? { reasoningEffort: 'max' } : {}),
               ...(failure === 'schema' ? { responseFormat: { schema: [] } } : {}),
+              ...(failure === 'malformed JSON' ? { responseFormat: '{"schema":' } : {}),
             },
             context({ shouldCancelExecution })
           )
@@ -1135,36 +1092,36 @@ describe('native named Force tools', () => {
     )
   })
 
-  it('fails actionably when the native run ends without completing its forced sequence', async () => {
-    state.model = new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'No call' }],
-        finishReason: 'stop',
-        usage,
-        warnings: [],
-      }),
-    })
-    const configured = [
-      {
-        id: 'required_lookup',
-        description: 'Lookup',
-        parameters: schema,
-        usageControl: 'force' as const,
-      },
-    ]
-    const tools = createOwnedTestToolSet(configured, context())
-    const policy = createForcedToolPolicy(configured)
-    const result = await new Agent({
-      id: 'unfinished',
-      name: 'Unfinished',
-      instructions: '',
-      model: state.model,
-      tools,
-    }).generate('Look up', { maxSteps: 2, prepareStep: policy.prepareStep })
-    expect(() => policy.assertComplete(result.steps)).toThrow(
-      'did not complete forced tools: required_lookup'
-    )
-  })
+  it.each([false, true])(
+    'refuses an answer after a skipped forced tool (structured=%s)',
+    async (structured) => {
+      state.model = new MastraLanguageModelV2Mock({
+        doGenerate: async () => ({
+          content: [{ type: 'text', text: structured ? '{"answer":42}' : 'Skipped the lookup' }],
+          finishReason: 'stop',
+          usage,
+          warnings: [],
+        }),
+      })
+      await expect(
+        new AgentBlockHandler().execute(
+          block,
+          {
+            model: 'openai/gpt-5',
+            tools: [customTool],
+            userPrompt: 'Look up',
+            responseFormat: structured ? answerFormat : undefined,
+          },
+          context()
+        )
+      ).rejects.toMatchObject({
+        message: expect.stringContaining('did not complete forced tools: custom_lookup'),
+        tokens: { total: 5 },
+      })
+      expect(state.model.doGenerateCalls).toHaveLength(1)
+      expect(executeTool).not.toHaveBeenCalled()
+    }
+  )
 
   it('keeps Force pending when a tool call fails', async () => {
     vi.mocked(executeTool).mockResolvedValue({ success: false, output: {}, error: 'Denied' })
@@ -1318,16 +1275,7 @@ describe('native forced sequence failures and completion accounting', () => {
                   params: { query: `required-${index}` },
                 }))
               : [{ ...customTool, usageControl: 'auto' }],
-            responseFormat: structured
-              ? {
-                  schema: {
-                    type: 'object',
-                    properties: { answer: { type: 'number' } },
-                    required: ['answer'],
-                    additionalProperties: false,
-                  },
-                }
-              : undefined,
+            responseFormat: structured ? answerFormat : undefined,
           },
           context({ stream })
         )
@@ -1381,28 +1329,6 @@ describe('native forced sequence failures and completion accounting', () => {
     }
   )
 
-  it('rejects an answer that leaves an explicitly forced tool unfinished', async () => {
-    state.model = new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'Skipped the lookup' }],
-        finishReason: 'stop',
-        usage,
-        warnings: [],
-      }),
-    })
-    await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-5', tools: [customTool] },
-        context()
-      )
-    ).rejects.toMatchObject({
-      message: expect.stringContaining('did not complete forced tools'),
-      tokens: { total: 5 },
-    })
-    expect(executeTool).not.toHaveBeenCalled()
-    expect(state.model.doGenerateCalls).toHaveLength(1)
-  })
   it('rejects a native model that ignores the pending named Force choice', async () => {
     state.model = new MastraLanguageModelV2Mock({
       doGenerate: async () => ({
@@ -1452,21 +1378,115 @@ describe('native forced sequence failures and completion accounting', () => {
   })
 
   it.each([
+    [0, '{"answer":42}'],
+    [2, '{"answer":42}'],
+    [0, '<｜｜DSML｜｜ invoke name="exa_search">'],
+  ] as const)(
+    'uses native DeepSeek JSON with %i tool rounds and response %s',
+    async (rounds, content) => {
+      const requests: any[] = []
+      const tools = [exaSearchTool, exaGetContentsTool]
+      vi.mocked(getBlock).mockReturnValue(ExaBlock)
+      vi.mocked(getTool).mockReturnValueOnce(exaSearchTool).mockReturnValueOnce(exaGetContentsTool)
+      vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+        expect(new URL(String(url)).hostname).toBe('api.deepseek.com')
+        const body = JSON.parse(String(init?.body))
+        requests.push(body)
+        const callTool = requests.length <= rounds
+        const message = callTool
+          ? {
+              content: null,
+              tool_calls: [
+                {
+                  id: `lookup-${requests.length}`,
+                  type: 'function',
+                  function: {
+                    name: tools[requests.length - 1].id,
+                    arguments: JSON.stringify(
+                      requests.length === 1
+                        ? { query: 'fixture' }
+                        : { urls: 'https://example.test/result' }
+                    ),
+                  },
+                },
+              ],
+            }
+          : { content }
+        return Response.json({
+          id: `completion-${requests.length}`,
+          object: 'chat.completion',
+          created: 1,
+          model: body.model,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', ...message },
+              finish_reason: callTool ? 'tool_calls' : 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+        })
+      })
+      vi.mocked(createNativeModel).mockImplementationOnce(realCreateNativeModel)
+      const result = (await new AgentBlockHandler().execute(
+        block,
+        {
+          model: 'deepseek/deepseek-v4-flash',
+          tools: tools.map(({ id }) => ({ type: 'exa', operation: id })),
+          userPrompt: 'Report the available evidence',
+          responseFormat: answerFormat,
+        },
+        context({ stream: true })
+      )) as StreamingExecution
+      const published = new Response(result.stream).text()
+      if (content.startsWith('<')) {
+        await expect(published).rejects.toThrow()
+        expect(result.execution.output).not.toHaveProperty('answer')
+      } else {
+        expect(await published).toBe(content)
+        expect(result.execution.output.answer).toBe(42)
+      }
+      expect(requests).toHaveLength(rounds + 1)
+      expect(result.execution.output.tokens).toMatchObject({ total: 5 * requests.length })
+      for (const request of requests) {
+        expect(request.response_format).toEqual({ type: 'json_object' })
+        expect(
+          request.tools.map((tool: { function: { name: string } }) => tool.function.name)
+        ).toEqual(tools.map((tool) => tool.id))
+      }
+      expect(
+        requests.at(-1).messages.filter((m: { role: string }) => m.role === 'tool')
+      ).toHaveLength(rounds)
+      expect(vi.mocked(executeTool).mock.calls.map(([id]) => id)).toEqual(
+        tools.slice(0, rounds).map((tool) => tool.id)
+      )
+    }
+  )
+
+  it.each([
     [false, false],
     [false, true],
     [true, false],
     [true, true],
-  ])('uses native Gemini structured output with tools=%s, stream=%s', async (withTools, stream) => {
+    ['unsupported', false],
+  ] as const)('uses Gemini native JSON with tools=%s, stream=%s', async (withTools, stream) => {
     const requests: any[] = []
     vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
       expect(String(url)).toContain('generativelanguage.googleapis.com')
       expect(new URL(String(url)).pathname).toMatch(/:generateContent$/)
       const body = JSON.parse(String(init?.body))
       requests.push(body)
-      if (body.tools?.length && body.generationConfig?.responseMimeType === 'application/json')
+      if (
+        withTools === 'unsupported' &&
+        body.tools?.length &&
+        body.generationConfig.responseMimeType === 'application/json'
+      )
         return Response.json(
           {
-            error: { code: 400, message: 'Function calling with application/json is unsupported' },
+            error: {
+              code: 400,
+              message: 'Function calling with application/json is unsupported',
+            },
           },
           { status: 400 }
         )
@@ -1491,24 +1511,26 @@ describe('native forced sequence failures and completion accounting', () => {
       return Response.json(response)
     })
     vi.mocked(createNativeModel).mockImplementationOnce(realCreateNativeModel)
-    const result = await new AgentBlockHandler().execute(
+    const generation = new AgentBlockHandler().execute(
       block,
       {
-        model: 'google/gemini-3-flash-preview',
+        model:
+          withTools === 'unsupported' ? 'google/gemini-2.5-flash' : 'google/gemini-3-flash-preview',
         reasoningEffort: 'low',
         tools: withTools ? [customTool] : [],
         userPrompt: 'Lookup then answer',
-        responseFormat: {
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: answerFormat,
       },
       context({ stream })
     )
+    if (withTools === 'unsupported') {
+      await expect(generation).rejects.toThrow()
+      expect(requests).toHaveLength(1)
+      expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
+      expect(executeTool).not.toHaveBeenCalled()
+      return
+    }
+    const result = await generation
     if (stream) {
       const streamed = result as StreamingExecution
       expect(await new Response(streamed.stream).text()).toBe('{"answer":42}')
@@ -1516,13 +1538,9 @@ describe('native forced sequence failures and completion accounting', () => {
     const output = stream ? (result as StreamingExecution).execution.output : result
     expect(output).toMatchObject({ answer: 42, tokens: { total: withTools ? 10 : 5 } })
     expect(requests).toHaveLength(withTools ? 2 : 1)
-    expect(requests[0].generationConfig.responseMimeType).toBe(
-      withTools ? undefined : 'application/json'
-    )
-    if (withTools) {
-      expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
-      expect(JSON.stringify(requests[0].systemInstruction)).toContain('JSON schema:')
-    }
+    for (const request of requests)
+      expect(request.generationConfig.responseMimeType).toBe('application/json')
+    if (withTools) expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
     expect(output).not.toHaveProperty('toolCalls')
     expect(output).not.toHaveProperty('toolResults')
     const history = getInferenceFacts(output)!.history!
@@ -1610,7 +1628,7 @@ describe('native history for repeated workflow Agents', () => {
 
 describe('native structured streams through the workflow executor', () => {
   it.each([
-    ['{"answer":42}', true],
+    ['```json\n{"answer":42}\n```', true],
     ['{"answer":"invalid"}', false],
   ])('finalizes native output %s and retains completed accounting', async (finalText, valid) => {
     state.nativeCost = { total: 0.006 }
@@ -1632,14 +1650,7 @@ describe('native structured streams through the workflow executor', () => {
         userPrompt: 'Lookup then answer',
         temperature: '{{RETIRED_AGENT_SETTING}}',
         tools: [customTool],
-        responseFormat: {
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: answerFormat,
       },
     }
     const onExecutionEvent = vi.fn()
@@ -1906,6 +1917,11 @@ it.each([false, true])(
   async (stream) => {
     const business = {
       model: 'Corolla',
+      toolCalls: 'schema',
+      toolResults: ['schema'],
+      providerTiming: 'schema',
+      toolCost: 99,
+      unavailableToolCosts: 0,
       tokens: { total: 9000 },
       cost: { total: 0 },
       error: 'ordinary data',
@@ -1925,6 +1941,11 @@ it.each([false, true])(
             type: 'object',
             properties: {
               model: { type: 'string' },
+              toolCalls: { type: 'string' },
+              toolResults: { type: 'array', items: { type: 'string' } },
+              providerTiming: { type: 'string' },
+              toolCost: { type: 'number' },
+              unavailableToolCosts: { type: 'number' },
               tokens: {
                 type: 'object',
                 properties: { total: { type: 'number' } },
@@ -1964,7 +1985,7 @@ it.each([false, true])(
     expect(result.success).toBe(true)
     const log = result.logs!.find(({ blockId }) => blockId === 'block1')!
     expect(log.success).toBe(true)
-    expect(log.output).toMatchObject(business)
+    expect(JSON.parse(JSON.stringify(log.output))).toEqual(business)
     expect(log.inference).toMatchObject({
       model: 'openai/gpt-5',
       tokens: { total: 5 },

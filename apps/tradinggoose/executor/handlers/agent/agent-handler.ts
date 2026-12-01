@@ -14,21 +14,25 @@ import { assertListedModel } from '@/lib/mastra/registry'
 import { prepareModelRequest } from '@/lib/mastra/request'
 import { getInferenceFacts, getNativeFinalText, withInferenceFacts } from '@/lib/mastra/result'
 import { getAgentMemory } from '@/lib/mastra/runtime'
-import type { resultAccounting } from '@/lib/mastra/usage'
 import { mcpService } from '@/lib/mcp/service'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
+import { parseResponseFormatSafely } from '@/lib/response-format'
 import { extractExecutionFiles } from '@/lib/uploads/contexts/execution/execution-file-helpers'
 import { stringifySubBlockValue } from '@/lib/workflows/subblock-values'
 import { getBlock } from '@/blocks'
-import type { BlockOutput } from '@/blocks/types'
 import { BlockType } from '@/executor/consts'
 import type { AgentInputs, AgentToolConfig, ToolInput } from '@/executor/handlers/agent/types'
 import {
   collectBlockData,
   getBlockToolExecutionId,
 } from '@/executor/handlers/tool-execution-context'
-import type { BlockHandler, ExecutionContext, StreamingExecution } from '@/executor/types'
+import type {
+  BlockHandler,
+  ExecutionContext,
+  NormalizedBlockOutput,
+  StreamingExecution,
+} from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
 import { createLLMToolSchema, filterSchemaForLLM } from '@/tools/params'
@@ -57,16 +61,23 @@ export class AgentBlockHandler implements BlockHandler {
     block: SerializedBlock,
     inputs: AgentInputs,
     context: ExecutionContext
-  ): Promise<BlockOutput | StreamingExecution> {
+  ): Promise<NormalizedBlockOutput | StreamingExecution> {
     logger.info(`Executing agent block: ${block.id}`)
 
-    const model = inputs.model
+    const { model, responseFormat } = inputs
     if (!model) throw new Error('Agent model is required')
     await assertListedModel(model, true)
     const reasoningOptions = getReasoningOptions(model)
     if (!reasoningOptions?.[0]?.values.length)
       throw new Error('Select an Agent model with active reasoning levels')
-    const responseFormat = this.parseResponseFormat(inputs.responseFormat)
+    const format = typeof responseFormat === 'string' ? responseFormat.trim() : responseFormat
+    const schema = parseResponseFormatSafely(format, block.id)?.schema
+    if (
+      format != null &&
+      format !== '' &&
+      (!schema || typeof schema !== 'object' || Array.isArray(schema))
+    )
+      throw new Error('Invalid agent response format: expected a schema object')
     const formattedTools = await this.formatTools(inputs.tools || [], context)
     const skillInputs = Array.isArray(inputs.skills)
       ? inputs.skills.filter((skill) => skill?.skillId)
@@ -122,22 +133,15 @@ export class AgentBlockHandler implements BlockHandler {
         reasoning: reasoningFromChoice(inputs.reasoningEffort, reasoningOptions),
       }
     )
-    const agent = new Agent({
+    const agent = new Agent<string, typeof tools, NormalizedBlockOutput | undefined>({
       id: block.id,
       name: block.metadata?.name || 'Workflow Agent',
       instructions: selectedSystemMessages,
       model: work.model,
+      defaultOptions: schema ? { structuredOutput: { schema } } : undefined,
       tools,
       memory: await getAgentMemory(),
       mastra: work.mastra,
-      defaultOptions: responseFormat
-        ? {
-            structuredOutput: {
-              schema: toStandardSchema<Record<string, unknown>>(responseFormat.schema),
-              jsonPromptInjection: Object.keys(tools).length > 0,
-            },
-          }
-        : undefined,
     })
     const options: AgentExecutionOptions = {
       ...work.options,
@@ -171,9 +175,21 @@ export class AgentBlockHandler implements BlockHandler {
         const accounting = await work.complete(result)
         await cancellation.check()
         policy.assertComplete(result.steps)
-        const output = extractAgentOutput(result, model, accounting, responseFormat !== undefined)
-        Object.assign(getInferenceFacts(output)!, { history, files: [...files.values()] })
-        return { output, text: result.steps.at(-1)!.text }
+        const answer = schema ? result.object : getNativeFinalText(result)
+        const business = schema ? answer : { content: answer }
+        if (!business || typeof business !== 'object' || Array.isArray(business))
+          throw new Error('Agent response format requires a JSON object')
+        const facts = { model, ...accounting }
+        const output = withInferenceFacts(
+          { ...facts, ...business },
+          {
+            ...facts,
+            history,
+            files: [...files.values()],
+            generatedFields: Object.keys(facts).filter((key) => !Object.hasOwn(business, key)),
+          }
+        )
+        return { output, answer }
       } catch (error) {
         const owned = { model, ...work.accounting() }
         const failure = Object.assign(new Error(safeInferenceError(error, inputs.apiKey)), owned)
@@ -195,9 +211,11 @@ export class AgentBlockHandler implements BlockHandler {
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {
-          const { output, text } = await generation
+          const { output, answer } = await generation
           Object.assign(execution.output, output)
-          controller.enqueue(new TextEncoder().encode(text))
+          controller.enqueue(
+            new TextEncoder().encode(typeof answer === 'string' ? answer : JSON.stringify(answer))
+          )
           controller.close()
         } catch (error) {
           Object.assign(execution.output, error)
@@ -210,33 +228,6 @@ export class AgentBlockHandler implements BlockHandler {
       },
     })
     return { stream, execution }
-  }
-
-  private parseResponseFormat(responseFormat?: string | object): any {
-    if (responseFormat == null || responseFormat === '') return undefined
-    let format: unknown = responseFormat
-    if (typeof responseFormat === 'string') {
-      if (!responseFormat.trim()) return undefined
-      try {
-        format = JSON.parse(responseFormat)
-      } catch {
-        throw new Error('Invalid agent response format: expected valid JSON with a schema object')
-      }
-    }
-    if (
-      !format ||
-      typeof format !== 'object' ||
-      Array.isArray(format) ||
-      !('schema' in format) ||
-      !format.schema ||
-      typeof format.schema !== 'object' ||
-      Array.isArray(format.schema)
-    ) {
-      throw new Error(
-        'Invalid agent response format: expected an object containing a schema object'
-      )
-    }
-    return format
   }
 
   private async formatTools(
@@ -554,32 +545,4 @@ export function createForcedToolPolicy(tools: AgentToolConfig[]) {
         )
     },
   }
-}
-
-/** Extract only the workflow's supported output fields from public native results. */
-export function extractAgentOutput(
-  result: any,
-  model: string,
-  accounting: Awaited<ReturnType<typeof resultAccounting>>,
-  structured = false
-): BlockOutput {
-  if (!result.steps.length) throw new Error('Agent generation has no completed model steps')
-  if (
-    structured &&
-    (!result.object || typeof result.object !== 'object' || Array.isArray(result.object))
-  ) {
-    throw new Error('Agent response format requires a valid JSON object')
-  }
-  const facts = {
-    model,
-    ...accounting,
-  }
-  const business = structured ? result.object : { content: getNativeFinalText(result) }
-  return withInferenceFacts(
-    { ...facts, ...business },
-    {
-      ...facts,
-      generatedFields: Object.keys(facts).filter((key) => !Object.hasOwn(business, key)),
-    }
-  )
 }
