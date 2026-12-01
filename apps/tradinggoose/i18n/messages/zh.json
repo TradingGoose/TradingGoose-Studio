@@ -21257,7 +21257,6 @@
         "nodeNotFound": "未找到节点",
         "selectedNodeUnavailable": "所选节点已不可用。",
         "missingBlockConfiguration": "缺少 `{type}` 的块配置。",
-        "controlsUnavailable": "控件不可用",
         "saveName": "保存名称",
         "renameNode": "重命名节点",
         "locked": "已锁定",
@@ -21291,10 +21290,7 @@
           "writePermissionRequiredToRunWorkflows": "运行工作流需要写入权限",
           "usageLimitExceeded": "已超出使用限制",
           "usageLimitExceededDescription": "你已使用 {currentUsage}$ / {limit}$。请升级方案以继续。",
-          "run": "运行",
-          "runningWorkflow": "正在运行工作流…",
-          "workflowCompleted": "工作流已完成。",
-          "workflowFailed": "工作流失败：{error}"
+          "run": "运行"
         },
         "floatingControls": {
           "zoomOut": "缩小",
@@ -21394,7 +21390,6 @@
         "deploymentSettings": "部署设置",
         "deployWorkflow": "部署工作流",
         "deployApi": "部署 API",
-        "needsRedeployment": "需要重新部署",
         "deployWorkflowTitle": "部署工作流",
         "deployVersion": "部署 {versionName}",
         "active": "已激活",

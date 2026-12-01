@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronDown, LayoutDashboard, Play, RefreshCw, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, LayoutDashboard, Play, RefreshCw, X } from 'lucide-react'
 import {
   Button,
   DropdownMenu,
@@ -63,10 +63,6 @@ interface ControlBarProps {
 }
 
 const WIDGET_ICON_BUTTON_CLASS = widgetHeaderIconButtonClassName()
-const WIDGET_ICON_BUTTON_DISABLED_CLASS = cn(
-  widgetHeaderIconButtonClassName(),
-  'cursor-not-allowed opacity-60'
-)
 
 const WIDGET_PRIMARY_BUTTON_CLASS = cn(
   widgetHeaderIconButtonClassName(),
@@ -77,14 +73,6 @@ const WIDGET_DANGER_BUTTON_CLASS = cn(
   widgetHeaderIconButtonClassName(),
   'bg-red-500 text-white hover:bg-red-600'
 )
-
-const getIconButtonClass = (extra?: string) => cn(WIDGET_ICON_BUTTON_CLASS, extra)
-
-const getDisabledIconButtonClass = (extra?: string) => cn(WIDGET_ICON_BUTTON_DISABLED_CLASS, extra)
-
-const getPrimaryButtonClass = (extra?: string) => cn(WIDGET_PRIMARY_BUTTON_CLASS, extra)
-
-const getDangerButtonClass = (extra?: string) => cn(WIDGET_DANGER_BUTTON_CLASS, extra)
 
 /**
  * Control bar for managing workflows - handles editing, deployment,
@@ -102,22 +90,14 @@ export function ControlBar({
   const activeWorkflowId = workflowId
   const activeWorkflowIdRef = useRef(activeWorkflowId)
   activeWorkflowIdRef.current = activeWorkflowId
-  const {
-    isExecuting,
-    isWorkflowSessionReady,
-    manualRunFeedback,
-    handleRunWorkflow,
-    handleCancelExecution,
-  } = useWorkflowExecution()
-  const executionFeedbackId = useId()
-  const hasExecutionFeedback = manualRunFeedback.state !== 'idle'
+  const { isExecuting, isWorkflowSessionReady, handleRunWorkflow, handleCancelExecution } =
+    useWorkflowExecution()
 
   // User permissions - use stable activeWorkspaceId from registry instead of deriving from currentWorkflow
   const userPermissions = useUserPermissionsContext()
   const { canEdit } = useWorkflowSession()
 
   const [isAutoLayouting, setIsAutoLayouting] = useState(false)
-  const [autoLayoutError, setAutoLayoutError] = useState<string | null>(null)
 
   // Deployed state management
   const [isDeployed, setIsDeployed] = useState(false)
@@ -350,7 +330,6 @@ export function ControlBar({
       }
 
       setIsAutoLayouting(true)
-      setAutoLayoutError(null)
       try {
         const { applyAutoLayoutToActiveWorkflow } = await import(
           '@/widgets/widgets/editor_workflow/components/control-bar/auto-layout'
@@ -364,11 +343,9 @@ export function ControlBar({
           logger.info('Auto layout completed successfully')
         } else {
           logger.error('Auto layout failed:', result.error)
-          setAutoLayoutError(result.error ?? 'Auto layout failed')
         }
       } catch (error) {
         logger.error('Auto layout error:', error)
-        setAutoLayoutError(error instanceof Error ? error.message : 'Auto layout failed')
       } finally {
         setIsAutoLayouting(false)
       }
@@ -388,29 +365,21 @@ export function ControlBar({
       <Tooltip>
         <TooltipTrigger
           render={
-            isDisabled ? (
-              <div className={getDisabledIconButtonClass()}>
-                {isAutoLayouting ? (
-                  <RefreshCw className='h-4 w-4 animate-spin' />
-                ) : (
-                  <LayoutDashboard className='h-4 w-4' />
-                )}
-              </div>
-            ) : (
+            <span className='inline-flex'>
               <Button
                 variant='outline'
                 onClick={handleAutoLayoutClick}
-                className={getIconButtonClass()}
-                disabled={isAutoLayouting}
+                className={WIDGET_ICON_BUTTON_CLASS}
+                aria-label={copy.controlBar.autoLayout}
+                disabled={isDisabled}
               >
                 {isAutoLayouting ? (
                   <RefreshCw className='h-5 w-5 animate-spin' />
                 ) : (
                   <LayoutDashboard className='h-5 w-5' />
                 )}
-                <span className='sr-only'>{copy.controlBar.autoLayout}</span>
               </Button>
-            )
+            </span>
           }
         />
         <TooltipContent command='Shift+L'>{getTooltipText()}</TooltipContent>
@@ -431,10 +400,9 @@ export function ControlBar({
           <TooltipTrigger
             render={
               <Button
-                className={getDangerButtonClass()}
+                className={WIDGET_DANGER_BUTTON_CLASS}
                 onClick={handleCancelExecution}
-                aria-busy={manualRunFeedback.state === 'running' || undefined}
-                aria-describedby={hasExecutionFeedback ? executionFeedbackId : undefined}
+                aria-label={copy.controlBar.cancelExecution}
               >
                 <X className={cn('h-3.5 w-3.5')} />
               </Button>
@@ -502,9 +470,9 @@ export function ControlBar({
                   <DropdownMenuTrigger
                     render={
                       <Button
-                        className={getPrimaryButtonClass('w-10 gap-0.5 px-1')}
+                        className={cn(WIDGET_PRIMARY_BUTTON_CLASS, 'w-10 gap-0.5 px-1')}
                         disabled={isButtonDisabled}
-                        aria-describedby={hasExecutionFeedback ? executionFeedbackId : undefined}
+                        aria-label={copy.controlBar.run}
                       />
                     }
                   >
@@ -556,10 +524,10 @@ export function ControlBar({
         <TooltipTrigger
           render={
             <Button
-              className={getPrimaryButtonClass()}
+              className={WIDGET_PRIMARY_BUTTON_CLASS}
               onClick={() => handleRunClick(runTriggers[0].blockId)}
               disabled={isButtonDisabled}
-              aria-describedby={hasExecutionFeedback ? executionFeedbackId : undefined}
+              aria-label={copy.controlBar.run}
             >
               <Play className={cn('h-3.5 w-3.5', 'fill-current stroke-current')} />
             </Button>
@@ -572,61 +540,12 @@ export function ControlBar({
     )
   }
 
-  const showOptionalControls = true
-  const defaultContainerClass = 'inline-flex flex-nowrap'
-  const containerClass = widgetHeaderButtonGroupClassName(
-    cn('relative', className ?? defaultContainerClass)
-  )
-
   return (
-    <div className={containerClass}>
-      {autoLayoutError ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <div className='flex h-7 max-w-48 items-center gap-1 rounded-sm border border-destructive/30 bg-destructive/10 px-2 text-destructive'>
-                <AlertTriangle className='h-3.5 w-3.5 shrink-0' />
-                <span className='truncate text-xs'>Auto layout failed</span>
-              </div>
-            }
-          />
-          <TooltipContent side='bottom' className='max-w-xs'>
-            {autoLayoutError}
-          </TooltipContent>
-        </Tooltip>
-      ) : null}
-      {showOptionalControls && <ExportControls variant={variant} />}
-      {showOptionalControls && renderAutoLayoutButton()}
+    <div className={widgetHeaderButtonGroupClassName(className ?? 'inline-flex flex-nowrap')}>
+      <ExportControls variant={variant} />
+      {renderAutoLayoutButton()}
       {renderDeployButton()}
       {renderRunButton()}
-      {manualRunFeedback.state === 'running' ? (
-        <p
-          id={executionFeedbackId}
-          role='status'
-          aria-atomic='true'
-          className='absolute top-full right-0 z-50 mt-1 max-w-72 rounded-md border bg-popover p-2 text-popover-foreground text-xs shadow-md'
-        >
-          {copy.controlBar.runningWorkflow}
-        </p>
-      ) : manualRunFeedback.state === 'success' ? (
-        <p
-          id={executionFeedbackId}
-          role='status'
-          aria-atomic='true'
-          className='absolute top-full right-0 z-50 mt-1 max-w-72 rounded-md border bg-popover p-2 text-popover-foreground text-xs shadow-md'
-        >
-          {copy.controlBar.workflowCompleted}
-        </p>
-      ) : manualRunFeedback.state === 'error' ? (
-        <p
-          id={executionFeedbackId}
-          role='alert'
-          aria-atomic='true'
-          className='absolute top-full right-0 z-50 mt-1 max-w-72 rounded-md border border-destructive/30 bg-popover p-2 text-destructive text-xs shadow-md'
-        >
-          {formatTemplate(copy.controlBar.workflowFailed, { error: manualRunFeedback.message })}
-        </p>
-      ) : null}
     </div>
   )
 }

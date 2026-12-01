@@ -42,8 +42,7 @@ export function DeploymentControls({
 }: DeploymentControlsProps) {
   const copy = useDeploymentCopy()
 
-  const workflowNeedsRedeployment = needsRedeployment
-  const isPreviousVersionActive = isDeployed && workflowNeedsRedeployment
+  const isPreviousVersionActive = isDeployed && needsRedeployment
 
   const [isModalOpen, setIsModalOpen] = useState(false)
 
@@ -72,7 +71,7 @@ export function DeploymentControls({
     if (!canDeploy) {
       return copy.adminPermissionsRequiredToDeployWorkflows
     }
-    if (isDeployed && workflowNeedsRedeployment) {
+    if (isPreviousVersionActive) {
       return copy.workflowChangesDetected
     }
     if (isDeployed) {
@@ -91,7 +90,7 @@ export function DeploymentControls({
       <Tooltip>
         <TooltipTrigger
           render={
-            <div className='relative'>
+            <span className='inline-flex'>
               <Button
                 variant='outline'
                 onClick={handleDeployClick}
@@ -109,17 +108,7 @@ export function DeploymentControls({
                 <Rocket className='h-5 w-5' />
                 <span className='sr-only'>{copy.deployApi}</span>
               </Button>
-
-              {isDeployed && workflowNeedsRedeployment && (
-                <div className='pointer-events-none absolute right-1 bottom-1 flex items-center justify-center'>
-                  <div className='relative'>
-                    <div className='absolute inset-0 h-[6px] w-[6px] animate-ping rounded-full bg-yellow-500/50' />
-                    <div className='zoom-in fade-in relative h-[6px] w-[6px] animate-in rounded-full bg-yellow-500/80 duration-300' />
-                  </div>
-                  <span className='sr-only'>{copy.needsRedeployment}</span>
-                </div>
-              )}
-            </div>
+            </span>
           }
         />
         <TooltipContent>{getTooltipText()}</TooltipContent>
@@ -130,7 +119,7 @@ export function DeploymentControls({
         onOpenChange={setIsModalOpen}
         workflowId={activeWorkflowId}
         isDeployed={isDeployed}
-        needsRedeployment={workflowNeedsRedeployment}
+        needsRedeployment={needsRedeployment}
         setNeedsRedeployment={setNeedsRedeployment}
         deployedState={deployedState as WorkflowState}
         isLoadingDeployedState={isLoadingDeployedState}

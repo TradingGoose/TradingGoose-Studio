@@ -21270,7 +21270,6 @@
         "nodeNotFound": "Node not found",
         "selectedNodeUnavailable": "The selected node is no longer available.",
         "missingBlockConfiguration": "Missing block configuration for `{type}`.",
-        "controlsUnavailable": "Controls unavailable",
         "saveName": "Save name",
         "renameNode": "Rename node",
         "locked": "Locked",
@@ -21304,10 +21303,7 @@
           "writePermissionRequiredToRunWorkflows": "Write permission required to run workflows",
           "usageLimitExceeded": "Usage Limit Exceeded",
           "usageLimitExceededDescription": "You've used {currentUsage}$ of {limit}$. Upgrade your plan to continue.",
-          "run": "Run",
-          "runningWorkflow": "Running workflow…",
-          "workflowCompleted": "Workflow completed.",
-          "workflowFailed": "Workflow failed: {error}"
+          "run": "Run"
         },
         "floatingControls": {
           "zoomOut": "Zoom Out",
@@ -21407,7 +21403,6 @@
         "deploymentSettings": "Deployment Settings",
         "deployWorkflow": "Deploy Workflow",
         "deployApi": "Deploy API",
-        "needsRedeployment": "Needs Redeployment",
         "deployWorkflowTitle": "Deploy Workflow",
         "deployVersion": "Deploy {versionName}",
         "active": "active",
