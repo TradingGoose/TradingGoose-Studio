@@ -1,11 +1,12 @@
-import { isRunFenceConflictError } from '@mastra/core/storage'
 import { after } from 'next/server'
 import { verifyCopilotWorkerToken } from '@/lib/auth/internal-token'
-import { copilotFailure } from '@/lib/copilot/agent/errors'
+import { copilotFailure, copilotFailureStatus } from '@/lib/copilot/agent/errors'
 import { trackCopilotWork } from '@/lib/copilot/agent/lifecycle'
 import {
+  type CopilotWorkerIdentity,
   CopilotWorkerRequestSchema,
   CopilotWorkerToolInputSchema,
+  getCopilotWorkerIdentity,
 } from '@/lib/copilot/agent/worker-contract'
 import { handleCopilotWorkerOperation } from '@/lib/copilot/agent/worker-server'
 import { NativeTargetError } from '@/lib/copilot/native/errors'
@@ -25,9 +26,10 @@ function trackWorkerResponse<T>(operation: Promise<T>): Promise<T> {
 }
 
 function failureStatus(error: unknown) {
-  if (isRunFenceConflictError(error)) return 409
-  if (error instanceof NativeTargetError) return error.status
-  return error instanceof Error && error.name === 'ZodError' ? 422 : 503
+  return copilotFailureStatus(
+    error,
+    error instanceof Error && error.name === 'ZodError' ? 422 : 503
+  )
 }
 
 export async function POST(request: Request) {
@@ -43,22 +45,15 @@ export async function POST(request: Request) {
         422
       )
     const identity = body.identity
-    if (
-      identity.actorUserId !== authenticated.actorUserId ||
-      identity.workspaceId !== authenticated.workspaceId ||
-      identity.threadId !== authenticated.threadId ||
-      identity.runId !== authenticated.runId ||
-      identity.jobId !== authenticated.jobId
-    )
+    const matchesScope = (candidate: CopilotWorkerIdentity) =>
+      candidate.actorUserId === identity.actorUserId &&
+      candidate.workspaceId === identity.workspaceId &&
+      candidate.threadId === identity.threadId &&
+      candidate.runId === identity.runId &&
+      candidate.jobId === identity.jobId
+    if (!matchesScope(authenticated))
       throw new NativeTargetError('Copilot worker scope has changed', 403)
-    if (
-      body.job &&
-      (body.job.actorUserId !== identity.actorUserId ||
-        body.job.request.workspaceId !== identity.workspaceId ||
-        body.job.jobId !== identity.jobId ||
-        body.job.threadId !== identity.threadId ||
-        body.job.runId !== identity.runId)
-    )
+    if (body.job && !matchesScope(getCopilotWorkerIdentity(body.job)))
       throw new NativeTargetError('Copilot job belongs to another scope', 403)
     if (body.operation === 'tool' || body.operation === 'prepare') {
       const input =

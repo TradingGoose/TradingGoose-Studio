@@ -334,15 +334,16 @@ export async function executeCopilotJob(
     }
   } catch (error) {
     if (error instanceof CopilotRunCancelled) cancellation.abort(error)
+    const failure = copilotFailure(error, apiKey).error
     outcome = cancellation.signal.aborted
       ? { status: 'aborted' }
-      : { status: 'failed', error: copilotFailure(error, apiKey).error }
+      : { status: 'failed', error: failure }
     if (transferred) {
       // Studio can still own an interrupted effect. Only its successor may settle this job.
       await cancellationRequest
       if (cancellation.signal.aborted)
         await waitForCopilotRunRelease(scope, threadId, runId, new AbortController().signal)
-      await studio.call('finalize', { message: copilotFailure(error, apiKey).error.message })
+      await studio.call('finalize', { message: failure.message })
     } else if (!ownership || !canSettleJob) throw error
   } finally {
     try {

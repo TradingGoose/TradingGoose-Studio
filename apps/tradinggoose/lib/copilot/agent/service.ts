@@ -2,7 +2,6 @@ import { clearTimeout, setTimeout } from 'node:timers'
 import { setTimeout as delay } from 'node:timers/promises'
 import { publishAbortRequest } from '@mastra/core/agent/durable'
 import type { MastraDBMessage } from '@mastra/core/agent/message-list'
-import { isRunFenceConflictError } from '@mastra/core/storage'
 import type { ChunkType } from '@mastra/core/stream'
 import {
   COPILOT_CONTEXT_PART,
@@ -44,7 +43,7 @@ import {
 import { getTriggerExecutionState } from '@/lib/trigger/settings'
 import { SSE_HEADERS } from '@/lib/utils'
 import { readCopilotRun, resolveCopilotRunToolContext } from './context'
-import { copilotFailure } from './errors'
+import { copilotFailure, copilotFailureStatus } from './errors'
 import { assertCopilotAcceptingWork, trackCopilotWork } from './lifecycle'
 import {
   activeCopilotRunId,
@@ -790,13 +789,7 @@ export async function executeCopilotCommand(
         { status: 202 }
       )
   } catch (error) {
-    return Response.json(copilotFailure(error), {
-      status: isRunFenceConflictError(error)
-        ? 409
-        : error instanceof NativeTargetError
-          ? error.status
-          : 503,
-    })
+    return Response.json(copilotFailure(error), { status: copilotFailureStatus(error) })
   }
   signal?.throwIfAborted()
   if (request.command !== 'thread.observe') throw new Error('Expected thread observation')
