@@ -5,7 +5,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { CopilotSettings } from '@/lib/copilot/settings'
+import '@/lib/mastra/__test-utils__/managed-services'
 import type { ReasoningOption } from '@/lib/mastra/reasoning'
+import { getModelRegistry } from '@/lib/mastra/registry'
 import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
 import { CopilotSettingsFields } from './copilot-settings-fields'
 
@@ -247,41 +249,27 @@ it('preserves namespaced provider and model IDs using the longest known provider
   })
 })
 
-it('commits the exact qualified listed ID ahead of a longer matching gateway model', async () => {
-  useModelRegistry.setState({
-    providers: [
-      {
-        id: 'openrouter',
-        name: 'OpenRouter',
-        models: [
-          { id: 'openrouter/anthropic/future-model-preview', toolCall: true, reasoningOptions },
-        ],
-      },
-      {
-        id: 'anthropic',
-        name: 'Anthropic',
-        models: [
-          { id: 'anthropic/listed', toolCall: true, reasoningOptions },
-          { id: 'anthropic/future-model', toolCall: true, reasoningOptions },
-        ],
-      },
-    ],
-  })
-  await render({
-    models: [{ provider: 'openrouter', model: 'anthropic/future-model-preview' }],
-  })
+it('prioritizes the qualified provider and identifies the serving provider for routed matches', async () => {
+  useModelRegistry.setState(await getModelRegistry())
+  await render({ models: [{ provider: 'openrouter', model: 'openai/gpt-6-astra-pro' }] })
   await openPicker(0)
-  await search('anthropic/future-model')
-  expect(document.querySelector('button[aria-label="Anthropic"]')).toHaveAttribute(
-    'data-active',
-    'true'
-  )
-  expect(candidate('future-model')).toBeDefined()
-  expect(candidate('anthropic/future-model-preview')).toBeUndefined()
+  await search('openai/gpt-6-astra')
+  const firstGroup = document.querySelector('[role="dialog"] button[aria-label]')
+  expect(firstGroup).toHaveAttribute('aria-label', 'OpenAI')
+  expect(firstGroup).toHaveAttribute('data-active', 'true')
+  expect(candidate('gpt-6-astra')).toBeDefined()
+  await click('OpenRouter')
+  expect(candidate('openrouter/openai/gpt-6-astra')).toBeDefined()
+  await search('OPENAI/GPT-6-ASTRA')
   await key('Enter')
-  expect(settings).toEqual({
-    models: [{ provider: 'anthropic', model: 'future-model' }],
-  })
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'gpt-6-astra' }])
+
+  await openPicker(0)
+  await search('openai/gpt-oss-120b')
+  expect(document.querySelector('button[aria-label="OpenAI"]')).toBeNull()
+  await click('Together AI')
+  await act(async () => candidate('togetherai/openai/gpt-oss-120b').click())
+  expect(settings.models).toEqual([{ provider: 'togetherai', model: 'openai/gpt-oss-120b' }])
 })
 
 it('commits the exact listed ID when a longer model appears first in the same provider', async () => {
@@ -302,6 +290,7 @@ it('commits the exact listed ID when a longer model appears first in the same pr
   })
   await openPicker(0)
   await search('openai/future-model')
+  expect(document.querySelector('[data-option-index="0"]')?.textContent).toBe('future-model')
   await key('Enter')
   expect(settings).toEqual({
     models: [{ provider: 'openai', model: 'future-model' }],

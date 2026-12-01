@@ -20,7 +20,7 @@ import { useTagSelection } from '@/hooks/use-tag-selection'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import { translateWorkflowLabel } from '@/i18n/block-editor'
 import type { LocaleCode } from '@/i18n/utils'
-import { useModelRegistry } from '@/stores/model-registry'
+import { rankModelSearchResults, useModelRegistry } from '@/stores/model-registry'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
@@ -134,19 +134,18 @@ export function ComboBox({
     }
   }, [disabled, storeInitialized, value, defaultOnEmpty, defaultOptionValue, setStoreValue])
 
-  // Filter options based on current value for display
+  const search = open && hasTyped ? displayValue.toLowerCase() : ''
   const filteredOptions = useMemo(() => {
-    if (!open || !hasTyped || !displayValue) return evaluatedOptions
-    const search = displayValue.toLowerCase()
+    if (!search) return evaluatedOptions
     return evaluatedOptions.filter((option) => {
       const label = getOptionLabel(option).toLowerCase()
       const optionValue = getOptionValue(option).toLowerCase()
       const searchLabel = getOptionSearchText(option).toLowerCase()
       return label.includes(search) || optionValue.includes(search) || searchLabel.includes(search)
     })
-  }, [displayValue, evaluatedOptions, open, hasTyped])
+  }, [evaluatedOptions, search])
 
-  const sidebarItems = useMemo<SidebarDropdownItem[]>(
+  const matchingItems = useMemo<SidebarDropdownItem[]>(
     () =>
       filteredOptions.map((option) => {
         const optionValue = getOptionValue(option)
@@ -162,12 +161,12 @@ export function ComboBox({
     [value, filteredOptions]
   )
 
-  const sidebarGroups = useMemo<SidebarDropdownGroup[]>(() => {
+  const matchingGroups = useMemo<SidebarDropdownGroup[]>(() => {
     const configuredSidebarGroups =
       typeof config.optionGroups === 'function'
         ? config.optionGroups()
         : (config.optionGroups ?? [])
-    const groupIds = Array.from(new Set(sidebarItems.map((item) => item.groupId)))
+    const groupIds = Array.from(new Set(matchingItems.map((item) => item.groupId)))
     if (configuredSidebarGroups.length === 0) {
       return groupIds.map((groupId) => ({ id: groupId, label: groupId }))
     }
@@ -179,7 +178,12 @@ export function ComboBox({
         .filter((groupId) => !configuredGroupIds.has(groupId))
         .map((groupId) => ({ id: groupId, label: groupId })),
     ]
-  }, [config.optionGroups, sidebarItems])
+  }, [config.optionGroups, matchingItems])
+
+  const { items: sidebarItems, groups: sidebarGroups } = useMemo(
+    () => rankModelSearchResults(isModelPicker ? search : '', matchingItems, matchingGroups),
+    [isModelPicker, search, matchingItems, matchingGroups]
+  )
 
   const selectedSidebarGroupId = selectedOption ? getOptionGroup(selectedOption) : null
   const currentSidebarGroupId =
@@ -207,6 +211,10 @@ export function ComboBox({
     const newValue = e.target.value
     const newCursorPosition = e.target.selectionStart ?? 0
     setHasTyped(!!newValue)
+    if (isModelPicker) {
+      setActiveSidebarGroupId(null)
+      setHighlightedIndex(-1)
+    }
 
     // Update store value immediately (allow free text)
     setStoreValue(newValue || defaultOnEmpty || '')

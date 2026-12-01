@@ -12,7 +12,12 @@ import {
   getCopilotModelId,
 } from '@/lib/copilot/settings'
 import { formatTemplate } from '@/i18n/utils'
-import { getModelGroups, getModelOptions, useModelRegistry } from '@/stores/model-registry'
+import {
+  getModelGroups,
+  getModelOptions,
+  rankModelSearchResults,
+  useModelRegistry,
+} from '@/stores/model-registry'
 
 function CopilotModelPicker({
   id,
@@ -42,23 +47,17 @@ function CopilotModelPicker({
   const inputRef = useRef<HTMLInputElement>(null)
   const popupRef = useRef<HTMLDivElement>(null)
   const currentId = row.model.trim() ? getCopilotModelId(row) : ''
-  const query = search.trim()
-  const normalizedQuery = query.toLowerCase()
-  const filtered = options.filter((option) =>
-    option.searchLabel.toLowerCase().includes(normalizedQuery)
+  const query = search.trim().toLowerCase()
+  const matches = options.filter((option) => option.searchLabel.toLowerCase().includes(query))
+  const groupIds = new Set(matches.map((option) => option.group))
+  const { items: filtered, groups: visibleGroups } = rankModelSearchResults(
+    query,
+    matches,
+    groups.filter((group) => groupIds.has(group.id))
   )
-  const enteredId = query || currentId
-  // Registered provider IDs and model IDs can both contain slashes.
-  const enteredGroup = groups
-    .filter((group) => enteredId.startsWith(`${group.id}/`))
-    .sort((a, b) => b.id.length - a.id.length)[0]
-  const groupIds = new Set(filtered.map((option) => option.group))
-  const visibleGroups = groups.filter((group) => groupIds.has(group.id))
   const resolvedGroup = visibleGroups.some((group) => group.id === activeGroup)
     ? activeGroup
-    : enteredGroup && groupIds.has(enteredGroup.id)
-      ? enteredGroup.id
-      : (visibleGroups[0]?.id ?? '')
+    : (visibleGroups[0]?.id ?? '')
   const activeItems = filtered.filter((option) => option.group === resolvedGroup)
 
   function select(id: string, provider: string) {
@@ -140,10 +139,8 @@ function CopilotModelPicker({
               } else if (event.key === 'Enter') {
                 event.preventDefault()
                 event.stopPropagation()
-                const item =
-                  activeItems.find((item) => item.id === highlightedId) ??
-                  activeItems.find((item) => item.id === enteredId) ??
-                  activeItems[0]
+                const preferredId = highlightedId ?? (query ? null : currentId)
+                const item = activeItems.find((item) => item.id === preferredId) ?? activeItems[0]
                 if (item) select(item.id, item.group)
               }
             }}

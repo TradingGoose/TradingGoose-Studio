@@ -72,6 +72,29 @@ export function getModelGroups() {
     .providers.map(({ id, name }) => ({ id, label: name, icon: getProviderIcon(id) }))
 }
 
+export function rankModelSearchResults<
+  Item extends { id: string; label: string },
+  Group extends { id: string },
+>(query: string, items: Item[], groups: Group[]) {
+  if (!query.includes('/')) return { items, groups }
+  const exact: Item[] = []
+  const prefixes: Item[] = []
+  const others: Item[] = []
+  for (const item of items) {
+    const id = item.id.toLowerCase()
+    if (id === query) exact.push(item)
+    else if (id.startsWith(query)) prefixes.push(item)
+    else others.push({ ...item, label: item.id })
+  }
+  // Registered provider IDs can themselves contain slashes.
+  const providerPrefixLength = ({ id }: Group) =>
+    query.startsWith(`${id.toLowerCase()}/`) ? id.length : 0
+  return {
+    items: [...exact, ...prefixes, ...others],
+    groups: [...groups].sort((a, b) => providerPrefixLength(b) - providerPrefixLength(a)),
+  }
+}
+
 export const modelField: SubBlockConfig = {
   id: 'model',
   title: 'Model',

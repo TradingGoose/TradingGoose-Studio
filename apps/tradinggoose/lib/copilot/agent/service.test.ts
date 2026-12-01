@@ -2733,6 +2733,80 @@ describe('Copilot background execution and native history', () => {
     15_000
   )
 
+  it.each(['submitting', 'already observing'] as const)(
+    'keeps replayed tools from an older history page out of a later streamed reply (%s)',
+    async (mode) => {
+      const bus = new EventEmitter()
+      m.pubsub = new EventEmitterPubSub(bus)
+      restart()
+      const published = vi.spyOn(bus, 'emit')
+      setModel(
+        { tool: 'list_workflows', args: { workspaceId: scope.workspaceId } },
+        { text: 'Listed' }
+      )
+      m.route.mockResolvedValueOnce({ entityKind: 'workflow', entities: [], count: 0 })
+      const first = (await message({ accessLevel: 'full' })).result
+      if (first.status !== 'success') throw new Error(JSON.stringify(first))
+      const { threadId } = first
+      const memory = (await m.storage.getStore('memory'))!
+      await memory.saveMessages({
+        messages: Array.from({ length: 40 }, (_, i) => ({
+          id: `later-${i}`,
+          threadId,
+          ...nativeConversationIdentity(scope),
+          role: i % 2 ? 'assistant' : 'user',
+          createdAt: new Date(),
+          content: { format: 2, parts: [{ type: 'text', text: `Later message ${i}` }] },
+        })),
+      })
+      // Replay the original transport envelopes to new subscribers as a retained thread stream does.
+      const retained = published.mock.calls.filter(([, event]) => event?.runId === first.runId)
+      const subscribe = m.pubsub.subscribe.bind(m.pubsub)
+      vi.spyOn(m.pubsub, 'subscribe').mockImplementation(async (topic, listener, options) => {
+        await subscribe(topic, listener, options)
+        for (const [source, event] of retained) {
+          if (source === topic && !options?.group) await listener(event)
+        }
+      })
+
+      m.startJobs = false
+      setModel({ text: 'Text only' })
+      const submitted = mode === 'submitting' ? await admittedMessage({ threadId }) : undefined
+      const response = await executeCopilotCommand(
+        { command: 'thread.observe', workspaceId: scope.workspaceId, threadId },
+        scope.actorUserId
+      )
+      const observer = readEvents(response.body!)
+      expect((await observer.next()).value).toMatchObject({
+        type: 'thread.history',
+        result: { hasMore: true, pending: [] },
+      })
+      const { runId } = submitted ?? (await admittedMessage({ threadId }))
+      const running = executeJob([...m.jobs.keys()][0])
+      const events: CopilotThreadEvent[] = []
+      for await (const event of observer) {
+        if (event.type === 'thread.status' && event.runId !== runId) continue
+        events.push(event)
+        if (event.type === 'thread.status') break
+      }
+      await running
+      expect(
+        events.filter((event) => event.type === 'thread.output').map((event) => event.event)
+      ).toEqual([{ type: 'text.delta', text: 'Text only' }])
+      expect(events[0]).toMatchObject({ type: 'thread.started', runId })
+      expect(events.every((event) => 'runId' in event && event.runId === runId)).toBe(true)
+      expect(events.at(-1)).toMatchObject({ type: 'thread.status', status: 'success' })
+      expect(m.route).toHaveBeenCalledOnce()
+      const history = await readNativeThreadHistory(scope, threadId)
+      expect(
+        history
+          .filter((item) => item.runId === first.runId)
+          .flatMap((item) => item.parts)
+          .some((part) => part.type === 'tool-invocation' && part.toolInvocation.state === 'result')
+      ).toBe(true)
+    }
+  )
+
   it('streams queued server-tool continuation through the native thread subscription', async () => {
     setModel(
       { tool: 'list_workflows', args: { workspaceId: 'workspace' } },

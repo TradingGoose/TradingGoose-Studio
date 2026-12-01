@@ -254,6 +254,7 @@ async function* observeThread(
     const iterator = subscription.stream[Symbol.asyncIterator]()
     let next = iterator.next()
     let watchingJob = false
+    let streamRunId: string | null = null
     while (!signal.aborted) {
       let clearTick: (() => void) | undefined
       const received = await (watchingJob
@@ -295,6 +296,7 @@ async function* observeThread(
           }
         }
         watchingJob = false
+        streamRunId = null
         continue
       }
       if (received.done) return
@@ -303,6 +305,7 @@ async function* observeThread(
         const job = await readCopilotJob(scope, threadId)
         const owner = await readCopilotThreadOwnership(scope, threadId)
         const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
+        streamRunId = job && !job.status ? job.runId : activeRunId
         yield {
           type: 'thread.history',
           result: {
@@ -322,11 +325,15 @@ async function* observeThread(
         part.type === 'start' ||
         (part.type === 'step-start' && typeof part.payload.messageId === 'string')
       ) {
-        if (typeof part.payload.messageId !== 'string')
-          throw new Error('Native response is missing its assistant message ID')
         watchingJob = true
-        yield { type: 'thread.started', runId: part.runId, messageId: part.payload.messageId }
-      } else {
+        // A thread subscription can replay starts and tools older than the saved history page.
+        streamRunId = subscription.activeRunId() ?? streamRunId
+        if (part.runId === streamRunId) {
+          if (typeof part.payload.messageId !== 'string')
+            throw new Error('Native response is missing its assistant message ID')
+          yield { type: 'thread.started', runId: part.runId, messageId: part.payload.messageId }
+        }
+      } else if (part.runId === streamRunId) {
         const event = projectChunk(part)
         if (event) yield { type: 'thread.output', runId: part.runId, event }
       }

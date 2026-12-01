@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import '@/lib/mastra/__test-utils__/managed-services'
 import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
-import { getNativeModel, isLanguageModel } from '@/lib/mastra/registry'
+import { getModelRegistry, getNativeModel, isLanguageModel } from '@/lib/mastra/registry'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import { readWorkflowSnapshot, setWorkflowState } from '@/lib/yjs/workflow-session'
@@ -301,6 +301,28 @@ describe('late registry defaults and registry feedback', () => {
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(
       'alibaba-cn/deepseek-v4-pro'
     )
+  })
+  it.each([
+    ['openai/gpt-6-astra', 'OpenAI'],
+    ['deepseek/deepseek-v4-pro', 'DeepSeek'],
+  ])('puts the qualified provider first when searching for %s', async (id, providerName) => {
+    useModelRegistry.setState(await getModelRegistry())
+    mount('')
+    const input = container.querySelector('input')!
+    type(input, `openrouter/${id}`)
+    act(() => document.querySelector<HTMLButtonElement>('button[aria-label="OpenRouter"]')!.click())
+    type(input, id.slice(0, -1))
+    const firstGroup = document.querySelector('[role="dialog"] button[aria-label]')
+    expect(firstGroup).toHaveAttribute('aria-label', providerName)
+    expect(firstGroup).toHaveAttribute('data-active', 'true')
+    type(input, id.toUpperCase())
+    const firstItem = document.querySelector<HTMLButtonElement>('[data-option-index="0"]')!
+    expect(firstItem.textContent).toBe(id.split('/')[1])
+    firstItem.scrollIntoView = vi.fn()
+    for (const key of ['ArrowDown', 'Enter']) {
+      act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })))
+    }
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(id)
   })
   it('refreshes provider group names and icons when the registry arrives after opening', () => {
     mount('')
