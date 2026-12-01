@@ -7,6 +7,7 @@ services:
       timeout: 3s
       retries: 5
   tradinggoose:
+    stop_grace_period: 750s
     build:
       context: .
       dockerfile: docker/app.Dockerfile

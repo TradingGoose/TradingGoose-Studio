@@ -15,7 +15,7 @@ import { formatTemplate } from '@/i18n/utils'
 import {
   getModelGroups,
   getModelOptions,
-  getRegistryModel,
+  rankModelSearchResults,
   useModelRegistry,
 } from '@/stores/model-registry'
 
@@ -47,42 +47,17 @@ function CopilotModelPicker({
   const inputRef = useRef<HTMLInputElement>(null)
   const popupRef = useRef<HTMLDivElement>(null)
   const currentId = row.model.trim() ? getCopilotModelId(row) : ''
-  const query = search.trim()
-  const normalizedQuery = query.toLowerCase()
-  const filtered = options.filter((option) =>
-    option.searchLabel.toLowerCase().includes(normalizedQuery)
+  const query = search.trim().toLowerCase()
+  const matches = options.filter((option) => option.searchLabel.toLowerCase().includes(query))
+  const groupIds = new Set(matches.map((option) => option.group))
+  const { items: filtered, groups: visibleGroups } = rankModelSearchResults(
+    query,
+    matches,
+    groups.filter((group) => groupIds.has(group.id))
   )
-  const enteredId = query || currentId
-  // Registered provider IDs and model IDs can both contain slashes.
-  const enteredGroup = groups
-    .filter((group) => enteredId.startsWith(`${group.id}/`))
-    .sort((a, b) => b.id.length - a.id.length)[0]
-  if (
-    enteredGroup &&
-    !options.some((option) => option.id === enteredId) &&
-    getRegistryModel(enteredId)?.toolCall !== false
-  ) {
-    const parsed = CopilotSettingsSchema.shape.models.element.safeParse({
-      provider: enteredGroup.id,
-      model: enteredId.slice(enteredGroup.id.length + 1),
-    })
-    if (parsed.success) {
-      filtered.push({
-        id: getCopilotModelId(parsed.data),
-        label: parsed.data.model,
-        group: enteredGroup.id,
-        searchLabel: enteredId,
-        icon: enteredGroup.icon,
-      })
-    }
-  }
-  const groupIds = new Set(filtered.map((option) => option.group))
-  const visibleGroups = groups.filter((group) => groupIds.has(group.id))
   const resolvedGroup = visibleGroups.some((group) => group.id === activeGroup)
     ? activeGroup
-    : enteredGroup && groupIds.has(enteredGroup.id)
-      ? enteredGroup.id
-      : (visibleGroups[0]?.id ?? '')
+    : (visibleGroups[0]?.id ?? '')
   const activeItems = filtered.filter((option) => option.group === resolvedGroup)
 
   function select(id: string, provider: string) {
@@ -164,10 +139,8 @@ function CopilotModelPicker({
               } else if (event.key === 'Enter') {
                 event.preventDefault()
                 event.stopPropagation()
-                const item =
-                  activeItems.find((item) => item.id === highlightedId) ??
-                  activeItems.find((item) => item.id === enteredId) ??
-                  activeItems[0]
+                const preferredId = highlightedId ?? (query ? null : currentId)
+                const item = activeItems.find((item) => item.id === preferredId) ?? activeItems[0]
                 if (item) select(item.id, item.group)
               }
             }}
@@ -240,9 +213,11 @@ export function CopilotSettingsFields({
           {registryCopy.loadingModels}
         </p>
       ) : null}
-      {error || (!isLoading && !providers.length) ? (
+      {error ? (
         <div role='alert' className='space-y-2 text-destructive text-sm'>
-          <p>{registryCopy.modelRegistryUnavailable}</p>
+          <p>
+            {registryCopy.modelRegistryUnavailable} {error}
+          </p>
           <Button type='button' variant='outline' disabled={isLoading} onClick={() => void load()}>
             {registryCopy.retryModels}
           </Button>

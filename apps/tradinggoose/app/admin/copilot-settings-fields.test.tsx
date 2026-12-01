@@ -5,7 +5,10 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import type { CopilotSettings } from '@/lib/copilot/settings'
-import { useModelRegistry } from '@/stores/model-registry'
+import '@/lib/mastra/__test-utils__/managed-services'
+import type { ReasoningOption } from '@/lib/mastra/reasoning'
+import { getModelRegistry } from '@/lib/mastra/registry'
+import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
 import { CopilotSettingsFields } from './copilot-settings-fields'
 
 let root: Root
@@ -15,6 +18,9 @@ let settings: CopilotSettings
 const environment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 const originalRegistry = useModelRegistry.getState()
 const loadRegistry = vi.fn(async () => {})
+const reasoningOptions: ReasoningOption[] = [
+  { type: 'effort', values: ['low', 'high'], defaultValue: 'low' },
+]
 const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 
 function Harness({ initial }: { initial: CopilotSettings }) {
@@ -83,18 +89,28 @@ beforeEach(() => {
         id: 'openai',
         name: 'OpenAI',
         models: [
-          { id: 'openai/first', toolCall: true },
-          { id: 'openai/second' },
-          { id: 'openai/listed-model' },
+          { id: 'openai/first', toolCall: true, reasoningOptions },
+          { id: 'openai/second', toolCall: true, reasoningOptions },
+          { id: 'openai/listed-model', toolCall: true, reasoningOptions },
           { id: 'openai/no-tools', toolCall: false },
+          { id: 'openai/unknown-tools' },
+          { id: 'openai/no-reasoning', toolCall: true, reasoningOptions: [] },
+          { id: 'openai/unknown-reasoning', toolCall: true },
         ],
       },
       {
         id: 'anthropic',
         name: 'Anthropic',
-        models: [{ id: 'anthropic/first' }, { id: 'anthropic/second' }],
+        models: [
+          { id: 'anthropic/first', toolCall: true, reasoningOptions },
+          { id: 'anthropic/second', toolCall: true, reasoningOptions },
+        ],
       },
-      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek/deepseek-chat' }] },
+      {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [{ id: 'deepseek/deepseek-chat', toolCall: true, reasoningOptions }],
+      },
     ],
     isLoading: false,
     error: undefined,
@@ -118,26 +134,49 @@ afterEach(() => {
   else Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
 })
 
-it('adds an exact future model through the searchable picker without registry or pricing membership', async () => {
+it('refuses an unlisted typed ID and still selects a listed model', async () => {
   await render({ models: [] })
   expect(container.textContent).toContain('No models configured')
   await click('Add model')
   expect(container.querySelector('[role="alert"]')).not.toBeNull()
   await openPicker(0)
-  expect(searchInput()).toHaveAttribute('placeholder', 'Search models or enter provider/model')
+  expect(searchInput()).toHaveAttribute('placeholder', 'Search models')
   await search('openai/brand-new-model-2027')
+  expect(candidate('brand-new-model-2027')).toBeUndefined()
   await key('Enter')
-  expect(settings).toEqual({
-    models: [{ provider: 'openai', model: 'brand-new-model-2027' }],
-  })
+  expect(settings).toEqual({ models: [{ provider: 'openai', model: '' }] })
+  expect(container.querySelector('[role="alert"]')).not.toBeNull()
+  expect(container.querySelector('#copilot-model-0')).toHaveAttribute('aria-expanded', 'true')
+  await search('openai/listed-model')
+  await act(async () => candidate('listed-model').click())
+  expect(settings).toEqual({ models: [{ provider: 'openai', model: 'listed-model' }] })
   expect(container.querySelector('[role="alert"]')).toBeNull()
   expect(container.querySelector('#copilot-model-0')).toHaveAttribute('aria-expanded', 'false')
-  expect(container.querySelector('#copilot-model-0')?.textContent).toBe('brand-new-model-2027')
+  expect(container.querySelector('#copilot-model-0')?.textContent).toBe('listed-model')
   expect(container.querySelector('#copilot-model-0')).toHaveAttribute(
     'title',
-    'openai/brand-new-model-2027'
+    'openai/listed-model'
   )
   expect(loadRegistry).toHaveBeenCalledOnce()
+})
+
+it('requires affirmative tools and active reasoning only for the Agent and Copilot projection', () => {
+  const toolModels = getModelOptions(true).map(({ id }) => id)
+  const allModels = getModelOptions().map(({ id }) => id)
+  expect(toolModels).toContain('openai/first')
+  expect(toolModels).not.toContain('openai/no-tools')
+  expect(toolModels).not.toContain('openai/unknown-tools')
+  expect(toolModels).not.toContain('openai/no-reasoning')
+  expect(toolModels).not.toContain('openai/unknown-reasoning')
+  expect(allModels).toEqual(
+    expect.arrayContaining([
+      'openai/first',
+      'openai/no-tools',
+      'openai/unknown-tools',
+      'openai/no-reasoning',
+      'openai/unknown-reasoning',
+    ])
+  )
 })
 
 it('uses native provider sidebar choices and searches provider names with full model IDs', async () => {
@@ -156,25 +195,37 @@ it('uses native provider sidebar choices and searches provider names with full m
   })
 })
 
-it('omits known models without function tools and does not reinsert them as manual choices', async () => {
+it('omits missing tools or active reasoning without reinserting manual choices', async () => {
   await render({ models: [{ provider: 'openai', model: 'first' }] })
   await openPicker(0)
   expect(candidate('no-tools')).toBeUndefined()
   expect(candidate('first')).toBeDefined()
-  await search('openai/no-tools')
-  expect(candidate('no-tools')).toBeUndefined()
-  await key('Enter')
-  expect(settings.models).toEqual([{ provider: 'openai', model: 'first' }])
+  for (const id of ['no-tools', 'unknown-tools', 'no-reasoning', 'unknown-reasoning']) {
+    await search(`openai/${id}`)
+    expect(candidate(id)).toBeUndefined()
+    await key('Enter')
+    expect(settings.models).toEqual([{ provider: 'openai', model: 'first' }])
+  }
 })
 
 it('preserves namespaced provider and model IDs using the longest known provider prefix', async () => {
   useModelRegistry.setState({
     providers: [
-      { id: 'private', name: 'Private', models: [{ id: 'private/other' }] },
+      {
+        id: 'private',
+        name: 'Private',
+        models: [{ id: 'private/other', toolCall: true, reasoningOptions }],
+      },
       {
         id: 'private/inference',
         name: 'Private inference',
-        models: [{ id: 'private/inference/accounts/team/models/exact-model' }],
+        models: [
+          {
+            id: 'private/inference/accounts/team/models/exact-model',
+            toolCall: true,
+            reasoningOptions,
+          },
+        ],
       },
     ],
   })
@@ -189,42 +240,36 @@ it('preserves namespaced provider and model IDs using the longest known provider
     provider: 'private/inference',
     model: 'accounts/team/models/exact-model',
   })
-  await choose(
-    0,
-    'private/inference/accounts/team/models/new-model',
-    'accounts/team/models/new-model'
-  )
+  await openPicker(0)
+  await search('private/inference/accounts/team/models/new-model')
+  expect(candidate('accounts/team/models/new-model')).toBeUndefined()
+  await key('Enter')
   expect(settings).toEqual({
-    models: [{ provider: 'private/inference', model: 'accounts/team/models/new-model' }],
+    models: [{ provider: 'private/inference', model: 'accounts/team/models/exact-model' }],
   })
 })
 
-it('commits the exact qualified native ID ahead of a longer matching gateway model', async () => {
-  useModelRegistry.setState({
-    providers: [
-      {
-        id: 'openrouter',
-        name: 'OpenRouter',
-        models: [{ id: 'openrouter/anthropic/future-model-preview' }],
-      },
-      { id: 'anthropic', name: 'Anthropic', models: [{ id: 'anthropic/listed' }] },
-    ],
-  })
-  await render({
-    models: [{ provider: 'openrouter', model: 'anthropic/future-model-preview' }],
-  })
+it('prioritizes the qualified provider and identifies the serving provider for routed matches', async () => {
+  useModelRegistry.setState(await getModelRegistry())
+  await render({ models: [{ provider: 'openrouter', model: 'openai/gpt-6-astra-pro' }] })
   await openPicker(0)
-  await search('anthropic/future-model')
-  expect(document.querySelector('button[aria-label="Anthropic"]')).toHaveAttribute(
-    'data-active',
-    'true'
-  )
-  expect(candidate('future-model')).toBeDefined()
-  expect(candidate('anthropic/future-model-preview')).toBeUndefined()
+  await search('openai/gpt-6-astra')
+  const firstGroup = document.querySelector('[role="dialog"] button[aria-label]')
+  expect(firstGroup).toHaveAttribute('aria-label', 'OpenAI')
+  expect(firstGroup).toHaveAttribute('data-active', 'true')
+  expect(candidate('gpt-6-astra')).toBeDefined()
+  await click('OpenRouter')
+  expect(candidate('openrouter/openai/gpt-6-astra')).toBeDefined()
+  await search('OPENAI/GPT-6-ASTRA')
   await key('Enter')
-  expect(settings).toEqual({
-    models: [{ provider: 'anthropic', model: 'future-model' }],
-  })
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'gpt-6-astra' }])
+
+  await openPicker(0)
+  await search('openai/gpt-oss-120b')
+  expect(document.querySelector('button[aria-label="OpenAI"]')).toBeNull()
+  await click('Together AI')
+  await act(async () => candidate('togetherai/openai/gpt-oss-120b').click())
+  expect(settings.models).toEqual([{ provider: 'togetherai', model: 'openai/gpt-oss-120b' }])
 })
 
 it('commits the exact listed ID when a longer model appears first in the same provider', async () => {
@@ -233,7 +278,10 @@ it('commits the exact listed ID when a longer model appears first in the same pr
       {
         id: 'openai',
         name: 'OpenAI',
-        models: [{ id: 'openai/future-model-preview' }, { id: 'openai/future-model' }],
+        models: [
+          { id: 'openai/future-model-preview', toolCall: true, reasoningOptions },
+          { id: 'openai/future-model', toolCall: true, reasoningOptions },
+        ],
       },
     ],
   })
@@ -242,6 +290,7 @@ it('commits the exact listed ID when a longer model appears first in the same pr
   })
   await openPicker(0)
   await search('openai/future-model')
+  expect(document.querySelector('[data-option-index="0"]')?.textContent).toBe('future-model')
   await key('Enter')
   expect(settings).toEqual({
     models: [{ provider: 'openai', model: 'future-model' }],
@@ -259,7 +308,31 @@ it('shows loading and retry states without offering fixed providers', async () =
   )
   await click('Try again')
   expect(loadRegistry).toHaveBeenCalledTimes(2)
+  await act(async () => useModelRegistry.setState({ error: undefined, providers: [] }))
+  expect(container.querySelector('[role="alert"]')).toBeNull()
   expect(settings.models).toEqual([])
+})
+
+it('retains the last registry on an unreadable response until retry returns an empty catalog', async () => {
+  const providers = useModelRegistry.getState().providers
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response('<html>failure</html>', { status: 500 }))
+    .mockResolvedValueOnce(new Response(''))
+    .mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  try {
+    for (const status of [500, 200]) {
+      await originalRegistry.load()
+      expect(useModelRegistry.getState().providers).toBe(providers)
+      expect(useModelRegistry.getState().error).toContain(`HTTP ${status}`)
+    }
+    await originalRegistry.load()
+    expect(useModelRegistry.getState().providers).toEqual([])
+    expect(useModelRegistry.getState().error).toBeUndefined()
+    expect(fetch).toHaveBeenCalledTimes(3)
+  } finally {
+    fetch.mockRestore()
+  }
 })
 
 it('keeps an unlisted saved choice visible and leaves settings unchanged on registry failure', async () => {
@@ -268,7 +341,11 @@ it('keeps an unlisted saved choice visible and leaves settings unchanged on regi
   }
   await render(original)
   await openPicker(0)
-  expect(candidate('future-model')).toBeDefined()
+  expect(candidate('future-model')).toBeUndefined()
+  expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
+  await search('openai/future-model')
+  await key('Enter')
+  expect(settings).toEqual(original)
   await key('Escape')
   await act(async () => useModelRegistry.setState({ providers: [], error: 'Unavailable' }))
   expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
@@ -325,13 +402,13 @@ it('validates duplicate exact pairs while allowing the same model name under dif
   expect(settings.models[1]).toEqual({ provider: 'openai', model: 'first' })
 })
 
-it('canonicalizes pasted outer whitespace when committing an exact custom model', async () => {
+it('trims pasted outer whitespace when selecting an exact listed model', async () => {
   await render({ models: [{ provider: 'openai', model: 'first' }] })
   await openPicker(0)
-  await search(' openai/future-model ')
+  await search(' openai/listed-model ')
   await key('Enter')
   expect(settings).toEqual({
-    models: [{ provider: 'openai', model: 'future-model' }],
+    models: [{ provider: 'openai', model: 'listed-model' }],
   })
 })
 

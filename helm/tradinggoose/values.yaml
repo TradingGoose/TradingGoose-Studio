@@ -14,6 +14,7 @@ global:
 
 # Main TradingGoose application configuration
 app:
+  terminationGracePeriodSeconds: 750
   # Enable/disable the main application
   enabled: true
   
@@ -92,6 +93,7 @@ app:
   
   # Service configuration
   service:
+    annotations: {}
     type: ClusterIP
     port: 3000
     targetPort: 3000
@@ -218,6 +220,10 @@ migrations:
     runAsNonRoot: true
     runAsUser: 1001
 
+# Public PEM roots in ca.crt in an existing ConfigMap in the release namespace.
+# Required for internal PostgreSQL TLS. Optional for an external database using a private CA.
+databaseCAConfigMap: ""
+
 # PostgreSQL database configuration
 postgresql:
   # Enable/disable internal PostgreSQL deployment
@@ -276,7 +282,7 @@ postgresql:
       size: 4096  # Key size in bits
     # Issuer reference (REQUIRED if tls.enabled is true)
     issuerRef:
-      name: selfsigned-cluster-issuer  # Name of your cert-manager Issuer/ClusterIssuer
+      name: ""  # Existing issuer that signs the server certificate with the trusted CA
       kind: ClusterIssuer  # ClusterIssuer or Issuer
       group: ""  # Optional: cert-manager.io (leave empty for default)
     # Additional DNS names (optional)
@@ -325,7 +331,7 @@ externalDatabase:
   database: tradinggoose
   
   # SSL configuration
-  sslMode: require
+  sslMode: verify-full
 
 # Ollama local AI models configuration
 ollama:

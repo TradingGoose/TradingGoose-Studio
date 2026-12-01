@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { type CopilotSettings, DEFAULT_COPILOT_SETTINGS } from '@/lib/copilot/settings'
+import { recoverInterruptedDocuments } from '@/lib/knowledge/documents/claim'
 
 const {
   mockEq,
@@ -32,6 +33,10 @@ const transactionStore = {
   insert: (...args: unknown[]) => mockInsert(...args),
   select: (...args: unknown[]) => mockSelect(...args),
 }
+
+vi.mock('@/lib/knowledge/documents/claim', () => ({
+  recoverInterruptedDocuments: vi.fn(async () => 0),
+}))
 
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -259,6 +264,7 @@ describe('system settings service', () => {
       TriggerExecutionBusyError
     )
 
+    expect(recoverInterruptedDocuments).toHaveBeenCalledBefore(mockTransactionExecute)
     expect(mockTransactionExecute).toHaveBeenCalledOnce()
     expect(mockInsert).not.toHaveBeenCalled()
   })

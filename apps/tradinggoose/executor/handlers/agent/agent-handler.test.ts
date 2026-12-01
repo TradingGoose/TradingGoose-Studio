@@ -1,9 +1,11 @@
+import * as mastraLlm from '@mastra/core/llm'
 import { InMemoryStore } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
 import type { TraceSpan } from '@/lib/logs/types'
-import '@/lib/mastra/__test-utils__/managed-services'
-import { createConfiguredLanguageModel } from '@/lib/mastra/connections'
+import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
+import { resolveConfiguredModel } from '@/lib/mastra/connections'
+import { createNativeModel } from '@/lib/mastra/native-reasoning'
 import { getInferenceFacts, withInferenceFacts } from '@/lib/mastra/result'
 import { getAgentMemory, getNativeMemoryStore } from '@/lib/mastra/runtime'
 import { sumNativeUsage } from '@/lib/mastra/usage'
@@ -11,9 +13,11 @@ import { mcpService } from '@/lib/mcp/service'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
 import { createChatOutputEventReader } from '@/lib/workflows/chat-output'
 
-vi.mock('@/lib/mastra/connections', async (original) => ({
-  ...(await original<typeof import('@/lib/mastra/connections')>()),
-  createConfiguredLanguageModel: vi.fn(() => state.model),
+vi.mock('@mastra/core/llm', { spy: true })
+vi.mock('@/lib/mastra/connections', { spy: true })
+vi.mock('@/lib/mastra/native-reasoning', async (original) => ({
+  ...(await original<typeof import('@/lib/mastra/native-reasoning')>()),
+  createNativeModel: vi.fn(() => state.model),
 }))
 vi.mock('@/lib/mastra/usage-processors', () => ({
   usageProcessors: async (scope: unknown) => {
@@ -65,6 +69,8 @@ import { Agent } from '@mastra/core/agent'
 import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getBlock } from '@/blocks'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import { ExaBlock } from '@/blocks/blocks/exa'
 import { Executor } from '@/executor'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import {
@@ -75,8 +81,13 @@ import {
 import type { ExecutionContext, StreamingExecution } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
+import { exaGetContentsTool, exaSearchTool } from '@/tools/exa'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
+
+const { createNativeModel: realCreateNativeModel } = await vi.importActual<
+  typeof import('@/lib/mastra/native-reasoning')
+>('@/lib/mastra/native-reasoning')
 
 const state = vi.hoisted(() => ({
   storage: undefined as unknown as InMemoryStore,
@@ -122,6 +133,14 @@ const schema = {
   properties: { query: { type: 'string' as const } },
   required: ['query'],
 }
+const answerFormat = {
+  schema: {
+    type: 'object',
+    properties: { answer: { type: 'number' } },
+    required: ['answer'],
+    additionalProperties: false,
+  },
+}
 const customTool = {
   type: 'custom-tool',
   toolId: 'custom_lookup',
@@ -147,12 +166,13 @@ const customDefinition: ToolConfig = {
   inputSchema: schema,
   request: { url: '/api/function/execute', method: 'POST', headers: () => ({}) },
 }
-function fixture(text = 'Native response') {
+function fixture(text = 'Native response', toolText?: string) {
   return new MastraLanguageModelV2Mock({
     doGenerate: async (options) => ({
       content:
         options.toolChoice?.type === 'tool'
           ? [
+              ...(toolText ? [{ type: 'text' as const, text: toolText }] : []),
               {
                 type: 'tool-call' as const,
                 toolCallId: crypto.randomUUID(),
@@ -164,17 +184,6 @@ function fixture(text = 'Native response') {
       finishReason: options.toolChoice?.type === 'tool' ? 'tool-calls' : 'stop',
       usage,
       warnings: [],
-    }),
-    doStream: async () => ({
-      stream: new ReadableStream({
-        start(controller) {
-          controller.enqueue({ type: 'text-start', id: 'text' })
-          controller.enqueue({ type: 'text-delta', id: 'text', delta: text })
-          controller.enqueue({ type: 'text-end', id: 'text' })
-          controller.enqueue({ type: 'finish', finishReason: 'stop', usage })
-          controller.close()
-        },
-      }),
     }),
   })
 }
@@ -205,7 +214,11 @@ function createOwnedTestToolSet(
 }
 
 beforeEach(() => {
+  managedServices.credentials.openai = { defaultApiKey: 'fixture-key' }
+  managedServices.credentials.google = { apiKey: 'fixture-key' }
+  managedServices.credentials.deepseek = { apiKey: 'fixture-key' }
   vi.clearAllMocks()
+  vi.mocked(getBlock).mockImplementation((type) => (type === 'agent' ? AgentBlock : undefined))
   state.storage = new InMemoryStore()
   state.memory = new Memory({ storage: state.storage })
   state.model = fixture()
@@ -240,6 +253,75 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('native Agent workflow execution', () => {
+  it.each(['openai/gpt-4o', 'openrouter/openai/gpt-audio'])(
+    'rejects a listed tool model without active reasoning levels before preparation: %s',
+    async (model) => {
+      await expect(
+        new AgentBlockHandler().execute(block, { model, tools: [customTool] }, context())
+      ).rejects.toThrow('Select an Agent model with active reasoning levels')
+      expect(resolveConfiguredModel).not.toHaveBeenCalled()
+      expect(getToolAsync).not.toHaveBeenCalled()
+      expect(state.finance).not.toHaveBeenCalled()
+      expect(state.configurations).toHaveLength(0)
+    }
+  )
+
+  it('rejects an eligible model with no published reasoning controls before preparation', async () => {
+    const model = 'google/gemini-2.5-pro'
+    const options = vi.mocked(mastraLlm.getModelReasoningOptions).mockReturnValue([])
+    try {
+      await expect(
+        new AgentBlockHandler().execute(block, { model, tools: [customTool] }, context())
+      ).rejects.toThrow('Select an Agent model with active reasoning levels')
+      expect(options).toHaveBeenCalledWith(model)
+      expect(resolveConfiguredModel).not.toHaveBeenCalled()
+      expect(getToolAsync).not.toHaveBeenCalled()
+      expect(state.finance).not.toHaveBeenCalled()
+      expect(state.configurations).toHaveLength(0)
+    } finally {
+      options.mockRestore()
+    }
+  })
+
+  it('rejects an unsupported workflow reasoning choice before admitting inference', async () => {
+    await expect(
+      new AgentBlockHandler().execute(
+        block,
+        { model: 'openai/gpt-5', reasoningEffort: 'max', userPrompt: 'Answer' },
+        context()
+      )
+    ).rejects.toThrow(/unsupported/i)
+    expect(state.finance).not.toHaveBeenCalled()
+    expect(state.configurations).toHaveLength(0)
+  })
+
+  it.each([
+    ['openai/gpt-5', undefined, 'low'],
+    ['openai/gpt-5', null, 'low'],
+    ['openai/gpt-5', '', 'low'],
+    ['openai/gpt-5', 'low', 'low'],
+    ['openai/gpt-5', 'high', 'high'],
+    ['google/gemini-2.5-pro', 'high', 'high'],
+    ['google/gemini-2.5-flash', 'medium', 'medium'],
+    ['deepseek/deepseek-v4-pro', 'max', 'max'],
+  ] as const)('passes %s workflow choice %s to Mastra as %s', async (model, value, expected) => {
+    const [providerId, modelId] = model.split('/')
+    await new AgentBlockHandler().execute(
+      block,
+      {
+        model,
+        userPrompt: 'Answer',
+        reasoningEffort: value,
+      },
+      context()
+    )
+    expect(createNativeModel).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId, modelId }),
+      expected
+    )
+    expect(state.model.doGenerateCalls).toHaveLength(1)
+  })
+
   it.each([
     { apiKey: undefined, expectedKey: undefined, funding: 'account' },
     { apiKey: '', expectedKey: undefined, funding: 'account' },
@@ -251,33 +333,14 @@ describe('native Agent workflow execution', () => {
     async ({ apiKey, expectedKey, funding }) => {
       await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', apiKey, userPrompt: 'Answer' },
+        { model: 'openai/gpt-5', apiKey, userPrompt: 'Answer' },
         context()
       )
       expect(state.finance).toHaveBeenCalledWith(
         expect.objectContaining({ funding, actorUserId: 'user-1', workflowId: 'workflow-1' })
       )
-      expect(createConfiguredLanguageModel).toHaveBeenCalledWith('openai/gpt-4.1', expectedKey)
+      expect(resolveConfiguredModel).toHaveBeenCalledWith('openai/gpt-5', expectedKey)
       expect(JSON.stringify(state.finance.mock.calls)).not.toContain('caller-key')
-    }
-  )
-
-  it.each(
-    [0, -1, 1.5, Number.POSITIVE_INFINITY, 'invalid', '0', false, [], {}].map((maxSteps) => ({
-      maxSteps,
-    }))
-  )(
-    'rejects invalid Max Steps $maxSteps before admission or model contact',
-    async ({ maxSteps }) => {
-      await expect(
-        new AgentBlockHandler().execute(
-          block,
-          { model: 'openai/gpt-4.1', maxSteps: maxSteps as any },
-          context()
-        )
-      ).rejects.toThrow('Max Steps must be a positive integer')
-      expect(state.finance).not.toHaveBeenCalled()
-      expect(state.configurations).toHaveLength(0)
     }
   )
 
@@ -288,7 +351,7 @@ describe('native Agent workflow execution', () => {
         new AgentBlockHandler().execute(
           block,
           {
-            model: 'openai/gpt-4.1',
+            model: 'openai/gpt-5',
             tools: [{ type: 'missing-block', usageControl }],
           },
           context()
@@ -303,7 +366,7 @@ describe('native Agent workflow execution', () => {
   it('omits disabled tools before resolving or exposing them to the model', async () => {
     await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', tools: [{ type: 'missing-block', usageControl: 'none' }] },
+      { model: 'openai/gpt-5', tools: [{ type: 'missing-block', usageControl: 'none' }] },
       context()
     )
     expect(state.model.doGenerateCalls.every((call: any) => !call.tools?.length)).toBe(true)
@@ -329,7 +392,7 @@ describe('native Agent workflow execution', () => {
       const result = new AgentBlockHandler().execute(
         block,
         {
-          model: 'openai/gpt-4.1',
+          model: 'openai/gpt-5',
           tools: [{ type: 'search', operation, usageControl: 'force' }],
         },
         context()
@@ -366,7 +429,7 @@ describe('native Agent workflow execution', () => {
     const handler = new AgentBlockHandler()
     const first = await handler.execute(
       block,
-      { model: 'openai/gpt-4.1', memories, userPrompt: userText },
+      { model: 'openai/gpt-5', memories, userPrompt: userText },
       context()
     )
     if (first === null || typeof first !== 'object' || !('content' in first))
@@ -390,7 +453,7 @@ describe('native Agent workflow execution', () => {
     const later = await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         memories: { memories: [{ data: laterMemories }] },
         userPrompt: nextUserText,
       },
@@ -423,26 +486,24 @@ describe('native Agent workflow execution', () => {
     const result = await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         systemPrompt: 'Follow the policy',
         userPrompt: 'Current question',
         memories: [
           { role: 'user', content: 'Previous question' },
           { role: 'assistant', content: 'Previous answer' },
         ],
-        maxTokens: 73,
-        temperature: 0,
       },
       context()
     )
     expect(result).toMatchObject({
       content: 'Native response',
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       tokens: { prompt: 2, completion: 3, total: 5 },
       cost: { status: 'unavailable' },
     })
-    expect(state.model.doGenerateCalls[0].maxOutputTokens).toBe(73)
-    expect(state.model.doGenerateCalls[0].temperature).toBe(0)
+    expect(state.model.doGenerateCalls[0].maxOutputTokens).toBeUndefined()
+    expect(state.model.doGenerateCalls[0].temperature).toBeUndefined()
     expect(JSON.stringify(state.model.doGenerateCalls[0].prompt)).toContain('Follow the policy')
     expect(JSON.stringify(state.model.doGenerateCalls[0].prompt)).toContain('Previous answer')
   })
@@ -452,21 +513,13 @@ describe('native Agent workflow execution', () => {
     const output = await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Return answer',
-        responseFormat: {
-          name: 'answer',
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: JSON.stringify({ ...answerFormat, name: 'answer' }),
       },
       context()
     )
-    expect(output).toMatchObject({ answer: 42, model: 'openai/gpt-4.1', tokens: { total: 5 } })
+    expect(output).toMatchObject({ answer: 42, model: 'openai/gpt-5', tokens: { total: 5 } })
     expect(output).not.toHaveProperty('content')
   })
 
@@ -487,124 +540,44 @@ describe('native Agent workflow execution', () => {
     await handler.execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         apiKey: 'tenant-one',
       },
       context()
     )
-    await handler.execute(block, { model: 'openai/gpt-4.1', apiKey: 'tenant-two' }, context())
-    expect(
-      vi.mocked(createConfiguredLanguageModel).mock.calls.map(([_model, apiKey]) => apiKey)
-    ).toEqual(['tenant-one', 'tenant-two'])
+    await handler.execute(block, { model: 'openai/gpt-5', apiKey: 'tenant-two' }, context())
+    expect(vi.mocked(resolveConfiguredModel).mock.calls.map(([_model, apiKey]) => apiKey)).toEqual([
+      'tenant-one',
+      'tenant-two',
+    ])
     expect(process.env.OPENAI_API_KEY).toBe(original)
   })
 
-  it('streams native text and retains final workflow metadata', async () => {
-    const result = (await new AgentBlockHandler().execute(
-      block,
-      {
-        model: 'openai/gpt-4.1',
-        userPrompt: 'Stream it',
-      },
-      context({ stream: true })
-    )) as StreamingExecution
-    expect(await new Response(result.stream).text()).toBe('Native response')
-    expect(result.execution.output).toMatchObject({
-      content: 'Native response',
-      tokens: { total: 5 },
-      cost: { status: 'unavailable' },
-    })
-  })
-
   it.each([
-    {
-      name: 'tool-free text',
-      tools: false,
-      usageControl: 'auto',
-      maxSteps: 5,
-      structured: false,
-    },
-    {
-      name: 'reserved final step',
-      tools: true,
-      usageControl: 'auto',
-      maxSteps: 1,
-      structured: false,
-    },
-    {
-      name: 'completed forced tool',
-      tools: true,
-      usageControl: 'force',
-      maxSteps: 2,
-      structured: false,
-    },
-    {
-      name: 'early tool-enabled answer',
-      tools: true,
-      usageControl: 'auto',
-      maxSteps: 5,
-      structured: false,
-    },
-    {
-      name: 'structured answer',
-      tools: false,
-      usageControl: 'auto',
-      maxSteps: 1,
-      structured: true,
-    },
-  ] as const)('delivers $name after native completion and validation', async (scenario) => {
-    const parts = scenario.structured ? ['{"answer":', '42}'] : ['Final ', 'answer']
+    ['tool-free text', undefined, false],
+    ['completed forced tool', 'force', false],
+    ['early tool-enabled answer', 'auto', false],
+    ['structured answer', undefined, true],
+  ] as const)('publishes %s after validation', async (_name, usageControl, structured) => {
+    const answer = structured ? '{"answer":42}' : 'Final answer'
+    const model = fixture(answer, 'Searching...')
     let finish: (() => void) | undefined
     state.model = new MastraLanguageModelV2Mock({
-      doStream: async (options) => ({
-        stream: new ReadableStream({
-          start(controller) {
-            const forced = options.toolChoice?.type === 'tool'
-            controller.enqueue({ type: 'text-start', id: 'text' })
-            controller.enqueue({
-              type: 'text-delta',
-              id: 'text',
-              delta: forced ? 'Searching...' : parts[0],
-            })
-            if (options.toolChoice?.type === 'tool') {
-              controller.enqueue({ type: 'text-end', id: 'text' })
-              controller.enqueue({
-                type: 'tool-call',
-                toolCallId: 'streamed-lookup',
-                toolName: options.toolChoice.toolName,
-                input: '{"query":"lookup"}',
-              })
-              controller.enqueue({ type: 'finish', finishReason: 'tool-calls', usage })
-              controller.close()
-              return
-            }
-            finish = () => {
-              controller.enqueue({ type: 'text-delta', id: 'text', delta: parts[1] })
-              controller.enqueue({ type: 'text-end', id: 'text' })
-              controller.enqueue({ type: 'finish', finishReason: 'stop', usage })
-              controller.close()
-            }
-          },
-        }),
-      }),
+      doGenerate: async (options) => {
+        if (options.toolChoice?.type !== 'tool')
+          await new Promise<void>((resolve) => {
+            finish = resolve
+          })
+        return model.doGenerate(options)
+      },
     })
     const result = (await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Answer using available information',
-        maxSteps: scenario.maxSteps,
-        tools: scenario.tools ? [{ ...customTool, usageControl: scenario.usageControl }] : [],
-        responseFormat: scenario.structured
-          ? {
-              schema: {
-                type: 'object',
-                properties: { answer: { type: 'number' } },
-                required: ['answer'],
-                additionalProperties: false,
-              },
-            }
-          : undefined,
+        tools: usageControl ? [{ ...customTool, usageControl }] : [],
+        responseFormat: structured ? answerFormat : undefined,
       },
       context({ stream: true })
     )) as StreamingExecution
@@ -630,17 +603,19 @@ describe('native Agent workflow execution', () => {
         text += decoder.decode(value)
       }
     }
-    expect(text).toBe(parts.join(''))
+    expect(text).toBe(answer)
     expect(text).not.toContain('Searching...')
-    expect(result.execution.output).toMatchObject(
-      scenario.structured ? { answer: 42 } : { content: 'Final answer' }
-    )
-    expect(result.execution.output.tokens).toMatchObject({
-      total: scenario.usageControl === 'force' ? 10 : 5,
+    const turns = usageControl === 'force' ? 2 : 1
+    expect(state.model.doGenerateCalls).toHaveLength(turns)
+    expect(state.model.doStreamCalls).toHaveLength(0)
+    expect(result.execution.output).toMatchObject({
+      ...(structured ? { answer: 42 } : { content: answer }),
+      tokens: { total: turns * 5 },
+      cost: { status: 'unavailable' },
     })
   })
 
-  it.each(['model settings', 'schema', 'native setup'])(
+  it.each(['reasoning effort', 'schema', 'malformed JSON', 'native setup'])(
     'does not start cancellation polling when %s rejects before generation',
     async (failure) => {
       vi.useFakeTimers()
@@ -651,9 +626,10 @@ describe('native Agent workflow execution', () => {
           new AgentBlockHandler().execute(
             block,
             {
-              model: 'openai/gpt-4.1',
-              ...(failure === 'model settings' ? { temperature: 'invalid' as any } : {}),
+              model: 'openai/gpt-5',
+              ...(failure === 'reasoning effort' ? { reasoningEffort: 'max' } : {}),
               ...(failure === 'schema' ? { responseFormat: { schema: [] } } : {}),
+              ...(failure === 'malformed JSON' ? { responseFormat: '{"schema":' } : {}),
             },
             context({ shouldCancelExecution })
           )
@@ -712,7 +688,7 @@ describe('native Agent MCP integration', () => {
       })
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: selections },
+        { model: 'openai/gpt-5', tools: selections },
         context()
       )
       expect(result).toMatchObject({ content: 'Customers found' })
@@ -801,10 +777,7 @@ describe('native Agent MCP integration', () => {
           inputSchema: parameters,
         },
       ])
-      const native = await vi.importActual<typeof import('@/lib/mastra/connections')>(
-        '@/lib/mastra/connections'
-      )
-      state.model = await native.createConfiguredLanguageModel('openai/gpt-4.1', 'fixture-key')
+      vi.mocked(createNativeModel).mockImplementationOnce(realCreateNativeModel)
       vi.mocked(getToolAsync).mockResolvedValue({
         ...customDefinition,
         id: 'custom_dictionary',
@@ -826,7 +799,7 @@ describe('native Agent MCP integration', () => {
             }
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [configured] },
+        { model: 'openai/gpt-5', tools: [configured] },
         context()
       )
       expect(result).toMatchObject({ content: 'Done', tokens: { total: 10 } })
@@ -882,7 +855,7 @@ describe('native Agent MCP integration', () => {
       const result = await new AgentBlockHandler().execute(
         block,
         {
-          model: 'openai/gpt-4.1',
+          model: 'openai/gpt-5',
           tools: [{ ...mcpTool, usageControl, params: { ...mcpTool.params, toolName } }],
         },
         context()
@@ -910,7 +883,7 @@ describe('native Agent MCP integration', () => {
       vi.stubGlobal('fetch', fetcher)
       await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
+        { model: 'openai/gpt-5', tools: [mcpTool] },
         context({ isDeployedContext })
       )
       expect(getUserEntityPermissions).toHaveBeenCalledWith('user-1', 'workspace', 'workspace-1')
@@ -957,11 +930,7 @@ describe('native Agent MCP integration', () => {
       },
     ])
     await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
-        context()
-      )
+      new AgentBlockHandler().execute(block, { model: 'openai/gpt-5', tools: [mcpTool] }, context())
     ).rejects.toThrow('MCP input schema must be an object')
     expect(executeTool).not.toHaveBeenCalled()
     expect(state.model.doGenerateCalls).toEqual([])
@@ -969,11 +938,7 @@ describe('native Agent MCP integration', () => {
   it('rejects revoked workspace access before discovery', async () => {
     vi.mocked(getUserEntityPermissions).mockResolvedValueOnce(null)
     await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-4.1', tools: [mcpTool] },
-        context()
-      )
+      new AgentBlockHandler().execute(block, { model: 'openai/gpt-5', tools: [mcpTool] }, context())
     ).rejects.toThrow('Workspace access required')
     expect(mcpService.discoverServerTools).not.toHaveBeenCalled()
     expect(executeTool).not.toHaveBeenCalled()
@@ -1127,36 +1092,36 @@ describe('native named Force tools', () => {
     )
   })
 
-  it('fails actionably when the native run ends without completing its forced sequence', async () => {
-    state.model = new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'No call' }],
-        finishReason: 'stop',
-        usage,
-        warnings: [],
-      }),
-    })
-    const configured = [
-      {
-        id: 'required_lookup',
-        description: 'Lookup',
-        parameters: schema,
-        usageControl: 'force' as const,
-      },
-    ]
-    const tools = createOwnedTestToolSet(configured, context())
-    const policy = createForcedToolPolicy(configured)
-    const result = await new Agent({
-      id: 'unfinished',
-      name: 'Unfinished',
-      instructions: '',
-      model: state.model,
-      tools,
-    }).generate('Look up', { maxSteps: 2, prepareStep: policy.prepareStep })
-    expect(() => policy.assertComplete(result.steps)).toThrow(
-      'did not complete forced tools: required_lookup'
-    )
-  })
+  it.each([false, true])(
+    'refuses an answer after a skipped forced tool (structured=%s)',
+    async (structured) => {
+      state.model = new MastraLanguageModelV2Mock({
+        doGenerate: async () => ({
+          content: [{ type: 'text', text: structured ? '{"answer":42}' : 'Skipped the lookup' }],
+          finishReason: 'stop',
+          usage,
+          warnings: [],
+        }),
+      })
+      await expect(
+        new AgentBlockHandler().execute(
+          block,
+          {
+            model: 'openai/gpt-5',
+            tools: [customTool],
+            userPrompt: 'Look up',
+            responseFormat: structured ? answerFormat : undefined,
+          },
+          context()
+        )
+      ).rejects.toMatchObject({
+        message: expect.stringContaining('did not complete forced tools: custom_lookup'),
+        tokens: { total: 5 },
+      })
+      expect(state.model.doGenerateCalls).toHaveLength(1)
+      expect(executeTool).not.toHaveBeenCalled()
+    }
+  )
 
   it('keeps Force pending when a tool call fails', async () => {
     vi.mocked(executeTool).mockResolvedValue({ success: false, output: {}, error: 'Denied' })
@@ -1219,7 +1184,7 @@ describe('native forced sequence failures and completion accounting', () => {
         const result = new AgentBlockHandler()
           .execute(
             block,
-            { model: 'openai/gpt-4.1', maxSteps: 2, tools: [customTool], userPrompt: 'Lookup' },
+            { model: 'openai/gpt-5', tools: [customTool], userPrompt: 'Lookup' },
             context({ shouldCancelExecution })
           )
           .catch((error) => error)
@@ -1237,7 +1202,7 @@ describe('native forced sequence failures and completion accounting', () => {
           expect(output).toMatchObject({ content: 'Native response' })
           expect(state.model.doGenerateCalls.map((call: any) => call.toolChoice)).toEqual([
             { type: 'tool', toolName: 'custom_lookup' },
-            { type: 'none' },
+            { type: 'auto' },
           ])
         }
         const checks = shouldCancelExecution.mock.calls.length
@@ -1251,164 +1216,98 @@ describe('native forced sequence failures and completion accounting', () => {
     }
   )
   it.each([
-    { stream: false, maxSteps: 1, steps: 1 },
-    { stream: true, maxSteps: '1', steps: 1 },
-    { stream: false, maxSteps: 2, steps: 2 },
-    { stream: true, maxSteps: '2', steps: 2 },
-    { stream: false, maxSteps: undefined, steps: 5 },
-    { stream: false, maxSteps: '', steps: 5 },
-    { stream: false, maxSteps: '  ', steps: 5 },
-    { stream: false, maxSteps: 5, steps: 5 },
+    { name: 'Auto text', stream: false, forcedCount: 0, structured: false },
+    { name: 'streamed Auto text', stream: true, forcedCount: 0, structured: false },
+    { name: 'four forced tools', stream: false, forcedCount: 4, structured: false },
+    {
+      name: 'five forced tools and streamed text',
+      stream: true,
+      forcedCount: 5,
+      structured: false,
+    },
+    {
+      name: 'six forced tools and structured output',
+      stream: false,
+      forcedCount: 6,
+      structured: true,
+    },
   ])(
-    'rejects noncompliance at native maxSteps $maxSteps (stream=$stream), retaining completed usage',
-    async ({ stream, maxSteps, steps }) => {
-      state.nativeCost = { total: 0.006, status: 'estimated' }
-      const toolCall = () => ({
+    'reserves the final native step for an answer after $name',
+    async ({ stream, forcedCount, structured }) => {
+      const steps = Math.max(5, forcedCount + 1)
+      const answer = structured ? '{"answer":42}' : 'Final answer from available results'
+      const toolCall = (toolName: string) => ({
         type: 'tool-call' as const,
         toolCallId: crypto.randomUUID(),
-        toolName: 'custom_lookup',
-        input: '{"query":"keep searching"}',
-      })
-      state.model = new MastraLanguageModelV2Mock({
-        doGenerate: async () => ({
-          content: [{ type: 'text', text: 'Still searching' }, toolCall()],
-          finishReason: 'tool-calls',
-          usage,
-          warnings: [],
-        }),
-        doStream: async () => ({
-          stream: new ReadableStream({
-            start(controller) {
-              controller.enqueue({ type: 'text-start', id: 'text' })
-              controller.enqueue({ type: 'text-delta', id: 'text', delta: 'Still searching' })
-              controller.enqueue({ type: 'text-end', id: 'text' })
-              controller.enqueue(toolCall())
-              controller.enqueue({ type: 'finish', finishReason: 'tool-calls', usage })
-              controller.close()
-            },
-          }),
-        }),
-      })
-      let failure: unknown
-      let streamed: StreamingExecution | undefined
-      try {
-        const result = await new AgentBlockHandler().execute(
-          block,
-          {
-            model: 'openai/gpt-4.1',
-            maxSteps,
-            userPrompt: 'Search until done',
-            tools: [{ ...customTool, usageControl: 'auto' }],
-          },
-          context({ stream })
-        )
-        if (stream) {
-          streamed = result as StreamingExecution
-          await new Response(streamed.stream).text()
-        }
-      } catch (error) {
-        failure = error
-      }
-      expect(failure).toBeInstanceOf(Error)
-      expect((failure as Error).message).toContain('step limit')
-      const accounted = streamed?.execution.output ?? failure
-      expect(accounted).toMatchObject({
-        tokens: { prompt: steps * 2, completion: steps * 3, total: steps * 5 },
-        cost: { total: 0.006, status: 'estimated' },
-      })
-      expect(accounted).not.toHaveProperty('content')
-      expect(getInferenceFacts(accounted)?.history).toBeDefined()
-      expect(stream ? state.model.doStreamCalls : state.model.doGenerateCalls).toHaveLength(steps)
-      expect(executeTool).toHaveBeenCalledTimes(steps - 1)
-      const lastCall = (stream ? state.model.doStreamCalls : state.model.doGenerateCalls).at(-1)
-      expect(lastCall).toMatchObject({ toolChoice: { type: 'none' }, tools: undefined })
-    }
-  )
-  it.each(
-    [false, true].flatMap((stream) =>
-      [1, 2, 5, undefined, '', '  '].map((maxSteps) => ({
-        stream,
-        maxSteps,
-        steps: typeof maxSteps === 'number' ? maxSteps : 5,
-      }))
-    )
-  )(
-    'reserves the final answer within native maxSteps $maxSteps (stream=$stream)',
-    async ({ stream, maxSteps, steps }) => {
-      const toolCall = () => ({
-        type: 'tool-call' as const,
-        toolCallId: crypto.randomUUID(),
-        toolName: 'custom_lookup',
-        input: '{"query":"keep searching"}',
+        toolName,
+        input: forcedCount ? '{}' : '{"query":"keep searching"}',
       })
       state.model = new MastraLanguageModelV2Mock({
         doGenerate: async (options) => {
           const final = options.toolChoice?.type === 'none'
           return {
             content: final
-              ? [{ type: 'text', text: 'Final answer from available results' }]
-              : [{ type: 'text', text: 'Still searching' }, toolCall()],
+              ? [{ type: 'text', text: answer }]
+              : [
+                  { type: 'text', text: 'Still searching' },
+                  toolCall(
+                    options.toolChoice?.type === 'tool'
+                      ? options.toolChoice.toolName
+                      : 'custom_lookup'
+                  ),
+                ],
             finishReason: final ? 'stop' : 'tool-calls',
             usage,
             warnings: [],
           }
         },
-        doStream: async (options) => ({
-          stream: new ReadableStream({
-            start(controller) {
-              const final = options.toolChoice?.type === 'none'
-              controller.enqueue({ type: 'text-start', id: 'text' })
-              controller.enqueue({
-                type: 'text-delta',
-                id: 'text',
-                delta: final ? 'Final answer from available results' : 'Still searching',
-              })
-              controller.enqueue({ type: 'text-end', id: 'text' })
-              if (!final) controller.enqueue(toolCall())
-              controller.enqueue({
-                type: 'finish',
-                finishReason: final ? 'stop' : 'tool-calls',
-                usage,
-              })
-              controller.close()
-            },
-          }),
-        }),
       })
-      const result = await new AgentBlockHandler().execute(
-        block,
-        {
-          model: 'openai/gpt-4.1',
-          maxSteps,
-          systemPrompt: 'Respect the original policy',
-          userPrompt: 'Search until done',
-          tools: [{ ...customTool, usageControl: 'auto' }],
-        },
-        context({ stream })
-      )
-      let output: any
+      const result = await new AgentBlockHandler()
+        .execute(
+          block,
+          {
+            model: 'openai/gpt-5',
+            systemPrompt: 'Respect the original policy',
+            userPrompt: 'Search until done',
+            tools: forcedCount
+              ? Array.from({ length: forcedCount }, (_, index) => ({
+                  ...customTool,
+                  params: { query: `required-${index}` },
+                }))
+              : [{ ...customTool, usageControl: 'auto' }],
+            responseFormat: structured ? answerFormat : undefined,
+          },
+          context({ stream })
+        )
+        .catch((error) => error)
+      let output: any = result
+      let text: unknown
       if (stream) {
         const streamed = result as StreamingExecution
-        expect(await new Response(streamed.stream).text()).toBe(
-          'Final answer from available results'
-        )
+        text = await new Response(streamed.stream).text().catch((error) => error)
         output = streamed.execution.output
-      } else output = result
+      }
+      if (forcedCount)
+        expect(vi.mocked(executeTool).mock.calls.map(([, params]) => params.query)).toEqual(
+          Array.from({ length: forcedCount }, (_, index) => `required-${index}`)
+        )
+      expect(executeTool).toHaveBeenCalledTimes(steps - 1)
+      if (stream) expect(text).toBe(answer)
       expect(output).toMatchObject({
-        content: 'Final answer from available results',
+        ...(structured ? { answer: 42 } : { content: answer }),
         tokens: { prompt: steps * 2, completion: steps * 3, total: steps * 5 },
       })
-      const calls = stream ? state.model.doStreamCalls : state.model.doGenerateCalls
+      const calls = state.model.doGenerateCalls
       expect(calls).toHaveLength(steps)
-      expect(executeTool).toHaveBeenCalledTimes(steps - 1)
       expect(calls.at(-1)).toMatchObject({ toolChoice: { type: 'none' }, tools: undefined })
-      const finalPrompt = JSON.stringify(calls.at(-1).prompt)
-      expect(finalPrompt).toContain('Respect the original policy')
-      expect(finalPrompt).toContain('No model steps remain after this one')
-      expect(finalPrompt).toContain('explain missing information instead of inventing it')
+      expect(JSON.stringify(calls.at(-1).prompt)).toContain('Respect the original policy')
       for (const call of calls.slice(0, -1)) {
-        expect(call.tools).toContainEqual(expect.objectContaining({ name: 'custom_lookup' }))
-        expect(JSON.stringify(call.prompt)).not.toContain('No model steps remain after this one')
+        expect(call.toolChoice?.type).toBe(forcedCount ? 'tool' : 'auto')
+        expect(call.tools).toContainEqual(
+          expect.objectContaining({
+            name: forcedCount ? call.toolChoice.toolName : 'custom_lookup',
+          })
+        )
       }
     }
   )
@@ -1419,7 +1318,7 @@ describe('native forced sequence failures and completion accounting', () => {
       state.model = fixture(' \n\t ')
       const generate = new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', maxSteps: 1 },
+        { model: 'openai/gpt-5' },
         context({ stream })
       )
       if (stream) {
@@ -1430,20 +1329,6 @@ describe('native forced sequence failures and completion accounting', () => {
     }
   )
 
-  it('does not satisfy an unfinished Force tool by reserving a final-answer step', async () => {
-    await expect(
-      new AgentBlockHandler().execute(
-        block,
-        { model: 'openai/gpt-4.1', maxSteps: 1, tools: [customTool] },
-        context()
-      )
-    ).rejects.toMatchObject({
-      message: expect.stringContaining('did not complete forced tools'),
-      tokens: { total: 5 },
-    })
-    expect(executeTool).not.toHaveBeenCalled()
-    expect(state.model.doGenerateCalls).toHaveLength(1)
-  })
   it('rejects a native model that ignores the pending named Force choice', async () => {
     state.model = new MastraLanguageModelV2Mock({
       doGenerate: async () => ({
@@ -1485,7 +1370,7 @@ describe('native forced sequence failures and completion accounting', () => {
     await expect(
       new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', tools: [customTool], userPrompt: 'Lookup' },
+        { model: 'openai/gpt-5', tools: [customTool], userPrompt: 'Lookup' },
         context({ shouldCancelExecution })
       )
     ).rejects.toMatchObject({ tokens: { total: 5 }, cost: { status: 'unavailable' } })
@@ -1493,20 +1378,115 @@ describe('native forced sequence failures and completion accounting', () => {
   })
 
   it.each([
+    [0, '{"answer":42}'],
+    [2, '{"answer":42}'],
+    [0, '<｜｜DSML｜｜ invoke name="exa_search">'],
+  ] as const)(
+    'uses native DeepSeek JSON with %i tool rounds and response %s',
+    async (rounds, content) => {
+      const requests: any[] = []
+      const tools = [exaSearchTool, exaGetContentsTool]
+      vi.mocked(getBlock).mockReturnValue(ExaBlock)
+      vi.mocked(getTool).mockReturnValueOnce(exaSearchTool).mockReturnValueOnce(exaGetContentsTool)
+      vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+        expect(new URL(String(url)).hostname).toBe('api.deepseek.com')
+        const body = JSON.parse(String(init?.body))
+        requests.push(body)
+        const callTool = requests.length <= rounds
+        const message = callTool
+          ? {
+              content: null,
+              tool_calls: [
+                {
+                  id: `lookup-${requests.length}`,
+                  type: 'function',
+                  function: {
+                    name: tools[requests.length - 1].id,
+                    arguments: JSON.stringify(
+                      requests.length === 1
+                        ? { query: 'fixture' }
+                        : { urls: 'https://example.test/result' }
+                    ),
+                  },
+                },
+              ],
+            }
+          : { content }
+        return Response.json({
+          id: `completion-${requests.length}`,
+          object: 'chat.completion',
+          created: 1,
+          model: body.model,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', ...message },
+              finish_reason: callTool ? 'tool_calls' : 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+        })
+      })
+      vi.mocked(createNativeModel).mockImplementationOnce(realCreateNativeModel)
+      const result = (await new AgentBlockHandler().execute(
+        block,
+        {
+          model: 'deepseek/deepseek-v4-flash',
+          tools: tools.map(({ id }) => ({ type: 'exa', operation: id })),
+          userPrompt: 'Report the available evidence',
+          responseFormat: answerFormat,
+        },
+        context({ stream: true })
+      )) as StreamingExecution
+      const published = new Response(result.stream).text()
+      if (content.startsWith('<')) {
+        await expect(published).rejects.toThrow()
+        expect(result.execution.output).not.toHaveProperty('answer')
+      } else {
+        expect(await published).toBe(content)
+        expect(result.execution.output.answer).toBe(42)
+      }
+      expect(requests).toHaveLength(rounds + 1)
+      expect(result.execution.output.tokens).toMatchObject({ total: 5 * requests.length })
+      for (const request of requests) {
+        expect(request.response_format).toEqual({ type: 'json_object' })
+        expect(
+          request.tools.map((tool: { function: { name: string } }) => tool.function.name)
+        ).toEqual(tools.map((tool) => tool.id))
+      }
+      expect(
+        requests.at(-1).messages.filter((m: { role: string }) => m.role === 'tool')
+      ).toHaveLength(rounds)
+      expect(vi.mocked(executeTool).mock.calls.map(([id]) => id)).toEqual(
+        tools.slice(0, rounds).map((tool) => tool.id)
+      )
+    }
+  )
+
+  it.each([
     [false, false],
     [false, true],
     [true, false],
     [true, true],
-  ])('uses native Gemini structured output with tools=%s, stream=%s', async (withTools, stream) => {
+    ['unsupported', false],
+  ] as const)('uses Gemini native JSON with tools=%s, stream=%s', async (withTools, stream) => {
     const requests: any[] = []
     vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
       expect(String(url)).toContain('generativelanguage.googleapis.com')
+      expect(new URL(String(url)).pathname).toMatch(/:generateContent$/)
       const body = JSON.parse(String(init?.body))
       requests.push(body)
-      if (body.tools?.length && body.generationConfig?.responseMimeType === 'application/json')
+      if (
+        withTools === 'unsupported' &&
+        body.tools?.length &&
+        body.generationConfig.responseMimeType === 'application/json'
+      )
         return Response.json(
           {
-            error: { code: 400, message: 'Function calling with application/json is unsupported' },
+            error: {
+              code: 400,
+              message: 'Function calling with application/json is unsupported',
+            },
           },
           { status: 400 }
         )
@@ -1528,33 +1508,29 @@ describe('native forced sequence failures and completion accounting', () => {
         ],
         usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 3, totalTokenCount: 5 },
       }
-      return stream
-        ? new Response(`data: ${JSON.stringify(response)}\n\n`, {
-            headers: { 'content-type': 'text/event-stream' },
-          })
-        : Response.json(response)
+      return Response.json(response)
     })
-    const native = await vi.importActual<typeof import('@/lib/mastra/connections')>(
-      '@/lib/mastra/connections'
-    )
-    state.model = await native.createConfiguredLanguageModel('google/gemini-2.5-pro', 'fixture-key')
-    const result = await new AgentBlockHandler().execute(
+    vi.mocked(createNativeModel).mockImplementationOnce(realCreateNativeModel)
+    const generation = new AgentBlockHandler().execute(
       block,
       {
-        model: 'google/gemini-2.5-pro',
+        model:
+          withTools === 'unsupported' ? 'google/gemini-2.5-flash' : 'google/gemini-3-flash-preview',
+        reasoningEffort: 'low',
         tools: withTools ? [customTool] : [],
         userPrompt: 'Lookup then answer',
-        responseFormat: {
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: answerFormat,
       },
       context({ stream })
     )
+    if (withTools === 'unsupported') {
+      await expect(generation).rejects.toThrow()
+      expect(requests).toHaveLength(1)
+      expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
+      expect(executeTool).not.toHaveBeenCalled()
+      return
+    }
+    const result = await generation
     if (stream) {
       const streamed = result as StreamingExecution
       expect(await new Response(streamed.stream).text()).toBe('{"answer":42}')
@@ -1562,13 +1538,9 @@ describe('native forced sequence failures and completion accounting', () => {
     const output = stream ? (result as StreamingExecution).execution.output : result
     expect(output).toMatchObject({ answer: 42, tokens: { total: withTools ? 10 : 5 } })
     expect(requests).toHaveLength(withTools ? 2 : 1)
-    expect(requests[0].generationConfig.responseMimeType).toBe(
-      withTools ? undefined : 'application/json'
-    )
-    if (withTools) {
-      expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
-      expect(JSON.stringify(requests[0].systemInstruction)).toContain('JSON schema:')
-    }
+    for (const request of requests)
+      expect(request.generationConfig.responseMimeType).toBe('application/json')
+    if (withTools) expect(requests[0].tools[0].functionDeclarations[0].name).toBe('custom_lookup')
     expect(output).not.toHaveProperty('toolCalls')
     expect(output).not.toHaveProperty('toolResults')
     const history = getInferenceFacts(output)!.history!
@@ -1611,7 +1583,7 @@ describe('native history for repeated workflow Agents', () => {
     const workflow = createMinimalWorkflow()
     const agent = workflow.blocks[1]
     agent.metadata!.id = 'agent'
-    agent.config.params = { model: 'openai/gpt-4.1', userPrompt: 'Reply' }
+    agent.config.params = { model: 'openai/gpt-5', userPrompt: 'Reply' }
     workflow.blocks.push({ ...agent, id: 'container', metadata: { id: kind, name: kind } })
     workflow.connections = [
       { source: 'trigger', target: 'container' },
@@ -1656,10 +1628,10 @@ describe('native history for repeated workflow Agents', () => {
 
 describe('native structured streams through the workflow executor', () => {
   it.each([
-    ['{"answer":42}', true],
+    ['```json\n{"answer":42}\n```', true],
     ['{"answer":"invalid"}', false],
   ])('finalizes native output %s and retains completed accounting', async (finalText, valid) => {
-    state.nativeCost = { total: 0.006, status: 'estimated' }
+    state.nativeCost = { total: 0.006 }
     vi.mocked(executeTool).mockResolvedValue({
       success: true,
       output: withInferenceFacts(
@@ -1667,52 +1639,18 @@ describe('native structured streams through the workflow executor', () => {
         { cost: { total: 0.004, status: 'reported' }, generatedFields: ['cost'] }
       ),
     })
-    state.model = new MastraLanguageModelV2Mock({
-      doStream: async (options) => ({
-        stream: new ReadableStream({
-          start(controller) {
-            const forced = options.toolChoice?.type === 'tool'
-            controller.enqueue({ type: 'text-start', id: 'text' })
-            controller.enqueue({
-              type: 'text-delta',
-              id: 'text',
-              delta: forced ? 'Searching...' : finalText,
-            })
-            controller.enqueue({ type: 'text-end', id: 'text' })
-            if (options.toolChoice?.type === 'tool') {
-              controller.enqueue({
-                type: 'tool-call',
-                toolCallId: 'completed-lookup',
-                toolName: options.toolChoice.toolName,
-                input: '{"query":"lookup"}',
-              })
-            }
-            controller.enqueue({
-              type: 'finish',
-              finishReason: forced ? 'tool-calls' : 'stop',
-              usage,
-            })
-            controller.close()
-          },
-        }),
-      }),
-    })
+    state.model = fixture(finalText, 'Searching...')
     const workflow = createMinimalWorkflow()
     workflow.blocks[1].metadata!.id = 'agent'
+    workflow.blocks[1].inputs.temperature = 'number'
     workflow.blocks[1].config = {
       tool: 'llm_chat',
       params: {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Lookup then answer',
+        temperature: '{{RETIRED_AGENT_SETTING}}',
         tools: [customTool],
-        responseFormat: {
-          schema: {
-            type: 'object',
-            properties: { answer: { type: 'number' } },
-            required: ['answer'],
-            additionalProperties: false,
-          },
-        },
+        responseFormat: answerFormat,
       },
     }
     const onExecutionEvent = vi.fn()
@@ -1734,14 +1672,16 @@ describe('native structured streams through the workflow executor', () => {
 
     expect(result.success).toBe(valid)
     expect(executeTool).toHaveBeenCalledTimes(1)
-    const output = result.logs?.find((log) => log.blockId === 'block1')?.output
+    const log = result.logs?.find((log) => log.blockId === 'block1')
+    expect(log?.input).not.toHaveProperty('temperature')
+    const output = log?.output
     expect(output).toMatchObject({
-      model: 'openai/gpt-4.1',
-      cost: { total: 0.006, status: 'estimated' },
+      model: 'openai/gpt-5',
+      cost: { total: 0.006 },
     })
     expect(output).not.toHaveProperty('toolResults')
     expect(JSON.stringify(getInferenceFacts(output))).not.toContain('"found"')
-    expect(state.model.doStreamCalls).toHaveLength(2)
+    expect(state.model.doGenerateCalls).toHaveLength(2)
     expect(output?.tokens?.total).toBe(10)
     expect(contextSpy.mock.results[0].value.blockStates.get('block1').output).toMatchObject(output)
     if (valid) {
@@ -1768,53 +1708,26 @@ it.each(['no-tools', 'forced-tool', 'final-answer', 'terminal-error'])(
   async (scenario) => {
     const withTools = scenario === 'forced-tool' || scenario === 'final-answer'
     let failed = false
-    const transient = Object.assign(new Error('Provider stream failed'), {
+    const transient = Object.assign(new Error('Provider request failed'), {
       statusCode: scenario === 'terminal-error' ? 401 : 503,
       isRetryable: scenario !== 'terminal-error',
     })
     state.nativeCost = { status: 'partial', availableTotal: 0.006 }
+    const model = fixture('Recovered answer', 'Searching...')
     state.model = new MastraLanguageModelV2Mock({
-      doStream: async (options) => ({
-        stream: new ReadableStream({
-          start(controller) {
-            const forced = options.toolChoice?.type === 'tool'
-            const reject = !failed && (scenario !== 'final-answer' || !forced)
-            controller.enqueue({ type: 'stream-start', warnings: [] })
-            controller.enqueue({ type: 'text-start', id: 'answer' })
-            controller.enqueue({
-              type: 'text-delta',
-              id: 'answer',
-              delta: reject ? 'Wrong partial. ' : forced ? 'Searching. ' : 'Recovered answer',
-            })
-            if (reject) {
-              failed = true
-              controller.enqueue({ type: 'error', error: transient })
-            } else {
-              controller.enqueue({ type: 'text-end', id: 'answer' })
-              if (forced)
-                controller.enqueue({
-                  type: 'tool-call',
-                  toolCallId: 'completed-lookup',
-                  toolName: 'custom_lookup',
-                  input: '{"query":"generated"}',
-                })
-              controller.enqueue({
-                type: 'finish',
-                finishReason: forced ? 'tool-calls' : 'stop',
-                usage,
-              })
-            }
-            controller.close()
-          },
-        }),
-      }),
+      doGenerate: async (options) => {
+        if (!failed && (scenario !== 'final-answer' || options.toolChoice?.type !== 'tool')) {
+          failed = true
+          throw transient
+        }
+        return model.doGenerate(options)
+      },
     })
     const workflow = createMinimalWorkflow()
     workflow.blocks[1].metadata!.id = 'agent'
     workflow.blocks[1].config.params = {
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       userPrompt: 'Answer after any required tool',
-      maxSteps: withTools ? 2 : 1,
       tools: withTools ? [customTool] : [],
     }
     const chat = createChatOutputEventReader(['block1'])
@@ -1847,15 +1760,15 @@ it.each(['no-tools', 'forced-tool', 'final-answer', 'terminal-error'])(
     expect(chunks).toEqual(succeeded ? ['Recovered answer'] : [])
     expect(published).toEqual(chunks)
     expect(executeTool).toHaveBeenCalledTimes(withTools ? 1 : 0)
-    const calls = state.model.doStreamCalls
-    expect(calls.map((call: any) => call.toolChoice.type)).toEqual(
+    const calls = state.model.doGenerateCalls
+    expect(calls.map((call: any) => call.toolChoice?.type)).toEqual(
       scenario === 'forced-tool'
-        ? ['tool', 'tool', 'none']
+        ? ['tool', 'tool', 'auto']
         : scenario === 'final-answer'
-          ? ['tool', 'none', 'none']
+          ? ['tool', 'auto', 'auto']
           : succeeded
-            ? ['none', 'none']
-            : ['none']
+            ? [undefined, undefined]
+            : [undefined]
     )
     if (succeeded)
       expect(result.output).toMatchObject({
@@ -1897,12 +1810,12 @@ it.each(
     if (phase === 'accounting') state.outputStep.mockImplementationOnce(hold)
     const result = (await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', userPrompt: 'Finish the request', maxSteps: 1 },
+      { model: 'openai/gpt-5', userPrompt: 'Finish the request' },
       context({
         stream: true,
         shouldCancelExecution: async () => {
-          if (source === 'workflow' && state.model.doStreamCalls.length) await entered
-          return source === 'workflow' && state.model.doStreamCalls.length > 0
+          if (source === 'workflow' && state.model.doGenerateCalls.length) await entered
+          return source === 'workflow' && state.model.doGenerateCalls.length > 0
         },
       })
     )) as StreamingExecution
@@ -1934,75 +1847,58 @@ it.each(
   }
 )
 
-it.each([2, undefined])(
-  'aborts a native stream and retains earlier work (maxSteps=%s)',
-  async (maxSteps) => {
-    let cancelled = false
-    let cancelStep: (() => void) | undefined
-    let started!: () => void
-    const modelStepStarted = new Promise<void>((resolve) => {
-      started = resolve
-    })
-    vi.mocked(executeTool).mockResolvedValue({
-      success: true,
-      output: withInferenceFacts(
-        { found: true, cost: { total: 0.004, status: 'reported' } },
-        { cost: { total: 0.004, status: 'reported' }, generatedFields: ['cost'] }
-      ),
-    })
-    const model = liveToolModel()
-    const streamTool = model.doStream.bind(model)
-    vi.spyOn(model, 'doStream').mockImplementation(async (options) => {
-      if (options.toolChoice?.type === 'tool') return streamTool(options)
-      return {
-        stream: new ReadableStream({
-          start(controller) {
-            options.abortSignal?.addEventListener(
-              'abort',
-              () => controller.error(options.abortSignal?.reason),
-              { once: true }
-            )
-            controller.enqueue({ type: 'text-start', id: 'partial' })
-            controller.enqueue({ type: 'text-delta', id: 'partial', delta: 'Partial answer' })
-            cancelStep = () => {
-              cancelled = true
-              controller.enqueue({ type: 'text-end', id: 'partial' })
-            }
-            started()
-          },
-        }),
-      }
-    })
-    state.model = model
-    const result = (await new AgentBlockHandler().execute(
-      block,
-      {
-        model: 'openai/gpt-4.1',
-        maxSteps,
-        userPrompt: 'Lookup then stream',
-        tools: [customTool],
-      },
-      context({ stream: true, shouldCancelExecution: async () => cancelled })
-    )) as StreamingExecution
-    const reader = result.stream.getReader()
-    const firstRead = reader.read()
-    await modelStepStarted
-    cancelStep!()
-    await expect(firstRead).rejects.toThrow()
-    expect(result.execution.output.tokens).toMatchObject({ total: 5 })
-    expect(result.execution.output.cost).toMatchObject({ status: 'unavailable' })
-  }
-)
+it('aborts an in-flight model request and retains earlier work', async () => {
+  let cancelled = false
+  let started!: () => void
+  const modelStepStarted = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  vi.mocked(executeTool).mockResolvedValue({
+    success: true,
+    output: withInferenceFacts(
+      { found: true, cost: { total: 0.004, status: 'reported' } },
+      { cost: { total: 0.004, status: 'reported' }, generatedFields: ['cost'] }
+    ),
+  })
+  const model = fixture()
+  state.model = new MastraLanguageModelV2Mock({
+    doGenerate: async (options) => {
+      if (options.toolChoice?.type === 'tool') return model.doGenerate(options)
+      return new Promise((_resolve, reject) => {
+        options.abortSignal!.addEventListener('abort', () => reject(options.abortSignal!.reason), {
+          once: true,
+        })
+        started()
+      })
+    },
+  })
+  const result = (await new AgentBlockHandler().execute(
+    block,
+    {
+      model: 'openai/gpt-5',
+      userPrompt: 'Lookup then stream',
+      tools: [customTool],
+    },
+    context({ stream: true, shouldCancelExecution: async () => cancelled })
+  )) as StreamingExecution
+  const reader = result.stream.getReader()
+  const firstRead = reader.read()
+  await modelStepStarted
+  cancelled = true
+  await expect(firstRead).rejects.toThrow()
+  expect(result.execution.output.tokens).toMatchObject({ total: 5 })
+  expect(result.execution.output.cost).toMatchObject({ status: 'unavailable' })
+})
 
 it('propagates a failed inference tool callback to the native loop', async () => {
   vi.mocked(executeTool).mockResolvedValue({
     success: false,
     error: 'Vision cancelled',
     output: withInferenceFacts(
-      { tokens: { total: 9 }, cost: { total: 0.002, status: 'estimated' } },
+      { tokens: { total: 9 }, cost: { total: 0.002 } },
       {
         tokens: { total: 9 },
-        cost: { total: 0.002, status: 'estimated' },
+        cost: { total: 0.002 },
         generatedFields: ['tokens', 'cost'],
       }
     ),
@@ -2021,6 +1917,11 @@ it.each([false, true])(
   async (stream) => {
     const business = {
       model: 'Corolla',
+      toolCalls: 'schema',
+      toolResults: ['schema'],
+      providerTiming: 'schema',
+      toolCost: 99,
+      unavailableToolCosts: 0,
       tokens: { total: 9000 },
       cost: { total: 0 },
       error: 'ordinary data',
@@ -2033,13 +1934,18 @@ it.each([false, true])(
     workflow.blocks[1].config = {
       tool: 'llm_chat',
       params: {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'return structured data',
         responseFormat: {
           schema: {
             type: 'object',
             properties: {
               model: { type: 'string' },
+              toolCalls: { type: 'string' },
+              toolResults: { type: 'array', items: { type: 'string' } },
+              providerTiming: { type: 'string' },
+              toolCost: { type: 'number' },
+              unavailableToolCosts: { type: 'number' },
               tokens: {
                 type: 'object',
                 properties: { total: { type: 'number' } },
@@ -2079,9 +1985,9 @@ it.each([false, true])(
     expect(result.success).toBe(true)
     const log = result.logs!.find(({ blockId }) => blockId === 'block1')!
     expect(log.success).toBe(true)
-    expect(log.output).toMatchObject(business)
+    expect(JSON.parse(JSON.stringify(log.output))).toEqual(business)
     expect(log.inference).toMatchObject({
-      model: 'openai/gpt-4.1',
+      model: 'openai/gpt-5',
       tokens: { total: 5 },
       cost: { status: 'unavailable' },
     })
@@ -2107,7 +2013,7 @@ it('removes a request-local key from failed-turn errors and canonical history wi
   try {
     await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', apiKey: key, memories, userPrompt: userText },
+      { model: 'openai/gpt-5', apiKey: key, memories, userPrompt: userText },
       context()
     )
   } catch (error) {
@@ -2131,7 +2037,7 @@ it('refuses an embedding model before generation admission or model contact', as
     )
   ).rejects.toMatchObject({ status: 400 })
   expect(state.finance).not.toHaveBeenCalled()
-  expect(createConfiguredLanguageModel).not.toHaveBeenCalled()
+  expect(resolveConfiguredModel).not.toHaveBeenCalled()
   expect(state.configurations).toEqual([])
   expect(executeTool).not.toHaveBeenCalled()
 })
@@ -2150,59 +2056,11 @@ const generatedFile = {
   uploadedAt: '2026-11-14T00:00:00.000Z',
   expiresAt: '2026-11-15T00:00:00.000Z',
 }
-function liveToolModel() {
-  const first = (options: { toolChoice?: { type: string; toolName?: string } }) =>
-    options.toolChoice?.type === 'tool'
-  return new MastraLanguageModelV2Mock({
-    doGenerate: async (options) => ({
-      content: first(options)
-        ? [
-            { type: 'text' as const, text: 'Known before media delivery' },
-            {
-              type: 'tool-call' as const,
-              toolCallId: 'live-tool',
-              toolName: options.tools![0].name,
-              input: '{"query":"generated"}',
-            },
-          ]
-        : [{ type: 'text' as const, text: 'Verified media answer' }],
-      finishReason: first(options) ? 'tool-calls' : 'stop',
-      usage,
-      warnings: [],
-    }),
-    doStream: async (options) => ({
-      stream: new ReadableStream({
-        start(controller) {
-          controller.enqueue({ type: 'text-start', id: 'live-text' })
-          controller.enqueue({
-            type: 'text-delta',
-            id: 'live-text',
-            delta: first(options) ? 'Known before media delivery' : 'Verified media answer',
-          })
-          controller.enqueue({ type: 'text-end', id: 'live-text' })
-          if (first(options))
-            controller.enqueue({
-              type: 'tool-call',
-              toolCallId: 'live-tool',
-              toolName: options.tools![0].name,
-              input: '{"query":"generated"}',
-            })
-          controller.enqueue({
-            type: 'finish',
-            finishReason: first(options) ? 'tool-calls' : 'stop',
-            usage,
-          })
-          controller.close()
-        },
-      }),
-    }),
-  })
-}
 it.each([false, true])(
   'preserves complete MCP results as JSON without promoting media (stream=%s)',
   async (stream) => {
     state.trackAdmissions = true
-    state.model = liveToolModel()
+    state.model = fixture('Verified media answer')
     const functional = {
       content: [
         { type: 'text', text: 'Exact tool text' },
@@ -2221,7 +2079,7 @@ it.each([false, true])(
     vi.stubGlobal('fetch', vi.fn())
     let output = await new AgentBlockHandler().execute(
       block,
-      { model: 'openai/gpt-4.1', userPrompt: 'Use one tool result', tools: [mcpTool] },
+      { model: 'openai/gpt-5', userPrompt: 'Use one tool result', tools: [mcpTool] },
       context({ stream })
     )
     if (stream) {
@@ -2230,7 +2088,7 @@ it.each([false, true])(
       while (!(await reader.read()).done) {}
       output = streamed.execution.output
     }
-    const calls = stream ? state.model.doStreamCalls : state.model.doGenerateCalls
+    const calls = state.model.doGenerateCalls
     expect(calls).toHaveLength(2)
     expect(state.admissions).toHaveBeenCalledTimes(2)
     expect(fetch).not.toHaveBeenCalled()
@@ -2299,7 +2157,7 @@ it.each(['owner-cancel', 'native-cancel'])(
 it.each([false, true])(
   'retains generated files after a later completion failure (stream=%s)',
   async (stream) => {
-    state.model = liveToolModel()
+    state.model = fixture('Verified media answer')
     state.completionError = new Error('Completion failed after tool execution')
     vi.mocked(executeTool).mockResolvedValue({
       success: true,
@@ -2309,7 +2167,7 @@ it.each([false, true])(
     try {
       const result = await new AgentBlockHandler().execute(
         block,
-        { model: 'openai/gpt-4.1', userPrompt: 'Create a report', tools: [customTool] },
+        { model: 'openai/gpt-5', userPrompt: 'Create a report', tools: [customTool] },
         context({ stream })
       )
       if (stream) {
@@ -2323,7 +2181,7 @@ it.each([false, true])(
     expect(getInferenceFacts(failure)?.files).toEqual([generatedFile])
     expect(failure).not.toHaveProperty('toolResults')
     expect(executeTool).toHaveBeenCalledOnce()
-    expect(stream ? state.model.doStreamCalls : state.model.doGenerateCalls).toHaveLength(2)
+    expect(state.model.doGenerateCalls).toHaveLength(2)
   }
 )
 
@@ -2348,14 +2206,14 @@ it.each(
   'preserves custom-tool $shape as JSON without a source fetch (stream=$stream)',
   async ({ raw, stream }) => {
     state.trackAdmissions = true
-    state.model = liveToolModel()
+    state.model = fixture('Verified media answer')
     vi.mocked(executeTool).mockResolvedValue({ success: true, output: raw })
     const fetcher = vi.fn()
     vi.stubGlobal('fetch', fetcher)
     let output = await new AgentBlockHandler().execute(
       block,
       {
-        model: 'openai/gpt-4.1',
+        model: 'openai/gpt-5',
         userPrompt: 'Use one result',
         tools: [customTool],
       },
@@ -2368,7 +2226,7 @@ it.each(
       output = streamed.execution.output
     }
     expect(output).toMatchObject({ content: 'Verified media answer' })
-    const calls = stream ? state.model.doStreamCalls : state.model.doGenerateCalls
+    const calls = state.model.doGenerateCalls
     expect(calls).toHaveLength(2)
     expect(state.admissions).toHaveBeenCalledTimes(2)
     expect(executeTool).toHaveBeenCalledOnce()

@@ -1,5 +1,6 @@
 import { LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
 import { createLogger } from '@/lib/logs/console/logger'
+import { reasoningSelectionError } from '@/lib/mastra/reasoning'
 import { VariableManager } from '@/lib/variables/variable-manager'
 import {
   extractEnvironmentReferences,
@@ -12,6 +13,7 @@ import { evaluateSubBlockCondition } from '@/lib/workflows/sub-block-conditions'
 import { getBlock } from '@/blocks/index'
 import type { ExecutionContext } from '@/executor/types'
 import type { SerializedBlock, SerializedWorkflow } from '@/serializer/types'
+import { getRegistryModel } from '@/stores/model-registry'
 import type { VariableType } from '@/stores/variables/types'
 import { normalizeBlockName } from '@/stores/workflows/utils'
 
@@ -78,8 +80,9 @@ export class InputResolver {
     context: ExecutionContext,
     getModel?: Parameters<typeof evaluateSubBlockCondition>[2]
   ): Record<string, any> {
-    const inputs = { ...block.config.params }
-    const subBlocks = block.metadata?.id ? (getBlock(block.metadata.id)?.subBlocks ?? []) : []
+    const config = block.metadata?.id ? getBlock(block.metadata.id) : undefined
+    const inputs = block.config.params
+    const subBlocks = config?.subBlocks ?? []
     const result: Record<string, any> = {}
     const resolved = new Map<string, unknown>()
     const resolving = new Set<string>()
@@ -93,24 +96,34 @@ export class InputResolver {
       resolving.add(key)
       try {
         const matchingSubBlocks = subBlocks.filter((subBlock) => subBlock.id === key)
-        let value: unknown
-        if (
+        const isEffort = block.metadata?.id === 'agent' && key === 'reasoningEffort'
+        const visible =
           !matchingSubBlocks.length ||
           matchingSubBlocks.some((subBlock) =>
             evaluateSubBlockCondition(subBlock.condition, resolveField, getModel)
           )
-        ) {
-          value = this.resolveInputValue(key, inputs[key], block, context)
-          result[key] = value
+        const value =
+          visible || isEffort ? this.resolveInputValue(key, inputs[key], block, context) : undefined
+        if (isEffort) {
+          const model = resolveField('model')
+          if (typeof model === 'string') {
+            const options = (getModel ?? getRegistryModel)(model)?.reasoningOptions
+            const error = reasoningSelectionError(model, options, value)
+            if (error) throw new Error(error)
+          } else if (value != null && value !== '') {
+            throw new Error('A model is required to validate the selected reasoning level')
+          }
         }
-        resolved.set(key, value)
-        return value
+        if (visible) result[key] = value
+        resolved.set(key, visible ? value : undefined)
+        return resolved.get(key)
       } finally {
         resolving.delete(key)
       }
     }
 
-    Object.keys(inputs).forEach(resolveField)
+    Object.keys(config?.inputs ?? block.inputs).forEach(resolveField)
+    for (const field of subBlocks) resolveField(field.canonicalParamId ?? field.id)
     return result
   }
 

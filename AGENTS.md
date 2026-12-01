@@ -2,6 +2,7 @@
 
 ## Ground rules
 - Do not use the pacakge "server-only" in the project.
+- remove all disposable db usage from test files, tests are mock-only.
 - Keep at most one generated database migration per branch. Preserve all SQL, snapshots and journal entries inherited from the base branch.
 - To regenerate this branch’s migration, remove its SQL file, its matching entry from `packages/db/migrations/meta/_journal.json`, and its matching snapshot from `packages/db/migrations/meta/`. Then run `bun run db:generate` from the repository root. Let Drizzle generate the replacement files.
 - Do not add legacy support; updates should be clean and avoid extra project complexity.

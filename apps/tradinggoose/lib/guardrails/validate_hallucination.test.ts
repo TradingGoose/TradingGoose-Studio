@@ -35,7 +35,7 @@ const input = {
   knowledgeBaseId: 'knowledge',
   threshold: 3,
   topK: 10,
-  model: 'openai/gpt-4.1',
+  model: 'nano-gpt/gemini-3-pro-image-preview',
   requestId: 'run',
   userId: 'actor',
   workspaceId: 'workspace',
@@ -47,7 +47,7 @@ const searchAccounting = {
   embeddingUsage: { status: 'reported', batches: 1 },
 }
 beforeEach(() => {
-  managedServices.credentials.openai = { defaultApiKey: 'managed-fixture-key' }
+  managedServices.credentials['nano-gpt'] = { apiKey: 'managed-fixture-key' }
   vi.clearAllMocks()
   native.realAgent = false
   native.cost.mockReset().mockReturnValue({ status: 'unavailable' })
@@ -82,14 +82,14 @@ describe('hallucination search and scoring', () => {
     [{ score: 9 }, false],
     [{ score: 11, reasoning: 'Outside score range' }, false],
   ] as const)(
-    'validates %j through native Groq without requiring strict schemas',
+    'validates %j through a catalog-eligible model without native structured output support',
     async (object, passed) => {
       native.realAgent = true
       const requests: any[] = []
       vi.mocked(fetch).mockImplementation(async (url, init) => {
         if (String(url).endsWith('/api/knowledge/search'))
           return Response.json({ data: { results: [{ content: 'Reference' }] } })
-        expect(String(url)).toBe('https://api.groq.com/openai/v1/chat/completions')
+        expect(String(url)).toBe('https://nano-gpt.com/api/v1/chat/completions')
         const body = JSON.parse(init!.body as string)
         requests.push(body)
         if (body.response_format?.json_schema?.strict)
@@ -114,11 +114,13 @@ describe('hallucination search and scoring', () => {
       })
       const result = await validateHallucination({
         ...input,
-        model: 'groq/openai/gpt-oss-safeguard-20b',
         apiKey: 'fixture-key',
       })
       expect(requests).toHaveLength(1)
       expect(requests[0]).not.toHaveProperty('response_format')
+      expect(requests[0].model).toBe('gemini-3-pro-image-preview')
+      expect(requests[0].messages[0].content).toContain('"score"')
+      expect(requests[0].messages[0].content).toContain('"reasoning"')
       expect(result.passed).toBe(passed)
       if (passed) expect(result).toMatchObject(object)
       else expect(result.error).toBeTruthy()
@@ -128,14 +130,11 @@ describe('hallucination search and scoring', () => {
     native.cost.mockReturnValue({
       total: 0.005,
       currency: 'USD',
-      estimated: true,
-      status: 'estimated',
     })
     const result = await validateHallucination(input)
     expect(result.cost).toMatchObject({
       status: 'partial',
       availableTotal: 0.005,
-      estimated: true,
       currency: 'USD',
     })
     expect(result.cost?.total).toBeUndefined()
@@ -282,17 +281,25 @@ describe('hallucination search and scoring', () => {
   })
 })
 
-it('refuses an embedding model before generation admission or model contact', async () => {
-  const model = 'openai/text-embedding-3-small'
-  const result = await validateHallucination({ ...input, model })
-  expect(result).toMatchObject({
-    passed: false,
-    error: expect.stringContaining('Select a listed provider/model'),
-    embeddingUsage: searchAccounting.embeddingUsage,
-  })
-  expect(native.finance).not.toHaveBeenCalled()
-  expect(native.verify).not.toHaveBeenCalled()
-  expect(native.generate).not.toHaveBeenCalled()
-  expect(fetch).toHaveBeenCalledOnce()
-  expect(vi.mocked(fetch).mock.calls[0][0]).toBe('http://localhost:3000/api/knowledge/search')
-})
+it.each([
+  { context: 'populated', results: [{ content: 'Reference' }] },
+  { context: 'empty', results: [] },
+])(
+  'refuses an embedding model before a search that would return $context context',
+  async ({ results }) => {
+    vi.mocked(fetch).mockResolvedValue(Response.json({ data: { results, ...searchAccounting } }))
+    const result = await validateHallucination({ ...input, model: 'openai/text-embedding-3-small' })
+    expect(result).toMatchObject({
+      passed: false,
+      error: expect.stringContaining('Select a listed provider/model'),
+    })
+    expect(result.tokens).toEqual({})
+    expect(result.cost).toEqual({ status: 'unavailable' })
+    expect(result.embeddingUsage).toBeUndefined()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(managedServices.readConfig).not.toHaveBeenCalled()
+    expect(native.finance).not.toHaveBeenCalled()
+    expect(native.verify).not.toHaveBeenCalled()
+    expect(native.generate).not.toHaveBeenCalled()
+  }
+)

@@ -51,7 +51,8 @@ import { ShowcaseCard } from "@/components/ui/showcase-card"
             "id": "model",
             "type": "combobox",
             "title": "Vision Model",
-            "layout": "half"
+            "layout": "half",
+            "required": true
         },
         {
             "id": "prompt",
@@ -87,7 +88,7 @@ Process and analyze images using advanced vision models. Capable of understandin
 | `apiKey` | string | No | API key for the selected model provider |
 | `imageUrl` | string | No | Publicly accessible image URL |
 | `imageFile` | file | No | Image file to analyze |
-| `model` | string | No | Provider/model ID for image analysis |
+| `model` | string | Yes | Provider/model ID for image analysis |
 | `prompt` | string | No | Custom prompt for image analysis |
 
 #### Output
@@ -97,7 +98,7 @@ Process and analyze images using advanced vision models. Capable of understandin
 | `content` | string | The analyzed content and description of the image |
 | `model` | string | The vision model that was used for analysis |
 | `tokens` | object | Reported prompt, completion and total token counts |
-| `cost` | object | Reported or estimated USD cost, with availability status |
+| `cost` | object | Studio model cost in USD |
 
 
 ## Usage Instructions

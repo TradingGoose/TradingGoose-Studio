@@ -20,9 +20,12 @@ export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
     set({ isLoading: true, error: undefined })
     try {
       const response = await fetch('/api/models')
-      if (!response.ok) throw new Error(`Model registry is unavailable (HTTP ${response.status}).`)
-      const { providers, managedProviders } = await response.json()
-      set({ providers, managedProviders })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const data = await response.json().catch(() => null)
+      if (!Array.isArray(data?.providers) || !Array.isArray(data.managedProviders)) {
+        throw new Error(`Invalid model registry response (HTTP ${response.status}).`)
+      }
+      set({ providers: data.providers, managedProviders: data.managedProviders })
     } catch (error) {
       set({ error: error instanceof Error ? error.message : 'Model registry is unavailable.' })
     } finally {
@@ -45,11 +48,14 @@ export function getModelProvider(model: string): string | undefined {
     .providers.find((provider) => provider.models.some(({ id }) => id === model))?.id
 }
 
-export function getModelOptions(requireTools = false) {
+export function getModelOptions(forAgent = false) {
   return useModelRegistry.getState().providers.flatMap((provider) => {
     const icon = getProviderIcon(provider.id)
     return provider.models
-      .filter(({ toolCall }) => !requireTools || toolCall !== false)
+      .filter(
+        ({ toolCall, reasoningOptions }) =>
+          !forAgent || (toolCall === true && Boolean(reasoningOptions?.[0]?.values.length))
+      )
       .map(({ id }) => ({
         id,
         label: id.slice(provider.id.length + 1),
@@ -66,6 +72,29 @@ export function getModelGroups() {
     .providers.map(({ id, name }) => ({ id, label: name, icon: getProviderIcon(id) }))
 }
 
+export function rankModelSearchResults<
+  Item extends { id: string; label: string },
+  Group extends { id: string },
+>(query: string, items: Item[], groups: Group[]) {
+  if (!query.includes('/')) return { items, groups }
+  const exact: Item[] = []
+  const prefixes: Item[] = []
+  const others: Item[] = []
+  for (const item of items) {
+    const id = item.id.toLowerCase()
+    if (id === query) exact.push(item)
+    else if (id.startsWith(query)) prefixes.push(item)
+    else others.push({ ...item, label: item.id })
+  }
+  // Registered provider IDs can themselves contain slashes.
+  const providerPrefixLength = ({ id }: Group) =>
+    query.startsWith(`${id.toLowerCase()}/`) ? id.length : 0
+  return {
+    items: [...exact, ...prefixes, ...others],
+    groups: [...groups].sort((a, b) => providerPrefixLength(b) - providerPrefixLength(a)),
+  }
+}
+
 export const modelField: SubBlockConfig = {
   id: 'model',
   title: 'Model',
@@ -77,7 +106,6 @@ export const modelField: SubBlockConfig = {
   autoSelectFirstOption: false,
   optionGroups: getModelGroups,
   options: () => getModelOptions(),
-  value: () => (getRegistryModel('openai/gpt-4.1') ? 'openai/gpt-4.1' : undefined),
 }
 
 export const modelApiKeyField: SubBlockConfig = {

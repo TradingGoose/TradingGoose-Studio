@@ -9,7 +9,7 @@ import { setupFileApiMocks } from '@/app/api/__test-utils__/utils'
 
 function mockKnowledgeBaseWriteAccess() {
   vi.doMock('@/app/api/knowledge/utils', () => ({
-    checkKnowledgeBaseWriteAccess: vi.fn().mockResolvedValue({
+    checkKnowledgeBaseAccess: vi.fn().mockResolvedValue({
       hasAccess: true,
       knowledgeBase: {
         id: 'kb-456',

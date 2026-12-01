@@ -28,7 +28,10 @@ import {
   assertAcceptedServerToolReviewBase,
   hashServerToolReviewBase,
 } from '@/lib/copilot/tools/server/base-tool'
-import { commitDashboardLayoutStructure } from '@/lib/dashboard-layouts/operations'
+import {
+  commitDashboardLayoutStructure,
+  DashboardLayoutOperationError,
+} from '@/lib/dashboard-layouts/operations'
 import {
   preserveDashboardLayoutCredentialPlaceholders,
   redactDashboardLayoutCredentials,
@@ -57,8 +60,11 @@ import {
 import {
   assembleDashboardLayoutProjection,
   initializeSavedReviewTargetDocument,
+  ReviewTargetBootstrapError,
 } from '@/lib/yjs/server/bootstrap-review-target'
 import {
+  claimRealtimeMutation,
+  completeRealtimeMutation,
   createRealtimeMutation,
   inspectRealtimeMutation,
   type RealtimeMutation,
@@ -66,16 +72,25 @@ import {
 import {
   runYjsRevocationTransaction,
   type YjsRevocationTransaction,
+  YjsSessionAdmissionError,
 } from '@/lib/yjs/server/revocation-fence'
+import { SocketServerBridgeError, type WorkflowPatch } from '@/lib/yjs/server/snapshot-bridge'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
-import { replaceWorkflowDocumentState, type WorkflowSnapshot } from '@/lib/yjs/workflow-session'
+import {
+  getVariablesSnapshot,
+  readWorkflowSnapshot,
+  replaceWorkflowDocumentState,
+  type WorkflowSnapshot,
+} from '@/lib/yjs/workflow-session'
 import { replaceWorkflowVariables } from '@/lib/yjs/workflow-variables'
 import { getMonitorRuntimeLockHealth } from '@/socket-server/monitor-runtime-lock'
+import { YjsAuthError } from '@/socket-server/yjs/auth'
 import { refreshActiveEntityListSession } from '@/socket-server/yjs/entity-list-session'
 import {
   acquireDocument,
   drainYjsSessionTargets,
   persistStagedDocuments,
+  YjsDocumentDrainingError,
 } from '@/socket-server/yjs/upstream-utils'
 import {
   applyDashboardLayoutEditPlan,
@@ -116,11 +131,6 @@ const INTERNAL_YJS_DASHBOARD_EDIT_PATH = /^\/internal\/yjs\/dashboard-layouts\/(
 const INTERNAL_YJS_SNAPSHOT_PATH = /^\/internal\/yjs\/sessions\/([^/]+)\/snapshot$/
 const INTERNAL_YJS_DRAIN_PATH = '/internal/yjs/session-drains'
 const INTERNAL_YJS_ENTITY_LIST_MEMBERS_PATH = /^\/internal\/yjs\/sessions\/([^/]+)\/members$/
-
-type ApplyWorkflowStateRequest = {
-  workflowState?: WorkflowSnapshot
-  variables?: Record<string, any>
-}
 
 type SavedEntityKind = Exclude<ReviewEntityKind, 'workflow' | 'dashboard_layout'>
 
@@ -196,28 +206,57 @@ function requireRealtimeMutation(
   })
 }
 
+async function readRealtimeMutationReplay(mutation: RealtimeMutation) {
+  const recorded = await inspectRealtimeMutation(mutation)
+  if (recorded === null) return undefined
+  const result = JSON.parse(recorded)
+  if (result?.success === false) {
+    if (result.response)
+      throw new SocketServerBridgeError(
+        result.response.status,
+        JSON.stringify(result.response.body)
+      )
+    throw Object.assign(new Error('Realtime mutation did not commit'), { status: 409 })
+  }
+  return result
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(body))
 }
 
-function sendYjsRequestError(res: ServerResponse, error: unknown, fallback: string): void {
+function getYjsRequestErrorResponse(error: unknown, fallback?: string) {
   if (
     error instanceof StructuredServerToolError ||
     error instanceof DashboardLayoutValidationError ||
     error instanceof WidgetConfigValidationError
   ) {
-    const response = buildCopilotServerToolErrorResponse(undefined, error)
-    sendJson(res, response.status, response.body)
+    return buildCopilotServerToolErrorResponse(undefined, error)
+  }
+  const status = getYjsRequestErrorStatus(error)
+  if (error instanceof SavedEntityPersistenceError) return { status, body: error.responseBody() }
+  if (
+    error instanceof InvalidInternalYjsRequestError ||
+    error instanceof McpServerSecretPlaceholderError ||
+    error instanceof ReviewTargetBootstrapError ||
+    error instanceof YjsAuthError ||
+    error instanceof YjsSessionAdmissionError ||
+    error instanceof YjsDocumentDrainingError ||
+    (error instanceof DashboardLayoutOperationError && status < 500)
+  )
+    return { status, body: { error: error.message } }
+  return { status, body: { error: fallback } }
+}
+
+function sendYjsRequestError(res: ServerResponse, error: unknown, fallback: string): void {
+  if (error instanceof SocketServerBridgeError) {
+    res.writeHead(error.status, { 'Content-Type': 'application/json' })
+    res.end(error.body)
     return
   }
-  sendJson(
-    res,
-    getYjsRequestErrorStatus(error),
-    error instanceof SavedEntityPersistenceError
-      ? error.responseBody()
-      : { error: error instanceof Error ? error.message : fallback }
-  )
+  const response = getYjsRequestErrorResponse(error, fallback)
+  sendJson(res, response.status, response.body)
 }
 
 function rejectUnauthorizedRequest(
@@ -288,7 +327,15 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-function parseApplyWorkflowStateRequest(body: unknown): ApplyWorkflowStateRequest {
+function parseExpectedReviewBaseStateHash(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new InvalidInternalYjsRequestError('expectedReviewBaseStateHash must be a string')
+  }
+  return value.trim()
+}
+
+function parseApplyWorkflowStateRequest(body: unknown): WorkflowPatch {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new InvalidInternalYjsRequestError('Invalid apply workflow state body')
   }
@@ -317,6 +364,9 @@ function parseApplyWorkflowStateRequest(body: unknown): ApplyWorkflowStateReques
   }
 
   return {
+    expectedReviewBaseStateHash: parseExpectedReviewBaseStateHash(
+      candidate.expectedReviewBaseStateHash
+    ),
     workflowState: workflowState as WorkflowSnapshot | undefined,
     variables: candidate.variables as Record<string, any> | undefined,
   }
@@ -381,31 +431,25 @@ function parseApplyEntityStateRequest(body: unknown): ApplyEntityStateRequest {
     throw new InvalidInternalYjsRequestError('workspaceId is required')
   }
 
-  const expectedReviewBaseStateHash =
-    candidate.expectedReviewBaseStateHash === undefined
-      ? undefined
-      : typeof candidate.expectedReviewBaseStateHash === 'string'
-        ? candidate.expectedReviewBaseStateHash.trim()
-        : ''
-  if (candidate.expectedReviewBaseStateHash !== undefined && !expectedReviewBaseStateHash) {
-    throw new InvalidInternalYjsRequestError('expectedReviewBaseStateHash must be a string')
-  }
-
   const identity = parseSavedEntityIdentityMutation(candidate.identity)
 
   return {
     entityKind: candidate.entityKind,
     workspaceId: candidate.workspaceId.trim(),
     fields: candidate.fields as Record<string, any>,
-    ...(expectedReviewBaseStateHash ? { expectedReviewBaseStateHash } : {}),
+    expectedReviewBaseStateHash: parseExpectedReviewBaseStateHash(
+      candidate.expectedReviewBaseStateHash
+    ),
     ...(identity ? { identity } : {}),
   }
 }
 
-function withBootstrappedDocument<T>(
+async function withSavedDocument<T>(
   descriptor: ReturnType<typeof buildReviewTargetDescriptorFromEnvelope>,
   actorUserId: string | null,
-  use: (doc: Y.Doc) => Promise<T> | T
+  mutation: RealtimeMutation | undefined,
+  use: (doc: Y.Doc) => Promise<T> | T,
+  failureMessage?: string
 ): Promise<T> {
   if (!descriptor.entityId) {
     throw new InvalidInternalYjsRequestError('Saved Yjs session required')
@@ -420,11 +464,45 @@ function withBootstrappedDocument<T>(
       initialize: (_doc, admission, readStore) =>
         initializeSavedReviewTargetDocument(admission?.descriptor ?? descriptor, readStore),
     },
-    use
+    async (doc) => {
+      if (!mutation) return use(doc)
+      const replay = await readRealtimeMutationReplay(mutation)
+      if (replay !== undefined) return replay ?? undefined
+      const claimId = crypto.randomUUID()
+      let failureResult: string | undefined
+      try {
+        await claimRealtimeMutation(mutation, claimId)
+        return await use(doc)
+      } catch (error) {
+        failureResult = JSON.stringify({
+          success: false,
+          response: getYjsRequestErrorResponse(error, failureMessage),
+        })
+        throw error
+      } finally {
+        for (;;) {
+          try {
+            await completeRealtimeMutation(mutation, claimId, failureResult)
+            break
+          } catch {
+            await new Promise((resolve) => setTimeout(resolve, 250))
+          }
+        }
+      }
+    }
   )
 }
 
-function applyWorkflowApplyRequest(doc: Y.Doc, body: ApplyWorkflowStateRequest): void {
+function applyWorkflowApplyRequest(doc: Y.Doc, body: WorkflowPatch, actorUserId: string): void {
+  if (body.expectedReviewBaseStateHash) {
+    const variables = getVariablesSnapshot(doc)
+    assertAcceptedServerToolReviewBase(
+      { userId: actorUserId, acceptedReviewBaseStateHash: body.expectedReviewBaseStateHash },
+      hashServerToolReviewBase(
+        body.workflowState ? { ...readWorkflowSnapshot(doc), variables } : variables
+      )
+    )
+  }
   if (body.workflowState) {
     replaceWorkflowDocumentState(doc, body.workflowState, body.variables)
     return
@@ -496,15 +574,24 @@ async function handleInternalYjsWorkflowApplyRequest(
 ): Promise<void> {
   try {
     const actorUserId = requireInternalActorUserId(req)
-    const body = parseApplyWorkflowStateRequest(await readJsonBody(req))
+    const rawBody = await readJsonBody(req)
+    const body = parseApplyWorkflowStateRequest(rawBody)
+    const mutation = requireRealtimeMutation(req, actorUserId, rawBody)
     const descriptor = buildSavedEntityDescriptor('workflow', workflowId, null)
-    await withBootstrappedDocument(descriptor, actorUserId, (doc) =>
-      persistStagedDocuments(
-        [{ doc, mutate: (target) => applyWorkflowApplyRequest(target, body) }],
-        ([staged]) => saveWorkflowYjsDocToDb(workflowId, staged!)
-      )
+    const result = await withSavedDocument(
+      descriptor,
+      actorUserId,
+      mutation,
+      async (doc) => {
+        await persistStagedDocuments(
+          [{ doc, mutate: (target) => applyWorkflowApplyRequest(target, body, actorUserId) }],
+          ([staged]) => saveWorkflowYjsDocToDb(workflowId, staged!, mutation)
+        )
+        return { success: true }
+      },
+      'Failed to apply workflow state'
     )
-    sendJson(res, 200, { success: true })
+    sendJson(res, 200, result)
   } catch (error) {
     logger.error('Error applying workflow state', { error, workflowId })
     sendYjsRequestError(res, error, 'Failed to apply workflow state')
@@ -531,44 +618,48 @@ async function handleInternalYjsEntityApplyRequest(
       )
     }
     const descriptor = buildSavedEntityDescriptor(body.entityKind, entityId, body.workspaceId)
-    const fields = await withBootstrappedDocument(descriptor, actorUserId, async (doc) => {
-      const replay = await inspectRealtimeMutation(mutation)
-      if (replay !== null) return JSON.parse(replay) as Record<string, unknown>
-      return applySavedEntityThroughStaging({
-        doc,
-        entityId,
-        entityKind: body.entityKind,
-        workspaceId: body.workspaceId,
-        mutation,
-        identity: body.identity,
-        validate: body.expectedReviewBaseStateHash
-          ? (current) =>
-              assertAcceptedServerToolReviewBase(
-                {
-                  userId: 'internal-realtime',
-                  acceptedReviewBaseStateHash: body.expectedReviewBaseStateHash,
-                },
-                hashServerToolReviewBase(getEntityFields(current, body.entityKind))
-              )
-          : undefined,
-        mutate: (staged) => {
-          seedEntitySession(
-            staged,
-            {
-              entityKind: body.entityKind,
-              payload:
-                body.entityKind === 'mcp_server'
-                  ? resolveMcpServerSecretPlaceholders(
-                      normalizedFields,
-                      getEntityFields(staged, body.entityKind)
-                    )
-                  : normalizedFields,
-            },
-            YJS_ORIGINS.SAVE
-          )
-        },
-      })
-    })
+    const fields = await withSavedDocument(
+      descriptor,
+      actorUserId,
+      mutation,
+      async (doc) => {
+        return applySavedEntityThroughStaging({
+          doc,
+          entityId,
+          entityKind: body.entityKind,
+          workspaceId: body.workspaceId,
+          mutation,
+          identity: body.identity,
+          validate: body.expectedReviewBaseStateHash
+            ? (current) =>
+                assertAcceptedServerToolReviewBase(
+                  {
+                    userId: 'internal-realtime',
+                    acceptedReviewBaseStateHash: body.expectedReviewBaseStateHash,
+                  },
+                  hashServerToolReviewBase(getEntityFields(current, body.entityKind))
+                )
+            : undefined,
+          mutate: (staged) => {
+            seedEntitySession(
+              staged,
+              {
+                entityKind: body.entityKind,
+                payload:
+                  body.entityKind === 'mcp_server'
+                    ? resolveMcpServerSecretPlaceholders(
+                        normalizedFields,
+                        getEntityFields(staged, body.entityKind)
+                      )
+                    : normalizedFields,
+              },
+              YJS_ORIGINS.SAVE
+            )
+          },
+        })
+      },
+      'Failed to apply entity state'
+    )
     sendJson(res, 200, { success: true, fields })
   } catch (error) {
     logger.error('Error applying entity state', { error, entityId })
@@ -592,7 +683,7 @@ async function readDashboardProjectionFromLiveOwners(input: {
       const held = input.heldDocs?.get(descriptor.yjsSessionId)
       return held
         ? Promise.resolve(read(held))
-        : withBootstrappedDocument(descriptor, input.ownerUserId, read)
+        : withSavedDocument(descriptor, input.ownerUserId, undefined, read)
     },
   })
 }
@@ -618,9 +709,10 @@ async function commitDashboardStructurePlan(input: {
     if (!source || removedIdentityIds.has(source.identityId)) continue
     retainedSourceDocuments.set(
       source.identityId,
-      await withBootstrappedDocument(
+      await withSavedDocument(
         widgetDescriptor(source.identityId),
         input.ownerUserId,
+        undefined,
         (doc) => readDashboardWidgetDocument(doc, source.widgetKey)
       )
     )
@@ -695,209 +787,218 @@ async function handleInternalDashboardEditRequest(
     const descriptor = buildSavedEntityDescriptor('dashboard_layout', entityId, workspaceId, {
       ownerUserId,
     })
-    const committed = await withBootstrappedDocument(descriptor, actorUserId, async (layoutDoc) => {
-      const replay = await inspectRealtimeMutation(mutation)
-      if (replay !== null) return JSON.parse(replay) ?? undefined
-      if (body.mutation === 'layout') {
-        if (typeof body.entityDocument !== 'string') {
-          throw new InvalidInternalYjsRequestError('entityDocument is required')
-        }
-        const removedPanelIds = Array.isArray(body.removedPanelIds)
-          ? body.removedPanelIds.filter((value): value is string => typeof value === 'string')
-          : []
-        const current = await readDashboardProjectionFromLiveOwners({
-          layoutDoc,
-          layoutId: entityId,
-          workspaceId,
-          ownerUserId,
-        })
-        const plan = applyLayoutEditDocument(
-          { layout: current.layout },
-          body.entityDocument,
-          removedPanelIds
-        )
-        assertAcceptedServerToolReviewBase(
-          { userId: ownerUserId, acceptedReviewBaseStateHash: expectedReviewBaseStateHash },
-          hashServerToolReviewBase(buildDashboardLayoutReviewBase({ layout: current.layout }))
-        )
-        const next = applyDashboardLayoutEditPlan(current, plan)
-        const commit: RealtimeMutation = {
-          ...mutation,
-          serializeResult: ({ createdWidgets }) =>
-            serializeRedactedDashboardReplayProjection({
-              ...next,
-              widgets: { ...next.widgets, ...createdWidgets },
-            }),
-        }
-        const result = await commitDashboardStructurePlan({
-          layoutDoc,
-          layoutId: entityId,
-          workspaceId,
-          ownerUserId,
-          plan,
-          mutation: commit,
-        })
-        return JSON.parse(commit.serializeResult!(result)!)
-      }
-      if (body.mutation === 'structure') {
-        const structure = normalizeDashboardLayoutStructureMutation(body.structure)
-        const current = readDashboardLayoutDocument(layoutDoc)
-        const plan = applyDashboardLayoutStructureMutation(current.layout, structure)
-        const commit: RealtimeMutation = {
-          ...mutation,
-          serializeResult: () => 'null',
-        }
-        await commitDashboardStructurePlan({
-          layoutDoc,
-          layoutId: entityId,
-          workspaceId,
-          ownerUserId,
-          plan,
-          mutation: commit,
-        })
-        return
-      }
-      if (body.mutation === 'widget') {
-        const panelId = typeof body.panelId === 'string' ? body.panelId.trim() : ''
-        if (
-          !panelId ||
-          !body.patch ||
-          typeof body.patch !== 'object' ||
-          Array.isArray(body.patch)
-        ) {
-          throw new InvalidInternalYjsRequestError('panelId and patch are required')
-        }
-        const rawPatch = body.patch as Record<string, unknown>
-        if (Object.hasOwn(rawPatch, 'pairColor') || rawPatch.colorPair === null) {
-          throw new InvalidInternalYjsRequestError(
-            'Widget edits accept params and colorPair field patches only'
+    const committed = await withSavedDocument(
+      descriptor,
+      actorUserId,
+      mutation,
+      async (layoutDoc) => {
+        if (body.mutation === 'layout') {
+          if (typeof body.entityDocument !== 'string') {
+            throw new InvalidInternalYjsRequestError('entityDocument is required')
+          }
+          const removedPanelIds = Array.isArray(body.removedPanelIds)
+            ? body.removedPanelIds.filter((value): value is string => typeof value === 'string')
+            : []
+          const current = await readDashboardProjectionFromLiveOwners({
+            layoutDoc,
+            layoutId: entityId,
+            workspaceId,
+            ownerUserId,
+          })
+          const plan = applyLayoutEditDocument(
+            { layout: current.layout },
+            body.entityDocument,
+            removedPanelIds
           )
+          assertAcceptedServerToolReviewBase(
+            { userId: ownerUserId, acceptedReviewBaseStateHash: expectedReviewBaseStateHash },
+            hashServerToolReviewBase(buildDashboardLayoutReviewBase({ layout: current.layout }))
+          )
+          const next = applyDashboardLayoutEditPlan(current, plan)
+          const commit: RealtimeMutation = {
+            ...mutation,
+            serializeResult: ({ createdWidgets }) =>
+              serializeRedactedDashboardReplayProjection({
+                ...next,
+                widgets: { ...next.widgets, ...createdWidgets },
+              }),
+          }
+          const result = await commitDashboardStructurePlan({
+            layoutDoc,
+            layoutId: entityId,
+            workspaceId,
+            ownerUserId,
+            plan,
+            mutation: commit,
+          })
+          return JSON.parse(commit.serializeResult!(result)!)
         }
-        const requestedPatch = rawPatch as WidgetConfigMutationPatch
-        const scope = { workspaceId, ownerUserId }
-        const panel = requireDashboardWidgetPanel(
-          readDashboardLayoutDocument(layoutDoc).layout,
-          panelId
-        )
-        const { identityId, widgetKey } = panel
-        const widgetDescriptor = buildDashboardWidgetDescriptor({
-          layoutId: entityId,
-          identityId,
-          workspaceId,
-          ownerUserId,
-        })
-        return withBootstrappedDocument(widgetDescriptor, actorUserId, async (widgetDoc) => {
-          const widget = readDashboardWidgetDocument(widgetDoc, widgetKey)
-          const patch: WidgetConfigMutationPatch = { ...requestedPatch }
-          if (patch.params !== undefined) {
-            patch.params = preserveDashboardLayoutCredentialPlaceholders(
-              patch.params,
-              widget.params
-            ) as Record<string, unknown> | null
+        if (body.mutation === 'structure') {
+          const structure = normalizeDashboardLayoutStructureMutation(body.structure)
+          const current = readDashboardLayoutDocument(layoutDoc)
+          const plan = applyDashboardLayoutStructureMutation(current.layout, structure)
+          const commit: RealtimeMutation = {
+            ...mutation,
+            serializeResult: () => 'null',
           }
-          const pairColor = widget.pairColor
-          const pairDescriptor =
-            pairColor === 'gray'
-              ? null
-              : buildDashboardColorPairDescriptor({
-                  layoutId: entityId,
-                  color: pairColor,
-                  workspaceId,
-                  ownerUserId,
+          await commitDashboardStructurePlan({
+            layoutDoc,
+            layoutId: entityId,
+            workspaceId,
+            ownerUserId,
+            plan,
+            mutation: commit,
+          })
+          return
+        }
+        if (body.mutation === 'widget') {
+          const panelId = typeof body.panelId === 'string' ? body.panelId.trim() : ''
+          if (
+            !panelId ||
+            !body.patch ||
+            typeof body.patch !== 'object' ||
+            Array.isArray(body.patch)
+          ) {
+            throw new InvalidInternalYjsRequestError('panelId and patch are required')
+          }
+          const rawPatch = body.patch as Record<string, unknown>
+          if (Object.hasOwn(rawPatch, 'pairColor') || rawPatch.colorPair === null) {
+            throw new InvalidInternalYjsRequestError(
+              'Widget edits accept params and colorPair field patches only'
+            )
+          }
+          const requestedPatch = rawPatch as WidgetConfigMutationPatch
+          const scope = { workspaceId, ownerUserId }
+          const panel = requireDashboardWidgetPanel(
+            readDashboardLayoutDocument(layoutDoc).layout,
+            panelId
+          )
+          const { identityId, widgetKey } = panel
+          const widgetDescriptor = buildDashboardWidgetDescriptor({
+            layoutId: entityId,
+            identityId,
+            workspaceId,
+            ownerUserId,
+          })
+          return withSavedDocument(widgetDescriptor, actorUserId, undefined, async (widgetDoc) => {
+            const widget = readDashboardWidgetDocument(widgetDoc, widgetKey)
+            const patch: WidgetConfigMutationPatch = { ...requestedPatch }
+            if (patch.params !== undefined) {
+              patch.params = preserveDashboardLayoutCredentialPlaceholders(
+                patch.params,
+                widget.params
+              ) as Record<string, unknown> | null
+            }
+            const pairColor = widget.pairColor
+            const pairDescriptor =
+              pairColor === 'gray'
+                ? null
+                : buildDashboardColorPairDescriptor({
+                    layoutId: entityId,
+                    color: pairColor,
+                    workspaceId,
+                    ownerUserId,
+                  })
+            const applyLockedEdit = async (pairDoc: Y.Doc | null) => {
+              const heldDocs = new Map<string, Y.Doc>([[widgetDescriptor.yjsSessionId, widgetDoc]])
+              if (pairDescriptor && pairDoc) heldDocs.set(pairDescriptor.yjsSessionId, pairDoc)
+              const current = await readDashboardProjectionFromLiveOwners({
+                layoutDoc,
+                layoutId: entityId,
+                workspaceId,
+                ownerUserId,
+                heldDocs,
+              })
+              const planned = applyWidgetConfigMutation({
+                origin: 'copilot',
+                widgetKey,
+                widget,
+                colorPairs: current.colorPairs,
+                patch,
+              })
+              assertAcceptedServerToolReviewBase(
+                { userId: ownerUserId, acceptedReviewBaseStateHash: expectedReviewBaseStateHash },
+                hashServerToolReviewBase(
+                  buildDashboardWidgetReviewBase(
+                    current,
+                    panelId,
+                    planned.reviewBase,
+                    requestedPatch
+                  )
+                )
+              )
+              const pairChange = planned.colorPairDiff[0]
+              const targets: Array<{
+                part: 'widget' | 'colorPair'
+                sessionId: string
+                doc: Y.Doc
+                mutate: (staged: Y.Doc) => void
+              }> = []
+              if (planned.widgetChanged) {
+                targets.push({
+                  part: 'widget',
+                  sessionId: widgetDescriptor.yjsSessionId,
+                  doc: widgetDoc,
+                  mutate: (staged) =>
+                    applyDashboardWidgetDocumentDelta(
+                      staged,
+                      widgetKey,
+                      widget,
+                      planned.widgetDocument,
+                      YJS_ORIGINS.SAVE
+                    ),
                 })
-          const applyLockedEdit = async (pairDoc: Y.Doc | null) => {
-            const heldDocs = new Map<string, Y.Doc>([[widgetDescriptor.yjsSessionId, widgetDoc]])
-            if (pairDescriptor && pairDoc) heldDocs.set(pairDescriptor.yjsSessionId, pairDoc)
-            const current = await readDashboardProjectionFromLiveOwners({
-              layoutDoc,
-              layoutId: entityId,
-              workspaceId,
-              ownerUserId,
-              heldDocs,
-            })
-            const planned = applyWidgetConfigMutation({
-              origin: 'copilot',
-              widgetKey,
-              widget,
-              colorPairs: current.colorPairs,
-              patch,
-            })
-            assertAcceptedServerToolReviewBase(
-              { userId: ownerUserId, acceptedReviewBaseStateHash: expectedReviewBaseStateHash },
-              hashServerToolReviewBase(
-                buildDashboardWidgetReviewBase(current, panelId, planned.reviewBase, requestedPatch)
+              }
+              if (pairChange && pairDoc && pairDescriptor) {
+                targets.push({
+                  part: 'colorPair',
+                  sessionId: pairDescriptor.yjsSessionId,
+                  doc: pairDoc,
+                  mutate: (staged) =>
+                    applyDashboardColorPairDocumentDelta(
+                      staged,
+                      pairChange.before,
+                      pairChange.after,
+                      YJS_ORIGINS.SAVE
+                    ),
+                })
+              }
+              const commit = {
+                ...mutation,
+                serializeResult: () =>
+                  serializeRedactedDashboardReplayProjection({
+                    ...current,
+                    widgets: { ...current.widgets, [identityId]: planned.widgetDocument },
+                    colorPairs: planned.colorPairs,
+                  }),
+              }
+              await persistStagedDocuments(targets, (staged) =>
+                saveDashboardYjsDocsToDb(
+                  scope,
+                  {
+                    layoutId: entityId,
+                    ...Object.fromEntries(
+                      targets.map((target, index) => [
+                        target.part,
+                        { sessionId: target.sessionId, doc: staged[index]! },
+                      ])
+                    ),
+                  },
+                  commit
+                )
               )
-            )
-            const pairChange = planned.colorPairDiff[0]
-            const targets: Array<{
-              part: 'widget' | 'colorPair'
-              sessionId: string
-              doc: Y.Doc
-              mutate: (staged: Y.Doc) => void
-            }> = []
-            if (planned.widgetChanged) {
-              targets.push({
-                part: 'widget',
-                sessionId: widgetDescriptor.yjsSessionId,
-                doc: widgetDoc,
-                mutate: (staged) =>
-                  applyDashboardWidgetDocumentDelta(
-                    staged,
-                    widgetKey,
-                    widget,
-                    planned.widgetDocument,
-                    YJS_ORIGINS.SAVE
-                  ),
-              })
+              return JSON.parse(commit.serializeResult())
             }
-            if (pairChange && pairDoc && pairDescriptor) {
-              targets.push({
-                part: 'colorPair',
-                sessionId: pairDescriptor.yjsSessionId,
-                doc: pairDoc,
-                mutate: (staged) =>
-                  applyDashboardColorPairDocumentDelta(
-                    staged,
-                    pairChange.before,
-                    pairChange.after,
-                    YJS_ORIGINS.SAVE
-                  ),
-              })
-            }
-            const commit = {
-              ...mutation,
-              serializeResult: () =>
-                serializeRedactedDashboardReplayProjection({
-                  ...current,
-                  widgets: { ...current.widgets, [identityId]: planned.widgetDocument },
-                  colorPairs: planned.colorPairs,
-                }),
-            }
-            await persistStagedDocuments(targets, (staged) =>
-              saveDashboardYjsDocsToDb(
-                scope,
-                {
-                  layoutId: entityId,
-                  ...Object.fromEntries(
-                    targets.map((target, index) => [
-                      target.part,
-                      { sessionId: target.sessionId, doc: staged[index]! },
-                    ])
-                  ),
-                },
-                commit
-              )
-            )
-            return JSON.parse(commit.serializeResult())
-          }
 
-          return pairDescriptor
-            ? withBootstrappedDocument(pairDescriptor, actorUserId, applyLockedEdit)
-            : applyLockedEdit(null)
-        })
-      }
-      throw new InvalidInternalYjsRequestError('Unknown dashboard mutation')
-    })
+            return pairDescriptor
+              ? withSavedDocument(pairDescriptor, actorUserId, undefined, applyLockedEdit)
+              : applyLockedEdit(null)
+          })
+        }
+        throw new InvalidInternalYjsRequestError('Unknown dashboard mutation')
+      },
+      'Failed to apply dashboard edit'
+    )
     sendJson(res, 200, { success: true, content: committed })
   } catch (error) {
     logger.error('Error applying dashboard edit', { error, entityId })
@@ -933,7 +1034,7 @@ async function handleInternalYjsSnapshotRequest(
   }
 
   try {
-    const snapshot = await withBootstrappedDocument(descriptor, null, (doc) => ({
+    const snapshot = await withSavedDocument(descriptor, null, undefined, (doc) => ({
       snapshotBase64: Buffer.from(Y.encodeStateAsUpdate(doc)).toString('base64'),
       descriptor,
     }))

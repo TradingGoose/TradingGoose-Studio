@@ -27,6 +27,7 @@ import { createHttpHandler } from '@/socket-server/routes/http'
 import {
   acquireDocument,
   cleanupAllDocuments,
+  drainAllDocuments,
   peekDocument,
   setupWSConnection,
 } from '@/socket-server/yjs/upstream-utils'
@@ -34,11 +35,15 @@ import {
 const {
   mockSaveSavedEntityYjsDocToDb,
   mockSaveWorkflowYjsDocToDb,
+  mockClaimRealtimeMutation,
+  mockCompleteRealtimeMutation,
   savedEntityStates,
   savedWorkflowStates,
 } = vi.hoisted(() => ({
   mockSaveSavedEntityYjsDocToDb: vi.fn(),
   mockSaveWorkflowYjsDocToDb: vi.fn(),
+  mockClaimRealtimeMutation: vi.fn(),
+  mockCompleteRealtimeMutation: vi.fn(),
   savedEntityStates: [] as Array<{
     entityKind: string
     entityId: string
@@ -89,6 +94,13 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', async (importOriginal) => ({
     doc.destroy()
     return { state, workspaceId: descriptor.workspaceId }
   }),
+}))
+
+vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
+  ...(await original<object>()),
+  inspectRealtimeMutation: vi.fn(async () => null),
+  claimRealtimeMutation: mockClaimRealtimeMutation,
+  completeRealtimeMutation: mockCompleteRealtimeMutation,
 }))
 
 vi.mock('@/lib/auth', () => ({
@@ -351,6 +363,72 @@ describe('Socket Server Index Integration', () => {
       expect(workflowReverted.statusCode).toBe(404)
     })
 
+    it.each(['confirmed', 'unacknowledged'] as const)(
+      'keeps shutdown waiting for completion after %s admission',
+      async (admission) => {
+        let confirm!: () => void
+        const confirmation = new Promise<void>((resolve) => (confirm = resolve))
+        if (admission === 'unacknowledged') {
+          mockClaimRealtimeMutation.mockRejectedValueOnce(
+            Object.assign(new Error('Claim response lost'), { status: 503 })
+          )
+        }
+        mockCompleteRealtimeMutation
+          .mockRejectedValueOnce(new Error('Completion unavailable'))
+          .mockImplementationOnce(() => confirmation)
+        const responded = vi.fn()
+        const request = sendHttpRequestWithOptions(
+          PORT,
+          '/internal/yjs/workflows/workflow-confirmation/apply-state',
+          {
+            method: 'POST',
+            headers: INTERNAL_MUTATION_HEADERS,
+            body: JSON.stringify({ variables: {} }),
+          }
+        ).then((response) => {
+          responded(response)
+          return response
+        })
+        let draining: Promise<void> | undefined
+        try {
+          await vi.waitFor(() => expect(mockCompleteRealtimeMutation).toHaveBeenCalledTimes(2))
+          const drained = vi.fn()
+          draining = drainAllDocuments().then(drained)
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          expect(drained).not.toHaveBeenCalled()
+          expect(responded).not.toHaveBeenCalled()
+          expect(peekDocument('workflow-confirmation')).not.toBeNull()
+          expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledTimes(
+            admission === 'confirmed' ? 1 : 0
+          )
+          expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
+          expect(mockClaimRealtimeMutation.mock.calls[0]![1]).toEqual(expect.any(String))
+          expect(mockCompleteRealtimeMutation).toHaveBeenLastCalledWith(
+            ...mockClaimRealtimeMutation.mock.calls[0]!,
+            admission === 'confirmed'
+              ? undefined
+              : JSON.stringify({
+                  success: false,
+                  response: { status: 503, body: { error: 'Failed to apply workflow state' } },
+                })
+          )
+          confirm()
+          const response = await request
+          expect(response.statusCode).toBe(admission === 'confirmed' ? 200 : 503)
+          if (admission === 'unacknowledged') {
+            expect(JSON.parse(response.body)).toEqual({ error: 'Failed to apply workflow state' })
+          }
+          await draining
+          expect(drained).toHaveBeenCalledOnce()
+          expect(peekDocument('workflow-confirmation')).toBeNull()
+        } finally {
+          confirm()
+          await request
+          await draining
+        }
+      }
+    )
+
     it('should apply workflow state through the internal Yjs route', async () => {
       const applyWorkflowPatch = (body: unknown) =>
         sendHttpRequestWithOptions(PORT, '/internal/yjs/workflows/workflow-1/apply-state', {
@@ -396,7 +474,20 @@ describe('Socket Server Index Integration', () => {
       })
 
       expect(response.statusCode).toBe(200)
-      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith('workflow-1', expect.any(Y.Doc))
+      expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
+        ...mockClaimRealtimeMutation.mock.calls[0]!,
+        undefined
+      )
+      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith(
+        'workflow-1',
+        expect.any(Y.Doc),
+        expect.objectContaining({
+          requestId: INTERNAL_MUTATION_HEADERS['x-yjs-request-id'],
+          deadlineAt: Number(INTERNAL_MUTATION_HEADERS['x-yjs-deadline']),
+          fingerprint: expect.any(String),
+        })
+      )
       expect(savedWorkflowStates[0]?.blocks['block-1']).toEqual(
         expect.objectContaining({
           id: 'block-1',
@@ -435,6 +526,11 @@ describe('Socket Server Index Integration', () => {
       )
 
       expect(response.statusCode).toBe(200)
+      expect(mockClaimRealtimeMutation).toHaveBeenCalledOnce()
+      expect(mockCompleteRealtimeMutation).toHaveBeenCalledExactlyOnceWith(
+        ...mockClaimRealtimeMutation.mock.calls[0]!,
+        undefined
+      )
       expect(JSON.parse(response.body)).toEqual({
         success: true,
         fields: {

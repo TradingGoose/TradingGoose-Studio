@@ -31,7 +31,7 @@ export const visionTool: ToolConfig<VisionParams, VisionResponse> = {
     },
     model: {
       type: 'string',
-      required: false,
+      required: true,
       visibility: 'user-only',
       description: 'Provider/model ID for image analysis',
     },
@@ -54,7 +54,7 @@ export const visionTool: ToolConfig<VisionParams, VisionResponse> = {
         apiKey: params.apiKey,
         imageUrl: params.imageUrl || null,
         imageFile: params.imageFile || null,
-        model: params.model || 'openai/gpt-4o',
+        model: params.model,
         prompt: params.prompt || null,
       }
     },
@@ -90,7 +90,7 @@ export const visionTool: ToolConfig<VisionParams, VisionResponse> = {
     },
     cost: {
       type: 'object',
-      description: 'Reported or estimated model cost in USD, with availability status',
+      description: 'Studio model cost in USD',
       optional: true,
     },
   },

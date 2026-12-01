@@ -1,4 +1,5 @@
 import { DiagConsoleLogger, DiagLogLevel, diag } from '@opentelemetry/api'
+import { drainCopilotWork } from './lib/copilot/agent/lifecycle'
 import { env } from './lib/env'
 import { createLogger } from './lib/logs/console/logger'
 
@@ -25,15 +26,32 @@ const telemetryState = globalThis as typeof globalThis & {
 }
 
 export async function register() {
-  if (env.NEXT_TELEMETRY_DISABLED === '1') {
-    logger.info('OpenTelemetry disabled via NEXT_TELEMETRY_DISABLED=1')
-    return
-  }
-
   const state = (telemetryState.__TRADINGGOOSE_OTEL__ ??= {
     initialized: false,
     shutdownRegistered: false,
   })
+
+  if (process.env.NODE_ENV === 'production' && !state.shutdownRegistered) {
+    let stopping = false
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      const listeners = process.listeners(signal)
+      if (!listeners.length) continue
+      // Next closes its listener and drains HTTP requests and after() callbacks on this signal.
+      for (const listener of listeners) process.off(signal, listener)
+      process.on(signal, async () => {
+        if (stopping) return
+        stopping = true
+        await drainCopilotWork()
+        await state.shutdown?.()
+        for (const listener of listeners) listener.call(process, signal)
+      })
+      state.shutdownRegistered = true
+    }
+  }
+  if (env.NEXT_TELEMETRY_DISABLED === '1') {
+    logger.info('OpenTelemetry disabled via NEXT_TELEMETRY_DISABLED=1')
+    return
+  }
 
   if (state.initialized) {
     return

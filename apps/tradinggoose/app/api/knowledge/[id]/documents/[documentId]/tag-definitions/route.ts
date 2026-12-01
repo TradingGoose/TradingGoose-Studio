@@ -11,7 +11,7 @@ import {
 } from '@/lib/knowledge/tags/service'
 import type { BulkTagDefinitionsData } from '@/lib/knowledge/tags/types'
 import { createLogger } from '@/lib/logs/console/logger'
-import { checkDocumentAccess, checkDocumentWriteAccess } from '@/app/api/knowledge/utils'
+import { checkDocumentAccess } from '@/app/api/knowledge/utils'
 
 export const dynamic = 'force-dynamic'
 
@@ -91,7 +91,12 @@ export async function POST(
     }
 
     // Verify document exists and user has write access
-    const accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
+    const accessCheck = await checkDocumentAccess(
+      knowledgeBaseId,
+      documentId,
+      session.user.id,
+      'write'
+    )
     if (!accessCheck.hasAccess) {
       if (accessCheck.notFound) {
         logger.warn(
@@ -172,7 +177,12 @@ export async function DELETE(
     }
 
     // Verify document exists and user has write access
-    const accessCheck = await checkDocumentWriteAccess(knowledgeBaseId, documentId, session.user.id)
+    const accessCheck = await checkDocumentAccess(
+      knowledgeBaseId,
+      documentId,
+      session.user.id,
+      'write'
+    )
     if (!accessCheck.hasAccess) {
       if (accessCheck.notFound) {
         logger.warn(

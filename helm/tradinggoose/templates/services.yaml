@@ -8,6 +8,16 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "tradinggoose.app.labels" . | nindent 4 }}
+  {{- $gce := and .Values.ingress.enabled (eq .Values.ingress.className "gce") }}
+  {{- if or $gce .Values.app.service.annotations }}
+  annotations:
+    {{- with .Values.app.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if $gce }}
+    cloud.google.com/backend-config: '{"ports":{"http":"{{ include "tradinggoose.fullname" . }}-app"}}'
+    {{- end }}
+  {{- end }}
 spec:
   type: {{ .Values.app.service.type }}
   ports:

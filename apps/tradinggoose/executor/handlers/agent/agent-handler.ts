@@ -8,25 +8,31 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 import { safeInferenceError } from '@/lib/mastra/errors'
 import type { WorkflowMessage } from '@/lib/mastra/messages'
+import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
+import { reasoningFromChoice } from '@/lib/mastra/reasoning'
 import { assertListedModel } from '@/lib/mastra/registry'
 import { prepareModelRequest } from '@/lib/mastra/request'
 import { getInferenceFacts, getNativeFinalText, withInferenceFacts } from '@/lib/mastra/result'
 import { getAgentMemory } from '@/lib/mastra/runtime'
-import type { resultAccounting } from '@/lib/mastra/usage'
 import { mcpService } from '@/lib/mcp/service'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getUserEntityPermissions } from '@/lib/permissions/utils'
+import { parseResponseFormatSafely } from '@/lib/response-format'
 import { extractExecutionFiles } from '@/lib/uploads/contexts/execution/execution-file-helpers'
 import { stringifySubBlockValue } from '@/lib/workflows/subblock-values'
 import { getBlock } from '@/blocks'
-import type { BlockOutput } from '@/blocks/types'
 import { BlockType } from '@/executor/consts'
 import type { AgentInputs, AgentToolConfig, ToolInput } from '@/executor/handlers/agent/types'
 import {
   collectBlockData,
   getBlockToolExecutionId,
 } from '@/executor/handlers/tool-execution-context'
-import type { BlockHandler, ExecutionContext, StreamingExecution } from '@/executor/types'
+import type {
+  BlockHandler,
+  ExecutionContext,
+  NormalizedBlockOutput,
+  StreamingExecution,
+} from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
 import { createLLMToolSchema, filterSchemaForLLM } from '@/tools/params'
@@ -40,6 +46,7 @@ import {
 import { resolveSkillMetadata } from './skills-resolver'
 
 const logger = createLogger('AgentBlockHandler')
+const MASTRA_DEFAULT_MAX_STEPS = 5
 
 /**
  * Handler for Agent blocks that process LLM requests with optional tools.
@@ -54,25 +61,23 @@ export class AgentBlockHandler implements BlockHandler {
     block: SerializedBlock,
     inputs: AgentInputs,
     context: ExecutionContext
-  ): Promise<BlockOutput | StreamingExecution> {
+  ): Promise<NormalizedBlockOutput | StreamingExecution> {
     logger.info(`Executing agent block: ${block.id}`)
 
-    const model = inputs.model
+    const { model, responseFormat } = inputs
     if (!model) throw new Error('Agent model is required')
     await assertListedModel(model, true)
-    const maxSteps =
-      inputs.maxSteps == null ||
-      (typeof inputs.maxSteps === 'string' && inputs.maxSteps.trim() === '')
-        ? undefined
-        : Number(inputs.maxSteps)
+    const reasoningOptions = getReasoningOptions(model)
+    if (!reasoningOptions?.[0]?.values.length)
+      throw new Error('Select an Agent model with active reasoning levels')
+    const format = typeof responseFormat === 'string' ? responseFormat.trim() : responseFormat
+    const schema = parseResponseFormatSafely(format, block.id)?.schema
     if (
-      maxSteps !== undefined &&
-      (!['number', 'string'].includes(typeof inputs.maxSteps) ||
-        !Number.isSafeInteger(maxSteps) ||
-        maxSteps < 1)
+      format != null &&
+      format !== '' &&
+      (!schema || typeof schema !== 'object' || Array.isArray(schema))
     )
-      throw new Error('Max Steps must be a positive integer')
-    const responseFormat = this.parseResponseFormat(inputs.responseFormat)
+      throw new Error('Invalid agent response format: expected a schema object')
     const formattedTools = await this.formatTools(inputs.tools || [], context)
     const skillInputs = Array.isArray(inputs.skills)
       ? inputs.skills.filter((skill) => skill?.skillId)
@@ -97,6 +102,7 @@ export class AgentBlockHandler implements BlockHandler {
     const { signal } = abortController
     const { tools, files } = createAgentToolSet(formattedTools, block, context, abortController)
     const policy = createForcedToolPolicy(formattedTools)
+    const maxSteps = Math.max(MASTRA_DEFAULT_MAX_STEPS, policy.forcedCount + 1)
     const runId = crypto.randomUUID()
     if (
       !context.workspaceId ||
@@ -124,29 +130,22 @@ export class AgentBlockHandler implements BlockHandler {
       },
       {
         apiKey: inputs.apiKey,
-        maxSteps,
-        modelSettings: { temperature: inputs.temperature, maxOutputTokens: inputs.maxTokens },
+        reasoning: reasoningFromChoice(inputs.reasoningEffort, reasoningOptions),
       }
     )
-    const agent = new Agent({
+    const agent = new Agent<string, typeof tools, NormalizedBlockOutput | undefined>({
       id: block.id,
       name: block.metadata?.name || 'Workflow Agent',
       instructions: selectedSystemMessages,
       model: work.model,
+      defaultOptions: schema ? { structuredOutput: { schema } } : undefined,
       tools,
       memory: await getAgentMemory(),
       mastra: work.mastra,
-      defaultOptions: responseFormat
-        ? {
-            structuredOutput: {
-              schema: toStandardSchema<Record<string, unknown>>(responseFormat.schema),
-              jsonPromptInjection: Object.keys(tools).length > 0,
-            },
-          }
-        : undefined,
     })
     const options: AgentExecutionOptions = {
       ...work.options,
+      maxSteps,
       memory: {
         resource: history.resourceId,
         thread: {
@@ -165,113 +164,70 @@ export class AgentBlockHandler implements BlockHandler {
       },
       prepareStep: async (step) => {
         await cancellation.check()
-        return { ...policy.prepareStep(step), ...work.options.prepareStep(step) }
+        if (step.stepNumber === maxSteps - 1) return { tools: {}, toolChoice: 'none' }
+        return policy.prepareStep(step)
       },
     }
     const cancellation = watchExecutionCancellation(context.shouldCancelExecution, abortController)
-    const complete = async (result: any) => {
-      const accounting = await work.complete(result)
-      cancellation.stop()
-      policy.assertComplete(result.steps)
-      const output = extractAgentOutput(result, model, accounting, responseFormat !== undefined)
-      Object.assign(getInferenceFacts(output)!, { history, files: [...files.values()] })
-      return output
-    }
-    const fail = (error: unknown) => {
-      cancellation.stop()
-      const accounting = work.accounting()
-      const failure = new Error(safeInferenceError(error, inputs.apiKey))
-      const owned = {
-        model,
-        ...accounting,
-      }
-      Object.assign(failure, owned)
-      const facts = {
-        ...owned,
-        history,
-        files: [...files.values()],
-        generatedFields: Object.keys(owned),
-      }
-      return withInferenceFacts(failure, facts)
-    }
-    if (!this.shouldStream(block, context)) {
+    const generate = async () => {
       try {
-        return await complete(await agent.generate(modelMessages, options))
-      } catch (error) {
-        throw fail(error)
-      }
-    }
-    const execution: StreamingExecution['execution'] = {
-      output: {},
-    }
-    try {
-      const nativeStream = await agent.stream(modelMessages, options)
-      const reader = nativeStream.fullStream.getReader()
-      const failStream = async (error: unknown) => {
-        abortController.abort(error)
-        await reader.cancel(error).catch(() => undefined)
-        await nativeStream.getFullOutput().catch(() => undefined)
-        const failure = fail(error)
-        Object.assign(execution.output, failure)
-        return failure
-      }
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          try {
-            while (true) {
-              await cancellation.check()
-              const { done, value } = await reader.read()
-              await cancellation.check()
-              if (done) {
-                const result = await nativeStream.getFullOutput()
-                Object.assign(execution.output, await complete(result))
-                // Workflow chunks are append-only; native retries may discard earlier text.
-                controller.enqueue(new TextEncoder().encode(result.steps.at(-1)!.text))
-                controller.close()
-                return
-              }
-              if (value.type === 'error') throw value.payload.error
-              if (value.type === 'abort') throw new Error('Agent generation was cancelled')
-            }
-          } catch (error) {
-            controller.error(await failStream(error))
+        const result = await agent.generate(modelMessages, options)
+        const accounting = await work.complete(result)
+        await cancellation.check()
+        policy.assertComplete(result.steps)
+        const answer = schema ? result.object : getNativeFinalText(result)
+        const business = schema ? answer : { content: answer }
+        if (!business || typeof business !== 'object' || Array.isArray(business))
+          throw new Error('Agent response format requires a JSON object')
+        const facts = { model, ...accounting }
+        const output = withInferenceFacts(
+          { ...facts, ...business },
+          {
+            ...facts,
+            history,
+            files: [...files.values()],
+            generatedFields: Object.keys(facts).filter((key) => !Object.hasOwn(business, key)),
           }
-        },
-        async cancel() {
-          await failStream(new Error('Agent generation was cancelled'))
-        },
-      })
-      return { stream, execution }
-    } catch (error) {
-      throw fail(error)
-    }
-  }
-
-  private parseResponseFormat(responseFormat?: string | object): any {
-    if (responseFormat == null || responseFormat === '') return undefined
-    let format: unknown = responseFormat
-    if (typeof responseFormat === 'string') {
-      if (!responseFormat.trim()) return undefined
-      try {
-        format = JSON.parse(responseFormat)
-      } catch {
-        throw new Error('Invalid agent response format: expected valid JSON with a schema object')
+        )
+        return { output, answer }
+      } catch (error) {
+        const owned = { model, ...work.accounting() }
+        const failure = Object.assign(new Error(safeInferenceError(error, inputs.apiKey)), owned)
+        throw withInferenceFacts(failure, {
+          ...owned,
+          history,
+          files: [...files.values()],
+          generatedFields: Object.keys(owned),
+        })
+      } finally {
+        cancellation.stop()
       }
     }
-    if (
-      !format ||
-      typeof format !== 'object' ||
-      Array.isArray(format) ||
-      !('schema' in format) ||
-      !format.schema ||
-      typeof format.schema !== 'object' ||
-      Array.isArray(format.schema)
-    ) {
-      throw new Error(
-        'Invalid agent response format: expected an object containing a schema object'
-      )
-    }
-    return format
+    const generation = generate()
+    if (!this.shouldStream(block, context)) return (await generation).output
+
+    // Workflow output is append-only. Publish the accepted answer once, after retries and tools.
+    const execution: StreamingExecution['execution'] = { output: {} }
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          const { output, answer } = await generation
+          Object.assign(execution.output, output)
+          controller.enqueue(
+            new TextEncoder().encode(typeof answer === 'string' ? answer : JSON.stringify(answer))
+          )
+          controller.close()
+        } catch (error) {
+          Object.assign(execution.output, error)
+          controller.error(error)
+        }
+      },
+      async cancel() {
+        abortController.abort(new Error('Agent generation was cancelled'))
+        await generation.catch(() => undefined)
+      },
+    })
+    return { stream, execution }
   }
 
   private async formatTools(
@@ -570,6 +526,7 @@ export function createForcedToolPolicy(tools: AgentToolConfig[]) {
     return count
   }
   return {
+    forcedCount: forcedIds.length,
     prepareStep({ steps, tools }: { steps: any[]; tools?: Record<string, unknown> }) {
       const names = Object.keys(tools ?? {})
       const pending = forcedIds[completedCount(steps)]
@@ -588,32 +545,4 @@ export function createForcedToolPolicy(tools: AgentToolConfig[]) {
         )
     },
   }
-}
-
-/** Extract only the workflow's supported output fields from public native results. */
-export function extractAgentOutput(
-  result: any,
-  model: string,
-  accounting: Awaited<ReturnType<typeof resultAccounting>>,
-  structured = false
-): BlockOutput {
-  if (!result.steps.length) throw new Error('Agent generation has no completed model steps')
-  if (
-    structured &&
-    (!result.object || typeof result.object !== 'object' || Array.isArray(result.object))
-  ) {
-    throw new Error('Agent response format requires a valid JSON object')
-  }
-  const facts = {
-    model,
-    ...accounting,
-  }
-  const business = structured ? result.object : { content: getNativeFinalText(result) }
-  return withInferenceFacts(
-    { ...facts, ...business },
-    {
-      ...facts,
-      generatedFields: Object.keys(facts).filter((key) => !Object.hasOwn(business, key)),
-    }
-  )
 }

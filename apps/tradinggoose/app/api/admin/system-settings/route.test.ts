@@ -436,7 +436,7 @@ describe('/api/admin/system-settings route', () => {
   })
 
   it.each(['deepseek', 'mistral'])(
-    'saves exact future model IDs for native provider %s without credential prerequisites',
+    'rejects unknown model IDs for native provider %s before saving',
     async (provider) => {
       const copilot = {
         models: [{ provider, model: 'future-model' }],
@@ -451,10 +451,12 @@ describe('/api/admin/system-settings route', () => {
         }) as any
       )
 
-      expect(response.status).toBe(200)
+      expect(response.status).toBe(400)
       expect(response.headers.get('Cache-Control')).toBe('no-store')
-      await expect(response.json()).resolves.toMatchObject({ copilot })
-      expect(mockUpsertSystemSettings).toHaveBeenCalledWith({ copilot })
+      await expect(response.json()).resolves.toMatchObject({
+        details: [{ path: ['copilot', 'models', 0, 'model'] }],
+      })
+      expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
     }
   )
 
@@ -480,7 +482,31 @@ describe('/api/admin/system-settings route', () => {
     }
   )
 
+  it('refuses a catalog model removed from native provider membership', async () => {
+    const providers = await import('@/lib/mastra/providers')
+    const available = providers.getModelProviders()
+    const native = vi.spyOn(providers, 'getModelProviders').mockReturnValueOnce({
+      ...available,
+      openai: { ...available.openai, models: [] },
+    })
+    try {
+      const { PATCH } = await import('./route')
+      const response = await PATCH(
+        new Request('http://localhost/api/admin/system-settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ copilot: { models: [{ provider: 'openai', model: 'gpt-5' }] } }),
+        }) as any
+      )
+      expect(response.status).toBe(400)
+      expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
+    } finally {
+      native.mockRestore()
+    }
+  })
+
   it.each([
+    ['openai', 'gpt-4o'],
+    ['openrouter', 'openai/gpt-audio'],
     ['openai', 'gpt-image-1.5'],
     ['google', 'gemini-embedding-2'],
     ['google', 'lyria-3-clip-preview'],
@@ -505,9 +531,13 @@ describe('/api/admin/system-settings route', () => {
     expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
   })
 
-  it('accepts a published multimodal chat model', async () => {
+  it.each([
+    ['openai', 'gpt-5'],
+    ['google', 'gemini-2.5-pro'],
+    ['deepseek', 'deepseek-v4-pro'],
+  ])('accepts published reasoning model %s/%s with an omitted type', async (provider, model) => {
     const copilot = {
-      models: [{ provider: 'openai', model: 'gpt-4.1' }],
+      models: [{ provider, model }],
     }
     mockUpsertSystemSettings.mockResolvedValueOnce({ copilot })
     const { PATCH } = await import('./route')

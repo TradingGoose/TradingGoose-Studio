@@ -36,6 +36,11 @@
           "type": "boolean",
           "description": "Enable the main application"
         },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 750,
+          "description": "Seconds for endpoint withdrawal, effect drainage and Studio shutdown"
+        },
         "replicaCount": {
           "type": "integer",
           "minimum": 1,
@@ -237,6 +242,10 @@
           }
         }
       }
+    },
+    "databaseCAConfigMap": {
+      "type": "string",
+      "description": "Name of the ConfigMap containing trusted PostgreSQL roots in ca.crt"
     },
     "postgresql": {
       "type": "object",

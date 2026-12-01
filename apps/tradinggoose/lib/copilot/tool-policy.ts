@@ -3,6 +3,7 @@ import type { ToolId } from './registry'
 type ToolPolicy = {
   execution: 'client' | 'server'
   gated: boolean
+  workspaceAgnostic?: boolean
   resultAuthority:
     | 'studio_result'
     | 'workflow_execution'
@@ -18,6 +19,7 @@ const serverTool: ToolPolicy = {
   resultAuthority: 'studio_result',
 }
 const serverGated: ToolPolicy = { ...serverTool, gated: true }
+const workspaceAgnostic: ToolPolicy = { ...serverTool, workspaceAgnostic: true }
 const browserLocal: ToolPolicy = {
   execution: 'client',
   gated: false,
@@ -38,8 +40,8 @@ const policies = {
   get_indicator_catalog: serverTool,
   get_indicator_metadata: serverTool,
   search_online: serverTool,
-  search_documentation: serverTool,
-  search_listing: serverTool,
+  search_documentation: workspaceAgnostic,
+  search_listing: workspaceAgnostic,
   read_environment_variables: serverTool,
   set_environment_variables: serverGated,
   read_credentials: serverTool,
@@ -83,8 +85,8 @@ const policies = {
   edit_layout: serverTool,
   rename_layout: serverTool,
   edit_widget: serverTool,
-  get_available_widgets: serverTool,
-  get_widgets_metadata: serverTool,
+  get_available_widgets: workspaceAgnostic,
+  get_widgets_metadata: workspaceAgnostic,
   list_gdrive_files: serverTool,
   read_gdrive_file: serverTool,
   read_oauth_credentials: serverTool,

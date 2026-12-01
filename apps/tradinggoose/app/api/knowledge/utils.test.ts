@@ -6,9 +6,10 @@
  * This file contains unit tests for the knowledge base utility functions,
  * including access checks, document processing, and embedding generation.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { document, embedding, knowledgeBase } from '@tradinggoose/db/schema'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const mockGetUserEntityPermissions = vi.hoisted(() => vi.fn())
+const mockWorkspaceAccess = vi.hoisted(() => vi.fn())
 
 vi.mock('drizzle-orm', () => ({
   and: (...args: any[]) => args,
@@ -16,7 +17,7 @@ vi.mock('drizzle-orm', () => ({
   desc: (...args: any[]) => args,
   eq: (...args: any[]) => args,
   inArray: (...args: any[]) => args,
-  isNull: () => true,
+  isNull: (column: unknown) => [column, null],
   sql: (strings: TemplateStringsArray, ...expr: any[]) => ({ strings, expr }),
 }))
 
@@ -28,7 +29,7 @@ vi.mock('@/lib/env', () => ({
 }))
 
 vi.mock('@/lib/permissions/utils', () => ({
-  getUserEntityPermissions: mockGetUserEntityPermissions,
+  checkWorkspaceAccess: mockWorkspaceAccess,
 }))
 
 vi.mock('@/lib/knowledge/documents/document-processor', () => ({
@@ -46,13 +47,9 @@ vi.mock('@/lib/knowledge/documents/document-processor', () => ({
       },
     ],
     metadata: {
-      filename: 'dummy',
-      fileSize: 10,
-      mimeType: 'text/plain',
       characterCount: 9,
       tokenCount: 3,
       chunkCount: 2,
-      processingMethod: 'file-parser',
     },
   }),
 }))
@@ -67,15 +64,15 @@ const dbOps: {
   updatePayloads: [],
 }
 
-let kbRows: any[] = []
-let docRows: any[] = []
-let chunkRows: any[] = []
-
-function resetDatasets() {
-  kbRows = []
-  docRows = []
-  chunkRows = []
-}
+const kbRows: any[] = []
+const docRows: any[] = []
+const chunkRows: any[] = []
+const rowsByTable = new Map<unknown, any[]>([
+  [knowledgeBase, kbRows],
+  [document, docRows],
+  [embedding, chunkRows],
+])
+const selectWhere = vi.fn()
 
 vi.mock('@/lib/embeddings/utils', () => ({
   generateEmbeddings: vi.fn(async (texts: string[], _scope: unknown, model: string) => ({
@@ -87,104 +84,69 @@ vi.mock('@/lib/embeddings/utils', () => ({
   })),
 }))
 
-vi.mock('@tradinggoose/db', () => {
-  function resolveRows(table: any, n: number) {
-    const tableSymbols = Object.getOwnPropertySymbols(table || {})
-    const baseNameSymbol = tableSymbols.find((s) => s.toString().includes('BaseName'))
-    const tableName = baseNameSymbol ? table[baseNameSymbol] : ''
-
-    if (tableName === 'knowledge_base') {
-      return Promise.resolve(kbRows.slice(0, n))
-    }
-    if (tableName === 'document') {
-      return Promise.resolve(docRows.slice(0, n))
-    }
-    if (tableName === 'embedding') {
-      return Promise.resolve(chunkRows.slice(0, n))
-    }
-
-    return Promise.resolve([])
-  }
-
-  const selectBuilder = {
-    from(table: any) {
-      const withLimit = {
-        limit(n: number) {
-          return resolveRows(table, n)
+vi.mock('@tradinggoose/db', () => ({
+  db: {
+    select: (fields?: unknown) => ({
+      from: (table: unknown) => ({
+        where: (condition: unknown) => {
+          selectWhere(table, condition, fields)
+          return { limit: (n: number) => rowsByTable.get(table)!.slice(0, n) }
         },
-      }
-
-      return {
-        where() {
-          return {
-            ...withLimit,
-            for() {
-              return withLimit
+      }),
+    }),
+    transaction: (run: (tx: unknown) => Promise<unknown>) =>
+      run({
+        delete: () => ({ where: () => dbOps.order.push('deleteEmbeddings') }),
+        insert: () => ({
+          values: (rows: unknown[]) => {
+            dbOps.order.push('insert')
+            dbOps.insertRecords.push(rows)
+          },
+        }),
+        update: () => ({
+          set: (values: unknown) => ({
+            where: () => {
+              dbOps.order.push('update')
+              dbOps.updatePayloads.push(values)
             },
-            orderBy() {
-              return withLimit
-            },
-          }
-        },
-      }
-    },
-  }
-
-  return {
-    db: {
-      select: vi.fn(() => selectBuilder),
-      update: () => ({
-        set: () => ({
-          where: () => Promise.resolve(),
+          }),
         }),
       }),
-      transaction: vi.fn(async (fn: any) => {
-        return fn({
-          select: vi.fn(() => selectBuilder),
-          delete: () => ({ where: async () => dbOps.order.push('deleteEmbeddings') }),
-          insert: (table: any) => ({
-            values: (records: any) => {
-              dbOps.order.push('insert')
-              dbOps.insertRecords.push(records)
-              return Promise.resolve()
-            },
-          }),
-          update: () => ({
-            set: (payload: any) => ({
-              where: () => {
-                dbOps.updatePayloads.push(payload)
-                dbOps.order.push('update')
-                return {
-                  returning: () =>
-                    Promise.resolve(
-                      payload.processingStatus === 'failed' &&
-                        !docRows.some(
-                          (row) =>
-                            row.id === 'doc1' &&
-                            !row.deletedAt &&
-                            ['pending', 'processing'].includes(row.processingStatus)
-                        )
-                        ? []
-                        : [{ id: 'doc1' }]
-                    ),
-                }
-              },
-            }),
-          }),
-        })
-      }),
-    },
-    document: {},
-    knowledgeBase: {},
-    embedding: {},
-  }
-})
+  },
+}))
 
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
-import {
-  markDocumentProcessingFailed,
-  processDocumentAsync,
-} from '@/lib/knowledge/documents/service'
+import { processDocumentAsync } from '@/lib/knowledge/documents/service'
+
+vi.mock('@/lib/knowledge/documents/claim', () => ({
+  checkDocumentAttempt: vi.fn(),
+  writeDocumentAttempt: async (
+    _attempt: unknown,
+    _payload: unknown,
+    _stage: string,
+    write: Parameters<typeof import('@/lib/knowledge/documents/claim').writeDocumentAttempt>[3]
+  ) => {
+    const { db } = await import('@tradinggoose/db')
+    await db.transaction((tx) => write(tx, docRows[0]))
+    return true
+  },
+}))
+const payload = {
+  knowledgeBaseId: 'kb1',
+  documentId: 'doc1',
+  userId: 'actor-1',
+  workspaceId: 'workspace-1',
+  requestId: 'id',
+  docData: {
+    filename: 'file.txt',
+    fileUrl: 'https://example.com/file.txt',
+    fileSize: 10,
+    mimeType: 'text/plain',
+  },
+  processingOptions: { chunkSize: 512, chunkOverlap: 200, minCharactersPerChunk: 1 },
+}
+const attempt = { id: 'document_processing:doc1:id' }
+
 import {
   checkChunkAccess,
   checkDocumentAccess,
@@ -196,33 +158,35 @@ describe('Knowledge Utils', () => {
     dbOps.order.length = 0
     dbOps.insertRecords.length = 0
     dbOps.updatePayloads.length = 0
-    resetDatasets()
+    for (const rows of rowsByTable.values()) rows.length = 0
     vi.clearAllMocks()
+    mockWorkspaceAccess.mockResolvedValue({ hasAccess: true, canWrite: true })
   })
 
   describe('processDocumentAsync', () => {
-    beforeEach(() => mockGetUserEntityPermissions.mockResolvedValue('write'))
-    afterEach(() => mockGetUserEntityPermissions.mockReset())
+    it('does not insert completed embeddings after native cancellation', async () => {
+      kbRows.push({ id: 'kb1', workspaceId: 'workspace-1', embeddingModel: 'kb-embedding-model' })
+      docRows.push({ id: 'doc1', deletedAt: null, processingStatus: 'processing' })
+      const controller = new AbortController()
+      const { generateEmbeddings } = await import('@/lib/embeddings/utils')
+      const generate = vi.mocked(generateEmbeddings).getMockImplementation()!
+      vi.mocked(generateEmbeddings).mockImplementationOnce(async (...args) => {
+        const result = await generate(...args)
+        controller.abort(new Error('Native task cancelled'))
+        return result
+      })
+      await expect(processDocumentAsync(payload, attempt, controller.signal)).rejects.toThrow(
+        'Native task cancelled'
+      )
+      expect(dbOps.insertRecords).toEqual([])
+      expect(dbOps.updatePayloads.map((value) => value.processingStatus)).toEqual(['processing'])
+    })
+
     it('resets persisted embeddings before processing native batches', async () => {
       kbRows.push({ id: 'kb1', workspaceId: 'workspace-1', embeddingModel: 'kb-embedding-model' })
       docRows.push({ id: 'doc1', deletedAt: null })
 
-      await processDocumentAsync(
-        'kb1',
-        'doc1',
-        {
-          filename: 'file.txt',
-          fileUrl: 'https://example.com/file.txt',
-          fileSize: 10,
-          mimeType: 'text/plain',
-        },
-        {
-          chunkSize: 512,
-          minCharactersPerChunk: 1,
-          chunkOverlap: 200,
-        },
-        { actorUserId: 'actor-1', workspaceId: 'workspace-1' }
-      )
+      await processDocumentAsync(payload, attempt)
 
       expect(processDocument).toHaveBeenCalledExactlyOnceWith(
         'https://example.com/file.txt',
@@ -231,7 +195,8 @@ describe('Knowledge Utils', () => {
         'actor-1',
         512,
         200,
-        1
+        1,
+        undefined
       )
       expect(dbOps.order).toEqual(['deleteEmbeddings', 'update', 'insert', 'update'])
 
@@ -257,37 +222,19 @@ describe('Knowledge Utils', () => {
         'kb-embedding-model'
       )
     })
-
-    it('should clear persisted embeddings when processing is marked failed', async () => {
-      docRows.push({ id: 'doc1', deletedAt: null, processingStatus: 'processing' })
-
-      await markDocumentProcessingFailed('doc1', 'Embedding timeout')
-
-      expect(dbOps.order).toEqual(['update', 'deleteEmbeddings'])
-      expect(dbOps.updatePayloads[0]).toMatchObject({
-        processingStatus: 'failed',
-        processingError: 'Embedding timeout',
-      })
-    })
-
-    it('should clear persisted embeddings when processing fails after document deletion', async () => {
-      await markDocumentProcessingFailed('doc1', 'Embedding timeout')
-
-      expect(dbOps.order).toEqual(['update', 'deleteEmbeddings'])
-      expect(dbOps.updatePayloads[0]).toMatchObject({
-        processingStatus: 'failed',
-        processingError: 'Embedding timeout',
-      })
-    })
   })
 
   describe('checkKnowledgeBaseAccess', () => {
-    it('should return success for workspace permission', async () => {
-      kbRows.push({ id: 'kb1', userId: 'owner', workspaceId: 'workspace1' })
-      const result = await checkKnowledgeBaseAccess('kb1', 'user1')
-
-      expect(result.hasAccess).toBe(true)
-      expect(mockGetUserEntityPermissions).toHaveBeenCalledWith('user1', 'workspace', 'workspace1')
+    it.each([
+      ['read', false, true],
+      ['write', false, false],
+      ['write', true, true],
+    ] as const)('checks %s access when canWrite is %s', async (permission, canWrite, allowed) => {
+      kbRows.push({ id: 'kb1', workspaceId: 'workspace1' })
+      mockWorkspaceAccess.mockResolvedValueOnce({ hasAccess: true, canWrite })
+      const result = await checkKnowledgeBaseAccess('kb1', 'user1', permission)
+      expect(result.hasAccess).toBe(allowed)
+      expect(mockWorkspaceAccess).toHaveBeenCalledExactlyOnceWith('workspace1', 'user1')
     })
 
     it('should return notFound when knowledge base is missing', async () => {
@@ -299,9 +246,25 @@ describe('Knowledge Utils', () => {
   })
 
   describe('checkDocumentAccess', () => {
+    it('retains the document write projection and knowledge-base scope', async () => {
+      kbRows.push({ id: 'kb1', workspaceId: 'workspace1' })
+      docRows.push({ id: 'doc1' })
+      expect((await checkDocumentAccess('kb1', 'doc1', 'writer', 'write')).hasAccess).toBe(true)
+      const [table, condition, fields] = selectWhere.mock.lastCall!
+      expect(table).toBe(document)
+      expect(condition).toEqual([
+        [document.id, 'doc1'],
+        [document.knowledgeBaseId, 'kb1'],
+        [document.deletedAt, null],
+      ])
+      expect(fields).toHaveProperty('processingStatus', document.processingStatus)
+      expect(fields).not.toHaveProperty('deletedAt')
+      expect(fields).not.toHaveProperty('tag1')
+    })
+
     it('should return unauthorized when user mismatch', async () => {
       kbRows.push({ id: 'kb1', userId: 'owner', workspaceId: 'workspace1' })
-      mockGetUserEntityPermissions.mockResolvedValueOnce(null)
+      mockWorkspaceAccess.mockResolvedValueOnce({ hasAccess: false, canWrite: false })
       const result = await checkDocumentAccess('kb1', 'doc1', 'intruder')
 
       expect(result.hasAccess).toBe(false)
@@ -332,6 +295,23 @@ describe('Knowledge Utils', () => {
       const result = await checkChunkAccess('kb1', 'doc1', 'chunk1', 'user1')
 
       expect(result.hasAccess).toBe(true)
+      expect(selectWhere).toHaveBeenCalledWith(
+        document,
+        [
+          [document.id, 'doc1'],
+          [document.knowledgeBaseId, 'kb1'],
+          [document.deletedAt, null],
+        ],
+        undefined
+      )
+      expect(selectWhere).toHaveBeenCalledWith(
+        embedding,
+        [
+          [embedding.id, 'chunk1'],
+          [embedding.documentId, 'doc1'],
+        ],
+        undefined
+      )
       if ('chunk' in result) {
         expect(result.chunk.id).toBe('chunk1')
       }

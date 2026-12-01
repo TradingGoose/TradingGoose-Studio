@@ -23,7 +23,7 @@ const VisionAnalyzeSchema = z.object({
   apiKey: z.string().optional(),
   imageUrl: z.string().optional().nullable(),
   imageFile: z.any().optional().nullable(),
-  model: z.string().optional().default('openai/gpt-4o'),
+  model: z.string().min(1),
   prompt: z.string().optional().nullable(),
 })
 

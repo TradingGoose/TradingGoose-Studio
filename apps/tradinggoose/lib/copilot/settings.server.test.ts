@@ -1,26 +1,19 @@
 /** @vitest-environment node */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { getAvailableThinkingLevelsForModel } from '@mastra/code-sdk/thinking'
+import * as nativeCatalog from '@mastra/core/llm'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
+import { getModelProviders } from '@/lib/mastra/providers'
+import { isLanguageModel } from '@/lib/mastra/registry'
 import { type CopilotSettings, DEFAULT_COPILOT_SETTINGS } from './settings'
+
+vi.mock('@mastra/core/llm', { spy: true })
+vi.mock('@/lib/mastra/providers', { spy: true })
 
 const { mockGetResolvedSystemSettings, mockResolveSystemServiceConfig } = vi.hoisted(() => ({
   mockGetResolvedSystemSettings: vi.fn(),
   mockResolveSystemServiceConfig: vi.fn(),
 }))
-
-vi.mock('@mastra/core/llm', async (importOriginal) => {
-  const native = await importOriginal<typeof import('@mastra/core/llm')>()
-  return {
-    ...native,
-    GatewayRegistry: {
-      getInstance: () => ({
-        getProviders: () => ({
-          ...native.GatewayRegistry.getInstance().getProviders(),
-          'new-native-provider': { name: 'New Native Provider', models: [], gateway: 'models.dev' },
-        }),
-      }),
-    },
-  }
-})
 
 vi.mock('@/lib/system-settings/service', () => ({
   getCopilotSettings: async () => (await mockGetResolvedSystemSettings()).copilot,
@@ -29,12 +22,16 @@ vi.mock('@/lib/system-services/service', () => ({
   resolveSystemServiceConfig: mockResolveSystemServiceConfig,
 }))
 
-import { getPublicCopilotModels, resolveCopilotModel } from './settings.server'
+import {
+  getPublicCopilotModels,
+  resolveCopilotModel,
+  validateCopilotModel,
+} from './settings.server'
 
 const configured: CopilotSettings = {
   models: [
-    { provider: 'openai', model: 'new-model' },
-    { provider: 'anthropic', model: 'other-model' },
+    { provider: 'openai', model: 'gpt-5' },
+    { provider: 'deepseek', model: 'deepseek-v4-pro' },
   ],
 }
 
@@ -44,22 +41,25 @@ describe('server Copilot settings', () => {
     mockGetResolvedSystemSettings.mockResolvedValue({ copilot: configured })
     mockResolveSystemServiceConfig.mockResolvedValue({ defaultApiKey: 'openai-key' })
   })
+  afterEach(() => vi.unstubAllEnvs())
 
   it('resolves the first configured model with its existing credential', async () => {
     await expect(resolveCopilotModel()).resolves.toEqual({
-      model: 'openai/new-model',
+      providerId: 'openai',
+      modelId: 'gpt-5',
       apiKey: 'openai-key',
     })
     expect(mockResolveSystemServiceConfig).toHaveBeenCalledWith('openai')
     mockGetResolvedSystemSettings.mockResolvedValue({
       copilot: { models: [...configured.models].reverse() },
     })
-    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'anthropic-key' })
+    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'deepseek-key' })
     await expect(resolveCopilotModel()).resolves.toEqual({
-      model: 'anthropic/other-model',
-      apiKey: 'anthropic-key',
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
+      apiKey: 'deepseek-key',
     })
-    expect(mockResolveSystemServiceConfig).toHaveBeenLastCalledWith('anthropic')
+    expect(mockResolveSystemServiceConfig).toHaveBeenLastCalledWith('deepseek')
   })
 
   it('resolves the selected provider key and reads fresh keys for subsequent requests', async () => {
@@ -67,126 +67,121 @@ describe('server Copilot settings', () => {
       .mockResolvedValueOnce({ apiKey: 'first-key' })
       .mockResolvedValueOnce({ apiKey: 'rotated-key' })
 
-    await expect(resolveCopilotModel('anthropic/other-model')).resolves.toEqual({
-      model: 'anthropic/other-model',
+    await expect(resolveCopilotModel('deepseek/deepseek-v4-pro')).resolves.toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
       apiKey: 'first-key',
     })
-    await expect(resolveCopilotModel('anthropic/other-model')).resolves.toEqual({
-      model: 'anthropic/other-model',
+    await expect(resolveCopilotModel('deepseek/deepseek-v4-pro')).resolves.toEqual({
+      providerId: 'deepseek',
+      modelId: 'deepseek-v4-pro',
       apiKey: 'rotated-key',
     })
-    expect(mockResolveSystemServiceConfig).toHaveBeenNthCalledWith(2, 'anthropic')
+    expect(mockResolveSystemServiceConfig).toHaveBeenNthCalledWith(2, 'deepseek')
     expect(mockGetResolvedSystemSettings).toHaveBeenCalledTimes(2)
-  })
-
-  it('projects saved metadata without looking up or filtering on credentials', async () => {
-    await expect(getPublicCopilotModels()).resolves.toEqual({
-      models: [
-        { id: 'openai/new-model', label: 'openai/new-model' },
-        { id: 'anthropic/other-model', label: 'anthropic/other-model' },
-      ],
-    })
-    expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
-  })
-
-  it('uses one native provider credential definition for an exact future model', async () => {
-    mockGetResolvedSystemSettings.mockResolvedValue({
-      copilot: {
-        models: [{ provider: 'new-native-provider', model: 'namespace/future-model' }],
-      },
-    })
-    mockResolveSystemServiceConfig.mockResolvedValue({ apiKey: 'native-key' })
-    await expect(resolveCopilotModel()).resolves.toEqual({
-      model: 'new-native-provider/namespace/future-model',
-      apiKey: 'native-key',
-    })
-    expect(mockResolveSystemServiceConfig).toHaveBeenCalledExactlyOnceWith('new-native-provider')
   })
 
   it.each([
     ['unknown-provider', 'future-model'],
-    ['local_execution', 'future-model'],
-    ['netlify', 'openai/gpt-4.1'],
-    ['netlify', 'openai/gpt-image-1.5'],
-    ['databricks', 'databricks-meta-llama-3-3-70b-instruct'],
+    ['openai', 'vendor/family/future-model'],
+    ['openai', 'gpt-4o'],
+    ['openrouter', 'openai/gpt-audio'],
     ['openai', 'gpt-image-1.5'],
     ['google', 'gemini-embedding-2'],
-    ['google', 'lyria-3-clip-preview'],
-    ['google', 'lyria-3-pro-preview'],
-    ['tinfoil', 'nomic-embed-text'],
-    ['xai', 'grok-4.20-multi-agent-0309'],
-    ['perplexity', 'sonar-deep-research'],
   ])(
     'rejects the unsupported model %s/%s before resolving credentials',
     async (provider, model) => {
       mockGetResolvedSystemSettings.mockResolvedValue({
         copilot: { models: [{ provider, model }] },
       })
-      mockResolveSystemServiceConfig.mockResolvedValue({ defaultApiKey: 'key', apiKey: 'key' })
       await expect(resolveCopilotModel()).rejects.toMatchObject({ status: 422 })
       expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
     }
   )
 
-  it('preserves model order while filtering incompatible Copilot models', async () => {
+  it('projects exact configured identities in order while omitting unavailable models without reading credentials', async () => {
     mockGetResolvedSystemSettings.mockResolvedValue({
       copilot: {
         models: [
-          { provider: 'netlify', model: 'openai/gpt-4.1' },
-          { provider: 'netlify', model: 'openai/gpt-image-1.5' },
-          { provider: 'databricks', model: 'databricks-meta-llama-3-3-70b-instruct' },
-          { provider: 'openai', model: 'gpt-image-1.5' },
-          { provider: 'google', model: 'gemini-embedding-2' },
-          { provider: 'google', model: 'lyria-3-clip-preview' },
-          { provider: 'openai', model: 'gpt-4.1' },
-          { provider: 'google', model: 'lyria-3-pro-preview' },
-          { provider: 'tinfoil', model: 'nomic-embed-text' },
-          { provider: 'xai', model: 'grok-4.20-multi-agent-0309' },
-          { provider: 'perplexity', model: 'sonar-deep-research' },
-          { provider: 'new-native-provider', model: 'namespace/future-model' },
+          configured.models[1],
+          { provider: 'openai', model: 'gpt-4o' },
+          { provider: 'google', model: 'gemini-2.5-pro' },
+          { provider: 'openrouter', model: 'openai/gpt-audio' },
+          { provider: 'openai', model: 'vendor/family/future-model' },
+          { provider: 'unknown-provider', model: 'future-model' },
+          configured.models[0],
         ],
       },
     })
     expect(await getPublicCopilotModels()).toEqual({
-      models: [
-        { id: 'openai/gpt-4.1', label: 'openai/gpt-4.1' },
-        { id: 'new-native-provider/namespace/future-model', label: 'namespace/future-model' },
-      ],
+      models: ['deepseek/deepseek-v4-pro', 'google/gemini-2.5-pro', 'openai/gpt-5'].map((id) => ({
+        id,
+        label: id,
+        reasoningOptions: getReasoningOptions(id),
+      })),
     })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
   })
 
-  it('projects canonical model identities and preserves future model namespaces without gateway labels', async () => {
+  it('omits published-absence reasoning routes and rejects their SDK fallback before credentials', async () => {
+    const model = 'google/gemini-2.5-pro'
+    expect(isLanguageModel('google', 'gemini-2.5-pro', true)).toBe(true)
+    expect(nativeCatalog.getModelReasoningOptions(model)?.length).toBeGreaterThan(0)
     mockGetResolvedSystemSettings.mockResolvedValue({
-      copilot: {
-        models: [
-          { provider: 'openrouter', model: 'amazon/nova-premier-v1' },
-          { provider: 'openrouter', model: 'vendor/family/future-model' },
-          { provider: 'openai', model: 'future-model' },
-        ],
-      },
+      copilot: { models: [{ provider: 'google', model: 'gemini-2.5-pro' }] },
     })
-    expect(await getPublicCopilotModels()).toEqual({
-      models: [
-        { id: 'openrouter/amazon/nova-premier-v1', label: 'amazon/nova-premier' },
-        { id: 'openrouter/vendor/family/future-model', label: 'vendor/family/future-model' },
-        { id: 'openai/future-model', label: 'openai/future-model' },
-      ],
-    })
-    expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    const published = vi.spyOn(nativeCatalog, 'getModelReasoningOptions').mockReturnValue([])
+    try {
+      expect(getAvailableThinkingLevelsForModel(model, [])).toEqual(
+        expect.arrayContaining(['low', 'high'])
+      )
+      expect(await getPublicCopilotModels()).toEqual({ models: [] })
+      await expect(
+        resolveCopilotModel(model, { type: 'effort', value: 'high' })
+      ).rejects.toMatchObject({ status: 422 })
+      expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    } finally {
+      published.mockRestore()
+    }
   })
 
-  it('keeps gateway configuration out of user-facing credential errors', async () => {
-    mockGetResolvedSystemSettings.mockResolvedValue({
-      copilot: {
-        models: [{ provider: 'openrouter', model: 'amazon/nova-premier-v1' }],
-      },
-    })
+  it('keeps credential errors generic and refuses environment fallback when the managed key is missing', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'environment-key')
     mockResolveSystemServiceConfig.mockResolvedValue({})
     await expect(resolveCopilotModel()).rejects.toMatchObject({
       status: 409,
       message: 'The system connection for the selected Copilot model is not configured',
     })
+  })
+
+  it.each(['openai/gpt-5', 'google/gemini-2.5-pro', 'deepseek/deepseek-v4-pro'])(
+    'defaults and validates active reasoning for %s before resolving credentials',
+    async (model) => {
+      const [provider, modelId] = model.split('/')
+      mockGetResolvedSystemSettings.mockResolvedValue({
+        copilot: { models: [{ provider, model: modelId }] },
+      })
+      await expect(validateCopilotModel(model)).resolves.toEqual({
+        model,
+        reasoning: { type: 'effort', value: getReasoningOptions(model)![0].defaultValue },
+      })
+      await expect(
+        resolveCopilotModel(model, { type: 'effort', value: 'off' as never })
+      ).rejects.toMatchObject({ status: 422 })
+      expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    }
+  )
+
+  it('requires exact native membership even when catalog metadata exists', async () => {
+    const available = getModelProviders()
+    const missingModel = { ...available, openai: { ...available.openai, models: [] } }
+    vi.mocked(getModelProviders).mockReturnValueOnce(missingModel)
+    await expect(resolveCopilotModel('openai/gpt-5')).rejects.toMatchObject({ status: 422 })
+    expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
+    vi.mocked(getModelProviders).mockReturnValueOnce(missingModel)
+    expect((await getPublicCopilotModels()).models.map(({ id }) => id)).toEqual([
+      'deepseek/deepseek-v4-pro',
+    ])
   })
 
   it('reports an unconfigured Copilot with no built-in fallback', async () => {
@@ -197,25 +192,17 @@ describe('server Copilot settings', () => {
   })
 
   it('rejects arbitrary and removed selections before resolving any provider key', async () => {
-    await expect(resolveCopilotModel('openai/unconfigured-model')).rejects.toMatchObject({
+    await expect(resolveCopilotModel('openrouter/unconfigured-model')).rejects.toMatchObject({
       status: 422,
     })
     mockGetResolvedSystemSettings.mockResolvedValueOnce({
       copilot: {
-        models: [{ provider: 'anthropic', model: 'other-model' }],
+        models: [configured.models[1]],
       },
     })
-    await expect(resolveCopilotModel('openai/new-model')).rejects.toMatchObject({ status: 422 })
+    await expect(resolveCopilotModel('openai/gpt-5')).rejects.toMatchObject({
+      status: 422,
+    })
     expect(mockResolveSystemServiceConfig).not.toHaveBeenCalled()
-  })
-
-  it('rejects unavailable admin credentials even when environment keys exist', async () => {
-    vi.stubEnv('OPENAI_API_KEY', 'environment-key')
-    mockResolveSystemServiceConfig.mockResolvedValue({})
-    try {
-      await expect(resolveCopilotModel()).rejects.toMatchObject({ status: 409 })
-    } finally {
-      vi.unstubAllEnvs()
-    }
   })
 })

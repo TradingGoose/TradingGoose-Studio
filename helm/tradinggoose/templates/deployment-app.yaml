@@ -1,5 +1,6 @@
 {{- if .Values.app.enabled }}
 {{- include "tradinggoose.validateSecrets" . }}
+{{- $ca := include "tradinggoose.databaseCAConfigMap" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,6 +25,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.app.terminationGracePeriodSeconds }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -38,12 +40,11 @@ spec:
         - name: migrations
           image: {{ include "tradinggoose.image" (dict "context" . "image" .Values.migrations.image) }}
           imagePullPolicy: {{ .Values.migrations.image.pullPolicy }}
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              cd /app/packages/db
-              export DATABASE_URL="{{ include "tradinggoose.databaseUrl" . }}"
-              bun run db:migrate
+          workingDir: /app/packages/db
+          command: ["bun", "run", "db:migrate"]
+          env:
+            - name: DATABASE_URL
+              value: {{ include "tradinggoose.databaseUrl" . | quote }}
           {{- if .Values.postgresql.enabled }}
           envFrom:
             - secretRef:
@@ -55,11 +56,16 @@ spec:
           {{- end }}
           {{- include "tradinggoose.resources" .Values.migrations | nindent 10 }}
           {{- include "tradinggoose.securityContext" .Values.migrations | nindent 10 }}
+          {{- include "tradinggoose.databaseClientMounts" (dict "ca" $ca) | nindent 10 }}
       {{- end }}
       containers:
         - name: app
           image: {{ include "tradinggoose.image" (dict "context" . "image" .Values.app.image) }}
           imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 60"]
           ports:
             - name: http
               containerPort: {{ .Values.app.service.targetPort }}
@@ -108,12 +114,6 @@ spec:
           {{- end }}
           {{- include "tradinggoose.resources" .Values.app | nindent 10 }}
           {{- include "tradinggoose.securityContext" .Values.app | nindent 10 }}
-          {{- with .Values.extraVolumeMounts }}
-          volumeMounts:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-      {{- with .Values.extraVolumes }}
-      volumes:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+          {{- include "tradinggoose.databaseClientMounts" (dict "ca" $ca "extra" .Values.extraVolumeMounts) | nindent 10 }}
+      {{- include "tradinggoose.databaseClientVolumes" . | nindent 6 }}
 {{- end }}

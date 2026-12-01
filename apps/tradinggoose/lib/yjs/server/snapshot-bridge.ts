@@ -17,6 +17,12 @@ import { createLogger } from '@/lib/logs/console/logger'
 import type { SavedEntityIdentityMutation } from '@/lib/saved-entities/identity'
 import { type SavedEntityKind, SavedEntityRealtimeRequiredError } from '@/lib/yjs/entity-state'
 import {
+  createRealtimeMutation,
+  inspectRealtimeMutation,
+  type RealtimeMutation,
+  settleRealtimeMutation,
+} from '@/lib/yjs/server/mutation-idempotency'
+import {
   runYjsRevocationTransaction,
   type YjsRevocationTarget,
   type YjsRevocationTransaction,
@@ -41,7 +47,8 @@ interface YjsSnapshotResponse {
   descriptor: ReviewTargetDescriptor
 }
 
-type WorkflowPatch = {
+export type WorkflowPatch = {
+  expectedReviewBaseStateHash?: string
   workflowState?: WorkflowSnapshot
   variables?: Record<string, any>
 }
@@ -81,11 +88,13 @@ async function fetchFromSocketServer<T = Response>(
   init: RequestInit,
   timeoutMs?: number,
   attempts = 1,
-  decode?: (response: Response) => Promise<T>
+  decode?: (response: Response) => Promise<T>,
+  mutation?: RealtimeMutation
 ): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('x-internal-secret', getInternalSecret())
-  const commitDeadline = Number(headers.get(INTERNAL_YJS_DEADLINE_HEADER)) || null
+  const commitDeadline =
+    timeoutMs === undefined ? null : Number(headers.get(INTERNAL_YJS_DEADLINE_HEADER)) || null
   const responseDeadline = commitDeadline ? commitDeadline + REPLAY_RESERVE_MS : null
 
   for (let attempt = 1; ; attempt++) {
@@ -131,6 +140,8 @@ async function fetchFromSocketServer<T = Response>(
       if (!canRetry) {
         throw error
       }
+      if (mutation && (await inspectRealtimeMutation(mutation).catch(() => null)) !== null)
+        throw error
       await new Promise((resolve) => setTimeout(resolve, backoffMs))
     }
   }
@@ -140,28 +151,78 @@ async function postJsonToSocketServer<T = unknown>(
   path: string,
   body: unknown,
   actorUserId: string | null,
-  options?: { timeoutMs?: number; attempts?: number; responseDeadlineMs?: number }
+  options?: {
+    timeoutMs?: number
+    attempts?: number
+    restoreReceipt?: (value: unknown) => T
+  }
 ): Promise<T> {
+  const url = new URL(path, getInternalRealtimeUrl())
+  const mutation =
+    actorUserId !== null
+      ? createRealtimeMutation({
+          requestId: randomUUID(),
+          deadline: String(
+            Date.now() +
+              (options?.timeoutMs ?? SAVED_ENTITY_RESPONSE_DEADLINE_MS) -
+              REPLAY_RESERVE_MS
+          ),
+          method: 'POST',
+          pathname: url.pathname,
+          actorUserId,
+          body,
+        })
+      : undefined
   const headers = new Headers({ 'Content-Type': 'application/json' })
   if (actorUserId) headers.set(INTERNAL_YJS_ACTOR_HEADER, actorUserId)
-  if (options?.responseDeadlineMs !== undefined) {
-    headers.set(INTERNAL_YJS_REQUEST_ID_HEADER, randomUUID())
-    headers.set(
-      INTERNAL_YJS_DEADLINE_HEADER,
-      String(Date.now() + options.responseDeadlineMs - REPLAY_RESERVE_MS)
-    )
+  if (mutation) {
+    headers.set(INTERNAL_YJS_REQUEST_ID_HEADER, mutation.requestId)
+    headers.set(INTERNAL_YJS_DEADLINE_HEADER, String(mutation.deadlineAt))
   }
-  return fetchFromSocketServer(
-    new URL(path, getInternalRealtimeUrl()),
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    },
-    options?.timeoutMs ?? options?.responseDeadlineMs ?? 10_000,
-    options?.attempts,
-    (response) => response.json() as Promise<T>
-  )
+  try {
+    return await fetchFromSocketServer(
+      url,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      options?.timeoutMs,
+      options?.attempts,
+      async (response) => {
+        const result = await response.json()
+        if (mutation && result?.success !== true)
+          throw new SocketServerBridgeError(502, 'Socket server write not committed')
+        return result as T
+      },
+      mutation
+    )
+  } catch (error) {
+    if (!mutation) throw error
+    let failure = error
+    // A lost response is not proof that the remote write has drained.
+    for (;;) {
+      try {
+        const result = JSON.parse(
+          await settleRealtimeMutation(mutation, JSON.stringify({ success: false }))
+        )
+        if (result?.success === false) {
+          if (result.response)
+            failure = new SocketServerBridgeError(
+              result.response.status,
+              JSON.stringify(result.response.body)
+            )
+          break
+        }
+        if (options?.restoreReceipt) return options.restoreReceipt(result)
+        if (result?.success !== true) throw new Error('Mutation settlement is unknown')
+        return result as T
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, SOCKET_SERVER_RETRY_BACKOFF_BASE_MS))
+      }
+    }
+    throw failure
+  }
 }
 
 export async function getYjsSnapshot(
@@ -196,7 +257,7 @@ export async function applyWorkflowPatchInSocketServer(
     `/internal/yjs/workflows/${encodeURIComponent(workflowId)}/apply-state`,
     patch,
     actorUserId
-  )
+  ).catch(rethrowStructuredBridgeError)
 }
 
 export async function applyEntityStateInSocketServer(
@@ -226,7 +287,8 @@ export async function applyEntityStateInSocketServer(
       },
       actorUserId,
       {
-        responseDeadlineMs: SAVED_ENTITY_RESPONSE_DEADLINE_MS,
+        timeoutMs: SAVED_ENTITY_RESPONSE_DEADLINE_MS,
+        restoreReceipt: (fields) => ({ success: true, fields }),
       }
     )
     if (!response.fields || typeof response.fields !== 'object' || Array.isArray(response.fields)) {
@@ -276,7 +338,8 @@ async function applyDashboardEditInSocketServer(
     const response = await postJsonToSocketServer<{
       content?: unknown
     }>(`/internal/yjs/dashboard-layouts/${encodeURIComponent(entityId)}/edit`, body, actorUserId, {
-      responseDeadlineMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      timeoutMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      restoreReceipt: (content) => ({ success: true, content }),
     })
     if (!response.content) {
       throw new SocketServerBridgeError(502, 'Socket server returned malformed dashboard content')
@@ -339,7 +402,8 @@ export function applyDashboardStructureMutationInSocketServer(input: {
     },
     input.ownerUserId,
     {
-      responseDeadlineMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      timeoutMs: DASHBOARD_RESPONSE_DEADLINE_MS,
+      restoreReceipt: () => undefined,
     }
   )
     .then(() => undefined)

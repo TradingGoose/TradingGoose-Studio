@@ -3,12 +3,12 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
+import type { ChatContext } from '@/lib/copilot/chat-context-schema'
 import {
   MAX_COPILOT_CONTEXT_BYTES_PER_ITEM,
   MAX_COPILOT_CONTEXT_BYTES_PER_TURN,
 } from '@/lib/copilot/context-limits'
 import { buildCopilotWorkspaceEntityContext } from '@/lib/copilot/workspace-entities'
-import type { ChatContext } from '@/stores/copilot/types'
 
 const WORKSPACE_CONTEXT_ENTITY_KINDS = [
   'workflow',
@@ -375,6 +375,17 @@ describe('processContextsServer', () => {
     ],
     ['log', buildLogContext('current_logs'), 'log-1'],
     ['monitor', buildMonitorContext(), 'monitor-1'],
+    [
+      'dashboard layout',
+      {
+        kind: 'current_dashboard_layout',
+        dashboardLayoutId: 'layout-1',
+        workspaceId: 'workspace-1',
+        ownerUserId: 'user-1',
+        label: 'Current dashboard layout',
+      } satisfies ChatContext,
+      'layout-1',
+    ],
   ])('emits the current %s as an ID-only reference', async (_source, context, entityId) => {
     const result = await processWorkspaceContext(context)
 
@@ -387,6 +398,9 @@ describe('processContextsServer', () => {
     ])
     expect(mockReadKnowledgeBaseExecute).not.toHaveBeenCalled()
     expect(mockDbSelect).not.toHaveBeenCalled()
+    expect(mockVerifyWorkflowAccess).not.toHaveBeenCalled()
+    expect(mockReadBootstrappedReviewTargetSnapshot).not.toHaveBeenCalled()
+    expect(mockReadWorkflowSnapshot).not.toHaveBeenCalled()
   })
 
   it('bounds and redacts explicitly attached knowledge-base content', async () => {
@@ -653,9 +667,15 @@ describe('processContextsServer', () => {
       expect(mockDbSelect).not.toHaveBeenCalled()
       expect(mockGenerateSearchEmbedding).not.toHaveBeenCalled()
     })
-    it('mid-embedding cancellation escapes the per-context catch with no retry', async () => {
+    it('drains the other attached context before reporting mid-embedding cancellation', async () => {
       mockLogRowsQueue.push([indexed])
       const controller = new AbortController()
+      let finishSibling!: () => void
+      mockReadKnowledgeBaseExecute.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishSibling = resolve
+        })
+      )
       mockGenerateSearchEmbedding.mockImplementationOnce(async (_query, context) => {
         expect(context.signal).toBe(controller.signal)
         controller.abort()
@@ -663,9 +683,27 @@ describe('processContextsServer', () => {
         error.name = 'AbortError'
         throw error
       })
-      await expect(
-        processContexts([docsContext()], 'workspace-1', { signal: controller.signal })
-      ).rejects.toMatchObject({ name: 'AbortError' })
+      const rejected = vi.fn()
+      const read = processContexts(
+        [docsContext(), buildKnowledgeContext('workspace-1')],
+        'workspace-1',
+        {
+          signal: controller.signal,
+        }
+      ).catch(rejected)
+      try {
+        await vi.waitFor(() => {
+          expect(mockReadKnowledgeBaseExecute).toHaveBeenCalledOnce()
+          expect(controller.signal.aborted).toBe(true)
+        })
+        expect(rejected).not.toHaveBeenCalled()
+      } finally {
+        finishSibling()
+        await read
+      }
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: 'AbortError' })
+      )
       expect(mockGenerateSearchEmbedding).toHaveBeenCalledOnce()
       expect(mockDbSelect).toHaveBeenCalledOnce()
     })

@@ -140,8 +140,8 @@ export async function POST(request: NextRequest) {
         throw new InvalidRequestError('knowledgeBaseId is required for knowledge-base uploads')
       }
 
-      const { checkKnowledgeBaseWriteAccess } = await import('@/app/api/knowledge/utils')
-      const accessCheck = await checkKnowledgeBaseWriteAccess(knowledgeBaseId, session.user.id)
+      const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
+      const accessCheck = await checkKnowledgeBaseAccess(knowledgeBaseId, session.user.id, 'write')
       if (!accessCheck.hasAccess) {
         return NextResponse.json(
           { error: accessCheck.notFound ? 'Knowledge base not found' : 'Forbidden' },

@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { idempotencyKey } from '@tradinggoose/db/schema'
-import { and, eq, lt, or } from 'drizzle-orm'
+import { and, eq, lt, ne, or, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
@@ -23,10 +23,15 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     batchSize,
   })
 
+  const expired = and(
+    lt(idempotencyKey.createdAt, cutoff),
+    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined,
+    or(
+      ne(idempotencyKey.namespace, 'yjs-mutation'),
+      sql`${idempotencyKey.result}->>'completed' = 'true'`
+    )
+  )
   while (true) {
-    const expired = options.namespace
-      ? and(lt(idempotencyKey.createdAt, cutoff), eq(idempotencyKey.namespace, options.namespace))
-      : lt(idempotencyKey.createdAt, cutoff)
     const rows = await db
       .select({ key: idempotencyKey.key, namespace: idempotencyKey.namespace })
       .from(idempotencyKey)
@@ -37,9 +42,12 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     const removed = await db
       .delete(idempotencyKey)
       .where(
-        or(
-          ...rows.map(({ key, namespace }) =>
-            and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))
+        and(
+          expired,
+          or(
+            ...rows.map(({ key, namespace }) =>
+              and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))
+            )
           )
         )
       )

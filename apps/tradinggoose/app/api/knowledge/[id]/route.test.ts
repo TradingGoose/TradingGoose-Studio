@@ -3,7 +3,7 @@
  *
  * @vitest-environment node
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createMockRequest,
   mockAuth,
@@ -17,39 +17,26 @@ mockDrizzleOrm()
 mockConsoleLogger()
 vi.setConfig({ testTimeout: 15000 })
 
-vi.mock('@/lib/knowledge/service', () => ({
+const mocks = vi.hoisted(() => ({
   getKnowledgeBaseById: vi.fn(),
   applyKnowledgeBaseMetadata: vi.fn(),
-}))
-
-vi.mock('@/app/api/knowledge/utils', () => ({
   checkKnowledgeBaseAccess: vi.fn(),
-  checkKnowledgeBaseWriteAccess: vi.fn(),
-}))
-
-vi.mock('@/lib/yjs/server/entity-loaders', () => ({
   deleteSavedEntity: vi.fn(),
-  lockSavedEntityList: vi.fn(),
 }))
+vi.mock('@tradinggoose/db', () => ({ db: {} }))
+vi.mock('@/lib/knowledge/service', () => ({
+  getKnowledgeBaseById: mocks.getKnowledgeBaseById,
+  applyKnowledgeBaseMetadata: mocks.applyKnowledgeBaseMetadata,
+}))
+vi.mock('@/app/api/knowledge/utils', () => ({
+  checkKnowledgeBaseAccess: mocks.checkKnowledgeBaseAccess,
+}))
+vi.mock('@/lib/yjs/server/entity-loaders', () => ({ deleteSavedEntity: mocks.deleteSavedEntity }))
+
+const mockAuth$ = mockAuth()
+const { GET, PUT, DELETE } = await import('./route')
 
 describe('Knowledge Base By ID API Route', () => {
-  const mockAuth$ = mockAuth()
-
-  let mockGetKnowledgeBaseById: any
-  let mockApplyKnowledgeBaseMetadata: any
-  let mockDeleteSavedEntity: any
-  let mockCheckKnowledgeBaseAccess: any
-  let mockCheckKnowledgeBaseWriteAccess: any
-
-  const mockDbChain = {
-    select: vi.fn().mockReturnThis(),
-    from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockReturnThis(),
-    limit: vi.fn().mockReturnThis(),
-    update: vi.fn().mockReturnThis(),
-    set: vi.fn().mockReturnThis(),
-  }
-
   const mockKnowledgeBase = {
     id: 'kb-123',
     userId: 'user-123',
@@ -65,56 +52,21 @@ describe('Knowledge Base By ID API Route', () => {
     deletedAt: null,
   }
 
-  const resetMocks = () => {
-    vi.clearAllMocks()
-    Object.values(mockDbChain).forEach((fn) => {
-      if (typeof fn === 'function') {
-        fn.mockClear().mockReset().mockReturnThis()
-      }
-    })
-  }
-
-  beforeEach(async () => {
-    vi.clearAllMocks()
-
-    vi.doMock('@tradinggoose/db', () => ({
-      db: mockDbChain,
-    }))
-
-    vi.stubGlobal('crypto', {
-      randomUUID: vi.fn().mockReturnValue('mock-uuid-1234-5678'),
-    })
-
-    const knowledgeService = await import('@/lib/knowledge/service')
-    const entityLoaders = await import('@/lib/yjs/server/entity-loaders')
-    const knowledgeUtils = await import('@/app/api/knowledge/utils')
-
-    mockGetKnowledgeBaseById = knowledgeService.getKnowledgeBaseById as any
-    mockApplyKnowledgeBaseMetadata = knowledgeService.applyKnowledgeBaseMetadata as any
-    mockDeleteSavedEntity = entityLoaders.deleteSavedEntity as any
-    mockCheckKnowledgeBaseAccess = knowledgeUtils.checkKnowledgeBaseAccess as any
-    mockCheckKnowledgeBaseWriteAccess = knowledgeUtils.checkKnowledgeBaseWriteAccess as any
-  })
-
-  afterEach(() => {
-    vi.clearAllMocks()
-  })
+  const mockParams = Promise.resolve({ id: 'kb-123' })
+  beforeEach(() => vi.clearAllMocks())
 
   describe('GET /api/knowledge/[id]', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
-
     it('should retrieve knowledge base successfully for authenticated user', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
         knowledgeBase: { id: 'kb-123', userId: 'user-123' },
       })
 
-      mockGetKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
+      mocks.getKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -122,15 +74,14 @@ describe('Knowledge Base By ID API Route', () => {
       expect(data.success).toBe(true)
       expect(data.data.id).toBe('kb-123')
       expect(data.data.name).toBe('Test Knowledge Base')
-      expect(mockCheckKnowledgeBaseAccess).toHaveBeenCalledWith('kb-123', 'user-123')
-      expect(mockGetKnowledgeBaseById).toHaveBeenCalledWith('kb-123')
+      expect(mocks.checkKnowledgeBaseAccess).toHaveBeenCalledWith('kb-123', 'user-123')
+      expect(mocks.getKnowledgeBaseById).toHaveBeenCalledWith('kb-123')
     })
 
     it('should return unauthorized for unauthenticated user', async () => {
       mockAuth$.mockUnauthenticated()
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -141,13 +92,12 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return not found for non-existent knowledge base', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: false,
         notFound: true,
       })
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -158,13 +108,12 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return unauthorized for knowledge base owned by different user', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: false,
         notFound: false,
       })
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -175,15 +124,14 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return not found when service returns null', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
         knowledgeBase: { id: 'kb-123', userId: 'user-123' },
       })
 
-      mockGetKnowledgeBaseById.mockResolvedValueOnce(null)
+      mocks.getKnowledgeBaseById.mockResolvedValueOnce(null)
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -194,10 +142,9 @@ describe('Knowledge Base By ID API Route', () => {
     it('should handle database errors', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseAccess.mockRejectedValueOnce(new Error('Database error'))
+      mocks.checkKnowledgeBaseAccess.mockRejectedValueOnce(new Error('Database error'))
 
       const req = createMockRequest('GET')
-      const { GET } = await import('@/app/api/knowledge/[id]/route')
       const response = await GET(req, { params: mockParams })
       const data = await response.json()
 
@@ -207,7 +154,6 @@ describe('Knowledge Base By ID API Route', () => {
   })
 
   describe('PUT /api/knowledge/[id]', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
     const validUpdateData = {
       name: 'Updated Knowledge Base',
       description: 'Updated description',
@@ -216,27 +162,24 @@ describe('Knowledge Base By ID API Route', () => {
     it('should update knowledge base successfully', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
         knowledgeBase: { id: 'kb-123', userId: 'user-123' },
       })
 
       const updatedKnowledgeBase = { ...mockKnowledgeBase, ...validUpdateData }
-      mockGetKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
-      mockApplyKnowledgeBaseMetadata.mockResolvedValueOnce(updatedKnowledgeBase)
+      mocks.getKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
+      mocks.applyKnowledgeBaseMetadata.mockResolvedValueOnce(updatedKnowledgeBase)
 
       const req = createMockRequest('PUT', validUpdateData)
-      const { PUT } = await import('@/app/api/knowledge/[id]/route')
       const response = await PUT(req, { params: mockParams })
       const data = await response.json()
 
       expect(response.status).toBe(200)
       expect(data.success).toBe(true)
       expect(data.data.name).toBe('Updated Knowledge Base')
-      expect(mockCheckKnowledgeBaseWriteAccess).toHaveBeenCalledWith('kb-123', 'user-123')
-      expect(mockApplyKnowledgeBaseMetadata).toHaveBeenCalledWith(
+      expect(mocks.checkKnowledgeBaseAccess).toHaveBeenCalledWith('kb-123', 'user-123', 'write')
+      expect(mocks.applyKnowledgeBaseMetadata).toHaveBeenCalledWith(
         'kb-123',
         'user-123',
         {
@@ -252,7 +195,6 @@ describe('Knowledge Base By ID API Route', () => {
       mockAuth$.mockUnauthenticated()
 
       const req = createMockRequest('PUT', validUpdateData)
-      const { PUT } = await import('@/app/api/knowledge/[id]/route')
       const response = await PUT(req, { params: mockParams })
       const data = await response.json()
 
@@ -263,15 +205,12 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return not found for non-existent knowledge base', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: false,
         notFound: true,
       })
 
       const req = createMockRequest('PUT', validUpdateData)
-      const { PUT } = await import('@/app/api/knowledge/[id]/route')
       const response = await PUT(req, { params: mockParams })
       const data = await response.json()
 
@@ -282,9 +221,7 @@ describe('Knowledge Base By ID API Route', () => {
     it('should validate update data', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
         knowledgeBase: { id: 'kb-123', userId: 'user-123' },
       })
@@ -294,7 +231,6 @@ describe('Knowledge Base By ID API Route', () => {
       }
 
       const req = createMockRequest('PUT', invalidData)
-      const { PUT } = await import('@/app/api/knowledge/[id]/route')
       const response = await PUT(req, { params: mockParams })
       const data = await response.json()
 
@@ -307,16 +243,15 @@ describe('Knowledge Base By ID API Route', () => {
       mockAuth$.mockAuthenticatedUser()
 
       // Mock successful write access check
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
         knowledgeBase: { id: 'kb-123', userId: 'user-123' },
       })
 
-      mockGetKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
-      mockApplyKnowledgeBaseMetadata.mockRejectedValueOnce(new Error('Yjs apply error'))
+      mocks.getKnowledgeBaseById.mockResolvedValueOnce(mockKnowledgeBase)
+      mocks.applyKnowledgeBaseMetadata.mockRejectedValueOnce(new Error('Yjs apply error'))
 
       const req = createMockRequest('PUT', validUpdateData)
-      const { PUT } = await import('@/app/api/knowledge/[id]/route')
       const response = await PUT(req, { params: mockParams })
       const data = await response.json()
 
@@ -326,30 +261,25 @@ describe('Knowledge Base By ID API Route', () => {
   })
 
   describe('DELETE /api/knowledge/[id]', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
-
     it('should delete knowledge base successfully', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
-        knowledgeBase: { id: 'kb-123', userId: 'user-123', workspaceId: 'workspace-123' },
+        knowledgeBase: mockKnowledgeBase,
       })
 
-      mockDeleteSavedEntity.mockResolvedValueOnce(true)
+      mocks.deleteSavedEntity.mockResolvedValueOnce(true)
 
       const req = createMockRequest('DELETE')
-      const { DELETE } = await import('@/app/api/knowledge/[id]/route')
       const response = await DELETE(req, { params: mockParams })
       const data = await response.json()
 
       expect(response.status).toBe(200)
       expect(data.success).toBe(true)
       expect(data.data.message).toBe('Knowledge base deleted successfully')
-      expect(mockCheckKnowledgeBaseWriteAccess).toHaveBeenCalledWith('kb-123', 'user-123')
-      expect(mockDeleteSavedEntity).toHaveBeenCalledWith(
+      expect(mocks.checkKnowledgeBaseAccess).toHaveBeenCalledWith('kb-123', 'user-123', 'write')
+      expect(mocks.deleteSavedEntity).toHaveBeenCalledWith(
         'knowledge_base',
         'kb-123',
         'workspace-123'
@@ -360,7 +290,6 @@ describe('Knowledge Base By ID API Route', () => {
       mockAuth$.mockUnauthenticated()
 
       const req = createMockRequest('DELETE')
-      const { DELETE } = await import('@/app/api/knowledge/[id]/route')
       const response = await DELETE(req, { params: mockParams })
       const data = await response.json()
 
@@ -371,15 +300,12 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return not found for non-existent knowledge base', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: false,
         notFound: true,
       })
 
       const req = createMockRequest('DELETE')
-      const { DELETE } = await import('@/app/api/knowledge/[id]/route')
       const response = await DELETE(req, { params: mockParams })
       const data = await response.json()
 
@@ -390,15 +316,12 @@ describe('Knowledge Base By ID API Route', () => {
     it('should return unauthorized for knowledge base owned by different user', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      resetMocks()
-
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: false,
         notFound: false,
       })
 
       const req = createMockRequest('DELETE')
-      const { DELETE } = await import('@/app/api/knowledge/[id]/route')
       const response = await DELETE(req, { params: mockParams })
       const data = await response.json()
 
@@ -409,15 +332,14 @@ describe('Knowledge Base By ID API Route', () => {
     it('should handle database errors during delete', async () => {
       mockAuth$.mockAuthenticatedUser()
 
-      mockCheckKnowledgeBaseWriteAccess.mockResolvedValueOnce({
+      mocks.checkKnowledgeBaseAccess.mockResolvedValueOnce({
         hasAccess: true,
-        knowledgeBase: { id: 'kb-123', userId: 'user-123', workspaceId: 'workspace-123' },
+        knowledgeBase: mockKnowledgeBase,
       })
 
-      mockDeleteSavedEntity.mockRejectedValueOnce(new Error('Database error'))
+      mocks.deleteSavedEntity.mockRejectedValueOnce(new Error('Database error'))
 
       const req = createMockRequest('DELETE')
-      const { DELETE } = await import('@/app/api/knowledge/[id]/route')
       const response = await DELETE(req, { params: mockParams })
       const data = await response.json()
 
