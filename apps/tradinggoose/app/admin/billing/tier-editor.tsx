@@ -3,6 +3,7 @@
 import type { FormEvent, ReactNode } from 'react'
 import { ChevronDown, ChevronRight, ShieldCheck } from 'lucide-react'
 import type { Messages } from 'next-intl'
+import { flushSync } from 'react-dom'
 import {
   Badge,
   Button,
@@ -318,12 +319,19 @@ function getTierSectionSummaries(
   copy: AdminBillingCopy
 ): Record<TierEditorSectionId, TierSectionSummary> {
   const featureCount = defaults.pricingFeatures.filter(({ text }) => isFilled(text)).length
+  const missingIconIndex = defaults.pricingFeatures.findIndex(({ icon }) => !icon)
   const commerceLabel = getTierCommerceLabel(defaults)
   const generalMissing = [
     !isFilled(defaults.displayName) ? copy.editor.general.displayName : null,
     !isFilled(defaults.description) ? copy.editor.general.description : null,
+    featureCount < defaults.pricingFeatures.length ? copy.editor.general.featureText : null,
     defaults.isDefault && !defaults.isPublic ? copy.editor.summaries.defaultTierMustBePublic : null,
   ].filter((value): value is string => Boolean(value))
+  const generalIssue =
+    joinPreviewParts([
+      formatMissingMessage(copy, generalMissing),
+      missingIconIndex >= 0 ? `${copy.editor.general.featureIcon} ${missingIconIndex + 1}` : null,
+    ]) || null
 
   const accessMissing = [
     defaults.isDefault &&
@@ -432,8 +440,8 @@ function getTierSectionSummaries(
           ? formatTemplate(copy.editor.summaries.pricingBullets, { count: featureCount })
           : copy.editor.summaries.noPricingBullets,
       ]),
-      missing: formatMissingMessage(copy, generalMissing),
-      status: generalMissing.length === 0 ? 'ready' : 'review',
+      missing: generalIssue,
+      status: generalIssue ? 'review' : 'ready',
     },
     access: {
       preview: joinPreviewParts([
@@ -707,6 +715,10 @@ function TierFormSection({
         </CollapsibleTrigger>
         <CollapsibleContent
           keepMounted
+          onInvalidCapture={() => {
+            // Native validation needs the field visible before the invalid event returns.
+            if (!open) flushSync(() => onOpenChange(true))
+          }}
           className='border-border/60 border-t bg-muted/10 px-4 py-4 sm:px-5'
         >
           {children}
