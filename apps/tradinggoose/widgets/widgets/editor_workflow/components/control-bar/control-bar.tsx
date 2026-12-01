@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, LayoutDashboard, Play, RefreshCw, X } from 'lucide-react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, ChevronDown, LayoutDashboard, Play, RefreshCw, X } from 'lucide-react'
 import {
   Button,
   DropdownMenu,
@@ -98,6 +98,8 @@ export function ControlBar({
   const { canEdit } = useWorkflowSession()
 
   const [isAutoLayouting, setIsAutoLayouting] = useState(false)
+  const [autoLayoutError, setAutoLayoutError] = useState<{ workflowId: string; message?: string }>()
+  const autoLayoutTooltipId = useId()
 
   // Deployed state management
   const [isDeployed, setIsDeployed] = useState(false)
@@ -324,40 +326,47 @@ export function ControlBar({
    * Render auto-layout button
    */
   const renderAutoLayoutButton = () => {
+    const isDisabled = isExecuting || !canEdit || isAutoLayouting || hasLockedBlocks
+    const hasLayoutError = !isDisabled && autoLayoutError?.workflowId === workflowId
+    const LayoutIcon = hasLayoutError ? AlertTriangle : LayoutDashboard
+
     const handleAutoLayoutClick = async () => {
-      if (isExecuting || !canEdit || isAutoLayouting || hasLockedBlocks) {
-        return
-      }
+      if (isDisabled) return
 
       setIsAutoLayouting(true)
+      setAutoLayoutError(undefined)
       try {
         const { applyAutoLayoutToActiveWorkflow } = await import(
           '@/widgets/widgets/editor_workflow/components/control-bar/auto-layout'
         )
 
-        const result = await applyAutoLayoutToActiveWorkflow({
-          workflowId: activeWorkflowId!,
-        })
+        const result = await applyAutoLayoutToActiveWorkflow({ workflowId })
 
         if (result.success) {
           logger.info('Auto layout completed successfully')
         } else {
           logger.error('Auto layout failed:', result.error)
+          setAutoLayoutError({ workflowId, message: result.error })
         }
       } catch (error) {
         logger.error('Auto layout error:', error)
+        setAutoLayoutError({
+          workflowId,
+          message: error instanceof Error ? error.message : undefined,
+        })
       } finally {
         setIsAutoLayouting(false)
       }
     }
-
-    const isDisabled = isExecuting || !canEdit || isAutoLayouting || hasLockedBlocks
 
     const getTooltipText = () => {
       if (!canEdit) return copy.controlBar.autoLayoutPermissionRequired
       if (hasLockedBlocks) return copy.controlBar.autoLayoutLockedBlocks
       if (isExecuting) return copy.controlBar.autoLayoutWhileRunning
       if (isAutoLayouting) return copy.controlBar.applyingAutoLayout
+      if (hasLayoutError) {
+        return [copy.controlBar.autoLayoutFailed, autoLayoutError.message].filter(Boolean).join(' ')
+      }
       return copy.controlBar.autoLayout
     }
 
@@ -371,18 +380,26 @@ export function ControlBar({
                 onClick={handleAutoLayoutClick}
                 className={WIDGET_ICON_BUTTON_CLASS}
                 aria-label={copy.controlBar.autoLayout}
+                aria-describedby={hasLayoutError ? autoLayoutTooltipId : undefined}
                 disabled={isDisabled}
               >
                 {isAutoLayouting ? (
                   <RefreshCw className='h-5 w-5 animate-spin' />
                 ) : (
-                  <LayoutDashboard className='h-5 w-5' />
+                  <LayoutIcon className={cn('h-5 w-5', hasLayoutError && 'text-destructive')} />
                 )}
               </Button>
             </span>
           }
         />
-        <TooltipContent command='Shift+L'>{getTooltipText()}</TooltipContent>
+        <TooltipContent
+          id={autoLayoutTooltipId}
+          role='tooltip'
+          command={hasLayoutError ? undefined : 'Shift+L'}
+          className='max-w-xs break-words'
+        >
+          {getTooltipText()}
+        </TooltipContent>
       </Tooltip>
     )
   }

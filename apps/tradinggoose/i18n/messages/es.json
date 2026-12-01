@@ -21296,6 +21296,7 @@
           "autoLayoutLockedBlocks": "El diseño automático está deshabilitado cuando hay bloques bloqueados",
           "autoLayoutWhileRunning": "No se puede aplicar diseño automático mientras el flujo está en ejecución",
           "applyingAutoLayout": "Aplicando diseño automático...",
+          "autoLayoutFailed": "No se pudo aplicar el diseño automático.",
           "cancelExecution": "Cancelar ejecución",
           "workflowHasErrors": "El flujo tiene errores",
           "nestedSubflowsUnsupported": "Los subflujos anidados no son compatibles. Elimina los bloques de subflujo dentro de otros bloques de subflujo.",

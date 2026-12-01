@@ -21296,6 +21296,7 @@
           "autoLayoutLockedBlocks": "Auto-layout is disabled when blocks are locked",
           "autoLayoutWhileRunning": "Cannot auto-layout while workflow is running",
           "applyingAutoLayout": "Applying auto-layout...",
+          "autoLayoutFailed": "Could not apply auto layout.",
           "cancelExecution": "Cancel execution",
           "workflowHasErrors": "Workflow Has Errors",
           "nestedSubflowsUnsupported": "Nested subflows are not supported. Remove subflow blocks from inside other subflow blocks.",

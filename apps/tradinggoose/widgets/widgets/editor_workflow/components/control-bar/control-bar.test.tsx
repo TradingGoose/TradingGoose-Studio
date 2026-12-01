@@ -10,6 +10,7 @@ import { WorkflowWidgetControlBar } from '../workflow-controlbar'
 import { ControlBar } from './control-bar'
 
 const mocks = vi.hoisted(() => ({
+  applyLayout: vi.fn<typeof import('./auto-layout').applyAutoLayoutToActiveWorkflow>(),
   canEdit: true,
   isExecuting: false,
   cancel: vi.fn(),
@@ -62,7 +63,7 @@ vi.mock('@/widgets/widgets/editor_workflow/components/control-bar/components', (
   ExportControls: () => <div data-testid='export' />,
 }))
 vi.mock('@/widgets/widgets/editor_workflow/components/control-bar/auto-layout', () => ({
-  applyAutoLayoutToActiveWorkflow: async () => ({ success: false, error: 'Layout unavailable' }),
+  applyAutoLayoutToActiveWorkflow: mocks.applyLayout,
 }))
 vi.mock('@/widgets/widgets/editor_workflow/context/workflow-route-context', () => ({
   useWorkflowRoute: () => ({ workflowId: 'workflow-1', channelId: 'channel-1' }),
@@ -78,8 +79,9 @@ it('renders no controls when there is no selected workflow', () => {
 })
 
 it('shows only icon controls through execution and layout failures and keeps cancellation available', async () => {
-  const container = document.createElement('div')
+  const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => ({ ok: true, json: async () => ({ isDeployed: false }) }))
@@ -101,12 +103,29 @@ it('shows only icon controls through execution and layout failures and keeps can
   await render()
   act(() => button('Run').click())
   expect(mocks.run).toHaveBeenCalledExactlyOnceWith({ triggerBlockId: 'trigger-1' })
-  await act(async () => {
-    button('Auto Layout').click()
-    await vi.dynamicImportSettled()
-  })
+  const layout = button('Auto Layout')
+  const tryLayout = async () => {
+    await act(async () => {
+      layout.click()
+      await vi.dynamicImportSettled()
+    })
+    expect(layout).toBeEnabled()
+    expect(container.textContent).toBe('')
+    await act(async () => layout.focus())
+    return document.querySelector('[role="tooltip"]')
+  }
+  mocks.applyLayout.mockResolvedValueOnce({ success: false, error: 'Layout unavailable' })
+  expect(await tryLayout()).toHaveTextContent('Could not apply auto layout. Layout unavailable')
+  expect(layout).toHaveAccessibleDescription('Could not apply auto layout. Layout unavailable')
+  expect(layout.querySelector('.lucide-triangle-alert')).toBeInTheDocument()
   expect(mocks.logError).toHaveBeenCalledWith('Auto layout failed:', 'Layout unavailable')
-  expect(container.textContent).toBe('')
+  const error = new Error('Layout interrupted')
+  mocks.applyLayout.mockRejectedValueOnce(error)
+  expect(await tryLayout()).toHaveTextContent('Could not apply auto layout. Layout interrupted')
+  expect(mocks.logError).toHaveBeenCalledWith('Auto layout error:', error)
+  mocks.applyLayout.mockResolvedValueOnce({ success: true })
+  expect(await tryLayout()).toHaveTextContent(/^Auto Layout/)
+  expect(layout.querySelector('.lucide-layout-dashboard')).toBeInTheDocument()
   mocks.canEdit = false
   await render()
   expect(button('Run')).toBeDisabled()
@@ -126,5 +145,6 @@ it('shows only icon controls through execution and layout failures and keeps can
   mocks.manualRunFeedback = { state: 'error', message: 'Driver failed' }
   await render()
   act(() => root.unmount())
+  container.remove()
   vi.unstubAllGlobals()
 })

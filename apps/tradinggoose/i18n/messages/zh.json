@@ -21283,6 +21283,7 @@
           "autoLayoutLockedBlocks": "块被锁定时无法使用自动布局",
           "autoLayoutWhileRunning": "工作流运行时无法使用自动布局",
           "applyingAutoLayout": "正在应用自动布局...",
+          "autoLayoutFailed": "无法应用自动布局。",
           "cancelExecution": "取消执行",
           "workflowHasErrors": "工作流存在错误",
           "nestedSubflowsUnsupported": "不支持嵌套子流程。请移除子流程块中的其他子流程块。",
