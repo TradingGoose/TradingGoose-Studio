@@ -261,7 +261,7 @@ describe('settings localization', () => {
     )!
     await act(async () => confirm.click())
     expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ billingTierId: 'adjustable' }),
+      expect.objectContaining({ id: 'adjustable' }),
       { organizationId: 'org-1', seats: 5 }
     )
 

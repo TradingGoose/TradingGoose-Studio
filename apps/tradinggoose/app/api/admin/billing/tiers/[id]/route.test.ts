@@ -130,7 +130,7 @@ function createPayload() {
     workflowModelCostMultiplier: 1.5,
     functionExecutionMultiplier: 1,
     copilotCostMultiplier: 1,
-    pricingFeatures: ['Priority support'],
+    pricingFeatures: [{ icon: 'headphones', text: 'Priority support' }],
     isPublic: true,
     isDefault: false,
     displayOrder: 1,
@@ -232,7 +232,12 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     expect(response.status).toBe(200)
     expect(mockCountWhere).toHaveBeenCalled()
     expect(mockTransaction).toHaveBeenCalledOnce()
-    expect(mockUpdateSet).toHaveBeenCalledWith(expect.objectContaining({ status: 'archived' }))
+    expect(mockUpdateSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'archived',
+        pricingFeatures: [{ icon: 'headphones', text: 'Priority support' }],
+      })
+    )
     expect(mockUpdateWhere).toHaveBeenCalledOnce()
   })
 

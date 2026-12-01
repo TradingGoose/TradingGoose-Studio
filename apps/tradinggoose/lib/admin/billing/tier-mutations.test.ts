@@ -48,6 +48,30 @@ function createTierInput(
 }
 
 describe('validateAdminBillingTierInput', () => {
+  it('keeps explicit Lucide selections and rejects incomplete or unknown features', () => {
+    const parse = (pricingFeatures: unknown) =>
+      adminBillingTierMutationSchema.safeParse({ ...createTierInput(), pricingFeatures })
+
+    const result = parse([
+      { icon: 'telescope', text: '  Priority support  ' },
+      { icon: 'zap', text: 'Priority support' },
+    ])
+    expect(result.data?.pricingFeatures).toEqual([
+      { icon: 'telescope', text: 'Priority support' },
+      { icon: 'zap', text: 'Priority support' },
+    ])
+    expect(parse([]).success).toBe(true)
+    for (const feature of [
+      'Priority support',
+      { text: 'Support' },
+      { icon: 'constructor', text: 'Support' },
+      { icon: 'unknown-icon', text: 'Support' },
+      { icon: 'zap', text: '  ' },
+    ]) {
+      expect(parse([feature]).success).toBe(false)
+    }
+  })
+
   it('allows a default tier to stay in draft while it is being edited', () => {
     expect(validateAdminBillingTierInput(createTierInput())).toBeNull()
   })
