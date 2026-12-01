@@ -23294,7 +23294,12 @@
           "description": "Descripción",
           "descriptionHint": "Descripción corta mostrada en facturación.",
           "pricingFeatures": "Funciones de precios",
-          "pricingFeaturesHint": "Una función por línea."
+          "featureIcon": "Elegir icono para la función",
+          "featureText": "Texto de la función",
+          "searchIcons": "Buscar iconos de Lucide",
+          "noIconsFound": "No se encontraron iconos",
+          "newFeature": "Nueva función",
+          "removeFeature": "Eliminar función"
         },
         "pricing": {
           "monthlyTitle": "Pago mensual",

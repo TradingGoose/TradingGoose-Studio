@@ -24,7 +24,6 @@ import { useSubscriptionData } from '@/hooks/queries/subscription'
 import { useAdminWorkspaces } from '@/hooks/queries/workspace'
 import { formatUsd } from '@/i18n/formatters'
 import type { LocaleCode } from '@/i18n/utils'
-import { toUpgradeTarget } from '../subscription/plan-configs'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
@@ -542,7 +541,7 @@ export function TeamManagement() {
       return
     }
     const succeeded = await runAction(`subscribe:${tier.id}`, () =>
-      handleUpgrade(toUpgradeTarget(tier), { organizationId: activeOrgId, seats })
+      handleUpgrade(tier, { organizationId: activeOrgId, seats })
     )
     if (succeeded) setSeatSelection(null)
   }

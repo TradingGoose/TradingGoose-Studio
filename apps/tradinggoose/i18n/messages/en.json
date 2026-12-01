@@ -23294,7 +23294,12 @@
           "description": "Description",
           "descriptionHint": "Short description shown in billing.",
           "pricingFeatures": "Pricing Features",
-          "pricingFeaturesHint": "One feature per line."
+          "featureIcon": "Choose icon for feature",
+          "featureText": "Feature text",
+          "searchIcons": "Search Lucide icons",
+          "noIconsFound": "No matching icons",
+          "newFeature": "New feature",
+          "removeFeature": "Remove feature"
         },
         "pricing": {
           "monthlyTitle": "Monthly Checkout",

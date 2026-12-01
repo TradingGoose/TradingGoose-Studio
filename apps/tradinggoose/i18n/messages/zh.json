@@ -23281,7 +23281,12 @@
           "description": "描述",
           "descriptionHint": "显示在计费中的简短描述。",
           "pricingFeatures": "定价特性",
-          "pricingFeaturesHint": "每行一个特性。"
+          "featureIcon": "为特性选择图标",
+          "featureText": "特性说明",
+          "searchIcons": "搜索 Lucide 图标",
+          "noIconsFound": "没有匹配的图标",
+          "newFeature": "添加特性",
+          "removeFeature": "移除特性"
         },
         "pricing": {
           "monthlyTitle": "月度结账",

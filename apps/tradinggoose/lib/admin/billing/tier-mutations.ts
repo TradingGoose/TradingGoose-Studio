@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isBillingFeatureIcon } from '@/lib/billing/feature-icons'
 
 const nullableNumberSchema = z.number().finite().nonnegative().nullable()
 const nullableIntegerSchema = z.number().int().nonnegative().nullable()
@@ -44,7 +45,12 @@ export const adminBillingTierMutationSchema = z.object({
   workflowModelCostMultiplier: nullableNumberSchema,
   functionExecutionMultiplier: nullableNumberSchema,
   copilotCostMultiplier: nullableNumberSchema,
-  pricingFeatures: z.array(z.string().trim().min(1)),
+  pricingFeatures: z.array(
+    z.object({
+      icon: z.string().refine(isBillingFeatureIcon, 'Choose a valid Lucide icon for each feature'),
+      text: z.string().trim().min(1, 'Enter text for each pricing feature'),
+    })
+  ),
   isPublic: z.boolean(),
   isDefault: z.boolean(),
   displayOrder: z.number().int(),

@@ -1,39 +1,10 @@
-export interface AdminBillingTierSnapshot {
+import type { BillingTierFeature } from '@tradinggoose/db/schema'
+import type { AdminBillingTierMutationInput } from './tier-mutations'
+
+export interface AdminBillingTierSnapshot
+  extends Omit<AdminBillingTierMutationInput, 'pricingFeatures'> {
   id: string
-  displayName: string
-  description: string
-  accessCode: string | null
-  status: 'active' | 'draft' | 'archived'
-  ownerType: 'user' | 'organization'
-  usageScope: 'individual' | 'pooled'
-  seatMode: 'fixed' | 'adjustable'
-  monthlyPriceUsd: number | null
-  yearlyPriceUsd: number | null
-  includedUsageLimitUsd: number | null
-  storageLimitGb: number | null
-  concurrencyLimit: number | null
-  workflowExecutionTimeLimitSeconds: number | null
-  seatCount: number | null
-  seatMaximum: number | null
-  stripeMonthlyPriceId: string | null
-  stripeYearlyPriceId: string | null
-  stripeProductId: string | null
-  syncRateLimitPerMinute: number | null
-  asyncRateLimitPerMinute: number | null
-  apiEndpointRateLimitPerMinute: number | null
-  maxPendingAgeSeconds: number | null
-  maxPendingCount: number | null
-  canEditUsageLimit: boolean
-  canConfigureSso: boolean
-  logRetentionDays: number | null
-  workflowExecutionMultiplier: number | null
-  workflowModelCostMultiplier: number | null
-  functionExecutionMultiplier: number | null
-  copilotCostMultiplier: number | null
-  pricingFeatures: string[]
-  isPublic: boolean
-  isDefault: boolean
-  displayOrder: number
+  pricingFeatures: BillingTierFeature[]
   subscriptionCount: number
 }
 

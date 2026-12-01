@@ -34,42 +34,9 @@ export type SystemBillingTierStatus = 'active' | 'draft' | 'archived'
 export type SystemBillingTierUsageScope = 'individual' | 'pooled'
 export type SystemBillingTierSeatMode = 'fixed' | 'adjustable'
 
-export interface SystemBillingTierSettings {
-  id: string
-  displayName: string
-  description: string
-  accessCode: string | null
-  status: SystemBillingTierStatus
-  ownerType: SystemBillingTierOwnerType
-  usageScope: SystemBillingTierUsageScope
-  seatMode: SystemBillingTierSeatMode
-  monthlyPriceUsd: number | null
-  yearlyPriceUsd: number | null
-  includedUsageLimitUsd: number | null
-  storageLimitGb: number | null
-  concurrencyLimit: number | null
-  workflowExecutionTimeLimitSeconds: number | null
-  seatCount: number | null
-  seatMaximum: number | null
-  stripeMonthlyPriceId: string | null
-  stripeYearlyPriceId: string | null
-  stripeProductId: string | null
-  syncRateLimitPerMinute: number | null
-  asyncRateLimitPerMinute: number | null
-  apiEndpointRateLimitPerMinute: number | null
-  maxPendingAgeSeconds: number | null
-  maxPendingCount: number | null
-  canEditUsageLimit: boolean
-  canConfigureSso: boolean
-  logRetentionDays: number | null
-  workflowExecutionMultiplier: number
-  workflowModelCostMultiplier: number
-  functionExecutionMultiplier: number
-  copilotCostMultiplier: number
-  pricingFeatures: string[]
-  isPublic: boolean
-  isDefault: boolean
-  displayOrder: number
+export interface BillingTierFeature {
+  icon: string
+  text: string
 }
 
 export const systemAdmin = pgTable(
@@ -205,7 +172,7 @@ export const systemBillingTier = pgTable(
     functionExecutionMultiplier: decimal('function_execution_multiplier').notNull().default('0'),
     copilotCostMultiplier: decimal('copilot_cost_multiplier').notNull().default('1'),
     pricingFeatures: jsonb('pricing_features')
-      .$type<string[]>()
+      .$type<BillingTierFeature[]>()
       .notNull()
       .default(sql`'[]'::jsonb`),
     isPublic: boolean('is_public').notNull().default(true),

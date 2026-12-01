@@ -1,3 +1,5 @@
+import type { BillingTierFeature } from '@tradinggoose/db/schema'
+
 export interface PublicBillingTierDisplay {
   id: string
   displayName: string
@@ -11,14 +13,14 @@ export interface PublicBillingTierDisplay {
   seatCount: number | null
   seatMaximum: number | null
   canEditUsageLimit: boolean
-  pricingFeatures: string[]
+  pricingFeatures: BillingTierFeature[]
   isDefault: boolean
 }
 
 export interface EnterprisePlaceholderDisplay {
   displayName: 'Enterprise'
   description: string
-  pricingFeatures: string[]
+  pricingFeatures: BillingTierFeature[]
   contactUrl: string | null
 }
 
@@ -32,10 +34,10 @@ export interface PublicBillingCatalog {
 export const GENERIC_ENTERPRISE_PLACEHOLDER_DESCRIPTION =
   'Custom pricing, security, and support for organizations with tailored billing and access controls.'
 
-export const GENERIC_ENTERPRISE_PLACEHOLDER_FEATURES = [
-  'Custom contract pricing',
-  'Organization-wide pooled billing',
-  'Dedicated onboarding and support',
+export const GENERIC_ENTERPRISE_PLACEHOLDER_FEATURES: BillingTierFeature[] = [
+  { icon: 'file-text', text: 'Custom contract pricing' },
+  { icon: 'building-2', text: 'Organization-wide pooled billing' },
+  { icon: 'headphones', text: 'Dedicated onboarding and support' },
 ]
 
 function getPrimaryRecurringPrice(tier: {
@@ -145,16 +147,15 @@ export function buildHostedPricingNarrative(catalog: PublicBillingCatalog): stri
 export function buildHostedPricingMarkdownTable(catalog: PublicBillingCatalog): string {
   const rows = catalog.publicTiers.map((tier) => {
     const features =
-      tier.pricingFeatures.length > 0 ? tier.pricingFeatures.join(', ') : 'See hosted plan details'
+      tier.pricingFeatures.map(({ text }) => text).join(', ') || 'See hosted plan details'
 
     return `| ${tier.displayName} | ${describePrice(tier)} | ${tier.description} | ${features} |`
   })
 
   if (catalog.enterprisePlaceholder) {
     const features =
-      catalog.enterprisePlaceholder.pricingFeatures.length > 0
-        ? catalog.enterprisePlaceholder.pricingFeatures.join(', ')
-        : 'Custom sales-managed billing and support'
+      catalog.enterprisePlaceholder.pricingFeatures.map(({ text }) => text).join(', ') ||
+      'Custom sales-managed billing and support'
 
     rows.push(
       `| ${catalog.enterprisePlaceholder.displayName} | custom | ${catalog.enterprisePlaceholder.description} | ${features} |`

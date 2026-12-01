@@ -1,7 +1,8 @@
 'use client'
 
-import { CircleIcon } from 'lucide-react'
+import type { BillingTierFeature } from '@tradinggoose/db/schema'
 import { useMessages } from 'next-intl'
+import { BillingFeatureIcon } from '@/components/billing-feature-icon'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { MotionPreset } from '@/components/ui/motion-preset'
@@ -9,7 +10,6 @@ import { formatBillingPriceLabel, formatBillingPricePeriod } from '@/lib/billing
 import { DEFAULT_REGISTRATION_MODE, getRegistrationPrimaryHref } from '@/lib/registration/shared'
 import { cn } from '@/lib/utils'
 import { useCardGlow } from '@/app/(landing)/components/use-card-glow'
-import { toPlanFeatures } from '@/global-navbar/settings-modal/components/subscription/plan-configs'
 import { usePublicBillingCatalog } from '@/hooks/queries/public-billing-catalog'
 import { useRegistrationState } from '@/hooks/queries/registration'
 import { useRouter } from '@/i18n/navigation'
@@ -20,7 +20,7 @@ interface PricingTierCard {
   price: string
   period?: string
   description: string
-  features: ReturnType<typeof toPlanFeatures>
+  features: BillingTierFeature[]
   featured?: boolean
   ctaKind: 'contact' | 'signup'
   contactUrl?: string | null
@@ -47,7 +47,7 @@ export default function LandingPricing() {
       price: formatBillingPriceLabel(tier),
       period: formatBillingPricePeriod(tier) ?? undefined,
       description: tier.description,
-      features: toPlanFeatures(tier.pricingFeatures),
+      features: tier.pricingFeatures,
       featured: tier.id === featuredTierId,
       ctaKind: 'signup' as const,
     })) ?? []
@@ -61,7 +61,7 @@ export default function LandingPricing() {
             name: publicBillingCatalog.enterprisePlaceholder.displayName,
             price: pricingCopy.customPrice,
             description: publicBillingCatalog.enterprisePlaceholder.description,
-            features: toPlanFeatures(publicBillingCatalog.enterprisePlaceholder.pricingFeatures),
+            features: publicBillingCatalog.enterprisePlaceholder.pricingFeatures,
             ctaKind: 'contact' as const,
             contactUrl: publicBillingCatalog.enterprisePlaceholder.contactUrl,
           },
@@ -206,7 +206,7 @@ export default function LandingPricing() {
                             key={`${tier.id}-${feature.text}-${featureIndex}`}
                             className='flex items-center gap-2 py-1'
                           >
-                            <CircleIcon className='size-3' />
+                            <BillingFeatureIcon name={feature.icon} className='size-3 shrink-0' />
                             <span className='font-normal text-base'>{feature.text}</span>
                           </div>
                         ))}

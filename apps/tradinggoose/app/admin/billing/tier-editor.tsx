@@ -19,10 +19,10 @@ import {
   Switch,
   Textarea,
 } from '@/components/ui'
-
-type AdminMessages = Messages['admin']
-
-import type { AdminBillingTierMutationInput } from '@/lib/admin/billing/tier-mutations'
+import {
+  type AdminBillingTierMutationInput,
+  adminBillingTierMutationSchema,
+} from '@/lib/admin/billing/tier-mutations'
 import type { AdminBillingTierSnapshot } from '@/lib/admin/billing/types'
 import { cn } from '@/lib/utils'
 import { ADMIN_META_BADGE_CLASSNAME, ADMIN_STATUS_BADGE_CLASSNAME } from '@/app/admin/badge-styles'
@@ -30,49 +30,15 @@ import { formatUsd } from '@/i18n/formatters'
 import { Link } from '@/i18n/navigation'
 import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
+import { type PricingFeatureRow, PricingFeaturesField } from './pricing-features-field'
 
-export type AdminBillingCopy = AdminMessages['billing']
+export type AdminBillingCopy = Messages['admin']['billing']
 
 export function getErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error && error.message.trim() ? error.message : fallback
 }
 
-export type TierFormDefaults = {
-  displayName: string
-  description: string
-  accessCode: string
-  status: AdminBillingTierMutationInput['status']
-  ownerType: AdminBillingTierMutationInput['ownerType']
-  usageScope: AdminBillingTierMutationInput['usageScope']
-  seatMode: AdminBillingTierMutationInput['seatMode']
-  monthlyPriceUsd: string
-  yearlyPriceUsd: string
-  includedUsageLimitUsd: string
-  storageLimitGb: string
-  concurrencyLimit: string
-  workflowExecutionTimeLimitSeconds: string
-  seatCount: string
-  seatMaximum: string
-  stripeMonthlyPriceId: string
-  stripeYearlyPriceId: string
-  stripeProductId: string
-  syncRateLimitPerMinute: string
-  asyncRateLimitPerMinute: string
-  apiEndpointRateLimitPerMinute: string
-  maxPendingAgeSeconds: string
-  maxPendingCount: string
-  canEditUsageLimit: boolean
-  canConfigureSso: boolean
-  logRetentionDays: string
-  workflowExecutionMultiplier: string
-  workflowModelCostMultiplier: string
-  functionExecutionMultiplier: string
-  copilotCostMultiplier: string
-  pricingFeatures: string
-  isPublic: boolean
-  isDefault: boolean
-  displayOrder: string
-}
+export type TierFormDefaults = ReturnType<typeof getTierFormValues>
 
 export const DEFAULT_TIER_EDITOR_SECTIONS = {
   general: true,
@@ -93,8 +59,8 @@ type TierSectionSummary = {
   status: 'ready' | 'review' | 'optional'
 }
 
-export type TierDerivedAccessFields = Pick<
-  TierFormDefaults,
+type TierDerivedAccessFields = Pick<
+  AdminBillingTierSnapshot,
   'ownerType' | 'usageScope' | 'seatMode'
 >
 type TierCommerceLabel = 'free' | 'self-serve' | 'contact-sales'
@@ -128,22 +94,6 @@ const getTierSeatModeOptions = (copy: AdminBillingCopy) =>
     { value: 'fixed', label: copy.seatModes.fixed },
     { value: 'adjustable', label: copy.seatModes.adjustable },
   ] as const
-
-export function getBillingStatusLabel(
-  copy: AdminBillingCopy,
-  status: AdminBillingTierSnapshot['status'] | TierFormDefaults['status']
-) {
-  switch (status) {
-    case 'draft':
-      return copy.status.draft
-    case 'active':
-      return copy.status.active
-    case 'archived':
-      return copy.status.archived
-    default:
-      return status
-  }
-}
 
 export function BillingBreadcrumbs({ items }: { items: BillingBreadcrumbItem[] }) {
   const currentLabel = items[items.length - 1]?.label ?? 'Billing'
@@ -190,24 +140,17 @@ const TIER_SECTION_STATUS_BADGE_CLASSNAME = {
   optional: 'bg-blue-500/15 text-blue-500 border-blue-500/20',
 } as const
 
-function formatOptionalNumber(value: number | null) {
-  return value === null ? '' : value.toString()
-}
-
-function normalizeTierAccessFields(fields: TierDerivedAccessFields): TierDerivedAccessFields {
-  if (fields.ownerType === 'user') {
+function normalizeTierAccessFields(
+  fields: Record<keyof TierDerivedAccessFields, string>
+): TierDerivedAccessFields {
+  if (fields.ownerType === 'organization') {
     return {
-      ownerType: 'user',
-      usageScope: 'individual',
-      seatMode: 'fixed',
+      ownerType: 'organization',
+      usageScope: fields.usageScope === 'pooled' ? 'pooled' : 'individual',
+      seatMode: fields.seatMode === 'adjustable' ? 'adjustable' : 'fixed',
     }
   }
-
-  return {
-    ownerType: 'organization',
-    usageScope: fields.usageScope === 'pooled' ? 'pooled' : 'individual',
-    seatMode: fields.seatMode === 'adjustable' ? 'adjustable' : 'fixed',
-  }
+  return { ownerType: 'user', usageScope: 'individual', seatMode: 'fixed' }
 }
 
 function getTierCommerceLabel(defaults: {
@@ -234,175 +177,89 @@ function getTierCommerceLabel(defaults: {
   return 'contact-sales'
 }
 
-export function normalizeTierFormDefaults(defaults: TierFormDefaults): TierFormDefaults {
-  return {
-    ...defaults,
-    ...normalizeTierAccessFields(defaults),
-  }
-}
-
-export function createTierFormDefaults(tier?: AdminBillingTierSnapshot): TierFormDefaults {
-  return normalizeTierFormDefaults({
-    displayName: tier?.displayName ?? '',
-    description: tier?.description ?? '',
-    accessCode: tier?.accessCode ?? '',
-    status: tier?.status ?? 'draft',
-    ownerType: tier?.ownerType ?? 'user',
-    usageScope: tier?.usageScope ?? 'individual',
-    seatMode: tier?.seatMode === 'adjustable' ? 'adjustable' : 'fixed',
-    monthlyPriceUsd: formatOptionalNumber(tier?.monthlyPriceUsd ?? null),
-    yearlyPriceUsd: formatOptionalNumber(tier?.yearlyPriceUsd ?? null),
-    includedUsageLimitUsd: formatOptionalNumber(tier?.includedUsageLimitUsd ?? null),
-    storageLimitGb: formatOptionalNumber(tier?.storageLimitGb ?? null),
-    concurrencyLimit: formatOptionalNumber(tier?.concurrencyLimit ?? null),
-    workflowExecutionTimeLimitSeconds: formatOptionalNumber(
-      tier?.workflowExecutionTimeLimitSeconds ?? null
-    ),
-    seatCount: formatOptionalNumber(tier?.seatCount ?? null),
-    seatMaximum: formatOptionalNumber(tier?.seatMaximum ?? null),
-    stripeMonthlyPriceId: tier?.stripeMonthlyPriceId ?? '',
-    stripeYearlyPriceId: tier?.stripeYearlyPriceId ?? '',
-    stripeProductId: tier?.stripeProductId ?? '',
-    syncRateLimitPerMinute: formatOptionalNumber(tier?.syncRateLimitPerMinute ?? null),
-    asyncRateLimitPerMinute: formatOptionalNumber(tier?.asyncRateLimitPerMinute ?? null),
-    apiEndpointRateLimitPerMinute: formatOptionalNumber(
-      tier?.apiEndpointRateLimitPerMinute ?? null
-    ),
-    maxPendingAgeSeconds: formatOptionalNumber(tier?.maxPendingAgeSeconds ?? null),
-    maxPendingCount: formatOptionalNumber(tier?.maxPendingCount ?? null),
-    canEditUsageLimit: tier?.canEditUsageLimit ?? false,
-    canConfigureSso: tier?.canConfigureSso ?? false,
-    logRetentionDays: formatOptionalNumber(tier?.logRetentionDays ?? null),
-    workflowExecutionMultiplier: formatOptionalNumber(tier?.workflowExecutionMultiplier ?? null),
-    workflowModelCostMultiplier: formatOptionalNumber(tier?.workflowModelCostMultiplier ?? null),
-    functionExecutionMultiplier: formatOptionalNumber(tier?.functionExecutionMultiplier ?? null),
-    copilotCostMultiplier: formatOptionalNumber(tier?.copilotCostMultiplier ?? null),
-    pricingFeatures: tier?.pricingFeatures.join('\n') ?? '',
-    isPublic: tier?.isPublic ?? true,
-    isDefault: tier?.isDefault ?? false,
-    displayOrder: formatOptionalNumber(tier?.displayOrder ?? 0),
-  })
-}
-
-function readRequiredText(formData: FormData, key: string) {
-  return String(formData.get(key) ?? '').trim()
-}
-
-function readOptionalText(formData: FormData, key: string) {
-  const value = readRequiredText(formData, key)
-  return value.length > 0 ? value : null
-}
-
-function readOptionalNumber(formData: FormData, key: string) {
-  const value = readRequiredText(formData, key)
-  if (!value) {
-    return null
-  }
-
-  const parsed = Number(value)
-  if (!Number.isFinite(parsed)) {
-    throw new Error(`Invalid number for ${key}`)
-  }
-
-  return parsed
-}
-
-function readOptionalInteger(formData: FormData, key: string) {
-  const value = readOptionalNumber(formData, key)
-  if (value === null) {
-    return null
-  }
-
-  if (!Number.isInteger(value)) {
-    throw new Error(`Invalid integer for ${key}`)
-  }
-
-  return value
-}
-
-function readBoolean(formData: FormData, key: string) {
-  return formData.get(key) === 'on'
-}
-
-export function buildTierMutationInput(formData: FormData): AdminBillingTierMutationInput {
-  const accessFields = normalizeTierAccessFields({
-    ownerType: readRequiredText(
-      formData,
-      'ownerType'
-    ) as AdminBillingTierMutationInput['ownerType'],
-    usageScope: readRequiredText(
-      formData,
-      'usageScope'
-    ) as AdminBillingTierMutationInput['usageScope'],
-    seatMode: readRequiredText(formData, 'seatMode') as AdminBillingTierMutationInput['seatMode'],
-  })
-
-  return {
-    displayName: readRequiredText(formData, 'tierLabel'),
-    description: readRequiredText(formData, 'description'),
-    accessCode: readOptionalText(formData, 'accessCode'),
-    status: readRequiredText(formData, 'status') as AdminBillingTierMutationInput['status'],
-    ownerType: accessFields.ownerType,
-    usageScope: accessFields.usageScope,
-    seatMode: accessFields.seatMode,
-    monthlyPriceUsd: readOptionalNumber(formData, 'monthlyPriceUsd'),
-    yearlyPriceUsd: readOptionalNumber(formData, 'yearlyPriceUsd'),
-    includedUsageLimitUsd: readOptionalNumber(formData, 'includedUsageLimitUsd'),
-    storageLimitGb: readOptionalInteger(formData, 'storageLimitGb'),
-    concurrencyLimit: readOptionalInteger(formData, 'concurrencyLimit'),
-    workflowExecutionTimeLimitSeconds: readOptionalInteger(
-      formData,
-      'workflowExecutionTimeLimitSeconds'
-    ),
-    seatCount: readOptionalInteger(formData, 'seatCount'),
-    seatMaximum: readOptionalInteger(formData, 'seatMaximum'),
-    stripeMonthlyPriceId: readOptionalText(formData, 'stripeMonthlyPriceId'),
-    stripeYearlyPriceId: readOptionalText(formData, 'stripeYearlyPriceId'),
-    stripeProductId: readOptionalText(formData, 'stripeProductId'),
-    syncRateLimitPerMinute: readOptionalInteger(formData, 'syncRateLimitPerMinute'),
-    asyncRateLimitPerMinute: readOptionalInteger(formData, 'asyncRateLimitPerMinute'),
-    apiEndpointRateLimitPerMinute: readOptionalInteger(formData, 'apiEndpointRateLimitPerMinute'),
-    maxPendingAgeSeconds: readOptionalInteger(formData, 'maxPendingAgeSeconds'),
-    maxPendingCount: readOptionalInteger(formData, 'maxPendingCount'),
-    canEditUsageLimit: readBoolean(formData, 'canEditUsageLimit'),
-    canConfigureSso: readBoolean(formData, 'canConfigureSso'),
-    logRetentionDays: readOptionalInteger(formData, 'logRetentionDays'),
-    workflowExecutionMultiplier: readOptionalNumber(formData, 'workflowExecutionMultiplier'),
-    workflowModelCostMultiplier: readOptionalNumber(formData, 'workflowModelCostMultiplier'),
-    functionExecutionMultiplier: readOptionalNumber(formData, 'functionExecutionMultiplier'),
-    copilotCostMultiplier: readOptionalNumber(formData, 'copilotCostMultiplier'),
-    pricingFeatures: readRequiredText(formData, 'pricingFeatures')
-      .split('\n')
-      .map((entry) => entry.trim())
-      .filter(Boolean),
-    isPublic: readBoolean(formData, 'isPublic'),
-    isDefault: readBoolean(formData, 'isDefault'),
-    displayOrder: readOptionalInteger(formData, 'displayOrder') ?? 0,
-  }
-}
-
-export function buildTierMutationInputFromDefaults(
-  defaults: TierFormDefaults
-): AdminBillingTierMutationInput {
-  const formData = new FormData()
-
-  for (const [key, value] of Object.entries(defaults)) {
-    if (typeof value === 'boolean') {
-      if (value) formData.set(key, 'on')
-    } else {
-      formData.set(key === 'displayName' ? 'tierLabel' : key, value)
-    }
-  }
-
-  return buildTierMutationInput(formData)
-}
-
-function getOptionLabel(
-  options: ReadonlyArray<{ value: string; label: string }>,
-  value: string,
-  fallback = value
+function readTierFields<T>(
+  source: AdminBillingTierSnapshot | FormData | undefined,
+  rows: PricingFeatureRow[],
+  parseNumber: (value: string) => T
 ) {
-  return options.find((option) => option.value === value)?.label ?? fallback
+  const tier = source instanceof FormData ? undefined : source
+
+  function text(key: keyof AdminBillingTierSnapshot) {
+    return source instanceof FormData
+      ? String(source.get(key) ?? '').trim()
+      : String(tier?.[key] ?? '')
+  }
+
+  function number(key: keyof AdminBillingTierSnapshot) {
+    return parseNumber(text(key))
+  }
+
+  function checked(key: 'canEditUsageLimit' | 'canConfigureSso' | 'isPublic' | 'isDefault') {
+    return source instanceof FormData
+      ? source.get(key) === 'on'
+      : (tier?.[key] ?? key === 'isPublic')
+  }
+
+  return {
+    displayName: text('displayName'),
+    description: text('description'),
+    accessCode: text('accessCode'),
+    status: (text('status') || 'draft') as AdminBillingTierSnapshot['status'],
+    ...normalizeTierAccessFields({
+      ownerType: text('ownerType'),
+      usageScope: text('usageScope'),
+      seatMode: text('seatMode'),
+    }),
+    monthlyPriceUsd: number('monthlyPriceUsd'),
+    yearlyPriceUsd: number('yearlyPriceUsd'),
+    includedUsageLimitUsd: number('includedUsageLimitUsd'),
+    storageLimitGb: number('storageLimitGb'),
+    concurrencyLimit: number('concurrencyLimit'),
+    workflowExecutionTimeLimitSeconds: number('workflowExecutionTimeLimitSeconds'),
+    seatCount: number('seatCount'),
+    seatMaximum: number('seatMaximum'),
+    stripeMonthlyPriceId: text('stripeMonthlyPriceId'),
+    stripeYearlyPriceId: text('stripeYearlyPriceId'),
+    stripeProductId: text('stripeProductId'),
+    syncRateLimitPerMinute: number('syncRateLimitPerMinute'),
+    asyncRateLimitPerMinute: number('asyncRateLimitPerMinute'),
+    apiEndpointRateLimitPerMinute: number('apiEndpointRateLimitPerMinute'),
+    maxPendingAgeSeconds: number('maxPendingAgeSeconds'),
+    maxPendingCount: number('maxPendingCount'),
+    canEditUsageLimit: checked('canEditUsageLimit'),
+    canConfigureSso: checked('canConfigureSso'),
+    logRetentionDays: number('logRetentionDays'),
+    workflowExecutionMultiplier: number('workflowExecutionMultiplier'),
+    workflowModelCostMultiplier: number('workflowModelCostMultiplier'),
+    functionExecutionMultiplier: number('functionExecutionMultiplier'),
+    copilotCostMultiplier: number('copilotCostMultiplier'),
+    pricingFeatures: tier
+      ? tier.pricingFeatures.map(({ icon = '', text = '' }, key) => ({ key, icon, text }))
+      : rows,
+    isPublic: checked('isPublic'),
+    isDefault: checked('isDefault'),
+    displayOrder: parseNumber(text('displayOrder') || '0'),
+  }
+}
+
+export function getTierFormValues(
+  source?: AdminBillingTierSnapshot | FormData,
+  rows: PricingFeatureRow[] = []
+) {
+  return readTierFields(source, rows, (value) => value)
+}
+
+export function buildTierMutationInput(
+  form: FormData,
+  rows: PricingFeatureRow[]
+): AdminBillingTierMutationInput {
+  const values = readTierFields(form, rows, (value) => (value === '' ? null : Number(value)))
+  const parsed = adminBillingTierMutationSchema.safeParse(values)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    throw new Error(`${issue.path.join('.')}: ${issue.message}`)
+  }
+  return parsed.data
 }
 
 function joinPreviewParts(parts: Array<string | null>) {
@@ -437,13 +294,6 @@ function hasPositiveNumber(value: string) {
   return Number.isFinite(parsed) && parsed > 0
 }
 
-function countPricingFeatureLines(value: string) {
-  return value
-    .split('\n')
-    .map((entry) => entry.trim())
-    .filter(Boolean).length
-}
-
 export function getConfiguredLimitSummary(defaults: TierFormDefaults) {
   const configuredLimits = [
     defaults.includedUsageLimitUsd,
@@ -467,11 +317,7 @@ function getTierSectionSummaries(
   locale: LocaleCode | string,
   copy: AdminBillingCopy
 ): Record<TierEditorSectionId, TierSectionSummary> {
-  const tierStatusOptions = getTierStatusOptions(copy)
-  const tierOwnerTypeOptions = getTierOwnerTypeOptions(copy)
-  const tierUsageScopeOptions = getTierUsageScopeOptions(copy)
-  const tierSeatModeOptions = getTierSeatModeOptions(copy)
-  const featureCount = countPricingFeatureLines(defaults.pricingFeatures)
+  const featureCount = defaults.pricingFeatures.filter(({ text }) => isFilled(text)).length
   const commerceLabel = getTierCommerceLabel(defaults)
   const generalMissing = [
     !isFilled(defaults.displayName) ? copy.editor.general.displayName : null,
@@ -580,7 +426,7 @@ function getTierSectionSummaries(
     general: {
       preview: joinPreviewParts([
         isFilled(defaults.displayName) ? defaults.displayName : copy.editor.summaries.untitledTier,
-        getOptionLabel(tierStatusOptions, defaults.status),
+        copy.status[defaults.status],
         defaults.isPublic ? copy.status.public : copy.status.hidden,
         featureCount > 0
           ? formatTemplate(copy.editor.summaries.pricingBullets, { count: featureCount })
@@ -592,13 +438,13 @@ function getTierSectionSummaries(
     access: {
       preview: joinPreviewParts([
         formatTemplate(copy.ownerTypes.ownerLabel, {
-          owner: getOptionLabel(tierOwnerTypeOptions, defaults.ownerType),
+          owner: copy.ownerTypes[defaults.ownerType],
         }),
         formatTemplate(copy.usageScopes.usageLabel, {
-          scope: getOptionLabel(tierUsageScopeOptions, defaults.usageScope),
+          scope: copy.usageScopes[defaults.usageScope],
         }),
         formatTemplate(copy.seatModes.seatBillingLabel, {
-          mode: getOptionLabel(tierSeatModeOptions, defaults.seatMode),
+          mode: copy.seatModes[defaults.seatMode],
         }),
         defaults.canEditUsageLimit
           ? copy.editor.summaries.editableUsageCap
@@ -741,55 +587,6 @@ function getTierSectionSummaries(
   }
 }
 
-export function createTierPreviewState(formData: FormData): TierFormDefaults {
-  const accessFields = normalizeTierAccessFields({
-    ownerType: (readRequiredText(formData, 'ownerType') || 'user') as TierFormDefaults['ownerType'],
-    usageScope: (readRequiredText(formData, 'usageScope') ||
-      'individual') as TierFormDefaults['usageScope'],
-    seatMode: (readRequiredText(formData, 'seatMode') || 'fixed') as TierFormDefaults['seatMode'],
-  })
-
-  return normalizeTierFormDefaults({
-    displayName: readRequiredText(formData, 'tierLabel'),
-    description: readRequiredText(formData, 'description'),
-    accessCode: readRequiredText(formData, 'accessCode'),
-    status: (readRequiredText(formData, 'status') || 'draft') as TierFormDefaults['status'],
-    ownerType: accessFields.ownerType,
-    usageScope: accessFields.usageScope,
-    seatMode: accessFields.seatMode,
-    monthlyPriceUsd: readRequiredText(formData, 'monthlyPriceUsd'),
-    yearlyPriceUsd: readRequiredText(formData, 'yearlyPriceUsd'),
-    includedUsageLimitUsd: readRequiredText(formData, 'includedUsageLimitUsd'),
-    storageLimitGb: readRequiredText(formData, 'storageLimitGb'),
-    concurrencyLimit: readRequiredText(formData, 'concurrencyLimit'),
-    workflowExecutionTimeLimitSeconds: readRequiredText(
-      formData,
-      'workflowExecutionTimeLimitSeconds'
-    ),
-    seatCount: readRequiredText(formData, 'seatCount'),
-    seatMaximum: readRequiredText(formData, 'seatMaximum'),
-    stripeMonthlyPriceId: readRequiredText(formData, 'stripeMonthlyPriceId'),
-    stripeYearlyPriceId: readRequiredText(formData, 'stripeYearlyPriceId'),
-    stripeProductId: readRequiredText(formData, 'stripeProductId'),
-    syncRateLimitPerMinute: readRequiredText(formData, 'syncRateLimitPerMinute'),
-    asyncRateLimitPerMinute: readRequiredText(formData, 'asyncRateLimitPerMinute'),
-    apiEndpointRateLimitPerMinute: readRequiredText(formData, 'apiEndpointRateLimitPerMinute'),
-    maxPendingAgeSeconds: readRequiredText(formData, 'maxPendingAgeSeconds'),
-    maxPendingCount: readRequiredText(formData, 'maxPendingCount'),
-    canEditUsageLimit: readBoolean(formData, 'canEditUsageLimit'),
-    canConfigureSso: readBoolean(formData, 'canConfigureSso'),
-    logRetentionDays: readRequiredText(formData, 'logRetentionDays'),
-    workflowExecutionMultiplier: readRequiredText(formData, 'workflowExecutionMultiplier'),
-    workflowModelCostMultiplier: readRequiredText(formData, 'workflowModelCostMultiplier'),
-    functionExecutionMultiplier: readRequiredText(formData, 'functionExecutionMultiplier'),
-    copilotCostMultiplier: readRequiredText(formData, 'copilotCostMultiplier'),
-    pricingFeatures: String(formData.get('pricingFeatures') ?? ''),
-    isPublic: readBoolean(formData, 'isPublic'),
-    isDefault: readBoolean(formData, 'isDefault'),
-    displayOrder: readRequiredText(formData, 'displayOrder') || '0',
-  })
-}
-
 function FieldHint({ children }: { children: ReactNode }) {
   return <p className='text-muted-foreground text-xs leading-relaxed'>{children}</p>
 }
@@ -908,7 +705,10 @@ function TierFormSection({
             )}
           </div>
         </CollapsibleTrigger>
-        <CollapsibleContent className='border-border/60 border-t bg-muted/10 px-4 py-4 sm:px-5'>
+        <CollapsibleContent
+          keepMounted
+          className='border-border/60 border-t bg-muted/10 px-4 py-4 sm:px-5'
+        >
           {children}
         </CollapsibleContent>
       </Collapsible>
@@ -1013,12 +813,11 @@ export function TierEditorFormSurface({
   previewValues,
   sectionState,
   onSectionStateChange,
-  onAccessFieldChange,
+  onPreviewChange,
   requireStripeMonthlyPriceId = false,
   structuralIdentityLocked = false,
   isPending,
   onSubmit,
-  onFormChange,
   footer,
 }: {
   copy: AdminBillingCopy
@@ -1028,24 +827,37 @@ export function TierEditorFormSurface({
   previewValues: TierFormDefaults
   sectionState: TierEditorSectionState
   onSectionStateChange: (sectionId: TierEditorSectionId, open: boolean) => void
-  onAccessFieldChange: (field: keyof TierDerivedAccessFields, value: string) => void
+  onPreviewChange: (update: (current: TierFormDefaults) => TierFormDefaults) => void
   requireStripeMonthlyPriceId?: boolean
   structuralIdentityLocked?: boolean
   isPending: boolean
   onSubmit: (event: FormEvent<HTMLFormElement>) => void | Promise<void>
-  onFormChange: (event: FormEvent<HTMLFormElement>) => void
   footer?: ReactNode
 }) {
   const sectionSummaries = getTierSectionSummaries(previewValues, locale, copy)
-  const derivedAccessFields = normalizeTierAccessFields(previewValues)
   const tierStatusOptions = getTierStatusOptions(copy, !structuralIdentityLocked)
   const tierOwnerTypeOptions = getTierOwnerTypeOptions(copy)
   const tierUsageScopeOptions = getTierUsageScopeOptions(copy)
   const tierSeatModeOptions = getTierSeatModeOptions(copy)
 
+  function handleAccessFieldChange(field: keyof TierDerivedAccessFields, value: string) {
+    onPreviewChange((current) => ({
+      ...current,
+      ...normalizeTierAccessFields({ ...current, [field]: value }),
+    }))
+  }
+
   return (
     <div className='overflow-hidden rounded-lg border border-border bg-background'>
-      <form id={formId} aria-busy={isPending} onSubmit={onSubmit} onChange={onFormChange}>
+      <form
+        id={formId}
+        aria-busy={isPending}
+        onSubmit={onSubmit}
+        onChange={(event) => {
+          const data = new FormData(event.currentTarget)
+          onPreviewChange((current) => getTierFormValues(data, current.pricingFeatures))
+        }}
+      >
         <fieldset disabled={isPending}>
           <legend className='sr-only'>{copy.editor.sections.general}</legend>
           <div>
@@ -1108,7 +920,7 @@ export function TierEditorFormSurface({
                   >
                     <Input
                       id='tierLabel'
-                      name='tierLabel'
+                      name='displayName'
                       aria-labelledby='tierLabel-label'
                       defaultValue={initialValues.displayName}
                       className='h-9'
@@ -1177,22 +989,13 @@ export function TierEditorFormSurface({
                       required
                     />
                   </FieldShell>
-                  <FieldShell
-                    id='pricingFeatures'
-                    label={copy.editor.general.pricingFeatures}
-                    hint={copy.editor.general.pricingFeaturesHint}
-                    optionalLabel={copy.editor.optional}
-                    defaultBlankHint={copy.editor.defaultBlankHint}
-                  >
-                    <Textarea
-                      id='pricingFeatures'
-                      name='pricingFeatures'
-                      aria-labelledby='pricingFeatures-label'
-                      defaultValue={initialValues.pricingFeatures}
-                      rows={3}
-                      className='min-h-[112px]'
-                    />
-                  </FieldShell>
+                  <PricingFeaturesField
+                    copy={copy.editor.general}
+                    rows={previewValues.pricingFeatures}
+                    onChange={(pricingFeatures) =>
+                      onPreviewChange((current) => ({ ...current, pricingFeatures }))
+                    }
+                  />
                 </div>
               </div>
             </TierFormSection>
@@ -1334,31 +1137,31 @@ export function TierEditorFormSurface({
                   id='ownerType'
                   name='ownerType'
                   label={copy.editor.access.ownerType}
-                  value={derivedAccessFields.ownerType}
+                  value={previewValues.ownerType}
                   options={tierOwnerTypeOptions}
                   hint={copy.editor.access.ownerTypeHint}
                   disabled={structuralIdentityLocked}
-                  onValueChange={(value) => onAccessFieldChange('ownerType', value)}
+                  onValueChange={(value) => handleAccessFieldChange('ownerType', value)}
                 />
                 <SelectField
                   id='usageScope'
                   name='usageScope'
                   label={copy.editor.access.usageScope}
-                  value={derivedAccessFields.usageScope}
+                  value={previewValues.usageScope}
                   options={tierUsageScopeOptions}
                   hint={copy.editor.access.usageScopeHint}
-                  disabled={structuralIdentityLocked || derivedAccessFields.ownerType === 'user'}
-                  onValueChange={(value) => onAccessFieldChange('usageScope', value)}
+                  disabled={structuralIdentityLocked || previewValues.ownerType === 'user'}
+                  onValueChange={(value) => handleAccessFieldChange('usageScope', value)}
                 />
                 <SelectField
                   id='seatMode'
                   name='seatMode'
                   label={copy.editor.access.seatMode}
-                  value={derivedAccessFields.seatMode}
+                  value={previewValues.seatMode}
                   options={tierSeatModeOptions}
                   hint={copy.editor.access.seatModeHint}
-                  disabled={structuralIdentityLocked || derivedAccessFields.ownerType === 'user'}
-                  onValueChange={(value) => onAccessFieldChange('seatMode', value)}
+                  disabled={structuralIdentityLocked || previewValues.ownerType === 'user'}
+                  onValueChange={(value) => handleAccessFieldChange('seatMode', value)}
                 />
                 <SwitchField
                   id='canEditUsageLimit'
@@ -1377,7 +1180,7 @@ export function TierEditorFormSurface({
               </div>
             </TierFormSection>
 
-            {derivedAccessFields.ownerType === 'organization' ? (
+            {previewValues.ownerType === 'organization' ? (
               <TierFormSection
                 sectionId='seats'
                 title={copy.editor.sections.seats}
@@ -1417,7 +1220,7 @@ export function TierEditorFormSurface({
                       aria-labelledby='seatMaximum-label'
                       type='number'
                       defaultValue={initialValues.seatMaximum}
-                      disabled={derivedAccessFields.seatMode !== 'adjustable'}
+                      disabled={previewValues.seatMode !== 'adjustable'}
                     />
                   </FieldShell>
                 </div>
@@ -1704,7 +1507,7 @@ export function TierEditorHeaderCenter({
 }) {
   const summaries = getTierSectionSummaries(previewValues, locale, copy)
   const visibleSectionSummaries = (
-    normalizeTierAccessFields(previewValues).ownerType === 'organization'
+    previewValues.ownerType === 'organization'
       ? Object.entries(summaries)
       : Object.entries(summaries).filter(([sectionId]) => sectionId !== 'seats')
   ).map(([, summary]) => summary)
