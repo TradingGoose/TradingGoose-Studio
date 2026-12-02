@@ -137,17 +137,29 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
     const restored = container.querySelector('textarea')!
     expect(restored).toHaveValue('{"lots":')
     const prefix = '{"lots":"<variable.lim'
-    await edit(restored, `${prefix}","active":true}`, prefix.length)
     const confirm = async () => {
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       })
       await new Promise(requestAnimationFrame)
     }
-    await confirm()
-    expect(JSON.parse(restored.value)).toEqual({ lots: '<variable.limit>', active: true })
-    const caret = '{"lots":"<variable.limit>'.length
-    expect([restored.selectionStart, restored.selectionEnd]).toEqual([caret, caret])
+    for (const selection of ['Enter', 'click']) {
+      await edit(restored, `${prefix}","active":true}`, prefix.length)
+      if (selection === 'Enter') {
+        await confirm()
+      } else {
+        const option = restored.parentElement!.querySelector('button')!
+        await act(async () => {
+          option.focus()
+          option.click()
+        })
+        await new Promise(requestAnimationFrame)
+      }
+      expect(JSON.parse(restored.value)).toEqual({ lots: '<variable.limit>', active: true })
+      expect(restored).toHaveFocus()
+      const caret = '{"lots":"<variable.limit>'.length
+      expect([restored.selectionStart, restored.selectionEnd]).toEqual([caret, caret])
+    }
 
     for (const [query, expected] of [
       ['', '<pricesource.limit>'],

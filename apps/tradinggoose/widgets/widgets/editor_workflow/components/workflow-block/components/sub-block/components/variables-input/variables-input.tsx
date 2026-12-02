@@ -118,7 +118,10 @@ export function VariablesInput({
     updateAssignment(assignmentId, { value })
     const input = valueInputRefs.current[assignmentId]
     requestAnimationFrame(() => {
-      if (input?.value === value) input.setSelectionRange(caret, caret)
+      if (input?.value === value) {
+        input.focus()
+        input.setSelectionRange(caret, caret)
+      }
     })
   }
 
