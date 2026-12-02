@@ -10,26 +10,36 @@ let pendingLoad: Promise<void> | undefined
 interface ModelRegistryState {
   providers: RegistryProvider[]
   managedProviders: string[]
+  hasLoaded: boolean
   load: (changedServiceId?: string) => Promise<void>
+}
+
+async function fetchCatalog(): Promise<Pick<ModelRegistryState, 'providers' | 'managedProviders'>> {
+  const response = await fetch('/api/models')
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const data = await response.json()
+  if (!Array.isArray(data?.providers) || !Array.isArray(data.managedProviders)) {
+    throw new Error(`Invalid model registry response (HTTP ${response.status}).`)
+  }
+  return { providers: data.providers, managedProviders: data.managedProviders }
 }
 
 export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
   providers: [],
   managedProviders: [],
+  hasLoaded: false,
   load: async (changedServiceId) => {
     if (changedServiceId) {
       await pendingLoad
-      if (!get().providers.some(({ id }) => id === changedServiceId)) return
+      const { hasLoaded, providers } = get()
+      if (hasLoaded && !providers.some(({ id }) => id === changedServiceId)) return
     }
-    pendingLoad ??= fetch('/api/models')
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const data = await response.json()
-        if (!Array.isArray(data?.providers) || !Array.isArray(data.managedProviders)) {
-          throw new Error(`Invalid model registry response (HTTP ${response.status}).`)
-        }
-        set({ providers: data.providers, managedProviders: data.managedProviders })
+    pendingLoad ??= fetchCatalog()
+      .catch(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        return fetchCatalog()
       })
+      .then((catalog) => set({ ...catalog, hasLoaded: true }))
       .catch((error) => logger.warn('Failed to load model registry', { error }))
       .finally(() => {
         pendingLoad = undefined

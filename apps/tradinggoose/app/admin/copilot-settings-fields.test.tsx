@@ -123,6 +123,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   act(() => root.unmount())
   queryClient.clear()
   container.remove()
@@ -306,20 +307,63 @@ it('disables adding when the catalog is empty and leaves loading to the app', as
 })
 
 it('keeps the last catalog on HTTP and payload errors and accepts a valid empty catalog', async () => {
-  useModelRegistry.setState({ managedProviders: ['openai'] })
+  vi.useFakeTimers()
+  useModelRegistry.setState({ managedProviders: ['openai'], hasLoaded: true })
   const previous = useModelRegistry.getState()
   for (const response of [
     new Response(null, { status: 500 }),
     new Response(''),
     Response.json({}),
   ]) {
-    vi.mocked(fetch).mockResolvedValueOnce(response)
-    await originalRegistry.load()
+    vi.mocked(fetch).mockResolvedValueOnce(response.clone()).mockResolvedValueOnce(response)
+    const loading = originalRegistry.load()
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
     expect(useModelRegistry.getState()).toBe(previous)
   }
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
   await originalRegistry.load()
   expect(useModelRegistry.getState()).toMatchObject({ providers: [], managedProviders: [] })
+})
+
+it('makes an already mounted picker usable after one shared automatic retry', async () => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], hasLoaded: false })
+  await render({ models: [] })
+  expect(container.querySelector('button')).toBeDisabled()
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockRejectedValueOnce(new TypeError('Network error'))
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  vi.useFakeTimers()
+  await act(async () => {
+    const loading = Promise.all([originalRegistry.load(), originalRegistry.load()])
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
+  })
+  vi.useRealTimers()
+  expect(requests).toHaveBeenCalledTimes(2)
+  await click('Add model')
+  await choose(0, 'openai/listed-model', 'listed-model')
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'listed-model' }])
+})
+
+it('refreshes on a credential save after bootstrap fails, including when the catalog is empty', async () => {
+  vi.useFakeTimers()
+  useModelRegistry.setState({ providers: [], hasLoaded: false })
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  const loading = originalRegistry.load()
+  await vi.advanceTimersByTimeAsync(1000)
+  await loading
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(useModelRegistry.getState().hasLoaded).toBe(false)
+
+  requests.mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  await originalRegistry.load('openai')
+  expect(useModelRegistry.getState().hasLoaded).toBe(true)
+  await originalRegistry.load('openai')
+  expect(requests).toHaveBeenCalledTimes(3)
 })
 
 it('shares a pending fetch and refreshes only a catalog provider after its credential changes', async () => {
