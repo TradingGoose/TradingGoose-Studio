@@ -112,8 +112,6 @@ beforeEach(() => {
         models: [{ id: 'deepseek/deepseek-chat', toolCall: true, reasoningOptions }],
       },
     ],
-    isLoading: false,
-    error: undefined,
     load: loadRegistry,
   })
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -157,7 +155,7 @@ it('refuses an unlisted typed ID and still selects a listed model', async () => 
     'title',
     'openai/listed-model'
   )
-  expect(loadRegistry).toHaveBeenCalledOnce()
+  expect(loadRegistry).not.toHaveBeenCalled()
 })
 
 it('requires affirmative tools and active reasoning only for the Agent and Copilot projection', () => {
@@ -297,42 +295,57 @@ it('commits the exact listed ID when a longer model appears first in the same pr
   })
 })
 
-it('shows loading and retry states without offering fixed providers', async () => {
-  useModelRegistry.setState({ providers: [], isLoading: true })
+it('disables adding when the catalog is empty and leaves loading to the app', async () => {
+  useModelRegistry.setState({ providers: [] })
   await render({ models: [] })
-  expect(container.querySelector('[role="status"]')).toHaveTextContent('Loading models')
   expect(container.querySelector('button')).toBeDisabled()
-  await act(async () => useModelRegistry.setState({ isLoading: false, error: 'Unavailable' }))
-  expect(container.querySelector('[role="alert"]')).toHaveTextContent(
-    'Model registry is unavailable'
-  )
-  await click('Try again')
-  expect(loadRegistry).toHaveBeenCalledTimes(2)
-  await act(async () => useModelRegistry.setState({ error: undefined, providers: [] }))
-  expect(container.querySelector('[role="alert"]')).toBeNull()
+  expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
+  expect(container).not.toHaveTextContent('Try again')
+  expect(loadRegistry).not.toHaveBeenCalled()
   expect(settings.models).toEqual([])
 })
 
-it('retains the last registry on an unreadable response until retry returns an empty catalog', async () => {
-  const providers = useModelRegistry.getState().providers
-  const fetch = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(new Response('<html>failure</html>', { status: 500 }))
-    .mockResolvedValueOnce(new Response(''))
-    .mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
-  try {
-    for (const status of [500, 200]) {
-      await originalRegistry.load()
-      expect(useModelRegistry.getState().providers).toBe(providers)
-      expect(useModelRegistry.getState().error).toContain(`HTTP ${status}`)
-    }
+it('keeps the last catalog on HTTP and payload errors and accepts a valid empty catalog', async () => {
+  useModelRegistry.setState({ managedProviders: ['openai'] })
+  const previous = useModelRegistry.getState()
+  for (const response of [
+    new Response(null, { status: 500 }),
+    new Response(''),
+    Response.json({}),
+  ]) {
+    vi.mocked(fetch).mockResolvedValueOnce(response)
     await originalRegistry.load()
-    expect(useModelRegistry.getState().providers).toEqual([])
-    expect(useModelRegistry.getState().error).toBeUndefined()
-    expect(fetch).toHaveBeenCalledTimes(3)
-  } finally {
-    fetch.mockRestore()
+    expect(useModelRegistry.getState()).toBe(previous)
   }
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  await originalRegistry.load()
+  expect(useModelRegistry.getState()).toMatchObject({ providers: [], managedProviders: [] })
+})
+
+it('shares a pending fetch and refreshes only a catalog provider after its credential changes', async () => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], managedProviders: [] })
+  let finishBootstrap!: (response: Response) => void
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishBootstrap = resolve
+    })
+  )
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: ['openai'] }))
+
+  const bootstrap = originalRegistry.load()
+  const concurrent = originalRegistry.load()
+  const unrelated = originalRegistry.load('resend')
+  const changed = originalRegistry.load('openai')
+  expect(requests).toHaveBeenCalledTimes(1)
+  finishBootstrap(Response.json({ providers, managedProviders: [] }))
+  await Promise.all([bootstrap, concurrent, unrelated, changed])
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(useModelRegistry.getState().managedProviders).toEqual(['openai'])
+
+  await originalRegistry.load('resend')
+  expect(requests).toHaveBeenCalledTimes(2)
 })
 
 it('keeps an unlisted saved choice visible and leaves settings unchanged on registry failure', async () => {
@@ -347,15 +360,14 @@ it('keeps an unlisted saved choice visible and leaves settings unchanged on regi
   await key('Enter')
   expect(settings).toEqual(original)
   await key('Escape')
-  await act(async () => useModelRegistry.setState({ providers: [], error: 'Unavailable' }))
+  await act(async () => useModelRegistry.setState({ providers: [] }))
   expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
   expect(container.querySelector('#copilot-model-0')).toHaveAttribute(
     'title',
     'openai/future-model'
   )
   expect(settings).toEqual(original)
-  await click('Try again')
-  expect(settings).toEqual(original)
+  expect(loadRegistry).not.toHaveBeenCalled()
 })
 
 it('edits rows independently while preserving their order', async () => {

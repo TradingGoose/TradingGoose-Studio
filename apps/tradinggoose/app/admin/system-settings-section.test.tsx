@@ -61,9 +61,6 @@ beforeEach(async () => {
         models: ['openai/gpt-5', 'openai/gpt-5.1'].map(getNativeModel),
       },
     ],
-    isLoading: false,
-    error: undefined,
-    load: async () => {},
   })
   fixture.update.mockImplementation(async (input: Partial<AdminSystemSettingsEditableFields>) => ({
     ...fixture.snapshot,

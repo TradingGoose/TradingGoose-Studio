@@ -182,13 +182,9 @@ export function CopilotSettingsFields({
 }) {
   const messages = useMessages()
   const copy = messages.admin.systemSettings.copilot
-  const registryCopy = messages.workspace.widgets.workflowLabels
-  const { providers, isLoading, error, load } = useModelRegistry()
+  const providers = useModelRegistry((state) => state.providers)
   const options = useMemo(() => getModelOptions(true), [providers])
   const groups = useMemo(getModelGroups, [providers])
-  useEffect(() => {
-    void load()
-  }, [load])
   const isValid = CopilotSettingsSchema.safeParse(value).success
 
   function updateRow(index: number, update: CopilotSettings['models'][number]) {
@@ -208,22 +204,6 @@ export function CopilotSettingsFields({
         <p className='text-muted-foreground text-xs leading-relaxed'>{copy.description}</p>
       </div>
 
-      {isLoading ? (
-        <p role='status' className='text-muted-foreground text-sm'>
-          {registryCopy.loadingModels}
-        </p>
-      ) : null}
-      {error ? (
-        <div role='alert' className='space-y-2 text-destructive text-sm'>
-          <p>
-            {registryCopy.modelRegistryUnavailable} {error}
-          </p>
-          <Button type='button' variant='outline' disabled={isLoading} onClick={() => void load()}>
-            {registryCopy.retryModels}
-          </Button>
-        </div>
-      ) : null}
-
       {value.models.length ? (
         <div className='space-y-3'>
           {value.models.map((row, index) => (
@@ -235,8 +215,8 @@ export function CopilotSettingsFields({
                 groups={groups}
                 label={copy.model}
                 placeholder={copy.modelPlaceholder}
-                emptyContent={registryCopy.noMatchingOptionsFound}
-                disabled={isLoading || !providers.length}
+                emptyContent={messages.workspace.widgets.workflowLabels.noMatchingOptionsFound}
+                disabled={!providers.length}
                 onChange={(selected) => updateRow(index, selected)}
               />
               <Button
@@ -267,7 +247,7 @@ export function CopilotSettingsFields({
         <Button
           type='button'
           variant='outline'
-          disabled={isLoading || !providers.length}
+          disabled={!providers.length}
           onClick={() => {
             const row = { provider: providers[0].id, model: '' }
             onChange({ models: [...value.models, row] })

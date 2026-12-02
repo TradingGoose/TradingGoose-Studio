@@ -20,7 +20,7 @@ import { useTagSelection } from '@/hooks/use-tag-selection'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import { translateWorkflowLabel } from '@/i18n/block-editor'
 import type { LocaleCode } from '@/i18n/utils'
-import { rankModelSearchResults, useModelRegistry } from '@/stores/model-registry'
+import { rankModelSearchResults } from '@/stores/model-registry'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
@@ -70,9 +70,6 @@ export function ComboBox({
   isConnecting,
 }: ComboBoxProps) {
   const locale = useLocale() as LocaleCode
-  const registryLoading = useModelRegistry((state) => state.isLoading)
-  const registryError = useModelRegistry((state) => state.error)
-  const loadRegistry = useModelRegistry((state) => state.load)
   const usesSidebarMode = config.dropdownMode === 'sidebar'
   const isModelPicker = subBlockId === 'model' && usesSidebarMode
   const placeholderText = placeholder ?? translateWorkflowLabel(locale, 'typeOrSelectAnOption')
@@ -502,27 +499,6 @@ export function ComboBox({
           />
         </Button>
       </div>
-
-      {isModelPicker && registryLoading && (
-        <p role='status' className='mt-1 text-muted-foreground text-xs'>
-          {translateWorkflowLabel(locale, 'loadingModels')}
-        </p>
-      )}
-      {isModelPicker && registryError && (
-        <div role='alert' className='mt-1 text-destructive text-xs'>
-          <p>
-            {translateWorkflowLabel(locale, 'modelRegistryUnavailable')} {registryError}
-          </p>
-          <Button
-            variant='ghost'
-            size='sm'
-            disabled={registryLoading}
-            onClick={() => void loadRegistry()}
-          >
-            {translateWorkflowLabel(locale, 'retryModels')}
-          </Button>
-        </div>
-      )}
 
       {/* Dropdown */}
       <Popover

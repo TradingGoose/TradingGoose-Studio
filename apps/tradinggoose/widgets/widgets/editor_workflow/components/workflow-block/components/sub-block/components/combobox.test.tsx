@@ -44,7 +44,7 @@ vi.mock('@/lib/yjs/workflow-session-host', () => ({
   useWorkflowSession: () => mocks.session,
 }))
 
-describe('late registry defaults and registry feedback', () => {
+describe('workflow model and reasoning fields', () => {
   let container: HTMLDivElement
   let root: Root
   let doc: Y.Doc
@@ -84,7 +84,7 @@ describe('late registry defaults and registry feedback', () => {
     environment.IS_REACT_ACT_ENVIRONMENT = true
     queryClient = new QueryClient()
     queryClient.setQueryData(['provider-icons'], {})
-    useModelRegistry.setState({ providers: [], isLoading: false, error: undefined })
+    useModelRegistry.setState({ providers: [] })
     doc = new Y.Doc()
     mocks.session = { doc, transactWorkflow: (fn, origin) => doc.transact(() => fn(doc), origin) }
     container = document.createElement('div')
@@ -97,7 +97,6 @@ describe('late registry defaults and registry feedback', () => {
     container.remove()
     doc.destroy()
     mocks.session = null
-    useModelRegistry.setState({ isLoading: false, error: undefined })
     environment.IS_REACT_ACT_ENVIRONMENT = false
   })
   function mount(
@@ -392,17 +391,13 @@ describe('late registry defaults and registry feedback', () => {
     act(() => document.querySelector<HTMLButtonElement>('[data-option-index]')!.click())
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
   })
-  it('announces loading and errors and retries through the existing registry action', () => {
-    const load = vi.fn(async () => {})
-    const original = useModelRegistry.getState().load
-    act(() => useModelRegistry.setState({ isLoading: true, load }))
-    mount('')
-    expect(container.querySelector('[role=status]')).not.toBeNull()
-    act(() => useModelRegistry.setState({ isLoading: false, error: 'network failed' }))
-    expect(container.querySelector('[role=alert]')).not.toBeNull()
-    const retry = container.querySelector('[role=alert] button')!
-    act(() => retry.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-    expect(load).toHaveBeenCalledOnce()
-    act(() => useModelRegistry.setState({ load: original }))
+  it('preserves the saved workflow model when the catalog returns HTTP 500', async () => {
+    mount('openai/gpt-5')
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }))
+    await act(() => useModelRegistry.getState().load())
+    expect(container.querySelector('input')).toHaveValue('openai/gpt-5')
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
+    expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
+    expect(container).not.toHaveTextContent('Try again')
   })
 })
