@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { upload as uploadToVercelBlob } from '@vercel/blob/client'
 import { createLogger } from '@/lib/logs/console/logger'
+import { MAX_PROFILE_PICTURE_SIZE } from '@/lib/uploads/utils/validation'
 
 const logger = createLogger('ProfilePictureUpload')
-const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5MB
 const ACCEPTED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/jpg']
 
 interface ProfilePictureUploadMessages {
@@ -37,7 +37,7 @@ export function useProfilePictureUpload({
 
   const validateFile = useCallback(
     (file: File): string | null => {
-      if (file.size > MAX_FILE_SIZE) {
+      if (file.size > MAX_PROFILE_PICTURE_SIZE) {
         return messages.fileTooLarge(file.name)
       }
       if (!ACCEPTED_IMAGE_TYPES.includes(file.type)) {

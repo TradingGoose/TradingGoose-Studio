@@ -216,45 +216,50 @@ describe('/api/files/vercel/client-upload', () => {
     })
   })
 
-  it('rejects oversized uploads before generating a client token', async () => {
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
+  it.each([
+    ['knowledge-base', 'kb/1712345678-report.pdf', 'application/pdf', 100 * 1024 * 1024 + 1],
+    ['profile-pictures', 'profile-pictures/user-123/photo.webp', 'image/webp', 5 * 1024 * 1024 + 1],
+  ] as const)(
+    'rejects oversized %s uploads before generating a client token',
+    async (context, pathname, contentType, size) => {
+      setupFileApiMocks({
+        cloudEnabled: true,
+        storageProvider: 'vercel',
+      })
 
-    const { handleUpload } = await import('@vercel/blob/client')
-    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
+      const { handleUpload } = await import('@vercel/blob/client')
+      vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
+        if (body.type !== 'blob.generate-client-token') {
+          throw new Error('Expected client token generation request')
+        }
 
-      await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
+        await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
 
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
+        return {
+          type: 'blob.generate-client-token',
+          clientToken: 'client-token',
+        }
+      })
 
-    const { POST } = await import('@/app/api/files/vercel/client-upload/route')
-    const authorization = await createAuthorization({ size: 101 * 1024 * 1024 })
-    const request = createTokenRequest('knowledge-base', {
-      pathname: 'kb/1712345678-report.pdf',
-      clientPayload: JSON.stringify({
-        clientUploadAuthorization: authorization,
-        pathname: 'kb/1712345678-report.pdf',
-        fileName: 'report.pdf',
-        contentType: 'application/pdf',
-        fileSize: 101 * 1024 * 1024,
-      }),
-    })
+      const { POST } = await import('@/app/api/files/vercel/client-upload/route')
+      const authorization = await createAuthorization({ context, pathname, contentType, size })
+      const request = createTokenRequest(context, {
+        pathname,
+        clientPayload: JSON.stringify({
+          clientUploadAuthorization: authorization,
+          pathname,
+          contentType,
+          fileSize: size,
+        }),
+      })
 
-    const response = await POST(request)
-    const data = await response.json()
+      const response = await POST(request)
+      const data = await response.json()
 
-    expect(response.status).toBe(400)
-    expect(data.error).toContain('exceeds maximum allowed size')
-  })
+      expect(response.status).toBe(400)
+      expect(data.error).toContain('exceeds maximum allowed size')
+    }
+  )
 
   it('rejects Copilot object uploads', async () => {
     setupFileApiMocks({ cloudEnabled: true, storageProvider: 'vercel' })
@@ -314,7 +319,7 @@ describe('/api/files/vercel/client-upload', () => {
 
     expect(response.status).toBe(400)
     expect(data.error).toBe(
-      'Only image files (JPEG, PNG, GIF, WebP, SVG) are allowed for profile picture uploads'
+      'Only JPEG, PNG, GIF and WebP images are allowed for profile picture uploads'
     )
   })
 

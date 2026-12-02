@@ -78,11 +78,10 @@ export async function POST(request: NextRequest) {
     const storageProvider = hasCloudStorage() ? getStorageProvider() : 'local'
     const storageContext = getUploadStorageContext(uploadType)
     const storageConfig = getStorageConfig(storageContext)
+    // Azure SAS cannot cap the upload size. Profile uploads use the checked multipart route.
     if (
       storageProvider === 'local' ||
-      (uploadType === 'profile-pictures' &&
-        storageProvider === 'azure' &&
-        !(storageConfig.accountName && storageConfig.accountKey))
+      (uploadType === 'profile-pictures' && storageProvider === 'azure')
     ) {
       return NextResponse.json({
         fileName,

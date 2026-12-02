@@ -201,21 +201,8 @@ describe('S3 Client', () => {
 
   describe('downloadFromS3', () => {
     it('should download a file from S3', async () => {
-      const mockStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'data') {
-            callback(Buffer.from('chunk1'))
-            callback(Buffer.from('chunk2'))
-          }
-          if (event === 'end') {
-            callback()
-          }
-          return mockStream
-        }),
-      }
-
       mockSend.mockResolvedValueOnce({
-        Body: mockStream,
+        Body: { transformToWebStream: () => new Blob(['chunk1', 'chunk2']).stream() },
         $metadata: { httpStatusCode: 200 },
       })
 
@@ -236,17 +223,11 @@ describe('S3 Client', () => {
     })
 
     it('should handle stream errors', async () => {
-      const mockStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'error') {
-            callback(new Error('Stream error'))
-          }
-          return mockStream
-        }),
-      }
-
       mockSend.mockResolvedValueOnce({
-        Body: mockStream,
+        Body: {
+          transformToWebStream: () =>
+            new ReadableStream({ start: (c) => c.error(new Error('Stream error')) }),
+        },
         $metadata: { httpStatusCode: 200 },
       })
 
@@ -255,6 +236,21 @@ describe('S3 Client', () => {
       const key = 'test-file.txt'
 
       await expect(downloadFromS3(key)).rejects.toThrow('Stream error')
+    })
+
+    it('cancels an oversized stored object before reading its body', async () => {
+      const pull = vi.fn()
+      const cancel = vi.fn()
+      mockSend.mockResolvedValueOnce({
+        ContentLength: 6,
+        Body: {
+          transformToWebStream: () => new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
+        },
+      })
+      const { downloadFromS3 } = await import('./s3-client')
+      await expect(downloadFromS3('photo.png', undefined, 5)).rejects.toThrow('maximum size')
+      expect(pull).not.toHaveBeenCalled()
+      expect(cancel).toHaveBeenCalledOnce()
     })
 
     it('should handle S3 client errors', async () => {
