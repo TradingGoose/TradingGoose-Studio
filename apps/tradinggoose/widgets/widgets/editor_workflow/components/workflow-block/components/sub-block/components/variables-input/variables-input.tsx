@@ -15,6 +15,7 @@ import { checkTagTrigger, TagDropdown } from '@/components/ui/tag-dropdown'
 import { Textarea } from '@/components/ui/textarea'
 import { LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
 import { cn } from '@/lib/utils'
+import { stringifySubBlockValue } from '@/lib/workflows/subblock-values'
 import { useWorkflowVariables } from '@/lib/yjs/use-workflow-doc'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import type { Variable, VariableType } from '@/stores/variables/types'
@@ -27,7 +28,7 @@ interface VariableAssignment {
   variableId?: string
   variableName: string
   type: VariableType
-  value: string
+  value: unknown
   isExisting: boolean
 }
 
@@ -74,7 +75,7 @@ export function VariablesInput({
   ) as Variable[]
 
   const value = isPreview ? previewValue : storeValue
-  const assignments: VariableAssignment[] = value || []
+  const assignments = Array.isArray(value) ? value : []
 
   const getAvailableVariablesFor = (currentAssignmentId: string) => {
     const otherSelectedIds = new Set(
@@ -98,17 +99,17 @@ export function VariablesInput({
       ...DEFAULT_ASSIGNMENT,
       id: crypto.randomUUID(),
     }
-    setStoreValue([...(assignments || []), newAssignment])
+    setStoreValue([...assignments, newAssignment])
   }
 
   const removeAssignment = (id: string) => {
     if (isPreview || disabled) return
-    setStoreValue((assignments || []).filter((a) => a.id !== id))
+    setStoreValue(assignments.filter((a) => a.id !== id))
   }
 
   const updateAssignment = (id: string, updates: Partial<VariableAssignment>) => {
     if (isPreview || disabled) return
-    setStoreValue((assignments || []).map((a) => (a.id === id ? { ...a, ...updates } : a)))
+    setStoreValue(assignments.map((a) => (a.id === id ? { ...a, ...updates } : a)))
   }
 
   const handleVariableSelect = (assignmentId: string, variableId: string) => {
@@ -123,33 +124,6 @@ export function VariablesInput({
     }
   }
 
-  const handleTagSelect = (tag: string) => {
-    if (!activeFieldId) return
-
-    const assignment = assignments.find((a) => a.id === activeFieldId)
-    if (!assignment) return
-
-    const currentValue = assignment.value || ''
-
-    const textBeforeCursor = currentValue.slice(0, cursorPosition)
-    const lastOpenBracket = textBeforeCursor.lastIndexOf('<')
-
-    const newValue =
-      currentValue.slice(0, lastOpenBracket) + tag + currentValue.slice(cursorPosition)
-
-    updateAssignment(activeFieldId, { value: newValue })
-    setShowTags(false)
-
-    setTimeout(() => {
-      const inputEl = valueInputRefs.current[activeFieldId]
-      if (inputEl) {
-        inputEl.focus()
-        const newCursorPos = lastOpenBracket + tag.length
-        inputEl.setSelectionRange(newCursorPos, newCursorPos)
-      }
-    }, 10)
-  }
-
   const handleValueInputChange = (
     assignmentId: string,
     newValue: string,
@@ -161,17 +135,7 @@ export function VariablesInput({
       setCursorPosition(selectionStart)
       setActiveFieldId(assignmentId)
 
-      const shouldShowTags = checkTagTrigger(newValue, selectionStart)
-      setShowTags(shouldShowTags.show)
-
-      if (shouldShowTags.show) {
-        const textBeforeCursor = newValue.slice(0, selectionStart)
-        const lastOpenBracket = textBeforeCursor.lastIndexOf('<')
-        const tagContent = textBeforeCursor.slice(lastOpenBracket + 1)
-        const dotIndex = tagContent.indexOf('.')
-        const sourceBlock = dotIndex > 0 ? tagContent.slice(0, dotIndex) : null
-        setActiveSourceBlockId(sourceBlock)
-      }
+      setShowTags(checkTagTrigger(newValue, selectionStart).show)
     }
   }
 
@@ -182,9 +146,8 @@ export function VariablesInput({
     input?.focus()
 
     if (input) {
-      const assignment = assignments.find((a) => a.id === assignmentId)
-      const currentValue = assignment?.value || ''
-      const dropPosition = (input as any).selectionStart ?? currentValue.length
+      const currentValue = input.value
+      const dropPosition = input.selectionStart ?? currentValue.length
       const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
       updateAssignment(assignmentId, { value: newValue })
       setActiveFieldId(assignmentId)
@@ -219,7 +182,7 @@ export function VariablesInput({
     setDragHighlight((prev) => ({ ...prev, [assignmentId]: false }))
   }
 
-  if (isPreview && (!assignments || assignments.length === 0)) {
+  if (isPreview && assignments.length === 0) {
     return (
       <div className='flex flex-col items-center justify-center rounded-md border border-border/40 border-dashed bg-muted/20 py-8 text-center'>
         <svg
@@ -269,10 +232,11 @@ export function VariablesInput({
 
   return (
     <div className='space-y-2'>
-      {assignments && assignments.length > 0 ? (
+      {assignments.length > 0 ? (
         <div className='space-y-2'>
           {assignments.map((assignment) => {
             const availableVariables = getAvailableVariablesFor(assignment.id)
+            const inputValue = stringifySubBlockValue(assignment.value)
 
             return (
               <div
@@ -353,7 +317,7 @@ export function VariablesInput({
                         ref={(el) => {
                           if (el) valueInputRefs.current[assignment.id] = el
                         }}
-                        value={assignment.value || ''}
+                        value={inputValue}
                         onChange={(e) =>
                           handleValueInputChange(
                             assignment.id,
@@ -382,7 +346,7 @@ export function VariablesInput({
                           ref={(el) => {
                             if (el) valueInputRefs.current[assignment.id] = el
                           }}
-                          value={assignment.value || ''}
+                          value={inputValue}
                           onChange={(e) =>
                             handleValueInputChange(
                               assignment.id,
@@ -408,7 +372,7 @@ export function VariablesInput({
                           className='pointer-events-none absolute inset-0 flex items-center overflow-hidden bg-transparent px-3 text-sm'
                         >
                           <div className='w-full whitespace-nowrap'>
-                            {formatDisplayText(assignment.value || '', {
+                            {formatDisplayText(inputValue, {
                               accessiblePrefixes,
                               highlightAll: !accessiblePrefixes,
                             })}
@@ -420,17 +384,20 @@ export function VariablesInput({
                     {showTags && activeFieldId === assignment.id && (
                       <TagDropdown
                         visible={showTags}
-                        onSelect={handleTagSelect}
+                        onSelect={(value) => updateAssignment(assignment.id, { value })}
                         blockId={blockId}
                         activeSourceBlockId={activeSourceBlockId}
-                        inputValue={assignment.value || ''}
+                        inputValue={inputValue}
                         cursorPosition={cursorPosition}
                         allowedOutputTypes={
                           assignment.type === LISTING_IDENTITY_VALUE_TYPE
                             ? [LISTING_IDENTITY_VALUE_TYPE]
                             : undefined
                         }
-                        onClose={() => setShowTags(false)}
+                        onClose={() => {
+                          setShowTags(false)
+                          setActiveSourceBlockId(null)
+                        }}
                         className='absolute top-full left-0 z-50 mt-1'
                       />
                     )}
