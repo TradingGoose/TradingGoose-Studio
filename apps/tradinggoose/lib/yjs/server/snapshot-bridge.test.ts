@@ -344,6 +344,58 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
 )
 
 describe('applyWorkflowPatchInSocketServer', () => {
+  it.each(['headers', 'body'])(
+    'retries stalled receipt %s after the write deadline',
+    async (stage) => {
+      const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
+      vi.useFakeTimers()
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        const controller = new AbortController()
+        setTimeout(() => controller.abort(), ms)
+        return controller.signal
+      })
+      const transport = vi
+        .fn(globalThis.fetch)
+        .mockImplementationOnce(async (_url, init) => {
+          const deadline = Number(new Headers(init?.headers).get('x-yjs-deadline'))
+          vi.setSystemTime(deadline + 30_000)
+          throw new TypeError('write response lost')
+        })
+        .mockImplementationOnce(async (_url, init) => {
+          const signal = init?.signal
+          const stalled = new Promise<never>((_, reject) =>
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+          )
+          return stage === 'headers'
+            ? stalled
+            : new Response(new ReadableStream({ pull: () => stalled }))
+        })
+      vi.stubGlobal('fetch', transport)
+      mockSettle.mockResolvedValueOnce(JSON.stringify({ success: true }))
+      try {
+        const write = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', { variables: {} })
+        await vi.advanceTimersByTimeAsync(4_999)
+        expect(transport).toHaveBeenCalledTimes(2)
+        expect(mockSettle).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(251)
+        expect(transport).toHaveBeenCalledTimes(3)
+        await expect(write).resolves.toBeUndefined()
+        const [url, original] = transport.mock.calls[0]!
+        for (const [path, receipt] of transport.mock.calls.slice(1)) {
+          expect(path).toBe(`${url}/receipt`)
+          expect(receipt?.body).toBe(original?.body)
+          expect(Object.fromEntries(new Headers(receipt?.headers))).toEqual(
+            Object.fromEntries(new Headers(original?.headers))
+          )
+        }
+        expect(transport.mock.calls[1]![1]?.signal?.aborted).toBe(true)
+        expect(transport.mock.calls[2]![1]?.signal?.aborted).toBe(false)
+      } finally {
+        timeout.mockRestore()
+      }
+    }
+  )
+
   it('returns an unauthenticated write’s 401 without querying its receipt', async () => {
     vi.useFakeTimers()
     const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')

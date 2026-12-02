@@ -36,6 +36,7 @@ import type { WidgetConfigMutationPatch } from '@/widgets/widget-mutations'
 
 const logger = createLogger('YjsSnapshotBridge')
 const DRAIN_ATTEMPTS = 3
+const SOCKET_SERVER_READ_TIMEOUT_MS = 5_000
 const SOCKET_SERVER_RETRY_BACKOFF_BASE_MS = 250
 const TRANSIENT_CONFLICT_ATTEMPTS = 3
 const SAVED_ENTITY_RESPONSE_DEADLINE_MS = 40_000
@@ -93,8 +94,7 @@ async function fetchFromSocketServer<T = Response>(
 ): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('x-internal-secret', getInternalSecret())
-  const commitDeadline =
-    timeoutMs === undefined ? null : Number(headers.get(INTERNAL_YJS_DEADLINE_HEADER)) || null
+  const commitDeadline = mutation && timeoutMs !== undefined ? mutation.deadlineAt : null
   const responseDeadline = commitDeadline ? commitDeadline + REPLAY_RESERVE_MS : null
 
   for (let attempt = 1; ; attempt++) {
@@ -205,7 +205,7 @@ async function postJsonToSocketServer<T = unknown>(
     const receipt = await fetchFromSocketServer(
       url,
       request,
-      undefined,
+      SOCKET_SERVER_READ_TIMEOUT_MS,
       'until-confirmed',
       async (response) => {
         const confirmation = await response.json()
@@ -249,7 +249,7 @@ export async function getYjsSnapshot(
   return fetchFromSocketServer(
     url,
     { method: 'GET' },
-    5000,
+    SOCKET_SERVER_READ_TIMEOUT_MS,
     3,
     (response) => response.json() as Promise<YjsSnapshotResponse>
   )
