@@ -121,7 +121,13 @@ export function setupFileApiMocks({
     generatePresignedDownloadUrl: vi.fn().mockResolvedValue(url),
     generatePresignedUploadUrl: vi.fn(async ({ fileName, context, userId, contentType }) => ({
       url: storageProvider === 'vercel' ? '' : url,
-      key: context === 'profile-pictures' ? (await import('@/lib/uploads/contexts/profile-pictures')).buildProfilePictureKey(userId, contentType) : `${context === 'chat' ? 'chat/' : ''}test-${fileName}`,
+      key:
+        context === 'profile-pictures'
+          ? (await import('@/lib/uploads/contexts/profile-pictures')).buildProfilePictureKey(
+              userId,
+              contentType
+            )
+          : `${context === 'chat' ? 'chat/' : ''}test-${fileName}`,
       uploadHeaders: {},
     })),
   }

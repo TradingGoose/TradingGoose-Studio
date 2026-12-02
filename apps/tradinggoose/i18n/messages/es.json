@@ -2325,6 +2325,7 @@
         "profilePicture": "Foto de perfil",
         "uploadingImage": "Subiendo imagen…",
         "profilePictureAlt": "Foto de perfil",
+        "removePicture": "Eliminar foto de perfil",
         "dropImage": "Arrastre una imagen o haga clic para subir",
         "imageHint": "PNG o JPG, máximo 5 MB",
         "displayName": "Nombre visible",

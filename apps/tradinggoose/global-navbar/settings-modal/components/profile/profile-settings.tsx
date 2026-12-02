@@ -1,12 +1,13 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { useParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import type { UserProfile } from '@/lib/auth/profile'
 import { useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { AppSession } from '@/lib/session/session-context'
-import { Link } from '@/i18n/navigation'
+import { Link, useRouter } from '@/i18n/navigation'
 import { useProfilePictureUpload } from '../hooks/use-profile-picture-upload'
 import { DEFAULT_AVATAR_SRC, ProfileImageUpload } from '../shared/profile-image-upload'
 import { ProfileNameField } from '../shared/profile-name-field'
@@ -21,6 +22,12 @@ export function ProfileSettings() {
 
 function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['user']> }) {
   const t = useTranslations('workspace.settingsModal.profile')
+  const { username: pageUsername } = useParams<{ username?: string }>()
+  const router = useRouter()
+  const refreshPublicProfile =
+    user.username && pageUsername?.toLowerCase() === user.username.toLowerCase()
+      ? router.refresh
+      : undefined
   const userId = user.id
   const [displayName, setDisplayName] = useState(user.name ?? '')
   const [userImage, setUserImage] = useState(user.image ?? null)
@@ -60,6 +67,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
           new CustomEvent('user-avatar-updated', { detail: { url: imageUrl, version } })
         )
       }
+      refreshPublicProfile?.()
     } catch (error) {
       logger.error('Failed to update profile picture', error)
       const errorMessage =
@@ -70,19 +78,19 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
   }
 
   const upload = useProfilePictureUpload({
-      messages: {
-        fileTooLarge: (fileName) => t('status.profilePictureFileTooLarge', { name: fileName }),
-        unsupportedFormat: (fileName) =>
-          t('status.profilePictureUnsupportedFormat', { name: fileName }),
-        uploadFailed: t('status.unableToUpdateProfilePicture'),
-      },
-      currentImage: userImage,
-      onUpload: async (url, authorization) => {
-        await upload.persist(() => updateUserImage(url, authorization))
-        setProfilePictureError(null)
-      },
-      onError: setProfilePictureError,
-    })
+    messages: {
+      fileTooLarge: (fileName) => t('status.profilePictureFileTooLarge', { name: fileName }),
+      unsupportedFormat: (fileName) =>
+        t('status.profilePictureUnsupportedFormat', { name: fileName }),
+      uploadFailed: t('status.unableToUpdateProfilePicture'),
+    },
+    currentImage: userImage,
+    onUpload: async (url, authorization) => {
+      await upload.persist(() => updateUserImage(url, authorization))
+      setProfilePictureError(null)
+    },
+    onError: setProfilePictureError,
+  })
 
   useEffect(() => {
     let active = true
@@ -133,24 +141,22 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
           new CustomEvent('user-name-updated', { detail: { name: nextDisplayName } })
         )
       }
+      refreshPublicProfile?.()
     } catch (error) {
       logger.error('Error updating display name:', error)
       return t('status.unableToUpdateName')
     }
   }
 
-  const image = upload.previewUrl || userImage || DEFAULT_AVATAR_SRC
+  const image = upload.previewUrl || DEFAULT_AVATAR_SRC
   const avatarSrc =
     avatarVersion && image.startsWith('/api/')
       ? `${image}${image.includes('?') ? '&' : '?'}v=${avatarVersion}`
       : image
 
   return (
-    <fieldset
-      disabled={!details && !loadFailed}
-      className='min-w-0 bg-background p-6 [container-type:inline-size]'
-    >
-      <div className='grid gap-6 [@container(min-width:40rem)]:grid-cols-[240px_minmax(0,1fr)]'>
+    <fieldset disabled={!details && !loadFailed} className='min-w-0 bg-background p-6'>
+      <div className='flex flex-wrap gap-6'>
         <ProfileImageUpload
           label={t('profilePicture')}
           uploadingLabel={t('uploadingImage')}
@@ -158,8 +164,9 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
           alt={displayName || t('profilePictureAlt')}
           upload={upload}
           error={profilePictureError}
+          canRemove={!!userImage}
         />
-        <div className='min-w-0 space-y-5'>
+        <div className='min-w-0 grow basis-96 space-y-5'>
           <p className='text-muted-foreground text-sm'>
             {t('publicNote')}{' '}
             {user.username && (
@@ -169,7 +176,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
             )}
           </p>
           <ProfileNameField id='displayName' value={displayName} onSave={saveDisplayName} />
-          {details && <ProfileDetailsForm initial={details} />}
+          {details && <ProfileDetailsForm initial={details} onSaved={refreshPublicProfile} />}
           {loadFailed && (
             <p role='alert' className='text-destructive text-sm'>
               {t('loadError')}

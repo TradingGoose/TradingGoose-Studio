@@ -14,7 +14,7 @@ interface ProfilePictureUploadMessages {
 
 interface UseProfilePictureUploadProps {
   messages: ProfilePictureUploadMessages
-  onUpload: (url: string, authorization: string) => void | Promise<void>
+  onUpload: (url: string | null, authorization?: string) => void | Promise<void>
   onError?: (error: string) => void
   currentImage?: string | null
 }
@@ -27,11 +27,10 @@ export function useProfilePictureUpload({
   onError,
   currentImage,
 }: UseProfilePictureUploadProps) {
-  const previewRef = useRef<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const receiptRef = useRef<UploadReceipt | null>(null)
   const mounted = useRef(true)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(currentImage || null)
+  const [localPreview, setLocalPreview] = useState<string | null>(null)
   const [isUploading, setIsUploading] = useState(false)
 
   const release = useCallback(async (receipt: UploadReceipt | null) => {
@@ -61,12 +60,10 @@ export function useProfilePictureUpload({
   )
 
   useEffect(() => {
-    if (previewRef.current && previewRef.current !== currentImage) {
-      URL.revokeObjectURL(previewRef.current)
-      previewRef.current = null
+    return () => {
+      if (localPreview) URL.revokeObjectURL(localPreview)
     }
-    setPreviewUrl(currentImage || null)
-  }, [currentImage])
+  }, [localPreview])
 
   const uploadFileToServer = useCallback(
     async (file: File): Promise<{ url: string; authorization: string }> => {
@@ -137,24 +134,21 @@ export function useProfilePictureUpload({
   )
 
   const handleFile = useCallback(
-    async (file: File | undefined) => {
-      if (!file) return
-      if (file.size > MAX_PROFILE_PICTURE_SIZE) return onError?.(messages.fileTooLarge(file.name))
-      if (!ACCEPTED_IMAGE_TYPES.includes(file.type))
+    async (file: File | null | undefined) => {
+      if (file === undefined || isUploading) return
+      if (file && file.size > MAX_PROFILE_PICTURE_SIZE)
+        return onError?.(messages.fileTooLarge(file.name))
+      if (file && !ACCEPTED_IMAGE_TYPES.includes(file.type))
         return onError?.(messages.unsupportedFormat(file.name))
-
-      const newPreviewUrl = URL.createObjectURL(file)
-
-      if (previewRef.current) {
-        URL.revokeObjectURL(previewRef.current)
-      }
-
-      setPreviewUrl(newPreviewUrl)
-      previewRef.current = newPreviewUrl
 
       setIsUploading(true)
       let receipt: UploadReceipt | null = null
       try {
+        if (file === null) {
+          await onUpload(null)
+          return
+        }
+        setLocalPreview(URL.createObjectURL(file))
         const uploaded = await uploadFileToServer(file)
         receipt = { authorization: uploaded.authorization, submitted: false }
         void release(receiptRef.current)
@@ -165,28 +159,20 @@ export function useProfilePictureUpload({
           return
         }
 
-        URL.revokeObjectURL(newPreviewUrl)
-        previewRef.current = null
-        setPreviewUrl(uploaded.url)
-
         await onUpload(uploaded.url, uploaded.authorization)
       } catch (error) {
         if (receipt) {
           if (receiptRef.current === receipt) receiptRef.current = null
           void release(receipt)
         }
-        const errorMessage = error instanceof Error ? error.message : messages.uploadFailed
-        onError?.(errorMessage)
-
-        URL.revokeObjectURL(newPreviewUrl)
-        previewRef.current = null
-        setPreviewUrl(currentImage || null)
+        onError?.(error instanceof Error ? error.message : messages.uploadFailed)
       } finally {
+        setLocalPreview(null)
         setIsUploading(false)
         if (fileInputRef.current) fileInputRef.current.value = ''
       }
     },
-    [onUpload, onError, uploadFileToServer, messages, currentImage, release]
+    [onUpload, onError, uploadFileToServer, messages, release, isUploading]
   )
 
   useEffect(() => {
@@ -195,14 +181,11 @@ export function useProfilePictureUpload({
       mounted.current = false
       void release(receiptRef.current)
       receiptRef.current = null
-      if (previewRef.current) {
-        URL.revokeObjectURL(previewRef.current)
-      }
     }
   }, [release])
 
   return {
-    previewUrl,
+    previewUrl: localPreview || currentImage || null,
     fileInputRef,
     handleFile,
     isUploading,

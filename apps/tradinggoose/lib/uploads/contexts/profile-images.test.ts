@@ -168,9 +168,7 @@ it.each(['account', 'team'])(
     expect((await save(image, oversized)).status).toBe(403)
     expect((await save(repeated.replace('azure', 's3'), receipt)).status).toBe(403)
     expect((await save(repeated.replace('.png//', '.png%2F'), receipt)).status).toBe(403)
-    expect((await save(repeated.replace('general', 'workspace'), receipt)).status).toBe(
-      403
-    )
+    expect((await save(repeated.replace('general', 'workspace'), receipt)).status).toBe(403)
     expect(f.size).not.toHaveBeenCalled()
     f.size.mockResolvedValueOnce(MAX_PROFILE_PICTURE_SIZE + 1)
     expect((await save(image, receipt)).status).toBe(409)
@@ -231,7 +229,9 @@ it.each(
     f.rows.push([], [{ image: `http://localhost:3000${alias}&v=2` }])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).not.toHaveBeenCalled()
-    f.rows.push([{ image: `https://example.com${profileImagePath('profile-pictures/u/draft.png')}` }])
+    f.rows.push([
+      { image: `https://example.com${profileImagePath('profile-pictures/u/draft.png')}` },
+    ])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).toHaveBeenCalledExactlyOnceWith({
       key: 'profile-pictures/u/draft.png',
@@ -362,9 +362,14 @@ it.each(['save', 'cleanup'])('keeps team logo binding consistent when %s wins', 
   await vi.waitFor(() => expect(f.advisory).toHaveBeenCalledTimes(1))
   const loser = saveFirst ? cleaning() : saving()
   expect([(await winner).status, (await loser).status]).toEqual(saveFirst ? [200, 204] : [204, 409])
-  expect(f.advisory.mock.calls).toEqual([['profile-pictures/u/new.png'], ['profile-pictures/u/new.png']])
+  expect(f.advisory.mock.calls).toEqual([
+    ['profile-pictures/u/new.png'],
+    ['profile-pictures/u/new.png'],
+  ])
   expect(f.remove).toHaveBeenCalledTimes(saveFirst ? 0 : 1)
-  expect(tables.organization[0].logo).toBe(saveFirst ? image : profileImagePath('profile-pictures/u/old.png'))
+  expect(tables.organization[0].logo).toBe(
+    saveFirst ? image : profileImagePath('profile-pictures/u/old.png')
+  )
 })
 
 it.each(

@@ -16,23 +16,25 @@ const read = vi.fn((location: string, _maxBytes?: number) => {
   return buffer
 })
 
-vi.mock('@/lib/env', () => ({ env: process.env }))
+vi.mock('@/lib/env', () => ({ env: process.env, getEnv: (name: string) => process.env[name] }))
 vi.mock('@/lib/auth', () => ({ getSession: () => (signedIn() ? { user: owner } : null) }))
 vi.mock('@/lib/auth/hybrid', () => ({
   checkHybridAuth: () => ({ success: signedIn(), userId: owner.id }),
 }))
-vi.mock('@tradinggoose/db', () => ({
-  db: {
+vi.mock('@tradinggoose/db', () => {
+  const queries = {
+    execute: vi.fn(),
     select: () => ({ from: () => ({ where: selectWhere }) }),
     update: () => ({
-      set: ({ image }: { image: string }) => ({
+      set: ({ image }: { image: string | null }) => ({
         where: () => ({
           returning: () => [Object.assign(owner, { image })],
         }),
       }),
     }),
-  },
-}))
+  }
+  return { db: { ...queries, transaction: (run: (tx: typeof queries) => unknown) => run(queries) } }
+})
 vi.mock('@/lib/uploads', async () => import('@/lib/uploads/core/setup'))
 vi.mock('@/lib/workflows/utils', () => ({}))
 vi.mock('@/lib/uploads/contexts/workspace', () => ({
@@ -44,6 +46,8 @@ vi.mock('@/lib/uploads/core/setup.server', () => ({
 vi.mock('fs/promises', async (original) => ({
   ...(await original<typeof import('fs/promises')>()),
   mkdir: vi.fn(),
+  stat: (path: string) => ({ size: objects.get(path)?.length, isFile: () => objects.has(path) }),
+  unlink: (path: string) => objects.delete(path),
   writeFile: (path: string, bytes: Buffer) => objects.set(path, bytes),
   readFile: (path: string) => read(path),
   open: async (path: string) => ({
@@ -66,16 +70,29 @@ vi.mock('fs', async (original) => ({
   existsSync: (path: string) => objects.has(path),
 }))
 vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
-  getS3Client: () => ({}),
+  getS3Client: () => ({
+    send: ({ input }: { input: { Bucket: string; Key: string } }) => ({
+      ContentLength: objects.get(`${input.Bucket}/${input.Key}`)?.length,
+    }),
+  }),
   sanitizeFilenameForMetadata: (name: string) => name,
   downloadFromS3: (key: string, config: { bucket: string }, maxBytes?: number) =>
     read(`${config.bucket}/${key}`, maxBytes),
+  deleteFromS3: (key: string, config: { bucket: string }) =>
+    objects.delete(`${config.bucket}/${key}`),
 }))
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
   getSignedUrl: (_client: unknown, { input }: { input: { Bucket: string; Key: string } }) =>
     `https://s3.example/${input.Bucket}/${input.Key}`,
 }))
 vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
+  getAzureServiceClient: () => ({
+    getContainerClient: (container: string) => ({
+      getBlockBlobClient: (key: string) => ({
+        getProperties: () => ({ contentLength: objects.get(`${container}/${key}`)?.length }),
+      }),
+    }),
+  }),
   uploadToAzure: (
     bytes: Buffer,
     key: string,
@@ -91,10 +108,19 @@ vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
   downloadFromAzure: (key: string, config: { containerName: string }, maxBytes?: number) =>
     read(`${config.containerName}/${key}`, maxBytes),
   getPresignedUrlWithConfig: signAzureDownload,
+  deleteFromAzure: (key: string, config: { containerName: string }) =>
+    objects.delete(`${config.containerName}/${key}`),
+}))
+vi.mock('@vercel/blob', () => ({
+  head: (key: string, { token }: { token: string }) => ({
+    size: objects.get(`${token}/${key}`)?.length,
+  }),
 }))
 vi.mock('@/lib/uploads/providers/vercel/vercel-client', () => ({
   downloadFromVercel: (key: string, config: { token: string }, maxBytes?: number) =>
     read(`${config.token}/${key}`, maxBytes),
+  deleteFromVercel: (key: string, config: { token: string }) =>
+    objects.delete(`${config.token}/${key}`),
 }))
 
 const origin = 'http://localhost'
@@ -107,9 +133,14 @@ beforeEach(() => {
   vi.resetModules()
   vi.clearAllMocks()
   objects.clear()
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', origin)
   owner.image = null
   signedIn.mockReturnValue(true)
-  selectWhere.mockReturnValue({ limit: () => [owner] })
+  selectWhere.mockImplementation(() =>
+    Object.assign([owner], {
+      limit: () => Object.assign([owner], { for: () => [owner] }),
+    })
+  )
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -156,6 +187,7 @@ describe.each([
       expect(pre.status).toBe(200)
       const signed = await pre.json()
       let { key, path } = signed.fileInfo
+      let receipt = signed.clientUploadAuthorization
       let location: string
       if (provider === 's3') {
         expect(signed.directUploadSupported).toBe(true)
@@ -164,10 +196,8 @@ describe.each([
         objects.set(location, contents)
       } else if (provider === 'vercel') {
         expect(signed.requiresClientUpload).toBe(true)
-        const { verifyVercelUploadToken } = await import(
-          '@/lib/uploads/providers/vercel/upload-token'
-        )
-        const claims = await verifyVercelUploadToken(signed.clientUploadAuthorization)
+        const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
+        const claims = await verifyUploadToken(receipt)
         expect(claims).toMatchObject({
           context: 'profile-pictures',
           pathname: key,
@@ -188,6 +218,7 @@ describe.each([
         const file = await multipart.json()
         key = file.key
         path = file.path
+        receipt = file.clientUploadAuthorization
         location = provider === 'azure' ? `general/${key}` : join(process.cwd(), 'uploads', key)
         if (provider === 'azure') {
           expect(new URL(path, origin).searchParams.get('version')).toBe('1')
@@ -202,10 +233,22 @@ describe.each([
       expect(key.endsWith(`.${format}`)).toBe(true)
       expect(new URL(path, origin).searchParams.get('context')).toBe('general')
       expect([...objects.keys()]).toEqual([location])
-      const saved = await PATCH(
+      const previousKey = 'profile-pictures/owner-1/previous.png'
+      const previousLocation = location.replace(key, previousKey)
+      owner.image = path
+        .replace(encodeURIComponent(key), encodeURIComponent(previousKey))
+        .replace(key, previousKey)
+      objects.set(previousLocation, Buffer.from('previous photo'))
+      const update = () =>
         request('/api/users/me/profile', 'PATCH', JSON.stringify({ image: path }))
-      )
+      expect((await PATCH(update())).status).toBe(403)
+      expect(objects.has(previousLocation)).toBe(true)
+      const patch = update()
+      patch.headers.set('x-profile-upload', receipt)
+      const saved = await PATCH(patch)
+      expect(saved.status).toBe(200)
       expect((await saved.json()).user.image).toBe(path)
+      expect(objects.has(previousLocation)).toBe(false)
       const parts = new URL(path, origin).pathname
         .replace('/api/files/serve/', '')
         .split('/')
@@ -218,7 +261,7 @@ describe.each([
       signedIn.mockReturnValue(false)
       expect((await serveOwner()).status).toBe(401)
       const publicImage = await avatar(request('/api/users/jane.doe/avatar', 'GET'), { params })
-      expect(new PgDialect().sqlToQuery(selectWhere.mock.calls[0][0])).toMatchObject({
+      expect(new PgDialect().sqlToQuery(selectWhere.mock.lastCall![0])).toMatchObject({
         sql: '"user"."username" = $1',
         params: ['jane.doe'],
       })

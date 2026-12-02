@@ -10,7 +10,11 @@ vi.mock('@/lib/uploads/core/setup', () => ({
 }))
 beforeEach(() => vi.clearAllMocks())
 it('downloads the native get() stream', async () => {
-  f.get.mockResolvedValueOnce({ statusCode: 200, stream: new Response('hello from blob').body, blob: { size: 15 } })
+  f.get.mockResolvedValueOnce({
+    statusCode: 200,
+    stream: new Response('hello from blob').body,
+    blob: { size: 15 },
+  })
   expect((await downloadFromVercel('file.txt', config)).toString()).toBe('hello from blob')
   expect(f.get).toHaveBeenCalledWith('file.txt', config)
 })
@@ -30,9 +34,7 @@ it('stops reading when streamed bytes exceed the reported size and the limit', a
     stream: new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
     blob: { size: 2 },
   })
-  await expect(
-    downloadFromVercel('photo.webp', config, 5)
-  ).rejects.toThrow('maximum size')
+  await expect(downloadFromVercel('photo.webp', config, 5)).rejects.toThrow('maximum size')
   expect(pull).toHaveBeenCalledTimes(2)
   expect(cancel).toHaveBeenCalledOnce()
 })

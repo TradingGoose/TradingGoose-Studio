@@ -92,7 +92,7 @@ describe('storage-service', () => {
         expect(url.searchParams.get('sp')).toBe('w')
         expect(url.searchParams.get('sr')).toBe('b')
         expect(url.searchParams.get('sig')).toBeTruthy()
-        expect(data.uploadHeaders['x-ms-blob-type']).toBe('BlockBlob')
+        expect(direct.uploadHeaders['x-ms-blob-type']).toBe('BlockBlob')
         expect(upload).not.toHaveBeenCalled()
       }
     }

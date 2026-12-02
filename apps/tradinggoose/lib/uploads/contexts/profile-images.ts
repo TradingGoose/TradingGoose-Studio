@@ -6,7 +6,10 @@ import { APIError } from 'better-auth/api'
 import type { OrganizationOptions } from 'better-auth/plugins/organization'
 import { eq, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getUploadStorageContext, profilePictureOwner } from '@/lib/uploads/contexts/profile-pictures'
+import {
+  getUploadStorageContext,
+  profilePictureOwner,
+} from '@/lib/uploads/contexts/profile-pictures'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { getServePathPrefix } from '@/lib/uploads/core/storage-client'
 import { deleteFile, getProfileImageSize } from '@/lib/uploads/core/storage-service'

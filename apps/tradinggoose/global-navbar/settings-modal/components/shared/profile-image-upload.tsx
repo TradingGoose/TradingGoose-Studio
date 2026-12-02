@@ -2,6 +2,7 @@ import { type DragEvent, useState } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import type { useProfilePictureUpload } from '../hooks/use-profile-picture-upload'
@@ -14,7 +15,7 @@ export function ProfileImageUpload({
   src,
   alt,
   upload,
-  disabled = false,
+  canRemove,
   error,
 }: {
   label: string
@@ -22,12 +23,12 @@ export function ProfileImageUpload({
   src: string | null
   alt: string
   upload: ReturnType<typeof useProfilePictureUpload>
-  disabled?: boolean
+  canRemove: boolean
   error?: string | null
 }) {
   const copy = useTranslations('workspace.settingsModal.profile')
   const [isDragActive, setIsDragActive] = useState(false)
-  const busy = disabled || upload.isUploading
+  const busy = upload.isUploading
   const handleDrop = (event: DragEvent<HTMLButtonElement>) => {
     event.preventDefault()
     event.stopPropagation()
@@ -38,7 +39,7 @@ export function ProfileImageUpload({
   }
 
   return (
-    <Card className='border-none shadow-none'>
+    <Card className='min-w-0 grow basis-56 border-none shadow-none'>
       <CardHeader className='pb-4'>
         <CardTitle className='font-semibold text-base'>{label}</CardTitle>
       </CardHeader>
@@ -92,6 +93,17 @@ export function ProfileImageUpload({
             <span className='block text-muted-foreground text-xs'>{copy('imageHint')}</span>
           </span>
         </button>
+        {canRemove && (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            disabled={busy}
+            onClick={() => void upload.handleFile(null)}
+          >
+            {copy('removePicture')}
+          </Button>
+        )}
         {error && (
           <div
             role='alert'

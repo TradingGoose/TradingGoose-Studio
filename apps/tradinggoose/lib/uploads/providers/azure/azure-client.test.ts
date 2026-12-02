@@ -65,7 +65,10 @@ it.each([
 it('downloads the selected object', async () => {
   const { downloadFromAzure } = await import('./azure-client')
   const file = Buffer.from('downloaded content')
-  f.download.mockResolvedValueOnce({ readableStreamBody: Readable.from([file]), contentLength: file.length })
+  f.download.mockResolvedValueOnce({
+    readableStreamBody: Readable.from([file]),
+    contentLength: file.length,
+  })
   expect(await downloadFromAzure('file-key', undefined, file.length)).toEqual(file)
   expect(f.blob).toHaveBeenCalledWith('file-key')
   expect(f.download).toHaveBeenCalledOnce()
