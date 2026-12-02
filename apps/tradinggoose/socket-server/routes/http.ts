@@ -513,7 +513,7 @@ async function confirmSavedMutation(
     const body = await readJsonBody(req)
     const mutation = requireRealtimeMutation(req, actor, body, writePath)
     // The singleton's queue covers saves of dirty editor state and dashboard session cleanup.
-    const receipt = await queueDocumentMutation(sessionId, {}, async () => {
+    const receipt = await queueDocumentMutation(sessionId, { editsDocument: false }, async () => {
       let refusal: string | undefined
       try {
         const entity = kind === 'entity' ? parseApplyEntityStateRequest(body) : undefined

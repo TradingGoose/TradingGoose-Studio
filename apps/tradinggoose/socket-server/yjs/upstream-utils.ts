@@ -98,6 +98,7 @@ class WSSharedDoc extends Y.Doc {
   isPersisting = false
   pendingPersistRequests = 0
   persistenceQueue: Promise<void> = Promise.resolve()
+  pendingOperations = 0
   pendingMutations = 0
   mutationQueue: Promise<void> = Promise.resolve()
   lastReconciliationAt = 0
@@ -187,7 +188,7 @@ function isDocumentIdle(doc: WSSharedDoc): boolean {
     (!doc.hasUnsavedChanges || !doc.onDocumentUpdate) &&
     !doc.isPersisting &&
     doc.pendingPersistRequests === 0 &&
-    doc.pendingMutations === 0 &&
+    doc.pendingOperations === 0 &&
     doc.persistTimer === null
   )
 }
@@ -212,7 +213,7 @@ function releaseDocument(candidate: Y.Doc): void {
   if (
     docs.get(doc.name) !== doc ||
     doc.conns.size > 0 ||
-    doc.pendingMutations > 0 ||
+    doc.pendingOperations > 0 ||
     doc.pendingPersistRequests > 0 ||
     doc.isPersisting
   ) {
@@ -458,7 +459,7 @@ function handleMessage(conn: WebSocket, doc: WSSharedDoc, message: Uint8Array): 
 
 export function queueDocumentMutation<T>(
   docId: string,
-  options: { gc?: boolean; workspaceId?: string | null },
+  options: { gc?: boolean; workspaceId?: string | null; editsDocument?: boolean },
   use: (doc: WSSharedDoc) => Promise<T> | T
 ): Promise<T> {
   assertLocalDocumentAdmission(docId)
@@ -467,7 +468,7 @@ export function queueDocumentMutation<T>(
     doc = new WSSharedDoc(docId, options.gc ?? true, options.workspaceId ?? null, false)
     docs.set(docId, doc)
   }
-  return runDocumentMutation(doc, () => use(doc))
+  return runDocumentMutation(doc, () => use(doc), options.editsDocument)
 }
 
 export async function acquireDocument<T>(
@@ -572,16 +573,22 @@ export async function persistStagedDocuments<T>(
   }
 }
 
-export function runDocumentMutation<T>(doc: Y.Doc, mutation: () => Promise<T> | T): Promise<T> {
+export function runDocumentMutation<T>(
+  doc: Y.Doc,
+  mutation: () => Promise<T> | T,
+  editsDocument = true
+): Promise<T> {
   if (!(doc instanceof WSSharedDoc)) return Promise.resolve().then(mutation)
   if (docs.get(doc.name) !== doc || doc.isDraining) {
     return Promise.reject(new YjsDocumentDrainingError())
   }
 
-  doc.pendingMutations += 1
+  doc.pendingOperations += 1
+  if (editsDocument) doc.pendingMutations += 1
   const result = doc.mutationQueue.then(mutation)
   const settled = result.finally(() => {
-    doc.pendingMutations -= 1
+    doc.pendingOperations -= 1
+    if (editsDocument) doc.pendingMutations -= 1
     releaseDocument(doc)
   })
   doc.mutationQueue = settled.then(

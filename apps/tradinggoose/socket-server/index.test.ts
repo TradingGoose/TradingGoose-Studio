@@ -15,10 +15,12 @@ import {
   buildSavedEntityDescriptor,
 } from '@/lib/copilot/review-sessions/identity'
 import { createLogger } from '@/lib/logs/console/logger'
+import { resolveWatchlistDocumentItemIds } from '@/lib/watchlists/validation'
 import {
   getEntityFields,
   getEntityListMembers,
   replaceEntityListSessionMembers,
+  seedEntitySession,
 } from '@/lib/yjs/entity-session'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { extractPersistedStateFromDoc, setWorkflowState } from '@/lib/yjs/workflow-session'
@@ -227,7 +229,7 @@ function createSyncUpdateMessage(update: Uint8Array): Uint8Array {
   return encoding.toUint8Array(encoder)
 }
 
-function connectTestDocument(docId: string) {
+function connectTestDocument(docId: string, entityKind: 'skill' | 'watchlist' = 'skill') {
   const conn = new EventEmitter() as any
   conn.readyState = 1
   conn.send = vi.fn((_message, _options, callback) => callback?.())
@@ -236,7 +238,7 @@ function connectTestDocument(docId: string) {
   const listMatch = /^list:([^:]+):(.+)$/.exec(docId)
   const descriptor = listMatch
     ? buildEntityListDescriptor(listMatch[1] as any, listMatch[2])
-    : buildSavedEntityDescriptor('skill', docId, 'workspace-1')
+    : buildSavedEntityDescriptor(entityKind, docId, 'workspace-1')
   return acquireDocument(
     docId,
     { workspaceId: descriptor.workspaceId, initialize: () => undefined },
@@ -266,6 +268,7 @@ describe('Socket Server Index Integration', () => {
     cleanupAllDocuments()
     savedWorkflowStates.length = 0
     savedEntityStates.length = 0
+    mockSettleRealtimeMutation.mockImplementation(async (_mutation, failure) => failure)
     mockSaveWorkflowYjsDocToDb.mockImplementation(async (_workflowId, doc) => {
       savedWorkflowStates.push(extractPersistedStateFromDoc(doc))
     })
@@ -367,9 +370,6 @@ describe('Socket Server Index Integration', () => {
         const held = new Promise<void>((resolve) => (release = resolve))
         const entered = vi.fn()
         let receipt: string | undefined
-        mockSettleRealtimeMutation.mockImplementation(
-          async (_mutation, failure) => receipt ?? failure
-        )
         if (outcome === 'success') {
           mockSaveWorkflowYjsDocToDb.mockImplementationOnce(async () => {
             receipt = JSON.stringify({ success: true })
@@ -385,6 +385,10 @@ describe('Socket Server Index Integration', () => {
             return refusal
           })
         }
+        mockSettleRealtimeMutation.mockImplementationOnce(async (_mutation, failure) => {
+          expect(peekDocument('workflow-confirmation')).not.toBeNull()
+          return receipt ?? failure
+        })
         const request = sendHttpRequestWithOptions(
           PORT,
           '/internal/yjs/workflows/workflow-confirmation/apply-state',
@@ -554,6 +558,59 @@ describe('Socket Server Index Integration', () => {
 
       conn.emit('close')
       await new Promise((resolve) => setImmediate(resolve))
+    })
+
+    it('publishes saved watchlist item IDs when a receipt queues during the save', async () => {
+      const id = 'watchlist-receipt'
+      const path = `/internal/yjs/entities/${id}/apply-state`
+      const { doc } = await connectTestDocument(id, 'watchlist')
+      const request = (fields: Record<string, unknown>) => ({
+        method: 'POST',
+        headers: { ...INTERNAL_MUTATION_HEADERS, 'x-yjs-request-id': crypto.randomUUID() },
+        body: JSON.stringify({ entityKind: 'watchlist', workspaceId: 'workspace-1', fields }),
+      })
+      const draftId = crypto.randomUUID()
+      const initial = request({
+        settings: { showLogo: true, showTicker: true, showDescription: false },
+        items: [{ type: 'section', id: draftId, label: 'Tech', parentId: null }],
+      })
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      let savedIds = new Set<string>()
+      let receipt: string
+      mockSaveSavedEntityYjsDocToDb.mockImplementation(
+        async (_kind, _id, _workspace, staged, options) => {
+          await held
+          const fields = getEntityFields(staged, 'watchlist')
+          const items = resolveWatchlistDocumentItemIds(fields.items, savedIds)
+          savedIds = new Set(items.map((item) => item.id))
+          const saved = { ...fields, items }
+          seedEntitySession(staged, { entityKind: 'watchlist', payload: saved })
+          receipt = options.mutation.serializeResult(saved)
+          return saved
+        }
+      )
+      mockSettleRealtimeMutation.mockImplementationOnce(() => receipt)
+
+      const writing = sendHttpRequestWithOptions(PORT, path, initial)
+      await vi.waitFor(() => expect(mockSaveSavedEntityYjsDocToDb).toHaveBeenCalledOnce())
+      httpServer.once('request', (req: import('http').IncomingMessage) =>
+        req.once('end', () => setImmediate(release))
+      )
+      const confirmation = await sendHttpRequestWithOptions(PORT, `${path}/receipt`, initial)
+      const applied = await writing
+      expect(applied.statusCode).toBe(200)
+      expect(confirmation.statusCode).toBe(200)
+      const saved = JSON.parse(applied.body).fields
+      expect(saved.items[0].id).not.toBe(draftId)
+      expect(JSON.parse(JSON.parse(confirmation.body).receipt)).toEqual(saved)
+      const live = getEntityFields(doc, 'watchlist')
+      const next = await sendHttpRequestWithOptions(PORT, path, request(live))
+      expect(next.statusCode).toBe(200)
+      expect({ live, resaved: JSON.parse(next.body).fields }).toEqual({
+        live: saved,
+        resaved: saved,
+      })
     })
 
     it('releases an idle workflow document when materialization fails', async () => {

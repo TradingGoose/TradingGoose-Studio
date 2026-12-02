@@ -1944,7 +1944,9 @@ describe('Copilot background execution and native history', () => {
       })
       if (actual)
         settleMutation.mockImplementation((request, refusal) =>
-          queueDocumentMutation(entityId, {}, () => actual.settleRealtimeMutation(request, refusal))
+          queueDocumentMutation(entityId, { editsDocument: false }, () =>
+            actual.settleRealtimeMutation(request, refusal)
+          )
         )
       else if (delivery !== 'received')
         settleMutation
