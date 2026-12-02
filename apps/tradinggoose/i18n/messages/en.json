@@ -1888,7 +1888,8 @@
         "system": "System",
         "dark": "Dark"
       },
-      "defaultAvatarAlt": "Default avatar"
+      "defaultAvatarAlt": "Default avatar",
+      "profile": "Profile"
     },
     "settingsModal": {
       "titles": {
@@ -1897,7 +1898,8 @@
         "subscription": "Subscription",
         "team": "Team Management",
         "sso": "Single Sign-On",
-        "help": "Help & Support"
+        "help": "Help & Support",
+        "profile": "Profile"
       },
       "common": {
         "cancel": "Cancel"
@@ -1912,13 +1914,6 @@
           "taken": "That username is already taken.",
           "failed": "Unable to save username."
         },
-        "profilePicture": "Profile Picture",
-        "profilePictureAlt": "Profile picture",
-        "dropImage": "Drop an image or click to upload",
-        "imageHint": "PNG or JPG, max 5MB",
-        "profileDetails": "Profile Details",
-        "profileDetailsDescription": "Update your display name and manage access.",
-        "displayName": "Display name",
         "emailAddress": "Email address",
         "verifyCurrentEmail": "Verify {email} before changing your email address. After verification, return to Account and request a new link.",
         "verifyEmailButton": "Send verification code",
@@ -1927,9 +1922,6 @@
         "passwordResetDescription": "We’ll email you a password reset link.",
         "sendLink": "Send link",
         "sending": "Sending…",
-        "saveName": "Save display name",
-        "cancelEditingName": "Cancel editing display name",
-        "editName": "Edit display name",
         "telemetry": {
           "label": "Allow anonymous telemetry",
           "tooltipLabel": "Learn more about telemetry data collection",
@@ -1937,17 +1929,6 @@
           "body": "We use OpenTelemetry to collect anonymous usage data to improve TradingGoose. All data is collected in accordance with our privacy policy, and you can opt-out at any time. This setting applies to your account on all devices."
         },
         "status": {
-          "profileSaved": "Profile saved.",
-          "nameRequired": "Please enter a display name.",
-          "saveError": "Unable to save profile settings.",
-          "nameRequiredValidation": "Display name is required",
-          "profilePictureFileTooLarge": "File {name} is too large. Maximum size is 5MB.",
-          "profilePictureUnsupportedFormat": "File {name} is not a supported image format. Please use PNG or JPEG.",
-          "profilePictureUpdateError": "Failed to update profile picture",
-          "profilePictureRemoveError": "Failed to remove profile picture",
-          "unableToUpdateProfilePicture": "Unable to update profile picture.",
-          "failedUpdateName": "Failed to update display name",
-          "unableToUpdateName": "Unable to update display name. Please try again.",
           "noEmail": "No email address found for this account.",
           "verificationSendFailed": "We couldn’t send a verification code to this account. Return to Account and try again.",
           "emailResetSent": "Email change link sent to your current inbox.",
@@ -2327,6 +2308,40 @@
           "certificateRequired": "Certificate is required.",
           "providerLoadFailed": "Failed to load SSO providers",
           "providerLoadFailedGeneric": "Failed to load SSO provider configuration"
+        }
+      },
+      "profile": {
+        "publicNote": "Your picture, display name, About, and links are public.",
+        "viewProfile": "View public profile",
+        "about": "About",
+        "links": "Links",
+        "link": "Link {number}",
+        "removeLink": "Remove link {number}",
+        "addLink": "Add new link",
+        "invalidLink": "Enter a full URL starting with http:// or https://.",
+        "save": "Save",
+        "saving": "Saving…",
+        "loadError": "Unable to load profile details. Reopen Profile to try again.",
+        "profilePicture": "Profile Picture",
+        "profilePictureAlt": "Profile picture",
+        "dropImage": "Drop an image or click to upload",
+        "imageHint": "PNG or JPG, max 5MB",
+        "displayName": "Display name",
+        "saveName": "Save display name",
+        "cancelEditingName": "Cancel editing display name",
+        "editName": "Edit display name",
+        "status": {
+          "profileSaved": "Profile saved.",
+          "nameRequired": "Please enter a display name.",
+          "saveError": "Unable to save profile settings.",
+          "nameRequiredValidation": "Display name is required",
+          "profilePictureFileTooLarge": "File {name} is too large. Maximum size is 5MB.",
+          "profilePictureUnsupportedFormat": "File {name} is not a supported image format. Please use PNG or JPEG.",
+          "profilePictureUpdateError": "Failed to update profile picture",
+          "profilePictureRemoveError": "Failed to remove profile picture",
+          "unableToUpdateProfilePicture": "Unable to update profile picture.",
+          "failedUpdateName": "Failed to update display name",
+          "unableToUpdateName": "Unable to update display name. Please try again."
         }
       }
     },

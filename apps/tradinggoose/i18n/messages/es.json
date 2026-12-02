@@ -1888,7 +1888,8 @@
         "system": "Sistema",
         "dark": "Oscuro"
       },
-      "defaultAvatarAlt": "Avatar predeterminado"
+      "defaultAvatarAlt": "Avatar predeterminado",
+      "profile": "Perfil"
     },
     "settingsModal": {
       "titles": {
@@ -1897,7 +1898,8 @@
         "subscription": "Suscripción",
         "team": "Gestión de equipo",
         "sso": "Inicio de sesión único",
-        "help": "Ayuda y soporte"
+        "help": "Ayuda y soporte",
+        "profile": "Perfil"
       },
       "common": {
         "cancel": "Cancelar"
@@ -1912,13 +1914,6 @@
           "taken": "Este nombre de usuario ya está en uso.",
           "failed": "No se pudo guardar el nombre de usuario."
         },
-        "profilePicture": "Foto de perfil",
-        "profilePictureAlt": "Foto de perfil",
-        "dropImage": "Arrastre una imagen o haga clic para subir",
-        "imageHint": "PNG o JPG, máximo 5 MB",
-        "profileDetails": "Detalles del perfil",
-        "profileDetailsDescription": "Actualice su nombre visible y administre el acceso.",
-        "displayName": "Nombre visible",
         "emailAddress": "Dirección de correo electrónico",
         "verifyCurrentEmail": "Verifica {email} antes de cambiar tu correo. Después, vuelve a Cuenta y solicita un enlace nuevo.",
         "verifyEmailButton": "Enviar código de verificación",
@@ -1927,9 +1922,6 @@
         "passwordResetDescription": "Le enviaremos un enlace seguro por correo electrónico.",
         "sendLink": "Enviar enlace",
         "sending": "Enviando…",
-        "saveName": "Guardar nombre visible",
-        "cancelEditingName": "Cancelar la edición del nombre visible",
-        "editName": "Editar nombre visible",
         "telemetry": {
           "label": "Permitir telemetría anónima",
           "tooltipLabel": "Obtenga más información sobre la recopilación de datos de telemetría",
@@ -1937,17 +1929,6 @@
           "body": "Usamos OpenTelemetry para recopilar datos anónimos de uso y mejorar TradingGoose. Todos los datos se recopilan de acuerdo con nuestra política de privacidad, y puede optar por no participar en cualquier momento. Esta configuración se aplica a su cuenta en todos los dispositivos."
         },
         "status": {
-          "profileSaved": "Perfil guardado.",
-          "nameRequired": "Ingrese un nombre visible.",
-          "saveError": "No se pueden guardar los ajustes del perfil.",
-          "nameRequiredValidation": "El nombre visible es obligatorio",
-          "profilePictureFileTooLarge": "El archivo {name} es demasiado grande. El tamaño máximo es 5 MB.",
-          "profilePictureUnsupportedFormat": "El archivo {name} no es un formato de imagen compatible. Use PNG o JPEG.",
-          "profilePictureUpdateError": "Error al actualizar la foto de perfil",
-          "profilePictureRemoveError": "Error al eliminar la foto de perfil",
-          "unableToUpdateProfilePicture": "No se puede actualizar la foto de perfil.",
-          "failedUpdateName": "No se pudo actualizar el nombre visible",
-          "unableToUpdateName": "No se puede actualizar el nombre visible. Inténtelo de nuevo.",
           "noEmail": "No se encontró una dirección de correo electrónico para esta cuenta.",
           "verificationSendFailed": "No se pudo enviar el código de verificación a esta cuenta. Vuelve a Cuenta e inténtalo de nuevo.",
           "emailResetSent": "Enlace para cambiar el correo enviado a tu buzón actual.",
@@ -2327,6 +2308,40 @@
           "certificateRequired": "El certificado es obligatorio.",
           "providerLoadFailed": "Error al cargar proveedores SSO",
           "providerLoadFailedGeneric": "Error al cargar la configuración del proveedor SSO"
+        }
+      },
+      "profile": {
+        "publicNote": "Tu foto, tu nombre visible, tu presentación y tus enlaces son públicos.",
+        "viewProfile": "Ver perfil público",
+        "about": "Acerca de mí",
+        "links": "Enlaces",
+        "link": "Enlace {number}",
+        "removeLink": "Eliminar enlace {number}",
+        "addLink": "Añadir un enlace",
+        "invalidLink": "Introduce una URL completa que empiece por http:// o https://.",
+        "save": "Guardar",
+        "saving": "Guardando…",
+        "loadError": "No se pudieron cargar los detalles. Vuelve a abrir Perfil para intentarlo de nuevo.",
+        "profilePicture": "Foto de perfil",
+        "profilePictureAlt": "Foto de perfil",
+        "dropImage": "Arrastre una imagen o haga clic para subir",
+        "imageHint": "PNG o JPG, máximo 5 MB",
+        "displayName": "Nombre visible",
+        "saveName": "Guardar nombre visible",
+        "cancelEditingName": "Cancelar la edición del nombre visible",
+        "editName": "Editar nombre visible",
+        "status": {
+          "profileSaved": "Perfil guardado.",
+          "nameRequired": "Ingrese un nombre visible.",
+          "saveError": "No se pueden guardar los ajustes del perfil.",
+          "nameRequiredValidation": "El nombre visible es obligatorio",
+          "profilePictureFileTooLarge": "El archivo {name} es demasiado grande. El tamaño máximo es 5 MB.",
+          "profilePictureUnsupportedFormat": "El archivo {name} no es un formato de imagen compatible. Use PNG o JPEG.",
+          "profilePictureUpdateError": "Error al actualizar la foto de perfil",
+          "profilePictureRemoveError": "Error al eliminar la foto de perfil",
+          "unableToUpdateProfilePicture": "No se puede actualizar la foto de perfil.",
+          "failedUpdateName": "No se pudo actualizar el nombre visible",
+          "unableToUpdateName": "No se puede actualizar el nombre visible. Inténtelo de nuevo."
         }
       }
     },
