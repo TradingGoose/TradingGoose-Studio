@@ -651,7 +651,7 @@ export function createStorageProviderMocks(options: StorageProviderMockOptions =
     access: provider === 'vercel' ? 'private' : undefined,
   }))
 
-  const generatePresignedUploadUrlMock = vi.fn().mockImplementation((params: any) => {
+  const generatePresignedUploadUrlMock = vi.fn().mockImplementation(async (params: any) => {
     const { fileName, context } = params
     const timestamp = Date.now()
     const random = Math.random().toString(36).substring(2, 9)
@@ -659,6 +659,9 @@ export function createStorageProviderMocks(options: StorageProviderMockOptions =
     let key = ''
     if (context === 'knowledge-base') {
       key = `kb/${timestamp}-${random}-${fileName}`
+    } else if (context === 'profile-pictures') {
+      const { buildProfilePictureKey } = await import('@/lib/uploads/contexts/profile-pictures')
+      key = buildProfilePictureKey(params.userId, params.contentType)
     } else if (context === 'chat') {
       key = `chat/${timestamp}-${random}-${fileName}`
     } else if (context === 'copilot') {

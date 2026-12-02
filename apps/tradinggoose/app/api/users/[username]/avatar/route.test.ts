@@ -1,0 +1,227 @@
+import { join } from 'node:path'
+import { PgDialect } from 'drizzle-orm/pg-core'
+import { NextRequest } from 'next/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const owner = { id: 'owner-1', username: 'jane.doe', image: null as string | null }
+const signedIn = vi.fn()
+const selectWhere = vi.fn()
+const signAzureDownload = vi.fn(() => {
+  throw new Error('Account key is required')
+})
+const objects = new Map<string, Buffer>()
+const contents = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const read = vi.fn((location: string) => {
+  const buffer = objects.get(location)
+  if (!buffer) throw new Error(`Fixture missing at ${location}`)
+  return buffer
+})
+
+vi.mock('@/lib/env', () => ({ env: process.env }))
+vi.mock('@/lib/auth', () => ({ getSession: () => (signedIn() ? { user: owner } : null) }))
+vi.mock('@/lib/auth/hybrid', () => ({
+  checkHybridAuth: () => ({ success: signedIn(), userId: owner.id }),
+}))
+vi.mock('@tradinggoose/db', () => ({
+  db: {
+    select: () => ({ from: () => ({ where: selectWhere }) }),
+    update: () => ({
+      set: ({ image }: { image: string }) => ({
+        where: () => ({
+          returning: () => [Object.assign(owner, { image })],
+        }),
+      }),
+    }),
+  },
+}))
+vi.mock('@/lib/uploads', async () => import('@/lib/uploads/core/setup'))
+vi.mock('@/lib/workflows/utils', () => ({}))
+vi.mock('@/lib/uploads/contexts/workspace', () => ({
+  resolveAuthorizedWorkspaceFileReference: () => null,
+}))
+vi.mock('@/lib/uploads/core/setup.server', () => ({
+  UPLOAD_DIR_SERVER: join(process.cwd(), 'uploads'),
+}))
+vi.mock('fs/promises', async (original) => ({
+  ...(await original<typeof import('fs/promises')>()),
+  mkdir: vi.fn(),
+  writeFile: (path: string, bytes: Buffer) => objects.set(path, bytes),
+  readFile: (path: string) => read(path),
+}))
+vi.mock('fs', async (original) => ({
+  ...(await original<typeof import('fs')>()),
+  existsSync: (path: string) => objects.has(path),
+}))
+vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
+  getS3Client: () => ({}),
+  sanitizeFilenameForMetadata: (name: string) => name,
+  downloadFromS3: (key: string, config: { bucket: string }) => read(`${config.bucket}/${key}`),
+}))
+vi.mock('@aws-sdk/s3-request-presigner', () => ({
+  getSignedUrl: (_client: unknown, { input }: { input: { Bucket: string; Key: string } }) =>
+    `https://s3.example/${input.Bucket}/${input.Key}`,
+}))
+vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
+  uploadToAzure: (
+    bytes: Buffer,
+    key: string,
+    _type: string,
+    config: { containerName: string },
+    _size: number,
+    preserve: boolean
+  ) => {
+    expect(preserve).toBe(true)
+    objects.set(`${config.containerName}/${key}`, bytes)
+    return { key, path: `/api/files/serve/azure/${encodeURIComponent(key)}?version=1&context=old` }
+  },
+  downloadFromAzure: (key: string, config: { containerName: string }) =>
+    read(`${config.containerName}/${key}`),
+  getPresignedUrlWithConfig: signAzureDownload,
+}))
+vi.mock('@/lib/uploads/providers/vercel/vercel-client', () => ({
+  downloadFromVercel: (key: string, config: { token: string }) => read(`${config.token}/${key}`),
+}))
+
+const origin = 'http://localhost'
+const params = Promise.resolve({ username: 'JANE.DOE' })
+function request(path: string, method: string, body?: BodyInit) {
+  return new NextRequest(origin + path, { method, body })
+}
+
+beforeEach(() => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  objects.clear()
+  owner.image = null
+  signedIn.mockReturnValue(true)
+  selectWhere.mockReturnValue({ limit: () => [owner] })
+})
+afterEach(() => vi.unstubAllEnvs())
+
+describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (dedicated) => {
+  it.each(['s3', 'azure', 'vercel', 'local'])(
+    'persists and serves the same %s object to the owner and a guest',
+    async (provider) => {
+      vi.stubEnv('STORAGE_PROVIDER', provider)
+      vi.stubEnv('AWS_REGION', 'us-east-1')
+      vi.stubEnv('S3_BUCKET_NAME', 'general')
+      vi.stubEnv('S3_PROFILE_PICTURES_BUCKET_NAME', dedicated)
+      vi.stubEnv('AZURE_STORAGE_CONTAINER_NAME', 'general')
+      vi.stubEnv('AZURE_STORAGE_PROFILE_PICTURES_CONTAINER_NAME', dedicated)
+      vi.stubEnv('AZURE_CONNECTION_STRING', 'fixture')
+      vi.stubEnv('AZURE_ACCOUNT_NAME', '')
+      vi.stubEnv('AZURE_ACCOUNT_KEY', '')
+      vi.stubEnv('BLOB_READ_WRITE_TOKEN', 'fixture-blob-token')
+      vi.stubEnv('INTERNAL_API_SECRET', 'fixture-api-secret')
+      const { POST: presign } = await import('@/app/api/files/presigned/route')
+      const { POST: upload } = await import('@/app/api/files/upload/route')
+      const { PATCH } = await import('@/app/api/users/me/profile/route')
+      const { GET: serve } = await import('@/app/api/files/serve/[...path]/route')
+      const { GET: avatar } = await import('./route')
+      const purpose = '?type=profile-pictures'
+      const pre = await presign(
+        request(
+          `/api/files/presigned${purpose}`,
+          'POST',
+          JSON.stringify({
+            fileName: 'photo.png',
+            contentType: 'image/png',
+            fileSize: contents.length,
+            userId: 'another',
+          })
+        )
+      )
+      expect(pre.status).toBe(200)
+      const signed = await pre.json()
+      let { key, path } = signed.fileInfo
+      let location: string
+      if (provider === 's3') {
+        expect(signed.directUploadSupported).toBe(true)
+        location = new URL(signed.presignedUrl).pathname.slice(1)
+        expect(location).toBe(`general/${key}`)
+        objects.set(location, contents)
+      } else if (provider === 'vercel') {
+        expect(signed.requiresClientUpload).toBe(true)
+        const { verifyVercelUploadToken } = await import(
+          '@/lib/uploads/providers/vercel/upload-token'
+        )
+        const claims = await verifyVercelUploadToken(signed.clientUploadAuthorization)
+        expect(claims).toMatchObject({
+          context: 'profile-pictures',
+          pathname: key,
+          userId: owner.id,
+          size: contents.length,
+        })
+        location = `fixture-blob-token/${claims!.pathname}`
+        objects.set(location, contents)
+      } else {
+        expect(signed.directUploadSupported).toBe(false)
+        const form = new FormData()
+        form.append(
+          'file',
+          new File([new Uint8Array(contents)], 'photo.png', { type: 'image/png' })
+        )
+        const multipart = await upload(request(`/api/files/upload${purpose}`, 'POST', form))
+        expect(multipart.status).toBe(200)
+        const file = await multipart.json()
+        key = file.key
+        path = file.path
+        location = provider === 'azure' ? `general/${key}` : join(process.cwd(), 'uploads', key)
+        if (provider === 'azure') {
+          expect(new URL(path, origin).searchParams.get('version')).toBe('1')
+          expect(signAzureDownload).toHaveBeenCalledWith(
+            key,
+            expect.objectContaining({ containerName: 'general' }),
+            86400
+          )
+        }
+      }
+      expect(key).toMatch(/^profile-pictures\/owner-1\/[^/]+\.png$/)
+      expect(new URL(path, origin).searchParams.get('context')).toBe('general')
+      expect([...objects.keys()]).toEqual([location])
+      const saved = await PATCH(
+        request('/api/users/me/profile', 'PATCH', JSON.stringify({ image: path }))
+      )
+      expect((await saved.json()).user.image).toBe(path)
+      const parts = new URL(path, origin).pathname
+        .replace('/api/files/serve/', '')
+        .split('/')
+        .map(decodeURIComponent)
+      const serveOwner = () =>
+        serve(request(path, 'GET'), { params: Promise.resolve({ path: parts }) })
+      const privateImage = await serveOwner()
+      expect(privateImage.status).toBe(200)
+      expect(Buffer.from(await privateImage.arrayBuffer())).toEqual(contents)
+      signedIn.mockReturnValue(false)
+      expect((await serveOwner()).status).toBe(401)
+      const publicImage = await avatar(request('/api/users/jane.doe/avatar', 'GET'), { params })
+      expect(new PgDialect().sqlToQuery(selectWhere.mock.calls[0][0])).toMatchObject({
+        sql: '"user"."username" = $1',
+        params: ['jane.doe'],
+      })
+      expect(publicImage.status).toBe(200)
+      expect(publicImage.headers.get('Cache-Control')).toBe('no-store')
+      expect(publicImage.headers.get('Content-Type')).toBe('image/png')
+      expect(publicImage.headers.get('X-Content-Type-Options')).toBe('nosniff')
+      expect(Buffer.from(await publicImage.arrayBuffer())).toEqual(contents)
+    }
+  )
+})
+
+it.each([
+  null,
+  'https://avatars.githubusercontent.com/user.png',
+  '/api/files/serve/s3/old-avatar.png',
+  '/api/files/serve/s3/profile-pictures%2Fanother-user%2Fa.png',
+  '/api/files/serve/profile-pictures/owner-1/extra/a.png',
+  '/api/files/serve/other/key.png',
+  '/api/files/serve/profile-pictures/owner-1/avatar.html',
+])('returns a private-key-safe missing response for unmatched profile images', async (image) => {
+  owner.image = image
+  const { GET } = await import('./route')
+  const response = await GET(request('/api/users/jane.doe/avatar', 'GET'), { params })
+  expect(response.status).toBe(404)
+  expect(response.headers.get('Cache-Control')).toBe('no-store')
+  expect(await response.text()).toBe('')
+  expect(read).not.toHaveBeenCalled()
+})

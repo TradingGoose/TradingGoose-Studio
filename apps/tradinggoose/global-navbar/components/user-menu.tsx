@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronsUpDown,
+  Contact,
   CreditCard,
   KeyRound,
   LifeBuoy,
@@ -112,6 +113,7 @@ export function UserMenu({
   const userMenuCopy = useMemo(
     () => ({
       accountDetail: tUserMenu('accountDetail'),
+      profile: tUserMenu('profile'),
       helpSupport: tUserMenu('helpSupport'),
       serviceApiKeys: tUserMenu('serviceApiKeys'),
       subscription: tUserMenu('subscription'),
@@ -425,6 +427,10 @@ export function UserMenu({
         >
           <User />
           {userMenuCopy.accountDetail}
+        </DropdownMenuItem>
+        <DropdownMenuItem closeOnClick={false} onClick={() => onOpenSettings('profile')}>
+          <Contact />
+          {userMenuCopy.profile}
         </DropdownMenuItem>
         {isHosted ? (
           <DropdownMenuItem

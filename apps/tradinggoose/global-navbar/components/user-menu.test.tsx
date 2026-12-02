@@ -254,6 +254,19 @@ describe('UserMenu language selector', () => {
     expect(menu?.className).toContain('w-[var(--anchor-width)]')
   })
 
+  it.each([
+    [userMenuCopy.accountDetail, 'account'],
+    [userMenuCopy.profile, 'profile'],
+  ])('opens %s settings', async (label, section) => {
+    await act(async () => renderUserMenu(root, 'en'))
+    await act(async () => openMenu(getUserMenuButton(container)))
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === label
+    )!
+    await act(async () => item.click())
+    expect(mockOpenSettings).toHaveBeenCalledWith(section)
+  })
+
   it('owns the system admin menu item for authorized users', async () => {
     await act(async () => {
       renderUserMenu(root, 'en', { canAccessSystemAdmin: true })

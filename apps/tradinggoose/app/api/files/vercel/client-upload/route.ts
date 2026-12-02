@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getStorageConfig } from '@/lib/uploads'
+import { getUploadStorageContext } from '@/lib/uploads/contexts/profile-pictures'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { verifyVercelUploadToken } from '@/lib/uploads/providers/vercel/upload-token'
@@ -51,7 +52,7 @@ export async function POST(request: Request) {
       throw new ClientUploadValidationError('Copilot images are sent inline with the conversation')
     const context: StorageContext = resolveUploadContext(url.searchParams.get('type'))
     const body = (await request.json()) as HandleUploadBody
-    const config = getStorageConfig(context)
+    const config = getStorageConfig(getUploadStorageContext(context))
 
     if (!config.token || !config.access) {
       return NextResponse.json(
