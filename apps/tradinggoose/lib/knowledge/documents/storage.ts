@@ -1,6 +1,7 @@
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteFile, downloadFile, uploadFile } from '@/lib/uploads/core/storage-service'
 import { extractStorageKey } from '@/lib/uploads/utils/file-utils'
+import { withStorageContext } from '@/lib/uploads/utils/storage-path'
 
 const KNOWLEDGE_STORAGE_CONTEXT = 'knowledge-base'
 const logger = createLogger('KnowledgeDocumentStorage')
@@ -15,12 +16,7 @@ export function buildKnowledgeStorageKey(
 }
 
 export function withKnowledgeStorageContext(filePath: string) {
-  const [path, query = ''] = filePath.split('?')
-  const params = new URLSearchParams(query)
-  if (params.get('context') === KNOWLEDGE_STORAGE_CONTEXT) return filePath
-
-  params.set('context', KNOWLEDGE_STORAGE_CONTEXT)
-  return `${path}?${params.toString()}`
+  return withStorageContext(filePath, KNOWLEDGE_STORAGE_CONTEXT)
 }
 
 export async function copyKnowledgeDocumentFile({

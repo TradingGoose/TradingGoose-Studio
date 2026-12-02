@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
 import { prepareUserImage, removeUnusedProfileImage } from '@/lib/uploads/contexts/profile-images'
+import { profileLinkSchema } from '@/lib/urls/profile-link'
 import { generateRequestId } from '@/lib/utils'
 
 const logger = createLogger('UpdateUserProfileAPI')
@@ -21,11 +22,34 @@ const imageSchema = z
 const UpdateProfileSchema = z
   .object({
     name: z.string().min(1, 'Display name is required').optional(),
-    image: z.union([imageSchema, z.literal(null)]).optional(),
+    image: imageSchema.nullable().optional(),
+    about: z
+      .string()
+      .trim()
+      .nullable()
+      .transform((value) => value || null)
+      .optional(),
+    profileLinks: z
+      .array(
+        z
+          .string()
+          .trim()
+          .pipe(z.union([z.literal(''), profileLinkSchema]))
+      )
+      .transform((links) => links.filter(Boolean))
+      .optional(),
   })
-  .refine((data) => data.name !== undefined || data.image !== undefined, {
-    message: 'At least one field (name or image) must be provided',
-  })
+  .refine((data) => Object.keys(data).length > 0, { message: 'Provide a profile field' })
+
+const profileFields = {
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  image: user.image,
+  about: user.about,
+  profileLinks: user.profileLinks,
+  updatedAt: user.updatedAt,
+}
 
 export const dynamic = 'force-dynamic'
 
@@ -48,7 +72,7 @@ export async function PATCH(request: NextRequest) {
         .update(user)
         .set({ ...validatedData, updatedAt: new Date() })
         .where(eq(user.id, userId))
-        .returning()
+        .returning(profileFields)
       return { updatedUser, previousImage }
     })
 
@@ -56,7 +80,7 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 })
     }
     if (validatedData.image !== undefined && previousImage !== updatedUser.image)
-      await removeUnusedProfileImage(previousImage)
+      await removeUnusedProfileImage(previousImage, userId)
 
     logger.info(`[${requestId}] User profile updated`, {
       userId,
@@ -65,12 +89,7 @@ export async function PATCH(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      user: {
-        id: updatedUser.id,
-        name: updatedUser.name,
-        email: updatedUser.email,
-        image: updatedUser.image,
-      },
+      user: updatedUser,
     })
   } catch (error: any) {
     if (error instanceof APIError)
@@ -105,13 +124,7 @@ export async function GET() {
     const userId = session.user.id
 
     const [userRecord] = await db
-      .select({
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        image: user.image,
-        emailVerified: user.emailVerified,
-      })
+      .select({ ...profileFields, emailVerified: user.emailVerified })
       .from(user)
       .where(eq(user.id, userId))
       .limit(1)

@@ -1,5 +1,9 @@
 import { validateDownloadUrl } from '@ai-sdk/provider-utils'
 import { createLogger } from '@/lib/logs/console/logger'
+import {
+  buildProfilePictureKey,
+  getUploadStorageContext,
+} from '@/lib/uploads/contexts/profile-pictures'
 import { USE_AZURE_STORAGE, USE_S3_STORAGE, USE_VERCEL_STORAGE } from '@/lib/uploads/core/setup'
 import { StorageAccessError, sanitizeFileKey } from '@/lib/uploads/utils/file-utils'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -141,7 +145,7 @@ export async function uploadFile(options: UploadFileOptions): Promise<FileInfo> 
 }
 
 export async function getProfileImageSize(key: string) {
-  const config = getStorageConfig('profile-pictures')
+  const config = getStorageConfig(getUploadStorageContext('profile-pictures'))
   if (USE_AZURE_STORAGE) {
     const { getAzureServiceClient } = await import('../providers/azure/azure-client')
     const container = getAzureServiceClient().getContainerClient(config.containerName!)
@@ -272,12 +276,18 @@ export async function generatePresignedUploadUrl(
     ...(userId && { userid: userId }),
   }
 
-  const config = getStorageConfig(context)
+  const config = getStorageConfig(getUploadStorageContext(context))
 
-  const timestamp = Date.now()
-  const uniqueId = Math.random().toString(36).substring(2, 9)
-  const safeFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_')
-  const key = `${timestamp}-${uniqueId}-${safeFileName}`
+  let key: string
+  if (context === 'profile-pictures') {
+    if (!userId) throw new Error('Profile uploads require a user ID')
+    key = buildProfilePictureKey(userId, contentType)
+  } else {
+    const timestamp = Date.now()
+    const uniqueId = Math.random().toString(36).substring(2, 9)
+    const safeFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_')
+    key = `${timestamp}-${uniqueId}-${safeFileName}`
+  }
 
   if (USE_S3_STORAGE) {
     return generateS3PresignedUrl(

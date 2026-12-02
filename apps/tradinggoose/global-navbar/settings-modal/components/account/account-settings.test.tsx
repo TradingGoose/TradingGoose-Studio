@@ -9,6 +9,7 @@ import { QueryProvider } from '@/app/query-provider'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
+import { ProfileSettings } from '../profile/profile-settings'
 import { AccountSettings } from './account-settings'
 
 const mockUseSession = vi.fn()
@@ -20,7 +21,10 @@ const auth = vi.hoisted(() => ({
   emailOtp: { sendVerificationOtp: vi.fn() },
   push: vi.fn(),
 }))
-vi.mock('@/i18n/navigation', () => ({ useRouter: () => ({ replace: vi.fn(), push: auth.push }) }))
+vi.mock('@/i18n/navigation', () => ({
+  Link: 'a',
+  useRouter: () => ({ replace: vi.fn(), push: auth.push }),
+}))
 const generalState = {
   isLoading: false,
   telemetryEnabled: false,
@@ -59,11 +63,15 @@ vi.mock('@/stores/settings/general/store', () => ({
   useGeneralStore: (selector: (state: typeof generalState) => unknown) => selector(generalState),
 }))
 
-function renderAccountSettings(root: Root, locale: LocaleCode) {
+function renderSettings(
+  root: Root,
+  locale: LocaleCode,
+  Component: React.ComponentType = AccountSettings
+) {
   root.render(
     <NextIntlClientProvider locale={locale} messages={getClientMessages(locale, 'workspace')}>
       <QueryProvider>
-        <AccountSettings />
+        <Component />
       </QueryProvider>
     </NextIntlClientProvider>
   )
@@ -131,6 +139,8 @@ describe('AccountSettings localization', () => {
               name: 'Ada Lovelace',
               email: 'ada@example.com',
               image: null,
+              about: 'First line',
+              profileLinks: ['https://one.example', 'https://two.example'],
               updatedAt: '2026-01-01T00:00:00.000Z',
             },
           }),
@@ -168,38 +178,44 @@ describe('AccountSettings localization', () => {
   it('renders translated account labels and telemetry copy in es', async () => {
     const copy = getPublicCopy('es').workspace.settingsModal.account
     await act(async () => {
-      renderAccountSettings(root, 'es')
+      renderSettings(root, 'es')
       await flush()
     })
-    expect(container.textContent).toContain(copy.profilePicture)
-    expect(container.textContent).toContain(copy.profileDetails)
-    expect(container.textContent).toContain(copy.profileDetailsDescription)
-    expect(container.querySelector('label[for="displayName"]')).toHaveTextContent('Nombre visible')
+    expect(container.querySelector('input[type="file"]')).toBeNull()
+    expect(container.querySelector('label[for="displayName"]')).toBeNull()
     expect(container.textContent).toContain(copy.passwordReset)
     expect(container.textContent).toContain(copy.telemetry.label)
     expect(container.textContent).toContain(copy.telemetry.tooltipBody)
     expect(container.textContent).toContain(copy.telemetry.body)
   })
 
-  it('loads the saved authenticated avatar on each opening through the real Image loader', async () => {
-    const image = '/api/files/serve/saved.png?context=profile-pictures'
-    vi.mocked(fetch).mockImplementation(async () => Response.json({ user: { name: 'Ada', image } }))
+  function loadAvatarImages() {
+    vi.stubGlobal('Image', function MockImage() {
+      const image = document.createElement('img')
+      queueMicrotask(() => image.dispatchEvent(new Event('load')))
+      return image
+    })
+  }
+
+  it('loads the saved authenticated avatar on each opening through the house Avatar', async () => {
+    loadAvatarImages()
+    const image = '/api/files/serve/profile-pictures/user-1/saved.png?context=general'
+    vi.mocked(fetch).mockImplementation(async () => Response.json({ user: { name: 'Ada', image, updatedAt: '2026-01-01' } }))
     for (let opened = 0; opened < 2; opened++) {
       await act(async () => {
-        renderAccountSettings(root, 'en')
+        renderSettings(root, 'en', ProfileSettings)
         await flush()
       })
-      expect(container.querySelector('img')!.getAttribute('src')).toMatch(
-        /^\/api\/files\/serve\/saved.png\?context=profile-pictures&v=/
-      )
+      expect(container.querySelector('img')!.getAttribute('src')).toContain(`${image}&v=`)
       expect(container.querySelector('img')).not.toHaveAttribute('srcset')
       await act(async () => root.render(null))
     }
   })
 
   it.each(['picker', 'drop', 'failed-save', 'disconnected-save'])(
-    'keeps the account preview and controls usable through %s',
+    'keeps the profile preview and controls usable through %s',
     async (method) => {
+      loadAvatarImages()
       vi.stubGlobal(
         'URL',
         class extends URL {
@@ -207,9 +223,9 @@ describe('AccountSettings localization', () => {
           static revokeObjectURL = vi.fn()
         }
       )
-      const copy = getPublicCopy('en').workspace.settingsModal.account
+      const copy = getPublicCopy('en').workspace.settingsModal.profile
       await act(async () => {
-        renderAccountSettings(root, 'en')
+        renderSettings(root, 'en', ProfileSettings)
         await flush()
       })
       const previousImage = container.querySelector('img')!.getAttribute('src')
@@ -221,7 +237,7 @@ describe('AccountSettings localization', () => {
             clientUploadAuthorization: 'account-upload',
             directUploadSupported: true,
             presignedUrl: 'https://storage.example/avatar',
-            fileInfo: { path: '/api/files/serve/avatar.png?context=profile-pictures' },
+            fileInfo: { path: '/api/files/serve/s3/profile-pictures%2Fuser-1%2Favatar.png?context=general' },
           })
         )
         .mockReturnValueOnce(
@@ -261,7 +277,7 @@ describe('AccountSettings localization', () => {
         expect.objectContaining({
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', 'x-profile-upload': 'account-upload' },
-          body: JSON.stringify({ image: '/api/files/serve/avatar.png?context=profile-pictures' }),
+          body: JSON.stringify({ image: '/api/files/serve/s3/profile-pictures%2Fuser-1%2Favatar.png?context=general' }),
         })
       )
       if (method === 'failed-save' || method === 'disconnected-save') {
@@ -271,7 +287,7 @@ describe('AccountSettings localization', () => {
         )
       } else
         expect(container.querySelector('img')?.getAttribute('src')).toContain(
-          '/api/files/serve/avatar.png?context=profile-pictures'
+          '/api/files/serve/s3/profile-pictures%2Fuser-1%2Favatar.png?context=general'
         )
       expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:account-preview')
       expect(file).not.toBeDisabled()
@@ -286,7 +302,7 @@ describe('AccountSettings localization', () => {
   it('forces the telemetry switch off when disabled by the deployment', async () => {
     document.documentElement.dataset.telemetryDisabled = '1'
     generalState.telemetryEnabled = true
-    await act(async () => renderAccountSettings(root, 'en'))
+    await act(async () => renderSettings(root, 'en'))
     const telemetrySwitch = container.querySelector<HTMLButtonElement>('#telemetry')!
 
     expect(telemetrySwitch).toBeDisabled()
@@ -295,13 +311,13 @@ describe('AccountSettings localization', () => {
 
   it('disables the telemetry switch until this account’s preference loads', async () => {
     generalState.telemetryUserId = null
-    await act(async () => renderAccountSettings(root, 'en'))
+    await act(async () => renderSettings(root, 'en'))
     expect(container.querySelector('#telemetry')).toBeDisabled()
   })
 
   it('selects the username for editing and cancels with the cancel button, Escape or blur', async () => {
     const copy = getPublicCopy('en').workspace.settingsModal.account.username
-    await act(async () => renderAccountSettings(root, 'en'))
+    await act(async () => renderSettings(root, 'en'))
     expect(container.querySelector('#username')).toBeNull()
     for (const action of ['cancel', 'escape', 'blur'] as const) {
       await act(async () => click(findButtonByText(container, copy.edit)))
@@ -330,7 +346,7 @@ describe('AccountSettings localization', () => {
 
   it('skips a normalized unchanged username and handles native availability and update errors', async () => {
     const copy = getPublicCopy('en').workspace.settingsModal.account.username
-    await act(async () => renderAccountSettings(root, 'en'))
+    await act(async () => renderSettings(root, 'en'))
     await act(async () => click(findButtonByText(container, copy.edit)))
     let input = container.querySelector<HTMLInputElement>('#username')!
     await act(async () => setInputValue(input, '  ADA  '))
@@ -373,12 +389,12 @@ describe('AccountSettings localization', () => {
     await act(async () => finish())
     expect(mockRefetch).toHaveBeenCalledOnce()
     expect(container.querySelector('#username')).toBeNull()
-    expect(container.textContent).toContain('Ada Lovelace')
+    expect(container.textContent).not.toContain('Ada Lovelace')
   })
 
   it('shows independent localized email link status and sends only the account ID', async () => {
     const copy = getPublicCopy('es').workspace.settingsModal.account
-    await act(async () => renderAccountSettings(root, 'es'))
+    await act(async () => renderSettings(root, 'es'))
     const group = container.querySelector<HTMLElement>(
       `[role="group"][aria-label="${copy.emailAddress}"]`
     )!
@@ -413,7 +429,7 @@ describe('AccountSettings localization', () => {
   it('offers signup verification for the matched current mailbox, then opens the existing verification screen', async () => {
     const copy = getPublicCopy('es').workspace.settingsModal.account
     const email = 'ada@example.com'
-    await act(async () => renderAccountSettings(root, 'es'))
+    await act(async () => renderSettings(root, 'es'))
     vi.mocked(fetch).mockResolvedValueOnce(
       Response.json({ code: 'EMAIL_NOT_VERIFIED', email }, { status: 412 })
     )
@@ -442,11 +458,10 @@ describe('AccountSettings localization', () => {
     expect(auth.push).toHaveBeenCalledExactlyOnceWith('/verify')
   })
 
-  it('localizes display name validation, profile image validation, and password reset status in zh', async () => {
-    vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
-    const copy = getPublicCopy('zh').workspace.settingsModal.account
+  it('localizes display name and profile image validation in zh', async () => {
+    const copy = getPublicCopy('zh').workspace.settingsModal.profile
     await act(async () => {
-      renderAccountSettings(root, 'zh')
+      renderSettings(root, 'zh', ProfileSettings)
       await flush()
     })
     await act(async () => {
@@ -491,6 +506,13 @@ describe('AccountSettings localization', () => {
     expect(container.textContent).toContain(
       formatTemplate(copy.status.profilePictureFileTooLarge, { name: oversizedFile.name })
     )
+    expect(container.querySelector('label[for="username"]')).toBeNull()
+    expect(container.querySelector('#telemetry')).toBeNull()
+  })
+
+  it('localizes the password reset result in zh', async () => {
+    const copy = getPublicCopy('zh').workspace.settingsModal.account
+    await act(async () => renderSettings(root, 'zh'))
     await act(async () => {
       const group = container.querySelector<HTMLElement>(
         `[role="group"][aria-label="${copy.passwordReset}"]`
@@ -498,5 +520,142 @@ describe('AccountSettings localization', () => {
       await click(findButtonByText(group, copy.sendLink))
     })
     expect(container.textContent).toContain(copy.status.passwordResetSent)
+  })
+  it.each(['s3', 'vercel', 'local', 'azure'])(
+    'persists the returned %s path after upload',
+    async (provider) => {
+      const { upload } = await import('@vercel/blob/client')
+      const path = `/api/files/serve/${provider === 'local' ? '' : `${provider}/`}profile-pictures%2Fuser-1%2Ffile.png?version=1&context=general`
+      const key = 'profile-pictures/user-1/file.png'
+      const put = 'https://s3.example/signed-put'
+      vi.stubGlobal(
+        'URL',
+        class extends URL {
+          static createObjectURL() {
+            return 'blob:preview'
+          }
+          static revokeObjectURL() {}
+        }
+      )
+      const onUpdate = vi.fn()
+      window.addEventListener('user-avatar-updated', onUpdate, { once: true })
+      try {
+        await act(async () => renderSettings(root, 'en', ProfileSettings))
+        vi.mocked(fetch).mockResolvedValueOnce(
+          Response.json({
+            storageProvider: provider,
+            directUploadSupported: provider === 's3',
+            presignedUrl: provider === 's3' ? put : '',
+            fileInfo: { key, path },
+            clientUploadAuthorization: 'signed-for-path',
+          })
+        )
+        if (provider === 's3') vi.mocked(fetch).mockResolvedValueOnce(new Response(null))
+        if (provider === 'local' || provider === 'azure') {
+          vi.mocked(fetch).mockResolvedValueOnce(
+            Response.json({ path, url: 'https://temporary.example/download', clientUploadAuthorization: 'multipart-receipt' })
+          )
+        }
+        const file = new File(['photo'], 'avatar.png', { type: 'image/png' })
+        const input = container.querySelector<HTMLInputElement>('input[type="file"]')!
+        Object.defineProperty(input, 'files', { value: [file], configurable: true })
+        await act(async () => {
+          input.dispatchEvent(new Event('change', { bubbles: true }))
+          await flush()
+        })
+        expect(fetch).toHaveBeenCalledWith(
+          '/api/files/presigned?type=profile-pictures',
+          expect.anything()
+        )
+        if (provider === 'vercel') {
+          expect(upload).toHaveBeenCalledWith(
+            key,
+            file,
+            expect.objectContaining({
+              handleUploadUrl: '/api/files/vercel/client-upload?type=profile-pictures',
+              clientPayload: expect.stringContaining('signed-for-path'),
+            })
+          )
+        } else if (provider === 's3') {
+          expect(fetch).toHaveBeenCalledWith(
+            put,
+            expect.objectContaining({ method: 'PUT', body: file })
+          )
+        } else {
+          expect(fetch).toHaveBeenCalledWith(
+            '/api/files/upload?type=profile-pictures',
+            expect.objectContaining({ body: expect.any(FormData) })
+          )
+        }
+        expect(fetch).toHaveBeenLastCalledWith(
+          '/api/users/me/profile',
+          expect.objectContaining({
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-profile-upload': provider === 'local' || provider === 'azure' ? 'multipart-receipt' : 'signed-for-path',
+            },
+            body: JSON.stringify({ image: path }),
+          })
+        )
+        expect(localStorage.setItem).toHaveBeenCalledWith('user-avatar-url-user-1', path)
+        expect(onUpdate.mock.calls[0][0].detail.url).toBe(path)
+      } finally {
+        vi.unstubAllGlobals()
+        window.removeEventListener('user-avatar-updated', onUpdate)
+      }
+    }
+  )
+
+  it('hydrates About and ordered links, retains failed drafts, and discards edits on close', async () => {
+    const copy = getPublicCopy('en').workspace.settingsModal.profile
+    await act(async () => renderSettings(root, 'en', ProfileSettings))
+    const about = container.querySelector('textarea')!
+    const inputs = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>('input[inputmode="url"]'))
+    expect(about).toHaveValue('First line')
+    expect(inputs().map((input) => input.value)).toEqual([
+      'https://one.example',
+      'https://two.example',
+    ])
+    await act(async () => click(findButtonByText(container, copy.addLink)))
+    expect(inputs()[2]).toHaveFocus()
+    await act(async () => setInputValue(inputs()[2], 'ftp://three.example'))
+    const form = about.form!
+    await act(async () => form.requestSubmit())
+    expect(inputs()[2]).toHaveFocus()
+    expect(inputs()[2]).toHaveAccessibleDescription(copy.invalidLink)
+    await act(async () => setInputValue(inputs()[2], ' https://one.example '))
+    await act(async () =>
+      click(container.querySelector<HTMLButtonElement>('[aria-label="Remove link 2"]')!)
+    )
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }))
+    await act(async () => form.requestSubmit())
+    expect(container).toHaveTextContent(copy.status.saveError)
+    expect(inputs()[1]).toHaveValue(' https://one.example ')
+    let finish!: (response: Response) => void
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      })
+    )
+    await act(async () => form.requestSubmit())
+    expect(inputs()[1]).toBeDisabled()
+    expect(fetch).toHaveBeenLastCalledWith(
+      '/api/users/me/profile',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          about: 'First line',
+          profileLinks: ['https://one.example', 'https://one.example'],
+        }),
+      })
+    )
+    await act(async () => finish(Response.json({ success: true })))
+    expect(container).toHaveTextContent(copy.status.profileSaved)
+    await act(async () => setInputValue(inputs()[1], 'unsaved'))
+    await act(async () => root.render(null))
+    await act(async () => renderSettings(root, 'en', ProfileSettings))
+    expect(inputs()[1]).toHaveValue('https://two.example')
   })
 })

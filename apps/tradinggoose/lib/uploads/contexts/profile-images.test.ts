@@ -103,7 +103,7 @@ beforeEach(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   f.size.mockReset().mockResolvedValue(4)
   f.advisory.mockReset()
-  f.newImage = profileImagePath('new.png')
+  f.newImage = profileImagePath('profile-pictures/u/new.png')
   f.remove.mockReset()
 })
 
@@ -114,7 +114,7 @@ const uploadReceipt = (claims: Partial<Parameters<typeof createUploadToken>[0]> 
     {
       provider: 'local',
       context: 'profile-pictures',
-      pathname: 'new.png',
+      pathname: 'profile-pictures/u/new.png',
       contentType: 'image/png',
       size: 4,
       userId: 'u',
@@ -135,7 +135,7 @@ function saveProfile(owner: string, image: unknown, receipt?: string) {
   const request = new NextRequest('http://localhost/profile', {
     method: owner === 'account' ? 'PATCH' : 'PUT',
     headers: receipt ? { 'x-profile-upload': receipt } : {},
-    body: JSON.stringify({ image, logo: image }),
+    body: JSON.stringify(owner === 'account' ? { image } : { logo: image }),
   })
   return owner === 'account'
     ? PATCH(request)
@@ -146,9 +146,9 @@ it.each(['account', 'team'])(
   '%s checks normalized references and stored bytes before saving',
   async (owner) => {
     f.provider = 'azure'
-    const image = profileImagePath('new.png')
+    const image = profileImagePath('profile-pictures/u/new.png')
     const alias = image.replace('serve/', 'ser\tve\\').replace('new', 'n%65w')
-    const repeated = '/api//files///serve//azure//new.png//?context=profile-pictures'
+    const repeated = '/api//files///serve//azure//profile-pictures/u/new.png//?context=general'
     const receipt = await uploadReceipt({ provider: 'azure' })
     const save = (value: unknown, token?: string) => {
       if (owner === 'team') f.rows.push([{ role: 'admin' }])
@@ -168,7 +168,7 @@ it.each(['account', 'team'])(
     expect((await save(image, oversized)).status).toBe(403)
     expect((await save(repeated.replace('azure', 's3'), receipt)).status).toBe(403)
     expect((await save(repeated.replace('.png//', '.png%2F'), receipt)).status).toBe(403)
-    expect((await save(repeated.replace('profile-pictures', 'workspace'), receipt)).status).toBe(
+    expect((await save(repeated.replace('general', 'workspace'), receipt)).status).toBe(
       403
     )
     expect(f.size).not.toHaveBeenCalled()
@@ -190,7 +190,7 @@ it.each(
 )(
   '$owner replacement cleans only an unreferenced image after success: $outcome',
   async ({ owner, outcome }) => {
-    const previous = profileImagePath('old.png')
+    const previous = profileImagePath('profile-pictures/u/old.png')
     if (owner === 'team') f.rows.push([{ role: 'admin' }])
     f.rows.push([{ image: previous, logo: previous }])
     if (outcome === 'shared') {
@@ -208,8 +208,8 @@ it.each(
     if (outcome === 'saved' || outcome === 'cleanup-failed') {
       expect(f.commit).toHaveBeenCalledBefore(f.remove)
       expect(f.remove).toHaveBeenCalledExactlyOnceWith({
-        key: 'old.png',
-        context: 'profile-pictures',
+        key: 'profile-pictures/u/old.png',
+        context: 'general',
       })
     } else expect(f.remove).not.toHaveBeenCalled()
   }
@@ -223,19 +223,19 @@ it.each(
   'cleans an owned $provider draft after $elapsed ms and preserves live references',
   async ({ provider, elapsed }) => {
     f.provider = provider
-    const receipt = await uploadReceipt({ provider, pathname: 'draft.png' })
+    const receipt = await uploadReceipt({ provider, pathname: 'profile-pictures/u/draft.png' })
     vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(Date.now() + elapsed)
-    const alias = profileImagePath('draft.png')
+    const alias = profileImagePath('profile-pictures/u/draft.png')
       .replace('serve', 'ser\tve')
       .replace('draft', 'dra\nft')
     f.rows.push([], [{ image: `http://localhost:3000${alias}&v=2` }])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).not.toHaveBeenCalled()
-    f.rows.push([{ image: `https://example.com${profileImagePath('draft.png')}` }])
+    f.rows.push([{ image: `https://example.com${profileImagePath('profile-pictures/u/draft.png')}` }])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).toHaveBeenCalledExactlyOnceWith({
-      key: 'draft.png',
-      context: 'profile-pictures',
+      key: 'profile-pictures/u/draft.png',
+      context: 'general',
     })
   }
 )
@@ -280,7 +280,7 @@ it.each([
 })
 
 async function editor(entry: string) {
-  const previous = profileImagePath('old.png')
+  const previous = profileImagePath('profile-pictures/u/old.png')
   const tables: Record<string, any[]> = {
     user: [
       { id: 'u', name: 'User', email: 'user@example.test', image: previous, emailVerified: true },
@@ -362,9 +362,9 @@ it.each(['save', 'cleanup'])('keeps team logo binding consistent when %s wins', 
   await vi.waitFor(() => expect(f.advisory).toHaveBeenCalledTimes(1))
   const loser = saveFirst ? cleaning() : saving()
   expect([(await winner).status, (await loser).status]).toEqual(saveFirst ? [200, 204] : [204, 409])
-  expect(f.advisory.mock.calls).toEqual([['new.png'], ['new.png']])
+  expect(f.advisory.mock.calls).toEqual([['profile-pictures/u/new.png'], ['profile-pictures/u/new.png']])
   expect(f.remove).toHaveBeenCalledTimes(saveFirst ? 0 : 1)
-  expect(tables.organization[0].logo).toBe(saveFirst ? image : profileImagePath('old.png'))
+  expect(tables.organization[0].logo).toBe(saveFirst ? image : profileImagePath('profile-pictures/u/old.png'))
 })
 
 it.each(
@@ -375,7 +375,7 @@ it.each(
   '$entry accepts only owned uploads after $elapsed ms, unchanged images and external avatars',
   async ({ entry, elapsed }) => {
     const { save, tables } = await editor(entry)
-    const previous = profileImagePath('old.png')
+    const previous = profileImagePath('profile-pictures/u/old.png')
     const receipt = await uploadReceipt()
     const invalidReceipts = [
       undefined,

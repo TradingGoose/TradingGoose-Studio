@@ -108,7 +108,7 @@ describe('storage-service', () => {
       vi.doMock('./config-resolver', () => ({ getStorageConfig }))
       const { getProfileImageSize } = await import('./storage-service')
       expect(await getProfileImageSize('avatar.png')).toBe(4)
-      expect(getStorageConfig).toHaveBeenCalledWith('profile-pictures')
+      expect(getStorageConfig).toHaveBeenCalledWith('general')
       if (provider === 'local') expect(stat).toHaveBeenCalledWith('/uploads/avatar.png')
       if (provider === 'vercel')
         expect(head).toHaveBeenCalledWith('avatar.png', { token: 'profile-token' })

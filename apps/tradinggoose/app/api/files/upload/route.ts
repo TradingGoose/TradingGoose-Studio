@@ -2,14 +2,16 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { createLogger } from '@/lib/logs/console/logger'
 import '@/lib/uploads/core/setup.server'
 import { getSession } from '@/lib/auth'
-import {
-  buildKnowledgeStorageKey,
-  withKnowledgeStorageContext,
-} from '@/lib/knowledge/documents/storage'
+import { buildKnowledgeStorageKey } from '@/lib/knowledge/documents/storage'
 import { profileImagePath, removeUnusedProfileImage } from '@/lib/uploads/contexts/profile-images'
+import {
+  buildProfilePictureKey,
+  getUploadStorageContext,
+} from '@/lib/uploads/contexts/profile-pictures'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { createUploadToken, verifyUploadToken } from '@/lib/uploads/core/upload-token'
+import { withStorageContext } from '@/lib/uploads/utils/storage-path'
 import { resolveUploadContext, validateUploadRequest } from '@/lib/uploads/utils/validation'
 import { hasWorkflowWriteAccess, readWorkflowAccessContext } from '@/lib/workflows/utils'
 import {
@@ -101,6 +103,13 @@ export async function POST(request: NextRequest) {
     if (request.nextUrl.searchParams.get('type') === 'copilot')
       throw new InvalidRequestError('Copilot images are sent inline with the conversation')
     const isExecutionUpload = formData.has('workflowId') || formData.has('executionId')
+    if (
+      uploadContext === 'profile-pictures' &&
+      (isExecutionUpload || workspaceId || knowledgeBaseId)
+    ) {
+      throw new InvalidRequestError('Profile pictures must be uploaded for the signed-in user')
+    }
+    const storageContext = getUploadStorageContext(uploadContext)
     let executionUploadContext:
       | { workflowId: string; executionId: string; workspaceId: string }
       | undefined
@@ -190,6 +199,9 @@ export async function POST(request: NextRequest) {
       if (uploadContext === 'knowledge-base') {
         uploadFileName = buildKnowledgeStorageKey(workspaceId!, knowledgeBaseId!, originalName)
         preserveUploadKey = true
+      } else if (uploadContext === 'profile-pictures') {
+        uploadFileName = buildProfilePictureKey(session.user.id, contentType)
+        preserveUploadKey = true
       }
 
       // Priority 1: Execution-scoped storage (temporary, 5 min expiry)
@@ -254,22 +266,20 @@ export async function POST(request: NextRequest) {
           file: buffer,
           fileName: uploadFileName,
           contentType,
-          context: uploadContext,
+          context: storageContext,
           ...(preserveUploadKey ? { preserveKey: true, customKey: uploadFileName } : {}),
         })
         const filePath =
-          uploadContext === 'profile-pictures'
-            ? profileImagePath(fileInfo.key)
-            : uploadContext === 'knowledge-base'
-              ? withKnowledgeStorageContext(fileInfo.path)
-              : fileInfo.path
+          uploadContext === 'knowledge-base' || uploadContext === 'profile-pictures'
+            ? withStorageContext(fileInfo.path, storageContext)
+            : fileInfo.path
 
         let downloadUrl: string | undefined
         if (storageService.hasCloudStorage()) {
           try {
             downloadUrl = await storageService.generatePresignedDownloadUrl(
               fileInfo.key,
-              uploadContext,
+              storageContext,
               24 * 60 * 60 // 24 hours
             )
           } catch (error) {
@@ -337,7 +347,7 @@ export async function DELETE(request: NextRequest) {
     receipt.provider !== getStorageProvider()
   )
     return NextResponse.json({ error: 'Invalid image upload authorization' }, { status: 403 })
-  await removeUnusedProfileImage(profileImagePath(receipt.pathname))
+  await removeUnusedProfileImage(profileImagePath(receipt.pathname), session.user.id)
   return new NextResponse(null, { status: 204 })
 }
 

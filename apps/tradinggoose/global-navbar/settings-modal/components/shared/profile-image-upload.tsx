@@ -1,7 +1,7 @@
 import { type DragEvent, useState } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
-import Image from 'next/image'
 import { useTranslations } from 'next-intl'
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import type { useProfilePictureUpload } from '../hooks/use-profile-picture-upload'
@@ -25,7 +25,7 @@ export function ProfileImageUpload({
   disabled?: boolean
   error?: string | null
 }) {
-  const copy = useTranslations('workspace.settingsModal.account')
+  const copy = useTranslations('workspace.settingsModal.profile')
   const [isDragActive, setIsDragActive] = useState(false)
   const busy = disabled || upload.isUploading
   const handleDrop = (event: DragEvent<HTMLButtonElement>) => {
@@ -45,6 +45,7 @@ export function ProfileImageUpload({
       <CardContent className='space-y-4'>
         <Input
           type='file'
+          aria-label={label}
           accept='image/png,image/jpeg,image/jpg'
           className='hidden'
           ref={upload.fileInputRef}
@@ -56,7 +57,7 @@ export function ProfileImageUpload({
           aria-label={label}
           aria-busy={upload.isUploading}
           disabled={busy}
-          className={`group relative flex w-full flex-col items-center justify-center gap-4 rounded-md border-2 border-dashed px-4 py-6 text-center transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className={`group relative flex w-full flex-col items-center justify-center gap-4 rounded-md border-2 border-dashed p-4 py-6 text-center transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
             isDragActive
               ? 'border-primary bg-primary/10'
               : 'border-muted-foreground/35 bg-card hover:border-primary/40 hover:bg-muted/70'
@@ -75,21 +76,15 @@ export function ProfileImageUpload({
           }}
           onDrop={handleDrop}
         >
-          <span className='relative flex h-24 w-24 items-center justify-center overflow-hidden rounded-md border bg-muted shadow-sm'>
-            <Image
-              src={src || DEFAULT_AVATAR_SRC}
-              alt={alt}
-              width={96}
-              height={96}
-              unoptimized
-              className='h-full w-full object-cover'
-            />
+          <Avatar className='size-24 rounded-md border bg-muted shadow-sm'>
+            <AvatarImage src={src || DEFAULT_AVATAR_SRC} alt={alt} className='object-cover' />
+            <AvatarFallback>{alt.charAt(0)}</AvatarFallback>
             {upload.isUploading && (
               <span className='absolute inset-0 flex items-center justify-center rounded-md bg-black/40 text-white'>
                 <Loader2 className='h-5 w-5 animate-spin' aria-hidden='true' />
               </span>
             )}
-          </span>
+          </Avatar>
           <span className='space-y-1'>
             <span role='status' className='block font-medium text-sm'>
               {upload.isUploading ? uploadingLabel : copy('dropImage')}
@@ -100,7 +95,7 @@ export function ProfileImageUpload({
         {error && (
           <div
             role='alert'
-            className='flex items-start gap-2 rounded-sm border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-xs'
+            className='flex items-start gap-2 rounded-sm border border-destructive/30 bg-destructive/10 p-2 text-destructive text-xs'
           >
             <AlertCircle className='mt-0.5 h-4 w-4 flex-none' />
             <span>{error}</span>

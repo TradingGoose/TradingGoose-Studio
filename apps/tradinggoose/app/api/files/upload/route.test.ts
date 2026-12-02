@@ -118,7 +118,7 @@ describe('File Upload API Route', () => {
     })
     expect(response.status).toBe(200)
     const data = await response.json()
-    expect(data.path).toBe(`/api/files/serve/${data.key}?context=profile-pictures`)
+    expect(data.path).toBe(`/api/files/serve/${data.key}?context=general`)
     const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
     expect(await verifyUploadToken(data.clientUploadAuthorization)).toMatchObject({
       provider: 'local',
