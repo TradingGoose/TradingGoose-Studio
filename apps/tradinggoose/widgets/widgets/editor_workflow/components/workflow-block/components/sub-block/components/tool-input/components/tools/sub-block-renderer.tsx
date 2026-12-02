@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { isEqual } from 'lodash'
 import type { SubBlockConfig } from '@/blocks/types'
+import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import { CheckboxList } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/checkbox-list'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/sub-block'
@@ -64,12 +65,13 @@ const getCheckboxListOptions = (subBlock: SubBlockConfig) =>
     : null
 
 export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
+  const syntheticId = `${getToolParameterFieldPrefix(props.subBlockId)}${props.instanceId}-${props.effectiveParamId}`
   const options = getCheckboxListOptions(props.subBlock)
   if (options) {
     return (
       <CheckboxList
         blockId={props.blockId}
-        subBlockId={`${props.subBlockId}-tool-${props.instanceId}-${props.effectiveParamId}`}
+        subBlockId={syntheticId}
         options={options}
         layout={props.subBlock.layout as 'full' | 'half' | undefined}
         disabled={props.disabled}
@@ -83,12 +85,12 @@ export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
     )
   }
 
-  return <StoredToolSubBlockRenderer {...props} />
+  return <StoredToolSubBlockRenderer {...props} syntheticId={syntheticId} />
 }
 
 function StoredToolSubBlockRenderer({
   blockId,
-  subBlockId,
+  syntheticId,
   instanceId,
   subBlock,
   effectiveParamId,
@@ -97,8 +99,7 @@ function StoredToolSubBlockRenderer({
   onParamChange,
   isConnecting,
   disabled,
-}: ToolSubBlockRendererProps) {
-  const syntheticId = `${subBlockId}-tool-${instanceId}-${effectiveParamId}`
+}: ToolSubBlockRendererProps & { syntheticId: string }) {
   const toolParamValue = toolParams?.[effectiveParamId] ?? ''
   const [storeValue, setStoreValue] = useSubBlockValue<any>(blockId, syntheticId)
   const syncedSignatureRef = useRef<string | null>(null)
