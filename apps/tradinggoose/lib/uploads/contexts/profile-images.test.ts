@@ -11,7 +11,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { env } from '@/lib/env'
 import { createUploadToken } from '@/lib/uploads/core/upload-token'
-import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
+import { MAX_PROFILE_PICTURE_SIZE } from '@/lib/uploads/utils/validation'
 import { DELETE } from '@/app/api/files/upload/route'
 import { PUT } from '@/app/api/organizations/[id]/route'
 import { PATCH } from '@/app/api/users/me/profile/route'
@@ -164,7 +164,7 @@ it.each(['account', 'team'])(
     ]) {
       expect((await save(invalid)).status).toBe(403)
     }
-    const oversized = await uploadReceipt({ provider: 'azure', size: MAX_FILE_SIZE + 1 })
+    const oversized = await uploadReceipt({ provider: 'azure', size: MAX_PROFILE_PICTURE_SIZE + 1 })
     expect((await save(image, oversized)).status).toBe(403)
     expect((await save(repeated.replace('azure', 's3'), receipt)).status).toBe(403)
     expect((await save(repeated.replace('.png//', '.png%2F'), receipt)).status).toBe(403)
@@ -172,7 +172,7 @@ it.each(['account', 'team'])(
       403
     )
     expect(f.size).not.toHaveBeenCalled()
-    f.size.mockResolvedValueOnce(MAX_FILE_SIZE + 1)
+    f.size.mockResolvedValueOnce(MAX_PROFILE_PICTURE_SIZE + 1)
     expect((await save(image, receipt)).status).toBe(409)
     expect(f.advisory).toHaveBeenCalledBefore(f.size)
     expect(f.commit).not.toHaveBeenCalled()

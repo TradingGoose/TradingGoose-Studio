@@ -3,6 +3,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { VERCEL_BLOB_CONFIG, type VercelBlobAccess } from '@/lib/uploads/core/setup'
 import { assertStorageReferenceAccess, extractStorageKey } from '@/lib/uploads/utils/file-utils'
+import { readStorageBody } from '@/lib/uploads/utils/read-storage-body'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { createVercelDownloadToken } from './download-token'
 
@@ -113,16 +114,10 @@ export async function uploadToVercel(
   }
 }
 
-export async function downloadFromVercel(key: string): Promise<Buffer>
-
 export async function downloadFromVercel(
   key: string,
-  customConfig: CustomVercelConfig
-): Promise<Buffer>
-
-export async function downloadFromVercel(
-  key: string,
-  customConfig?: CustomVercelConfig
+  customConfig?: CustomVercelConfig,
+  maxBytes?: number
 ): Promise<Buffer> {
   const config = getConfig(customConfig)
   const result = await get(key, {
@@ -134,8 +129,7 @@ export async function downloadFromVercel(
     throw new Error(`File not found in Vercel Blob: ${key}`)
   }
 
-  const arrayBuffer = await new Response(result.stream).arrayBuffer()
-  return Buffer.from(arrayBuffer)
+  return readStorageBody(result.stream, key, maxBytes, result.blob.size)
 }
 
 export async function deleteFromVercel(key: string): Promise<void>

@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import {
   BlobSASPermissions,
   BlobServiceClient,
@@ -7,6 +8,7 @@ import {
 } from '@azure/storage-blob'
 import { createLogger } from '@/lib/logs/console/logger'
 import { AZURE_CONFIG } from '@/lib/uploads/core/setup'
+import { readStorageBody } from '@/lib/uploads/utils/read-storage-body'
 
 const logger = createLogger('AzureClient')
 
@@ -266,27 +268,10 @@ export async function getPresignedUrlWithConfig(
   return `${blockBlobClient.url}?${sasToken}`
 }
 
-/**
- * Download a file from Azure storage
- * @param key File key
- * @returns File buffer
- */
-export async function downloadFromAzure(key: string): Promise<Buffer>
-
-/**
- * Download a file from Azure storage with custom configuration
- * @param key File key
- * @param customConfig Custom Azure configuration
- * @returns File buffer
- */
 export async function downloadFromAzure(
   key: string,
-  customConfig: CustomAzureConfig
-): Promise<Buffer>
-
-export async function downloadFromAzure(
-  key: string,
-  customConfig?: CustomAzureConfig
+  customConfig?: CustomAzureConfig,
+  maxBytes?: number
 ): Promise<Buffer> {
   let azureServiceClient: BlobServiceClient
   let containerName: string
@@ -319,9 +304,12 @@ export async function downloadFromAzure(
   if (!downloadBlockBlobResponse.readableStreamBody) {
     throw new Error('Failed to get readable stream from Azure download')
   }
-  const downloaded = await streamToBuffer(downloadBlockBlobResponse.readableStreamBody)
-
-  return downloaded
+  return readStorageBody(
+    Readable.toWeb(downloadBlockBlobResponse.readableStreamBody as Readable),
+    key,
+    maxBytes,
+    downloadBlockBlobResponse.contentLength
+  )
 }
 
 /**
@@ -369,22 +357,6 @@ export async function deleteFromAzure(
   const blockBlobClient = containerClient.getBlockBlobClient(key)
 
   await blockBlobClient.deleteIfExists()
-}
-
-/**
- * Helper function to convert a readable stream to a Buffer
- */
-async function streamToBuffer(readableStream: NodeJS.ReadableStream): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    readableStream.on('data', (data) => {
-      chunks.push(data instanceof Buffer ? data : Buffer.from(data))
-    })
-    readableStream.on('end', () => {
-      resolve(Buffer.concat(chunks))
-    })
-    readableStream.on('error', reject)
-  })
 }
 
 // Multipart upload interfaces

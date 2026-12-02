@@ -59,6 +59,26 @@ describe('localized public profile', () => {
   })
 
   it.each([
+    [githubAvatar, profile.about, githubAvatar],
+    [
+      '/api/files/serve/s3/private-key.webp?context=general',
+      profile.about,
+      '/api/users/jane.doe/avatar',
+    ],
+    [null, null, null],
+  ])('builds profile share cards for image %s', async (image, about, expectedImage) => {
+    mocks.limit.mockResolvedValue([{ ...profile, image, about }])
+    const metadata = await generateMetadata(props)
+    const preview = {
+      title: profile.name,
+      description: about || '@jane.doe',
+      images: expectedImage ? [{ url: expectedImage, alt: profile.name }] : [],
+    }
+    expect(metadata.twitter).toEqual({ ...preview, card: 'summary' })
+    expect(metadata.openGraph).toMatchObject({ ...preview, type: 'profile' })
+  })
+
+  it.each([
     ['load', githubAvatar, githubAvatar],
     ['error', githubAvatar, githubAvatar],
     ['error', blockedAvatar, blockedAvatar],

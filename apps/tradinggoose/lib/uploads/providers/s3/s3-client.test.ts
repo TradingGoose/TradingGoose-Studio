@@ -71,7 +71,7 @@ it.each([undefined, 1800])('signs with expiration %s', async (expiresIn) => {
 it('downloads all stream chunks', async () => {
   const { downloadFromS3 } = await import('./s3-client')
   f.send.mockResolvedValueOnce({
-    Body: Readable.from([Buffer.from('chunk1'), Buffer.from('chunk2')]),
+    Body: { transformToWebStream: () => new Blob(['chunk1', 'chunk2']).stream() },
   })
   expect(await downloadFromS3('file.txt')).toEqual(Buffer.from('chunk1chunk2'))
   expect(f.get).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: 'file.txt' })
@@ -84,7 +84,7 @@ it('propagates stream failures', async () => {
       this.destroy(new Error('Stream failed'))
     },
   })
-  f.send.mockResolvedValueOnce({ Body: stream })
+  f.send.mockResolvedValueOnce({ Body: { transformToWebStream: () => Readable.toWeb(stream) } })
   await expect(downloadFromS3('file.txt')).rejects.toThrow('Stream failed')
 })
 it('deletes the exact object', async () => {
@@ -120,4 +120,19 @@ it.each([true, false])('initializes explicit credentials=%s once', async (explic
       ? { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key' }
       : undefined,
   })
+})
+
+it('cancels an oversized stored object before reading its body', async () => {
+  const pull = vi.fn()
+  const cancel = vi.fn()
+  f.send.mockResolvedValueOnce({
+    ContentLength: 6,
+    Body: {
+      transformToWebStream: () => new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
+    },
+  })
+  const { downloadFromS3 } = await import('./s3-client')
+  await expect(downloadFromS3('photo.png', undefined, 5)).rejects.toThrow('maximum size')
+  expect(pull).not.toHaveBeenCalled()
+  expect(cancel).toHaveBeenCalledOnce()
 })

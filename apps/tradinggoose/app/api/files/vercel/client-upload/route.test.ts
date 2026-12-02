@@ -176,26 +176,31 @@ describe('/api/files/vercel/client-upload', () => {
     }
   )
 
-  it('rejects oversized uploads before generating a client token', async () => {
-    const { POST } = await import('@/app/api/files/vercel/client-upload/route')
-    const authorization = await createAuthorization({ size: 101 * 1024 * 1024 })
-    const request = createTokenRequest('knowledge-base', {
-      pathname: 'kb/1712345678-report.pdf',
-      clientPayload: JSON.stringify({
-        clientUploadAuthorization: authorization,
-        pathname: 'kb/1712345678-report.pdf',
-        fileName: 'report.pdf',
-        contentType: 'application/pdf',
-        fileSize: 101 * 1024 * 1024,
-      }),
-    })
+  it.each([
+    ['knowledge-base', 'kb/1712345678-report.pdf', 'application/pdf', 100 * 1024 * 1024 + 1],
+    ['profile-pictures', 'profile-pictures/user-123/photo.webp', 'image/webp', 5 * 1024 * 1024 + 1],
+  ] as const)(
+    'rejects oversized %s uploads before generating a client token',
+    async (context, pathname, contentType, size) => {
+      const { POST } = await import('@/app/api/files/vercel/client-upload/route')
+      const authorization = await createAuthorization({ context, pathname, contentType, size })
+      const request = createTokenRequest(context, {
+        pathname,
+        clientPayload: JSON.stringify({
+          clientUploadAuthorization: authorization,
+          pathname,
+          contentType,
+          fileSize: size,
+        }),
+      })
 
-    const response = await POST(request)
-    const data = await response.json()
+      const response = await POST(request)
+      const data = await response.json()
 
-    expect(response.status).toBe(400)
-    expect(data.error).toContain('exceeds maximum allowed size')
-  })
+      expect(response.status).toBe(400)
+      expect(data.error).toContain('exceeds maximum allowed size')
+    }
+  )
 
   it('rejects Copilot object uploads', async () => {
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
@@ -236,7 +241,7 @@ describe('/api/files/vercel/client-upload', () => {
 
     expect(response.status).toBe(400)
     expect(data.error).toBe(
-      'Only image files (JPEG, PNG, GIF, WebP, SVG) are allowed for profile picture uploads'
+      'Only JPEG, PNG, GIF and WebP images are allowed for profile picture uploads'
     )
   })
 

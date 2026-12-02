@@ -39,6 +39,7 @@ export interface UploadFileOptions {
 export interface DownloadFileOptions {
   key: string
   context?: StorageContext
+  maxBytes?: number
 }
 
 export interface DeleteFileOptions {
@@ -172,7 +173,7 @@ export async function getProfileImageSize(key: string) {
  * Download a file from the configured storage provider
  */
 export async function downloadFile(options: DownloadFileOptions): Promise<Buffer> {
-  const { key, context } = options
+  const { key, context, maxBytes } = options
 
   logger.info(`Downloading file: ${key}${context ? ` (context: ${context})` : ''}`)
 
@@ -187,12 +188,12 @@ export async function downloadFile(options: DownloadFileOptions): Promise<Buffer
         accountKey: config.accountKey,
         connectionString: config.connectionString,
       }
-      return downloadFromAzure(key, azureConfig)
+      return downloadFromAzure(key, azureConfig, maxBytes)
     }
 
     if (USE_VERCEL_STORAGE) {
       const { downloadFromVercel } = await import('../providers/vercel/vercel-client')
-      return downloadFromVercel(key, createVercelConfig(config))
+      return downloadFromVercel(key, createVercelConfig(config), maxBytes)
     }
 
     if (USE_S3_STORAGE) {
@@ -201,12 +202,12 @@ export async function downloadFile(options: DownloadFileOptions): Promise<Buffer
         bucket: config.bucket!,
         region: config.region!,
       }
-      return downloadFromS3(key, s3Config)
+      return downloadFromS3(key, s3Config, maxBytes)
     }
   }
 
   const { downloadFile: defaultDownload } = await import('./storage-client')
-  return defaultDownload(key)
+  return defaultDownload(key, maxBytes)
 }
 
 /**

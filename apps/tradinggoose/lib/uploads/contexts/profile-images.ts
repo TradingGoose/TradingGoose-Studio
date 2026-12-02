@@ -12,7 +12,7 @@ import { getServePathPrefix } from '@/lib/uploads/core/storage-client'
 import { deleteFile, getProfileImageSize } from '@/lib/uploads/core/storage-service'
 import { verifyUploadToken } from '@/lib/uploads/core/upload-token'
 import { assertStorageReferenceAccess, StorageAccessError } from '@/lib/uploads/utils/file-utils'
-import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
+import { MAX_PROFILE_PICTURE_SIZE } from '@/lib/uploads/utils/validation'
 import { getBaseUrl } from '@/lib/urls/utils'
 
 const logger = createLogger('ProfileImages')
@@ -79,7 +79,7 @@ export async function assertProfileImageUpload(
     receipt.context !== 'profile-pictures' ||
     !Number.isSafeInteger(receipt.size) ||
     receipt.size <= 0 ||
-    receipt.size > MAX_FILE_SIZE ||
+    receipt.size > MAX_PROFILE_PICTURE_SIZE ||
     key !== receipt.pathname
   ) {
     throw new APIError('FORBIDDEN', { message: 'Upload this image before using it in a profile' })

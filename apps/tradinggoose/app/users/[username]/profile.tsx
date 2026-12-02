@@ -29,36 +29,44 @@ const getPublicProfile = cache(async (username: string) => {
     .where(eq(user.username, username.toLowerCase()))
     .limit(1)
   if (!profile?.username) notFound()
-  return profile
+  const { image } = profile
+  const avatarSrc = image?.startsWith('/api/files/serve/')
+    ? `/api/users/${profile.username}/avatar`
+    : image && /^https?:\/\//i.test(image)
+      ? image
+      : undefined
+  return { ...profile, avatarSrc }
 })
 
 export async function generateMetadata({ params }: ProfileProps): Promise<Metadata> {
-  const profile = await getPublicProfile((await params).username)
+  const { name, username, avatarSrc, about } = await getPublicProfile((await params).username)
   const locale = await getLocale()
-  const path = `/users/${profile.username}`
+  const path = `/users/${username}`
+  const description = about || `@${username}`
+  const preview = {
+    title: name,
+    description,
+    images: avatarSrc ? [{ url: avatarSrc, alt: name }] : [],
+  }
   return {
-    title: profile.name,
-    description: profile.about ?? undefined,
+    title: name,
+    description,
     alternates: buildLocalizedAlternates(locale, path),
     openGraph: {
+      ...preview,
       type: 'profile',
-      title: profile.name,
       url: localizeSiteUrl(locale, path),
       locale: getOpenGraphLocale(locale),
     },
+    twitter: { ...preview, card: 'summary' },
   }
 }
 
 export default async function Profile({ params }: ProfileProps) {
-  const { name, username, image, about, profileLinks } = await getPublicProfile(
+  const { name, username, avatarSrc, about, profileLinks } = await getPublicProfile(
     (await params).username
   )
   const copy = getPublicCopy(await getLocale()).workspace.settingsModal.profile
-  const avatarSrc = image?.startsWith('/api/files/serve/')
-    ? `/api/users/${username}/avatar`
-    : image && /^https?:\/\//i.test(image)
-      ? image
-      : undefined
 
   return (
     <div className={soehne.className}>

@@ -11,6 +11,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { env } from '@/lib/env'
 import { S3_CONFIG, S3_KB_CONFIG } from '@/lib/uploads/core/setup'
+import { readStorageBody } from '@/lib/uploads/utils/read-storage-body'
 
 // Lazily create a single S3 client instance.
 let _s3Client: S3Client | null = null
@@ -209,22 +210,11 @@ export async function getPresignedUrlWithConfig(
   return getSignedUrl(getS3Client(), command, { expiresIn })
 }
 
-/**
- * Download a file from S3
- * @param key S3 object key
- * @returns File buffer
- */
-export async function downloadFromS3(key: string): Promise<Buffer>
-
-/**
- * Download a file from S3 with custom bucket configuration
- * @param key S3 object key
- * @param customConfig Custom S3 configuration
- * @returns File buffer
- */
-export async function downloadFromS3(key: string, customConfig: CustomS3Config): Promise<Buffer>
-
-export async function downloadFromS3(key: string, customConfig?: CustomS3Config): Promise<Buffer> {
+export async function downloadFromS3(
+  key: string,
+  customConfig?: CustomS3Config,
+  maxBytes?: number
+): Promise<Buffer> {
   const config = customConfig || { bucket: S3_CONFIG.bucket, region: S3_CONFIG.region }
 
   const command = new GetObjectCommand({
@@ -233,15 +223,13 @@ export async function downloadFromS3(key: string, customConfig?: CustomS3Config)
   })
 
   const response = await getS3Client().send(command)
-  const stream = response.Body as any
-
-  // Convert stream to buffer
-  return new Promise<Buffer>((resolve, reject) => {
-    const chunks: Buffer[] = []
-    stream.on('data', (chunk: Buffer) => chunks.push(chunk))
-    stream.on('end', () => resolve(Buffer.concat(chunks)))
-    stream.on('error', reject)
-  })
+  if (!response.Body) throw new Error('Missing S3 download body')
+  return readStorageBody(
+    response.Body.transformToWebStream(),
+    key,
+    maxBytes,
+    response.ContentLength
+  )
 }
 
 /**

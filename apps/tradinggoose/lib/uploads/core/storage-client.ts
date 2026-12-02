@@ -18,27 +18,27 @@ export type FileInfo = {
  * @param key File key/name
  * @returns File buffer
  */
-export async function downloadFile(key: string): Promise<Buffer> {
+export async function downloadFile(key: string, maxBytes?: number): Promise<Buffer> {
   if (USE_AZURE_STORAGE) {
     logger.info(`Downloading file from Azure storage: ${key}`)
     const { downloadFromAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-    return downloadFromAzure(key)
+    return downloadFromAzure(key, undefined, maxBytes)
   }
 
   if (USE_VERCEL_STORAGE) {
     logger.info(`Downloading file from Vercel Blob: ${key}`)
     const { downloadFromVercel } = await import('@/lib/uploads/providers/vercel/vercel-client')
-    return downloadFromVercel(key)
+    return downloadFromVercel(key, undefined, maxBytes)
   }
 
   if (USE_S3_STORAGE) {
     logger.info(`Downloading file from S3: ${key}`)
     const { downloadFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-    return downloadFromS3(key)
+    return downloadFromS3(key, undefined, maxBytes)
   }
 
   logger.info(`Downloading file from local storage: ${key}`)
-  const { readFile } = await import('fs/promises')
+  const { open, readFile } = await import('fs/promises')
   const { join, resolve, sep } = await import('path')
   const { UPLOAD_DIR_SERVER } = await import('@/lib/uploads/core/setup.server')
 
@@ -54,6 +54,16 @@ export async function downloadFile(key: string): Promise<Buffer> {
   }
 
   try {
+    if (maxBytes !== undefined) {
+      const { readStorageBody } = await import('../utils/read-storage-body')
+      const file = await open(filePath, 'r')
+      try {
+        const { size } = await file.stat()
+        return await readStorageBody(file.readableWebStream(), key, maxBytes, size)
+      } finally {
+        await file.close()
+      }
+    }
     return await readFile(filePath)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
