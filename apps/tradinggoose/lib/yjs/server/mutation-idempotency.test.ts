@@ -35,19 +35,17 @@ const database = vi.hoisted(() => {
       return record === undefined ? [] : [{ result: record }]
     }
     store.limit = rows
-    store.returning = async () => {
+    const insert = async () => {
       await lock()
       if (state.record !== undefined) return []
       store.set({ result: pending?.result })
       return [{ key: pending?.key }]
     }
-    store.onConflictDoNothing = () => ({ returning: store.returning })
-    store.onConflictDoUpdate = async ({ set }: { set: { result: { fingerprint: string } } }) => {
-      await lock()
-      const existing = state.record as { fingerprint: string; result?: string } | undefined
-      if (!existing || (existing.fingerprint === set.result.fingerprint && !('result' in existing)))
-        store.set(set)
-    }
+    store.onConflictDoNothing = () => ({
+      returning: insert,
+      then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) =>
+        insert().then(resolve, reject),
+    })
     return store
   }
   const store = makeStore()
@@ -285,21 +283,5 @@ it.each(['commit', 'rollback'] as const)(
     await expect(settleRealtimeMutation(request, refused)).resolves.toBe(
       outcome === 'commit' ? saved : refused
     )
-  }
-)
-
-it.each([true, false])(
-  'settles the matching interrupted claim (saved result: %s)',
-  async (saved) => {
-    const request = mutation()
-    const receipt = JSON.stringify({ success: true })
-    const refused = JSON.stringify({ success: false })
-    database.state.record = {
-      fingerprint: request.fingerprint,
-      claimId: 'interrupted',
-      ...(saved ? { result: receipt } : {}),
-    }
-    await expect(settleRealtimeMutation(request, refused)).resolves.toBe(saved ? receipt : refused)
-    await expect(begin(request)).rejects.toMatchObject({ status: 425 })
   }
 )

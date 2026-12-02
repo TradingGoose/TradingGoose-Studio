@@ -107,18 +107,15 @@ export async function settleRealtimeMutation(
 ): Promise<string> {
   return db.transaction(async (tx) => {
     // A conflicting insert waits for the writer before the next statement reads its outcome.
-    const outcome = { fingerprint: mutation.fingerprint, result: failureResult }
     await tx
       .insert(idempotencyKey)
       .values({
         key: mutation.requestId,
         namespace: MUTATION_NAMESPACE,
-        result: outcome,
+        result: { fingerprint: mutation.fingerprint, result: failureResult },
       })
-      .onConflictDoUpdate({
+      .onConflictDoNothing({
         target: [idempotencyKey.key, idempotencyKey.namespace],
-        set: { result: outcome },
-        setWhere: sql`${idempotencyKey.result}->>'fingerprint' = ${mutation.fingerprint} and (${idempotencyKey.result}->'result') is null`,
       })
     const result = await inspectRealtimeMutation(mutation, tx)
     if (result === null) fail(500, 'Realtime mutation outcome is unavailable')

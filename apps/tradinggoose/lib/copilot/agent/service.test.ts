@@ -207,12 +207,6 @@ vi.mock('@tradinggoose/db', () => {
           | { id: string; identifier: string; value: string }
           | { key: string; namespace: string; result: unknown }
       ) => ({
-        onConflictDoUpdate: async () => {
-          if ('key' in row) {
-            const key = `${row.namespace}:${row.key}`
-            if (!m.mutations.has(key)) m.mutations.set(key, row)
-          }
-        },
         onConflictDoNothing: () => {
           const returning = async () => {
             if ('key' in row) {
