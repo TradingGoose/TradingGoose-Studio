@@ -16,9 +16,10 @@ import { Textarea } from '@/components/ui/textarea'
 import { LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
 import { cn } from '@/lib/utils'
 import { stringifySubBlockValue } from '@/lib/workflows/subblock-values'
-import { useWorkflowVariables } from '@/lib/yjs/use-workflow-doc'
+import { useBlock, useWorkflowVariables } from '@/lib/yjs/use-workflow-doc'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import type { Variable, VariableType } from '@/stores/variables/types'
+import { normalizeBlockName } from '@/stores/workflows/utils'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkflowId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 import { useWorkflowBlockEditorCopy } from '@/widgets/widgets/editor_workflow/copy'
@@ -66,6 +67,7 @@ export function VariablesInput({
   const [cursorPosition, setCursorPosition] = useState(0)
   const [activeFieldId, setActiveFieldId] = useState<string | null>(null)
   const [activeSourceBlockId, setActiveSourceBlockId] = useState<string | null>(null)
+  const droppedBlock = useBlock(activeSourceBlockId ?? '')
   const valueInputRefs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement>>({})
   const overlayRefs = useRef<Record<string, HTMLDivElement>>({})
   const [dragHighlight, setDragHighlight] = useState<Record<string, boolean>>({})
@@ -112,6 +114,14 @@ export function VariablesInput({
     setStoreValue(assignments.map((a) => (a.id === id ? { ...a, ...updates } : a)))
   }
 
+  const updateValueAndCaret = (assignmentId: string, value: string, caret: number) => {
+    updateAssignment(assignmentId, { value })
+    const input = valueInputRefs.current[assignmentId]
+    requestAnimationFrame(() => {
+      if (input?.value === value) input.setSelectionRange(caret, caret)
+    })
+  }
+
   const handleVariableSelect = (assignmentId: string, variableId: string) => {
     const selectedVariable = currentWorkflowVariables.find((v) => v.id === variableId)
     if (selectedVariable) {
@@ -135,7 +145,16 @@ export function VariablesInput({
       setCursorPosition(selectionStart)
       setActiveFieldId(assignmentId)
 
-      setShowTags(checkTagTrigger(newValue, selectionStart).show)
+      const { show, searchTerm } = checkTagTrigger(newValue, selectionStart)
+      setShowTags(show)
+      if (
+        activeSourceBlockId &&
+        (assignmentId !== activeFieldId ||
+          !droppedBlock ||
+          !searchTerm.startsWith(`${normalizeBlockName(droppedBlock.name || droppedBlock.type)}.`))
+      ) {
+        setActiveSourceBlockId(null)
+      }
     }
   }
 
@@ -149,25 +168,17 @@ export function VariablesInput({
       const currentValue = input.value
       const dropPosition = input.selectionStart ?? currentValue.length
       const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
-      updateAssignment(assignmentId, { value: newValue })
+      updateValueAndCaret(assignmentId, newValue, dropPosition + 1)
       setActiveFieldId(assignmentId)
       setCursorPosition(dropPosition + 1)
       setShowTags(true)
 
+      let sourceBlockId = null
       try {
         const data = JSON.parse(e.dataTransfer.getData('application/json'))
-        if (data?.connectionData?.sourceBlockId) {
-          setActiveSourceBlockId(data.connectionData.sourceBlockId)
-        }
+        sourceBlockId = data?.connectionData?.sourceBlockId ?? null
       } catch {}
-
-      setTimeout(() => {
-        const el = valueInputRefs.current[assignmentId]
-        if (el && typeof (el as any).selectionStart === 'number') {
-          ;(el as any).selectionStart = dropPosition + 1
-          ;(el as any).selectionEnd = dropPosition + 1
-        }
-      }, 0)
+      setActiveSourceBlockId(sourceBlockId)
     }
   }
 
@@ -384,7 +395,9 @@ export function VariablesInput({
                     {showTags && activeFieldId === assignment.id && (
                       <TagDropdown
                         visible={showTags}
-                        onSelect={(value) => updateAssignment(assignment.id, { value })}
+                        onSelect={(value, caret) =>
+                          updateValueAndCaret(assignment.id, value, caret)
+                        }
                         blockId={blockId}
                         activeSourceBlockId={activeSourceBlockId}
                         inputValue={inputValue}

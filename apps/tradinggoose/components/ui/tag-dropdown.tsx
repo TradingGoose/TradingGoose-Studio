@@ -16,6 +16,7 @@ import type { BlockConfig } from '@/blocks/types'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import { useModelRegistry } from '@/stores/model-registry'
 import type { Variable } from '@/stores/variables/types'
+import { normalizeBlockName } from '@/stores/workflows/utils'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 
 interface BlockTagGroup {
@@ -37,7 +38,7 @@ interface NestedBlockTagGroup extends BlockTagGroup {
 
 interface TagDropdownProps {
   visible: boolean
-  onSelect: (newValue: string) => void
+  onSelect: (newValue: string, caret: number) => void
   blockId: string
   activeSourceBlockId: string | null
   className?: string
@@ -50,18 +51,9 @@ interface TagDropdownProps {
   allowContextualTags?: boolean
 }
 
-export const checkTagTrigger = (text: string, cursorPosition: number): { show: boolean } => {
-  if (cursorPosition >= 1) {
-    const textBeforeCursor = text.slice(0, cursorPosition)
-    const lastOpenBracket = textBeforeCursor.lastIndexOf('<')
-    const lastCloseBracket = textBeforeCursor.lastIndexOf('>')
-
-    // Show if we have an unclosed '<' that's not part of a completed tag
-    if (lastOpenBracket !== -1 && (lastCloseBracket === -1 || lastCloseBracket < lastOpenBracket)) {
-      return { show: true }
-    }
-  }
-  return { show: false }
+export const checkTagTrigger = (text: string, cursorPosition: number) => {
+  const term = text.slice(0, Math.max(0, cursorPosition)).match(/<([^<>]*)$/)?.[1]
+  return { show: term !== undefined, searchTerm: term?.toLowerCase() ?? '' }
 }
 
 const BLOCK_COLORS = {
@@ -92,10 +84,6 @@ const getBoundaryRect = (anchor: HTMLElement): DOMRect | null => {
     current = current.parentElement
   }
   return null
-}
-
-const normalizeBlockName = (blockName: string): string => {
-  return blockName.replace(/\s+/g, '').toLowerCase()
 }
 
 const normalizeVariableName = (variableName: string): string => {
@@ -259,9 +247,7 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
   const workflowVariables = useMemo(() => Object.values(yjsVariables) as Variable[], [yjsVariables])
 
   const searchTerm = useMemo(() => {
-    const textBeforeCursor = inputValue.slice(0, cursorPosition)
-    const match = textBeforeCursor.match(/<([^>]*)$/)
-    return match ? match[1].toLowerCase() : ''
+    return checkTagTrigger(inputValue, cursorPosition).searchTerm
   }, [inputValue, cursorPosition])
 
   const matchesOutputConstraints = useCallback(
@@ -868,12 +854,11 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
         }
       }
 
-      const newValue =
-        lastOpenBracket === -1
-          ? `${textBeforeCursor}<${processedTag}>${textAfterCursor}`
-          : `${textBeforeCursor.slice(0, lastOpenBracket)}<${processedTag}>${remainingTextAfterCursor}`
-
-      onSelect(newValue)
+      const prefix =
+        lastOpenBracket === -1 ? textBeforeCursor : textBeforeCursor.slice(0, lastOpenBracket)
+      const completed = `${prefix}<${processedTag}>`
+      const suffix = lastOpenBracket === -1 ? textAfterCursor : remainingTextAfterCursor
+      onSelect(completed + suffix, completed.length)
       onClose?.()
     },
     [inputValue, cursorPosition, onSelect, onClose]

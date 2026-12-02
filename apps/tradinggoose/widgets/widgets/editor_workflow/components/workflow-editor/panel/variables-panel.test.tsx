@@ -51,20 +51,23 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
     { id: 'd', variableId: 'list', variableName: 'list', type: 'array', value: [1, 2] },
     { id: 'e', variableId: 'zero', variableName: 'zero', type: 'number', value: 0 },
   ]
+  const vars = {
+    id: 'vars',
+    type: 'variables',
+    name: 'Variables',
+    position: { x: 0, y: 0 },
+    enabled: true,
+    outputs: {},
+    subBlocks: { variables: { id: 'variables', type: 'variables-input' as const, value: '' } },
+  }
   setWorkflowState(
     doc,
     createWorkflowSnapshot({
       blocks: {
-        vars: {
-          id: 'vars',
-          type: 'variables',
-          name: 'Variables',
-          position: { x: 0, y: 0 },
-          enabled: true,
-          outputs: {},
-          subBlocks: { variables: { id: 'variables', type: 'variables-input', value: '' } },
-        },
+        vars,
+        source: { ...vars, id: 'source', name: 'Price Source' },
       },
+      edges: [{ id: 'incoming', source: 'source', target: 'vars' }],
     })
   )
   setVariables(
@@ -106,6 +109,7 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
     await select(null)
     setWorkflowSubBlockValues(doc, [
       { blockId: 'vars', subBlockId: 'variables', value: assignments },
+      { blockId: 'source', subBlockId: 'variables', value: [assignments[0]] },
     ])
     await select('vars')
     expect(errors).toEqual([])
@@ -133,11 +137,36 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
     const restored = container.querySelector('textarea')!
     expect(restored).toHaveValue('{"lots":')
     const prefix = '{"lots":"<variable.lim'
-    await edit(restored, prefix + '","active":true}', prefix.length)
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-    })
+    await edit(restored, `${prefix}","active":true}`, prefix.length)
+    const confirm = async () => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      })
+      await new Promise(requestAnimationFrame)
+    }
+    await confirm()
     expect(JSON.parse(restored.value)).toEqual({ lots: '<variable.limit>', active: true })
+    const caret = '{"lots":"<variable.limit>'.length
+    expect([restored.selectionStart, restored.selectionEnd]).toEqual([caret, caret])
+
+    for (const [query, expected] of [
+      ['', '<pricesource.limit>'],
+      ['pricesource.lim', '<pricesource.limit>'],
+      ['variable.lim', '<variable.limit>'],
+      ['lim', '<variable.limit>'],
+    ]) {
+      await edit(restored, '')
+      const drop = new Event('drop', { bubbles: true, cancelable: true })
+      Object.defineProperty(drop, 'dataTransfer', {
+        value: { getData: () => JSON.stringify({ connectionData: { sourceBlockId: 'source' } }) },
+      })
+      await act(async () => {
+        restored.dispatchEvent(drop)
+      })
+      if (query) await edit(restored, `<${query}`)
+      await confirm()
+      expect(restored.value).toBe(expected)
+    }
   } finally {
     await act(async () => root.unmount())
     container.remove()
