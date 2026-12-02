@@ -14,6 +14,7 @@ import {
   isEntityListSessionId,
   parseYjsTransportEnvelope,
 } from '@/lib/copilot/review-sessions/identity'
+import { verifyReviewTargetAccess } from '@/lib/copilot/review-sessions/permissions'
 import {
   INTERNAL_YJS_ACTOR_HEADER,
   INTERNAL_YJS_DEADLINE_HEADER,
@@ -63,11 +64,12 @@ import {
   ReviewTargetBootstrapError,
 } from '@/lib/yjs/server/bootstrap-review-target'
 import {
-  claimRealtimeMutation,
-  completeRealtimeMutation,
   createRealtimeMutation,
   inspectRealtimeMutation,
+  REALTIME_MUTATION_RECEIPT_SUFFIX,
   type RealtimeMutation,
+  RealtimeMutationConflictError,
+  settleRealtimeMutation,
 } from '@/lib/yjs/server/mutation-idempotency'
 import {
   runYjsRevocationTransaction,
@@ -90,6 +92,7 @@ import {
   acquireDocument,
   drainYjsSessionTargets,
   persistStagedDocuments,
+  queueDocumentMutation,
   YjsDocumentDrainingError,
 } from '@/socket-server/yjs/upstream-utils'
 import {
@@ -194,20 +197,20 @@ function requireInternalActorUserId(req: IncomingMessage): string {
 function requireRealtimeMutation(
   req: IncomingMessage,
   actorUserId: string,
-  body: unknown
+  body: unknown,
+  pathname = new URL(req.url ?? '/', 'http://internal').pathname
 ): RealtimeMutation {
   return createRealtimeMutation({
     requestId: req.headers[INTERNAL_YJS_REQUEST_ID_HEADER],
     deadline: req.headers[INTERNAL_YJS_DEADLINE_HEADER],
     method: req.method ?? '',
-    pathname: new URL(req.url ?? '/', 'http://internal').pathname,
+    pathname,
     actorUserId,
     body,
   })
 }
 
-async function readRealtimeMutationReplay(mutation: RealtimeMutation) {
-  const recorded = await inspectRealtimeMutation(mutation)
+function readRealtimeMutationReplay(recorded: string | null) {
   if (recorded === null) return undefined
   const result = JSON.parse(recorded)
   if (result?.success === false) {
@@ -239,6 +242,7 @@ function getYjsRequestErrorResponse(error: unknown, fallback?: string) {
   if (
     error instanceof InvalidInternalYjsRequestError ||
     error instanceof McpServerSecretPlaceholderError ||
+    error instanceof RealtimeMutationConflictError ||
     error instanceof ReviewTargetBootstrapError ||
     error instanceof YjsAuthError ||
     error instanceof YjsSessionAdmissionError ||
@@ -247,6 +251,10 @@ function getYjsRequestErrorResponse(error: unknown, fallback?: string) {
   )
     return { status, body: { error: error.message } }
   return { status, body: { error: fallback } }
+}
+
+function serializeMutationFailure(error: unknown, fallback?: string) {
+  return JSON.stringify({ success: false, response: getYjsRequestErrorResponse(error, fallback) })
 }
 
 function sendYjsRequestError(res: ServerResponse, error: unknown, fallback: string): void {
@@ -466,31 +474,75 @@ async function withSavedDocument<T>(
     },
     async (doc) => {
       if (!mutation) return use(doc)
-      const replay = await readRealtimeMutationReplay(mutation)
+      const replay = readRealtimeMutationReplay(await inspectRealtimeMutation(mutation))
       if (replay !== undefined) return replay ?? undefined
-      const claimId = crypto.randomUUID()
-      let failureResult: string | undefined
       try {
-        await claimRealtimeMutation(mutation, claimId)
         return await use(doc)
       } catch (error) {
-        failureResult = JSON.stringify({
-          success: false,
-          response: getYjsRequestErrorResponse(error, failureMessage),
-        })
-        throw error
-      } finally {
-        for (;;) {
-          try {
-            await completeRealtimeMutation(mutation, claimId, failureResult)
-            break
-          } catch {
-            await new Promise((resolve) => setTimeout(resolve, 250))
-          }
-        }
+        // A lost COMMIT reply may already have saved the successful result.
+        const receipt = await settleRealtimeMutation(
+          mutation,
+          serializeMutationFailure(error, failureMessage)
+        )
+        return readRealtimeMutationReplay(receipt)
       }
     }
   )
+}
+
+function dashboardEditScope(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new InvalidInternalYjsRequestError('Invalid dashboard edit body')
+  const body = raw as Record<string, unknown>
+  const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : ''
+  const ownerUserId = typeof body.ownerUserId === 'string' ? body.ownerUserId.trim() : ''
+  if (!workspaceId || !ownerUserId)
+    throw new InvalidInternalYjsRequestError('workspaceId and ownerUserId are required')
+  return { workspaceId, ownerUserId, body }
+}
+
+async function confirmSavedMutation(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+  kind: 'workflow' | 'entity' | 'dashboard_layout',
+  writePath: string
+): Promise<void> {
+  try {
+    const actor = requireInternalActorUserId(req)
+    const body = await readJsonBody(req)
+    const mutation = requireRealtimeMutation(req, actor, body, writePath)
+    // The singleton's queue covers saves of dirty editor state and dashboard session cleanup.
+    const receipt = await queueDocumentMutation(sessionId, { editsDocument: false }, async () => {
+      let refusal: string | undefined
+      try {
+        const entity = kind === 'entity' ? parseApplyEntityStateRequest(body) : undefined
+        const dashboard = kind === 'dashboard_layout' ? dashboardEditScope(body) : undefined
+        const descriptor = buildSavedEntityDescriptor(
+          entity?.entityKind ?? (dashboard ? 'dashboard_layout' : 'workflow'),
+          sessionId,
+          entity?.workspaceId ?? dashboard?.workspaceId ?? null,
+          dashboard
+        )
+        const access = await verifyReviewTargetAccess(actor, descriptor, 'write')
+        if (!access.hasAccess) throw new YjsAuthError(403, 'Forbidden')
+      } catch (error) {
+        if (!(error instanceof InvalidInternalYjsRequestError || error instanceof YjsAuthError))
+          throw error
+        refusal = serializeMutationFailure(error)
+      }
+      try {
+        const saved = await settleRealtimeMutation(mutation, refusal ?? '{"success":false}')
+        return refusal ?? saved
+      } catch (error) {
+        if (!(error instanceof RealtimeMutationConflictError)) throw error
+        return refusal ?? serializeMutationFailure(error)
+      }
+    })
+    sendJson(res, 200, { requestId: mutation.requestId, receipt })
+  } catch (error) {
+    sendYjsRequestError(res, error, 'Failed to confirm realtime mutation')
+  }
 }
 
 function applyWorkflowApplyRequest(doc: Y.Doc, body: WorkflowPatch, actorUserId: string): void {
@@ -766,20 +818,12 @@ async function handleInternalDashboardEditRequest(
   try {
     const actorUserId = requireInternalActorUserId(req)
     const raw = await readJsonBody(req)
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new InvalidInternalYjsRequestError('Invalid dashboard edit body')
-    }
-    const body = raw as Record<string, unknown>
+    const { workspaceId, ownerUserId, body } = dashboardEditScope(raw)
     const mutation = requireRealtimeMutation(req, actorUserId, raw)
-    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : ''
-    const ownerUserId = typeof body.ownerUserId === 'string' ? body.ownerUserId.trim() : ''
     const expectedReviewBaseStateHash =
       typeof body.expectedReviewBaseStateHash === 'string'
         ? body.expectedReviewBaseStateHash.trim()
         : ''
-    if (!workspaceId || !ownerUserId) {
-      throw new InvalidInternalYjsRequestError('workspaceId and ownerUserId are required')
-    }
     if (body.mutation !== 'structure' && !expectedReviewBaseStateHash) {
       throw new InvalidInternalYjsRequestError('expectedReviewBaseStateHash is required')
     }
@@ -1097,37 +1141,21 @@ async function handleInternalYjsRequest(
   logger: Logger,
   parsedUrl: URL
 ): Promise<boolean> {
-  const applyId = matchInternalRoute(
-    parsedUrl.pathname,
-    INTERNAL_YJS_WORKFLOW_APPLY_PATH,
-    'POST',
-    req.method
-  )
-  if (applyId) {
-    await handleInternalYjsWorkflowApplyRequest(req, res, logger, applyId)
-    return true
-  }
-
-  const applyEntityId = matchInternalRoute(
-    parsedUrl.pathname,
-    INTERNAL_YJS_ENTITY_APPLY_PATH,
-    'POST',
-    req.method
-  )
-  if (applyEntityId) {
-    await handleInternalYjsEntityApplyRequest(req, res, logger, applyEntityId)
-    return true
-  }
-
-  const dashboardEditId = matchInternalRoute(
-    parsedUrl.pathname,
-    INTERNAL_YJS_DASHBOARD_EDIT_PATH,
-    'POST',
-    req.method
-  )
-  if (dashboardEditId) {
-    await handleInternalDashboardEditRequest(req, res, logger, dashboardEditId)
-    return true
+  const confirm = parsedUrl.pathname.endsWith(REALTIME_MUTATION_RECEIPT_SUFFIX)
+  const writePath = confirm
+    ? parsedUrl.pathname.slice(0, -REALTIME_MUTATION_RECEIPT_SUFFIX.length)
+    : parsedUrl.pathname
+  for (const [kind, pattern, handle] of [
+    ['workflow', INTERNAL_YJS_WORKFLOW_APPLY_PATH, handleInternalYjsWorkflowApplyRequest],
+    ['entity', INTERNAL_YJS_ENTITY_APPLY_PATH, handleInternalYjsEntityApplyRequest],
+    ['dashboard_layout', INTERNAL_YJS_DASHBOARD_EDIT_PATH, handleInternalDashboardEditRequest],
+  ] as const) {
+    const sessionId = matchInternalRoute(writePath, pattern, 'POST', req.method)
+    if (sessionId) {
+      if (confirm) await confirmSavedMutation(req, res, sessionId, kind, writePath)
+      else await handle(req, res, logger, sessionId)
+      return true
+    }
   }
 
   const snapshotId = matchInternalRoute(

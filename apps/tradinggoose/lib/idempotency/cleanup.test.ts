@@ -30,12 +30,6 @@ vi.mock('drizzle-orm', () => ({
   and: (...conditions: unknown[]) => ({ operator: 'and', conditions }),
   eq: (field: unknown, value: unknown) => ({ operator: 'eq', field, value }),
   lt: (field: unknown, value: unknown) => ({ operator: 'lt', field, value }),
-  ne: (field: unknown, value: unknown) => ({ operator: 'ne', field, value }),
-  sql: (strings: TemplateStringsArray, ...values: unknown[]) => ({
-    operator: 'sql',
-    text: strings.join('?'),
-    values,
-  }),
   or: (...conditions: unknown[]) => ({ operator: 'or', conditions }),
 }))
 
@@ -47,15 +41,8 @@ it('deletes a mixed idempotency batch by either composite key', async () => {
   const deletion = mocks.where.mock.lastCall![0] as any
   const selection = mocks.where.mock.calls[0]![0]
   expect(selection).toMatchObject({
-    operator: 'and',
     conditions: expect.arrayContaining([
-      {
-        operator: 'or',
-        conditions: [
-          { operator: 'ne', field: 'namespace', value: 'yjs-mutation' },
-          { operator: 'sql', text: "?->>'completed' = 'true'", values: ['result'] },
-        ],
-      },
+      { operator: 'lt', field: 'createdAt', value: expect.any(Date) },
     ]),
   })
   expect(deletion).toMatchObject({ operator: 'and' })
