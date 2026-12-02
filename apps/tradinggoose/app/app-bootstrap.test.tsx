@@ -43,9 +43,16 @@ it('loads the catalog once across signed-in app routes and refreshes for a diffe
     visit('/workspace/two', 'bob')
     vi.runOnlyPendingTimers()
     expect(load).toHaveBeenCalledTimes(2)
+    useModelRegistry.setState({ status: 'failed' })
+    window.dispatchEvent(new Event('online'))
+    expect(load).toHaveBeenCalledTimes(3)
+    visit('/workspace/two', null)
+    window.dispatchEvent(new Event('online'))
+    expect(load).toHaveBeenCalledTimes(3)
   } finally {
     act(() => root.unmount())
     load.mockRestore()
+    useModelRegistry.setState(useModelRegistry.getInitialState())
     vi.useRealTimers()
     vi.unstubAllGlobals()
   }

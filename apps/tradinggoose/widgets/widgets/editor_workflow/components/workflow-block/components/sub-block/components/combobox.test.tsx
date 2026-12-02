@@ -84,7 +84,7 @@ describe('workflow model and reasoning fields', () => {
     environment.IS_REACT_ACT_ENVIRONMENT = true
     queryClient = new QueryClient()
     queryClient.setQueryData(['provider-icons'], {})
-    useModelRegistry.setState({ providers: [] })
+    useModelRegistry.setState({ providers: [], status: 'idle' })
     doc = new Y.Doc()
     mocks.session = { doc, transactWorkflow: (fn, origin) => doc.transact(() => fn(doc), origin) }
     container = document.createElement('div')
@@ -391,13 +391,27 @@ describe('workflow model and reasoning fields', () => {
     act(() => document.querySelector<HTMLButtonElement>('[data-option-index]')!.click())
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
   })
-  it('preserves the saved workflow model when the catalog returns HTTP 500', async () => {
+  it('recovers on opening after both catalog requests fail and preserves the saved model', async () => {
     mount('openai/gpt-5')
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }))
+    const requests = vi.mocked(fetch).mockClear()
+    requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+    requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
     await act(() => useModelRegistry.getState().load())
-    expect(container.querySelector('input')).toHaveValue('openai/gpt-5')
-    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
+    expect(requests).toHaveBeenCalledTimes(2)
     expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
     expect(container).not.toHaveTextContent('Try again')
+    requests.mockResolvedValueOnce(
+      Response.json({
+        providers: [{ id: 'deepseek', name: 'DeepSeek', models: [getNativeModel(deepseek)] }],
+        managedProviders: [],
+      })
+    )
+    const input = container.querySelector('input')!
+    await act(async () => input.focus())
+    expect(requests).toHaveBeenCalledTimes(3)
+    expect(input).toHaveValue('openai/gpt-5')
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
+    act(() => document.querySelector<HTMLButtonElement>('[data-option-index="0"]')!.click())
+    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(deepseek)
   })
 })

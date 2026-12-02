@@ -10,7 +10,7 @@ let pendingLoad: Promise<void> | undefined
 interface ModelRegistryState {
   providers: RegistryProvider[]
   managedProviders: string[]
-  hasLoaded: boolean
+  status: 'idle' | 'loaded' | 'failed'
   load: (changedServiceId?: string) => Promise<void>
 }
 
@@ -27,26 +27,34 @@ async function fetchCatalog(): Promise<Pick<ModelRegistryState, 'providers' | 'm
 export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
   providers: [],
   managedProviders: [],
-  hasLoaded: false,
+  status: 'idle',
   load: async (changedServiceId) => {
     if (changedServiceId) {
       await pendingLoad
-      const { hasLoaded, providers } = get()
-      if (hasLoaded && !providers.some(({ id }) => id === changedServiceId)) return
+      const { status, providers } = get()
+      if (status === 'loaded' && !providers.some(({ id }) => id === changedServiceId)) return
     }
     pendingLoad ??= fetchCatalog()
       .catch(async () => {
         await new Promise((resolve) => setTimeout(resolve, 1000))
         return fetchCatalog()
       })
-      .then((catalog) => set({ ...catalog, hasLoaded: true }))
-      .catch((error) => logger.warn('Failed to load model registry', { error }))
+      .then((catalog) => set({ ...catalog, status: 'loaded' }))
+      .catch((error) => {
+        if (get().status === 'idle') set({ status: 'failed' })
+        logger.warn('Failed to load model registry', { error })
+      })
       .finally(() => {
         pendingLoad = undefined
       })
     return pendingLoad
   },
 }))
+
+export function retryFailedModelCatalog() {
+  const { status, load } = useModelRegistry.getState()
+  if (status === 'failed') void load()
+}
 
 export function getRegistryModel(model: string): RegistryModel | undefined {
   for (const provider of useModelRegistry.getState().providers) {

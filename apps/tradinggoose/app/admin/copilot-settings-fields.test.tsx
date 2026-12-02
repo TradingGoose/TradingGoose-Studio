@@ -296,19 +296,22 @@ it('commits the exact listed ID when a longer model appears first in the same pr
   })
 })
 
-it('disables adding when the catalog is empty and leaves loading to the app', async () => {
-  useModelRegistry.setState({ providers: [] })
-  await render({ models: [] })
-  expect(container.querySelector('button')).toBeDisabled()
-  expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
-  expect(container).not.toHaveTextContent('Try again')
-  expect(loadRegistry).not.toHaveBeenCalled()
-  expect(settings.models).toEqual([])
-})
+it.each(['idle', 'failed', 'loaded'] as const)(
+  'only retries a failed catalog on settings mount (status %s)',
+  async (status) => {
+    useModelRegistry.setState({ providers: [], status })
+    await render({ models: [] })
+    expect(loadRegistry).toHaveBeenCalledTimes(status === 'failed' ? 1 : 0)
+    expect(container.querySelector('button')).toBeDisabled()
+    expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
+    expect(container).not.toHaveTextContent('Try again')
+    expect(settings.models).toEqual([])
+  }
+)
 
 it('keeps the last catalog on HTTP and payload errors and accepts a valid empty catalog', async () => {
   vi.useFakeTimers()
-  useModelRegistry.setState({ managedProviders: ['openai'], hasLoaded: true })
+  useModelRegistry.setState({ managedProviders: ['openai'], status: 'loaded' })
   const previous = useModelRegistry.getState()
   for (const response of [
     new Response(null, { status: 500 }),
@@ -328,7 +331,7 @@ it('keeps the last catalog on HTTP and payload errors and accepts a valid empty 
 
 it('makes an already mounted picker usable after one shared automatic retry', async () => {
   const { providers } = useModelRegistry.getState()
-  useModelRegistry.setState({ providers: [], hasLoaded: false })
+  useModelRegistry.setState({ providers: [], status: 'idle' })
   await render({ models: [] })
   expect(container.querySelector('button')).toBeDisabled()
   const requests = vi.mocked(fetch).mockClear()
@@ -349,7 +352,7 @@ it('makes an already mounted picker usable after one shared automatic retry', as
 
 it('refreshes on a credential save after bootstrap fails, including when the catalog is empty', async () => {
   vi.useFakeTimers()
-  useModelRegistry.setState({ providers: [], hasLoaded: false })
+  useModelRegistry.setState({ providers: [], status: 'idle' })
   const requests = vi.mocked(fetch).mockClear()
   requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
   requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
@@ -357,11 +360,11 @@ it('refreshes on a credential save after bootstrap fails, including when the cat
   await vi.advanceTimersByTimeAsync(1000)
   await loading
   expect(requests).toHaveBeenCalledTimes(2)
-  expect(useModelRegistry.getState().hasLoaded).toBe(false)
+  expect(useModelRegistry.getState().status).toBe('failed')
 
   requests.mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
   await originalRegistry.load('openai')
-  expect(useModelRegistry.getState().hasLoaded).toBe(true)
+  expect(useModelRegistry.getState().status).toBe('loaded')
   await originalRegistry.load('openai')
   expect(requests).toHaveBeenCalledTimes(3)
 })

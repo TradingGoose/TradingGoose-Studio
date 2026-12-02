@@ -5,7 +5,7 @@ import { useLocale } from 'next-intl'
 import { useSession } from '@/lib/auth-client'
 import { useGeneralSettings } from '@/hooks/queries/general-settings'
 import { replaceLocaleDocument, usePathname } from '@/i18n/navigation'
-import { useModelRegistry } from '@/stores/model-registry'
+import { retryFailedModelCatalog, useModelRegistry } from '@/stores/model-registry'
 import { useGeneralStore } from '@/stores/settings/general/store'
 
 const USER_LOCALE_OWNED_ROUTE_PREFIXES = ['/workspace', '/admin', '/chat'] as const
@@ -45,9 +45,11 @@ export function AppBootstrap() {
     const timeoutId = window.setTimeout(() => {
       void useModelRegistry.getState().load()
     }, PROVIDER_BOOTSTRAP_DELAY_MS)
+    window.addEventListener('online', retryFailedModelCatalog)
 
     return () => {
       window.clearTimeout(timeoutId)
+      window.removeEventListener('online', retryFailedModelCatalog)
     }
   }, [appUserId])
 

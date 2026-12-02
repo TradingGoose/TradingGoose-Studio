@@ -16,6 +16,7 @@ import {
   getModelGroups,
   getModelOptions,
   rankModelSearchResults,
+  retryFailedModelCatalog,
   useModelRegistry,
 } from '@/stores/model-registry'
 
@@ -183,6 +184,7 @@ export function CopilotSettingsFields({
   const messages = useMessages()
   const copy = messages.admin.systemSettings.copilot
   const providers = useModelRegistry((state) => state.providers)
+  useEffect(retryFailedModelCatalog, [])
   const options = useMemo(() => getModelOptions(true), [providers])
   const groups = useMemo(getModelGroups, [providers])
   const isValid = CopilotSettingsSchema.safeParse(value).success

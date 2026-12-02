@@ -20,7 +20,7 @@ import { useTagSelection } from '@/hooks/use-tag-selection'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import { translateWorkflowLabel } from '@/i18n/block-editor'
 import type { LocaleCode } from '@/i18n/utils'
-import { rankModelSearchResults } from '@/stores/model-registry'
+import { rankModelSearchResults, retryFailedModelCatalog } from '@/stores/model-registry'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
@@ -78,6 +78,9 @@ export function ComboBox({
   const [storeInitialized, setStoreInitialized] = useState(false)
   const [menu, setMenu] = useState<'options' | 'environment' | 'tags' | null>(null)
   const open = menu === 'options'
+  useEffect(() => {
+    if (isModelPicker && open) retryFailedModelCatalog()
+  }, [isModelPicker, open])
   const [searchTerm, setSearchTerm] = useState('')
   const [cursorPosition, setCursorPosition] = useState(0)
   const [activeSourceBlockId, setActiveSourceBlockId] = useState<string | null>(null)
