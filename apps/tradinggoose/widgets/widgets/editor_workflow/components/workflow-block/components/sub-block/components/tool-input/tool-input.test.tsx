@@ -10,6 +10,7 @@ import { sanitizeAgentBlocks } from '@/lib/workflows/validation'
 import {
   extractPersistedStateFromDoc,
   readWorkflowSnapshot,
+  readWorkflowSubBlockFieldValue,
   setWorkflowState,
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
@@ -23,7 +24,7 @@ import { ToolInput } from './tool-input'
 const fixture = vi.hoisted(() => ({
   session: null as Pick<
     WorkflowSessionContextValue,
-    'doc' | 'transactWorkflow' | 'readWorkflowSnapshot'
+    'canEdit' | 'doc' | 'transactWorkflow' | 'readWorkflowSnapshot'
   > | null,
 }))
 vi.unmock('@/blocks/registry')
@@ -50,10 +51,11 @@ it('preserves sibling tool parameters through editing, save, reload and executio
   document.body.appendChild(container)
   const root = createRoot(container)
   const client = new QueryClient()
-  const mount = (doc: Y.Doc) => {
+  const mount = (doc: Y.Doc, canEdit = true) => {
     fixture.session = {
+      canEdit,
       doc,
-      transactWorkflow: (fn, origin) => doc.transact(() => fn(doc), origin),
+      transactWorkflow: (fn, origin) => (canEdit ? doc.transact(() => fn(doc), origin) : undefined),
       readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
     }
     act(() =>
@@ -122,6 +124,10 @@ it('preserves sibling tool parameters through editing, save, reload and executio
         ],
       },
     ])
+    mount(docs[0], false)
+    expect(readWorkflowSubBlockFieldValue(docs[0], 'agent', 'tools')[0]).not.toHaveProperty(
+      'instanceId'
+    )
     mount(docs[0])
     const query = input('Search term')
     const language = input('Language filter')
@@ -178,6 +184,34 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       createMockContext({ workflow: serialized })
     )
     expect(inputs.tools[0].params).toEqual({ ...expected, language: 'locale=en' })
+
+    // The click still belongs to the previous render while the Yjs transaction already sees the reorder.
+    const selected = () => readWorkflowSubBlockFieldValue(docs[1], 'agent', 'tools')
+    const replace = (tools: unknown[]) =>
+      setWorkflowSubBlockValues(docs[1], [{ blockId: 'agent', subBlockId: 'tools', value: tools }])
+    act(() => replace([tool, { ...tool, params: { ...params, query: 'duplicate' } }]))
+    const [first, second] = selected()
+    expect(first.instanceId).toEqual(expect.any(String))
+    expect(second.instanceId).not.toBe(first.instanceId)
+    const firstControl = container.querySelector<HTMLButtonElement>('button[aria-pressed]')!
+    act(() => {
+      replace([second, first])
+      firstControl.click()
+    })
+    expect(selected()).toMatchObject([
+      { instanceId: second.instanceId, params: { query: 'duplicate' } },
+      { instanceId: first.instanceId, usageControl: 'force' },
+    ])
+    expect(selected()[0].usageControl).toBeUndefined()
+    const staleWrites = vi.fn()
+    act(() => {
+      replace([second])
+      docs[1].on('update', staleWrites)
+      firstControl.click()
+      docs[1].off('update', staleWrites)
+    })
+    expect(staleWrites).not.toHaveBeenCalled()
+    expect(selected()).toEqual([second])
   } finally {
     act(() => root.unmount())
     client.clear()

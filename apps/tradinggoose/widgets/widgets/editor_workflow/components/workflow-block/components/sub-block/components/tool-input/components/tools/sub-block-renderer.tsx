@@ -10,12 +10,12 @@ import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-
 interface ToolSubBlockRendererProps {
   blockId: string
   subBlockId: string
-  toolIndex: number
+  instanceId: string
   subBlock: SubBlockConfig
   effectiveParamId: string
   toolParams: Record<string, any> | undefined
   contextValues: Record<string, any> | undefined
-  onParamChange: (toolIndex: number, paramId: string, value: any) => void
+  onParamChange: (instanceId: string, paramId: string, value: any) => void
   isConnecting: boolean
   disabled: boolean
 }
@@ -69,7 +69,7 @@ export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
     return (
       <CheckboxList
         blockId={props.blockId}
-        subBlockId={`${props.subBlockId}-tool-${props.toolIndex}-${props.effectiveParamId}`}
+        subBlockId={`${props.subBlockId}-tool-${props.instanceId}-${props.effectiveParamId}`}
         options={options}
         layout={props.subBlock.layout as 'full' | 'half' | undefined}
         disabled={props.disabled}
@@ -77,7 +77,7 @@ export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
           options.map((option) => [option.id, Boolean(props.toolParams?.[option.id])])
         )}
         onOptionChange={(optionId, checked) =>
-          props.onParamChange(props.toolIndex, optionId, checked)
+          props.onParamChange(props.instanceId, optionId, checked)
         }
       />
     )
@@ -89,7 +89,7 @@ export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
 function StoredToolSubBlockRenderer({
   blockId,
   subBlockId,
-  toolIndex,
+  instanceId,
   subBlock,
   effectiveParamId,
   toolParams,
@@ -98,7 +98,7 @@ function StoredToolSubBlockRenderer({
   isConnecting,
   disabled,
 }: ToolSubBlockRendererProps) {
-  const syntheticId = `${subBlockId}-tool-${toolIndex}-${effectiveParamId}`
+  const syntheticId = `${subBlockId}-tool-${instanceId}-${effectiveParamId}`
   const toolParamValue = toolParams?.[effectiveParamId] ?? ''
   const [storeValue, setStoreValue] = useSubBlockValue<any>(blockId, syntheticId)
   const syncedSignatureRef = useRef<string | null>(null)
@@ -128,8 +128,8 @@ function StoredToolSubBlockRenderer({
     }
     if (nextSignature === syncedSignatureRef.current) return
     syncedSignatureRef.current = nextSignature
-    onParamChangeRef.current(toolIndex, effectiveParamId, nextParamValue)
-  }, [effectiveParamId, storeValue, subBlock.type, toolIndex])
+    onParamChangeRef.current(instanceId, effectiveParamId, nextParamValue)
+  }, [effectiveParamId, storeValue, subBlock.type, instanceId])
 
   const config = useMemo(
     () => ({
