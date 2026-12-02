@@ -41,7 +41,7 @@ export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
       })
       .then((catalog) => set({ ...catalog, status: 'loaded' }))
       .catch((error) => {
-        if (get().status === 'idle') set({ status: 'failed' })
+        set({ status: 'failed' })
         logger.warn('Failed to load model registry', { error })
       })
       .finally(() => {

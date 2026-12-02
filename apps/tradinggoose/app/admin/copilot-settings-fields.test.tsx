@@ -8,7 +8,7 @@ import type { CopilotSettings } from '@/lib/copilot/settings'
 import '@/lib/mastra/__test-utils__/managed-services'
 import type { ReasoningOption } from '@/lib/mastra/reasoning'
 import { getModelRegistry } from '@/lib/mastra/registry'
-import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
+import { getModelOptions, retryFailedModelCatalog, useModelRegistry } from '@/stores/model-registry'
 import { CopilotSettingsFields } from './copilot-settings-fields'
 
 let root: Root
@@ -302,7 +302,7 @@ it.each(['idle', 'failed', 'loaded'] as const)(
     useModelRegistry.setState({ providers: [], status })
     await render({ models: [] })
     expect(loadRegistry).toHaveBeenCalledTimes(status === 'failed' ? 1 : 0)
-    expect(container.querySelector('button')).toBeDisabled()
+    expect(container.querySelector('button')!.disabled).toBe(status !== 'failed')
     expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
     expect(container).not.toHaveTextContent('Try again')
     expect(settings.models).toEqual([])
@@ -311,20 +311,38 @@ it.each(['idle', 'failed', 'loaded'] as const)(
 
 it('keeps the last catalog on HTTP and payload errors and accepts a valid empty catalog', async () => {
   vi.useFakeTimers()
-  useModelRegistry.setState({ managedProviders: ['openai'], status: 'loaded' })
-  const previous = useModelRegistry.getState()
+  const { providers } = useModelRegistry.getState()
+  const requests = vi.mocked(fetch).mockClear()
+  useModelRegistry.setState({ load: originalRegistry.load })
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: ['openai'] }))
+  await originalRegistry.load()
   for (const response of [
-    new Response(null, { status: 500 }),
+    new Response(null, { status: 503 }),
     new Response(''),
     Response.json({}),
   ]) {
-    vi.mocked(fetch).mockResolvedValueOnce(response.clone()).mockResolvedValueOnce(response)
-    const loading = originalRegistry.load()
+    const before = requests.mock.calls.length
+    requests.mockResolvedValueOnce(response.clone()).mockResolvedValueOnce(response)
+    const loading = originalRegistry.load('openai')
     await vi.advanceTimersByTimeAsync(1000)
     await loading
-    expect(useModelRegistry.getState()).toBe(previous)
+    expect(requests).toHaveBeenCalledTimes(before + 2)
+    expect(useModelRegistry.getState()).toMatchObject({
+      providers,
+      managedProviders: ['openai'],
+      status: 'failed',
+    })
   }
-  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  retryFailedModelCatalog()
+  await vi.waitFor(() =>
+    expect(useModelRegistry.getState()).toMatchObject({
+      providers,
+      managedProviders: [],
+      status: 'loaded',
+    })
+  )
+  requests.mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
   await originalRegistry.load()
   expect(useModelRegistry.getState()).toMatchObject({ providers: [], managedProviders: [] })
 })
@@ -347,6 +365,34 @@ it('makes an already mounted picker usable after one shared automatic retry', as
   expect(requests).toHaveBeenCalledTimes(2)
   await click('Add model')
   await choose(0, 'openai/listed-model', 'listed-model')
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'listed-model' }])
+})
+
+it.each(['Add model', 'saved picker'])('recovers from the same screen using %s', async (action) => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], status: 'idle', load: originalRegistry.load })
+  const initial = { models: action === 'Add model' ? [] : [{ provider: 'openai', model: 'first' }] }
+  await render(initial)
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  requests.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  vi.useFakeTimers()
+  await act(async () => {
+    const loading = originalRegistry.load()
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
+  })
+  vi.useRealTimers()
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(settings).toEqual(initial)
+
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  if (action === 'Add model') {
+    await click(action)
+    expect(requests).toHaveBeenCalledTimes(3)
+  }
+  await choose(0, 'openai/listed-model', 'listed-model')
+  expect(requests).toHaveBeenCalledTimes(3)
   expect(settings.models).toEqual([{ provider: 'openai', model: 'listed-model' }])
 })
 

@@ -78,6 +78,7 @@ function CopilotModelPicker({
       onOpenChange={(next) => {
         setOpen(next)
         if (next) {
+          retryFailedModelCatalog()
           setSearch('')
           setActiveGroup(row.provider)
           setHighlightedId(null)
@@ -184,6 +185,8 @@ export function CopilotSettingsFields({
   const messages = useMessages()
   const copy = messages.admin.systemSettings.copilot
   const providers = useModelRegistry((state) => state.providers)
+  const failed = useModelRegistry((state) => state.status === 'failed')
+  const pickerDisabled = !providers.length && !failed
   useEffect(retryFailedModelCatalog, [])
   const options = useMemo(() => getModelOptions(true), [providers])
   const groups = useMemo(getModelGroups, [providers])
@@ -218,7 +221,7 @@ export function CopilotSettingsFields({
                 label={copy.model}
                 placeholder={copy.modelPlaceholder}
                 emptyContent={messages.workspace.widgets.workflowLabels.noMatchingOptionsFound}
-                disabled={!providers.length}
+                disabled={pickerDisabled}
                 onChange={(selected) => updateRow(index, selected)}
               />
               <Button
@@ -249,9 +252,10 @@ export function CopilotSettingsFields({
         <Button
           type='button'
           variant='outline'
-          disabled={!providers.length}
+          disabled={pickerDisabled}
           onClick={() => {
-            const row = { provider: providers[0].id, model: '' }
+            retryFailedModelCatalog()
+            const row = { provider: providers[0]?.id ?? '', model: '' }
             onChange({ models: [...value.models, row] })
           }}
         >
