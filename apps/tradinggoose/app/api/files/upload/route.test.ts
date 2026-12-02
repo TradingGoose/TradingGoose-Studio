@@ -31,7 +31,7 @@ function createUploadRequest({
 }: {
   files?: File[]
   fields?: Record<string, string>
-  type?: 'general' | 'knowledge-base'
+  type?: 'general' | 'knowledge-base' | 'profile-pictures'
 } = {}) {
   const formData = new FormData()
   for (const file of files) formData.append('file', file)
@@ -77,6 +77,24 @@ describe('File Upload API Route', () => {
     expect(data).toHaveProperty('size')
     expect((await import('@/lib/uploads')).StorageService.uploadFile).toHaveBeenCalled()
   })
+
+  it.each([
+    ['image/webp', 5 * 1024 * 1024, 200],
+    ['image/webp', 5 * 1024 * 1024 + 1, 400],
+    ['image/svg+xml', 64, 400],
+  ] as const)(
+    'validates multipart profile uploads of %s at %i bytes',
+    async (type, size, status) => {
+      setupFileApiMocks({ cloudEnabled: true, storageProvider: 'azure' })
+      const response = await postUpload({
+        type: 'profile-pictures',
+        files: [new File([new Uint8Array(size)], 'photo', { type })],
+      })
+      expect(response.status).toBe(status)
+      const storage = await import('@/lib/uploads/core/storage-service')
+      expect(storage.uploadFile).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
+    }
+  )
 
   it('should upload knowledge-base files through the requested storage context', async () => {
     setupFileApiMocks({

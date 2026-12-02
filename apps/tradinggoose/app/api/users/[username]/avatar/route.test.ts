@@ -10,8 +10,7 @@ const signAzureDownload = vi.fn(() => {
   throw new Error('Account key is required')
 })
 const objects = new Map<string, Buffer>()
-const contents = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
-const read = vi.fn((location: string) => {
+const read = vi.fn((location: string, _maxBytes?: number) => {
   const buffer = objects.get(location)
   if (!buffer) throw new Error(`Fixture missing at ${location}`)
   return buffer
@@ -47,6 +46,20 @@ vi.mock('fs/promises', async (original) => ({
   mkdir: vi.fn(),
   writeFile: (path: string, bytes: Buffer) => objects.set(path, bytes),
   readFile: (path: string) => read(path),
+  open: async (path: string) => ({
+    stat: async () => ({ size: objects.get(path)!.length }),
+    readableWebStream: () =>
+      new ReadableStream(
+        {
+          pull(controller) {
+            controller.enqueue(read(path))
+            controller.close()
+          },
+        },
+        { highWaterMark: 0 }
+      ),
+    close: vi.fn(),
+  }),
 }))
 vi.mock('fs', async (original) => ({
   ...(await original<typeof import('fs')>()),
@@ -55,7 +68,8 @@ vi.mock('fs', async (original) => ({
 vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
   getS3Client: () => ({}),
   sanitizeFilenameForMetadata: (name: string) => name,
-  downloadFromS3: (key: string, config: { bucket: string }) => read(`${config.bucket}/${key}`),
+  downloadFromS3: (key: string, config: { bucket: string }, maxBytes?: number) =>
+    read(`${config.bucket}/${key}`, maxBytes),
 }))
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
   getSignedUrl: (_client: unknown, { input }: { input: { Bucket: string; Key: string } }) =>
@@ -74,12 +88,13 @@ vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
     objects.set(`${config.containerName}/${key}`, bytes)
     return { key, path: `/api/files/serve/azure/${encodeURIComponent(key)}?version=1&context=old` }
   },
-  downloadFromAzure: (key: string, config: { containerName: string }) =>
-    read(`${config.containerName}/${key}`),
+  downloadFromAzure: (key: string, config: { containerName: string }, maxBytes?: number) =>
+    read(`${config.containerName}/${key}`, maxBytes),
   getPresignedUrlWithConfig: signAzureDownload,
 }))
 vi.mock('@/lib/uploads/providers/vercel/vercel-client', () => ({
-  downloadFromVercel: (key: string, config: { token: string }) => read(`${config.token}/${key}`),
+  downloadFromVercel: (key: string, config: { token: string }, maxBytes?: number) =>
+    read(`${config.token}/${key}`, maxBytes),
 }))
 
 const origin = 'http://localhost'
@@ -98,7 +113,14 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllEnvs())
 
-describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (dedicated) => {
+describe.each([
+  ['', 'png', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])],
+  [
+    'different-location',
+    'webp',
+    Buffer.from('UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAdQwIj+ByKi/wEA', 'base64'),
+  ],
+] as const)('dedicated profile storage = "%s", format = %s', (dedicated, format, contents) => {
   it.each(['s3', 'azure', 'vercel', 'local'])(
     'persists and serves the same %s object to the owner and a guest',
     async (provider) => {
@@ -124,8 +146,8 @@ describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (d
           `/api/files/presigned${purpose}`,
           'POST',
           JSON.stringify({
-            fileName: 'photo.png',
-            contentType: 'image/png',
+            fileName: `photo.${format}`,
+            contentType: `image/${format}`,
             fileSize: contents.length,
             userId: 'another',
           })
@@ -159,7 +181,7 @@ describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (d
         const form = new FormData()
         form.append(
           'file',
-          new File([new Uint8Array(contents)], 'photo.png', { type: 'image/png' })
+          new File([new Uint8Array(contents)], `photo.${format}`, { type: `image/${format}` })
         )
         const multipart = await upload(request(`/api/files/upload${purpose}`, 'POST', form))
         expect(multipart.status).toBe(200)
@@ -176,7 +198,8 @@ describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (d
           )
         }
       }
-      expect(key).toMatch(/^profile-pictures\/owner-1\/[^/]+\.png$/)
+      expect(key).toMatch(/^profile-pictures\/owner-1\/[^/]+$/)
+      expect(key.endsWith(`.${format}`)).toBe(true)
       expect(new URL(path, origin).searchParams.get('context')).toBe('general')
       expect([...objects.keys()]).toEqual([location])
       const saved = await PATCH(
@@ -201,11 +224,30 @@ describe.each(['', 'different-location'])('dedicated profile storage = "%s"', (d
       })
       expect(publicImage.status).toBe(200)
       expect(publicImage.headers.get('Cache-Control')).toBe('no-store')
-      expect(publicImage.headers.get('Content-Type')).toBe('image/png')
+      expect(publicImage.headers.get('Content-Type')).toBe(`image/${format}`)
+      expect(publicImage.headers.get('Content-Disposition')).toMatch(/^inline;/)
       expect(publicImage.headers.get('X-Content-Type-Options')).toBe('nosniff')
       expect(Buffer.from(await publicImage.arrayBuffer())).toEqual(contents)
+      if (provider !== 'local') expect(read).toHaveBeenLastCalledWith(location, 5 * 1024 * 1024)
     }
   )
+})
+
+it.each([
+  [5 * 1024 * 1024, 200],
+  [5 * 1024 * 1024 + 1, 404],
+])('checks the actual %i-byte local avatar before returning it', async (size, status) => {
+  vi.stubEnv('STORAGE_PROVIDER', 'local')
+  const key = 'profile-pictures/owner-1/avatar.webp'
+  owner.image = `/api/files/serve/${key}?context=general`
+  objects.set(join(process.cwd(), 'uploads', key), Buffer.alloc(size))
+  signedIn.mockReturnValue(false)
+  const { GET } = await import('./route')
+  const response = await GET(request('/api/users/jane.doe/avatar', 'GET'), { params })
+  expect(response.status).toBe(status)
+  expect(response.headers.get('Cache-Control')).toBe('no-store')
+  expect((await response.arrayBuffer()).byteLength).toBe(status === 200 ? size : 0)
+  expect(read).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
 })
 
 it.each([
@@ -216,6 +258,7 @@ it.each([
   '/api/files/serve/profile-pictures/owner-1/extra/a.png',
   '/api/files/serve/other/key.png',
   '/api/files/serve/profile-pictures/owner-1/avatar.html',
+  '/api/files/serve/profile-pictures/owner-1/avatar.svg',
 ])('returns a private-key-safe missing response for unmatched profile images', async (image) => {
   owner.image = image
   const { GET } = await import('./route')
