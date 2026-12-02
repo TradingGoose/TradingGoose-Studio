@@ -1,1 +1,0 @@
-ALTER TABLE "user" ADD COLUMN "profile_links" text[] DEFAULT '{}'::text[] NOT NULL;

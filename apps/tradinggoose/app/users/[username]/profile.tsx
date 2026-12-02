@@ -22,8 +22,7 @@ const getPublicProfile = cache(async (username: string) => {
       name: user.name,
       username: user.username,
       image: user.image,
-      about: user.about,
-      profileLinks: user.profileLinks,
+      profile: user.profile,
     })
     .from(user)
     .where(eq(user.username, username.toLowerCase()))
@@ -39,7 +38,12 @@ const getPublicProfile = cache(async (username: string) => {
 })
 
 export async function generateMetadata({ params }: ProfileProps): Promise<Metadata> {
-  const { name, username, avatarSrc, about } = await getPublicProfile((await params).username)
+  const {
+    name,
+    username,
+    avatarSrc,
+    profile: { about },
+  } = await getPublicProfile((await params).username)
   const locale = await getLocale()
   const path = `/users/${username}`
   const description = about || `@${username}`
@@ -63,9 +67,12 @@ export async function generateMetadata({ params }: ProfileProps): Promise<Metada
 }
 
 export default async function Profile({ params }: ProfileProps) {
-  const { name, username, avatarSrc, about, profileLinks } = await getPublicProfile(
-    (await params).username
-  )
+  const {
+    name,
+    username,
+    avatarSrc,
+    profile: { about, profileLinks },
+  } = await getPublicProfile((await params).username)
   const copy = getPublicCopy(await getLocale()).workspace.settingsModal.profile
 
   return (
