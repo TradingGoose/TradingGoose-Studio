@@ -1,6 +1,7 @@
-import type { IconName } from 'lucide-react/dynamic'
-import dynamicIconImports from 'lucide-react/dynamicIconImports'
+import iconTags from 'lucide-static/tags.json'
 
-export function isBillingFeatureIcon(name: string): name is IconName {
-  return Object.hasOwn(dynamicIconImports, name)
+export const billingFeatureIconNames = Object.keys(iconTags).sort()
+
+export function isBillingFeatureIcon(name: string): name is keyof typeof iconTags {
+  return Object.hasOwn(iconTags, name)
 }
