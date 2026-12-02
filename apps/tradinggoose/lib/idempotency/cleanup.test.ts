@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock('@tradinggoose/db', () => ({ db: mocks.db }))
 vi.mock('@tradinggoose/db/schema', () => ({
-  idempotencyKey: { key: 'key', namespace: 'namespace', createdAt: 'createdAt' },
+  idempotencyKey: { key: 'key', namespace: 'namespace', createdAt: 'createdAt', result: 'result' },
 }))
 vi.mock('drizzle-orm', () => ({
   and: (...conditions: unknown[]) => ({ operator: 'and', conditions }),
@@ -39,8 +39,17 @@ it('deletes a mixed idempotency batch by either composite key', async () => {
   await expect(cleanupExpiredIdempotencyKeys({ batchSize: 3 })).resolves.toBe(2)
 
   const deletion = mocks.where.mock.lastCall![0] as any
-  expect(deletion).toMatchObject({ operator: 'or' })
-  expect(deletion.conditions.map(({ operator }: { operator: string }) => operator)).toEqual([
+  const selection = mocks.where.mock.calls[0]![0]
+  expect(selection).toMatchObject({
+    conditions: expect.arrayContaining([
+      { operator: 'lt', field: 'createdAt', value: expect.any(Date) },
+    ]),
+  })
+  expect(deletion).toMatchObject({ operator: 'and' })
+  expect(deletion.conditions[0]).toBe(selection)
+  const keys = deletion.conditions[1]
+  expect(keys).toMatchObject({ operator: 'or' })
+  expect(keys.conditions.map(({ operator }: { operator: string }) => operator)).toEqual([
     'and',
     'and',
   ])

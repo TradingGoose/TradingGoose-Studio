@@ -2,7 +2,8 @@
  * @vitest-environment node
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { QueryClient } from '@tanstack/react-query'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
   mockAuthHandler,
@@ -17,7 +18,7 @@ const {
   mockGetStoredStripeUserCustomerId,
   mockEnsurePlanChangePortalConfiguration,
   mockGetOccupiedSeatCount,
-  mockGetRobinhoodOAuthClientIdFromState,
+  findVerificationValue,
 } = vi.hoisted(() => ({
   mockAuthHandler: vi.fn(),
   mockLoadSystemOAuthClientCredentials: vi.fn(),
@@ -33,7 +34,7 @@ const {
   mockGetStoredStripeUserCustomerId: vi.fn(),
   mockEnsurePlanChangePortalConfiguration: vi.fn(),
   mockGetOccupiedSeatCount: vi.fn(),
-  mockGetRobinhoodOAuthClientIdFromState: vi.fn(),
+  findVerificationValue: vi.fn(),
 }))
 
 vi.mock('better-auth/next-js', () => ({
@@ -45,10 +46,21 @@ vi.mock('better-auth/next-js', () => ({
 
 vi.mock('@/lib/auth', () => ({
   auth: {
-    handler: (...args: unknown[]) => mockAuthHandler(...args),
+    handler: mockAuthHandler,
+    $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
   },
+  createOAuthAuth: () => ({ handler: mockAuthHandler }),
+  createOrganizationWithAuth: (request: Request) => mockAuthHandler(request),
   getSession: () => mockGetSession(),
 }))
+
+vi.mock('@/lib/auth-client', async () => {
+  const { createAuthClient } = await import('better-auth/react')
+  const { organizationClient } = await import('better-auth/client/plugins')
+  return {
+    client: createAuthClient({ baseURL: 'http://localhost', plugins: [organizationClient()] }),
+  }
+})
 
 vi.mock('@/lib/billing/private-tier-access', () => ({
   hasPrivateBillingTierAccess: (...args: unknown[]) => mockHasPrivateBillingTierAccess(...args),
@@ -98,11 +110,6 @@ vi.mock('@/lib/oauth/system-managed-config', () => ({
   ) => mockRunWithSystemOAuthClientCredentials(callback, credentials),
 }))
 
-vi.mock('@/lib/oauth/robinhood', () => ({
-  getRobinhoodOAuthClientIdFromState: (...args: unknown[]) =>
-    mockGetRobinhoodOAuthClientIdFromState(...args),
-}))
-
 describe('/api/auth/[...all] route', () => {
   const enableRobinhood = () =>
     mockLoadSystemOAuthClientCredentials.mockResolvedValue({
@@ -123,6 +130,47 @@ describe('/api/auth/[...all] route', () => {
     mockRunWithSystemOAuthClientCredentials.mockImplementation(async (callback: () => Response) =>
       callback()
     )
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  async function createTeam() {
+    const { handleAuthRequest } = await import('./route')
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      handleAuthRequest(new Request(input, init))
+    )
+    const { organizationMutationOptions } = await import('@/hooks/queries/organization')
+    const queryClient = new QueryClient()
+    try {
+      return await queryClient
+        .getMutationCache()
+        .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
+        .execute({ name: 'Trading Desk', slug: 'trading-desk' })
+    } finally {
+      queryClient.clear()
+    }
+  }
+
+  it('creates and activates a team through the existing UI mutation and Better Auth client', async () => {
+    mockAuthHandler.mockImplementation(async () => Response.json({ id: 'org-1' }))
+    await expect(createTeam()).resolves.toEqual({ success: true, organizationId: 'org-1' })
+    const requests = mockAuthHandler.mock.calls.map(([request]) => request as Request)
+    expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+      '/api/auth/organization/create',
+      '/api/auth/organization/set-active',
+    ])
+    await expect(requests[0].json()).resolves.toEqual({
+      name: 'Trading Desk',
+      slug: 'trading-desk',
+    })
+    await expect(requests[1].json()).resolves.toEqual({ organizationId: 'org-1' })
+  })
+
+  it('preserves Better Auth creation refusals and does not activate an organization', async () => {
+    mockAuthHandler.mockImplementation(async () =>
+      Response.json({ message: 'Organization creation is not allowed' }, { status: 403 })
+    )
+    await expect(createTeam()).rejects.toThrow('Organization creation is not allowed')
+    expect(mockAuthHandler).toHaveBeenCalledOnce()
   })
 
   it('delegates non-system-oauth routes directly to Better Auth', async () => {
@@ -145,7 +193,7 @@ describe('/api/auth/[...all] route', () => {
 
     const { handleAuthRequest } = await import('./route')
     const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/oauth2/callback/github', {
+      new Request('http://localhost/api/auth/callback/github', {
         method: 'GET',
       })
     )
@@ -518,6 +566,8 @@ describe('/api/auth/[...all] route', () => {
     'subscription/billing-portal',
     'subscription/cancel',
     'organization/invite-member',
+    'organization/update',
+    'organization/cancel-invitation',
     'organization/update-member-role',
     'organization/remove-member',
     'organization/leave',
@@ -593,10 +643,10 @@ describe('/api/auth/[...all] route', () => {
 
     const { handleAuthRequest } = await import('./route')
     const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/oauth2/link', {
+      new Request('http://localhost/api/auth/link-social', {
         method: 'POST',
         body: JSON.stringify({
-          providerId: 'alpaca-paper',
+          provider: 'alpaca-paper',
           callbackURL: 'http://localhost/workspace',
         }),
       })
@@ -621,7 +671,7 @@ describe('/api/auth/[...all] route', () => {
 
       const { handleAuthRequest } = await import('./route')
       const response = await handleAuthRequest(
-        new Request(`http://localhost/api/auth/oauth2/callback/${providerId}?code=code`, {
+        new Request(`http://localhost/api/auth/callback/${providerId}?code=code`, {
           method: 'GET',
         })
       )
@@ -636,7 +686,7 @@ describe('/api/auth/[...all] route', () => {
   it('returns 400 when a system oauth callback provider is not configured', async () => {
     const { handleAuthRequest } = await import('./route')
     const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/oauth2/callback/github-repo', {
+      new Request('http://localhost/api/auth/callback/github-repo', {
         method: 'GET',
       })
     )
@@ -654,9 +704,9 @@ describe('/api/auth/[...all] route', () => {
 
     const { handleAuthRequest } = await import('./route')
     const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/oauth2/link', {
+      new Request('http://localhost/api/auth/link-social', {
         method: 'POST',
-        body: JSON.stringify({ providerId: 'robinhood', callbackURL: '/workspace' }),
+        body: JSON.stringify({ provider: 'robinhood', callbackURL: '/workspace' }),
       })
     )
 
@@ -673,17 +723,22 @@ describe('/api/auth/[...all] route', () => {
 
   it('uses the link registration stored in OAuth state for the Robinhood callback', async () => {
     enableRobinhood()
-    mockGetRobinhoodOAuthClientIdFromState.mockResolvedValue('registered-client')
+    findVerificationValue.mockResolvedValue({
+      value: JSON.stringify({
+        link: { userId: 'user-1' },
+        serverContext: { providerId: 'robinhood', robinhoodClientId: 'registered-client' },
+      }),
+    })
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
 
     const { handleAuthRequest } = await import('./route')
     const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/oauth2/callback/robinhood?code=code&state=oauth-state')
+      new Request('http://localhost/api/auth/callback/robinhood?code=code&state=oauth-state')
     )
 
     expect(response.status).toBe(204)
     expect(mockLoadSystemOAuthClientCredentials).toHaveBeenCalledWith(['robinhood'])
-    expect(mockGetRobinhoodOAuthClientIdFromState).toHaveBeenCalledWith('oauth-state')
+    expect(findVerificationValue).toHaveBeenCalledWith('auth-state:oauth-state')
     expect(mockRunWithSystemOAuthClientCredentials).toHaveBeenCalledWith(expect.any(Function), {
       robinhood: { clientId: 'registered-client', clientSecret: '', fields: {} },
     })

@@ -2,16 +2,16 @@
 
 import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from 'react'
 import { useLocale } from 'next-intl'
+import type { ChatContext } from '@/lib/copilot/chat-context-schema'
 import { isCopilotMentionBoundary } from '@/lib/copilot/chat-contexts'
 import { useMonitorCopy } from '@/app/workspace/[workspaceId]/monitor/copy'
-import type { ChatContext, CopilotDraftUpdate } from '@/stores/copilot/types'
+import type { CopilotDraftUpdate } from '@/stores/copilot/types'
 import {
   buildCopilotWorkspaceEntityContext,
   isCopilotWorkspaceEntityMentionOption,
 } from '../../../workspace-entities'
 import { MENTION_SUBMENUS } from '../constants'
 import {
-  getMentionOptionLabel,
   getPastChatMentionLabel,
   getWorkspaceEntityMentionLabel,
   useCopilotMentionCopy,
@@ -330,11 +330,14 @@ export function useUserInputMentions({
     restoreEditorSelection(caretPos, caretPos)
   }
 
-  const insertPastChatMention = (chat: Pick<PastChatItem, 'reviewSessionId' | 'title'>) => {
+  const insertPastChatMention = (
+    chat: Pick<PastChatItem, 'threadId' | 'workspaceId' | 'title'>
+  ) => {
     const label = getPastChatMentionLabel(mentionCopy, chat)
     insertMentionContext(label, {
       kind: 'past_chat',
-      reviewSessionId: chat.reviewSessionId,
+      threadId: chat.threadId,
+      workspaceId: chat.workspaceId,
       label,
     })
     closeMentionMenu()
@@ -362,7 +365,7 @@ export function useUserInputMentions({
   }
 
   const insertDocsMention = () => {
-    const label = getMentionOptionLabel(mentionCopy, 'docs')
+    const label = mentionCopy.optionLabels.docs
     insertMentionContext(label, { kind: 'docs', label })
     closeMentionMenu()
   }

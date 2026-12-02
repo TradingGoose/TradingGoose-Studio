@@ -80,11 +80,11 @@
     "common": {
       "email": "Email",
       "password": "Password",
-      "fullName": "Full name",
+      "displayName": "Display name",
       "workEmail": "Work email",
       "enterYourEmail": "Enter your email",
       "enterYourPassword": "Enter your password",
-      "enterYourName": "Enter your name",
+      "enterYourDisplayName": "Enter your display name",
       "enterYourWorkEmail": "Enter your work email",
       "forgotPassword": "Forgot password?",
       "showPassword": "Show password",
@@ -260,6 +260,29 @@
         "unableToSignInNow": "Unable to sign in right now. Please try again."
       }
     },
+    "resetEmail": {
+      "eyebrow": "Account settings",
+      "title": "Change your email address",
+      "description": "Use this link within 15 minutes to choose a new address. We’ll send a verification code to that address before updating your account.",
+      "invalidLink": "This link is missing, expired, or already used. Request a fresh link from Account settings.",
+      "signIn": "Sign in to the account that requested this email change.",
+      "wrongAccount": "This link belongs to a different account. Sign in to the account that requested it.",
+      "switchAccount": "Switch account",
+      "newEmail": "New email address",
+      "sendCode": "Send verification code",
+      "codeSentTo": "Enter the 6-digit code sent to {email}. It expires in 15 minutes.",
+      "confirm": "Confirm new email",
+      "invalidCode": "That code is incorrect. Check the code and try again.",
+      "codeExpired": "This code has expired or has reached its attempt limit.",
+      "restartHint": "To get another code or choose a different address, start with a fresh link sent to your current email.",
+      "restart": "Send a fresh link",
+      "sent": "Check your current email for a fresh link. It expires in 15 minutes.",
+      "complete": "Your account email is now {email}.",
+      "workspace": "Return to workspace",
+      "failure": "We couldn’t change your email. Please try again.",
+      "sendFailure": "We couldn’t send a fresh link. Please try again.",
+      "targetDeliveryFailed": "We couldn’t send a code to your new email address."
+    },
     "resetPassword": {
       "eyebrow": "Password reset",
       "title": "Reset your password",
@@ -291,15 +314,15 @@
       "submit": "Create account",
       "submitting": "Creating account...",
       "divider": "Or continue with",
-      "nameTitle": "Name can only contain letters, spaces, hyphens, and apostrophes",
+      "nameTitle": "Display names can only contain letters, spaces, hyphens, and apostrophes",
       "validation": {
         "emailRequired": "Email is required.",
         "emailInvalid": "Please enter a valid email address.",
-        "nameRequired": "Name is required.",
-        "nameEmpty": "Name cannot be empty.",
-        "nameCharacters": "Name can only contain letters, spaces, hyphens, and apostrophes.",
-        "nameSpaces": "Name cannot contain consecutive spaces.",
-        "nameTooLong": "Name will be truncated to 100 characters. Please shorten your name.",
+        "nameRequired": "Display name is required.",
+        "nameEmpty": "Display name cannot be empty.",
+        "nameCharacters": "Display names can only contain letters, spaces, hyphens, and apostrophes.",
+        "nameSpaces": "Display names cannot contain consecutive spaces.",
+        "nameTooLong": "Your display name must be 100 characters or fewer.",
         "passwordMinLength": "Password must be at least 8 characters long.",
         "passwordUppercase": "Password must include at least one uppercase letter.",
         "passwordLowercase": "Password must include at least one lowercase letter.",
@@ -1453,7 +1476,6 @@
         "toolCalls": "Tool Calls",
         "files": "Files",
         "costBreakdown": "Cost Breakdown",
-        "baseExecution": "Base Execution:",
         "modelInput": "Model Input:",
         "modelOutput": "Model Output:",
         "total": "Total:",
@@ -1461,7 +1483,6 @@
         "modelBreakdown": "Model Breakdown ({count})",
         "input": "Input:",
         "output": "Output:",
-        "totalCostNote": "Total cost includes a base execution charge of {amount} plus any model usage costs.",
         "notAvailable": "Not available",
         "unknownSize": "Unknown size",
         "unknownType": "Unknown type",
@@ -1882,24 +1903,33 @@
         "cancel": "Cancel"
       },
       "account": {
+        "username": {
+          "label": "Username",
+          "choose": "Choose a username",
+          "edit": "Edit username",
+          "cancel": "Cancel editing username",
+          "save": "Save username",
+          "taken": "That username is already taken.",
+          "failed": "Unable to save username."
+        },
         "profilePicture": "Profile Picture",
         "profilePictureAlt": "Profile picture",
         "dropImage": "Drop an image or click to upload",
         "imageHint": "PNG or JPG, max 5MB",
         "profileDetails": "Profile Details",
-        "profileDetailsDescription": "Update your name and manage access.",
-        "fullName": "Full name",
+        "profileDetailsDescription": "Update your display name and manage access.",
+        "displayName": "Display name",
         "emailAddress": "Email address",
-        "emailHint": "Email changes are handled by support.",
+        "verifyCurrentEmail": "Verify {email} before changing your email address. After verification, return to Account and request a new link.",
+        "verifyEmailButton": "Send verification code",
+        "emailResetDescription": "We’ll send an email reset link to {email}.",
         "passwordReset": "Password reset",
-        "passwordResetDescription": "We’ll email you a secure link.",
+        "passwordResetDescription": "We’ll email you a password reset link.",
         "sendLink": "Send link",
         "sending": "Sending…",
-        "saveName": "Save name",
-        "cancelEditingName": "Cancel editing name",
-        "editName": "Edit name",
-        "privacy": "Privacy",
-        "privacyDescription": "Manage how your data is collected.",
+        "saveName": "Save display name",
+        "cancelEditingName": "Cancel editing display name",
+        "editName": "Edit display name",
         "telemetry": {
           "label": "Allow anonymous telemetry",
           "tooltipLabel": "Learn more about telemetry data collection",
@@ -1908,17 +1938,20 @@
         },
         "status": {
           "profileSaved": "Profile saved.",
-          "nameRequired": "Please provide a name.",
+          "nameRequired": "Please enter a display name.",
           "saveError": "Unable to save profile settings.",
-          "nameRequiredValidation": "Name is required",
+          "nameRequiredValidation": "Display name is required",
           "profilePictureFileTooLarge": "File {name} is too large. Maximum size is 5MB.",
           "profilePictureUnsupportedFormat": "File {name} is not a supported image format. Please use PNG or JPEG.",
           "profilePictureUpdateError": "Failed to update profile picture",
           "profilePictureRemoveError": "Failed to remove profile picture",
           "unableToUpdateProfilePicture": "Unable to update profile picture.",
-          "failedUpdateName": "Failed to update name",
-          "unableToUpdateName": "Unable to update name. Please try again.",
+          "failedUpdateName": "Failed to update display name",
+          "unableToUpdateName": "Unable to update display name. Please try again.",
           "noEmail": "No email address found for this account.",
+          "verificationSendFailed": "We couldn’t send a verification code to this account. Return to Account and try again.",
+          "emailResetSent": "Email change link sent to your current inbox.",
+          "emailResetFailed": "Unable to send the email change link.",
           "passwordResetSent": "Password reset link sent to your inbox.",
           "passwordResetFailed": "Unable to send password reset email."
         }
@@ -1960,10 +1993,6 @@
         }
       },
       "service": {
-        "copilot": {
-          "title": "Copilot",
-          "description": "Generate keys for Copilot API access."
-        },
         "market": {
           "title": "Market",
           "description": "Generate keys for Market API access."
@@ -2107,8 +2136,6 @@
         "teamUrl": "Team URL",
         "teamSlugPlaceholder": "my-team",
         "createTeamWorkspace": "Create Team Workspace",
-        "noTeamSubscriptionFound": "No Team Subscription Found",
-        "subscriptionMayNeedTransfer": "Your subscription may need to be transferred to this organization.",
         "setUpTeamSubscription": "Set Up Team Subscription",
         "seats": "Seats",
         "pricePerSeat": "({price}/month each)",
@@ -2121,6 +2148,7 @@
         "yourTeamWillHave": "Your team will have {count, plural, one {# seat} other {# seats}} with a total of {cost} inference credits per month.",
         "minimumSeatsNoMax": "Minimum {minimum} seats. No maximum seat cap applies to this tier.",
         "chooseBetweenSeats": "Choose between {minimum} and {maximum} seats for this tier.",
+        "teamExceedsSeatMaximum": "This plan supports up to {maximum} seats. Your team already uses {used}.",
         "currentSeats": "Current seats:",
         "newSeats": "New seats:",
         "monthlyCostChange": "Monthly cost change:",
@@ -2138,7 +2166,6 @@
         "inviteUnavailableMessage": "An active organization subscription is required before you can invite team members.",
         "yourself": "yourself",
         "thisMember": "this member",
-        "noPublicAdjustableTier": "No public adjustable organization tier is configured",
         "addSeats": {
           "title": "Add Team Seats",
           "description": "Each seat costs {price}/month and provides {price} in monthly inference credits. Adjust the number of licensed seats for your team.",
@@ -3026,8 +3053,6 @@
         "payload": "Payload",
         "signingSecret": "Signing Secret",
         "additionalHeaders": "Additional Headers",
-        "reasoningEffort": "Reasoning Effort",
-        "verbosity": "Verbosity",
         "configured": "Configured",
         "items": "Items",
         "fields": "Fields",
@@ -3294,8 +3319,6 @@
         "enterSystemPrompt": "Enter system prompt...",
         "enterContextOrUserMessage": "Enter context or user message...",
         "connectMemoryBlockOutput": "Connect memory block output...",
-        "selectReasoningEffort": "Select reasoning effort...",
-        "selectVerbosity": "Select verbosity...",
         "systemPromptToGuideTheModelBehavior": "System prompt to guide the model behavior...",
         "enterYourPromptHere": "Enter your prompt here...",
         "Maximum number of tokens": "Maximum number of tokens",
@@ -3338,7 +3361,10 @@
         "pleaseSelectWealthboxCredentialsFirst": "Please select Wealthbox credentials first",
         "pleaseSelectGoogleDriveCredentialsFirst": "Please select Google Drive credentials first",
         "url": "URL",
-        "value": "Value"
+        "value": "Value",
+        "loadingModels": "Loading models…",
+        "modelRegistryUnavailable": "Model registry is unavailable. Try again.",
+        "retryModels": "Try again"
       },
       "blockEditor": {
         "blockNames": {
@@ -3659,7 +3685,6 @@
           "wait": "Pauses workflow execution for a specified time interval. The wait executes a simple sleep for the configured duration.",
           "workflow": "This is a core workflow block. Execute another workflow as a block in your workflow. Enter the input variable to pass to the child workflow.",
           "parallel_ai": "Integrate Parallel AI into the workflow. Can search the web.",
-          "agent": "The Agent block is a core workflow block that is a wrapper around an LLM. It takes in system/user prompts and calls an LLM provider. It can also make tool calls by directly containing tools inside of its tool input. It can additionally return structured output.",
           "perplexity": "Integrate Perplexity into the workflow. Can generate completions using Perplexity AI chat models.",
           "translate": "Integrate Translate into the workflow. Can translate text to any language.",
           "tts": "Generate natural-sounding speech from text using state-of-the-art AI voices from OpenAI, Deepgram, ElevenLabs, Cartesia, Google Cloud, Azure, and PlayHT. Supports multiple voices, languages, and audio formats.",
@@ -3757,6 +3782,11 @@
           }
         },
         "subBlocks": {
+          "agent": {
+            "reasoningEffort": {
+              "title": "Reasoning Effort"
+            }
+          },
           "loop": {
             "loopType": {
               "title": "Loop Type",
@@ -5894,14 +5924,6 @@
             }
           },
           "evaluator": {
-            "azureApiVersion": {
-              "placeholder": "2024-07-01-preview",
-              "title": "Azure API Version"
-            },
-            "azureEndpoint": {
-              "placeholder": "https://your-resource.openai.azure.com",
-              "title": "Azure OpenAI Endpoint"
-            },
             "content": {
               "placeholder": "Enter the content to evaluate"
             }
@@ -16898,14 +16920,6 @@
             }
           },
           "translate": {
-            "azureApiVersion": {
-              "placeholder": "2024-07-01-preview",
-              "title": "Azure API Version"
-            },
-            "azureEndpoint": {
-              "placeholder": "https://your-resource.openai.azure.com",
-              "title": "Azure OpenAI Endpoint"
-            },
             "targetLanguage": {
               "placeholder": "Enter language (e.g. Spanish, French, etc.)"
             }
@@ -17745,24 +17759,7 @@
               "title": "Reference Image"
             }
           },
-          "vision": {
-            "model": {
-              "options": [
-                {
-                  "id": "gpt-4o",
-                  "label": "gpt-4o"
-                },
-                {
-                  "id": "claude-3-opus-20240229",
-                  "label": "claude-3-opus"
-                },
-                {
-                  "id": "claude-3-sonnet-20240229",
-                  "label": "claude-3-sonnet"
-                }
-              ]
-            }
-          },
+          "vision": {},
           "wealthbox": {
             "backgroundInformation": {
               "placeholder": "Enter Background Information",
@@ -20224,7 +20221,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20251,7 +20248,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20273,7 +20270,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20295,7 +20292,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20344,7 +20341,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20393,7 +20390,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20415,7 +20412,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -20442,7 +20439,7 @@
                 "steps": [
                   "<strong>Step 1: Create a HubSpot Developer Account</strong><br/>Sign up for a free developer account at <a href=\"https://developers.hubspot.com\" target=\"_blank\">developers.hubspot.com</a> if you don't have one.",
                   "<strong>Step 2: Create a Public App via CLI</strong><br/><strong>Note:</strong> HubSpot has deprecated the web UI for creating apps. You must use the HubSpot CLI to create and manage apps. Install the CLI with <code>npm install -g @hubspot/cli</code> and run <code>hs project create</code> to create a new app. See <a href=\"https://developers.hubspot.com/docs/platform/create-an-app\" target=\"_blank\">HubSpot's documentation</a> for details.",
-                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>https://www.tradinggoose.ai/api/auth/oauth2/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
+                  "<strong>Step 3: Save OAuth App Credentials</strong><br/>Add <code>{NEXT_PUBLIC_APP_URL}/api/auth/callback/hubspot</code> to your HubSpot OAuth redirect URLs. Retrieve your <strong>Client ID</strong> and <strong>Client Secret</strong> from your HubSpot app configuration and enter them in the fields above.",
                   "<strong>Step 4: Get App ID and Developer API Key</strong><br/>In your HubSpot developer account, find your <strong>App ID</strong> (shown below your app name) and your <strong>Developer API Key</strong> (in app settings). You'll need both for the next steps.",
                   "<strong>Step 5: Set Required Scopes</strong><br/>Configure your app to include the required OAuth scope: <code>crm.objects.contacts.read</code>",
                   "<strong>Step 6: Save Configuration in TradingGoose</strong><br/>Click the <strong>\"Save Configuration\"</strong> button above. This will generate your unique webhook URL.",
@@ -21273,7 +21270,6 @@
         "nodeNotFound": "Node not found",
         "selectedNodeUnavailable": "The selected node is no longer available.",
         "missingBlockConfiguration": "Missing block configuration for `{type}`.",
-        "controlsUnavailable": "Controls unavailable",
         "saveName": "Save name",
         "renameNode": "Rename node",
         "locked": "Locked",
@@ -21300,6 +21296,7 @@
           "autoLayoutLockedBlocks": "Auto-layout is disabled when blocks are locked",
           "autoLayoutWhileRunning": "Cannot auto-layout while workflow is running",
           "applyingAutoLayout": "Applying auto-layout...",
+          "autoLayoutFailed": "Could not apply auto layout.",
           "cancelExecution": "Cancel execution",
           "workflowHasErrors": "Workflow Has Errors",
           "nestedSubflowsUnsupported": "Nested subflows are not supported. Remove subflow blocks from inside other subflow blocks.",
@@ -21307,10 +21304,7 @@
           "writePermissionRequiredToRunWorkflows": "Write permission required to run workflows",
           "usageLimitExceeded": "Usage Limit Exceeded",
           "usageLimitExceededDescription": "You've used {currentUsage}$ of {limit}$. Upgrade your plan to continue.",
-          "run": "Run",
-          "runningWorkflow": "Running workflow…",
-          "workflowCompleted": "Workflow completed.",
-          "workflowFailed": "Workflow failed: {error}"
+          "run": "Run"
         },
         "floatingControls": {
           "zoomOut": "Zoom Out",
@@ -21410,7 +21404,6 @@
         "deploymentSettings": "Deployment Settings",
         "deployWorkflow": "Deploy Workflow",
         "deployApi": "Deploy API",
-        "needsRedeployment": "Needs Redeployment",
         "deployWorkflowTitle": "Deploy Workflow",
         "deployVersion": "Deploy {versionName}",
         "active": "active",
@@ -22323,6 +22316,14 @@
         "searchPlaceholder": "Search listings..."
       },
       "copilot": {
+        "reasoning": {
+          "label": "Thinking / Reasoning"
+        },
+        "models": {
+          "loading": "Loading models…",
+          "unconfigured": "Copilot is not configured",
+          "loadError": "Unable to load Copilot models"
+        },
         "welcome": {
           "subtitleLimited": "Ask questions and review tools before they run",
           "subtitleFull": "Ask questions and let tools run without extra approval",
@@ -22367,6 +22368,11 @@
         },
         "message": {
           "editPlaceholder": "Edit your message...",
+          "cache": "Cache",
+          "hit": "hit",
+          "miss": "miss",
+          "inputTokens": "Input tokens",
+          "outputTokens": "Output tokens",
           "stopGeneration": "Stop generation",
           "sources": "Sources:",
           "copy": "Copy",
@@ -22397,7 +22403,10 @@
           "updated": "Updated {value}",
           "justNow": "Just now",
           "loading": "Loading…",
+          "showEarlier": "Show earlier messages",
+          "showOlderChats": "Show older chats",
           "loadingChatHistory": "Loading chat history...",
+          "loadError": "Unable to load chat history.",
           "noChatsYet": "No chats yet",
           "openChatHistory": "Open chat history",
           "deleteChatAria": "Delete chat",
@@ -22439,6 +22448,19 @@
         "model": {
           "choose": "Choose model",
           "label": "Model"
+        },
+        "driveChoice": {
+          "title": "Google Drive access",
+          "oauthTitle": "Integration access",
+          "oauthNewChoice": "Choose a workspace for this request. This is a new choice, not a reconstruction of the original context.",
+          "connect": "Connect",
+          "original": "Use the workspace from this tool’s original context.",
+          "newChoice": "The original workspace is unavailable. Choose a workspace and credential for this request.",
+          "workspace": "Workspace for this request",
+          "chooseWorkspace": "Choose a workspace",
+          "credential": "Google Drive credential",
+          "unavailable": "Workspace access could not be verified. Choose an available workspace.",
+          "stale": "This tool is no longer selected."
         }
       }
     },
@@ -22896,6 +22918,17 @@
         "triggerDevEnabled": "Trigger.dev enabled",
         "triggerDevEnabledHint": "Routes supported async jobs through Trigger.dev instead of direct in-process execution."
       },
+      "copilot": {
+        "title": "Copilot models",
+        "description": "Choose models from the catalog for all Copilot users. Only models with metadata confirming chat, text input/output and tool support are available. Initial model selection and Wand use the first model.",
+        "manageKeys": "Manage provider API keys",
+        "model": "Model",
+        "modelPlaceholder": "Search models",
+        "addModel": "Add model",
+        "removeModel": "Remove model row {number}",
+        "empty": "No models configured. Add a model and configure its provider API key to enable Copilot.",
+        "invalidModels": "Select a catalog model for every row and remove duplicate provider/model pairs."
+      },
       "emailIdentity": {
         "title": "Email identity",
         "description": "These values control the platform sender identity and support inbox.",
@@ -23257,7 +23290,12 @@
           "description": "Description",
           "descriptionHint": "Short description shown in billing.",
           "pricingFeatures": "Pricing Features",
-          "pricingFeaturesHint": "One feature per line."
+          "featureIcon": "Choose icon for feature",
+          "featureText": "Feature text",
+          "searchIcons": "Search Lucide icons",
+          "noIconsFound": "No matching icons",
+          "newFeature": "New feature",
+          "removeFeature": "Remove feature"
         },
         "pricing": {
           "monthlyTitle": "Monthly Checkout",
@@ -23319,8 +23357,8 @@
           "concurrencyLimit": "Max Concurrent Executions",
           "concurrencyLimitHint": "Max parallel executions.",
           "concurrencyLimitBlank": "Leave blank while drafting.",
-          "workflowExecutionTimeLimit": "Workflow Execution Time Limit",
-          "workflowExecutionTimeLimitHint": "Maximum processing time for one workflow, in seconds.",
+          "workflowExecutionTimeLimit": "Background Execution Time Limit",
+          "workflowExecutionTimeLimitHint": "Maximum seconds per Trigger workflow or document. Local processing has unlimited duration.",
           "workflowExecutionTimeLimitBlank": "Leave blank for unlimited execution time.",
           "syncRateLimit": "Sync Executions / Min",
           "syncRateLimitHint": "Per-minute sync execution limit.",
@@ -23417,6 +23455,7 @@
       "email-verification": "Verify your email for {brandName}",
       "forget-password": "Reset your {brandName} password",
       "reset-password": "Reset your {brandName} password",
+      "email-change-link": "Change your email for {brandName}",
       "change-email": "Verify your new email for {brandName}",
       "chat-access": "Verification code for {chatTitle}",
       "invitation": "You've been invited to join {organizationName} on {brandName}",
@@ -23449,6 +23488,12 @@
       "cta": "Reset Password",
       "accountFallback": "your account email",
       "sentLine": "Sent on {date} to {account}."
+    },
+    "emailChangeLink": {
+      "title": "Change your email address",
+      "body": "Open this link while signed in to your account to choose a new email address. We’ll send a verification code to that address.",
+      "action": "Choose a new email address",
+      "expires": "This link expires in 15 minutes."
     },
     "invitation": {
       "preview": "{inviterName} invited you to join {organizationName} on {brandName}",

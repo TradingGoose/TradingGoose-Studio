@@ -1,5 +1,5 @@
 import type React from 'react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { format } from 'date-fns'
 import { AlertTriangle, Info, X } from 'lucide-react'
 import { MarketProviderSelector } from '@/components/market-selector/provider-selector'
@@ -117,6 +117,7 @@ function SubBlockSwitchField({
   )
 }
 
+/** Displays provider defaults for invalid clearable values without rewriting the saved setting. */
 function SubBlockSliderField({
   blockId,
   subBlockId,
@@ -146,21 +147,34 @@ function SubBlockSliderField({
   const isUnset = storeValue == null || (typeof storeValue === 'string' && !storeValue.trim())
   const numericValue = isUnset ? Number.NaN : Number(storeValue)
   const hasNumericValue = Number.isFinite(numericValue)
-  const effectiveValue = hasNumericValue ? numericValue : (defaultValue ?? (min + max) / 2)
+  const hasValidNumericValue =
+    hasNumericValue &&
+    numericValue >= min &&
+    numericValue <= max &&
+    (!integer || Number.isInteger(numericValue))
+  const effectiveValue =
+    hasNumericValue && (!clearable || hasValidNumericValue)
+      ? numericValue
+      : (defaultValue ?? (min + max) / 2)
   const normalizedValue = Math.max(
     min,
     Math.min(max, integer ? Math.round(effectiveValue) : effectiveValue)
   )
   const range = max - min || 1
 
-  useEffect(() => {
-    if (
-      !disabled &&
-      ((!clearable && isUnset) || (hasNumericValue && numericValue !== normalizedValue))
-    ) {
-      setStoreValue(normalizedValue)
-    }
-  }, [clearable, disabled, hasNumericValue, isUnset, normalizedValue, numericValue, setStoreValue])
+  useEffect(
+    /** Persists normalized values only for enabled, non-clearable sliders. */
+    () => {
+      if (
+        !disabled &&
+        !clearable &&
+        (isUnset || (hasNumericValue && numericValue !== normalizedValue))
+      ) {
+        setStoreValue(normalizedValue)
+      }
+    },
+    [clearable, disabled, hasNumericValue, isUnset, normalizedValue, numericValue, setStoreValue]
+  )
 
   return (
     <div className='flex items-start gap-2'>
@@ -193,7 +207,7 @@ function SubBlockSliderField({
         >
           {!isUnset && !hasNumericValue
             ? storeValue
-            : isUnset && clearable && defaultValue === undefined
+            : clearable && !hasValidNumericValue && defaultValue === undefined
               ? placeholder
               : integer
                 ? normalizedValue.toString()
@@ -466,6 +480,7 @@ function SubBlockTradingAccountSelector({
 }
 
 export const SubBlock = memo(
+  /** Renders the configured field with active workflow context, permissions and value bindings. */
   function SubBlock({
     blockId,
     config,
@@ -473,6 +488,7 @@ export const SubBlock = memo(
     disabled = false,
     contextValues,
   }: SubBlockProps) {
+    const inputId = useId()
     const [isValidJson, setIsValidJson] = useState(true)
     const editorCopy = useWorkflowInspectorCopy().workflowEditor
 
@@ -488,6 +504,7 @@ export const SubBlock = memo(
       return null
     }
 
+    /** Selects the configured editor with its active context and disabled state. */
     const renderInput = () => {
       const isDisabled = disabled
       const valueContext = contextValues ?? {}
@@ -498,6 +515,7 @@ export const SubBlock = memo(
             <ShortInput
               blockId={blockId}
               subBlockId={config.id}
+              inputId={inputId}
               placeholder={config.placeholder}
               password={config.password}
               isConnecting={isConnecting}
@@ -549,6 +567,7 @@ export const SubBlock = memo(
               <ComboBox
                 blockId={blockId}
                 subBlockId={config.id}
+                inputId={inputId}
                 options={
                   typeof config.options === 'function'
                     ? config.options(valueContext)
@@ -863,7 +882,7 @@ export const SubBlock = memo(
               subBlockId={config.id}
               content={
                 typeof config.value === 'function'
-                  ? config.value(valueContext)
+                  ? (config.value(valueContext) ?? '')
                   : (config.defaultValue as string) || ''
               }
             />
@@ -892,7 +911,12 @@ export const SubBlock = memo(
     return (
       <div className={cn('space-y-[6px] pt-[2px]')} onMouseDown={handleMouseDown}>
         {showLabel && (
-          <Label className='flex items-center gap-1'>
+          <Label
+            htmlFor={
+              config.type === 'combobox' || config.type === 'short-input' ? inputId : undefined
+            }
+            className='flex items-center gap-1'
+          >
             {config.title}
             {required && (
               <Tooltip>

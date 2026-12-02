@@ -1,5 +1,8 @@
-import { useQuery } from '@tanstack/react-query'
+import { type QueryClient, useQuery } from '@tanstack/react-query'
 import type { AdminBillingSnapshot } from '@/lib/admin/billing/types'
+import { adminSystemSettingsKeys } from './admin-system-settings'
+import { privateTierAccessKey } from './private-tier-access'
+import { publicBillingCatalogKeys } from './public-billing-catalog'
 
 const ADMIN_BILLING_ENDPOINT = '/api/admin/billing'
 export const ADMIN_BILLING_SETTINGS_ENDPOINT = '/api/admin/billing/settings'
@@ -8,6 +11,15 @@ export const ADMIN_BILLING_TIERS_ENDPOINT = '/api/admin/billing/tiers'
 export const adminBillingKeys = {
   all: ['admin-billing'] as const,
   snapshot: () => [...adminBillingKeys.all, 'snapshot'] as const,
+}
+
+export function invalidateBillingTierQueries(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: adminBillingKeys.snapshot() }),
+    client.invalidateQueries({ queryKey: adminSystemSettingsKeys.snapshot() }),
+    client.invalidateQueries({ queryKey: publicBillingCatalogKeys.current() }),
+    client.invalidateQueries({ queryKey: privateTierAccessKey }),
+  ])
 }
 
 async function parseResponse(response: Response) {

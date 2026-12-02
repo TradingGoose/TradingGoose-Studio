@@ -148,9 +148,9 @@ describe('WorkflowBlock localization', () => {
         advancedMode,
         subBlocks: {
           model: { value: 'reasoning-model' },
-          reasoningEffort: { value: 'high' },
-          thinkingLevel: { value: 'high' },
-          temperature: { value: '' },
+          memories: { value: 'Conversation history' },
+          responseFormat: { value: '{}' },
+          reasoningEffort: { value: '' },
         },
       }
       const markup = renderWithLocale(
@@ -166,22 +166,22 @@ describe('WorkflowBlock localization', () => {
               subBlocks: [
                 { id: 'model', title: 'Model', type: 'combobox' },
                 {
-                  id: 'reasoningEffort',
-                  title: 'Effort control',
-                  type: 'dropdown',
+                  id: 'memories',
+                  title: 'Memories',
+                  type: 'short-input',
                   additional: true,
                 },
                 {
-                  id: 'thinkingLevel',
-                  title: 'Unsupported thinking control',
-                  type: 'dropdown',
+                  id: 'responseFormat',
+                  title: 'Hidden response format',
+                  type: 'short-input',
                   additional: true,
                   condition: { field: 'model', value: 'thinking-model' },
                 },
                 {
-                  id: 'temperature',
-                  title: 'Temperature control',
-                  type: 'short-input',
+                  id: 'reasoningEffort',
+                  title: 'Reasoning Effort',
+                  type: 'combobox',
                   additional: true,
                 },
               ],
@@ -192,9 +192,9 @@ describe('WorkflowBlock localization', () => {
       )
 
       expect(markup).toContain('reasoning-model')
-      expect(markup).toContain('high')
-      expect(markup).not.toContain('Unsupported thinking control')
-      expect(markup).not.toContain('Temperature control')
+      expect(markup).toContain('Conversation history')
+      expect(markup).not.toContain('Hidden response format')
+      expect(markup).not.toContain('Reasoning Effort')
     }
   )
 

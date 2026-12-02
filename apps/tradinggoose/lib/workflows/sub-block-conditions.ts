@@ -1,30 +1,40 @@
-import { extractEnvironmentReferences, extractReferencePrefixes } from '@/lib/workflows/references'
+import type { RegistryModel } from '@/lib/mastra/registry'
 import type { SubBlockCondition } from '@/blocks/types'
-import { getMaxTemperature, MODEL_CONTROL_GETTERS } from '@/providers/ai/models'
+import { getRegistryModel } from '@/stores/model-registry'
+import { containsWorkflowReference } from './references'
 
-function matchesConditionValue(condition: SubBlockCondition, value: unknown): boolean {
+/** Native metadata disables known unsupported controls; unknown model support stays editable. */
+function matchesConditionValue(
+  condition: SubBlockCondition,
+  value: unknown,
+  getModel: (id: string) => RegistryModel | undefined
+): boolean {
   const normalized = value && typeof value === 'object' && 'id' in value ? value.id : value
   const fieldValue = normalized === undefined ? '' : normalized
   const matches =
     condition.operator === 'modelCapability'
       ? typeof fieldValue === 'string' &&
-        Boolean(
-          extractReferencePrefixes(fieldValue).length ||
-            extractEnvironmentReferences(fieldValue).length ||
-            MODEL_CONTROL_GETTERS[condition.value](fieldValue)?.length
-        )
-      : condition.operator === 'modelMaxTemperature'
-        ? typeof fieldValue === 'string' && getMaxTemperature(fieldValue) === condition.value
-        : Array.isArray(condition.value)
-          ? condition.value.includes(fieldValue as string | number | boolean)
-          : fieldValue === condition.value
+        Boolean(fieldValue) &&
+        (condition.value === 'structuredOutput'
+          ? getModel(fieldValue)?.structuredOutput !== false
+          : !!(
+              containsWorkflowReference(fieldValue) ||
+              getModel(fieldValue)?.reasoningOptions?.some(
+                (option) => option.type === condition.value
+              )
+            ))
+      : Array.isArray(condition.value)
+        ? condition.value.includes(fieldValue as string | number | boolean)
+        : fieldValue === condition.value
 
   return condition.not ? !matches : matches
 }
 
+/** Evaluates a field condition and its nested AND dependencies with lazy controller values. */
 export function evaluateSubBlockCondition(
   condition: boolean | SubBlockCondition | (() => SubBlockCondition) | undefined,
-  getFieldValue: (field: string) => unknown
+  getFieldValue: (field: string) => unknown,
+  getModel: (id: string) => RegistryModel | undefined = getRegistryModel
 ): boolean {
   if (typeof condition === 'boolean') return condition
   if (!condition) return true
@@ -37,11 +47,12 @@ export function evaluateSubBlockCondition(
       : []
 
   return (
-    matchesConditionValue(actualCondition, getFieldValue(actualCondition.field)) &&
-    andConditions.every((entry) => evaluateSubBlockCondition(entry, getFieldValue))
+    matchesConditionValue(actualCondition, getFieldValue(actualCondition.field), getModel) &&
+    andConditions.every((entry) => evaluateSubBlockCondition(entry, getFieldValue, getModel))
   )
 }
 
+/** Evaluates a condition against the configured values used by the editor and validation. */
 export function evaluateSubBlockConditionValues(
   condition: boolean | SubBlockCondition | (() => SubBlockCondition) | undefined,
   values: Record<string, unknown>

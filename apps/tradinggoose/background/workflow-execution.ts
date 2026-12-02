@@ -1,15 +1,12 @@
-import { v4 as uuidv4 } from 'uuid'
-import { isPendingWorkflowExecutionCancellationRequested } from '@/lib/execution/pending-execution'
 import { createWorkflowExecutionEventWriter } from '@/lib/execution/workflow-execution-events'
 import { createLogger } from '@/lib/logs/console/logger'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
+import { publicTraceSpans } from '@/lib/logs/public'
 import { getMonitorProviderForTriggerId, isMonitorTriggerId } from '@/lib/monitors/sources'
 import { createWorkflowExecutionTerminalEventInput } from '@/lib/workflows/execution-events'
-import {
-  runPreparedWorkflowExecution,
-  runWorkflowExecution,
-  type WorkflowExecutionBlueprint,
-  type WorkflowTriggerTarget,
+import type {
+  WorkflowExecutionBlueprint,
+  WorkflowTriggerTarget,
 } from '@/lib/workflows/execution-runner'
 import { claimWorkflowCheckpoint } from '@/lib/workflows/human-in-the-loop/service'
 import type { TriggerType } from '@/services/queue'
@@ -23,7 +20,7 @@ export type WorkflowExecutionPayload = {
   workflowId: string
   userId: string
   workspaceId?: string | null
-  executionId?: string
+  executionId: string
   input?: any
   triggerType?: TriggerType
   triggerBlockId?: string
@@ -54,12 +51,17 @@ export function isWorkflowExecutionPayload(
   }
 
   const candidate = value as Record<string, unknown>
-  return typeof candidate.workflowId === 'string' && typeof candidate.userId === 'string'
+  return (
+    typeof candidate.workflowId === 'string' &&
+    typeof candidate.userId === 'string' &&
+    typeof candidate.executionId === 'string'
+  )
 }
 
-export async function executeWorkflowJob(payload: WorkflowExecutionPayload) {
+export async function executeWorkflowJob(payload: WorkflowExecutionPayload, signal?: AbortSignal) {
+  signal?.throwIfAborted()
   const workflowId = payload.workflowId
-  const jobId = payload.executionId ?? uuidv4()
+  const jobId = payload.executionId
   const resumed =
     payload.resumeExecutionId && payload.checkpointRevision
       ? await claimWorkflowCheckpoint({
@@ -114,12 +116,17 @@ export async function executeWorkflowJob(payload: WorkflowExecutionPayload) {
   })
 
   try {
+    signal?.throwIfAborted()
+    const { runPreparedWorkflowExecution, runWorkflowExecution } = await import(
+      '@/lib/workflows/execution-runner'
+    )
     const triggerData =
       resumed?.snapshot.triggerData ??
       (payload.metadata === undefined
         ? payload.triggerData
         : { ...(payload.triggerData ?? {}), queuedExecution: payload.metadata })
     const runParams = {
+      signal,
       workflowId,
       actorUserId: payload.userId,
       requestId,
@@ -143,7 +150,6 @@ export async function executeWorkflowJob(payload: WorkflowExecutionPayload) {
         isChildExecution,
         stream: payload.stream === true || savedContext?.stream === true,
         selectedOutputs: savedContext?.selectedOutputs ?? payload.selectedOutputs ?? [],
-        shouldCancelExecution: () => isPendingWorkflowExecutionCancellationRequested(jobId),
         ...(eventWriter
           ? {
               onExecutionEvent: async (event: Parameters<typeof eventWriter.write>[0]) => {
@@ -176,12 +182,10 @@ export async function executeWorkflowJob(payload: WorkflowExecutionPayload) {
     const { traceSpans } = buildTraceSpans(result)
     const queuedResult = {
       ...result,
-      success: result.success,
       workflowId: payload.workflowId,
       executionId,
-      output: result.output,
-      error: result.error,
-      traceSpans: traceSpans || [],
+      logs: result.logs?.map(({ inference: _inference, ...log }) => log),
+      traceSpans: publicTraceSpans(traceSpans),
       executedAt: new Date().toISOString(),
       metadata: {
         ...(result.metadata ?? {}),

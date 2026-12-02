@@ -95,6 +95,8 @@ export async function POST(request: NextRequest) {
     const workspaceId = String(formData.get('workspaceId') ?? '').trim()
     const knowledgeBaseId = String(formData.get('knowledgeBaseId') ?? '').trim()
     const uploadContext = getUploadContext(request)
+    if (request.nextUrl.searchParams.get('type') === 'copilot')
+      throw new InvalidRequestError('Copilot images are sent inline with the conversation')
     const isExecutionUpload = formData.has('workflowId') || formData.has('executionId')
     let executionUploadContext:
       | { workflowId: string; executionId: string; workspaceId: string }
@@ -138,8 +140,8 @@ export async function POST(request: NextRequest) {
         throw new InvalidRequestError('knowledgeBaseId is required for knowledge-base uploads')
       }
 
-      const { checkKnowledgeBaseWriteAccess } = await import('@/app/api/knowledge/utils')
-      const accessCheck = await checkKnowledgeBaseWriteAccess(knowledgeBaseId, session.user.id)
+      const { checkKnowledgeBaseAccess } = await import('@/app/api/knowledge/utils')
+      const accessCheck = await checkKnowledgeBaseAccess(knowledgeBaseId, session.user.id, 'write')
       if (!accessCheck.hasAccess) {
         return NextResponse.json(
           { error: accessCheck.notFound ? 'Knowledge base not found' : 'Forbidden' },

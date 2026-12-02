@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { pendingExecution, workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { ApiError, idempotencyKeys, runs, tasks, timeout } from '@trigger.dev/sdk'
+import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
 import { and, asc, eq, lte, ne, sql } from 'drizzle-orm'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
+import { env } from '@/lib/env'
+import {
+  backgroundTaskIds,
+  dispatchBackgroundExecution,
+} from '@/lib/execution/background-execution'
 import {
   resolveServerExecutionBillingContext,
   resolveServerExecutionBillingTierForScope,
@@ -14,6 +19,7 @@ import { getTriggerExecutionState, TriggerExecutionUnavailableError } from '@/li
 
 export const PENDING_EXECUTION_TASK_ID = 'pending-execution'
 export const PENDING_EXECUTION_LOCK_NAMESPACE = 29_401
+const WORKFLOW_WORKLOAD_LOCK_NAMESPACE = 29_405
 const WORKFLOW_BLOCK_SOURCE = 'workflow_block'
 export const PENDING_EXECUTION_TIME_LIMIT_ERROR = 'Workflow execution time limit exceeded'
 export const PENDING_EXECUTION_CANCELLATION_ERROR = 'Workflow execution was cancelled'
@@ -40,6 +46,7 @@ type PendingExecutionInsert = {
   payload: PendingExecutionPayload
   requestId?: string
   beforeEnqueue?: (tx: PendingExecutionTransaction) => Promise<boolean>
+  afterInsert?: (tx: PendingExecutionTransaction) => Promise<void>
   /** Reserved for a validated checkpoint transition, never copied from request payloads. */
   continuation?: boolean
 }
@@ -160,7 +167,7 @@ const usesParentExecutionCapacity = (
   return parentPendingExecutionId !== null && activeExecutionIds.has(parentPendingExecutionId)
 }
 
-export function isTierLimitedPendingExecution(
+export function isWorkflowPendingExecution(
   row: Pick<PendingExecutionClaim, 'executionType' | 'source'>
 ) {
   return (
@@ -176,62 +183,16 @@ function getPendingExecutionTriggerKey(pendingExecutionId: string) {
   return `${PENDING_EXECUTION_TASK_ID}:${digest}`
 }
 
-function isTerminalPendingExecutionRunStatus(status: string) {
-  return (
-    status === 'COMPLETED' ||
-    status === 'CANCELED' ||
-    status === 'FAILED' ||
-    status === 'CRASHED' ||
-    status === 'SYSTEM_FAILURE' ||
-    status === 'EXPIRED' ||
-    status === 'TIMED_OUT'
-  )
-}
-
-type PendingExecutionTriggerRun = {
-  status: string
-  durationMs: number
-}
-
-type PendingExecutionTriggerRunResult =
-  | { type: 'local' }
-  | { type: 'missing' }
-  | { type: 'run'; run: PendingExecutionTriggerRun }
-
-export async function cancelPendingExecutionTriggerRun(
-  row: Pick<PendingExecutionClaim, 'id' | 'billingScopeType'>
-): Promise<PendingExecutionTriggerRunResult> {
-  if (row.billingScopeType === 'local') return { type: 'local' }
-
-  const page = await runs.list({
-    tag: getPendingExecutionTriggerKey(row.id),
-    taskIdentifier: PENDING_EXECUTION_TASK_ID,
-    limit: 1,
-  })
-  const run = page.data[0]
-  if (!run) return { type: 'missing' }
-  if (isTerminalPendingExecutionRunStatus(run.status)) {
-    return { type: 'run', run: { status: run.status, durationMs: run.durationMs } }
-  }
-
-  await runs.cancel(run.id)
-  return { type: 'run', run: { status: 'CANCELED', durationMs: run.durationMs } }
-}
-
 async function triggerPendingExecution(row: PendingExecutionClaim) {
   const startedAt = Date.now()
   let admissionStarted = false
   try {
     const triggerKey = getPendingExecutionTriggerKey(row.id)
     const idempotencyKey = await idempotencyKeys.create(triggerKey, { scope: 'global' })
-    const maxDuration = isTierLimitedPendingExecution(row)
-      ? ((
-          await resolveServerExecutionBillingTierForScope({
-            scopeId: row.billingScopeId,
-            scopeType: row.billingScopeType,
-          })
-        )?.workflowExecutionTimeLimitSeconds ?? timeout.None)
-      : undefined
+    const tier = await resolveServerExecutionBillingTierForScope({
+      scopeId: row.billingScopeId,
+      scopeType: row.billingScopeType,
+    })
 
     admissionStarted = true
     await tasks.trigger(
@@ -240,7 +201,8 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
         pendingExecutionId: row.id,
         billingScopeId: row.billingScopeId,
         billingScopeType: row.billingScopeType,
-        ...(maxDuration === undefined ? {} : { executionMaxDuration: maxDuration }),
+        executionType: row.executionType,
+        executionMaxDuration: tier?.workflowExecutionTimeLimitSeconds ?? timeout.None,
       },
       {
         idempotencyKey,
@@ -259,12 +221,16 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
         '@/background/pending-execution-worker'
       )
       try {
-        await finalizePendingExecutionFailure(
+        const result = await finalizePendingExecutionFailure(
           row,
           error.message,
           Math.max(1, Date.now() - startedAt)
         )
+        if (result === 'retired') return { status: 'retired' as const, error }
       } catch (finalizationError) {
+        if (row.executionType === 'document')
+          return { status: 'finalization_failed' as const, error: finalizationError }
+
         logger.error(
           'Permanent Trigger admission failure finalization failed',
           { pendingExecutionId: row.id, status: error.status, message: error.message },
@@ -310,21 +276,26 @@ export async function dispatchNextPendingExecution(params: {
 
   let claim = await claimNextPendingExecution(params.billingScopeId, params.billingScopeType)
   if (claim.status === 'capacity_blocked' || claim.status === 'empty') {
-    await reconcilePendingExecutionCapacity(params.billingScopeId)
+    const rejection = await reconcilePendingExecutionCapacity(params.billingScopeId)
+    if (rejection) return rejection
     claim = await claimNextPendingExecution(params.billingScopeId, params.billingScopeType)
   }
   if (claim.status !== 'claimed') {
     return claim
   }
 
+  let rejection
   try {
-    await triggerPendingExecution(claim.row)
+    rejection = await triggerPendingExecution(claim.row)
   } catch (error) {
     const processing = await getProcessingPendingExecution(claim.row.id)
     if (!processing) throw error
-    await reconcileProcessingPendingExecution(processing, processing.id)
+    const reconciled = await reconcileProcessingPendingExecution(processing, processing.id)
+    if (typeof reconciled === 'object') return reconciled
   }
 
+  if (rejection?.status === 'finalization_failed') throw rejection.error
+  if (rejection) return rejection
   return { status: 'dispatched' as const, pendingExecutionId: claim.row.id }
 }
 
@@ -336,16 +307,20 @@ export async function wakePendingExecution(params: {
   try {
     const triggerState = await getTriggerExecutionState()
 
+    let rejection
     for (let dispatchCount = 0; dispatchCount < MAX_WAKE_DISPATCHES; dispatchCount += 1) {
       const result = await dispatchNextPendingExecution({
         billingScopeId: params.billingScopeId,
         billingScopeType: params.billingScopeType,
         triggerState,
       })
-      if (result.status !== 'dispatched') {
+      if (result.status === 'retired') rejection ??= result
+      else if (result.status !== 'dispatched') {
+        if (rejection) throw rejection.error
         return result
       }
     }
+    if (rejection) throw rejection.error
   } catch (error) {
     logger.error('Pending execution wake failed', {
       billingScopeId: params.billingScopeId,
@@ -374,7 +349,15 @@ export async function enqueuePendingExecution(
         })
       : null
 
-  const queueResult = await db.transaction(async (tx) => {
+  const heartbeat =
+    initialTriggerState.mode === 'local' && params.executionType === 'document'
+      ? await import('@/lib/knowledge/documents/local-heartbeat')
+      : undefined
+  const nonce = await heartbeat?.armLocalDocument(params.pendingExecutionId)
+  const disarm = () => {
+    if (nonce) heartbeat?.disarmLocalDocument(params.pendingExecutionId, nonce)
+  }
+  const admission = db.transaction(async (tx) => {
     await lockPendingExecutionMode(tx)
     const triggerState = await getTriggerExecutionState(tx)
     if (triggerState.mode === 'unavailable') {
@@ -384,6 +367,14 @@ export async function enqueuePendingExecution(
       throw new TriggerExecutionUnavailableError(
         'Execution mode changed during admission. Retry the request.'
       )
+    }
+    if (params.executionType === 'document' && params.beforeEnqueue) {
+      const [existing] = await tx
+        .select({ id: pendingExecution.id })
+        .from(pendingExecution)
+        .where(eq(pendingExecution.id, params.pendingExecutionId))
+        .limit(1)
+      if (existing) return { mode: 'skipped' as const, inserted: false }
     }
     if (params.beforeEnqueue && !(await params.beforeEnqueue(tx))) {
       return { mode: 'skipped' as const, inserted: false }
@@ -396,7 +387,7 @@ export async function enqueuePendingExecution(
       userId: params.userId,
       workflowId: params.workflowId ?? null,
       workspaceId: params.workspaceId ?? null,
-      payload: params.payload,
+      payload: nonce ? { ...params.payload, localDocumentNonce: nonce } : params.payload,
     }
     if (triggerState.mode === 'local') {
       if (await hasWorkflowExecutionLog(tx, params)) {
@@ -410,9 +401,13 @@ export async function enqueuePendingExecution(
           billingScopeType: 'local',
           status: 'processing',
           processingStartedAt: new Date(),
+          ...(nonce && { updatedAt: sql`clock_timestamp() at time zone 'UTC'` }),
         })
         .onConflictDoNothing({ target: pendingExecution.id })
         .returning({ id: pendingExecution.id })
+      if (params.executionType === 'document' && params.beforeEnqueue && !inserted)
+        throw new Error('Document retry admission collided')
+      if (inserted) await params.afterInsert?.(tx)
       return { mode: 'local' as const, inserted: Boolean(inserted) }
     }
 
@@ -438,16 +433,28 @@ export async function enqueuePendingExecution(
 
     if (limits.maxPendingAgeSeconds !== null) {
       const staleBefore = new Date(Date.now() - limits.maxPendingAgeSeconds * 1000)
-
-      await tx.delete(pendingExecution).where(
-        and(
-          eq(pendingExecution.billingScopeId, billingScopeId),
-          eq(pendingExecution.status, 'pending'),
-          // A continuation owns an existing paused execution, not an expiring new request.
-          ne(pendingExecution.source, 'human_in_the_loop'),
-          lte(pendingExecution.createdAt, staleBefore)
-        )
-      )
+      const expired = [
+        eq(pendingExecution.billingScopeId, billingScopeId),
+        eq(pendingExecution.status, 'pending'),
+        // A continuation owns an existing paused execution, not an expiring new request.
+        ne(pendingExecution.source, 'human_in_the_loop'),
+        lte(pendingExecution.createdAt, staleBefore),
+      ]
+      const expiredDocuments = await tx
+        .select()
+        .from(pendingExecution)
+        .where(and(...expired, eq(pendingExecution.executionType, 'document')))
+        .orderBy(pendingExecution.id)
+        .for('update')
+        .execute()
+      if (expiredDocuments.length) {
+        const { failLockedDocument } = await import('@/lib/knowledge/documents/claim')
+        for (const row of expiredDocuments)
+          await failLockedDocument(tx, row, 'Document processing expired before it started')
+      }
+      await tx
+        .delete(pendingExecution)
+        .where(and(...expired, ne(pendingExecution.executionType, 'document')))
     }
 
     const [existingRow] = await tx
@@ -507,15 +514,27 @@ export async function enqueuePendingExecution(
       billingScopeId,
       billingScopeType,
     })
+    await params.afterInsert?.(tx)
     return queueResult(true)
   })
+  const queueResult = await admission.catch((error) => {
+    disarm()
+    throw error
+  })
 
+  if (!queueResult.inserted) disarm()
   if (queueResult.mode === 'skipped') {
     return { pendingExecutionId: params.pendingExecutionId, inserted: false }
   }
 
   if (queueResult.mode === 'local') {
-    if (queueResult.inserted) startLocalPendingExecution(params)
+    if (queueResult.inserted) {
+      const job = {
+        pendingExecutionId: params.pendingExecutionId,
+        executionType: params.executionType,
+      }
+      await dispatchBackgroundExecution(job, 'local', nonce)
+    }
     return {
       pendingExecutionId: params.pendingExecutionId,
       inserted: queueResult.inserted,
@@ -524,68 +543,28 @@ export async function enqueuePendingExecution(
 
   const { billingScopeId, billingScopeType, inserted, triggerState } = queueResult
 
-  if (!inserted) {
+  const scope = { billingScopeId, billingScopeType, requestId: params.requestId }
+  let rejected
+  if (inserted) {
+    const result = await dispatchNextPendingExecution({ ...scope, triggerState })
+    if (result.status === 'retired') rejected = result
+  } else {
     const processing = await getProcessingPendingExecution(params.pendingExecutionId)
     if (processing)
-      await reconcilePendingExecutionCapacity(processing.billingScopeId, processing.id)
-    await wakePendingExecution({ billingScopeId, billingScopeType, requestId: params.requestId })
-    return {
-      pendingExecutionId: params.pendingExecutionId,
-      inserted,
-    }
+      rejected = await reconcilePendingExecutionCapacity(processing.billingScopeId, processing.id)
   }
-
-  await dispatchNextPendingExecution({
-    billingScopeId,
-    billingScopeType,
-    triggerState,
-  })
+  if (rejected) {
+    await wakePendingExecution(scope).catch((error) =>
+      logger.error('Wake after document admission rejection failed', { billingScopeId, error })
+    )
+    throw rejected.error
+  }
+  if (!inserted) await wakePendingExecution(scope)
 
   return {
     pendingExecutionId: params.pendingExecutionId,
     inserted,
   }
-}
-
-function startLocalPendingExecution(params: PendingExecutionInsert) {
-  const startedAt = Date.now()
-  void import('@/background/pending-execution-job')
-    .then(({ executePendingExecutionJob }) =>
-      executePendingExecutionJob(
-        {
-          id: params.pendingExecutionId,
-          executionType: params.executionType,
-          payload: params.payload,
-        },
-        { triggerRuntime: false }
-      )
-    )
-    .then(
-      () =>
-        completePendingExecution({
-          pendingExecutionId: params.pendingExecutionId,
-          wake: false,
-        }),
-      async (error) => {
-        logger.error('Local pending execution failed', {
-          pendingExecutionId: params.pendingExecutionId,
-          error,
-        })
-        const row = await getProcessingPendingExecution(params.pendingExecutionId)
-        if (!row) return
-        const { finalizePendingExecutionFailure } = await import(
-          '@/background/pending-execution-worker'
-        )
-        const message = error instanceof Error ? error.message : PENDING_EXECUTION_FAILURE_ERROR
-        await finalizePendingExecutionFailure(row, message, Math.max(1, Date.now() - startedAt))
-      }
-    )
-    .catch((error) => {
-      logger.error('Local pending execution lifecycle cleanup failed', {
-        pendingExecutionId: params.pendingExecutionId,
-        error,
-      })
-    })
 }
 
 export async function claimNextPendingExecution(
@@ -733,61 +712,415 @@ async function releasedPendingExecutionCapacity(capacityOwnerId: string) {
   return (await getProcessingPendingExecution(capacityOwnerId)) === null
 }
 
-async function finalizeReconciledPendingExecution(
-  row: PendingExecutionClaim,
-  capacityOwnerId: string,
-  message: string,
+function workflowWorkloadLock(pendingExecutionId: string) {
+  return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${pendingExecutionId})`
+}
+
+export function pendingExecutionCancellationUpdate() {
+  const now = new Date()
+  return {
+    payload: sql`${pendingExecution.payload} || jsonb_build_object('cancelRequestedAt', ${now.toISOString()}::text)`,
+    updatedAt: now,
+  }
+}
+
+export async function withPendingWorkflowExecution<T>(
+  pendingExecutionId: string,
+  execute: () => Promise<T>
+) {
+  let execution: Promise<T> | undefined
+  let closed = false
+  try {
+    return await db.transaction(async (tx) => {
+      await tx.execute(sql`select
+        set_config('idle_in_transaction_session_timeout', '0', true),
+        set_config('transaction_timeout', '0', true),
+        pg_advisory_xact_lock_shared(${workflowWorkloadLock(pendingExecutionId)})`)
+      if (closed) throw new Error('Workflow lock connection closed before execution')
+      execution = execute()
+      return execution
+    })
+  } finally {
+    closed = true
+    // Postgres.js can reject the transaction while its callback is still running.
+    await execution?.catch(() => undefined)
+  }
+}
+
+type WorkflowBillingScope = Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>
+
+function processingWorkflowScope(id: string, scope: WorkflowBillingScope) {
+  return and(
+    eq(pendingExecution.id, id),
+    eq(pendingExecution.status, 'processing'),
+    eq(pendingExecution.executionType, 'workflow'),
+    eq(pendingExecution.billingScopeId, scope.billingScopeId),
+    eq(pendingExecution.billingScopeType, scope.billingScopeType)
+  )
+}
+
+export async function prepareWorkflowDispatch(
+  owner: WorkflowBillingScope & { pendingExecutionId: string },
+  attempt: string
+) {
+  // A later supervisor attempt cannot certify that an earlier submission never reached Trigger.
+  const [row] = await db
+    .update(pendingExecution)
+    .set({
+      payload: sql`jsonb_build_object('firstWorkflowDispatchAttempt', ${attempt}::text) || ${pendingExecution.payload}`,
+    })
+    .where(processingWorkflowScope(owner.pendingExecutionId, owner))
+    .returning()
+  return row ? asPendingExecutionClaim(row) : null
+}
+
+export async function requestCancelledWorkflowSettlement(
+  pendingExecutionId: string,
+  scope: WorkflowBillingScope,
+  cancelledWorkflowDurationMs: number,
+  drainedRunId?: string,
+  undispatchedAttempt?: string
+) {
+  if (drainedRunId) {
+    // A failed dispatch can be retried from the worker's acknowledgement after its hook exits.
+    const owner = processingWorkflowScope(pendingExecutionId, scope)
+    const receipt = db
+      .update(pendingExecution)
+      .set({
+        payload: sql`jsonb_set(${pendingExecution.payload}, '{drainedWorkflowRuns}',
+          coalesce(${pendingExecution.payload}->'drainedWorkflowRuns', '{}'::jsonb)
+          || jsonb_build_object(${drainedRunId}::text, ${cancelledWorkflowDurationMs}::bigint))`,
+        updatedAt: new Date(),
+      })
+      .where(
+        undispatchedAttempt
+          ? and(
+              owner,
+              sql`(${pendingExecution.payload}->>'firstWorkflowDispatchAttempt' is null
+              or ${pendingExecution.payload}->>'firstWorkflowDispatchAttempt' = ${undispatchedAttempt})`
+            )
+          : owner
+      )
+    if (undispatchedAttempt) {
+      const [recorded] = await receipt.returning({ id: pendingExecution.id })
+      if (!recorded) return
+    } else await receipt
+  }
+  // An independent run can retry the scope wake after both original tasks and the row are gone.
+  return new TriggerClient().tasks.trigger(
+    PENDING_EXECUTION_TASK_ID,
+    {
+      pendingExecutionId,
+      billingScopeId: scope.billingScopeId,
+      billingScopeType: scope.billingScopeType,
+      cancelledWorkflowDurationMs,
+    },
+    { idempotencyKey: `${getPendingExecutionTriggerKey(pendingExecutionId)}:cancel` }
+  )
+}
+
+export async function finalizeCancelledPendingWorkflow(
+  pendingExecutionId: string,
   durationMs: number
 ) {
+  const stopped = await db.transaction(async (tx) => {
+    const [lock] = await tx.execute<{ acquired: boolean }>(
+      sql`select pg_try_advisory_xact_lock(${workflowWorkloadLock(pendingExecutionId)}) as acquired`
+    )
+    if (!lock.acquired) throw new Error('Workflow execution is still draining')
+    // Commit Stop before releasing the lock so a late workload cannot start during cleanup.
+    const [row] = await tx
+      .update(pendingExecution)
+      .set(pendingExecutionCancellationUpdate())
+      .where(
+        and(
+          eq(pendingExecution.id, pendingExecutionId),
+          eq(pendingExecution.status, 'processing'),
+          eq(pendingExecution.executionType, 'workflow'),
+          ne(pendingExecution.billingScopeType, 'local')
+        )
+      )
+      .returning()
+    return row && asPendingExecutionClaim(row)
+  })
+  if (!stopped) return
+  if (typeof stopped.payload.ownerCompletedAt === 'string') {
+    await settlePendingExecutionOwner(stopped, { wake: false })
+  } else {
+    const { finalizePendingExecutionFailure } = await import(
+      '@/background/pending-execution-worker'
+    )
+    await finalizePendingExecutionFailure(stopped, PENDING_EXECUTION_CANCELLATION_ERROR, durationMs)
+  }
+}
+
+async function hasWorkflowSettlementReceipt(
+  workload: { id: string; status: string },
+  pendingExecutionId: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (workload.status === 'COMPLETED') {
+    const run = await runs.retrieve(workload.id)
+    return (
+      run.id === workload.id &&
+      run.taskIdentifier === backgroundTaskIds.workflow &&
+      run.status === 'COMPLETED' &&
+      run.output?.success === true &&
+      run.output.pendingExecutionId === pendingExecutionId
+    )
+  }
+  const base = process.env.TRIGGER_API_URL || 'https://api.trigger.dev'
+  const response = await fetch(
+    new URL(`/api/v1/runs/${encodeURIComponent(workload.id)}/result`, base),
+    {
+      headers: { Authorization: `Bearer ${env.TRIGGER_SECRET_KEY}` },
+      cache: 'no-store',
+      redirect: 'error',
+      signal,
+    }
+  )
+  if (response.status === 404) return false
+  if (!response.ok) throw new Error(`Trigger workload result returned HTTP ${response.status}`)
+  const result = await response.json()
+  if (
+    result?.id !== workload.id ||
+    result.taskIdentifier !== backgroundTaskIds.workflow ||
+    result.ok !== false
+  )
+    return false
+  // Trigger reports a task's thrown value after its run and failure cleanup have settled.
+  if (
+    workload.status === 'FAILED' &&
+    ['BUILT_IN_ERROR', 'STRING_ERROR', 'CUSTOM_ERROR'].includes(result.error?.type)
+  )
+    return true
+  if (result.error?.type !== 'INTERNAL_ERROR') return false
+  if (result.error.code === 'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE') {
+    const exit =
+      typeof result.error.message === 'string'
+        ? /^Process exited with code (-?\d+) after signal (null|SIG[A-Z]+)\.$/.exec(
+            result.error.message
+          )
+        : null
+    // Trigger also formats an unobserved IPC disconnect as code -1 with signal null.
+    return exit !== null && (Number(exit[1]) >= 0 || exit[2] !== 'null')
+  }
+  // These raw worker errors are emitted after the task process exits. A stall can also report OOM.
+  return (
+    result.error.code === 'TASK_PROCESS_SIGTERM' ||
+    result.error.code === 'TASK_PROCESS_MAYBE_OOM_KILLED' ||
+    result.error.code === 'GRACEFUL_EXIT_TIMEOUT'
+  )
+}
+
+function drainedRunDuration(row: PendingExecutionClaim, runId: string) {
+  const receipts = row.payload.drainedWorkflowRuns
+  const duration = isPendingExecutionPayload(receipts) ? receipts[runId] : undefined
+  return typeof duration === 'number' ? duration : undefined
+}
+
+function lookupPendingExecutionSupervisor(row: PendingExecutionClaim) {
+  return runs.list({
+    from: row.createdAt,
+    tag: getPendingExecutionTriggerKey(row.id),
+    taskIdentifier: PENDING_EXECUTION_TASK_ID,
+    limit: row.executionType === 'document' ? 2 : 1,
+  })
+}
+
+async function terminalDocumentSupervisor(row: PendingExecutionClaim, expectedRunId: string) {
+  const { data } = await lookupPendingExecutionSupervisor(row)
+  const run = data.length === 1 ? data[0] : undefined
+  if (run?.isCompleted && run.id === expectedRunId) return run
+}
+
+function isTriggerDocumentOwner(row: PendingExecutionClaim) {
+  return (
+    row.executionType === 'document' &&
+    row.source === 'document_processing' &&
+    row.billingScopeType !== 'local' &&
+    row.status === 'processing'
+  )
+}
+
+async function retireTerminalDocument(
+  row: PendingExecutionClaim,
+  run: { id: string; status: string; isCompleted: boolean; durationMs: number },
+  { wakeScheduled = false } = {}
+) {
+  if (!run.isCompleted || !isTriggerDocumentOwner(row)) return false
+  // The retry owner must have the scope before the transaction can delete its last copy.
+  if (!wakeScheduled)
+    await new TriggerClient().tasks.trigger(
+      PENDING_EXECUTION_TASK_ID,
+      {
+        pendingExecutionId: row.id,
+        billingScopeId: row.billingScopeId,
+        billingScopeType: row.billingScopeType,
+        documentRecoveryRunId: run.id,
+      },
+      { idempotencyKey: `${getPendingExecutionTriggerKey(row.id)}:document-recovery` }
+    )
+  const message =
+    run.status === 'CANCELED'
+      ? 'Document processing was cancelled'
+      : run.status === 'EXPIRED'
+        ? 'Document processing expired before it started'
+        : 'Document processing stopped before it could finish'
   const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
-  await finalizePendingExecutionFailure(row, message, durationMs)
-  return releasedPendingExecutionCapacity(capacityOwnerId)
+  return (await finalizePendingExecutionFailure(row, message, run.durationMs)) === 'retired'
+}
+
+export async function recoverTriggerDocumentOwner(
+  saved: typeof pendingExecution.$inferSelect | PendingExecutionClaim,
+  expectedRunId: string
+) {
+  const row = asPendingExecutionClaim(saved)
+  if (!isTriggerDocumentOwner(row)) return
+  let run
+  try {
+    run = await terminalDocumentSupervisor(row, expectedRunId)
+  } catch (error) {
+    logger.warn('Could not confirm Trigger document owner', { pendingExecutionId: row.id, error })
+    return
+  }
+  if (run && (await retireTerminalDocument(row, run))) await wakePendingExecution(row)
+}
+
+export async function recoverTriggerDocumentOwners(
+  saved: Array<typeof pendingExecution.$inferSelect | PendingExecutionClaim>
+) {
+  const rows = saved.map(asPendingExecutionClaim).filter(isTriggerDocumentOwner)
+  let recovered = 0
+  for (let offset = 0; offset < rows.length; offset += 50) {
+    const batch = rows.slice(offset, offset + 50)
+    const tagged = new Map(batch.map((row) => [getPendingExecutionTriggerKey(row.id), row]))
+    let results
+    try {
+      let page = await runs.list({
+        tag: [...tagged.keys()],
+        taskIdentifier: PENDING_EXECUTION_TASK_ID,
+        limit: 100,
+        from: new Date(Math.min(...batch.map((row) => row.createdAt.getTime()))),
+      })
+      results = [...page.data]
+      if (page.hasNextPage()) {
+        page = await page.getNextPage()
+        results.push(...page.data)
+      }
+      // Incomplete evidence cannot prove that a tagged supervisor is unique.
+      if (page.hasNextPage()) {
+        logger.warn('Document supervisor lookup exceeded its page allowance')
+        continue
+      }
+    } catch (error) {
+      logger.warn('Could not confirm Trigger document owners', { error })
+      continue
+    }
+    for (const [tag, row] of tagged) {
+      const matches = results.filter(
+        (run) => run.taskIdentifier === PENDING_EXECUTION_TASK_ID && run.tags.includes(tag)
+      )
+      const run = matches.length === 1 ? matches[0] : undefined
+      if (!run?.isCompleted) continue
+      if (await retireTerminalDocument(row, run)) {
+        await wakePendingExecution(row)
+        recovered++
+      } else if (!(await getProcessingPendingExecution(row.id))) recovered++
+    }
+  }
+  return recovered
+}
+
+export async function finishTriggerDocumentRecovery(
+  pendingExecutionId: string,
+  scope: Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>,
+  runId: string
+) {
+  const row = await getProcessingPendingExecution(pendingExecutionId)
+  if (!row) return
+  if (
+    !isTriggerDocumentOwner(row) ||
+    row.billingScopeId !== scope.billingScopeId ||
+    row.billingScopeType !== scope.billingScopeType
+  )
+    throw new Error('Document recovery owner differs')
+  const run = await terminalDocumentSupervisor(row, runId)
+  if (!run) throw new Error('Terminal document supervisor could not be verified')
+  await retireTerminalDocument(row, run, { wakeScheduled: true })
 }
 
 async function reconcileProcessingPendingExecution(
   row: PendingExecutionClaim,
-  capacityOwnerId: string
+  capacityOwnerId: string,
+  stopSignal?: AbortSignal
 ) {
-  const cancellationRequested = typeof row.payload.cancelRequestedAt === 'string'
-  let run: PendingExecutionTriggerRun | undefined
+  if (row.billingScopeType === 'local') return false
+  stopSignal?.throwIfAborted()
+  const page = await lookupPendingExecutionSupervisor(row)
+  if (page.data.length > 1) return false
+  const run = page.data[0]
+  stopSignal?.throwIfAborted()
+  if (stopSignal && run?.status !== 'CANCELED') return false
+  if (row.executionType === 'document' && run) return retireTerminalDocument(row, run)
 
-  if (cancellationRequested) {
-    const cancellation = await cancelPendingExecutionTriggerRun(row)
-    if (cancellation.type === 'local') return false
-    if (cancellation.type === 'missing') {
-      if (!row.processingStartedAt) {
-        throw new Error(`Processing pending execution ${row.id} has no processingStartedAt`)
-      }
-      const durationMs = Math.max(1, Date.now() - row.processingStartedAt.getTime())
-      return finalizeReconciledPendingExecution(
-        row,
-        capacityOwnerId,
-        PENDING_EXECUTION_CANCELLATION_ERROR,
-        durationMs
-      )
-    }
-    run = cancellation.run
-  } else {
-    const page = await runs.list({
-      tag: getPendingExecutionTriggerKey(row.id),
-      taskIdentifier: PENDING_EXECUTION_TASK_ID,
-      limit: 1,
-    })
-    run = page.data[0]
+  if (
+    typeof row.payload.ownerCompletedAt === 'string' ||
+    (run?.isCompleted && run.status === 'COMPLETED')
+  ) {
+    if (row.executionType === 'workflow' && run?.status === 'CANCELED')
+      await requestCancelledWorkflowSettlement(row.id, row, run.durationMs)
+    else await settlePendingExecutionOwner(row, { wake: false })
+    return releasedPendingExecutionCapacity(capacityOwnerId)
   }
-
   if (!run) {
-    if (typeof row.payload.ownerCompletedAt === 'string') {
-      await settlePendingExecutionOwner(row, { wake: false })
-      return releasedPendingExecutionCapacity(capacityOwnerId)
-    }
-    await triggerPendingExecution(row)
+    const rejection = await triggerPendingExecution(row)
+    if (rejection?.status === 'finalization_failed') throw rejection.error
+    if (
+      rejection?.status === 'retired' &&
+      (await releasedPendingExecutionCapacity(capacityOwnerId))
+    )
+      return rejection
     return false
   }
-  if (!isTerminalPendingExecutionRunStatus(run.status)) return false
-
-  if (run.status === 'COMPLETED') {
-    await settlePendingExecutionOwner(row, { wake: false })
+  if (!run.isCompleted) return false
+  let cancelledWorkflowDurationMs = run.durationMs
+  if (
+    run.status === 'CANCELED' &&
+    run.startedAt &&
+    (row.executionType === 'workflow' || typeof row.payload.cancelRequestedAt === 'string')
+  ) {
+    const { relatedRuns } = await runs.retrieve(run.id)
+    stopSignal?.throwIfAborted()
+    const children = relatedRuns.children
+    if (!children) return false
+    const workloads = children.filter(
+      (child) =>
+        child.taskIdentifier === backgroundTaskIds[row.executionType] &&
+        child.triggerFunction === 'triggerAndWait'
+    )
+    if (!workloads.length) {
+      const duration = drainedRunDuration(row, run.id)
+      if (children.length || row.executionType !== 'workflow' || duration === undefined)
+        return false
+      cancelledWorkflowDurationMs = duration
+    }
+    if (workloads.some((child) => !child.isCompleted)) return false
+    for (const child of workloads) {
+      if (child.startedAt) {
+        if (row.executionType !== 'workflow') return false
+        if (child.status === 'CANCELED') {
+          // Trigger can finalize cancellation on heartbeat expiry while the workload is still executing.
+          const duration = drainedRunDuration(row, child.id)
+          if (duration === undefined) return false
+          cancelledWorkflowDurationMs = duration
+        } else if (!(await hasWorkflowSettlementReceipt(child, row.id, stopSignal))) return false
+      } else if (child.status !== 'CANCELED') return false
+    }
+  }
+  if (run.status === 'CANCELED' && row.executionType === 'workflow') {
+    stopSignal?.throwIfAborted()
+    await requestCancelledWorkflowSettlement(row.id, row, cancelledWorkflowDurationMs)
     return releasedPendingExecutionCapacity(capacityOwnerId)
   }
 
@@ -797,7 +1130,31 @@ async function reconcileProcessingPendingExecution(
       : run.status === 'CANCELED'
         ? PENDING_EXECUTION_CANCELLATION_ERROR
         : PENDING_EXECUTION_FAILURE_ERROR
-  return finalizeReconciledPendingExecution(row, capacityOwnerId, message, run.durationMs)
+  const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
+  await finalizePendingExecutionFailure(row, message, run.durationMs)
+  return releasedPendingExecutionCapacity(capacityOwnerId)
+}
+
+export async function reconcileStoppedWorkflowOwner(
+  pendingExecutionId: string,
+  signal: AbortSignal
+) {
+  const owners = new Set([pendingExecutionId])
+  for (const id of owners) {
+    signal.throwIfAborted()
+    const row = await getProcessingPendingExecution(id)
+    if (
+      row?.executionType !== 'workflow' ||
+      row.billingScopeType === 'local' ||
+      typeof row.payload.cancelRequestedAt !== 'string'
+    )
+      continue
+    if (await reconcileProcessingPendingExecution(row, id, signal)) continue
+    // A completed parent's slot can still belong to a running workflow-block child.
+    for (const child of await listChildPendingWorkflowExecutions({ pendingExecutionId: id })) {
+      if (getParentPendingExecutionId(child) === id) owners.add(child.id)
+    }
+  }
 }
 
 async function reconcilePendingExecutionCapacity(
@@ -815,7 +1172,9 @@ async function reconcilePendingExecutionCapacity(
   for (const row of rows) {
     try {
       const capacityOwnerId = getPendingExecutionCapacityOwnerId(row, activeRowsById)
-      if (await reconcileProcessingPendingExecution(row, capacityOwnerId)) return
+      const released = await reconcileProcessingPendingExecution(row, capacityOwnerId)
+      if (typeof released === 'object') return released
+      if (released) return
     } catch (error) {
       logger.error('Pending execution capacity reconciliation failed', {
         billingScopeId,
@@ -858,7 +1217,7 @@ export async function settlePendingExecutionOwner(
   await db
     .update(pendingExecution)
     .set({
-      payload: sql`${pendingExecution.payload} || jsonb_build_object('ownerCompletedAt', ${ownerCompletedAt})`,
+      payload: sql`${pendingExecution.payload} || jsonb_build_object('ownerCompletedAt', ${ownerCompletedAt}::text)`,
       updatedAt: new Date(),
     })
     .where(and(eq(pendingExecution.id, row.id), eq(pendingExecution.status, 'processing')))
@@ -866,29 +1225,33 @@ export async function settlePendingExecutionOwner(
   await completeOwnerWithoutChildren(row.id, options)
 }
 
-function asPendingExecutionClaim(row: typeof pendingExecution.$inferSelect): PendingExecutionClaim {
+function asPendingExecutionClaim(
+  row: typeof pendingExecution.$inferSelect | PendingExecutionClaim
+): PendingExecutionClaim {
   return {
     ...row,
     payload: isPendingExecutionPayload(row.payload) ? row.payload : {},
   } as PendingExecutionClaim
 }
 
-export async function listChildPendingWorkflowExecutions(
-  parent: { executionId: string } | { pendingExecutionId: string }
-) {
+type WorkflowParent = { executionId: string } | { pendingExecutionId: string }
+
+export function childPendingWorkflowScope(parent: WorkflowParent) {
   const [key, id] =
     'executionId' in parent
       ? ['parentExecutionId', parent.executionId]
       : ['parentPendingExecutionId', parent.pendingExecutionId]
+  return and(
+    eq(pendingExecution.executionType, 'workflow'),
+    sql<boolean>`${pendingExecution.payload}->'metadata'->>${key} = ${id}`
+  )
+}
+
+export async function listChildPendingWorkflowExecutions(parent: WorkflowParent) {
   const rows = await db
     .select()
     .from(pendingExecution)
-    .where(
-      and(
-        eq(pendingExecution.executionType, 'workflow'),
-        sql<boolean>`${pendingExecution.payload}->'metadata'->>${key} = ${id}`
-      )
-    )
+    .where(childPendingWorkflowScope(parent))
     .orderBy(asc(pendingExecution.createdAt), asc(pendingExecution.id))
 
   return rows.map(asPendingExecutionClaim)

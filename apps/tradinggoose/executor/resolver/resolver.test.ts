@@ -1,6 +1,8 @@
+import '@/lib/mastra/__test-utils__/managed-services'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BlockPathCalculator } from '@/lib/block-path-calculator'
 import { LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
+import { getNativeModel } from '@/lib/mastra/registry'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { AgentBlock } from '@/blocks/blocks/agent'
 import { DatadogBlock } from '@/blocks/blocks/datadog'
@@ -17,6 +19,7 @@ import type { ExecutionContext } from '@/executor/types'
 import { planMarketSeriesRequest } from '@/providers/market/series-planner'
 import type { MarketSeriesRequest } from '@/providers/market/types'
 import type { SerializedBlock, SerializedWorkflow } from '@/serializer/types'
+import { useModelRegistry } from '@/stores/model-registry'
 import { historicalDataTool, type MarketSeriesParams } from '@/tools/market_data/series'
 
 const createInputResolver = (
@@ -339,10 +342,12 @@ describe('InputResolver', () => {
         ...sampleWorkflow.blocks[1],
         id: 'test-block',
         metadata: { id: 'historical_data' },
+        inputs: { retired: 'string' },
         config: {
           tool: 'historical_data_fetch',
           params: {
             provider: 'alpaca',
+            retired: '{{RETIRED_MARKET_SETTING}}',
             listing: { listing_id: 'AAPL', base_id: '', quote_id: '', listing_type: 'default' },
             rangeMode,
             rangePresetId: selected === 'custom' ? '<disabled-block.result>' : '1d',
@@ -353,6 +358,7 @@ describe('InputResolver', () => {
         },
       }
       const inputs = resolver.resolveInputs(block, mockContext)
+      expect(inputs).not.toHaveProperty('retired')
       if (selected === 'latest') {
         expect(inputs).not.toHaveProperty('start')
         expect(inputs).not.toHaveProperty('end')
@@ -479,7 +485,11 @@ describe('InputResolver', () => {
       'omits missing properties and array items through <%s.*> in nested inputs',
       (source) => {
         mockContext.blockStates.get('trigger-block').output.items = [{ value: 2 }]
-        const consumer = { ...sampleWorkflow.blocks[1], metadata: { id: 'generic' } }
+        const consumer: SerializedBlock = {
+          ...sampleWorkflow.blocks[1],
+          metadata: { id: 'generic' },
+          inputs: { payload: 'json' },
+        }
         for (const path of ['missing', 'missing[0].value', 'items[0].missing', 'items[99][0]']) {
           const reference = `<${source}.${path}>`
           consumer.config = { tool: 'generic', params: { payload: [{ value: reference }] } }
@@ -615,6 +625,8 @@ describe('InputResolver', () => {
         },
         inputs: {
           explicitEnv: 'string',
+          from: 'string',
+          to: 'string',
         },
         outputs: {},
         enabled: true,
@@ -897,7 +909,7 @@ describe('InputResolver', () => {
             item: '<loop.currentItem>',
           },
         },
-        inputs: {},
+        inputs: { item: 'json' },
         outputs: {},
         metadata: { id: BlockType.FUNCTION, name: 'Process Item' },
         enabled: true,
@@ -945,7 +957,7 @@ describe('InputResolver', () => {
         id: 'loop-1',
         position: { x: 0, y: 0 },
         config: { tool: BlockType.LOOP, params: {} },
-        inputs: {},
+        inputs: { index: 'number', items: 'array' },
         outputs: {},
         metadata: { id: BlockType.LOOP, name: 'Test Loop' },
         enabled: true,
@@ -960,7 +972,7 @@ describe('InputResolver', () => {
             index: '<loop.index>',
           },
         },
-        inputs: {},
+        inputs: { index: 'number' },
         outputs: {},
         metadata: { id: BlockType.FUNCTION, name: 'Process Index' },
         enabled: true,
@@ -1051,7 +1063,7 @@ describe('InputResolver', () => {
             allItems: '<loop.items>', // Direct reference to all items
           },
         },
-        inputs: {},
+        inputs: { allItems: 'array' },
         outputs: {},
         metadata: { id: BlockType.FUNCTION, name: 'Process All Items' },
         enabled: true,
@@ -1125,7 +1137,7 @@ describe('InputResolver', () => {
               tool: BlockType.FUNCTION,
               params: { code: '<parallel.currentItem>', allItems: '<parallel.items>' },
             },
-            inputs: {},
+            inputs: { code: 'string', allItems: 'array' },
             outputs: {},
             metadata: { id: BlockType.FUNCTION, name: 'Function 1' },
             enabled: true,
@@ -1724,6 +1736,7 @@ describe('InputResolver', () => {
               },
             },
           }
+          vi.mocked(getBlock).mockReturnValueOnce(ResponseBlock)
           const inputs = connectionResolver.resolveInputs(block, contextWithConnections)
           expect((await new ResponseBlockHandler().execute(block, inputs)).response).toMatchObject({
             status: 201,
@@ -1759,6 +1772,7 @@ describe('InputResolver', () => {
           config: {
             tool: BlockType.RESPONSE,
             params: {
+              dataMode: 'structured',
               builderData: [
                 {
                   id: 'price',
@@ -1784,6 +1798,7 @@ describe('InputResolver', () => {
             },
           },
         }
+        vi.mocked(getBlock).mockReturnValueOnce(ResponseBlock)
         const inputs = connectionResolver.resolveInputs(block, contextWithConnections)
         const { response } = await new ResponseBlockHandler().execute(block, inputs)
         expect(response.status).toBe(200)
@@ -1810,6 +1825,7 @@ describe('InputResolver', () => {
           config: {
             tool: BlockType.RESPONSE,
             params: {
+              dataMode: 'structured',
               builderData: [
                 { id: 'details', name: 'details', type: 'object', value: details },
                 { id: 'positions', name: 'positions', type: 'array', value: positions },
@@ -1837,6 +1853,7 @@ describe('InputResolver', () => {
           },
         ]) {
           block.config.params = params
+          vi.mocked(getBlock).mockReturnValueOnce(ResponseBlock)
           const inputs = connectionResolver.resolveInputs(block, contextWithConnections)
           const { response } = await new ResponseBlockHandler().execute(block, inputs)
           expect(response.status).toBe(200)
@@ -1855,12 +1872,14 @@ describe('InputResolver', () => {
         config: {
           tool: BlockType.RESPONSE,
           params: {
+            dataMode: 'structured',
             builderData: [
               { id: 'payload', name: 'payload', type: 'string', value: '<start.payload>' },
             ],
           },
         },
       }
+      vi.mocked(getBlock).mockReturnValueOnce(ResponseBlock)
       const { response } = await new ResponseBlockHandler().execute(
         block,
         connectionResolver.resolveInputs(block, contextWithConnections)
@@ -1981,6 +2000,7 @@ describe('InputResolver', () => {
       const functionBlock = workflowWithConnections.blocks[2] // function-1
       const testBlock: SerializedBlock = {
         ...functionBlock,
+        inputs: { nameRef: 'string', normalizedRef: 'string', idRef: 'string' },
         config: {
           tool: BlockType.FUNCTION,
           params: {
@@ -2114,7 +2134,7 @@ describe('InputResolver', () => {
           metadata: { id: BlockType.RESPONSE, name: 'Test Response Block' },
           position: { x: 500, y: 500 },
           config: { tool: BlockType.RESPONSE, params: { test: '<agent-1.content>' } },
-          inputs: {},
+          inputs: { test: 'string' as const },
           outputs: {},
           enabled: true,
         }
@@ -2244,67 +2264,143 @@ describe('InputResolver', () => {
 
     afterEach(() => {
       mockGetBlock.mockReset()
+      useModelRegistry.setState({ providers: [] })
     })
 
-    it.each([
-      ['claude-haiku-4-5', 'claude-haiku-4-5', { thinkingLevel: 'high' }],
-      ['claude-opus-5-5', 'claude-opus-5-5', { thinkingLevel: 'high' }],
-      ['claude-haiku-4-5-20251001', 'claude-haiku-4-5-20251001', {}],
-      ['gpt-4.1', 'gpt-4.1', {}],
-      ...['<variable.stringVar>', '{{MODEL}}', '<start.model>'].flatMap(
-        (model) =>
-          [
-            [model, 'claude-opus-5-5', { thinkingLevel: 'high' }],
-            [model, 'gpt-5.4', { reasoningEffort: 'high', verbosity: 'high' }],
-            [model, 'deepseek-flash', { reasoningEffort: 'high', thinkingLevel: 'high' }],
-            [model, 'gpt-4.1', {}],
-          ] as const
-      ),
-    ] as const)(
-      'resolves Agent tuning eligibility for %s as %s',
-      (model, resolvedModel, expected) => {
+    it.each(['<variable.stringVar>', '{{MODEL}}', '<start.model>'])(
+      'validates the selected level after resolving %s',
+      (model) => {
         mockGetBlock.mockReturnValue(AgentBlock)
-        mockWorkflowVars.stringVar.value = resolvedModel
-        mockEnvironmentVars.MODEL = resolvedModel
-        mockContext.blockStates.get('trigger-block').output.model = resolvedModel
+        const run = (id: string, fields: Record<string, unknown>) => {
+          mockWorkflowVars.stringVar.value = id
+          mockEnvironmentVars.MODEL = id
+          mockContext.blockStates.get('trigger-block').output.model = id
+          return resolver.resolveInputs(
+            {
+              ...sampleWorkflow.blocks[1],
+              metadata: { id: BlockType.AGENT },
+              config: { tool: BlockType.AGENT, params: { ...fields, model } },
+            },
+            mockContext,
+            getNativeModel
+          )
+        }
+        const id = 'google/gemini-2.5-flash'
+        expect(run(id, { reasoningEffort: 'low' })).toEqual({ model: id, reasoningEffort: 'low' })
+        expect(() => run('openai/gpt-4.1', { reasoningEffort: 'low' })).toThrow(/unsupported/)
+        expect(() => run('openai/gpt-5', { reasoningEffort: 'max' })).toThrow(/unsupported/)
+        expect(run(id, {})).toEqual({ model: id })
+        expect(() => run(id, { reasoningEffort: 'default' })).toThrow(/unsupported/)
+        expect(run('openai/gpt-4.1', {})).toEqual({ model: 'openai/gpt-4.1' })
+        expect(run('unknown/model', {})).toEqual({ model: 'unknown/model' })
+        mockContext.blockStates.get('trigger-block').output.level = 'high'
+        expect(run(id, { reasoningEffort: '<start.level>' })).toEqual({
+          model: id,
+          reasoningEffort: 'high',
+        })
+        mockContext.blockStates.get('trigger-block').output.level = 'medium'
+        expect(() => run('deepseek/deepseek-v4-pro', { reasoningEffort: 'medium' })).toThrow(
+          /unsupported/
+        )
+        expect(() => run('deepseek/deepseek-v4-pro', { reasoningEffort: '<start.level>' })).toThrow(
+          /unsupported/
+        )
+        expect(() => run('openai/gpt-4.1', { reasoningEffort: '<start.level>' })).toThrow(
+          /unsupported/
+        )
+      }
+    )
+
+    it.each(['openai/gpt-5', '<variable.stringVar>', '{{MODEL}}', '<start.model>'])(
+      'resolves model reference %s before applying native capability metadata',
+      async (model) => {
+        useModelRegistry.setState({ providers: [] })
+        mockGetBlock.mockReturnValue(AgentBlock)
+        mockWorkflowVars.stringVar.value = 'openai/gpt-5'
+        mockEnvironmentVars.MODEL = 'openai/gpt-5'
+        mockContext.blockStates.get('trigger-block').output.model = 'openai/gpt-5'
+        const responseFormat = '{"schema":{"type":"object","properties":{}}}'
         const block = {
           ...sampleWorkflow.blocks[1],
           metadata: { id: BlockType.AGENT },
           config: {
             tool: BlockType.AGENT,
-            params: { thinkingLevel: 'high', reasoningEffort: 'high', verbosity: 'high', model },
+            params: {
+              model,
+              responseFormat,
+              maxTokens: '<disabled-block.result>',
+              reasoningEffort: 'high',
+            },
           },
         }
-
-        expect(resolver.resolveInputs(block, mockContext)).toEqual({
-          model: resolvedModel,
-          ...expected,
+        expect(resolver.resolveInputs(block, mockContext, getNativeModel)).toEqual({
+          model: 'openai/gpt-5',
+          responseFormat: JSON.parse(responseFormat),
+          reasoningEffort: 'high',
         })
       }
     )
 
-    it.each([
-      ['ollama/custom', true],
-      ['openrouter/custom/model', true],
-      ['fireworks/accounts/demo/models/adapter#accounts/demo/deployments/gpu', true],
-      ['vllm/custom', true],
-      ['gpt-5.4', false],
-    ] as const)('resolves temperature eligibility before discovery for %s', (model, supported) => {
-      mockGetBlock.mockReturnValue(AgentBlock)
-      mockWorkflowVars.stringVar.value = model
-      const block = {
-        ...sampleWorkflow.blocks[1],
-        metadata: { id: BlockType.AGENT },
-        config: {
-          tool: BlockType.AGENT,
-          params: { temperature: 0, model: '<variable.stringVar>' },
-        },
+    it.each(['groq/llama-3.3-70b-versatile', '<variable.stringVar>', '{{MODEL}}', '<start.model>'])(
+      'excludes unsupported structured output after resolving %s',
+      async (model) => {
+        useModelRegistry.setState({ providers: [] })
+        mockGetBlock.mockReturnValue(AgentBlock)
+        mockWorkflowVars.stringVar.value = 'groq/llama-3.3-70b-versatile'
+        mockEnvironmentVars.MODEL = 'groq/llama-3.3-70b-versatile'
+        mockContext.blockStates.get('trigger-block').output.model = 'groq/llama-3.3-70b-versatile'
+        expect(
+          resolver.resolveInputs(
+            {
+              ...sampleWorkflow.blocks[1],
+              metadata: { id: BlockType.AGENT },
+              config: {
+                tool: BlockType.AGENT,
+                params: { model, responseFormat: '<disabled-block.result>' },
+              },
+            },
+            mockContext,
+            getNativeModel
+          )
+        ).toEqual({ model: 'groq/llama-3.3-70b-versatile' })
       }
-      expect(resolver.resolveInputs(block, mockContext)).toEqual({
-        model,
-        ...(supported && { temperature: 0 }),
-      })
-    })
+    )
+
+    it.each([true, false])(
+      'keeps ordinary AND conditions active for supported models, enabled=%s',
+      (enabled) => {
+        mockGetBlock.mockReturnValue({
+          subBlocks: [
+            {
+              id: 'responseFormat',
+              condition: {
+                field: 'model',
+                operator: 'modelCapability',
+                value: 'structuredOutput',
+                and: { field: 'enabled', value: true },
+              },
+            },
+          ],
+        })
+        const model = 'openai/gpt-4.1'
+        expect(
+          resolver.resolveInputs(
+            {
+              ...sampleWorkflow.blocks[1],
+              config: {
+                tool: 'agent',
+                params: {
+                  responseFormat: enabled ? { schema: {} } : '<disabled-block.result>',
+                  model,
+                  enabled,
+                },
+              },
+            },
+            mockContext
+          )
+        ).toEqual({ model, enabled, ...(enabled && { responseFormat: { schema: {} } }) })
+      }
+    )
 
     it.each(['json', 'structured'])('resolves Response mode references to %s', async (mode) => {
       mockGetBlock.mockReturnValue(ResponseBlock)
@@ -2731,8 +2827,7 @@ describe('InputResolver', () => {
       expect(result).toHaveProperty('param2', 'value2')
     })
 
-    it('should return all inputs when block config is not found', () => {
-      // Mock getBlock to return undefined
+    it('reads the serialized input declaration when the block has no registry entry', () => {
       mockGetBlock.mockReturnValue(undefined)
 
       const unknownBlock: SerializedBlock = {
@@ -2744,18 +2839,17 @@ describe('InputResolver', () => {
           params: {
             param1: 'value1',
             param2: 'value2',
+            retired: '{{RETIRED_SETTING}}',
           },
         },
-        inputs: {},
+        inputs: { param1: 'string', param2: 'string' },
         outputs: {},
         enabled: true,
       }
 
       const result = resolver.resolveInputs(unknownBlock, mockContext)
 
-      // Should include all inputs when block config is not found
-      expect(result).toHaveProperty('param1', 'value1')
-      expect(result).toHaveProperty('param2', 'value2')
+      expect(result).toEqual({ param1: 'value1', param2: 'value2' })
     })
 
     it('should handle negated conditions correctly', () => {

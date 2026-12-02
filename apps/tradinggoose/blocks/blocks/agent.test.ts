@@ -1,221 +1,205 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { getReasoningOptions } from '@/lib/mastra/native-reasoning'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
-import type { SubBlockCondition } from '@/blocks/types'
-import { getWorkflowInspectorCopy, type LocaleCode } from '@/i18n/block-editor'
-import { getProviderModels } from '@/providers/ai/models'
+import { getWorkflowInspectorCopy } from '@/i18n/block-editor'
+import { useModelRegistry } from '@/stores/model-registry'
 import { buildTriggerEditingLayout } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/trigger-editing-layout'
 import { AgentBlock } from './agent'
 import { EvaluatorBlock } from './evaluator'
+import { GuardrailsBlock } from './guardrails'
 import { RouterBlock } from './router'
+import { TranslateBlock } from './translate'
+import { VisionBlock } from './vision'
 
-const inspectorLayout = (model?: string, locale: LocaleCode = 'en') =>
+const original = useModelRegistry.getState()
+const providers = [
+  {
+    id: 'example',
+    name: 'Example Models',
+    models: [
+      {
+        id: 'example/capable',
+        structuredOutput: true,
+        toolCall: true,
+        reasoningOptions: [
+          {
+            type: 'effort' as const,
+            values: ['low' as const, 'high' as const],
+            defaultValue: 'high' as const,
+          },
+        ],
+      },
+      {
+        id: 'example/plain',
+        structuredOutput: false,
+        toolCall: false,
+        reasoningOptions: [],
+      },
+      { id: 'example/unknown' },
+      { id: 'example/tools-only', toolCall: true, reasoningOptions: [] },
+    ],
+  },
+]
+afterEach(() => useModelRegistry.setState(original))
+const layout = (model: string) =>
   buildTriggerEditingLayout({
-    inspectorCopy: getWorkflowInspectorCopy(locale),
+    inspectorCopy: getWorkflowInspectorCopy('en'),
     blockType: 'agent',
     blockConfig: AgentBlock,
     blockState: { subBlocks: { model: { value: model } } },
     shouldDisableWrite: false,
   })
+const fields = (model: string) => {
+  const rows = layout(model)
+  return [...rows.regularRows, ...rows.additionalRows].flat()
+}
 
-describe('AgentBlock', () => {
-  it.each([false, true])('requires user API keys across AI blocks, hosted=%s', async (hosted) => {
-    vi.doMock('@/lib/environment', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('@/lib/environment')>()),
-      isHosted: hosted,
-    }))
-    vi.resetModules()
-    try {
-      const blocks = [
-        (await import('./agent')).AgentBlock,
-        (await import('./router')).RouterBlock,
-        (await import('./evaluator')).EvaluatorBlock,
-        (await import('./translate')).TranslateBlock,
-        (await import('./guardrails')).GuardrailsBlock,
-      ]
-      const { useProvidersStore } = await import('@/stores/providers/store')
-      useProvidersStore.setState((state) => ({
-        providers: {
-          ...state.providers,
-          ollama: { models: ['ollama/llama3.2:latest'], isLoading: false },
-        },
-      }))
-      for (const block of blocks) {
-        const field = block.subBlocks.find((field) => field.id === 'apiKey')!
-        for (const model of [
-          'gpt-4.1',
-          'claude-haiku-4-5',
-          'mistral-large-latest',
-          'azure/gpt-4.1',
-          'openrouter/openai/gpt-4.1',
-        ]) {
-          const values = { model, validationType: 'hallucination' }
-          expect(evaluateSubBlockConditionValues(field.condition, values)).toBe(true)
-          expect(evaluateSubBlockConditionValues(field.required, values)).toBe(true)
-        }
-        expect(
-          evaluateSubBlockConditionValues(field.condition, {
-            model: 'ollama/llama3.2:latest',
-            validationType: 'hallucination',
-          })
-        ).toBe(hosted)
-        if (block.type === 'guardrails') {
-          expect(
-            evaluateSubBlockConditionValues(field.condition, {
-              model: 'gpt-4.1',
-              validationType: 'json',
-            })
-          ).toBe(false)
-        }
+describe('registry-backed model interaction', () => {
+  it('uses the same grouped searchable registry selection for every model block', () => {
+    useModelRegistry.setState({ providers })
+    for (const block of [
+      AgentBlock,
+      RouterBlock,
+      EvaluatorBlock,
+      TranslateBlock,
+      GuardrailsBlock,
+      VisionBlock,
+    ]) {
+      const field = block.subBlocks.find(({ id }) => id === 'model')!
+      expect(field.type).toBe('combobox')
+      expect(field.dropdownMode).toBe('sidebar')
+      expect(typeof field.options).toBe('function')
+      const options = typeof field.options === 'function' ? field.options() : []
+      expect(options.map(({ id }) => id)).toEqual(
+        block === AgentBlock
+          ? ['example/capable']
+          : ['example/capable', 'example/plain', 'example/unknown', 'example/tools-only']
+      )
+      expect(options[0]).toMatchObject({
+        label: 'capable',
+        group: 'example',
+        searchLabel: 'example/capable Example Models',
+      })
+      const groups = typeof field.optionGroups === 'function' ? field.optionGroups() : []
+      expect(groups).toEqual([
+        { id: 'example', label: 'Example Models', icon: expect.any(Function) },
+      ])
+      const apiKey = block.subBlocks.find(({ id }) => id === 'apiKey')!
+      expect(apiKey.password).toBe(true)
+      for (const managedProviders of [[], ['example'], ['other']]) {
+        useModelRegistry.setState({ managedProviders })
+        expect(evaluateSubBlockConditionValues(apiKey.required, { model: 'example/capable' })).toBe(
+          !managedProviders.includes('example')
+        )
+        expect(evaluateSubBlockConditionValues(apiKey.required, { model: 'unlisted/model' })).toBe(
+          true
+        )
       }
-    } finally {
-      vi.doUnmock('@/lib/environment')
-      vi.resetModules()
+      useModelRegistry.setState({ providers: [], managedProviders: ['example'] })
+      expect(evaluateSubBlockConditionValues(apiKey.required, { model: 'example/capable' })).toBe(
+        true
+      )
+      useModelRegistry.setState({ providers, managedProviders: [] })
     }
   })
 
-  it.each([AgentBlock, RouterBlock, EvaluatorBlock])(
-    'resolves $name Ollama provider identity without browser model discovery',
-    (block) => {
-      expect(getProviderModels('ollama')).toEqual([])
-      expect(block.tools.config!.tool({ model: 'ollama/llama3.2:latest' })).toBe('ollama')
-    }
-  )
-
-  it('uses additional fields without mode switches or forced tuning defaults', () => {
-    expect(AgentBlock.subBlocks.some((field) => field.mode)).toBe(false)
-    const coreFields = inspectorLayout('gpt-4.1')
-      .regularRows.flat()
-      .map((field) => field.id)
-    expect(coreFields.slice(coreFields.indexOf('tools'), coreFields.indexOf('tools') + 2)).toEqual([
-      'tools',
-      'skills',
-    ])
-    for (const id of [
-      'memories',
-      'responseFormat',
-      'temperature',
-      'maxTokens',
-      'reasoningEffort',
-      'verbosity',
-      'thinkingLevel',
-    ]) {
-      const field = AgentBlock.subBlocks.find((field) => field.id === id)!
+  it('uses unset native model settings', () => {
+    useModelRegistry.setState({ providers })
+    const available = fields('example/capable')
+    for (const id of ['memories', 'responseFormat']) {
+      const field = available.find((entry) => entry.id === id)!
       expect(field.additional).toBe(true)
       expect(field.defaultValue).toBeUndefined()
       expect(field.value).toBeUndefined()
     }
+    expect(AgentBlock.inputs).not.toHaveProperty('temperature')
+    expect(available.find(({ id }) => id === 'reasoningMode')).toBeUndefined()
+    const effort = available.find(({ id }) => id === 'reasoningEffort')
+    expect(effort?.required).toBeFalsy()
+    expect(effort?.autoSelectFirstOption).not.toBe(false)
+    expect(effort).toMatchObject({
+      type: 'combobox',
+      title: 'Reasoning Effort',
+    })
+    expect(effort?.value?.({ model: 'example/capable' })).toBe('high')
+    expect(AgentBlock.subBlocks.every(({ layout }) => layout === 'full')).toBe(true)
+    const ids = AgentBlock.subBlocks.map(({ id }) => id)
+    for (const id of [
+      'temperature',
+      'reasoningOptions',
+      'providerOptions',
+      'verbosity',
+      'thinkingLevel',
+    ])
+      expect(ids).not.toContain(id)
   })
 
-  it('keeps response format strictness out of the editor contract', () => {
-    const prompt = AgentBlock.subBlocks.find((field) => field.id === 'responseFormat')?.wandConfig
-      ?.prompt
-    expect(typeof prompt).toBe('string')
-    expect(prompt).not.toContain('strict')
-    expect(JSON.stringify(AgentBlock.inputs.responseFormat)).not.toContain('strict')
+  it('gates response format only on explicit native non-support or an empty model', () => {
+    useModelRegistry.setState({ providers })
+    for (const model of ['example/capable', 'example/unknown', 'example/unlisted'])
+      expect(fields(model).map((field) => field.id)).toContain('responseFormat')
+    for (const model of ['example/plain', ''])
+      expect(fields(model).map((field) => field.id)).not.toContain('responseFormat')
   })
 
-  it.each([
-    ['reasoningEffort', 'gpt-5.4', ['none', 'low', 'medium', 'high', 'xhigh']],
-    ['reasoningEffort', 'gpt-5.6-sol', ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
-    ['reasoningEffort', 'gpt-6.1-sol', ['low', 'medium', 'high', 'xhigh', 'max']],
-    ['reasoningEffort', 'deepseek-v4-pro', ['low', 'high', 'max']],
-    ['thinkingLevel', 'claude-sonnet-5-5', ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
-    ['thinkingLevel', 'claude-haiku-5-5', ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
-    ['thinkingLevel', 'claude-haiku-4-5', ['low', 'medium', 'high']],
-    ['thinkingLevel', 'deepseek-flash', ['none', 'enabled']],
-    ['thinkingLevel', 'gemini-2.5-flash', ['none', 'low', 'medium', 'high']],
-    ['thinkingLevel', 'gemini-2.5-flash-lite', ['none', 'low', 'medium', 'high']],
-    ['thinkingLevel', 'vertex/gemini-2.5-flash', ['none', 'low', 'medium', 'high']],
-    ['thinkingLevel', 'vertex/gemini-2.5-flash-lite', ['none', 'low', 'medium', 'high']],
-    ['verbosity', 'gpt-5.6-sol', ['low', 'medium', 'high']],
-  ] as const)('resolves %s for %s from the selected model', (id, model, levels) => {
-    for (const locale of ['en', 'es', 'zh'] as const) {
-      const fields = inspectorLayout(model, locale).additionalRows.flat()
-      expect(fields.map((field) => field.id)).toContain(id)
-      const field = fields.find((field) => field.id === id)!
-      if (typeof field.options !== 'function') throw new Error('Expected model-dependent options')
-      expect(field.options({ model }).map((option) => option.id)).toEqual(['auto', ...levels])
-      expect(field.autoSelectFirstOption).toBe(false)
-      expect(field.type).toBe('combobox')
-      expect(field.dependsOn).toBeUndefined()
-    }
-  })
-
-  it.each(['<variable.model>', '{{MODEL}}', 'gpt-<variable.version>', 'gpt-{{VERSION}}'])(
-    'keeps tuning controls editable until model %s resolves',
+  it.each(['example/unknown', 'example/unlisted', 'example/plain', ''])(
+    'hides reasoning with no requestable settings for %s',
     (model) => {
-      const fields = inspectorLayout(model).additionalRows.flat()
-      for (const id of ['reasoningEffort', 'verbosity', 'thinkingLevel']) {
-        const field = fields.find((field) => field.id === id)!
-        expect(field?.type).toBe('combobox')
-        expect(field.dependsOn).toBeUndefined()
-        if (typeof field.options !== 'function') throw new Error('Expected model-dependent options')
-        expect(field.options({ model }).map((option) => option.id)).toEqual(['auto'])
+      useModelRegistry.setState({ providers })
+      expect(fields(model).map((field) => field.id)).not.toContain('reasoningEffort')
+    }
+  )
+  it.each(['openai/gpt-5', 'google/gemini-2.5-pro', 'google/gemini-2.5-flash', 'openai/gpt-4o'])(
+    'places the runtime reasoning options for %s directly below Model',
+    (id) => {
+      const options = getReasoningOptions(id) ?? []
+      const [provider] = id.split('/')
+      useModelRegistry.setState({
+        providers: [{ id: provider, name: provider, models: [{ id, reasoningOptions: options }] }],
+      })
+      const rows = layout(id)
+      expect(rows.displayAdditionalFields).toBe(false)
+      expect(rows.additionalRows.flat().some((field) => field.id.startsWith('reasoning'))).toBe(
+        false
+      )
+      const controls = rows.regularRows.flat().filter((field) => field.id.startsWith('reasoning'))
+      expect(controls).toHaveLength(options.length)
+      for (const option of options) {
+        const field = controls.find(
+          ({ condition }) => typeof condition === 'object' && condition.value === option.type
+        )!
+        const modelRow = rows.regularRows.findIndex((row) => row.some(({ id }) => id === 'model'))
+        expect(rows.regularRows[modelRow + 1]).toEqual([field])
+        expect(field.value?.({ model: id })).toBe(option.defaultValue)
+        expect(typeof field.options === 'function' && field.options({ model: id })).toEqual(
+          option.values.map((id) => ({ id, label: id }))
+        )
       }
     }
   )
 
-  it.each([
-    ['reasoningEffort', 'gpt-4.1'],
-    ['thinkingLevel', 'gpt-4.1'],
-    ['thinkingLevel', 'unknown-model'],
-    ['thinkingLevel', undefined],
-    ['reasoningEffort', 'claude-haiku-4-5'],
-    ['verbosity', 'claude-haiku-4-5'],
-  ])('hides unsupported %s controls for %s', (id, model) => {
-    const field = AgentBlock.subBlocks.find((field) => field.id === id)!
-    expect(evaluateSubBlockConditionValues(field.condition, { model })).toBe(false)
-    expect(
-      inspectorLayout(model)
-        .additionalRows.flat()
-        .map((field) => field.id)
-    ).not.toContain(id)
-  })
+  it.each(['<variable.model>', '{{MODEL}}', '<upstream.model>', 'example/{{MODEL}}'])(
+    'keeps unresolved %s editable',
+    (model) => {
+      useModelRegistry.setState({ providers })
+      expect(fields(model).map(({ id }) => id)).toEqual(
+        expect.arrayContaining(['responseFormat', 'reasoningEffort'])
+      )
+    }
+  )
 
-  it.each([
-    ['gpt-4.1', 2],
-    ['claude-haiku-4-5', 1],
-    ['mistral-large-latest', 1.5],
-    ['ollama/llama3.2:latest', 2],
-    ['openrouter/custom/model', 2],
-    ['fireworks/accounts/demo/models/adapter#accounts/demo/deployments/gpu', 2],
-    ['vllm/custom', 2],
-  ] as const)('uses a clearable temperature slider for %s', (model, max) => {
-    const fields = inspectorLayout(model)
-      .additionalRows.flat()
-      .filter((field) => field.id === 'temperature')
-    expect(fields).toHaveLength(1)
-    expect(fields[0]).toMatchObject({ type: 'slider', min: 0, max, step: 0.1, clearable: true })
-    expect(fields[0].defaultValue).toBeUndefined()
-    expect(fields[0].value).toBeUndefined()
-  })
-
-  it('preserves serializable capability conditions, negation, and dependencies', () => {
-    const condition: SubBlockCondition = {
+  it('preserves condition negation and dependencies through serialization', () => {
+    useModelRegistry.setState({ providers })
+    const condition = {
       field: 'model',
       operator: 'modelCapability',
-      value: 'thinkingLevel',
+      value: 'structuredOutput',
       and: { field: 'enabled', value: true },
-    }
+    } as const
     const restored = JSON.parse(JSON.stringify(condition))
-    const values = { model: { id: 'claude-haiku-4-5' }, enabled: true }
+    const values = { model: { id: 'example/capable' }, enabled: true }
     expect(evaluateSubBlockConditionValues(restored, values)).toBe(true)
     expect(evaluateSubBlockConditionValues(restored, { ...values, enabled: false })).toBe(false)
-    expect(evaluateSubBlockConditionValues({ ...condition, not: true }, values)).toBe(false)
-  })
-
-  it.each([
-    ['gpt-4.1', 16],
-    ['gpt-6.1-sol', 16],
-    ['azure/gpt-6.1-sol', 16],
-    ['claude-haiku-4-5', 1],
-    ['openrouter/custom/manual', 1],
-    ['c', 1],
-  ] as const)('uses the selected model token minimum for %s', (model, min) => {
-    const fields = inspectorLayout(model)
-      .additionalRows.flat()
-      .filter((field) => field.id === 'maxTokens')
-    expect(fields).toHaveLength(1)
-    expect(fields[0]).toMatchObject({ min, integer: true, inputType: 'number' })
+    expect(evaluateSubBlockConditionValues({ ...restored, not: true }, values)).toBe(false)
   })
 })

@@ -1,26 +1,71 @@
-import { expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, vi } from 'vitest'
 
 const database = vi.hoisted(() => {
-  const state: { record?: unknown; pending?: Record<string, unknown> } = {}
-  const store: Record<string, any> = { execute: vi.fn() }
-  for (const method of ['select', 'from', 'where', 'insert', 'update', 'onConflictDoNothing']) {
-    store[method] = () => store
-  }
-  store.values = (value: Record<string, unknown>) => {
-    state.pending = value
+  type Transaction = { record?: unknown; wrote: boolean; done: Promise<void> }
+  const state: { record?: unknown; owner?: Transaction } = {}
+  const blocked = vi.fn()
+  const read = vi.fn()
+  const commit = vi.fn()
+  const makeStore = (transaction?: Transaction) => {
+    let pending: Record<string, unknown> | undefined
+    const lock = async () => {
+      while (state.owner && state.owner !== transaction) {
+        blocked()
+        await state.owner.done
+      }
+      if (transaction) state.owner = transaction
+    }
+    const store: Record<string, any> = { execute: vi.fn() }
+    for (const method of ['select', 'from', 'where', 'insert', 'update'])
+      store[method] = () => store
+    store.values = (value: Record<string, unknown>) => {
+      pending = value
+      return store
+    }
+    store.set = (value: Record<string, unknown>) => {
+      if (transaction) {
+        transaction.record = value.result
+        transaction.wrote = true
+      } else state.record = value.result
+      return store
+    }
+    const rows = async () => {
+      await read()
+      const record = transaction?.wrote ? transaction.record : state.record
+      return record === undefined ? [] : [{ result: record }]
+    }
+    store.limit = rows
+    const insert = async () => {
+      await lock()
+      if (state.record !== undefined) return []
+      store.set({ result: pending?.result })
+      return [{ key: pending?.key }]
+    }
+    store.onConflictDoNothing = () => ({
+      returning: insert,
+      then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) =>
+        insert().then(resolve, reject),
+    })
     return store
   }
-  store.set = (value: Record<string, unknown>) => {
-    state.record = value.result
-    return store
-  }
-  store.limit = async () => (state.record === undefined ? [] : [{ result: state.record }])
-  store.returning = async () => {
-    if (state.record !== undefined) return []
-    state.record = state.pending?.result
-    return [{ key: state.pending?.key }]
-  }
-  return { state, store }
+  const store = makeStore()
+  store.transaction = vi.fn(async (use: (tx: Record<string, any>) => Promise<unknown>) => {
+    let finish!: () => void
+    const transaction: Transaction = {
+      wrote: false,
+      done: new Promise<void>((resolve) => (finish = resolve)),
+    }
+    try {
+      const result = await use(makeStore(transaction))
+      if (transaction.wrote) state.record = transaction.record
+      await commit()
+      return result
+    } finally {
+      if (state.owner === transaction) state.owner = undefined
+      finish()
+    }
+  })
+  return { state, store, blocked, read, commit }
 })
 
 vi.mock('@tradinggoose/db', () => ({ db: database.store }))
@@ -29,7 +74,28 @@ import {
   beginRealtimeMutationTransaction,
   createRealtimeMutation,
   inspectRealtimeMutation,
+  settleRealtimeMutation,
 } from './mutation-idempotency'
+
+beforeEach(() => {
+  database.state.record = undefined
+  database.blocked.mockClear()
+  database.read.mockReset()
+  database.commit.mockReset()
+})
+
+const staleFailure = JSON.stringify({
+  success: false,
+  response: {
+    status: 409,
+    body: {
+      code: 'stale_server_tool_review',
+      error: 'This reviewed edit is stale.',
+      hint: 'Read the current target and prepare the edit again.',
+      retryable: true,
+    },
+  },
+})
 
 const mutation = (body: unknown = {}, suffix = '1') =>
   createRealtimeMutation({
@@ -47,21 +113,7 @@ const begin = (
 ) =>
   beginRealtimeMutationTransaction(database.store as never, { ...request, serializeResult }, 30_000)
 
-async function execute(
-  request: ReturnType<typeof mutation>,
-  write: () => Promise<unknown> = async () => undefined
-) {
-  const before = database.state.record
-  try {
-    const complete = await begin(request)
-    return complete(await write())
-  } catch (error) {
-    database.state.record = before
-    throw error
-  }
-}
-
-it('reconciles committed, expired, conflicting, and rolled-back realtime mutations', async () => {
+it('reads the saved result after expiry and rejects conflicting or incomplete receipts', async () => {
   const result = '{"headers":{"Authorization":"[redacted]"}}'
   const claimed = mutation({ fields: { headers: { Authorization: 'secret-token' } } })
   const complete = await begin(claimed, () => result)
@@ -84,12 +136,152 @@ it('reconciles committed, expired, conflicting, and rolled-back realtime mutatio
   database.state.record = undefined
   const expired = { ...mutation({}, '2'), deadlineAt: 1 }
   await expect(inspectRealtimeMutation(expired)).rejects.toMatchObject({ status: 408 })
-
-  const request = mutation()
-  await expect(
-    execute(request, async () => {
-      throw new Error('write failed')
-    })
-  ).rejects.toThrow('write failed')
-  await expect(execute(request)).resolves.toBeUndefined()
 })
+
+it.each(['commit', 'rollback'] as const)(
+  'waits for the original transaction to %s before confirming its outcome',
+  async (outcome) => {
+    const request = mutation()
+    const success = JSON.stringify({ success: true })
+    const refusal = JSON.stringify({ success: false })
+    let entered!: () => void
+    const admitted = new Promise<void>((resolve) => (entered = resolve))
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => (finish = resolve))
+    const writes = vi.fn()
+    const original = database.store
+      .transaction(async (tx: never) => {
+        const complete = await beginRealtimeMutationTransaction(
+          tx,
+          { ...request, serializeResult: () => success },
+          30_000
+        )
+        entered()
+        await held
+        if (outcome === 'rollback') throw new Error('Writer rolled back')
+        writes()
+        return complete(undefined)
+      })
+      .then(
+        () => 'commit',
+        () => 'rollback'
+      )
+    await admitted
+    const confirmed = vi.fn()
+    const settlement = settleRealtimeMutation(request, refusal).then(confirmed, (error) => error)
+    try {
+      await vi.waitFor(() => expect(database.blocked).toHaveBeenCalled())
+      expect(database.state.record).toBeUndefined()
+      expect(confirmed).not.toHaveBeenCalled()
+      finish()
+      expect(await original).toBe(outcome)
+      await settlement
+      const result = outcome === 'commit' ? success : refusal
+      expect(confirmed).toHaveBeenCalledExactlyOnceWith(result)
+      expect(writes).toHaveBeenCalledTimes(outcome === 'commit' ? 1 : 0)
+      await expect(inspectRealtimeMutation(request)).resolves.toBe(result)
+      await expect(begin(request)).rejects.toMatchObject({ status: 425 })
+    } finally {
+      finish()
+      await Promise.all([original, settlement])
+    }
+  }
+)
+
+it('waits for confirmation commit and fences an original that has not been admitted', async () => {
+  const request = mutation()
+  const refusal = JSON.stringify({ success: false })
+  let finish!: () => void
+  const commit = new Promise<void>((resolve) => (finish = resolve))
+  database.commit.mockReturnValueOnce(commit)
+  const confirmed = vi.fn()
+  const settlement = settleRealtimeMutation(request, refusal).then(confirmed)
+  try {
+    await vi.waitFor(() => expect(database.commit).toHaveBeenCalledOnce())
+    expect(confirmed).not.toHaveBeenCalled()
+    finish()
+    await settlement
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith(refusal)
+    await expect(begin(request)).rejects.toMatchObject({ status: 425 })
+  } finally {
+    finish()
+    await settlement
+  }
+})
+
+it.each([
+  ['actor', { actorUserId: 'other-user' }],
+  ['path', { pathname: '/internal/yjs/entities/other/apply-state' }],
+  ['body', { body: { changed: true } }],
+  ['deadline', { deadline: '1' }],
+])('rejects confirmation with a different %s', async (_label, changed) => {
+  const request = mutation()
+  const success = JSON.stringify({ success: true })
+  database.state.record = { fingerprint: request.fingerprint, result: success }
+  const conflicting = createRealtimeMutation({
+    requestId: request.requestId,
+    deadline: String(request.deadlineAt),
+    method: 'POST',
+    pathname: '/internal/yjs/entities/watchlist-1/apply-state',
+    actorUserId: 'user-1',
+    body: {},
+    ...changed,
+  })
+  await expect(settleRealtimeMutation(conflicting, 'null')).rejects.toMatchObject({ status: 409 })
+  expect(database.state.record).toEqual({
+    fingerprint: request.fingerprint,
+    result: success,
+  })
+})
+
+it.each(['missing', 'incomplete'] as const)(
+  'rejects a %s read after the insert',
+  async (outcome) => {
+    const request = mutation()
+    database.state.record = { fingerprint: request.fingerprint, result: 'null' }
+    database.read.mockImplementationOnce(() => {
+      database.state.record =
+        outcome === 'missing' ? undefined : { fingerprint: request.fingerprint }
+    })
+    await expect(settleRealtimeMutation(request, 'null')).rejects.toMatchObject({ status: 500 })
+  }
+)
+
+it.each(['read', 'commit'] as const)('keeps a failed confirmation %s retryable', async (stage) => {
+  const request = mutation()
+  const refusal = JSON.stringify({ success: false })
+  const error = new Error(`${stage} response lost`)
+  database[stage].mockRejectedValueOnce(error)
+  await expect(settleRealtimeMutation(request, refusal)).rejects.toBe(error)
+  await expect(settleRealtimeMutation(request, refusal)).resolves.toBe(refusal)
+})
+
+it('preserves the first structured refusal across retries', async () => {
+  const request = mutation()
+  await expect(settleRealtimeMutation(request, staleFailure)).resolves.toBe(staleFailure)
+  await expect(settleRealtimeMutation(request, '{"success":false}')).resolves.toBe(staleFailure)
+  await expect(begin(request)).rejects.toMatchObject({ status: 425 })
+})
+
+it.each(['commit', 'rollback'] as const)(
+  'settles a crashed writer after %s without its handler',
+  async (outcome) => {
+    const request = mutation()
+    const saved = JSON.stringify({ success: true })
+    const refused = JSON.stringify({ success: false })
+    const writing = database.store.transaction(async (tx: never) => {
+      const record = await beginRealtimeMutationTransaction(
+        tx,
+        { ...request, serializeResult: () => saved },
+        30_000
+      )
+      await record(undefined)
+      if (outcome === 'rollback') throw new Error('disconnected before commit')
+    })
+    if (outcome === 'commit') await writing
+    else await expect(writing).rejects.toThrow('disconnected before commit')
+    await expect(settleRealtimeMutation(request, refused)).resolves.toBe(
+      outcome === 'commit' ? saved : refused
+    )
+  }
+)

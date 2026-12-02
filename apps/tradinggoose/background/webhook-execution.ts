@@ -1,7 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { webhook, workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import { v4 as uuidv4 } from 'uuid'
 import { enqueuePendingExecution } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { LoggingSession } from '@/lib/logs/execution/logging-session'
@@ -66,7 +65,7 @@ export type WebhookExecutionPayload = {
   webhookId: string
   workflowId: string
   userId: string
-  executionId?: string
+  executionId: string
   provider: string
   body: any
   headers: Record<string, string>
@@ -85,6 +84,7 @@ export function isWebhookExecutionPayload(value: unknown): value is WebhookExecu
     typeof candidate.webhookId === 'string' &&
     typeof candidate.workflowId === 'string' &&
     typeof candidate.userId === 'string' &&
+    typeof candidate.executionId === 'string' &&
     typeof candidate.provider === 'string' &&
     typeof candidate.blockId === 'string'
   )
@@ -165,11 +165,8 @@ async function logWebhookFailure(params: {
   })
 }
 
-export async function executeWebhookJob(
-  payload: WebhookExecutionPayload,
-  pendingExecutionId: string
-) {
-  const executionId = payload.executionId ?? uuidv4()
+export async function executeWebhookJob(payload: WebhookExecutionPayload, signal?: AbortSignal) {
+  const executionId = payload.executionId
   const requestId = executionId.slice(0, 8)
   const executionTarget = payload.executionTarget ?? 'deployed'
 
@@ -191,6 +188,7 @@ export async function executeWebhookJob(
   let workflowState: WorkflowExecutionBlueprint['workflowData'] | null = null
 
   try {
+    signal?.throwIfAborted()
     const blueprint = await loadWorkflowExecutionBlueprint({
       workflowId: payload.workflowId,
       executionTarget,
@@ -205,8 +203,9 @@ export async function executeWebhookJob(
 
     const enqueueAirtableContinuation = (
       continuation: NonNullable<AirtablePollResult['continuation']>
-    ) =>
-      enqueuePendingExecution({
+    ) => {
+      signal?.throwIfAborted()
+      return enqueuePendingExecution({
         executionType: 'webhook',
         pendingExecutionId: getAirtableContinuationExecutionId(payload.webhookId, continuation),
         workflowId: payload.workflowId,
@@ -224,6 +223,7 @@ export async function executeWebhookJob(
           executionTarget: payload.executionTarget,
         },
       })
+    }
 
     const [completedExecution] = await db
       .select({
@@ -283,13 +283,14 @@ export async function executeWebhookJob(
       headers: new Map(Object.entries(payload.headers ?? {})),
     } as any
 
+    signal?.throwIfAborted()
     const formattedInput = await formatWebhookInput(
       webhookRecord,
       workflowRef,
       payload.body,
       mockRequest,
       requestId,
-      pendingExecutionId
+      executionId
     )
     const airtablePoll =
       payload.provider === 'airtable' ? (formattedInput as AirtablePollResult) : null
@@ -317,6 +318,7 @@ export async function executeWebhookJob(
       return skippedExecution
     }
 
+    signal?.throwIfAborted()
     if (input && payload.blockId && blocks[payload.blockId]) {
       const triggerBlock = blocks[payload.blockId]
       const triggerId = resolveTriggerIdForBlock(triggerBlock)
@@ -345,6 +347,7 @@ export async function executeWebhookJob(
       payload.blockId &&
       blocks[payload.blockId]
     ) {
+      signal?.throwIfAborted()
       const processedInput = await processWorkflowInputFormatFiles({
         input,
         blocks,
@@ -361,6 +364,7 @@ export async function executeWebhookJob(
 
     executionLogOwned = true
     const { result } = await runPreparedWorkflowExecution({
+      signal,
       blueprint,
       actorUserId: payload.userId,
       requestId,

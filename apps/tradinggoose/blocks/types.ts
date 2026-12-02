@@ -1,7 +1,6 @@
 import type { JSX, SVGProps } from 'react'
 import type { TimeFormat } from '@/lib/time-format'
 import type { WorkflowOutputType, WorkflowParamType } from '@/lib/workflows/value-types'
-import type { ModelControl } from '@/providers/ai/models'
 import type { ParameterVisibility, ToolResponse } from '@/tools/types'
 
 export type BlockIcon = (props: SVGProps<SVGSVGElement>) => JSX.Element
@@ -86,25 +85,11 @@ export type SubBlockCondition = {
   and?: SubBlockCondition | SubBlockCondition[]
 } & (
   | { operator?: never; value: string | number | boolean | Array<string | number | boolean> }
-  | { operator: 'modelCapability'; value: ModelControl }
-  | { operator: 'modelMaxTemperature'; value: number }
-)
-
-export type ExtractToolOutput<T> = T extends ToolResponse ? T['output'] : never
-
-export type ToolOutputToValueType<T> = T extends Record<string, any>
-  ? {
-      [K in keyof T]: T[K] extends string
-        ? 'string'
-        : T[K] extends number
-          ? 'number'
-          : T[K] extends boolean
-            ? 'boolean'
-            : T[K] extends object
-              ? 'json'
-              : 'any'
+  | {
+      operator: 'modelCapability'
+      value: 'structuredOutput' | 'effort'
     }
-  : never
+)
 
 export type BlockOutput =
   | PrimitiveValueType
@@ -231,7 +216,7 @@ export interface SubBlockConfig {
   requiresFeature?: string
   description?: string
   tooltip?: string
-  value?: (params: Record<string, any>) => string
+  value?: (params: Record<string, any>) => string | undefined
   grouped?: boolean
   scrollable?: boolean
   maxHeight?: number
@@ -309,8 +294,4 @@ export interface BlockConfig<T extends ToolResponse = ToolResponse> {
     enabled: boolean
     available: string[] // List of trigger IDs this block supports
   }
-}
-
-export interface OutputConfig {
-  type: BlockOutput
 }

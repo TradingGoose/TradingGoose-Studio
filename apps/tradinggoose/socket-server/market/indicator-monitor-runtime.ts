@@ -4,6 +4,7 @@ import { pineIndicators, webhook, workflow } from '@tradinggoose/db/schema'
 import { and, eq, inArray } from 'drizzle-orm'
 import { getApiKeyOwnerUserId } from '@/lib/api-key/service'
 import { getEffectiveDecryptedEnv } from '@/lib/environment/utils'
+import { INDICATOR_MONITOR_CALCULATION_SOURCE } from '@/lib/execution/background-execution'
 import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
 import {
   enqueuePendingExecution,
@@ -867,7 +868,7 @@ export class IndicatorMonitorRuntime {
           workflowId: monitor.workflowId,
           workspaceId: monitor.workspaceId,
           userId: actorUserId,
-          source: 'monitor:indicator:calculation',
+          source: INDICATOR_MONITOR_CALCULATION_SOURCE,
           requestId: pendingExecutionId,
           payload,
         })

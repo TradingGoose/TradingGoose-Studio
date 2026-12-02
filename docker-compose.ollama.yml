@@ -9,6 +9,7 @@ services:
       retries: 5
   # Main TradingGoose Studio Application
   tradinggoose:
+    stop_grace_period: 750s
     build:
       context: .
       dockerfile: docker/app.Dockerfile

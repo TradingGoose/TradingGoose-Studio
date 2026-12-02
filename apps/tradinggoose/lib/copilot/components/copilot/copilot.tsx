@@ -1,20 +1,22 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
+import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { LoadingAgent } from '@/components/ui/loading-agent'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import type { ChatContext } from '@/lib/copilot/chat-context-schema'
+import type { ImagePart } from '@/lib/copilot/native/contract'
 import { createLogger } from '@/lib/logs/console/logger'
+import { reasoningSelectionError } from '@/lib/mastra/reasoning'
 import { normalizeOptionalString } from '@/lib/utils'
+import { useCopilotModels } from '@/hooks/queries/copilot-models'
 import { useCopilotMessages } from '@/i18n/workspace-widget-hooks'
 import { useCopilotStore } from '@/stores/copilot/store'
-import { hasUiActiveToolCalls } from '@/stores/copilot/store-state'
-import type {
-  ChatContext,
-  CopilotSendRuntimeContext,
-  MessageFileAttachment,
-} from '@/stores/copilot/types'
+import { buildPlanTodosFromMessages } from '@/stores/copilot/store-messages'
+import { isCopilotBusy } from '@/stores/copilot/store-state'
+import type { CopilotSendRuntimeContext } from '@/stores/copilot/types'
 import { CopilotMessage } from '../copilot-message/copilot-message'
 import { TodoList } from '../todo-list/todo-list'
 import { UserInput } from '../user-input/user-input'
@@ -41,8 +43,11 @@ interface CopilotProps {
 
 export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProps) {
   const copilotCopy = useCopilotMessages()
+  const retry = useTranslations('workspace.widgets.stateMessage')('retry')
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const messagesContainerRef = useRef<HTMLDivElement>(null)
+  const prependScroll = useRef<{ threadId?: string; height: number; first?: string } | null>(null)
+  const visibleThread = useRef<string | undefined>(undefined)
   const [isInitialized, setIsInitialized] = useState(false)
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
 
@@ -61,29 +66,55 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
     }),
     [implicitContexts, workspaceId]
   )
+  const state = useCopilotStore()
   const {
-    messages,
-    isSendingMessage,
-    isAwaitingContinuation,
     isAborting,
+    selectedModel,
+    reasoning,
     accessLevel,
     draft,
-    planTodos,
     sendMessage,
     abortMessage,
-    setAccessLevel,
     setDraft,
     loadChats,
-    currentChat,
-    toolCallsById,
-    fetchContextUsage,
-  } = useCopilotStore()
-  const hasActiveToolCalls = useMemo(() => hasUiActiveToolCalls(toolCallsById), [toolCallsById])
-  const isTurnInProgress =
-    isSendingMessage ||
-    isAwaitingContinuation ||
-    currentChat?.latestTurnStatus === 'in_progress' ||
-    hasActiveToolCalls
+    error,
+  } = state
+  const conversationInScope = state.conversationWorkspaceId === workspaceId
+  const messages = conversationInScope ? state.messages : []
+  const historyError =
+    (conversationInScope && state.historyError) ||
+    (state.chatsWorkspaceId === workspaceId && state.chatsError)
+  const { data } = useCopilotModels()
+  const model = data?.models.find(({ id }) => id === selectedModel)
+  const submitDisabled =
+    !model ||
+    (!reasoning && !!model.reasoningOptions?.length) ||
+    !!reasoningSelectionError(model.id, model.reasoningOptions, reasoning?.value)
+  const isTurnInProgress = isCopilotBusy(state)
+  const planTodos = useMemo(
+    () => (isTurnInProgress ? buildPlanTodosFromMessages(messages) : []),
+    [isTurnInProgress, messages]
+  )
+  const showingMessages = conversationInScope && (isInitialized || messages.length > 0)
+  const lastMessage = messages.at(-1)
+  const lastUserId = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].role === 'user') return messages[index].id
+    }
+  }, [messages])
+  const editingIndex = editingMessageId
+    ? messages.findIndex((item) => item.id === editingMessageId)
+    : -1
+  const threadId = state.currentChat?.threadId
+
+  useLayoutEffect(() => {
+    const before = prependScroll.current
+    if (!before || state.loadingEarlier) return
+    prependScroll.current = null
+    const viewport = scrollAreaRef.current?.querySelector('[data-slot="scroll-area-viewport"]')
+    if (viewport && before.threadId === threadId && before.first !== messages[0]?.id)
+      viewport.scrollTop += viewport.scrollHeight - before.height
+  }, [messages, state.loadingEarlier, threadId])
 
   useEffect(() => {
     let cancelled = false
@@ -107,16 +138,6 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
       cancelled = true
     }
   }, [loadChats, workspaceId])
-
-  // Fetch context usage when component is initialized and has a current chat
-  useEffect(() => {
-    if (isInitialized && currentChat?.reviewSessionId) {
-      logger.info('[Copilot] Component initialized, fetching context usage')
-      fetchContextUsage().catch((err) => {
-        logger.warn('[Copilot] Failed to fetch context usage on mount', err)
-      })
-    }
-  }, [currentChat?.reviewSessionId, fetchContextUsage, isInitialized])
 
   const clearProgrammaticScrollLock = useCallback(() => {
     if (programmaticScrollResetTimerRef.current !== null) {
@@ -196,7 +217,7 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
 
   useEffect(() => {
     const scrollArea = scrollAreaRef.current
-    if (!scrollArea) return
+    if (!showingMessages || !scrollArea) return
 
     const viewport = scrollArea.querySelector('[data-slot="scroll-area-viewport"]')
     if (!viewport) return
@@ -230,11 +251,11 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
         viewport.removeEventListener('scrollend', handleViewportScrollEnd)
       }
     }
-  }, [clearProgrammaticScrollLock, handleScroll])
+  }, [clearProgrammaticScrollLock, handleScroll, showingMessages])
 
   useEffect(() => {
     const messagesContainer = messagesContainerRef.current
-    if (!messagesContainer || typeof ResizeObserver === 'undefined') return
+    if (!showingMessages || !messagesContainer || typeof ResizeObserver === 'undefined') return
 
     const observer = new ResizeObserver(() => {
       const shouldAutoScroll =
@@ -254,13 +275,13 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
     return () => {
       observer.disconnect()
     }
-  }, [isNearBottom, isTurnInProgress, scrollToBottom, userHasScrolledDuringStream])
+  }, [isNearBottom, isTurnInProgress, scrollToBottom, showingMessages, userHasScrolledDuringStream])
 
   // Smart auto-scroll: only scroll if user hasn't intentionally scrolled up during streaming
   useEffect(() => {
-    if (messages.length === 0) return
-
-    const lastMessage = messages[messages.length - 1]
+    if (!lastMessage) return
+    const opening = visibleThread.current !== threadId
+    visibleThread.current = threadId
     const isNewUserMessage = lastMessage?.role === 'user'
 
     // Conditions for auto-scrolling:
@@ -268,23 +289,30 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
     // 2. For assistant messages during streaming: only if user hasn't scrolled up
     // 3. For assistant messages when not streaming: only if near bottom
     const shouldAutoScroll =
+      opening ||
       isNewUserMessage ||
       (isTurnInProgress && !userHasScrolledDuringStream) ||
       (!isTurnInProgress && isNearBottom)
 
     if (shouldAutoScroll) {
-      scrollToBottom(isTurnInProgress && !isNewUserMessage ? 'auto' : 'smooth')
+      scrollToBottom(opening || (isTurnInProgress && !isNewUserMessage) ? 'auto' : 'smooth')
     }
-  }, [isNearBottom, isTurnInProgress, messages, scrollToBottom, userHasScrolledDuringStream])
+  }, [
+    isNearBottom,
+    isTurnInProgress,
+    lastMessage,
+    threadId,
+    scrollToBottom,
+    userHasScrolledDuringStream,
+  ])
 
   // Reset user scroll state when streaming starts or when user sends a message
   useEffect(() => {
-    const lastMessage = messages[messages.length - 1]
     if (lastMessage?.role === 'user') {
       setUserHasScrolledDuringStream(false)
       clearProgrammaticScrollLock()
     }
-  }, [clearProgrammaticScrollLock, messages])
+  }, [clearProgrammaticScrollLock, lastMessage])
 
   // Reset user scroll state when streaming completes
   const prevIsTurnInProgressRef = useRef(false)
@@ -296,34 +324,32 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
     prevIsTurnInProgressRef.current = isTurnInProgress
   }, [isTurnInProgress])
 
-  // Auto-scroll to bottom when chat loads in
-  useEffect(() => {
-    if (isInitialized && messages.length > 0) {
-      scrollToBottom()
-    }
-  }, [isInitialized, messages.length, scrollToBottom])
-
   // Handle message submission
   const handleSubmit = useCallback(
-    async (query: string, fileAttachments?: MessageFileAttachment[], contexts?: ChatContext[]) => {
-      if (!query || isTurnInProgress) return
+    async (
+      query: string,
+      images?: ImagePart[],
+      contexts?: ChatContext[],
+      onAccepted?: () => void
+    ) => {
+      if (!query || isTurnInProgress || submitDisabled) return false
 
       try {
-        await sendMessage(query, {
-          fileAttachments,
+        const completed = await sendMessage(query, {
+          images,
           contexts,
+          onAccepted,
           runtimeContext: sendRuntimeContext,
         })
-        logger.info(
-          'Sent message:',
-          query,
-          fileAttachments ? `with ${fileAttachments.length} attachments` : ''
-        )
+        if (!completed) return false
+        logger.info('Sent message:', query, images ? `with ${images.length} attachments` : '')
+        return true
       } catch (error) {
         logger.error('Failed to send message:', error)
+        return false
       }
     },
-    [isTurnInProgress, sendMessage, sendRuntimeContext]
+    [isTurnInProgress, sendMessage, sendRuntimeContext, submitDisabled]
   )
 
   const handleEditModeChange = useCallback((messageId: string, isEditing: boolean) => {
@@ -333,16 +359,31 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
 
   return (
     <div className='flex h-full w-full flex-col overflow-hidden'>
-      {/* Show loading state until fully initialized */}
-      {!isInitialized ? (
-        <div className='flex h-full w-full items-center justify-center'>
-          <div className='flex flex-col items-center justify-center gap-3'>
-            <LoadingAgent size='md' />
-            <p className='text-muted-foreground text-sm'>
-              {copilotCopy.history.loadingChatHistory}
-            </p>
-          </div>
+      {historyError && (
+        <div role='alert' className='px-3 py-2 text-destructive text-sm'>
+          {copilotCopy.history.loadError} {historyError}
+          <Button
+            type='button'
+            size='sm'
+            variant='link'
+            disabled={state.isLoadingChats}
+            onClick={() => void loadChats({ workspaceId })}
+          >
+            {retry}
+          </Button>
         </div>
+      )}
+      {!showingMessages ? (
+        !historyError && (
+          <div className='flex h-full w-full items-center justify-center'>
+            <div className='flex flex-col items-center justify-center gap-3'>
+              <LoadingAgent size='md' />
+              <p className='text-muted-foreground text-sm'>
+                {copilotCopy.history.loadingChatHistory}
+              </p>
+            </div>
+          </div>
+        )
       ) : (
         <>
           {/* Messages area */}
@@ -357,37 +398,56 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
                 ref={messagesContainerRef}
                 className='w-full min-w-0 max-w-full space-y-2 overflow-hidden'
               >
-                {messages.length === 0 && !isTurnInProgress && !editingMessageId ? (
+                {state.historyPage?.hasMore && (
+                  <Button
+                    type='button'
+                    variant='link'
+                    size='sm'
+                    disabled={state.loadingEarlier}
+                    onClick={() => {
+                      const viewport = scrollAreaRef.current?.querySelector(
+                        '[data-slot="scroll-area-viewport"]'
+                      )
+                      if (viewport)
+                        prependScroll.current = {
+                          threadId,
+                          height: viewport.scrollHeight,
+                          first: messages[0]?.id,
+                        }
+                      void state.loadEarlierMessages()
+                    }}
+                  >
+                    {copilotCopy.history.showEarlier}
+                  </Button>
+                )}
+                {state.earlierError && <p role='alert'>{state.earlierError}</p>}
+                {messages.length === 0 &&
+                !historyError &&
+                !state.isLoadingChats &&
+                !isTurnInProgress &&
+                !editingMessageId ? (
                   <div className='flex h-full items-center justify-center p-4'>
-                    <CopilotWelcome onQuestionClick={handleSubmit} accessLevel={accessLevel} />
+                    <CopilotWelcome
+                      onQuestionClick={handleSubmit}
+                      accessLevel={accessLevel}
+                      disabled={submitDisabled}
+                    />
                   </div>
                 ) : (
-                  messages.map((message, index) => {
-                    // Determine if this message should be dimmed
-                    let isDimmed = false
-
-                    // Dim messages after the one being edited
-                    if (editingMessageId) {
-                      const editingIndex = messages.findIndex((m) => m.id === editingMessageId)
-                      isDimmed = editingIndex !== -1 && index > editingIndex
-                    }
-
-                    return (
-                      <CopilotMessage
-                        key={message.id}
-                        message={message}
-                        runtimeContext={sendRuntimeContext}
-                        isStreaming={
-                          isTurnInProgress && message.id === messages[messages.length - 1]?.id
-                        }
-                        panelWidth={panelWidth}
-                        isDimmed={isDimmed}
-                        onEditModeChange={(isEditing) =>
-                          handleEditModeChange(message.id, isEditing)
-                        }
-                      />
-                    )
-                  })
+                  messages.map((message, index) => (
+                    <CopilotMessage
+                      key={message.id}
+                      message={message}
+                      runtimeContext={sendRuntimeContext}
+                      submitDisabled={submitDisabled}
+                      isLastMessage={message === lastMessage}
+                      isLastUserMessage={message.id === lastUserId}
+                      isTurnInProgress={isTurnInProgress}
+                      panelWidth={panelWidth}
+                      isDimmed={editingIndex !== -1 && index > editingIndex}
+                      onEditModeChange={handleEditModeChange}
+                    />
+                  ))
                 )}
               </div>
             </ScrollArea>
@@ -415,14 +475,18 @@ export function Copilot({ workspaceId, panelWidth, currentContext }: CopilotProp
 
           {/* Input area with integrated access selector */}
           <div className='pt-2'>
+            {error && (
+              <p role='alert' className='px-3 pb-2 text-destructive text-sm'>
+                {error}
+              </p>
+            )}
             <UserInput
               workspaceId={workspaceId}
               onSubmit={handleSubmit}
               onAbort={abortMessage}
               isLoading={isTurnInProgress}
+              submitDisabled={submitDisabled}
               isAborting={isAborting}
-              accessLevel={accessLevel}
-              onAccessLevelChange={setAccessLevel}
               draft={draft}
               onDraftChange={setDraft}
               panelWidth={panelWidth}

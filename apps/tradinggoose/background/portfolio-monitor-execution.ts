@@ -49,8 +49,11 @@ export function isPortfolioMonitorExecutionPayload(
   )
 }
 
-export async function executePortfolioMonitorJob(payload: PortfolioMonitorExecutionPayload) {
-  const executionId = payload.executionId ?? `portfolio_state:${payload.monitor.id}:${Date.now()}`
+export async function executePortfolioMonitorJob(
+  payload: PortfolioMonitorExecutionPayload & { executionId: string },
+  signal?: AbortSignal
+) {
+  const executionId = payload.executionId
   const requestId = executionId.slice(0, 8)
   const workflowInput = {
     input: `Portfolio state condition matched for ${payload.portfolioIdentity.accountName ?? payload.portfolioIdentity.accountId}`,
@@ -71,6 +74,7 @@ export async function executePortfolioMonitorJob(payload: PortfolioMonitorExecut
   }
 
   const { result, dispatchFailureReason } = await runWorkflowExecution({
+    signal,
     workflowId: payload.monitor.workflowId,
     actorUserId: payload.monitor.actorUserId,
     requestId,

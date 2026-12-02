@@ -23,10 +23,11 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     batchSize,
   })
 
+  const expired = and(
+    lt(idempotencyKey.createdAt, cutoff),
+    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
+  )
   while (true) {
-    const expired = options.namespace
-      ? and(lt(idempotencyKey.createdAt, cutoff), eq(idempotencyKey.namespace, options.namespace))
-      : lt(idempotencyKey.createdAt, cutoff)
     const rows = await db
       .select({ key: idempotencyKey.key, namespace: idempotencyKey.namespace })
       .from(idempotencyKey)
@@ -37,9 +38,12 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     const removed = await db
       .delete(idempotencyKey)
       .where(
-        or(
-          ...rows.map(({ key, namespace }) =>
-            and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))
+        and(
+          expired,
+          or(
+            ...rows.map(({ key, namespace }) =>
+              and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))
+            )
           )
         )
       )

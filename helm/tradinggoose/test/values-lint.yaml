@@ -1,0 +1,17 @@
+# Synthetic input for offline chart rendering.
+app:
+  env:
+    BETTER_AUTH_SECRET: helm-render-only-synthetic-value-0000
+    ENCRYPTION_KEY: helm-render-only-synthetic-value-0000
+    INTERNAL_API_SECRET: helm-render-only-synthetic-value-0000
+realtime:
+  env:
+    BETTER_AUTH_SECRET: helm-render-only-synthetic-value-0000
+postgresql:
+  auth:
+    password: render-only-password
+externalDatabase:
+  host: db.example.org
+  username: chart_fixture
+  password: render-only-password
+  database: chart_fixture

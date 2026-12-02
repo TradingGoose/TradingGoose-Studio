@@ -30,10 +30,10 @@ import {
   ADMIN_BILLING_SETTINGS_ENDPOINT,
   ADMIN_BILLING_TIERS_ENDPOINT,
   adminBillingKeys,
+  invalidateBillingTierQueries,
   sendAdminBillingMutationRequest,
   useAdminBillingSnapshot,
 } from '@/hooks/queries/admin-billing'
-import { adminSystemSettingsKeys } from '@/hooks/queries/admin-system-settings'
 import { subscriptionKeys } from '@/hooks/queries/subscription'
 import { formatLocalizedNumber, formatUsd } from '@/i18n/formatters'
 import { Link, useRouter } from '@/i18n/navigation'
@@ -42,14 +42,10 @@ import {
   type AdminBillingCopy,
   BillingBreadcrumbs,
   buildTierMutationInput,
-  createTierFormDefaults,
-  createTierPreviewState,
   DEFAULT_TIER_EDITOR_SECTIONS,
   FieldShell,
-  getBillingStatusLabel,
   getErrorMessage,
-  normalizeTierFormDefaults,
-  type TierDerivedAccessFields,
+  getTierFormValues,
   TierEditorFormSurface,
   TierEditorHeaderCenter,
   type TierEditorSectionState,
@@ -207,7 +203,7 @@ function BillingTierOverviewCard({
             </div>
             <div className='flex flex-wrap items-center gap-1.5'>
               <Badge variant='secondary' className={ADMIN_META_BADGE_CLASSNAME}>
-                {getBillingStatusLabel(copy, tier.status)}
+                {copy.status[tier.status]}
               </Badge>
               <Badge variant='outline' className={ADMIN_META_BADGE_CLASSNAME}>
                 {tier.isPublic ? copy.status.public : copy.status.hidden}
@@ -677,15 +673,10 @@ export function AdminBillingCreateTier() {
   const createTier = useMutation({
     mutationFn: (input: AdminBillingTierMutationInput) =>
       sendAdminBillingMutationRequest(ADMIN_BILLING_TIERS_ENDPOINT, 'POST', input),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: adminBillingKeys.snapshot() }),
-        queryClient.invalidateQueries({ queryKey: adminSystemSettingsKeys.snapshot() }),
-      ])
-    },
+    onSuccess: () => invalidateBillingTierQueries(queryClient),
   })
   const [error, setError] = useState<string | null>(null)
-  const initialValues = useMemo(() => createTierFormDefaults(), [])
+  const initialValues = useMemo(() => getTierFormValues(), [])
   const [previewValues, setPreviewValues] = useState<TierFormDefaults>(initialValues)
   const [sectionState, setSectionState] = useState<TierEditorSectionState>({
     ...DEFAULT_TIER_EDITOR_SECTIONS,
@@ -714,19 +705,9 @@ export function AdminBillingCreateTier() {
     </PrimaryButton>
   )
 
-  function handleFormChange(event: FormEvent<HTMLFormElement>) {
+  function handlePreviewChange(update: (current: TierFormDefaults) => TierFormDefaults) {
     setError(null)
-    setPreviewValues(createTierPreviewState(new FormData(event.currentTarget)))
-  }
-
-  function handleAccessFieldChange(field: keyof TierDerivedAccessFields, value: string) {
-    setError(null)
-    setPreviewValues((current) =>
-      normalizeTierFormDefaults({
-        ...current,
-        [field]: value,
-      } as TierFormDefaults)
-    )
+    setPreviewValues(update)
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -734,7 +715,10 @@ export function AdminBillingCreateTier() {
     setError(null)
 
     try {
-      const input = buildTierMutationInput(new FormData(event.currentTarget))
+      const input = buildTierMutationInput(
+        new FormData(event.currentTarget),
+        previewValues.pricingFeatures
+      )
       const result = await createTier.mutateAsync(input)
       const tierId =
         result && typeof result === 'object' && 'id' in result ? String(result.id) : null
@@ -768,11 +752,10 @@ export function AdminBillingCreateTier() {
           onSectionStateChange={(sectionId, open) =>
             setSectionState((current) => ({ ...current, [sectionId]: open }))
           }
-          onAccessFieldChange={handleAccessFieldChange}
+          onPreviewChange={handlePreviewChange}
           requireStripeMonthlyPriceId={true}
           isPending={createTier.isPending}
           onSubmit={handleSubmit}
-          onFormChange={handleFormChange}
         />
       </div>
     </AdminPageShell>

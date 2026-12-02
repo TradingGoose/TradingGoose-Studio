@@ -70,6 +70,7 @@ migrations:
   enabled: true
 
 # PostgreSQL database
+databaseCAConfigMap: postgresql-client-ca
 postgresql:
   enabled: true
   
@@ -101,6 +102,8 @@ postgresql:
   tls:
     enabled: true
     certificatesSecret: postgres-tls-secret
+    issuerRef:
+      name: postgresql-ca-issuer
   
   # PostgreSQL performance tuning for Azure infrastructure
   config:

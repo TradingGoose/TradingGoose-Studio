@@ -98,6 +98,7 @@ class WSSharedDoc extends Y.Doc {
   isPersisting = false
   pendingPersistRequests = 0
   persistenceQueue: Promise<void> = Promise.resolve()
+  pendingOperations = 0
   pendingMutations = 0
   mutationQueue: Promise<void> = Promise.resolve()
   lastReconciliationAt = 0
@@ -187,7 +188,7 @@ function isDocumentIdle(doc: WSSharedDoc): boolean {
     (!doc.hasUnsavedChanges || !doc.onDocumentUpdate) &&
     !doc.isPersisting &&
     doc.pendingPersistRequests === 0 &&
-    doc.pendingMutations === 0 &&
+    doc.pendingOperations === 0 &&
     doc.persistTimer === null
   )
 }
@@ -212,7 +213,7 @@ function releaseDocument(candidate: Y.Doc): void {
   if (
     docs.get(doc.name) !== doc ||
     doc.conns.size > 0 ||
-    doc.pendingMutations > 0 ||
+    doc.pendingOperations > 0 ||
     doc.pendingPersistRequests > 0 ||
     doc.isPersisting
   ) {
@@ -456,6 +457,20 @@ function handleMessage(conn: WebSocket, doc: WSSharedDoc, message: Uint8Array): 
   }
 }
 
+export function queueDocumentMutation<T>(
+  docId: string,
+  options: { gc?: boolean; workspaceId?: string | null; editsDocument?: boolean },
+  use: (doc: WSSharedDoc) => Promise<T> | T
+): Promise<T> {
+  assertLocalDocumentAdmission(docId)
+  let doc = docs.get(docId)
+  if (!doc) {
+    doc = new WSSharedDoc(docId, options.gc ?? true, options.workspaceId ?? null, false)
+    docs.set(docId, doc)
+  }
+  return runDocumentMutation(doc, () => use(doc), options.editsDocument)
+}
+
 export async function acquireDocument<T>(
   docId: string,
   options: {
@@ -467,13 +482,7 @@ export async function acquireDocument<T>(
   use: (doc: Y.Doc, admission?: DocumentAdmission) => Promise<T> | T
 ): Promise<T> {
   const workspaceIds = options.workspaceId ? [options.workspaceId] : undefined
-  assertLocalDocumentAdmission(docId)
-  let doc = docs.get(docId)
-  if (!doc) {
-    doc = new WSSharedDoc(docId, options.gc ?? true, options.workspaceId ?? null, false)
-    docs.set(docId, doc)
-  }
-  return runDocumentMutation(doc, async () => {
+  return queueDocumentMutation(docId, options, async (doc) => {
     assertLocalDocumentAdmission(docId)
     const admission = options.admission ? { ...options.admission } : undefined
     await withYjsAdmissionTransaction(
@@ -531,7 +540,13 @@ export async function persistStagedDocuments<T>(
   persist: (staged: Y.Doc[]) => Promise<T>,
   requestId?: string
 ): Promise<T> {
-  const generations = await Promise.all(targets.map(({ doc }) => flushDocumentPersistence(doc)))
+  const persistenceResults = await Promise.allSettled(
+    targets.map(({ doc }) => flushDocumentPersistence(doc))
+  )
+  const generations = persistenceResults.map((result) => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
   const liveStates = targets.map(({ doc }) => Y.encodeStateVector(doc))
   const staging = targets.map(({ doc }) => {
     const staged = new Y.Doc()
@@ -558,16 +573,22 @@ export async function persistStagedDocuments<T>(
   }
 }
 
-export function runDocumentMutation<T>(doc: Y.Doc, mutation: () => Promise<T> | T): Promise<T> {
+export function runDocumentMutation<T>(
+  doc: Y.Doc,
+  mutation: () => Promise<T> | T,
+  editsDocument = true
+): Promise<T> {
   if (!(doc instanceof WSSharedDoc)) return Promise.resolve().then(mutation)
   if (docs.get(doc.name) !== doc || doc.isDraining) {
     return Promise.reject(new YjsDocumentDrainingError())
   }
 
-  doc.pendingMutations += 1
+  doc.pendingOperations += 1
+  if (editsDocument) doc.pendingMutations += 1
   const result = doc.mutationQueue.then(mutation)
   const settled = result.finally(() => {
-    doc.pendingMutations -= 1
+    doc.pendingOperations -= 1
+    if (editsDocument) doc.pendingMutations -= 1
     releaseDocument(doc)
   })
   doc.mutationQueue = settled.then(
@@ -769,7 +790,9 @@ export async function drainYjsSessionTargets(target: YjsRevocationTarget): Promi
   const targetDocuments = Array.from(docs.values()).filter(
     (doc) => sessionIds.has(doc.name) || (!!doc.workspaceId && workspaceIds.has(doc.workspaceId))
   )
-  await Promise.all(targetDocuments.map(discardDocument))
+  const discarded = await Promise.allSettled(targetDocuments.map(discardDocument))
+  const failure = discarded.find((result) => result.status === 'rejected')
+  if (failure?.status === 'rejected') throw failure.reason
 }
 
 async function reconcileConnection(

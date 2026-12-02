@@ -30,11 +30,6 @@ describe('trigger-editing-layout', () => {
         placeholder: 'Type or select a model...',
       },
       {
-        id: 'temperature',
-        title: 'Temperature',
-        type: 'slider',
-      },
-      {
         id: 'tools',
         title: 'Tools',
         type: 'tool-input',
@@ -159,13 +154,13 @@ describe('trigger-editing-layout', () => {
             { id: 'model', type: 'combobox' },
             {
               id: 'reasoningEffort',
-              type: 'dropdown',
+              type: 'combobox',
               additional: true,
               condition: { field: 'model', value: 'reasoning-model' },
             },
             {
-              id: 'thinkingLevel',
-              type: 'dropdown',
+              id: 'responseFormat',
+              type: 'short-input',
               additional: true,
               condition: { field: 'model', value: 'other-model' },
             },
@@ -175,7 +170,7 @@ describe('trigger-editing-layout', () => {
           advancedMode,
           subBlocks: {
             model: { value: 'reasoning-model' },
-            reasoningEffort: { value: 'high' },
+            reasoningEffort: { value: 'low' },
           },
         },
         shouldDisableWrite: false,

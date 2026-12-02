@@ -3,16 +3,14 @@ import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
 import * as schema from '@tradinggoose/db/schema'
 import { betterAuth, parseState } from 'better-auth'
-import { drizzleAdapter } from 'better-auth/adapters/drizzle'
-import { APIError, createAuthMiddleware, getOAuthState } from 'better-auth/api'
-import { nextCookies } from 'better-auth/next-js'
 import {
-  customSession,
-  emailOTP,
-  genericOAuth,
-  oneTimeToken,
-  organization,
-} from 'better-auth/plugins'
+  APIError,
+  createAuthMiddleware,
+  getAuthoritativeSessionFromCtx,
+  getOAuthState,
+} from 'better-auth/api'
+import { nextCookies } from 'better-auth/next-js'
+import { emailOTP, genericOAuth, oneTimeToken, organization, username } from 'better-auth/plugins'
 import type { GenericOAuthConfig } from 'better-auth/plugins/generic-oauth'
 
 /** OAuth2 token type extracted from better-auth's GenericOAuthConfig */
@@ -27,17 +25,18 @@ import {
   renderOTPEmail,
   renderPasswordResetEmail,
 } from '@/components/emails/render-email'
+import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
+import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
 import { sendBillingTierWelcomeEmail } from '@/lib/billing'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
+import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import { ensureDefaultUserSubscription } from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
-import { syncSubscriptionUsageLimits } from '@/lib/billing/organization'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { getBillingGateState } from '@/lib/billing/settings'
 import { createStripeUserCustomer } from '@/lib/billing/stripe-customers'
-import { hydrateSubscriptionsWithTiers, requireBillingTierById } from '@/lib/billing/tiers'
+import { hydrateSubscriptionsWithTiers } from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
-import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
 import { handleManualEnterpriseSubscription } from '@/lib/billing/webhooks/enterprise'
 import {
   handleInvoiceFinalized,
@@ -52,7 +51,11 @@ import { resolveEmailLocale } from '@/lib/email/locale'
 import { addVerifiedUserEmailToAudience, sendEmail } from '@/lib/email/mailer'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { env, getEnv } from '@/lib/env'
-import { isEmailVerificationEnabled, isHosted } from '@/lib/environment'
+import {
+  isEmailVerificationEnabled,
+  isHosted,
+  needsSignupEmailVerification,
+} from '@/lib/environment'
 import { createLogger } from '@/lib/logs/console/logger'
 import {
   getCanonicalScopesForProvider,
@@ -62,21 +65,26 @@ import {
   MICROSOFT_PROVIDERS,
   OAUTH_PROVIDERS,
 } from '@/lib/oauth'
-import { addRobinhoodOAuthClientToState, registerRobinhoodOAuthClient } from '@/lib/oauth/robinhood'
+import { registerRobinhoodOAuthClient } from '@/lib/oauth/robinhood'
 import {
   getRobinhoodOAuthRedirectUri,
   ROBINHOOD_OAUTH_RESOURCE,
 } from '@/lib/oauth/robinhood-constants'
 import {
   getSystemOAuthClientCredentialsForRequest,
+  type SystemOAuthClientCredentials,
   setSystemOAuthClientIdForRequest,
 } from '@/lib/oauth/system-managed-config'
 import { getOrganizationAccessState } from '@/lib/organization/access'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { getRegistrationEligibility, markWaitlistEntrySignedUp } from '@/lib/registration/service'
 import {
   REGISTRATION_DISABLED_REASON,
   REGISTRATION_WAITLIST_REASON,
 } from '@/lib/registration/shared'
+import { requireSsoOrganization, requireSsoRegistrationDomains } from '@/lib/sso/management'
+import { ssoOptions } from '@/lib/sso/options'
+import { assertSsoProviderIdAllowed } from '@/lib/sso/provider-id'
 import {
   createStripeClientProxy,
   getStripeServiceConfig,
@@ -88,7 +96,6 @@ import { createDefaultWorkspaceForUser } from '@/lib/workspaces/service'
 import { localizeUrl } from '@/i18n/utils'
 import { resolveAlpacaTradingBaseUrl } from '@/providers/trading/alpaca/config'
 import { resolveTradierBaseUrl } from '@/providers/trading/tradier/client'
-import { SSO_TRUSTED_PROVIDERS } from './sso/consts'
 
 const logger = createLogger('Auth')
 
@@ -129,27 +136,18 @@ async function getHydratedSubscriptionById(subscriptionId: string) {
   return hydratedSubscriptions[0] ?? null
 }
 
-async function syncBillingTierAndRequireSubscription(input: {
+async function handleCompletedSubscription(input: {
   subscriptionId: string
   stripeSubscription: Stripe.Subscription
 }) {
   await syncSubscriptionBillingTierFromStripeSubscription(input)
 
-  const hydratedSubscription = await getHydratedSubscriptionById(input.subscriptionId)
-  if (!hydratedSubscription) {
+  const subscription = await getHydratedSubscriptionById(input.subscriptionId)
+  if (!subscription) {
     throw new Error(`Subscription ${input.subscriptionId} could not be hydrated`)
   }
 
-  return hydratedSubscription
-}
-
-async function handleCompletedSubscription(input: {
-  subscriptionId: string
-  stripeSubscription: Stripe.Subscription
-}) {
-  const subscription = await syncBillingTierAndRequireSubscription(input)
   await handleSubscriptionCreated(subscription)
-  await syncSubscriptionUsageLimits(subscription)
   await sendBillingTierWelcomeEmail(subscription)
 }
 
@@ -157,39 +155,6 @@ type SystemManagedGenericOAuthConfig = Omit<GenericOAuthConfig, 'clientId' | 'cl
 type EnvBackedSocialProviderConfig = {
   clientId: string
   clientSecret: string
-}
-
-function toSystemManagedGenericOAuthConfig(
-  config: SystemManagedGenericOAuthConfig
-): GenericOAuthConfig {
-  const providerConfig = {
-    ...config,
-    clientId: '',
-    clientSecret: '',
-  } satisfies GenericOAuthConfig
-
-  Object.defineProperties(providerConfig, {
-    clientId: {
-      enumerable: true,
-      configurable: true,
-      get() {
-        return getSystemOAuthClientCredentialsForRequest(config.providerId).clientId
-      },
-    },
-    clientSecret: {
-      enumerable: true,
-      configurable: true,
-      get() {
-        return getSystemOAuthClientCredentialsForRequest(config.providerId).clientSecret
-      },
-    },
-  })
-
-  return providerConfig
-}
-
-function toSystemManagedGenericOAuthConfigs(configs: SystemManagedGenericOAuthConfig[]) {
-  return configs.map((config) => toSystemManagedGenericOAuthConfig(config))
 }
 
 function createRobinhoodOAuthConfig(): SystemManagedGenericOAuthConfig {
@@ -225,32 +190,6 @@ function createRobinhoodOAuthConfig(): SystemManagedGenericOAuthConfig {
   }
 }
 
-function createGenericOAuthPlugin(options: Parameters<typeof genericOAuth>[0]) {
-  const plugin = genericOAuth(options)
-  plugin.endpoints.oAuth2LinkAccount.options.use.push(
-    createAuthMiddleware(async (ctx) => {
-      if (ctx.body?.providerId === 'robinhood') {
-        try {
-          const clientId = await registerRobinhoodOAuthClient(
-            getRobinhoodOAuthRedirectUri(getBaseUrl(), isHosted)
-          )
-          setSystemOAuthClientIdForRequest('robinhood', clientId)
-        } catch (error) {
-          logger.error('Robinhood OAuth client registration failed', {
-            error: error instanceof Error ? error.message : String(error),
-          })
-          throw new APIError('BAD_GATEWAY', {
-            message: 'Could not register the Robinhood connection',
-          })
-        }
-      }
-
-      return { session: ctx.context.session! }
-    })
-  )
-  return plugin
-}
-
 function createAlpacaOAuthConfig(
   providerId: 'alpaca-live' | 'alpaca-paper',
   environment: 'live' | 'paper'
@@ -278,7 +217,6 @@ function createAlpacaOAuthConfig(
       }
     },
     responseType: 'code',
-    redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/${providerId}`,
   }
 }
 
@@ -319,7 +257,6 @@ function createTradierOAuthConfig(): SystemManagedGenericOAuthConfig {
       }
     },
     responseType: 'code',
-    redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/${providerId}`,
   }
 }
 
@@ -435,7 +372,7 @@ function createMicrosoftOAuthProvider(providerId: string) {
     ...MICROSOFT_OAUTH_BASE_CONFIG,
     providerId,
     scopes: getCanonicalScopesForProvider(providerId),
-    redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/${providerId}`,
+
     getUserInfo: async (tokens: OAuthTokens) => getMicrosoftUserInfoFromIdToken(tokens, providerId),
   }
 }
@@ -513,8 +450,80 @@ async function createStripeCustomerForSignedUpUser(user: {
   })
 }
 
+function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
+  return organization({
+    allowUserToCreateOrganization: async (user) => {
+      const [{ billingEnabled }, hasOrganization] = await Promise.all([
+        getBillingGateState(store),
+        hasOrganizationMembership(user.id, store),
+      ])
+
+      return getOrganizationAccessState({
+        billingEnabled,
+        hasOrganization,
+        isOrganizationAdmin: false,
+      }).canCreateOrganization
+    },
+    // Set a fixed membership limit of 50, but the actual limit will be enforced in the invitation flow
+    membershipLimit: 50,
+    sendInvitationEmail: async (data: any) => {
+      try {
+        const { invitation, organization, inviter } = data
+
+        const inviterName = inviter.user?.name || 'A team member'
+        const locale = await resolveEmailLocale({ email: invitation.email })
+        const inviteUrl = localizeUrl(getBaseUrl(), locale, `/invite/${invitation.id}`)
+
+        const html = await renderInvitationEmail(
+          inviterName,
+          organization.name,
+          inviteUrl,
+          invitation.email,
+          locale
+        )
+
+        const result = await sendEmail({
+          to: invitation.email,
+          subject: getEmailSubject('invitation', locale, {
+            organizationName: organization.name,
+          }),
+          html,
+          emailType: 'transactional',
+        })
+
+        if (!result.success) {
+          logger.error('Failed to send organization invitation email:', result.message)
+        }
+      } catch (error) {
+        logger.error('Error sending invitation email', { error })
+      }
+    },
+    organizationCreation: {
+      afterCreate: async ({
+        organization,
+        user,
+      }: {
+        organization: { id: string }
+        user: { id: string }
+      }) => {
+        logger.info('[organizationCreation.afterCreate] Organization created', {
+          organizationId: organization.id,
+          creatorId: user.id,
+        })
+      },
+    },
+  })
+}
+
 export const auth = betterAuth({
   baseURL: getBaseUrl(),
+  disabledPaths: ['/sign-in/email-otp', '/sign-in/username'],
+  verification: {
+    storeIdentifier: {
+      default: 'plain',
+      overrides: { 'change-email-otp-': { hash: hashEmailChangeIdentifier } },
+    },
+  },
   trustedOrigins: [
     getBaseUrl(),
     ...(env.NEXT_PUBLIC_SOCKET_URL ? [env.NEXT_PUBLIC_SOCKET_URL] : []),
@@ -522,10 +531,7 @@ export const auth = betterAuth({
   advanced: {
     crossSubDomainCookies: { enabled: false },
   },
-  database: drizzleAdapter(db, {
-    provider: 'pg',
-    schema,
-  }),
+  database: authDatabase,
   session: {
     expiresIn: 30 * 24 * 60 * 60, // 30 days (how long a session can last overall)
     updateAge: 24 * 60 * 60, // 24 hours (how often to refresh the expiry)
@@ -636,13 +642,29 @@ export const auth = betterAuth({
     verification: {
       create: {
         before: async (verification, context) => {
-          if (context?.path !== '/oauth2/link' || context.body?.providerId !== 'robinhood') return
-          const clientId = getSystemOAuthClientCredentialsForRequest('robinhood').clientId
-          if (!clientId) return
+          if (context?.path !== '/link-social') return
+          const providerId = context.body?.provider
+          const state = JSON.parse(verification.value)
+          if (!state.link?.userId) return
+          const serverContext = { ...state.serverContext, providerId }
+          if (providerId === 'robinhood') {
+            try {
+              const clientId = await registerRobinhoodOAuthClient(
+                getRobinhoodOAuthRedirectUri(getBaseUrl(), isHosted)
+              )
+              setSystemOAuthClientIdForRequest('robinhood', clientId)
+              serverContext.robinhoodClientId = clientId
+            } catch (error) {
+              logger.error('Robinhood OAuth client registration failed', { error })
+              throw new APIError('BAD_GATEWAY', {
+                message: 'Could not register the Robinhood connection',
+              })
+            }
+          }
           return {
             data: {
               ...verification,
-              value: addRobinhoodOAuthClientToState(verification.value, clientId),
+              value: JSON.stringify({ ...state, serverContext }),
             },
           }
         },
@@ -699,22 +721,22 @@ export const auth = betterAuth({
     accountLinking: {
       enabled: true,
       allowDifferentEmails: true,
-      trustedProviders: [
-        // Standard OAuth providers
-        ...TRUSTED_OAUTH_PROVIDER_IDS,
-
-        // Common SSO provider patterns
-        ...SSO_TRUSTED_PROVIDERS,
-      ],
+      trustedProviders: TRUSTED_OAUTH_PROVIDER_IDS,
     },
   },
   socialProviders: buildSocialProviders(),
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: isEmailVerificationEnabled,
-    sendVerificationOnSignUp: false,
     throwOnMissingCredentials: true,
     throwOnInvalidCredentials: true,
+    onExistingUserSignUp: async ({ user }): Promise<void> => {
+      if (needsSignupEmailVerification(user)) {
+        await auth.api.sendVerificationOTP({
+          body: { email: user.email, type: 'email-verification' },
+        })
+      }
+    },
     sendResetPassword: async ({ user, url, token }, request) => {
       const username = user.name || ''
       const locale = await resolveEmailLocale({ userId: user.id, email: user.email })
@@ -734,6 +756,9 @@ export const auth = betterAuth({
     },
   },
   emailVerification: {
+    sendOnSignUp: isEmailVerificationEnabled,
+    sendOnSignIn: isEmailVerificationEnabled,
+    autoSignInAfterVerification: isEmailVerificationEnabled,
     afterEmailVerification: async (user) => {
       await addVerifiedUserEmailToAudience(user)
     },
@@ -741,8 +766,41 @@ export const auth = betterAuth({
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
       if (
-        ctx.path === '/oauth2/callback/:providerId' &&
-        ctx.params?.providerId === 'robinhood' &&
+        ctx.path === '/sign-up/email' &&
+        (typeof ctx.body?.username !== 'string' || !ctx.body.username)
+      ) {
+        throw new APIError('BAD_REQUEST', {
+          code: 'INVALID_USERNAME',
+          message: 'Username is required',
+        })
+      }
+      if (ctx.path === '/sso/register') {
+        assertSsoProviderIdAllowed(ctx.body?.providerId)
+        const domain = requireSsoRegistrationDomains(ctx.body?.domain)
+        return { context: { ...ctx, body: { ...ctx.body, domain } } }
+      }
+
+      if (ctx.path === '/sso/request-domain-verification' || ctx.path === '/sso/verify-domain') {
+        const organizationId = await requireSsoOrganization(
+          await getAuthoritativeSessionFromCtx(ctx)
+        )
+        const provider = await ctx.context.adapter.findOne({
+          model: 'ssoProvider',
+          where: [
+            { field: 'providerId', value: ctx.body?.providerId },
+            { field: 'organizationId', value: organizationId },
+          ],
+        })
+        if (!provider) {
+          throw new APIError('NOT_FOUND', {
+            message: 'Provider not found in the active organization',
+          })
+        }
+      }
+
+      if (
+        ctx.path === '/callback/:id' &&
+        ctx.params?.id === 'robinhood' &&
         typeof ctx.query?.error === 'string'
       ) {
         const { errorURL = '/error' } = await parseState(ctx)
@@ -755,11 +813,15 @@ export const auth = betterAuth({
         throw ctx.redirect(`${redirectPath}${redirectURL.search}${redirectURL.hash}`)
       }
 
-      if (
-        (ctx.path.startsWith('/sign-in') || ctx.path.startsWith('/sign-up')) &&
-        (env.ALLOWED_LOGIN_EMAILS || env.ALLOWED_LOGIN_DOMAINS)
-      ) {
-        const requestEmail = ctx.body?.email?.toLowerCase()
+      const isEmailChange =
+        ctx.path === '/email-otp/request-email-change' || ctx.path === '/email-otp/change-email'
+      if (env.ALLOWED_LOGIN_EMAILS || env.ALLOWED_LOGIN_DOMAINS) {
+        const isLogin =
+          ctx.path.startsWith('/sign-in') ||
+          ctx.path.startsWith('/sign-up') ||
+          ctx.path === '/email-otp/verify-email'
+        const email = isEmailChange ? ctx.body?.newEmail : isLogin && ctx.body?.email
+        const requestEmail = typeof email === 'string' && email.toLowerCase()
 
         if (requestEmail) {
           let isAllowed = false
@@ -780,29 +842,61 @@ export const auth = betterAuth({
           }
 
           if (!isAllowed) {
-            throw new Error('Access restricted. Please contact your administrator.')
+            throw new APIError('FORBIDDEN', {
+              message: 'Access restricted. Please contact your administrator.',
+            })
           }
         }
       }
 
-      return
+      // Signup and change-email use the same native current-mailbox proof.
+      const isSignupConfirmation = ctx.path === '/email-otp/verify-email'
+      const isSignupResend =
+        ctx.path === '/email-otp/send-verification-otp' && ctx.body?.type === 'email-verification'
+      if ((isSignupConfirmation || isSignupResend) && typeof ctx.body?.email === 'string') {
+        const account = isEmailVerificationEnabled
+          ? await ctx.context.internalAdapter.findUserByEmail(ctx.body.email.toLowerCase())
+          : null
+        if (!account || !needsSignupEmailVerification(account.user)) {
+          if (isSignupResend) return ctx.json({ success: true })
+          throw new APIError('BAD_REQUEST', { code: 'INVALID_OTP', message: 'Invalid OTP' })
+        }
+      }
+      if (ctx.path === '/send-verification-email' && !isEmailVerificationEnabled) {
+        return ctx.json({ status: true })
+      }
+      if (isEmailChange && isEmailVerificationEnabled) {
+        const session = await getAuthoritativeSessionFromCtx(ctx)
+        if (session && needsSignupEmailVerification(session.user)) {
+          throw new APIError('FORBIDDEN', {
+            code: 'EMAIL_NOT_VERIFIED',
+            message: 'Verify your current email before changing it.',
+          })
+        }
+      }
+    }),
+    after: createAuthMiddleware(async (ctx) => {
+      if (
+        ctx.path === '/email-otp/request-email-change' &&
+        (await emailChangeDeliveryFailed.get())
+      ) {
+        throw new APIError('BAD_GATEWAY', {
+          code: 'EMAIL_CHANGE_CODE_DELIVERY_FAILED',
+          message: 'Could not send the code to your new email. Request a fresh link.',
+        })
+      }
     }),
   },
   plugins: [
     oneTimeToken({
       expiresIn: 24 * 60 * 60, // 24 hours - Socket.IO handles connection persistence with heartbeats
     }),
-    customSession(async ({ user, session }) => ({
-      user,
-      session,
-    })),
+    username({ displayUsername: false }),
     emailOTP({
-      sendVerificationOTP: async (data: {
-        email: string
-        otp: string
-        type: 'sign-in' | 'email-verification' | 'forget-password' | 'change-email'
-      }) => {
-        if (!isEmailVerificationEnabled) {
+      overrideDefaultEmailVerification: true,
+      changeEmail: { enabled: true, verifyCurrentEmail: true },
+      sendVerificationOTP: async (data, ctx) => {
+        if (!isEmailVerificationEnabled && data.type !== 'change-email') {
           logger.info('Skipping email verification')
           return
         }
@@ -824,7 +918,10 @@ export const auth = betterAuth({
             )
           }
 
-          const locale = await resolveEmailLocale({ email: data.email })
+          const locale = await resolveEmailLocale({
+            userId: data.type === 'change-email' ? ctx?.context.session?.user.id : undefined,
+            email: data.email,
+          })
           const html = await renderOTPEmail(data.otp, data.email, data.type, undefined, locale)
 
           const result = await sendEmail({
@@ -832,6 +929,7 @@ export const auth = betterAuth({
             subject: getEmailSubject(data.type, locale),
             html,
             text: `${getEmailSubject(data.type, locale)}\n\n${data.otp}`,
+            logTextWhenUnconfigured: data.type !== 'change-email',
             emailType: 'transactional',
           })
 
@@ -839,6 +937,7 @@ export const auth = betterAuth({
             throw new Error(`Failed to send verification code: ${result.message}`)
           }
         } catch (error) {
+          if (data.type === 'change-email') await emailChangeDeliveryFailed.set(true)
           logger.error('Error sending verification code:', {
             error,
             email: data.email,
@@ -846,12 +945,169 @@ export const auth = betterAuth({
           throw error
         }
       },
-      sendVerificationOnSignUp: false,
       otpLength: 6, // Explicitly set the OTP length
       expiresIn: 15 * 60, // 15 minutes in seconds
     }),
-    createGenericOAuthPlugin({
-      config: toSystemManagedGenericOAuthConfigs([
+    // Include SSO plugin when enabled
+    ...(env.SSO_ENABLED ? [sso(ssoOptions)] : []),
+    // Stripe is deployment-owned and env-backed; update it through deployment secrets.
+    stripe({
+      stripeClient,
+      get stripeWebhookSecret() {
+        return getStripeServiceConfig().webhookSecret ?? ''
+      },
+      createCustomerOnSignUp: false,
+      subscription: {
+        enabled: true,
+        plans: getBetterAuthPlansConfig(),
+        authorizeReference: async ({ user, referenceId }, context) => {
+          const customerType = context.body?.customerType ?? context.query?.customerType
+          if (customerType === 'organization') {
+            return false
+          }
+
+          return await authorizeSubscriptionReference(user.id, {
+            referenceType: 'organization',
+            referenceId,
+          })
+        },
+        getCheckoutSessionParams: async () => ({
+          params: {
+            allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
+          },
+        }),
+        onSubscriptionComplete: async ({
+          stripeSubscription,
+          subscription,
+        }: {
+          stripeSubscription: Stripe.Subscription
+          subscription: any
+        }) => {
+          logger.info('[onSubscriptionComplete] Subscription created', {
+            subscriptionId: subscription.id,
+            referenceType: subscription.referenceType,
+            referenceId: subscription.referenceId,
+            status: subscription.status,
+          })
+
+          await handleCompletedSubscription({
+            subscriptionId: subscription.id,
+            stripeSubscription,
+          })
+        },
+        onSubscriptionUpdate: async ({
+          event,
+          subscription,
+        }: {
+          event: Stripe.Event
+          subscription: any
+        }) => {
+          logger.info('[onSubscriptionUpdate] Subscription updated', {
+            subscriptionId: subscription.id,
+            status: subscription.status,
+          })
+
+          await syncSubscriptionBillingTierFromStripeSubscription({
+            subscriptionId: subscription.id,
+            stripeSubscription: event.data.object as Stripe.Subscription,
+          })
+        },
+      },
+      onEvent: async (event: Stripe.Event) => {
+        logger.info('[onEvent] Received Stripe webhook', {
+          eventId: event.id,
+          eventType: event.type,
+        })
+
+        try {
+          switch (event.type) {
+            case 'invoice.payment_succeeded': {
+              await handleInvoicePaymentSucceeded(event)
+              break
+            }
+            case 'invoice.payment_failed': {
+              await handleInvoicePaymentFailed(event)
+              break
+            }
+            case 'invoice.finalized': {
+              await handleInvoiceFinalized(event)
+              break
+            }
+            case 'customer.subscription.created': {
+              await handleManualEnterpriseSubscription(event)
+              break
+            }
+            case 'customer.subscription.deleted': {
+              await handleStripeSubscriptionDeleted(event)
+              break
+            }
+            default:
+              logger.info('[onEvent] Ignoring unsupported webhook event', {
+                eventId: event.id,
+                eventType: event.type,
+              })
+              break
+          }
+
+          logger.info('[onEvent] Successfully processed webhook', {
+            eventId: event.id,
+            eventType: event.type,
+          })
+        } catch (error) {
+          logger.error('[onEvent] Failed to process webhook', {
+            eventId: event.id,
+            eventType: event.type,
+            error,
+          })
+          throw error
+        }
+      },
+    }),
+    organizationPlugin(),
+    nextCookies(),
+  ],
+  onAPIError: {
+    errorURL: '/error',
+  },
+  pages: {
+    signIn: '/login',
+    signUp: '/signup',
+    error: '/error',
+    verify: '/verify',
+  },
+})
+
+// The organization plugin creates the organization and its first owner in separate calls.
+export async function createOrganizationWithAuth(request: Request) {
+  const session = await getSession(request.headers)
+  if (!session?.user.id) return Response.json({ message: 'Unauthorized' }, { status: 401 })
+  try {
+    return await withOrganizationAdmission({ userId: session.user.id }, async (tx) => {
+      const scoped = betterAuth({
+        ...auth.options,
+        database: nativeAuthDatabase(tx),
+        plugins: auth.options.plugins.map((plugin) =>
+          plugin.id === 'organization' ? organizationPlugin(tx) : plugin
+        ),
+      })
+      const response = await scoped.handler(request)
+      if (!response.ok) throw response
+      return response
+    })
+  } catch (error) {
+    if (error instanceof Response) return error
+    throw error
+  }
+}
+
+export function createOAuthAuth(
+  providerId: string,
+  credentials: SystemOAuthClientCredentials,
+  explicitLink: boolean
+) {
+  const plugin = genericOAuth({
+    config: (
+      [
         createRobinhoodOAuthConfig(),
         createAlpacaOAuthConfig('alpaca-live', 'live'),
         createAlpacaOAuthConfig('alpaca-paper', 'paper'),
@@ -864,7 +1120,7 @@ export const auth = betterAuth({
           tokenUrl: 'https://github.com/login/oauth/access_token',
           userInfoUrl: 'https://api.github.com/user',
           scopes: ['user:email', 'repo', 'read:user', 'workflow'],
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/github-repo`,
+
           getUserInfo: async (tokens) => {
             try {
               const profileResponse = await fetch('https://api.github.com/user', {
@@ -943,7 +1199,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/gmail.labels',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-email`,
         },
         {
           providerId: 'google-calendar',
@@ -955,7 +1210,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/calendar',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-calendar`,
         },
         {
           providerId: 'google-drive',
@@ -968,7 +1222,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/drive.file',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-drive`,
         },
         {
           providerId: 'google-docs',
@@ -981,7 +1234,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/drive.file',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-docs`,
         },
         {
           providerId: 'google-sheets',
@@ -994,7 +1246,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/drive.file',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-sheets`,
         },
 
         {
@@ -1007,7 +1258,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/forms.responses.readonly',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-forms`,
         },
 
         {
@@ -1021,7 +1271,6 @@ export const auth = betterAuth({
             'https://www.googleapis.com/auth/devstorage.read_only',
           ],
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/google-vault`,
         },
 
         ...[...MICROSOFT_PROVIDERS].map(createMicrosoftOAuthProvider),
@@ -1033,7 +1282,7 @@ export const auth = betterAuth({
           userInfoUrl: 'https://dummy-not-used.wealthbox.com', // Dummy URL since no user info endpoint exists
           scopes: ['login', 'data'],
           responseType: 'code',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/wealthbox`,
+
           getUserInfo: async (tokens) => {
             try {
               logger.info('Creating Wealthbox user profile from token data')
@@ -1065,7 +1314,7 @@ export const auth = betterAuth({
           scopes: ['database.read', 'database.write', 'projects.read'],
           responseType: 'code',
           pkce: true,
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/supabase`,
+
           getUserInfo: async (tokens) => {
             try {
               logger.info('Creating Supabase user profile from token data')
@@ -1116,7 +1365,7 @@ export const auth = betterAuth({
           responseType: 'code',
           prompt: 'consent',
           authentication: 'basic',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/x`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch(
@@ -1173,7 +1422,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/confluence`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://api.atlassian.com/me', {
@@ -1221,7 +1470,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/discord`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://discord.com/api/users/@me', {
@@ -1290,7 +1539,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/jira`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://api.atlassian.com/me', {
@@ -1339,7 +1588,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/airtable`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://api.airtable.com/v0/meta/whoami', {
@@ -1386,7 +1635,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/notion`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://api.notion.com/v1/users/me', {
@@ -1434,7 +1683,7 @@ export const auth = betterAuth({
           accessType: 'offline',
           authentication: 'basic',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/reddit`,
+
           getUserInfo: async (tokens) => {
             try {
               const response = await fetch('https://oauth.reddit.com/api/v1/me', {
@@ -1477,7 +1726,7 @@ export const auth = betterAuth({
           tokenUrl: 'https://api.linear.app/oauth/token',
           scopes: ['read', 'write'],
           responseType: 'code',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/linear`,
+
           pkce: true,
           prompt: 'consent',
           accessType: 'offline',
@@ -1562,7 +1811,7 @@ export const auth = betterAuth({
           responseType: 'code',
           accessType: 'offline',
           prompt: 'consent',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/slack`,
+
           getUserInfo: async (tokens) => {
             try {
               logger.info('Creating Slack bot profile from token data')
@@ -1608,7 +1857,7 @@ export const auth = betterAuth({
           userInfoUrl: 'https://api.webflow.com/v2/token/introspect',
           scopes: ['sites:read', 'sites:write', 'cms:read', 'cms:write'],
           responseType: 'code',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/webflow`,
+
           getUserInfo: async (tokens) => {
             try {
               logger.info('Fetching Webflow user info')
@@ -1667,7 +1916,7 @@ export const auth = betterAuth({
           tokenUrl: 'https://api.hubspot.com/oauth/v3/token',
           scopes: HUBSPOT_OAUTH_SCOPES,
           responseType: 'code',
-          redirectURI: `${getBaseUrl()}/api/auth/oauth2/callback/hubspot`,
+
           getUserInfo: async (tokens) => {
             try {
               const credentials = getSystemOAuthClientCredentialsForRequest('hubspot')
@@ -1712,256 +1961,32 @@ export const auth = betterAuth({
             }
           },
         },
-      ] as SystemManagedGenericOAuthConfig[]),
-    }),
-    // Include SSO plugin when enabled
-    ...(env.SSO_ENABLED ? [sso()] : []),
-    // Stripe is deployment-owned and env-backed; update it through deployment secrets.
-    stripe({
-      stripeClient,
-      get stripeWebhookSecret() {
-        return getStripeServiceConfig().webhookSecret ?? ''
-      },
-      createCustomerOnSignUp: false,
-      subscription: {
-        enabled: true,
-        plans: getBetterAuthPlansConfig(),
-        authorizeReference: async ({ user, referenceId }, context) => {
-          const customerType = context.body?.customerType ?? context.query?.customerType
-          if (customerType === 'organization') {
-            return false
-          }
-
-          return await authorizeSubscriptionReference(user.id, {
-            referenceType: 'organization',
-            referenceId,
-          })
+      ] satisfies SystemManagedGenericOAuthConfig[]
+    )
+      .filter((config) => config.providerId === providerId)
+      .map((config) => ({
+        ...config,
+        // Robinhood assigns its client ID when the authenticated link state is saved.
+        get clientId() {
+          return credentials.clientId
         },
-        getCheckoutSessionParams: async ({ plan, subscription }) => {
-          const [settings, tier] = await Promise.all([
-            getResolvedSystemSettings(),
-            requireBillingTierById(plan.name),
-          ])
-          const allowPromotionCodes = settings.allowPromotionCodes
-
-          if (tier.ownerType === 'organization') {
-            const seatCount = tier.seatCount ?? 1
-            const checkoutQuantity = Math.max(subscription?.seats || seatCount, seatCount, 1)
-
-            return {
-              params: {
-                allow_promotion_codes: allowPromotionCodes,
-                line_items: [
-                  {
-                    price: plan.priceId,
-                    quantity: checkoutQuantity,
-                    ...(tier.seatMode === 'adjustable'
-                      ? {
-                          adjustable_quantity: {
-                            enabled: true,
-                            minimum: seatCount,
-                            ...(typeof tier.seatMaximum === 'number'
-                              ? { maximum: tier.seatMaximum }
-                              : {}),
-                          },
-                        }
-                      : {}),
-                  },
-                ],
-              },
-            }
-          }
-
-          return {
-            params: {
-              allow_promotion_codes: allowPromotionCodes,
-            },
-          }
-        },
-        onSubscriptionComplete: async ({
-          stripeSubscription,
-          subscription,
-        }: {
-          stripeSubscription: Stripe.Subscription
-          subscription: any
-        }) => {
-          logger.info('[onSubscriptionComplete] Subscription created', {
-            subscriptionId: subscription.id,
-            referenceType: subscription.referenceType,
-            referenceId: subscription.referenceId,
-            status: subscription.status,
-          })
-
-          await handleCompletedSubscription({
-            subscriptionId: subscription.id,
-            stripeSubscription,
-          })
-        },
-        onSubscriptionUpdate: async ({
-          event,
-          subscription,
-        }: {
-          event: Stripe.Event
-          subscription: any
-        }) => {
-          logger.info('[onSubscriptionUpdate] Subscription updated', {
-            subscriptionId: subscription.id,
-            status: subscription.status,
-          })
-
-          const resolvedSubscription = await syncBillingTierAndRequireSubscription({
-            subscriptionId: subscription.id,
-            stripeSubscription: event.data.object as Stripe.Subscription,
-          })
-
-          try {
-            await syncSubscriptionUsageLimits(resolvedSubscription)
-          } catch (error) {
-            logger.error('[onSubscriptionUpdate] Failed to sync usage limits', {
-              subscriptionId: subscription.id,
-              referenceType: resolvedSubscription.referenceType,
-              referenceId: resolvedSubscription.referenceId,
-              error,
-            })
-          }
-        },
+        clientSecret: credentials.clientSecret,
+      })),
+  })
+  return betterAuth({
+    ...auth.options,
+    account: {
+      ...auth.options.account,
+      accountLinking: {
+        ...auth.options.account.accountLinking,
+        trustedProviders: explicitLink
+          ? [...auth.options.account.accountLinking.trustedProviders, providerId]
+          : auth.options.account.accountLinking.trustedProviders,
       },
-      onEvent: async (event: Stripe.Event) => {
-        logger.info('[onEvent] Received Stripe webhook', {
-          eventId: event.id,
-          eventType: event.type,
-        })
-
-        try {
-          switch (event.type) {
-            case 'invoice.payment_succeeded': {
-              await handleInvoicePaymentSucceeded(event)
-              break
-            }
-            case 'invoice.payment_failed': {
-              await handleInvoicePaymentFailed(event)
-              break
-            }
-            case 'invoice.finalized': {
-              await handleInvoiceFinalized(event)
-              break
-            }
-            case 'customer.subscription.created': {
-              await handleManualEnterpriseSubscription(event)
-              break
-            }
-            case 'customer.subscription.deleted': {
-              await handleStripeSubscriptionDeleted(event)
-              break
-            }
-            default:
-              logger.info('[onEvent] Ignoring unsupported webhook event', {
-                eventId: event.id,
-                eventType: event.type,
-              })
-              break
-          }
-
-          logger.info('[onEvent] Successfully processed webhook', {
-            eventId: event.id,
-            eventType: event.type,
-          })
-        } catch (error) {
-          logger.error('[onEvent] Failed to process webhook', {
-            eventId: event.id,
-            eventType: event.type,
-            error,
-          })
-          throw error
-        }
-      },
-    }),
-    organization({
-      allowUserToCreateOrganization: async (user) => {
-        const [{ billingEnabled }, memberships] = await Promise.all([
-          getBillingGateState(),
-          db
-            .select({ id: schema.member.id })
-            .from(schema.member)
-            .where(eq(schema.member.userId, user.id))
-            .limit(1),
-        ])
-
-        return getOrganizationAccessState({
-          billingEnabled,
-          hasOrganization: memberships.length > 0,
-          isOrganizationAdmin: false,
-        }).canCreateOrganization
-      },
-      // Set a fixed membership limit of 50, but the actual limit will be enforced in the invitation flow
-      membershipLimit: 50,
-      // Validate seat limits before sending invitations
-      beforeInvite: async ({ organization }: { organization: { id: string } }) => {
-        const seatValidation = await validateSeatAvailability(organization.id)
-
-        if (!seatValidation.canInvite) {
-          throw new Error(seatValidation.reason ?? 'Unable to invite member')
-        }
-      },
-      sendInvitationEmail: async (data: any) => {
-        try {
-          const { invitation, organization, inviter } = data
-
-          const inviterName = inviter.user?.name || 'A team member'
-          const locale = await resolveEmailLocale({ email: invitation.email })
-          const inviteUrl = localizeUrl(getBaseUrl(), locale, `/invite/${invitation.id}`)
-
-          const html = await renderInvitationEmail(
-            inviterName,
-            organization.name,
-            inviteUrl,
-            invitation.email,
-            locale
-          )
-
-          const result = await sendEmail({
-            to: invitation.email,
-            subject: getEmailSubject('invitation', locale, {
-              organizationName: organization.name,
-            }),
-            html,
-            emailType: 'transactional',
-          })
-
-          if (!result.success) {
-            logger.error('Failed to send organization invitation email:', result.message)
-          }
-        } catch (error) {
-          logger.error('Error sending invitation email', { error })
-        }
-      },
-      organizationCreation: {
-        afterCreate: async ({
-          organization,
-          user,
-        }: {
-          organization: { id: string }
-          user: { id: string }
-        }) => {
-          logger.info('[organizationCreation.afterCreate] Organization created', {
-            organizationId: organization.id,
-            creatorId: user.id,
-          })
-        },
-      },
-    }),
-    nextCookies(),
-  ],
-  onAPIError: {
-    errorURL: '/error',
-  },
-  pages: {
-    signIn: '/login',
-    signUp: '/signup',
-    error: '/error',
-    verify: '/verify',
-  },
-})
+    },
+    plugins: [...auth.options.plugins, plugin],
+  })
+}
 
 export async function getSession(headersOverride?: Headers) {
   const hdrs = headersOverride ?? (await headers())

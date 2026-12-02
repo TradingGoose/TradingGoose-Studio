@@ -11,10 +11,10 @@ spec:
   duration: {{ .Values.postgresql.tls.duration | default "87600h" }}  # Default: 10 years
   renewBefore: {{ .Values.postgresql.tls.renewBefore | default "2160h" }}  # Default: 90 days before expiry
   isCA: false
-  {{- if .Values.postgresql.tls.rotationPolicy }}
-  rotationPolicy: {{ .Values.postgresql.tls.rotationPolicy }}
-  {{- end }}
   privateKey:
+    {{- with .Values.postgresql.tls.rotationPolicy }}
+    rotationPolicy: {{ . }}
+    {{- end }}
     algorithm: {{ .Values.postgresql.tls.privateKey.algorithm | default "RSA" }}
     size: {{ .Values.postgresql.tls.privateKey.size | default 4096 }}
   usages:
@@ -27,7 +27,7 @@ spec:
   {{- toYaml . | nindent 2 }}
   {{- end }}
   issuerRef:
-    name: {{ .Values.postgresql.tls.issuerRef.name }}
+    name: {{ required "postgresql.tls.issuerRef.name is required for internal PostgreSQL TLS" .Values.postgresql.tls.issuerRef.name | quote }}
     kind: {{ .Values.postgresql.tls.issuerRef.kind | default "ClusterIssuer" }}
     {{- if .Values.postgresql.tls.issuerRef.group }}
     group: {{ .Values.postgresql.tls.issuerRef.group }}

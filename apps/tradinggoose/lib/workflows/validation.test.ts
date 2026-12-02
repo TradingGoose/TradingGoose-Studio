@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildCopilotServerToolErrorResponse } from '@/lib/copilot/server-tool-errors'
-import { buildCopilotServerToolError } from '@/lib/copilot/tools/client/server-tool-response'
 import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
-import { AgentBlock } from '@/blocks/blocks/agent'
 import { DatadogBlock } from '@/blocks/blocks/datadog'
 import { LoopBlock } from '@/blocks/blocks/loop'
 import { Mem0Block } from '@/blocks/blocks/mem0'
@@ -16,7 +14,7 @@ import { WaitBlock } from '@/blocks/blocks/wait'
 import { YouTubeBlock } from '@/blocks/blocks/youtube'
 import { ZepBlock } from '@/blocks/blocks/zep'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
-import { sanitizeAgentToolsInBlocks, validateWorkflowState } from './validation'
+import { sanitizeAgentBlocks, validateToolReference, validateWorkflowState } from './validation'
 
 const validationMocks = vi.hoisted(() => ({
   getBlock: vi.fn(),
@@ -38,8 +36,13 @@ vi.mock('@/lib/logs/console/logger', () => ({
 const tool = (toolId?: string) => ({
   type: 'custom-tool',
   ...(toolId ? { toolId } : {}),
-  schema: { function: { parameters: { type: 'object', properties: {} } } },
-  code: '',
+})
+
+it('validates the shared MCP operation without accepting opaque tool keys as executable IDs', () => {
+  expect(validateToolReference('mcp', 'mcp')).toBeNull()
+  expect(validateToolReference('mcp-550e8400-e29b-41d4-a716-446655440000-search', 'mcp')).toContain(
+    'non-existent tool'
+  )
 })
 
 function workflowWithValues(
@@ -71,15 +74,15 @@ function workflowWithValues(
   }
 }
 
-describe('sanitizeAgentToolsInBlocks', () => {
+describe('sanitizeAgentBlocks', () => {
   beforeEach(() => {
     validationMocks.getBlock.mockReset()
     validationMocks.loggerError.mockClear()
     validationMocks.loggerWarn.mockClear()
   })
 
-  it('removes agent custom tools without canonical runtime tool ids', () => {
-    const { blocks, warnings } = sanitizeAgentToolsInBlocks({
+  it('retains ID-only custom tool selections and removes noncanonical runtime IDs', () => {
+    const { blocks, warnings } = sanitizeAgentBlocks({
       agent_1: {
         type: 'agent',
         name: 'Agent',
@@ -92,12 +95,10 @@ describe('sanitizeAgentToolsInBlocks', () => {
     })
 
     expect(warnings).toEqual(['Block Agent: removed 2 invalid tool(s)'])
-    expect(blocks.agent_1.subBlocks.tools.value).toEqual([
-      { ...tool('custom_tool-1'), usageControl: 'auto' },
-    ])
+    expect(blocks.agent_1.subBlocks.tools.value).toEqual([tool('custom_tool-1')])
   })
 
-  it('keeps unexpected validation details out of structured client errors', async () => {
+  it('keeps unexpected validation details out of structured client errors', () => {
     const cause = new Error('database password=raw-secret')
     validationMocks.getBlock.mockImplementation(() => {
       throw cause
@@ -118,14 +119,9 @@ describe('sanitizeAgentToolsInBlocks', () => {
       'edit_workflow',
       new Error(`Invalid edited workflow: ${result.errors.join('; ')}`)
     )
-    const clientError = await buildCopilotServerToolError(
-      Response.json(serverError.body, { status: serverError.status })
-    )
-
     expect(serverError.status).toBe(422)
-    expect(clientError.message).toContain('Workflow validation could not be completed')
+    expect(serverError.body.error).toContain('Workflow validation could not be completed')
     expect(JSON.stringify(serverError)).not.toContain('raw-secret')
-    expect(clientError.message).not.toContain('raw-secret')
   })
 })
 
@@ -231,28 +227,43 @@ describe('canonical sub-block validation', () => {
   })
 
   it.each([
-    ['gpt-4.1', 1.5, true],
-    ['claude-haiku-4-5', 1.5, false],
-  ])('uses the active temperature bounds for %s', (model, temperature, valid) => {
-    validationMocks.getBlock.mockReturnValue(AgentBlock)
-    expect(validateWorkflowState(workflowWithValues('agent', { model, temperature })).valid).toBe(
-      valid
-    )
-  })
-
-  it.each([
-    ['gpt-4.1', 1, false],
-    ['gpt-4.1', 15, false],
-    ['gpt-4.1', 16, true],
-    ['gpt-4.1', '', true],
-    ['claude-haiku-4-5', 1, true],
-    ['openrouter/custom/manual', 1, true],
-  ])('uses the active output token minimum for %s: %s', (model, maxTokens, valid) => {
-    validationMocks.getBlock.mockReturnValue(AgentBlock)
-    expect(validateWorkflowState(workflowWithValues('agent', { model, maxTokens })).valid).toBe(
-      valid
-    )
-  })
+    [false, false, 'run'],
+    [false, true, 'run'],
+    [true, false, 'run'],
+    [true, true, 'run'],
+    [true, { field: 'operation', value: 'run' }, 'run'],
+    [true, { field: 'operation', value: 'run' }, 'skip'],
+  ] as const)(
+    'validates numeric values with clearable=%s, required=%s, operation=%s',
+    (clearable, required, operation) => {
+      validationMocks.getBlock.mockReturnValue({
+        subBlocks: [
+          {
+            id: 'attempts',
+            type: 'slider',
+            integer: true,
+            min: 1,
+            max: 3,
+            clearable,
+            required,
+          },
+          { id: 'operation', type: 'short-input' },
+        ],
+        inputs: { attempts: { type: 'number' } },
+      })
+      for (const attempts of [0, 4, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 'invalid', null]) {
+        const optional = required === false || operation === 'skip'
+        expect(
+          validateWorkflowState(workflowWithValues('sample', { attempts, operation })).valid
+        ).toBe(clearable && optional)
+      }
+      for (const attempts of [1, 3, '2']) {
+        expect(
+          validateWorkflowState(workflowWithValues('sample', { attempts, operation })).valid
+        ).toBe(true)
+      }
+    }
+  )
 
   it.each([
     ['advancedMode', 'basic', 'advanced'],

@@ -7,14 +7,16 @@ import {
   workflowSubflows,
 } from '@tradinggoose/db'
 import type { Edge } from '@xyflow/react'
-import type { InferSelectModel } from 'drizzle-orm'
 import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import * as Y from 'yjs'
 import { reconcilePublishedChatsForDeploymentTx } from '@/lib/chat/published-deployment'
 import { createLogger } from '@/lib/logs/console/logger'
-import { sanitizeAgentToolsInBlocks } from '@/lib/workflows/validation'
 import { inferWorkflowDirectionFromState } from '@/lib/workflows/workflow-direction'
+import {
+  beginRealtimeMutationTransaction,
+  type RealtimeMutation,
+} from '@/lib/yjs/server/mutation-idempotency'
 import { refreshEntityListSession } from '@/lib/yjs/server/snapshot-bridge'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { extractPersistedStateFromDoc, setWorkflowState } from '@/lib/yjs/workflow-session'
@@ -157,8 +159,6 @@ export async function requireWorkflowRealtimeState(
     workspaceId: null,
     entityKind: 'workflow',
     entityId: workflowId,
-    draftSessionId: null,
-    reviewSessionId: null,
     yjsSessionId: workflowId,
   }).catch((error) => {
     throw new WorkflowRealtimeRequiredError(error)
@@ -404,9 +404,6 @@ export async function ensureUniqueEdgeIds(
   }
 }
 
-// Database types
-export type WorkflowDeploymentVersion = InferSelectModel<typeof workflowDeploymentVersion>
-
 // API response types (dates are serialized as strings)
 export interface WorkflowDeploymentVersionResponse {
   id: string
@@ -646,7 +643,8 @@ export async function loadWorkflowFromNormalizedTables(
     blocksMap[block.id] = assembled
   })
 
-  const { blocks: sanitizedBlocks } = sanitizeAgentToolsInBlocks(blocksMap)
+  const { sanitizeAgentBlocks } = await import('@/lib/workflows/validation')
+  const { blocks: sanitizedBlocks } = sanitizeAgentBlocks(blocksMap)
 
   const edgesArray: Edge[] = edges.map((edge) => ({
     id: edge.id,
@@ -713,13 +711,15 @@ export async function loadWorkflowFromNormalizedTables(
  */
 export async function saveWorkflowToNormalizedTables(
   workflowId: string,
-  state: PersistableWorkflowState
+  state: PersistableWorkflowState,
+  mutation?: RealtimeMutation
 ): Promise<{ success: boolean; error?: string; normalizedState?: WorkflowState }> {
   try {
     const { variables, ...graphState } = state
     const stateWithUniqueBlockIds = await ensureUniqueBlockIds(workflowId, graphState)
     const stateWithUniqueEdgeIds = await ensureUniqueEdgeIds(workflowId, stateWithUniqueBlockIds)
-    const { blocks } = sanitizeAgentToolsInBlocks(stateWithUniqueEdgeIds.blocks || {})
+    const { sanitizeAgentBlocks } = await import('@/lib/workflows/validation')
+    const { blocks } = sanitizeAgentBlocks(stateWithUniqueEdgeIds.blocks || {})
     const normalizedState = { ...stateWithUniqueEdgeIds, blocks }
     const savedAt = new Date(state.lastSaved ?? Date.now())
 
@@ -825,6 +825,13 @@ export async function saveWorkflowToNormalizedTables(
 
     // Start a transaction
     await db.transaction(async (tx) => {
+      const complete = mutation
+        ? await beginRealtimeMutationTransaction(
+            tx,
+            { ...mutation, serializeResult: () => JSON.stringify({ success: true }) },
+            30_000
+          )
+        : undefined
       // Lock the workflow row to prevent concurrent saves from colliding on primary keys
       await tx.execute(
         sql`select id from "workflow" where "workflow"."id" = ${workflowId} for update`
@@ -882,10 +889,12 @@ export async function saveWorkflowToNormalizedTables(
           ...(variables !== undefined ? { variables } : {}),
         })
         .where(eq(workflow.id, workflowId))
+      if (complete) await complete(undefined)
     })
 
     return { success: true, normalizedState }
   } catch (error) {
+    if (mutation) throw error
     const causeMessage =
       error && typeof error === 'object' && 'cause' in error && error.cause instanceof Error
         ? error.cause.message
@@ -902,7 +911,11 @@ export async function saveWorkflowToNormalizedTables(
   }
 }
 
-export async function saveWorkflowYjsDocToDb(workflowId: string, doc: Y.Doc): Promise<void> {
+export async function saveWorkflowYjsDocToDb(
+  workflowId: string,
+  doc: Y.Doc,
+  mutation?: RealtimeMutation
+): Promise<void> {
   const state = extractPersistedStateFromDoc(doc)
   const syncedAt = new Date()
   const workflowState: PersistableWorkflowState = {
@@ -915,7 +928,7 @@ export async function saveWorkflowYjsDocToDb(workflowId: string, doc: Y.Doc): Pr
     lastSaved: syncedAt.toISOString(),
   }
 
-  const saveResult = await saveWorkflowToNormalizedTables(workflowId, workflowState)
+  const saveResult = await saveWorkflowToNormalizedTables(workflowId, workflowState, mutation)
 
   if (!saveResult.success) {
     throw new Error(saveResult.error || 'Failed to materialize workflow Yjs state')

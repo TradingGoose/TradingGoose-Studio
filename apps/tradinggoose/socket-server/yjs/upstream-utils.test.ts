@@ -815,6 +815,68 @@ describe('document mutation queue', () => {
 })
 
 describe('orderly document discard', () => {
+  it.each(['staged preflush', 'target discard'] as const)(
+    'waits for every started sibling before rejecting a %s failure',
+    async (operation) => {
+      vi.useFakeTimers()
+      const fail = deferred()
+      const entered = deferred()
+      const finish = deferred()
+      const failure = new Error('First document persistence failed')
+      const persisted = vi.fn(async (docId: string) => {
+        if (docId === 'parallel-failed') {
+          await fail.promise
+          throw failure
+        }
+        entered.resolve()
+        await finish.promise
+      })
+      const documents = await Promise.all(
+        ['parallel-failed', 'parallel-held'].map(async (docId) => {
+          const socket = new TestSocket()
+          const doc = await setupWatchlistSocket(socket, docId, persisted, 60_000)
+          socket.emit('message', createSyncUpdateMessage(createFieldsUpdate(doc, 'accepted', true)))
+          return doc
+        })
+      )
+      await vi.waitFor(() => {
+        for (const doc of documents) expect(doc.getMap('fields').get('accepted')).toBe(true)
+      })
+      const commit = vi.fn()
+      const returned = vi.fn()
+      const running = (
+        operation === 'staged preflush'
+          ? persistStagedDocuments(
+              documents.map((doc) => ({ doc })),
+              commit
+            )
+          : drainYjsSessionTargets({ workspaceIds: ['workspace-1'] })
+      ).catch(returned)
+      try {
+        await entered.promise
+        fail.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(persisted).toHaveBeenCalledTimes(2)
+        expect(returned).not.toHaveBeenCalled()
+        expect(commit).not.toHaveBeenCalled()
+        expect(peekDocument('parallel-held')).toBe(documents[1])
+        finish.resolve()
+        await running
+        expect(returned).toHaveBeenCalledExactlyOnceWith(failure)
+        expect(commit).not.toHaveBeenCalled()
+        if (operation === 'target discard') {
+          expect(peekDocument('parallel-held')).toBeNull()
+          expect(peekDocument('parallel-failed')).toBe(documents[0])
+        }
+      } finally {
+        fail.resolve()
+        finish.resolve()
+        await Promise.all([running, flushDocumentPersistence(documents[1]!)])
+        persisted.mockResolvedValue(undefined)
+      }
+    }
+  )
+
   it('flushes accepted updates before an idempotent target drain completes', async () => {
     const socket = new TestSocket()
     const persistedValue = vi.fn()

@@ -80,12 +80,12 @@ describe('PreviewNode', () => {
               icon: (props: any) => createElement('svg', props),
               subBlocks: [
                 { id: 'model', title: 'Model', type: 'combobox' },
-                { id: 'reasoningEffort', title: 'Effort', type: 'dropdown', additional: true },
+                { id: 'memories', title: 'Memories', type: 'short-input', additional: true },
                 { id: 'skills', title: 'Unused skills', type: 'skill-input', additional: true },
                 {
-                  id: 'thinkingLevel',
-                  title: 'Unsupported thinking',
-                  type: 'dropdown',
+                  id: 'responseFormat',
+                  title: 'Hidden response format',
+                  type: 'short-input',
                   additional: true,
                   condition: { field: 'model', value: 'thinking-model' },
                 },
@@ -94,19 +94,19 @@ describe('PreviewNode', () => {
             blockState: { advancedMode },
             subBlockValues: {
               model: { value: 'reasoning-model' },
-              reasoningEffort: { value: 'high' },
+              memories: { value: 'Conversation history' },
               skills: { value: [] },
-              thinkingLevel: { value: 'high' },
+              responseFormat: { value: '{}' },
             },
           },
         })
       )
 
       expect(markup).toContain('reasoning-model')
-      expect(markup).toContain('Effort')
-      expect(markup).toContain('high')
+      expect(markup).toContain('Memories')
+      expect(markup).toContain('Conversation history')
       expect(markup).not.toContain('Unused skills')
-      expect(markup).not.toContain('Unsupported thinking')
+      expect(markup).not.toContain('Hidden response format')
     }
   )
 

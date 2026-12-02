@@ -85,6 +85,7 @@ export const makeApiRequestServerTool: BaseServerTool<MakeApiRequestParams, any>
     const looksLikeHtml =
       /<html[\s\S]*<\/html>/i.test(normalized) || /<body[\s\S]*<\/body>/i.test(normalized)
     if (looksLikeHtml) normalized = stripHtml(normalized)
+    throwIfServerToolAborted(context)
     const totalChars = normalized.length
     if (totalChars > CAP) {
       const preview = normalized.slice(0, CAP)

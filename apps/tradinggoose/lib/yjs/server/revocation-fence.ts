@@ -15,10 +15,7 @@ export type NormalizedYjsRevocationTarget = {
   workspaceIds: string[]
 }
 
-export type YjsRevocationTransaction = Pick<
-  typeof db,
-  'delete' | 'execute' | 'insert' | 'select' | 'update'
->
+export type YjsRevocationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type YjsRevocationLockStore = Pick<typeof db, 'execute'>
 
 export class YjsSessionAdmissionError extends Error {
@@ -87,20 +84,35 @@ export async function runYjsRevocationTransaction<T>(
     return mutate(store)
   }
   if (options?.tx) return revoke(options.tx)
-  return db.transaction(async (store) => {
-    const timeout = String(
-      options?.deadlineAt
-        ? getRealtimeMutationTransactionTimeout(options.deadlineAt, YJS_REVOCATION_COMMIT_FENCE_MS)
-        : YJS_REVOCATION_COMMIT_FENCE_MS
-    )
-    await store.execute(sql`
-      select
-        set_config('statement_timeout', ${timeout}, true),
-        set_config('idle_in_transaction_session_timeout', ${timeout}, true),
-        set_config('transaction_timeout', ${timeout}, true)
-    `)
-    return revoke(store)
-  })
+  let operation: Promise<T> | undefined
+  let closed = false
+  try {
+    return await db.transaction((store) => {
+      if (closed) throw new Error('Yjs revocation connection closed before operation')
+      operation = (async () => {
+        const timeout = String(
+          options?.deadlineAt
+            ? getRealtimeMutationTransactionTimeout(
+                options.deadlineAt,
+                YJS_REVOCATION_COMMIT_FENCE_MS
+              )
+            : YJS_REVOCATION_COMMIT_FENCE_MS
+        )
+        await store.execute(sql`
+          select
+            set_config('statement_timeout', ${timeout}, true),
+            set_config('idle_in_transaction_session_timeout', ${timeout}, true),
+            set_config('transaction_timeout', ${timeout}, true)
+        `)
+        return revoke(store)
+      })()
+      return operation
+    })
+  } finally {
+    closed = true
+    // Losing the transaction connection does not drain its asynchronous callback.
+    await operation?.catch(() => undefined)
+  }
 }
 
 export function withYjsAdmissionTransaction<T>(

@@ -1,11 +1,14 @@
+import { pick } from 'lodash'
 import {
   getCustomToolEntityIdFromRuntimeId,
   isCustomToolRuntimeId,
 } from '@/lib/custom-tools/schema'
 import { createLogger } from '@/lib/logs/console/logger'
+import { getAllowedSubBlockIds } from '@/lib/workflows/block-config-canonicalization'
 import { extractEnvironmentReferences, extractReferencePrefixes } from '@/lib/workflows/references'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { buildConfiguredSubBlockParams, isSubBlockInMode } from '@/lib/workflows/subblock-values'
+import { AgentBlock } from '@/blocks/blocks/agent'
 import { getBlock } from '@/blocks/registry'
 import type { BlockConfig } from '@/blocks/types'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
@@ -19,24 +22,13 @@ function isValidAgentCustomTool(tool: any): boolean {
     if (!tool || typeof tool !== 'object') return false
     if (tool.type !== 'custom-tool') return false
     getCustomToolEntityIdFromRuntimeId(tool.toolId)
-
-    const schema = tool.schema
-    if (!schema || typeof schema !== 'object') return false
-    const fn = schema.function
-    if (!fn || typeof fn !== 'object') return false
-
-    const params = fn.parameters
-    if (!params || typeof params !== 'object') return false
-    if (params.type !== 'object') return false
-    if (!params.properties || typeof params.properties !== 'object') return false
-
     return true
   } catch (_err) {
     return false
   }
 }
 
-export function sanitizeAgentToolsInBlocks(blocks: Record<string, any>): {
+export function sanitizeAgentBlocks(blocks: Record<string, any>): {
   blocks: Record<string, any>
   warnings: string[]
 } {
@@ -48,7 +40,8 @@ export function sanitizeAgentToolsInBlocks(blocks: Record<string, any>): {
   for (const [blockId, block] of Object.entries(sanitizedBlocks)) {
     try {
       if (!block || block.type !== 'agent') continue
-      const subBlocks = block.subBlocks || {}
+      const subBlocks = pick(block.subBlocks, [...getAllowedSubBlockIds(AgentBlock.subBlocks)])
+      sanitizedBlocks[blockId] = { ...block, subBlocks }
       const toolsSubBlock = subBlocks.tools
       if (!toolsSubBlock) continue
 
@@ -63,32 +56,19 @@ export function sanitizeAgentToolsInBlocks(blocks: Record<string, any>): {
       }
 
       const originalLength = value.length
-      const cleaned = value
-        .filter((tool: any) => {
-          // Allow non-custom tools to pass through as-is
-          if (!tool || typeof tool !== 'object') return false
-          if (tool.type !== 'custom-tool') return true
-          const ok = isValidAgentCustomTool(tool)
-          if (!ok) {
-            logger.warn('Removing invalid custom tool from workflow', {
-              blockId,
-              blockName: block.name,
-            })
-          }
-          return ok
-        })
-        .map((tool: any) => {
-          if (tool.type === 'custom-tool') {
-            // Ensure required defaults to avoid client crashes
-            if (!tool.code || typeof tool.code !== 'string') {
-              tool.code = ''
-            }
-            if (!tool.usageControl) {
-              tool.usageControl = 'auto'
-            }
-          }
-          return tool
-        })
+      const cleaned = value.filter((tool: any) => {
+        // Allow non-custom tools to pass through as-is
+        if (!tool || typeof tool !== 'object') return false
+        if (tool.type !== 'custom-tool') return true
+        const ok = isValidAgentCustomTool(tool)
+        if (!ok) {
+          logger.warn('Removing invalid custom tool from workflow', {
+            blockId,
+            blockName: block.name,
+          })
+        }
+        return ok
+      })
 
       if (cleaned.length !== originalLength) {
         toolSanitizationWarnings.push(
@@ -97,8 +77,6 @@ export function sanitizeAgentToolsInBlocks(blocks: Record<string, any>): {
       }
 
       toolsSubBlock.value = cleaned
-      // Reassign in case caller uses object identity
-      sanitizedBlocks[blockId] = { ...block, subBlocks: { ...subBlocks, tools: toolsSubBlock } }
     } catch (cause) {
       logger.error('Workflow agent tool sanitation failed', { blockId }, cause)
       toolSanitizationWarnings.push(`Block ${blockId}: tools sanitation could not be completed.`)
@@ -115,6 +93,7 @@ export interface WorkflowValidationResult {
   sanitizedState?: WorkflowState
 }
 
+/** Validates active literal inputs while preserving references and optional clearable defaults. */
 function validateSubBlockValues(block: BlockState, blockConfig: BlockConfig): string[] {
   const errors: string[] = []
   const isAdvancedMode = block.advancedMode ?? false
@@ -161,6 +140,7 @@ function validateSubBlockValues(block: BlockState, blockConfig: BlockConfig): st
           : value
     let issue: string | undefined
     if (inputType === 'number' && (config.inputType === 'number' || config.type === 'slider')) {
+      if (config.clearable && !requiredNumeric) continue
       if (
         typeof literalValue !== 'number' ||
         !Number.isFinite(literalValue) ||
@@ -265,16 +245,11 @@ export function validateWorkflowState(
         }
       }
 
-      // Special validation for agent blocks
-      if (block.type === 'agent' && block.subBlocks?.tools?.value) {
-        const toolsSanitization = sanitizeAgentToolsInBlocks({ [blockId]: block })
-        workflowWarnings.push(...toolsSanitization.warnings)
-        if (toolsSanitization.warnings.length > 0) {
-          sanitizedBlocks[blockId] = toolsSanitization.blocks[blockId]
-          hasChanges = true
-        } else {
-          sanitizedBlocks[blockId] = block
-        }
+      if (block.type === 'agent') {
+        const agent = sanitizeAgentBlocks({ [blockId]: block })
+        workflowWarnings.push(...agent.warnings)
+        sanitizedBlocks[blockId] = agent.blocks[blockId]
+        hasChanges = true
       } else {
         sanitizedBlocks[blockId] = block
       }
@@ -341,7 +316,7 @@ export function validateToolReference(
 
   // Check if it's a custom tool or MCP tool
   const isCustomTool = isCustomToolRuntimeId(toolId)
-  const isMcpTool = toolId.startsWith('mcp-')
+  const isMcpTool = toolId === 'mcp'
 
   if (!isCustomTool && !isMcpTool) {
     // For built-in tools, verify they exist

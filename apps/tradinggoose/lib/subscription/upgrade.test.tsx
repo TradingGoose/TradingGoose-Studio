@@ -43,7 +43,7 @@ const reactActEnvironment = globalThis as typeof globalThis & {
 }
 const previousActEnvironment = reactActEnvironment.IS_REACT_ACT_ENVIRONMENT
 const organizationTarget: BillingUpgradeTarget = {
-  billingTierId: 'team-new',
+  id: 'team-new',
   displayName: 'New Team',
   ownerType: 'organization',
   usageScope: 'pooled',
@@ -104,9 +104,14 @@ describe('useSubscriptionUpgrade', () => {
       error: { message: 'Plan change denied' },
     })
 
-    await expect(handleUpgrade?.(organizationTarget, { organizationId: 'org-1' })).rejects.toThrow(
-      'Failed to upgrade New Team: Plan change denied'
-    )
+    await expect(
+      handleUpgrade?.(organizationTarget, { organizationId: 'org-1', seats: 7 })
+    ).rejects.toThrow('Failed to upgrade New Team: Plan change denied')
+    expect(mockUpgrade.mock.calls[0]?.[0]).toMatchObject({
+      plan: 'team-new',
+      referenceId: 'org-1',
+      seats: 7,
+    })
     expect(mockUpgrade.mock.calls[0]?.[0]).not.toHaveProperty('customerType')
     expect(mockInvalidateQueries).not.toHaveBeenCalled()
   })

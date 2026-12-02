@@ -6,7 +6,13 @@ import { act, createElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { evaluateSubBlockCondition } from '@/lib/workflows/sub-block-conditions'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import type { SubBlockConfig } from '@/blocks/types'
 import { getPublicCopy } from '@/i18n/public-copy'
+import { useModelRegistry } from '@/stores/model-registry'
+
+const originalRegistry = useModelRegistry.getState()
 
 let mockSelectedBlock: any = {
   id: 'agent-1',
@@ -41,11 +47,6 @@ let mockBlockConfig: any = {
       title: 'Model',
       type: 'combobox',
       placeholder: 'Type or select a model...',
-    },
-    {
-      id: 'temperature',
-      title: 'Temperature',
-      type: 'slider',
     },
     {
       id: 'tools',
@@ -137,8 +138,10 @@ vi.mock('@/hooks/workflow/use-workflow-editor-actions', () => ({
 vi.mock('@/widgets/widgets/editor_workflow/components/workflow-render/sub-block-edit-rows', () => ({
   SubBlockEditRows: ({
     rows,
+    stateToUse,
   }: {
-    rows: Array<Array<{ id: string; title?: string; placeholder?: string }>>
+    rows: SubBlockConfig[][]
+    stateToUse: Record<string, { value?: unknown }>
   }) =>
     createElement(
       'div',
@@ -151,6 +154,10 @@ vi.mock('@/widgets/widgets/editor_workflow/components/workflow-render/sub-block-
             'data-testid': 'row',
             'data-title': subBlock.title,
             'data-placeholder': subBlock.placeholder ?? '',
+            'data-required': Boolean(
+              subBlock.required &&
+                evaluateSubBlockCondition(subBlock.required, (field) => stateToUse[field]?.value)
+            ),
           },
           `${subBlock.title ?? ''}|${subBlock.placeholder ?? ''}`
         )
@@ -180,6 +187,7 @@ describe('NodeEditorPanel', () => {
     mockCollaborativeToggleBlockAdvancedMode.mockReset()
     mockCollaborativeUpdateBlockName.mockImplementation(() => true)
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    useModelRegistry.setState(originalRegistry)
     mockSelectedBlock = {
       id: 'agent-1',
       type: 'agent',
@@ -213,11 +221,6 @@ describe('NodeEditorPanel', () => {
           placeholder: 'Type or select a model...',
         },
         {
-          id: 'temperature',
-          title: 'Temperature',
-          type: 'slider',
-        },
-        {
           id: 'tools',
           title: 'Tools',
           type: 'tool-input',
@@ -243,6 +246,33 @@ describe('NodeEditorPanel', () => {
     }
   })
 
+  it('refreshes required credentials when managed connections load or are removed', () => {
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    mockBlockConfig.subBlocks = [AgentBlock.subBlocks.find(({ id }) => id === 'apiKey')!]
+    mockSelectedBlock.subBlocks = { model: { value: 'example/model' } }
+    useModelRegistry.setState({ providers: [], managedProviders: [] })
+    container = document.createElement('div')
+    root = createRoot(container)
+    act(() => root?.render(createElement(NodeEditorPanel, { selectedNodeId: 'agent-1' })))
+    expect(container.querySelector('[data-testid="row"]')?.getAttribute('data-required')).toBe(
+      'true'
+    )
+    for (const [managedProviders, required] of [
+      [['example'], false],
+      [[], true],
+    ] as const) {
+      act(() =>
+        useModelRegistry.setState({
+          managedProviders: [...managedProviders],
+          providers: [{ id: 'example', name: 'Example', models: [{ id: 'example/model' }] }],
+        })
+      )
+      expect(container.querySelector('[data-testid="row"]')?.getAttribute('data-required')).toBe(
+        String(required)
+      )
+    }
+  })
+
   it('renders the raw block title and localized sub-block copy through the shared row builder', () => {
     mockSelectedBlock = {
       id: 'agent-1',
@@ -263,14 +293,12 @@ describe('NodeEditorPanel', () => {
     expect(markup).toContain('Prompt del sistema')
     expect(markup).toContain('Prompt del usuario')
     expect(markup).toContain('Modelo')
-    expect(markup).toContain('Temperatura')
     expect(markup).toContain('Herramientas')
     expect(markup).toContain('Habilidades')
     expect(markup).toContain('Clave API')
     expect(markup).toContain('Formato de respuesta')
     expect(markup).not.toContain('System Prompt')
     expect(markup).not.toContain('User Prompt')
-    expect(markup).not.toContain('Temperature')
     expect(markup).not.toContain('API Key')
     expect(markup).not.toContain('Response Format')
   })
@@ -375,7 +403,7 @@ describe('NodeEditorPanel', () => {
       mockSelectedBlock.advancedMode = advancedMode
       mockBlockConfig.subBlocks = [
         { id: 'model', title: 'Model', type: 'combobox' },
-        { id: 'thinkingLevel', title: 'Thinking Level', type: 'dropdown', additional: true },
+        { id: 'memories', title: 'Memories', type: 'short-input', additional: true },
       ]
       reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
       container = document.createElement('div')
@@ -405,10 +433,10 @@ describe('NodeEditorPanel', () => {
     'shows configured additional fields when protected=%s',
     (protectedBlock) => {
       mockBlockProtection = protectedBlock
-      mockSelectedBlock.subBlocks = { thinkingLevel: { value: 'high' } }
+      mockSelectedBlock.subBlocks = { memories: { value: '<memory.memories>' } }
       mockBlockConfig.subBlocks = [
         { id: 'model', title: 'Model', type: 'combobox' },
-        { id: 'thinkingLevel', title: 'Thinking Level', type: 'dropdown', additional: true },
+        { id: 'memories', title: 'Memories', type: 'short-input', additional: true },
       ]
 
       const markup = renderToStaticMarkup(

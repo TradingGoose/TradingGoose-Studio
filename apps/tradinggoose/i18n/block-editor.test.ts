@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
+import { AgentBlock } from '@/blocks/blocks/agent'
 import { GitHubBlock } from '@/blocks/blocks/github'
 import { GmailBlock } from '@/blocks/blocks/gmail'
 import { GoogleDriveBlock } from '@/blocks/blocks/google_drive'
@@ -14,7 +17,9 @@ import { InputTriggerBlock } from '@/triggers/blocks/input_trigger'
 import { PortfolioStateTriggerBlock } from '@/triggers/blocks/portfolio_state_trigger'
 import { apiTrigger } from '@/triggers/core/api'
 import { genericWebhookTrigger } from '@/triggers/generic/webhook'
+import { hubspotContactCreatedTrigger } from '@/triggers/hubspot/contact_created'
 import { scheduleTrigger } from '@/triggers/schedule/trigger'
+import { Text } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/text/text'
 import {
   getLocalizedBlockMetadata,
   getLocalizedDefaultBlockName,
@@ -512,14 +517,13 @@ describe('block-editor i18n helpers', () => {
       type: 'agent',
       name: 'Agent',
       description: 'Build an agent',
-      longDescription:
-        'The Agent block is a core workflow block that is a wrapper around an LLM. It takes in system/user prompts and calls an LLM provider. It can also make tool calls by directly containing tools inside of its tool input. It can additionally return structured output.',
+      longDescription: AgentBlock.longDescription,
     })
 
     expect(agentMetadata.name).toBe('Agente')
     expect(agentMetadata.description).toBe('Crear un agente')
-    expect(agentMetadata.longDescription).toContain('envoltorio para un LLM')
-    expect(agentMetadata.longDescription).toContain('salida estructurada')
+    expect(agentMetadata.longDescription).toBe(AgentBlock.longDescription)
+    expect(agentMetadata.longDescription).toContain('execution history')
 
     const stagehandMetadata = getLocalizedBlockMetadata('es', {
       type: 'stagehand',
@@ -812,6 +816,42 @@ describe('block-editor i18n helpers', () => {
       getTriggerSubBlockCopy('en', 'github_webhook', 'triggerInstructions')?.steps?.length
     ).toBeGreaterThan(0)
   })
+
+  it.each(['https://www.tradinggoose.ai', 'https://studio.example.test:8443'])(
+    'renders the HubSpot redirect URL for %s in the default and translated setup instructions',
+    (origin) => {
+      vi.stubEnv('NEXT_PUBLIC_APP_URL', origin)
+      try {
+        const config = hubspotContactCreatedTrigger.subBlocks.find(
+          (item) => item.id === 'triggerInstructions'
+        )!
+        const instructions = [
+          config,
+          ...(['en', 'es', 'zh'] as const).map((locale) =>
+            localizeWorkflowSubBlockConfig(
+              locale,
+              config,
+              'hubspot',
+              hubspotContactCreatedTrigger.id
+            )
+          ),
+        ]
+        for (const { defaultValue } of instructions) {
+          const html = renderToStaticMarkup(
+            createElement(Text, {
+              blockId: 'hubspot',
+              subBlockId: config.id,
+              content: String(defaultValue),
+            })
+          )
+          expect(html).toContain(`<code>${origin}/api/auth/callback/hubspot</code>`)
+          expect(html).not.toContain('{NEXT_PUBLIC_APP_URL}')
+        }
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  )
 
   it('localizes monitor trigger instructions through centralized trigger override entries', () => {
     const inlineInstruction = 'inline instructions'

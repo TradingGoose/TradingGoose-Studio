@@ -1,3 +1,4 @@
+import '@/lib/mastra/__test-utils__/managed-services'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToolResultSchemas } from '@/lib/copilot/registry'
 import { editWorkflowServerTool } from '@/lib/copilot/tools/server/workflow/edit-workflow'
@@ -116,6 +117,21 @@ describe('editWorkflowServerTool', () => {
       'wf-1',
       { userId: 'user-1', accessLevel: 'limited' },
       'write'
+    )
+    await editWorkflowServerTool.execute(
+      { entityId: 'wf-1', entityDocument: result.entityDocument },
+      {
+        userId: 'user-1',
+        accessLevel: 'full',
+        acceptedReviewBaseStateHash: result.reviewBaseStateHash,
+      }
+    )
+    expect(mockApplyWorkflowState).toHaveBeenCalledExactlyOnceWith(
+      'wf-1',
+      'user-1',
+      expect.anything(),
+      {},
+      result.reviewBaseStateHash
     )
   })
 

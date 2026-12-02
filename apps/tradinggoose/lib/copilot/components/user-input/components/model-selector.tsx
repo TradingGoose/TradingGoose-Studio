@@ -1,7 +1,10 @@
 'use client'
 
-import { Check } from 'lucide-react'
+import { useEffect } from 'react'
+import { Brain, Check } from 'lucide-react'
+import { useTranslations } from 'next-intl'
 import { useShallow } from 'zustand/react/shallow'
+import { ProviderIcon } from '@/components/icons/provider-icon'
 import {
   Button,
   DropdownMenu,
@@ -9,73 +12,148 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui'
-import { COPILOT_RUNTIME_MODELS } from '@/lib/copilot/runtime-models'
 import { cn } from '@/lib/utils'
-import { getProviderIcon } from '@/providers/ai/models'
+import { useCopilotModels } from '@/hooks/queries/copilot-models'
+import { useCopilotMessages } from '@/i18n/workspace-widget-hooks'
 import { useCopilotStore } from '@/stores/copilot/store'
+import { isCopilotBusy } from '@/stores/copilot/store-state'
+import { SELECTOR_TRIGGER_CLASS } from '../constants'
 
-interface ModelSelectorProps {
-  isNearTop: boolean
-  panelWidth: number
-}
-
-function ModelLabel({ model, className }: { model: string; className?: string }) {
-  const modelName = model.split('/').pop() ?? model
-  const ProviderIcon = getProviderIcon(modelName)
-
+function SelectorLabel({ label }: { label: string }) {
   return (
-    <span className={cn('flex min-w-0 items-center gap-1.5', className)}>
-      {ProviderIcon && (
-        <span className='shrink-0 text-muted-foreground' aria-hidden='true'>
-          <ProviderIcon className='h-3 w-3' />
-        </span>
-      )}
-      <span className='truncate'>{modelName}</span>
+    <span className='flex min-w-0 items-center gap-1.5 text-left'>
+      <ProviderIcon provider={label.split('/')[0]} className='h-3 w-3' />
+      <span className='min-w-0 whitespace-normal [overflow-wrap:anywhere]'>{label}</span>
     </span>
   )
 }
 
-export function ModelSelector({ isNearTop, panelWidth }: ModelSelectorProps) {
-  const { selectedModel, setSelectedModel } = useCopilotStore(
+export function ModelSelector({ isNearTop }: { isNearTop: boolean }) {
+  const { models: copy, reasoning: reasoningCopy } = useCopilotMessages()
+  const retry = useTranslations('workspace.widgets.stateMessage')('retry')
+  const catalog = useCopilotModels()
+  const { selectedModel, setSelectedModel, reasoning, setReasoning, busy } = useCopilotStore(
     useShallow((state) => ({
       selectedModel: state.selectedModel,
       setSelectedModel: state.setSelectedModel,
+      reasoning: state.reasoning,
+      setReasoning: state.setReasoning,
+      busy: isCopilotBusy(state),
     }))
   )
 
+  const selected = catalog.data?.models.find(({ id }) => id === selectedModel)
+  const option = selected?.reasoningOptions?.[0]
+  const savedLevel = reasoning?.value
+  const selectedLevel =
+    savedLevel && (busy || option?.values.includes(savedLevel)) ? savedLevel : option?.defaultValue
+  useEffect(() => {
+    if (!catalog.data || catalog.isError || busy) return
+    const firstModel = catalog.data.models[0]?.id ?? null
+    if (!selected && selectedModel !== firstModel) setSelectedModel(firstModel)
+    else if (selected && savedLevel !== selectedLevel)
+      setReasoning(selectedLevel && { type: 'effort', value: selectedLevel })
+  }, [
+    busy,
+    catalog.data,
+    catalog.isError,
+    savedLevel,
+    selected,
+    selectedLevel,
+    selectedModel,
+    setReasoning,
+    setSelectedModel,
+  ])
+
+  const unavailable = catalog.isPending
+    ? copy.loading
+    : selectedModel || catalog.isError
+      ? copy.loadError
+      : copy.unconfigured
+
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        render={
-          <Button
-            variant='outline'
-            size='sm'
-            className='flex h-6 items-center gap-1.5 rounded-sm border bg-background px-2 py-1 font-medium text-xs hover:bg-muted/30 focus-visible:ring-0 focus-visible:ring-offset-0'
-          />
-        }
-      >
-        <ModelLabel
-          model={selectedModel}
-          className={cn(panelWidth < 360 && 'max-w-[72px] truncate')}
-        />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align='start' side={isNearTop ? 'bottom' : 'top'} className='p-0'>
-        <div className='w-[160px] p-1'>
-          {COPILOT_RUNTIME_MODELS.map((model) => (
-            <DropdownMenuItem
-              key={model}
-              onClick={() => void setSelectedModel(model)}
-              className={cn(
-                'flex items-center justify-between rounded-sm px-2 py-1.5 text-xs leading-4',
-                selectedModel === model && 'bg-muted/40'
-              )}
-            >
-              <ModelLabel model={model} />
-              {selectedModel === model && <Check className='h-3 w-3 text-muted-foreground' />}
-            </DropdownMenuItem>
-          ))}
-        </div>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <>
+      <DropdownMenu onOpenChange={(open) => open && void catalog.refetch()}>
+        <DropdownMenuTrigger
+          disabled={busy || (!catalog.isError && !catalog.data?.models.length)}
+          render={
+            <Button
+              variant='outline'
+              size='sm'
+              aria-label={selected?.label ?? unavailable}
+              title={selected?.label ?? unavailable}
+              className={SELECTOR_TRIGGER_CLASS}
+            />
+          }
+        >
+          {selected ? <SelectorLabel label={selected.label} /> : unavailable}
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align='start' side={isNearTop ? 'bottom' : 'top'} className='p-0'>
+          <div className='max-h-64 min-w-[160px] max-w-[min(360px,90vw)] overflow-y-auto p-1'>
+            {catalog.isError && (
+              <>
+                <p role='alert' className='px-2 py-1 text-destructive text-xs'>
+                  {copy.loadError} {catalog.error?.message}
+                </p>
+                <DropdownMenuItem
+                  closeOnClick={false}
+                  disabled={catalog.isFetching}
+                  onClick={() => void catalog.refetch()}
+                >
+                  {retry}
+                </DropdownMenuItem>
+              </>
+            )}
+            {catalog.data?.models.map(({ id, label }) => (
+              <DropdownMenuItem
+                key={id}
+                title={label}
+                aria-label={label}
+                disabled={busy}
+                onClick={() => setSelectedModel(id)}
+                className={cn(
+                  'flex items-center justify-between rounded-sm px-2 py-1.5 text-xs leading-4',
+                  selectedModel === id && 'bg-muted/40'
+                )}
+              >
+                <SelectorLabel label={label} />
+                {selectedModel === id && <Check className='h-3 w-3 text-muted-foreground' />}
+              </DropdownMenuItem>
+            ))}
+          </div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {option && selectedLevel && (
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            disabled={busy}
+            render={
+              <Button
+                variant='outline'
+                size='sm'
+                aria-label={`${reasoningCopy.label} · ${selectedLevel}`}
+                className={SELECTOR_TRIGGER_CLASS}
+              />
+            }
+          >
+            <Brain aria-hidden='true' className='h-3 w-3 text-muted-foreground' />
+            <span>{selectedLevel}</span>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align='start' side={isNearTop ? 'bottom' : 'top'}>
+            {option.values.map((value) => (
+              <DropdownMenuItem
+                key={value}
+                disabled={busy}
+                aria-current={selectedLevel === value}
+                onClick={() => setReasoning({ type: 'effort', value })}
+                className={cn('text-xs', selectedLevel === value && 'bg-muted/40')}
+              >
+                {value}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </>
   )
 }

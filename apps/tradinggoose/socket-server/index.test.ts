@@ -15,10 +15,12 @@ import {
   buildSavedEntityDescriptor,
 } from '@/lib/copilot/review-sessions/identity'
 import { createLogger } from '@/lib/logs/console/logger'
+import { resolveWatchlistDocumentItemIds } from '@/lib/watchlists/validation'
 import {
   getEntityFields,
   getEntityListMembers,
   replaceEntityListSessionMembers,
+  seedEntitySession,
 } from '@/lib/yjs/entity-session'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { extractPersistedStateFromDoc, setWorkflowState } from '@/lib/yjs/workflow-session'
@@ -27,6 +29,7 @@ import { createHttpHandler } from '@/socket-server/routes/http'
 import {
   acquireDocument,
   cleanupAllDocuments,
+  drainAllDocuments,
   peekDocument,
   setupWSConnection,
 } from '@/socket-server/yjs/upstream-utils'
@@ -34,11 +37,13 @@ import {
 const {
   mockSaveSavedEntityYjsDocToDb,
   mockSaveWorkflowYjsDocToDb,
+  mockSettleRealtimeMutation,
   savedEntityStates,
   savedWorkflowStates,
 } = vi.hoisted(() => ({
   mockSaveSavedEntityYjsDocToDb: vi.fn(),
   mockSaveWorkflowYjsDocToDb: vi.fn(),
+  mockSettleRealtimeMutation: vi.fn(),
   savedEntityStates: [] as Array<{
     entityKind: string
     entityId: string
@@ -89,6 +94,12 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', async (importOriginal) => ({
     doc.destroy()
     return { state, workspaceId: descriptor.workspaceId }
   }),
+}))
+
+vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
+  ...(await original<object>()),
+  inspectRealtimeMutation: vi.fn(async () => null),
+  settleRealtimeMutation: mockSettleRealtimeMutation,
 }))
 
 vi.mock('@/lib/auth', () => ({
@@ -218,7 +229,7 @@ function createSyncUpdateMessage(update: Uint8Array): Uint8Array {
   return encoding.toUint8Array(encoder)
 }
 
-function connectTestDocument(docId: string) {
+function connectTestDocument(docId: string, entityKind: 'skill' | 'watchlist' = 'skill') {
   const conn = new EventEmitter() as any
   conn.readyState = 1
   conn.send = vi.fn((_message, _options, callback) => callback?.())
@@ -227,7 +238,7 @@ function connectTestDocument(docId: string) {
   const listMatch = /^list:([^:]+):(.+)$/.exec(docId)
   const descriptor = listMatch
     ? buildEntityListDescriptor(listMatch[1] as any, listMatch[2])
-    : buildSavedEntityDescriptor('skill', docId, 'workspace-1')
+    : buildSavedEntityDescriptor(entityKind, docId, 'workspace-1')
   return acquireDocument(
     docId,
     { workspaceId: descriptor.workspaceId, initialize: () => undefined },
@@ -257,6 +268,7 @@ describe('Socket Server Index Integration', () => {
     cleanupAllDocuments()
     savedWorkflowStates.length = 0
     savedEntityStates.length = 0
+    mockSettleRealtimeMutation.mockImplementation(async (_mutation, failure) => failure)
     mockSaveWorkflowYjsDocToDb.mockImplementation(async (_workflowId, doc) => {
       savedWorkflowStates.push(extractPersistedStateFromDoc(doc))
     })
@@ -351,6 +363,82 @@ describe('Socket Server Index Integration', () => {
       expect(workflowReverted.statusCode).toBe(404)
     })
 
+    it.each(['success', 'refusal'])(
+      'keeps shutdown waiting for the queued %s outcome',
+      async (outcome) => {
+        let release!: () => void
+        const held = new Promise<void>((resolve) => (release = resolve))
+        const entered = vi.fn()
+        let receipt: string | undefined
+        if (outcome === 'success') {
+          mockSaveWorkflowYjsDocToDb.mockImplementationOnce(async () => {
+            receipt = JSON.stringify({ success: true })
+            entered()
+            await held
+          })
+        } else {
+          mockSaveWorkflowYjsDocToDb.mockRejectedValueOnce(new Error('Storage unavailable'))
+          mockSettleRealtimeMutation.mockImplementationOnce(async (_request, refusal) => {
+            entered()
+            await held
+            receipt = refusal
+            return refusal
+          })
+        }
+        mockSettleRealtimeMutation.mockImplementationOnce(async (_mutation, failure) => {
+          expect(peekDocument('workflow-confirmation')).not.toBeNull()
+          return receipt ?? failure
+        })
+        const request = sendHttpRequestWithOptions(
+          PORT,
+          '/internal/yjs/workflows/workflow-confirmation/apply-state',
+          {
+            method: 'POST',
+            headers: INTERNAL_MUTATION_HEADERS,
+            body: JSON.stringify({ variables: {} }),
+          }
+        )
+        await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce())
+        const received = new Promise<void>((resolve) => {
+          httpServer.once('request', (req: import('http').IncomingMessage) =>
+            req.once('end', resolve)
+          )
+        })
+        const confirmed = vi.fn()
+        const confirmation = sendHttpRequestWithOptions(
+          PORT,
+          '/internal/yjs/workflows/workflow-confirmation/apply-state/receipt',
+          {
+            method: 'POST',
+            headers: INTERNAL_MUTATION_HEADERS,
+            body: JSON.stringify({ variables: {} }),
+          }
+        ).then(confirmed)
+        await received
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(confirmed).not.toHaveBeenCalled()
+        const drained = vi.fn()
+        const shutdown = drainAllDocuments().then(drained)
+        try {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          expect(drained).not.toHaveBeenCalled()
+          expect(peekDocument('workflow-confirmation')).not.toBeNull()
+        } finally {
+          release()
+          await shutdown
+        }
+        expect((await request).statusCode).toBe(outcome === 'success' ? 200 : 500)
+        await confirmation
+        expect(confirmed).toHaveBeenCalledOnce()
+        const body = JSON.parse(confirmed.mock.calls[0]![0].body)
+        expect(body.requestId).toBe(INTERNAL_MUTATION_HEADERS['x-yjs-request-id'])
+        expect(body.receipt).toBe(receipt)
+        expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledOnce()
+        expect(drained).toHaveBeenCalledOnce()
+        expect(peekDocument('workflow-confirmation')).toBeNull()
+      }
+    )
+
     it('should apply workflow state through the internal Yjs route', async () => {
       const applyWorkflowPatch = (body: unknown) =>
         sendHttpRequestWithOptions(PORT, '/internal/yjs/workflows/workflow-1/apply-state', {
@@ -396,7 +484,15 @@ describe('Socket Server Index Integration', () => {
       })
 
       expect(response.statusCode).toBe(200)
-      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith('workflow-1', expect.any(Y.Doc))
+      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledWith(
+        'workflow-1',
+        expect.any(Y.Doc),
+        expect.objectContaining({
+          requestId: INTERNAL_MUTATION_HEADERS['x-yjs-request-id'],
+          deadlineAt: Number(INTERNAL_MUTATION_HEADERS['x-yjs-deadline']),
+          fingerprint: expect.any(String),
+        })
+      )
       expect(savedWorkflowStates[0]?.blocks['block-1']).toEqual(
         expect.objectContaining({
           id: 'block-1',
@@ -462,6 +558,59 @@ describe('Socket Server Index Integration', () => {
 
       conn.emit('close')
       await new Promise((resolve) => setImmediate(resolve))
+    })
+
+    it('publishes saved watchlist item IDs when a receipt queues during the save', async () => {
+      const id = 'watchlist-receipt'
+      const path = `/internal/yjs/entities/${id}/apply-state`
+      const { doc } = await connectTestDocument(id, 'watchlist')
+      const request = (fields: Record<string, unknown>) => ({
+        method: 'POST',
+        headers: { ...INTERNAL_MUTATION_HEADERS, 'x-yjs-request-id': crypto.randomUUID() },
+        body: JSON.stringify({ entityKind: 'watchlist', workspaceId: 'workspace-1', fields }),
+      })
+      const draftId = crypto.randomUUID()
+      const initial = request({
+        settings: { showLogo: true, showTicker: true, showDescription: false },
+        items: [{ type: 'section', id: draftId, label: 'Tech', parentId: null }],
+      })
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      let savedIds = new Set<string>()
+      let receipt: string
+      mockSaveSavedEntityYjsDocToDb.mockImplementation(
+        async (_kind, _id, _workspace, staged, options) => {
+          await held
+          const fields = getEntityFields(staged, 'watchlist')
+          const items = resolveWatchlistDocumentItemIds(fields.items, savedIds)
+          savedIds = new Set(items.map((item) => item.id))
+          const saved = { ...fields, items }
+          seedEntitySession(staged, { entityKind: 'watchlist', payload: saved })
+          receipt = options.mutation.serializeResult(saved)
+          return saved
+        }
+      )
+      mockSettleRealtimeMutation.mockImplementationOnce(() => receipt)
+
+      const writing = sendHttpRequestWithOptions(PORT, path, initial)
+      await vi.waitFor(() => expect(mockSaveSavedEntityYjsDocToDb).toHaveBeenCalledOnce())
+      httpServer.once('request', (req: import('http').IncomingMessage) =>
+        req.once('end', () => setImmediate(release))
+      )
+      const confirmation = await sendHttpRequestWithOptions(PORT, `${path}/receipt`, initial)
+      const applied = await writing
+      expect(applied.statusCode).toBe(200)
+      expect(confirmation.statusCode).toBe(200)
+      const saved = JSON.parse(applied.body).fields
+      expect(saved.items[0].id).not.toBe(draftId)
+      expect(JSON.parse(JSON.parse(confirmation.body).receipt)).toEqual(saved)
+      const live = getEntityFields(doc, 'watchlist')
+      const next = await sendHttpRequestWithOptions(PORT, path, request(live))
+      expect(next.statusCode).toBe(200)
+      expect({ live, resaved: JSON.parse(next.body).fields }).toEqual({
+        live: saved,
+        resaved: saved,
+      })
     })
 
     it('releases an idle workflow document when materialization fails', async () => {
@@ -536,8 +685,6 @@ describe('Socket Server Index Integration', () => {
     })
 
     it('should return the internal Yjs workflow snapshot through the generic session route', async () => {
-      const { getReviewTargetRuntimeState } = await import('@/lib/copilot/review-sessions/runtime')
-
       const { conn, doc: liveDoc } = await connectTestDocument('workflow-state-update')
 
       setWorkflowState(
@@ -583,12 +730,8 @@ describe('Socket Server Index Integration', () => {
           entityKind: 'workflow',
           entityId: 'workflow-state-update',
           ownerUserId: null,
-          draftSessionId: null,
-          reviewSessionId: null,
           yjsSessionId: 'workflow-state-update',
         },
-        runtime: getReviewTargetRuntimeState(liveDoc),
-        touchedAt: null,
       })
 
       const doc = new Y.Doc()
