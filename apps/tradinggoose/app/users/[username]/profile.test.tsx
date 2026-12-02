@@ -17,12 +17,14 @@ vi.mock('@/app/(landing)/components/footer/footer', () => ({
 }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://profiles.example' }))
 
-const profile = {
+const row = {
   name: 'Jane Doe',
   username: 'jane.doe',
   image: null as string | null,
-  about: '<b>Journal</b>\nSecond line',
-  profileLinks: ['https://b.test', 'https://a.test', 'https://b.test'],
+  profile: {
+    about: '<b>Journal</b>\nSecond line',
+    profileLinks: ['https://b.test', 'https://a.test', 'https://b.test'],
+  },
 }
 const props = { params: Promise.resolve({ username: 'Jane.Doe' }) }
 const githubAvatar = 'https://avatars.githubusercontent.com/u/1'
@@ -32,7 +34,7 @@ describe('localized public profile', () => {
   beforeEach(() => {
     mocks.select.mockReturnValue({ from: () => ({ where: mocks.where }) })
     mocks.where.mockReturnValue({ limit: mocks.limit })
-    mocks.limit.mockResolvedValue([profile])
+    mocks.limit.mockResolvedValue([row])
   })
 
   it('selects only public fields and renders escaped text, ordered links and landing chrome', async () => {
@@ -41,15 +43,14 @@ describe('localized public profile', () => {
       name: user.name,
       username: user.username,
       image: user.image,
-      about: user.about,
-      profileLinks: user.profileLinks,
+      profile: user.profile,
     })
     expect(mocks.where).toHaveBeenCalledWith(eq(user.username, 'jane.doe'))
     expect(html).toContain('@jane.doe')
     expect(html).toContain('&lt;b&gt;Journal&lt;/b&gt;\nSecond line')
     expect(html).toContain('whitespace-pre-wrap')
     expect([...html.matchAll(/<a href="([^"]+)"/g)].map((match) => match[1])).toEqual(
-      profile.profileLinks
+      row.profile.profileLinks
     )
     expect(html.match(/<nav/g)).toHaveLength(1)
     expect(html.match(/<footer data-wide="true"/g)).toHaveLength(1)
@@ -59,20 +60,20 @@ describe('localized public profile', () => {
   })
 
   it.each([
-    [githubAvatar, profile.about, githubAvatar],
+    [githubAvatar, row.profile.about, githubAvatar],
     [
       '/api/files/serve/s3/private-key.webp?context=general',
-      profile.about,
+      row.profile.about,
       '/api/users/jane.doe/avatar',
     ],
     [null, null, null],
   ])('builds profile share cards for image %s', async (image, about, expectedImage) => {
-    mocks.limit.mockResolvedValue([{ ...profile, image, about }])
+    mocks.limit.mockResolvedValue([{ ...row, image, profile: { ...row.profile, about } }])
     const metadata = await generateMetadata(props)
     const preview = {
-      title: profile.name,
+      title: row.name,
       description: about || '@jane.doe',
-      images: expectedImage ? [{ url: expectedImage, alt: profile.name }] : [],
+      images: expectedImage ? [{ url: expectedImage, alt: row.name }] : [],
     }
     expect(metadata.twitter).toEqual({ ...preview, card: 'summary' })
     expect(metadata.openGraph).toMatchObject({ ...preview, type: 'profile' })
@@ -84,7 +85,7 @@ describe('localized public profile', () => {
     ['error', blockedAvatar, blockedAvatar],
     ['load', '/api/files/serve/s3/private-key.png?context=general', '/api/users/jane.doe/avatar'],
   ] as const)('handles image %s for %s with the house Avatar', async (event, image, expected) => {
-    mocks.limit.mockResolvedValue([{ ...profile, image }])
+    mocks.limit.mockResolvedValue([{ ...row, image }])
     const preloader = document.createElement('img')
     function MockImage() {
       return preloader
@@ -108,7 +109,7 @@ describe('localized public profile', () => {
       const fallback = container.querySelector(fallbackSelector)
       if (event === 'load') {
         expect(photo).toBeVisible()
-        expect(photo).toHaveAccessibleName(profile.name)
+        expect(photo).toHaveAccessibleName(row.name)
         expect(photo).toHaveAttribute('src', expected)
         expect(fallback).toBeNull()
       } else {

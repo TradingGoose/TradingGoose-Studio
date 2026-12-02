@@ -1,5 +1,5 @@
 {
-  "id": "af11ae79-7d42-4d6e-a39d-e782c5223332",
+  "id": "0375499d-bd20-4b40-b9a6-d348232a2a42",
   "prevId": "8bc5c1cd-8ecd-4447-b185-6d409cac74e2",
   "version": "7",
   "dialect": "postgresql",
@@ -2328,18 +2328,12 @@
           "primaryKey": false,
           "notNull": false
         },
-        "about": {
-          "name": "about",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "profile_links": {
-          "name": "profile_links",
-          "type": "text[]",
+        "profile": {
+          "name": "profile",
+          "type": "json",
           "primaryKey": false,
           "notNull": true,
-          "default": "'{}'::text[]"
+          "default": "'{\"about\":null,\"profileLinks\":[]}'::json"
         },
         "email": {
           "name": "email",

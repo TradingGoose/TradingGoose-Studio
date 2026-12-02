@@ -27,6 +27,7 @@ import {
 } from '@/components/emails/render-email'
 import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
+import { profileField } from '@/lib/auth/profile'
 import { sendBillingTierWelcomeEmail } from '@/lib/billing'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { hasOrganizationMembership } from '@/lib/billing/core/organization'
@@ -532,6 +533,9 @@ export const auth = betterAuth({
     crossSubDomainCookies: { enabled: false },
   },
   database: authDatabase,
+  user: {
+    additionalFields: { profile: profileField },
+  },
   session: {
     expiresIn: 30 * 24 * 60 * 60, // 30 days (how long a session can last overall)
     updateAge: 24 * 60 * 60, // 24 hours (how often to refresh the expiry)

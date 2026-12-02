@@ -5,13 +5,10 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { profileLinkSchema } from '@/lib/urls/profile-link'
+import { profileSchema, type UserProfile } from '@/lib/auth/profile'
+import { client } from '@/lib/auth-client'
 
-export function ProfileDetailsForm({
-  initial,
-}: {
-  initial: { about: string | null; profileLinks: string[] }
-}) {
+export function ProfileDetailsForm({ initial }: { initial: UserProfile }) {
   const t = useTranslations('workspace.settingsModal.profile')
   const [about, setAbout] = useState(initial.about ?? '')
   const [rows, setRows] = useState(() => initial.profileLinks.map((url, id) => ({ id, url })))
@@ -29,26 +26,24 @@ export function ProfileDetailsForm({
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const links = rows.map(({ id, url }) => ({ id, url: url.trim() })).filter(({ url }) => url)
-    const invalid = links.find(({ url }) => !profileLinkSchema.safeParse(url).success)
-    if (invalid) {
-      setInvalidRow(invalid.id)
-      event.currentTarget.querySelector<HTMLInputElement>(`#profile-link-${invalid.id}`)?.focus()
+    const links = rows.filter(({ url }) => url.trim())
+    const result = profileSchema.safeParse({ about, profileLinks: links.map(({ url }) => url) })
+    if (!result.success) {
+      const index = result.error.issues[0].path[1]
+      if (typeof index === 'number') {
+        const { id } = links[index]
+        setInvalidRow(id)
+        event.currentTarget.querySelector<HTMLInputElement>(`#profile-link-${id}`)?.focus()
+      }
       return
     }
     setStatus('saving')
     try {
-      const response = await fetch('/api/users/me/profile', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          about: about.trim() || null,
-          profileLinks: links.map(({ url }) => url),
-        }),
-      })
-      if (!response.ok) throw new Error()
-      setAbout(about.trim())
-      setRows(links)
+      const profile = result.data
+      const { error } = await client.updateUser({ profile })
+      if (error) throw error
+      setAbout(profile.about ?? '')
+      setRows(links.map(({ id }, index) => ({ id, url: profile.profileLinks[index] })))
       setStatus('saved')
     } catch {
       setStatus('error')

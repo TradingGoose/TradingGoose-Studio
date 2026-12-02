@@ -5,7 +5,6 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { profileLinkSchema } from '@/lib/urls/profile-link'
 import { generateRequestId } from '@/lib/utils'
 
 const logger = createLogger('UpdateUserProfileAPI')
@@ -18,24 +17,9 @@ const imageSchema = z
   )
 
 const UpdateProfileSchema = z
-  .object({
+  .strictObject({
     name: z.string().min(1, 'Display name is required').optional(),
     image: imageSchema.nullable().optional(),
-    about: z
-      .string()
-      .trim()
-      .nullable()
-      .transform((value) => value || null)
-      .optional(),
-    profileLinks: z
-      .array(
-        z
-          .string()
-          .trim()
-          .pipe(z.union([z.literal(''), profileLinkSchema]))
-      )
-      .transform((links) => links.filter(Boolean))
-      .optional(),
   })
   .refine((data) => Object.keys(data).length > 0, { message: 'Provide a profile field' })
 
@@ -44,8 +28,7 @@ const profileFields = {
   name: user.name,
   email: user.email,
   image: user.image,
-  about: user.about,
-  profileLinks: user.profileLinks,
+  profile: user.profile,
   updatedAt: user.updatedAt,
 }
 
