@@ -21,6 +21,7 @@ export function AppBootstrap() {
   const locale = useLocale()
   const { data: session, isPending } = useSession()
   const userId = session?.user?.id ?? null
+  const appUserId = isUserLocaleOwnedRoute(pathname) ? userId : null
   const settingsQuery = useGeneralSettings({ enabled: !isPending, userId })
   const preferredLocale = settingsQuery.data?.preferredLocale
 
@@ -31,18 +32,13 @@ export function AppBootstrap() {
   }, [isPending, settingsQuery.isPending, userId])
 
   useEffect(() => {
-    if (
-      userId &&
-      preferredLocale &&
-      preferredLocale !== locale &&
-      isUserLocaleOwnedRoute(pathname)
-    ) {
+    if (appUserId && preferredLocale && preferredLocale !== locale) {
       replaceLocaleDocument(preferredLocale, `${pathname}${window.location.search}`)
     }
-  }, [locale, pathname, preferredLocale, userId])
+  }, [appUserId, locale, pathname, preferredLocale])
 
   useEffect(() => {
-    if (!userId || !isUserLocaleOwnedRoute(pathname)) {
+    if (!appUserId) {
       return
     }
 
@@ -53,7 +49,7 @@ export function AppBootstrap() {
     return () => {
       window.clearTimeout(timeoutId)
     }
-  }, [pathname, userId])
+  }, [appUserId])
 
   return null
 }
