@@ -104,27 +104,33 @@ it('shows only icon controls through execution and layout failures and keeps can
   act(() => button('Run').click())
   expect(mocks.run).toHaveBeenCalledExactlyOnceWith({ triggerBlockId: 'trigger-1' })
   const layout = button('Auto Layout')
-  const tryLayout = async () => {
+  const tryLayout = async (expectedTooltip: string | RegExp) => {
     await act(async () => {
       layout.click()
       await vi.dynamicImportSettled()
     })
     expect(layout).toBeEnabled()
     expect(container.textContent).toBe('')
-    await act(async () => layout.focus())
-    return document.querySelector('[role="tooltip"]')
+    await act(async () => {
+      // A retry dismisses the tooltip even when the button keeps keyboard focus.
+      layout.blur()
+      layout.focus()
+    })
+    await expect
+      .poll(() => document.querySelector('[role="tooltip"][data-open]'))
+      .toHaveTextContent(expectedTooltip)
   }
   mocks.applyLayout.mockResolvedValueOnce({ success: false, error: 'Layout unavailable' })
-  expect(await tryLayout()).toHaveTextContent('Could not apply auto layout. Layout unavailable')
+  await tryLayout('Could not apply auto layout. Layout unavailable')
   expect(layout).toHaveAccessibleDescription('Could not apply auto layout. Layout unavailable')
   expect(layout.querySelector('.lucide-triangle-alert')).toBeInTheDocument()
   expect(mocks.logError).toHaveBeenCalledWith('Auto layout failed:', 'Layout unavailable')
   const error = new Error('Layout interrupted')
   mocks.applyLayout.mockRejectedValueOnce(error)
-  expect(await tryLayout()).toHaveTextContent('Could not apply auto layout. Layout interrupted')
+  await tryLayout('Could not apply auto layout. Layout interrupted')
   expect(mocks.logError).toHaveBeenCalledWith('Auto layout error:', error)
   mocks.applyLayout.mockResolvedValueOnce({ success: true })
-  expect(await tryLayout()).toHaveTextContent(/^Auto Layout/)
+  await tryLayout(/^Auto Layout/)
   expect(layout.querySelector('.lucide-layout-dashboard')).toBeInTheDocument()
   mocks.canEdit = false
   await render()
