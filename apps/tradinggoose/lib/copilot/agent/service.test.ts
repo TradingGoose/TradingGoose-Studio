@@ -78,7 +78,6 @@ const m = vi.hoisted(() => ({
   session: vi.fn(),
   access: vi.fn(),
   fetch: vi.fn(),
-  settleMutation: vi.fn(),
   after: vi.fn((operation: () => Promise<void>) => operation()),
   admit: vi.fn(),
   accept: vi.fn(),
@@ -208,6 +207,12 @@ vi.mock('@tradinggoose/db', () => {
           | { id: string; identifier: string; value: string }
           | { key: string; namespace: string; result: unknown }
       ) => ({
+        onConflictDoUpdate: async () => {
+          if ('key' in row) {
+            const key = `${row.namespace}:${row.key}`
+            if (!m.mutations.has(key)) m.mutations.set(key, row)
+          }
+        },
         onConflictDoNothing: () => {
           const returning = async () => {
             if ('key' in row) {
@@ -242,10 +247,6 @@ vi.mock('@tradinggoose/db', () => {
     },
   }
 })
-vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
-  ...(await original<object>()),
-  settleRealtimeMutation: m.settleMutation,
-}))
 vi.mock('drizzle-orm', async (original) => ({
   ...(await original<object>()),
   eq: (field: { name: string }, value: unknown) => (row: Record<string, unknown>) =>
@@ -488,7 +489,6 @@ beforeEach(async () => {
   })
   m.access.mockResolvedValue({ hasAccess: true })
   m.fetch.mockRejectedValue(new Error('Unexpected network request'))
-  m.settleMutation.mockReset().mockResolvedValue(JSON.stringify({ success: false }))
   vi.stubEnv('INTERNAL_API_SECRET', 'copilot-service-test-signing-secret-123456')
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://studio.example.test')
   vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1867,12 +1867,9 @@ describe('Copilot background execution and native history', () => {
       const persisted = vi.fn()
       const lost = deferred()
       const admission = deferred()
+      const settleMutation = vi.fn()
       const actual =
-        phase === 'write'
-          ? undefined
-          : await vi.importActual<typeof import('@/lib/yjs/server/mutation-idempotency')>(
-              '@/lib/yjs/server/mutation-idempotency'
-            )
+        phase === 'write' ? undefined : await import('@/lib/yjs/server/mutation-idempotency')
       let mutation: import('@/lib/yjs/server/mutation-idempotency').RealtimeMutation | undefined
       const result = !committed
         ? { success: false }
@@ -1881,6 +1878,7 @@ describe('Copilot background execution and native history', () => {
           : kind === 'dashboard'
             ? content
             : { success: true }
+      const { queueDocumentMutation } = await import('@/socket-server/yjs/upstream-utils')
       const writing = (async () => {
         if (!actual) {
           await finish.promise
@@ -1889,32 +1887,35 @@ describe('Copilot background execution and native history', () => {
         }
         await admission.promise
         if (!mutation) throw new Error('Missing remote mutation identity')
-        const claimId = crypto.randomUUID()
-        await actual.claimRealtimeMutation(mutation, claimId)
-        entered.resolve()
-        try {
+        return queueDocumentMutation(entityId, {}, async () => {
+          entered.resolve()
           if (phase !== 'post-commit cleanup') await finish.promise
           try {
             await db.transaction(async (tx) => {
-              const complete = await actual.beginRealtimeMutationTransaction(
+              const record = await actual.beginRealtimeMutationTransaction(
                 tx,
                 { ...mutation!, serializeResult: () => JSON.stringify(result) },
                 30_000
               )
               if (committed) persisted()
-              return complete(result)
+              return record(result)
             })
           } catch (error) {
             if (committed) throw error
             expect(error).toMatchObject({ status: 408 })
+            await actual.settleRealtimeMutation(mutation!, JSON.stringify(result))
           }
           if (phase === 'post-commit cleanup') await finish.promise
           return result
-        } finally {
-          await actual.completeRealtimeMutation(mutation, claimId)
-        }
+        })
       })()
       m.fetch.mockImplementation((url, init: RequestInit) => {
+        if (new URL(String(url)).pathname.endsWith('/receipt')) {
+          const headers = new Headers(init.headers)
+          return settleMutation(mutation, '{"success":false}').then((receipt: string) =>
+            Response.json({ requestId: headers.get('x-yjs-request-id'), receipt })
+          )
+        }
         if (actual && !mutation) {
           const headers = new Headers(init.headers)
           mutation = actual.createRealtimeMutation({
@@ -1947,9 +1948,12 @@ describe('Copilot background execution and native history', () => {
           init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
         })
       })
-      if (actual) m.settleMutation.mockImplementation(actual.settleRealtimeMutation)
+      if (actual)
+        settleMutation.mockImplementation((request, refusal) =>
+          queueDocumentMutation(entityId, {}, () => actual.settleRealtimeMutation(request, refusal))
+        )
       else if (delivery !== 'received')
-        m.settleMutation
+        settleMutation
           .mockRejectedValueOnce(new Error('confirmation unavailable'))
           .mockImplementationOnce(async () => JSON.stringify(await writing))
       const {
@@ -2060,11 +2064,12 @@ describe('Copilot background execution and native history', () => {
         expect(stopped).not.toHaveBeenCalled()
         expect(persisted).toHaveBeenCalledTimes(phase === 'post-commit cleanup' ? 1 : 0)
         if (actual) {
-          expect(m.settleMutation).toHaveBeenCalled()
-          await expect(actual.inspectRealtimeMutation(mutation!)).rejects.toMatchObject({
-            status: 425,
-          })
-        } else expect(m.settleMutation).toHaveBeenCalledTimes(delivery === 'received' ? 0 : 2)
+          expect(settleMutation).toHaveBeenCalled()
+          const record = m.mutations.get(`yjs-mutation:${mutation!.requestId}`)
+          if (phase === 'post-commit cleanup')
+            expect(record?.result).toMatchObject({ result: JSON.stringify(result) })
+          else expect(record).toBeUndefined()
+        } else expect(settleMutation).toHaveBeenCalledTimes(delivery === 'received' ? 0 : 2)
         const path =
           kind === 'entity'
             ? '/internal/yjs/entities/skill/apply-state'
@@ -2075,7 +2080,7 @@ describe('Copilot background execution and native history', () => {
         expect(new Set(headers.map((value) => value.get('x-yjs-request-id'))).size).toBe(1)
         expect(new Set(headers.map((value) => value.get('x-yjs-deadline'))).size).toBe(1)
         for (const [url, init] of m.fetch.mock.calls) {
-          expect(new URL(String(url)).pathname).toBe(path)
+          expect(new URL(String(url)).pathname.replace(/\/receipt$/, '')).toBe(path)
           expect(new Headers(init.headers).get('x-yjs-actor-user-id')).toBe(scope.actorUserId)
           expect(init.method).toBe('POST')
           if (kind !== 'workflow')
@@ -2090,9 +2095,10 @@ describe('Copilot background execution and native history', () => {
           expect((await readCopilotJob(scope, threadId))?.studioGeneration).toBe(owner!.generation)
           expect(await workflows.getWorkflowRunById({ runId })).not.toBeNull()
           expect((await message({ threadId })).response.status).toBe(409)
-          await expect(actual.inspectRealtimeMutation(mutation!)).rejects.toMatchObject({
-            status: 425,
-          })
+          const record = m.mutations.get(`yjs-mutation:${mutation!.requestId}`)
+          if (phase === 'post-commit cleanup')
+            expect(record?.result).toMatchObject({ result: JSON.stringify(result) })
+          else expect(record).toBeUndefined()
           stopping = command({ command: 'cancel', threadId, runId })
         }
         finish.resolve()
@@ -2107,7 +2113,13 @@ describe('Copilot background execution and native history', () => {
           await expect(actual.inspectRealtimeMutation(mutation!)).resolves.toBe(
             JSON.stringify(result)
           )
-        expect(m.fetch).toHaveBeenCalledTimes(delivery === 'expired' ? 2 : 1)
+        const editRequests = m.fetch.mock.calls.filter(
+          ([url]) => !new URL(String(url)).pathname.endsWith('/receipt')
+        )
+        expect(editRequests).toHaveLength(1)
+        expect(m.fetch.mock.calls.length - editRequests.length).toBe(
+          settleMutation.mock.calls.length
+        )
         expect(m.route).toHaveBeenCalledOnce()
         expect(m.dispatch).toHaveBeenCalledOnce()
         expect(m.cancelInsert).toHaveBeenCalledTimes(actual ? 2 : 1)

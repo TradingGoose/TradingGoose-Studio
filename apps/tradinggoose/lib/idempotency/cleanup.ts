@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { idempotencyKey } from '@tradinggoose/db/schema'
-import { and, eq, lt, ne, or, sql } from 'drizzle-orm'
+import { and, eq, lt, or } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
@@ -25,11 +25,7 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
 
   const expired = and(
     lt(idempotencyKey.createdAt, cutoff),
-    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined,
-    or(
-      ne(idempotencyKey.namespace, 'yjs-mutation'),
-      sql`${idempotencyKey.result}->>'completed' = 'true'`
-    )
+    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
   )
   while (true) {
     const rows = await db

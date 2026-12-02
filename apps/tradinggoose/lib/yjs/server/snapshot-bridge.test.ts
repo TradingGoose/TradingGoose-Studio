@@ -22,7 +22,6 @@ vi.mock('@tradinggoose/db', () => ({
 vi.mock('@/lib/yjs/server/mutation-idempotency', async (original) => ({
   ...(await original<object>()),
   inspectRealtimeMutation: mockInspect,
-  settleRealtimeMutation: mockSettle,
 }))
 
 vi.mock('@/lib/env', () => ({
@@ -42,7 +41,21 @@ beforeEach(() => {
   mockDbTransaction.mockReset()
   mockLogger.warn.mockReset()
   mockLogger.error.mockReset()
-  vi.stubGlobal('fetch', mockFetch)
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!new URL(url).pathname.endsWith('/receipt')) return mockFetch(url, init)
+    const { createRealtimeMutation } = await import('./mutation-idempotency')
+    const headers = new Headers(init.headers)
+    const mutation = createRealtimeMutation({
+      requestId: headers.get('x-yjs-request-id')!,
+      deadline: headers.get('x-yjs-deadline')!,
+      actorUserId: headers.get('x-yjs-actor-user-id')!,
+      method: init.method!,
+      pathname: new URL(url).pathname.slice(0, -'/receipt'.length),
+      body: JSON.parse(String(init.body)),
+    })
+    const receipt = await mockSettle(mutation, JSON.stringify({ success: false }))
+    return Response.json({ requestId: mutation.requestId, receipt })
+  })
 })
 
 describe('runYjsDrainFencedTransaction', () => {
@@ -121,7 +134,7 @@ describe('applyEntityStateInSocketServer', () => {
     mockFetch
       .mockImplementationOnce(async () => {
         await new Promise((resolve) => setTimeout(resolve, 35_000))
-        throw new DOMException('Timed out', 'TimeoutError')
+        return Response.json({ error: 'Document is draining' }, { status: 425 })
       })
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ success: true, fields: persistedFields }), { status: 200 })
@@ -254,9 +267,8 @@ it.each([
       await settled
       expect(Date.now() - started).toBe(0)
       expect(mockFetch).toHaveBeenCalledOnce()
-      expect(mockInspect).toHaveBeenCalledOnce()
+      expect(mockInspect).not.toHaveBeenCalled()
       expect(mockSettle).toHaveBeenCalledOnce()
-      expect(mockInspect).toHaveBeenCalledWith(mockSettle.mock.calls[0]![0])
     } finally {
       timeout.mockRestore()
     }
@@ -294,6 +306,7 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
           await vi.advanceTimersByTimeAsync((kind === 'entity' ? 40_000 : 70_000) + 500)
           expect(finished).not.toHaveBeenCalled()
           expect(mockSettle).toHaveBeenCalledTimes(2)
+          expect(mockFetch).toHaveBeenCalledOnce()
           const headers = mockFetch.mock.calls.map(([, init]) => new Headers(init.headers))
           expect(new Set(headers.map((value) => value.get('x-yjs-request-id'))).size).toBe(1)
           expect(new Set(headers.map((value) => value.get('x-yjs-deadline'))).size).toBe(1)

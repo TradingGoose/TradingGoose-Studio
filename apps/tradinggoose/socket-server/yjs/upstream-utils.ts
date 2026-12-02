@@ -456,6 +456,20 @@ function handleMessage(conn: WebSocket, doc: WSSharedDoc, message: Uint8Array): 
   }
 }
 
+export function queueDocumentMutation<T>(
+  docId: string,
+  options: { gc?: boolean; workspaceId?: string | null },
+  use: (doc: WSSharedDoc) => Promise<T> | T
+): Promise<T> {
+  assertLocalDocumentAdmission(docId)
+  let doc = docs.get(docId)
+  if (!doc) {
+    doc = new WSSharedDoc(docId, options.gc ?? true, options.workspaceId ?? null, false)
+    docs.set(docId, doc)
+  }
+  return runDocumentMutation(doc, () => use(doc))
+}
+
 export async function acquireDocument<T>(
   docId: string,
   options: {
@@ -467,13 +481,7 @@ export async function acquireDocument<T>(
   use: (doc: Y.Doc, admission?: DocumentAdmission) => Promise<T> | T
 ): Promise<T> {
   const workspaceIds = options.workspaceId ? [options.workspaceId] : undefined
-  assertLocalDocumentAdmission(docId)
-  let doc = docs.get(docId)
-  if (!doc) {
-    doc = new WSSharedDoc(docId, options.gc ?? true, options.workspaceId ?? null, false)
-    docs.set(docId, doc)
-  }
-  return runDocumentMutation(doc, async () => {
+  return queueDocumentMutation(docId, options, async (doc) => {
     assertLocalDocumentAdmission(docId)
     const admission = options.admission ? { ...options.admission } : undefined
     await withYjsAdmissionTransaction(

@@ -19,8 +19,8 @@ import { type SavedEntityKind, SavedEntityRealtimeRequiredError } from '@/lib/yj
 import {
   createRealtimeMutation,
   inspectRealtimeMutation,
+  REALTIME_MUTATION_RECEIPT_SUFFIX,
   type RealtimeMutation,
-  settleRealtimeMutation,
 } from '@/lib/yjs/server/mutation-idempotency'
 import {
   runYjsRevocationTransaction,
@@ -87,7 +87,7 @@ async function fetchFromSocketServer<T = Response>(
   url: URL,
   init: RequestInit,
   timeoutMs?: number,
-  attempts = 1,
+  attempts: number | 'until-confirmed' = 1,
   decode?: (response: Response) => Promise<T>,
   mutation?: RealtimeMutation
 ): Promise<T> {
@@ -121,27 +121,30 @@ async function fetchFromSocketServer<T = Response>(
 
       return decode ? await decode(response) : (response as T)
     } catch (error) {
-      const backoffMs = SOCKET_SERVER_RETRY_BACKOFF_BASE_MS * 2 ** (attempt - 1)
-      const attemptLimit =
-        error instanceof SocketServerBridgeError && error.status === 425
-          ? Math.max(attempts, TRANSIENT_CONFLICT_ATTEMPTS)
-          : attempts
-      const canRetry =
-        (responseDeadline === null
-          ? attempt < attemptLimit
-          : Date.now() + backoffMs < responseDeadline) &&
-        !(
-          error instanceof SocketServerBridgeError &&
-          error.status < 500 &&
-          error.status !== 408 &&
-          error.status !== 425 &&
-          error.status !== 429
-        )
-      if (!canRetry) {
+      // Only an explicit admission refusal permits resubmitting a write.
+      if (mutation && !(error instanceof SocketServerBridgeError && error.status === 425))
         throw error
+      let backoffMs = SOCKET_SERVER_RETRY_BACKOFF_BASE_MS * 2 ** (attempt - 1)
+      if (attempts === 'until-confirmed') {
+        backoffMs = Math.min(backoffMs, 5_000)
+      } else {
+        const attemptLimit =
+          error instanceof SocketServerBridgeError && error.status === 425
+            ? Math.max(attempts, TRANSIENT_CONFLICT_ATTEMPTS)
+            : attempts
+        const canRetry =
+          (responseDeadline === null
+            ? attempt < attemptLimit
+            : Date.now() + backoffMs < responseDeadline) &&
+          !(
+            error instanceof SocketServerBridgeError &&
+            error.status < 500 &&
+            ![408, 425, 429].includes(error.status)
+          )
+        if (!canRetry) throw error
+        if (mutation && (await inspectRealtimeMutation(mutation).catch(() => null)) !== null)
+          throw error
       }
-      if (mutation && (await inspectRealtimeMutation(mutation).catch(() => null)) !== null)
-        throw error
       await new Promise((resolve) => setTimeout(resolve, backoffMs))
     }
   }
@@ -179,14 +182,11 @@ async function postJsonToSocketServer<T = unknown>(
     headers.set(INTERNAL_YJS_REQUEST_ID_HEADER, mutation.requestId)
     headers.set(INTERNAL_YJS_DEADLINE_HEADER, String(mutation.deadlineAt))
   }
+  const request = { method: 'POST', headers, body: JSON.stringify(body) }
   try {
     return await fetchFromSocketServer(
       url,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      },
+      request,
       options?.timeoutMs,
       options?.attempts,
       async (response) => {
@@ -199,29 +199,35 @@ async function postJsonToSocketServer<T = unknown>(
     )
   } catch (error) {
     if (!mutation) throw error
-    let failure = error
-    // A lost response is not proof that the remote write has drained.
-    for (;;) {
-      try {
-        const result = JSON.parse(
-          await settleRealtimeMutation(mutation, JSON.stringify({ success: false }))
+    // Re-enter the same document queue to confirm drainage without re-executing the edit.
+    url.pathname += REALTIME_MUTATION_RECEIPT_SUFFIX
+    const receipt = await fetchFromSocketServer(
+      url,
+      request,
+      undefined,
+      'until-confirmed',
+      async (response) => {
+        const confirmation = await response.json()
+        if (
+          confirmation?.requestId !== mutation.requestId ||
+          typeof confirmation.receipt !== 'string'
         )
-        if (result?.success === false) {
-          if (result.response)
-            failure = new SocketServerBridgeError(
-              result.response.status,
-              JSON.stringify(result.response.body)
-            )
-          break
-        }
-        if (options?.restoreReceipt) return options.restoreReceipt(result)
-        if (result?.success !== true) throw new Error('Mutation settlement is unknown')
-        return result as T
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, SOCKET_SERVER_RETRY_BACKOFF_BASE_MS))
+          throw new Error('Invalid realtime mutation confirmation')
+        return confirmation.receipt as string
       }
+    )
+    const result = JSON.parse(receipt)
+    if (result?.success === false) {
+      if (result.response)
+        throw new SocketServerBridgeError(
+          result.response.status,
+          JSON.stringify(result.response.body)
+        )
+      throw error
     }
-    throw failure
+    if (options?.restoreReceipt) return options.restoreReceipt(result)
+    if (result?.success !== true) throw new Error('Invalid realtime mutation result')
+    return result as T
   }
 }
 
