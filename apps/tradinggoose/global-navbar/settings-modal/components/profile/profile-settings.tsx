@@ -7,6 +7,7 @@ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import type { UserProfile } from '@/lib/auth/profile'
 import { useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { AppSession } from '@/lib/session/session-context'
@@ -31,7 +32,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
   const [avatarVersion, setAvatarVersion] = useState(
     user.updatedAt ? new Date(user.updatedAt).getTime() : 0
   )
-  const [details, setDetails] = useState<{ about: string | null; profileLinks: string[] }>()
+  const [details, setDetails] = useState<UserProfile>()
   const [loadFailed, setLoadFailed] = useState(false)
   const [profilePictureError, setProfilePictureError] = useState<string | null>(null)
   const [isDragActive, setIsDragActive] = useState(false)
@@ -95,16 +96,16 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
       try {
         const response = await fetch('/api/users/me/profile')
         if (!response.ok) throw new Error('Failed to fetch profile')
-        const { user: profile } = await response.json()
+        const { user: owner } = await response.json()
         if (!active) return
-        setDisplayName(profile.name)
-        setUserImage(profile.image)
-        const version = new Date(profile.updatedAt).getTime()
+        setDisplayName(owner.name)
+        setUserImage(owner.image)
+        const version = new Date(owner.updatedAt).getTime()
         setAvatarVersion(version)
-        setDetails({ about: profile.about, profileLinks: profile.profileLinks })
+        setDetails(owner.profile)
         window.localStorage.setItem(`user-avatar-version-${userId}`, String(version))
-        window.localStorage.setItem(`user-avatar-url-${userId}`, profile.image ?? '')
-        window.localStorage.setItem(`user-name-${userId}`, profile.name)
+        window.localStorage.setItem(`user-avatar-url-${userId}`, owner.image ?? '')
+        window.localStorage.setItem(`user-name-${userId}`, owner.name)
       } catch (error) {
         if (active) {
           logger.error('Error fetching profile', error)

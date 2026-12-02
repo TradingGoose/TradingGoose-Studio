@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import type { UserProfile } from './auth/profile'
 
 const mocks = vi.hoisted(() => ({
   createAuthClient: vi.fn((config: unknown) => ({ config })),
@@ -19,6 +20,7 @@ vi.mock('@better-auth/stripe/client', () => ({
 }))
 
 vi.mock('better-auth/client/plugins', () => ({
+  inferAdditionalFields: () => 'additional-fields-client',
   emailOTPClient: vi.fn(() => 'email-otp-client'),
   organizationClient: vi.fn(() => 'organization-client'),
   usernameClient: vi.fn(() => 'username-client'),
@@ -41,11 +43,14 @@ describe('auth client', () => {
   })
 
   it('uses the browser origin for same-origin auth requests', async () => {
-    await import('./auth-client')
+    const { client } = await import('./auth-client')
+    type UpdateUser = NonNullable<Parameters<typeof client.updateUser>[0]>
+    expectTypeOf<UserProfile>().toExtend<NonNullable<UpdateUser['profile']>>()
 
     expect(mocks.createAuthClient).toHaveBeenCalledWith(
       expect.objectContaining({
         baseURL: window.location.origin,
+        plugins: expect.arrayContaining(['additional-fields-client']),
       })
     )
   })

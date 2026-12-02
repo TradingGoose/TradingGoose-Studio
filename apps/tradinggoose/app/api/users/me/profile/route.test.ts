@@ -24,8 +24,7 @@ const owner = {
   name: 'Ana',
   email: 'ana@example.com',
   image: null,
-  about: 'First line',
-  profileLinks: ['https://example.com'],
+  profile: { about: 'First line', profileLinks: ['https://example.com'] },
   updatedAt: new Date().toISOString(),
 }
 
@@ -60,20 +59,11 @@ describe('owner profile', () => {
   })
 
   it.each([
-    [{ name: 'Ada', userId: 'another' }, { name: 'Ada' }],
+    [{ name: 'Ada' }, { name: 'Ada' }],
     [{ image: null }, { image: null }],
-    [{ about: '  Intro\nNext line ' }, { about: 'Intro\nNext line' }],
     [
-      { about: '  ', profileLinks: ['  '] },
-      { about: null, profileLinks: [] },
-    ],
-    [
-      { about: null, profileLinks: [] },
-      { about: null, profileLinks: [] },
-    ],
-    [
-      { profileLinks: [' https://b.test ', '', 'http://a.test', 'https://b.test'] },
-      { profileLinks: ['https://b.test', 'http://a.test', 'https://b.test'] },
+      { name: 'Ada', image: '/api/example.png' },
+      { name: 'Ada', image: '/api/example.png' },
     ],
   ])('applies just the provided fields to the session owner', async (body, expected) => {
     expect(await (await patch(body)).json()).toEqual({ success: true, user: owner })
@@ -85,11 +75,13 @@ describe('owner profile', () => {
   it.each([
     {},
     { id: 'other' },
-    { profileLinks: ['mailto:foo@example.com'] },
-    { profileLinks: ['/relative'] },
-    { profileLinks: ['https:relative'] },
-    { profileLinks: ['ftp://example.com'] },
-    { profileLinks: ['https://'] },
+    { about: 'Intro' },
+    { profileLinks: [] },
+    { profile: owner.profile },
+    { name: 'Ada', profile: owner.profile },
+    { name: 'Ada', about: null },
+    { image: null, profileLinks: ['https://example.com'] },
+    { name: 'Ada', userId: 'another' },
   ])('rejects invalid updates', async (body) => {
     expect((await patch(body)).status).toBe(400)
     expect(mocks.set).not.toHaveBeenCalled()
@@ -105,6 +97,6 @@ describe('owner profile', () => {
 
   it('reports a failed database update', async () => {
     mocks.returning.mockRejectedValue(new Error('write failed'))
-    expect((await patch({ profileLinks: [] })).status).toBe(500)
+    expect((await patch({ image: null })).status).toBe(500)
   })
 })

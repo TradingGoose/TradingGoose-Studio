@@ -6,6 +6,7 @@ import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryProvider } from '@/app/query-provider'
+import type { UserProfile } from '@/lib/auth/profile'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
@@ -120,6 +121,7 @@ function setInputValue(input: HTMLInputElement, value: string) {
 describe('AccountSettings localization', () => {
   let container: HTMLDivElement
   let root: Root
+  let storedProfile: UserProfile
   beforeEach(() => {
     document.documentElement.dataset.telemetryDisabled = '0'
     generalState.telemetryEnabled = false
@@ -140,6 +142,10 @@ describe('AccountSettings localization', () => {
       },
     })
 
+    storedProfile = {
+      about: 'First line',
+      profileLinks: ['https://one.example', 'https://two.example'],
+    }
     vi.mocked(global.fetch).mockImplementation(async (input, init) => {
       const url = String(input)
       if (url === '/api/users/me/profile' && !init?.method) {
@@ -150,8 +156,7 @@ describe('AccountSettings localization', () => {
               name: 'Ada Lovelace',
               email: 'ada@example.com',
               image: null,
-              about: 'First line',
-              profileLinks: ['https://one.example', 'https://two.example'],
+              profile: storedProfile,
               updatedAt: '2026-01-01T00:00:00.000Z',
             },
           }),
@@ -520,37 +525,45 @@ describe('AccountSettings localization', () => {
     await act(async () => form.requestSubmit())
     expect(inputs()[2]).toHaveFocus()
     expect(inputs()[2]).toHaveAccessibleDescription(copy.invalidLink)
+    expect(auth.updateUser).not.toHaveBeenCalled()
     await act(async () => setInputValue(inputs()[2], ' https://one.example '))
     await act(async () =>
       click(container.querySelector<HTMLButtonElement>('[aria-label="Remove link 2"]')!)
     )
-    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }))
+    auth.updateUser.mockResolvedValueOnce({ error: { message: 'Write failed' } })
     await act(async () => form.requestSubmit())
     expect(container).toHaveTextContent(copy.status.saveError)
     expect(inputs()[1]).toHaveValue(' https://one.example ')
-    let finish!: (response: Response) => void
-    vi.mocked(fetch).mockReturnValueOnce(
-      new Promise((resolve) => {
-        finish = resolve
-      })
+    let finish!: () => void
+    auth.updateUser.mockImplementationOnce(
+      ({ profile }) =>
+        new Promise((resolve) => {
+          finish = () => {
+            storedProfile = profile
+            resolve({ error: null })
+          }
+        })
     )
     await act(async () => form.requestSubmit())
     expect(inputs()[1]).toBeDisabled()
-    expect(fetch).toHaveBeenLastCalledWith(
-      '/api/users/me/profile',
-      expect.objectContaining({
-        method: 'PATCH',
-        body: JSON.stringify({
-          about: 'First line',
-          profileLinks: ['https://one.example', 'https://one.example'],
-        }),
-      })
-    )
-    await act(async () => finish(Response.json({ success: true })))
+    expect(auth.updateUser).toHaveBeenLastCalledWith({
+      profile: {
+        about: 'First line',
+        profileLinks: ['https://one.example', 'https://one.example'],
+      },
+    })
+    await act(async () => finish())
     expect(container).toHaveTextContent(copy.status.profileSaved)
+    expect(inputs()[1]).toHaveValue('https://one.example')
+    expect(mockRefetch).not.toHaveBeenCalled()
+    expect(auth.getSession).not.toHaveBeenCalled()
     await act(async () => setInputValue(inputs()[1], 'unsaved'))
     await act(async () => root.render(null))
     await act(async () => renderSettings(root, 'en', ProfileSettings))
-    expect(inputs()[1]).toHaveValue('https://two.example')
+    expect(inputs()[1]).toHaveValue('https://one.example')
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => url === '/api/users/me/profile')).toEqual([
+      ['/api/users/me/profile'],
+      ['/api/users/me/profile'],
+    ])
   })
 })
