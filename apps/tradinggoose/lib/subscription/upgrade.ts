@@ -7,14 +7,10 @@ import { organizationKeys } from '@/hooks/queries/organization'
 import { resolveOrganizationUpgradeReference } from './upgrade-target'
 
 const logger = createLogger('SubscriptionUpgrade')
-export interface BillingUpgradeTarget {
-  billingTierId: string
-  displayName: string
-  ownerType: PublicBillingTierDisplay['ownerType']
-  usageScope: PublicBillingTierDisplay['usageScope']
-  seatMode: 'fixed' | 'adjustable'
-  seatCount?: number | null
-}
+export type BillingUpgradeTarget = Pick<
+  PublicBillingTierDisplay,
+  'id' | 'displayName' | 'ownerType' | 'usageScope' | 'seatMode' | 'seatCount'
+>
 
 export function useSubscriptionUpgrade() {
   const { data: session } = useSession()
@@ -70,7 +66,7 @@ export function useSubscriptionUpgrade() {
 
       try {
         const upgradeParams = {
-          plan: targetTier.billingTierId,
+          plan: targetTier.id,
           referenceId,
           successUrl: currentUrl,
           cancelUrl: currentUrl,
@@ -78,7 +74,7 @@ export function useSubscriptionUpgrade() {
         } as const
 
         logger.info('Requesting subscription upgrade', {
-          billingTierId: targetTier.billingTierId,
+          billingTierId: targetTier.id,
           billingTier: targetTier.displayName,
           usageScope: targetTier.usageScope,
           seatMode: targetTier.seatMode,
@@ -100,7 +96,7 @@ export function useSubscriptionUpgrade() {
         }
 
         logger.info('Subscription upgrade completed successfully', {
-          billingTierId: targetTier.billingTierId,
+          billingTierId: targetTier.id,
           billingTier: targetTier.displayName,
           referenceId,
         })

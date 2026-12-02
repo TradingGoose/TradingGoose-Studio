@@ -512,7 +512,7 @@ export async function maybeSendUsageThresholdEmail(params: {
           recommendedTierIncludedUsageLimitUsd: recommendedTier
             ? getTierUsageAllowanceUsd(recommendedTier)
             : null,
-          recommendedTierFeatures: recommendedTier?.pricingFeatures ?? [],
+          recommendedTierFeatures: recommendedTier?.pricingFeatures.map(({ text }) => text) ?? [],
           locale,
         })
 

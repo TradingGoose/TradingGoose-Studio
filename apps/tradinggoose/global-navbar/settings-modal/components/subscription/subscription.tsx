@@ -35,7 +35,6 @@ import {
   type PaygActivationErrorPayload,
   shouldOpenBillingPortalForPaygActivationError,
 } from './payg-ui'
-import { toPlanFeatures, toUpgradeTarget } from './plan-configs'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
@@ -461,7 +460,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
       }
       setIsPrimaryActionPending(true)
       try {
-        await handleUpgrade(toUpgradeTarget(tier), {
+        await handleUpgrade(tier, {
           ...(tier.ownerType === 'organization' && organizationBillingId
             ? { organizationId: organizationBillingId, seats }
             : {}),
@@ -728,7 +727,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
                             ? copy('periods.yearly')
                             : undefined
                       }
-                      features={toPlanFeatures(tier.pricingFeatures)}
+                      features={tier.pricingFeatures}
                       buttonText={
                         isCurrentTier
                           ? copy('titles.current')
@@ -740,7 +739,6 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
                       buttonDisabled={!canManageSelectedPlan || isPrimaryActionPending}
                       isCurrent={isCurrentTier}
                       isError={!isCurrentTier && upgradeError === tier.id}
-                      layout='vertical'
                     />
                   )
                 })}
@@ -756,7 +754,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
                     ? surfaceState.enterprisePlaceholder.description
                     : undefined
                 }
-                features={toPlanFeatures(surfaceState.enterprisePlaceholder.pricingFeatures)}
+                features={surfaceState.enterprisePlaceholder.pricingFeatures}
                 buttonText={copy('actions.contact')}
                 onButtonClick={() => openContactUrl(enterpriseContactUrl)}
                 layout={surfaceState.visiblePlanTiers.length === 1 ? 'vertical' : 'horizontal'}

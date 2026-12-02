@@ -1,3 +1,5 @@
+import type { BillingTierFeature } from '@tradinggoose/db/schema'
+
 /**
  * Billing System Types
  * Centralized type definitions for the billing system
@@ -63,7 +65,7 @@ export interface BillingTierSummary {
   workflowModelCostMultiplier: number
   functionExecutionMultiplier: number
   copilotCostMultiplier: number
-  pricingFeatures: string[]
+  pricingFeatures: BillingTierFeature[]
   isPublic: boolean
   hasStripeMonthlyPriceId: boolean
 }

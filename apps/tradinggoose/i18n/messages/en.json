@@ -21270,7 +21270,6 @@
         "nodeNotFound": "Node not found",
         "selectedNodeUnavailable": "The selected node is no longer available.",
         "missingBlockConfiguration": "Missing block configuration for `{type}`.",
-        "controlsUnavailable": "Controls unavailable",
         "saveName": "Save name",
         "renameNode": "Rename node",
         "locked": "Locked",
@@ -21297,6 +21296,7 @@
           "autoLayoutLockedBlocks": "Auto-layout is disabled when blocks are locked",
           "autoLayoutWhileRunning": "Cannot auto-layout while workflow is running",
           "applyingAutoLayout": "Applying auto-layout...",
+          "autoLayoutFailed": "Could not apply auto layout.",
           "cancelExecution": "Cancel execution",
           "workflowHasErrors": "Workflow Has Errors",
           "nestedSubflowsUnsupported": "Nested subflows are not supported. Remove subflow blocks from inside other subflow blocks.",
@@ -21304,10 +21304,7 @@
           "writePermissionRequiredToRunWorkflows": "Write permission required to run workflows",
           "usageLimitExceeded": "Usage Limit Exceeded",
           "usageLimitExceededDescription": "You've used {currentUsage}$ of {limit}$. Upgrade your plan to continue.",
-          "run": "Run",
-          "runningWorkflow": "Running workflow…",
-          "workflowCompleted": "Workflow completed.",
-          "workflowFailed": "Workflow failed: {error}"
+          "run": "Run"
         },
         "floatingControls": {
           "zoomOut": "Zoom Out",
@@ -21407,7 +21404,6 @@
         "deploymentSettings": "Deployment Settings",
         "deployWorkflow": "Deploy Workflow",
         "deployApi": "Deploy API",
-        "needsRedeployment": "Needs Redeployment",
         "deployWorkflowTitle": "Deploy Workflow",
         "deployVersion": "Deploy {versionName}",
         "active": "active",
@@ -23294,7 +23290,12 @@
           "description": "Description",
           "descriptionHint": "Short description shown in billing.",
           "pricingFeatures": "Pricing Features",
-          "pricingFeaturesHint": "One feature per line."
+          "featureIcon": "Choose icon for feature",
+          "featureText": "Feature text",
+          "searchIcons": "Search Lucide icons",
+          "noIconsFound": "No matching icons",
+          "newFeature": "New feature",
+          "removeFeature": "Remove feature"
         },
         "pricing": {
           "monthlyTitle": "Monthly Checkout",

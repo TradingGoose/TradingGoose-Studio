@@ -30,7 +30,11 @@ vi.mock('@/widgets/widgets/editor_workflow/copy', () => ({
 it('closes an open deploy modal when the workflow becomes read-only', async () => {
   const container = document.createElement('div')
   const root = createRoot(container)
-  const props = { userPermissions: { canAdmin: true } } as any
+  const props = {
+    userPermissions: { canAdmin: true },
+    isDeployed: true,
+    needsRedeployment: true,
+  } as any
   const render = async (canEdit: boolean) => {
     await act(async () => {
       root.render(<DeploymentControls {...props} canEdit={canEdit} />)
@@ -38,7 +42,9 @@ it('closes an open deploy modal when the workflow becomes read-only', async () =
   }
 
   await render(true)
-  act(() => container.querySelector('button')?.click())
+  const button = container.querySelector('button')!
+  expect(button.parentElement?.children).toHaveLength(1)
+  act(() => button.click())
   expect(mocks.modalOpen).toBe(true)
   await render(false)
   expect(container.querySelector('button')?.disabled).toBe(true)

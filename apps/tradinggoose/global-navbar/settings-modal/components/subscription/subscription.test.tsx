@@ -399,7 +399,7 @@ describe('Subscription billing subject', () => {
     )
     await act(async () => confirm?.click())
     expect(mocks.handleUpgrade).toHaveBeenCalledWith(
-      expect.objectContaining({ billingTierId: 'tier-org-private', ownerType: 'organization' }),
+      expect.objectContaining({ id: 'tier-org-private', ownerType: 'organization' }),
       { organizationId: 'org-billing', seats: 7 }
     )
     const fixedPlan = Array.from(container.querySelectorAll('button')).find((button) =>
@@ -407,7 +407,7 @@ describe('Subscription billing subject', () => {
     )
     await act(async () => fixedPlan?.click())
     expect(mocks.handleUpgrade).toHaveBeenLastCalledWith(
-      expect.objectContaining({ billingTierId: 'tier-org-public' }),
+      expect.objectContaining({ id: 'tier-org-public' }),
       { organizationId: 'org-billing', seats: undefined }
     )
   })

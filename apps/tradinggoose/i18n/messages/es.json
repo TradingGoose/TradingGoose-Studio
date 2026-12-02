@@ -21270,7 +21270,6 @@
         "nodeNotFound": "No se encontró el nodo",
         "selectedNodeUnavailable": "El nodo seleccionado ya no está disponible.",
         "missingBlockConfiguration": "Falta la configuración del bloque para `{type}`.",
-        "controlsUnavailable": "Controles no disponibles",
         "saveName": "Guardar nombre",
         "renameNode": "Renombrar nodo",
         "locked": "Bloqueado",
@@ -21297,6 +21296,7 @@
           "autoLayoutLockedBlocks": "El diseño automático está deshabilitado cuando hay bloques bloqueados",
           "autoLayoutWhileRunning": "No se puede aplicar diseño automático mientras el flujo está en ejecución",
           "applyingAutoLayout": "Aplicando diseño automático...",
+          "autoLayoutFailed": "No se pudo aplicar el diseño automático.",
           "cancelExecution": "Cancelar ejecución",
           "workflowHasErrors": "El flujo tiene errores",
           "nestedSubflowsUnsupported": "Los subflujos anidados no son compatibles. Elimina los bloques de subflujo dentro de otros bloques de subflujo.",
@@ -21304,10 +21304,7 @@
           "writePermissionRequiredToRunWorkflows": "Se requieren permisos de escritura para ejecutar flujos",
           "usageLimitExceeded": "Límite de uso superado",
           "usageLimitExceededDescription": "Has usado {currentUsage}$ de {limit}$. Actualiza tu plan para continuar.",
-          "run": "Ejecutar",
-          "runningWorkflow": "Ejecutando flujo de trabajo…",
-          "workflowCompleted": "Flujo de trabajo completado.",
-          "workflowFailed": "Error del flujo de trabajo: {error}"
+          "run": "Ejecutar"
         },
         "floatingControls": {
           "zoomOut": "Alejar",
@@ -21407,7 +21404,6 @@
         "deploymentSettings": "Configuración de despliegue",
         "deployWorkflow": "Desplegar flujo",
         "deployApi": "Desplegar API",
-        "needsRedeployment": "Necesita redepliegue",
         "deployWorkflowTitle": "Desplegar flujo",
         "deployVersion": "Desplegar {versionName}",
         "active": "activo",
@@ -23294,7 +23290,12 @@
           "description": "Descripción",
           "descriptionHint": "Descripción corta mostrada en facturación.",
           "pricingFeatures": "Funciones de precios",
-          "pricingFeaturesHint": "Una función por línea."
+          "featureIcon": "Elegir icono para la función",
+          "featureText": "Texto de la función",
+          "searchIcons": "Buscar iconos de Lucide",
+          "noIconsFound": "No se encontraron iconos",
+          "newFeature": "Nueva función",
+          "removeFeature": "Eliminar función"
         },
         "pricing": {
           "monthlyTitle": "Pago mensual",
