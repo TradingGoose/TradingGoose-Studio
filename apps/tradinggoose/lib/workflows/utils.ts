@@ -216,16 +216,8 @@ export async function updateWorkflowRunCounts(workflowId: string, runs = 1) {
  * @param tools - The tools array to sanitize
  * @returns A sanitized tools array
  */
-function sanitizeToolsForComparison(tools: any[] | undefined): any[] {
-  if (!Array.isArray(tools)) {
-    return []
-  }
-
-  return tools.map((tool) => {
-    // Remove UI-only field: isExpanded
-    const { isExpanded, ...cleanTool } = tool
-    return cleanTool
-  })
+function sanitizeToolsForComparison(tools: any[]): any[] {
+  return tools.map(({ isExpanded, instanceId, ...tool }) => tool)
 }
 
 /**

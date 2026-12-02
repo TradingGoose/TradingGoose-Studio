@@ -34,6 +34,20 @@ const baseState = {
 }
 
 describe('hasWorkflowChanged', () => {
+  it('ignores a tool editor instance ID and detects changes to its parameters', () => {
+    const stateWithTool = (tool: Record<string, unknown>) => ({
+      ...baseState,
+      blocks: { agent: { type: 'agent', subBlocks: { tools: { value: [tool] } } } as any },
+    })
+    const tool = { toolId: 'serper_search', isExpanded: false, params: { query: 'before' } }
+    const deployed = stateWithTool(tool)
+    const initialized = { ...tool, instanceId: 'editor-row' }
+    expect(hasWorkflowChanged(stateWithTool(initialized), deployed)).toBe(false)
+    expect(
+      hasWorkflowChanged(stateWithTool({ ...initialized, params: { query: 'after' } }), deployed)
+    ).toBe(true)
+  })
+
   it('detects variable-only workflow changes', () => {
     const deployedState = {
       ...baseState,
