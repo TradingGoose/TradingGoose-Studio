@@ -2324,6 +2324,7 @@
         "loadError": "Unable to load profile details. Reopen Profile to try again.",
         "profilePicture": "Profile Picture",
         "profilePictureAlt": "Profile picture",
+        "removePicture": "Remove profile picture",
         "dropImage": "Drop an image or click to upload",
         "imageHint": "PNG or JPG, max 5MB",
         "displayName": "Display name",

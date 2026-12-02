@@ -21,18 +21,19 @@ vi.mock('@/lib/auth', () => ({ getSession: () => (signedIn() ? { user: owner } :
 vi.mock('@/lib/auth/hybrid', () => ({
   checkHybridAuth: () => ({ success: signedIn(), userId: owner.id }),
 }))
-vi.mock('@tradinggoose/db', () => ({
-  db: {
+vi.mock('@tradinggoose/db', () => {
+  const queries = {
     select: () => ({ from: () => ({ where: selectWhere }) }),
     update: () => ({
-      set: ({ image }: { image: string }) => ({
+      set: ({ image }: { image: string | null }) => ({
         where: () => ({
           returning: () => [Object.assign(owner, { image })],
         }),
       }),
     }),
-  },
-}))
+  }
+  return { db: { ...queries, transaction: (run: (tx: typeof queries) => unknown) => run(queries) } }
+})
 vi.mock('@/lib/uploads', async () => import('@/lib/uploads/core/setup'))
 vi.mock('@/lib/workflows/utils', () => ({}))
 vi.mock('@/lib/uploads/contexts/workspace', () => ({
@@ -44,6 +45,7 @@ vi.mock('@/lib/uploads/core/setup.server', () => ({
 vi.mock('fs/promises', async (original) => ({
   ...(await original<typeof import('fs/promises')>()),
   mkdir: vi.fn(),
+  unlink: (path: string) => objects.delete(path),
   writeFile: (path: string, bytes: Buffer) => objects.set(path, bytes),
   readFile: (path: string) => read(path),
   open: async (path: string) => ({
@@ -70,6 +72,8 @@ vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
   sanitizeFilenameForMetadata: (name: string) => name,
   downloadFromS3: (key: string, config: { bucket: string }, maxBytes?: number) =>
     read(`${config.bucket}/${key}`, maxBytes),
+  deleteFromS3: (key: string, config: { bucket: string }) =>
+    objects.delete(`${config.bucket}/${key}`),
 }))
 vi.mock('@aws-sdk/s3-request-presigner', () => ({
   getSignedUrl: (_client: unknown, { input }: { input: { Bucket: string; Key: string } }) =>
@@ -91,10 +95,14 @@ vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
   downloadFromAzure: (key: string, config: { containerName: string }, maxBytes?: number) =>
     read(`${config.containerName}/${key}`, maxBytes),
   getPresignedUrlWithConfig: signAzureDownload,
+  deleteFromAzure: (key: string, config: { containerName: string }) =>
+    objects.delete(`${config.containerName}/${key}`),
 }))
 vi.mock('@/lib/uploads/providers/vercel/vercel-client', () => ({
   downloadFromVercel: (key: string, config: { token: string }, maxBytes?: number) =>
     read(`${config.token}/${key}`, maxBytes),
+  deleteFromVercel: (key: string, config: { token: string }) =>
+    objects.delete(`${config.token}/${key}`),
 }))
 
 const origin = 'http://localhost'
@@ -109,7 +117,7 @@ beforeEach(() => {
   objects.clear()
   owner.image = null
   signedIn.mockReturnValue(true)
-  selectWhere.mockReturnValue({ limit: () => [owner] })
+  selectWhere.mockReturnValue({ limit: () => [owner], for: () => [owner] })
 })
 afterEach(() => vi.unstubAllEnvs())
 
@@ -202,10 +210,15 @@ describe.each([
       expect(key.endsWith(`.${format}`)).toBe(true)
       expect(new URL(path, origin).searchParams.get('context')).toBe('general')
       expect([...objects.keys()]).toEqual([location])
+      const previousKey = 'profile-pictures/owner-1/previous.png'
+      const previousLocation = location.replace(key, previousKey)
+      owner.image = `/api/files/serve/${previousKey}?context=general`
+      objects.set(previousLocation, Buffer.from('previous photo'))
       const saved = await PATCH(
         request('/api/users/me/profile', 'PATCH', JSON.stringify({ image: path }))
       )
       expect((await saved.json()).user.image).toBe(path)
+      expect(objects.has(previousLocation)).toBe(false)
       const parts = new URL(path, origin).pathname
         .replace('/api/files/serve/', '')
         .split('/')
@@ -218,7 +231,7 @@ describe.each([
       signedIn.mockReturnValue(false)
       expect((await serveOwner()).status).toBe(401)
       const publicImage = await avatar(request('/api/users/jane.doe/avatar', 'GET'), { params })
-      expect(new PgDialect().sqlToQuery(selectWhere.mock.calls[0][0])).toMatchObject({
+      expect(new PgDialect().sqlToQuery(selectWhere.mock.lastCall![0])).toMatchObject({
         sql: '"user"."username" = $1',
         params: ['jane.doe'],
       })

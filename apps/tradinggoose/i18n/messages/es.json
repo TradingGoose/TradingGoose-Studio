@@ -2324,6 +2324,7 @@
         "loadError": "No se pudieron cargar los detalles. Vuelve a abrir Perfil para intentarlo de nuevo.",
         "profilePicture": "Foto de perfil",
         "profilePictureAlt": "Foto de perfil",
+        "removePicture": "Eliminar foto de perfil",
         "dropImage": "Arrastre una imagen o haga clic para subir",
         "imageHint": "PNG o JPG, máximo 5 MB",
         "displayName": "Nombre visible",

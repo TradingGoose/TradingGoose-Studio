@@ -1,7 +1,8 @@
 'use client'
 
-import { type ChangeEvent, type DragEvent, useEffect, useState } from 'react'
+import { type DragEvent, useEffect, useState } from 'react'
 import { AlertCircle, Loader2 } from 'lucide-react'
+import { useParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
@@ -11,7 +12,7 @@ import type { UserProfile } from '@/lib/auth/profile'
 import { useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { AppSession } from '@/lib/session/session-context'
-import { Link } from '@/i18n/navigation'
+import { Link, useRouter } from '@/i18n/navigation'
 import { useProfilePictureUpload } from '../hooks/use-profile-picture-upload'
 import { ProfileNameField } from '../shared/profile-name-field'
 import { ProfileDetailsForm } from './profile-details-form'
@@ -26,6 +27,12 @@ export function ProfileSettings() {
 
 function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['user']> }) {
   const t = useTranslations('workspace.settingsModal.profile')
+  const { username: pageUsername } = useParams<{ username?: string }>()
+  const router = useRouter()
+  const refreshPublicProfile =
+    user.username && pageUsername?.toLowerCase() === user.username.toLowerCase()
+      ? router.refresh
+      : undefined
   const userId = user.id
   const [displayName, setDisplayName] = useState(user.name ?? '')
   const [userImage, setUserImage] = useState(user.image ?? null)
@@ -63,6 +70,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
           new CustomEvent('user-avatar-updated', { detail: { url: imageUrl, version } })
         )
       }
+      refreshPublicProfile?.()
     } catch (error) {
       logger.error('Failed to update profile picture', error)
       const errorMessage =
@@ -72,7 +80,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
     }
   }
 
-  const { previewUrl, fileInputRef, handleThumbnailClick, handleFileChange, isUploading } =
+  const { previewUrl, fileInputRef, handleThumbnailClick, savePicture, isUploading } =
     useProfilePictureUpload({
       messages: {
         fileTooLarge: (fileName) => t('status.profilePictureFileTooLarge', { name: fileName }),
@@ -139,6 +147,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
           new CustomEvent('user-name-updated', { detail: { name: nextDisplayName } })
         )
       }
+      refreshPublicProfile?.()
     } catch (error) {
       logger.error('Error updating display name:', error)
       return t('status.unableToUpdateName')
@@ -165,12 +174,8 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
     event.stopPropagation()
     setIsDragActive(false)
 
-    if (!isUploading && event.dataTransfer.files?.length) {
-      const syntheticEvent = {
-        target: { files: event.dataTransfer.files },
-      } as unknown as ChangeEvent<HTMLInputElement>
-      void handleFileChange(syntheticEvent)
-    }
+    const file = event.dataTransfer.files[0]
+    if (!isUploading && file) void savePicture(file)
   }
 
   const image = previewUrl || userImage || DEFAULT_AVATAR_SRC
@@ -180,12 +185,9 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
       : image
 
   return (
-    <fieldset
-      disabled={!details && !loadFailed}
-      className='min-w-0 bg-background p-6 [container-type:inline-size]'
-    >
-      <div className='grid gap-6 [@container(min-width:40rem)]:grid-cols-[240px_minmax(0,1fr)]'>
-        <Card className='border-none shadow-none'>
+    <fieldset disabled={!details && !loadFailed} className='min-w-0 bg-background p-6'>
+      <div className='flex flex-wrap gap-6'>
+        <Card className='min-w-0 grow basis-56 border-none shadow-none'>
           <CardHeader className='pb-4'>
             <CardTitle className='font-semibold text-base'>{t('profilePicture')}</CardTitle>
           </CardHeader>
@@ -196,14 +198,18 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
               aria-label={t('profilePicture')}
               className='hidden'
               ref={fileInputRef}
-              onChange={handleFileChange}
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                if (file) void savePicture(file)
+                event.target.value = ''
+              }}
               disabled={isUploading}
             />
             <div onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
               <Button
                 type='button'
                 variant='outline'
-                className={`h-auto w-full flex-col gap-2 whitespace-normal border-2 border-dashed px-4 py-6 ${isDragActive ? 'border-primary bg-primary/10' : ''}`}
+                className={`h-auto w-full flex-col gap-2 whitespace-normal border-2 border-dashed py-6 ${isDragActive ? 'border-primary bg-primary/10' : ''}`}
                 onClick={handleThumbnailClick}
                 disabled={isUploading}
                 aria-busy={isUploading}
@@ -221,6 +227,17 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
                 <span className='text-muted-foreground text-xs'>{t('imageHint')}</span>
               </Button>
             </div>
+            {userImage && (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                disabled={isUploading}
+                onClick={() => void savePicture(null)}
+              >
+                {t('removePicture')}
+              </Button>
+            )}
             {profilePictureError && (
               <p role='alert' className='flex items-center gap-2 text-destructive text-xs'>
                 <AlertCircle className='size-4' />
@@ -229,7 +246,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
             )}
           </CardContent>
         </Card>
-        <div className='min-w-0 space-y-5'>
+        <div className='min-w-0 grow basis-96 space-y-5'>
           <p className='text-muted-foreground text-sm'>
             {t('publicNote')}{' '}
             {user.username && (
@@ -239,7 +256,7 @@ function ProfileEditor({ user }: { user: NonNullable<NonNullable<AppSession>['us
             )}
           </p>
           <ProfileNameField id='displayName' value={displayName} onSave={saveDisplayName} />
-          {details && <ProfileDetailsForm initial={details} />}
+          {details && <ProfileDetailsForm initial={details} onSaved={refreshPublicProfile} />}
           {loadFailed && (
             <p role='alert' className='text-destructive text-sm'>
               {t('loadError')}

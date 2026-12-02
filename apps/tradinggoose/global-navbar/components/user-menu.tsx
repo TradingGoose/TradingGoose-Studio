@@ -175,22 +175,21 @@ export function UserMenu({
   }, [userId])
 
   useEffect(() => {
-    if (!userId || typeof window === 'undefined') return
+    if (!userId || typeof window === 'undefined') {
+      setAvatarOverride({ url: null, version: null })
+      return
+    }
 
     const readStoredAvatar = () => {
-      const storedVersion = window.localStorage.getItem(`user-avatar-version-${userId}`)
-      const storedUrl = window.localStorage.getItem(`user-avatar-url-${userId}`)
-      if (storedVersion || storedUrl !== null) {
-        setAvatarOverride((prev) => ({
-          url: storedUrl !== null ? storedUrl || null : prev.url,
-          version: storedVersion ?? prev.version,
-        }))
-      }
+      setAvatarOverride({
+        url: window.localStorage.getItem(`user-avatar-url-${userId}`),
+        version: window.localStorage.getItem(`user-avatar-version-${userId}`),
+      })
     }
 
     const handleStorage = (event: StorageEvent) => {
-      if (!event.key) return
       if (
+        event.key === null ||
         event.key === `user-avatar-version-${userId}` ||
         event.key === `user-avatar-url-${userId}`
       ) {
@@ -210,8 +209,9 @@ export function UserMenu({
       >
       const detail = customEvent.detail
       setAvatarOverride((prev) => ({
-        url: detail && 'url' in detail ? (detail?.url ?? null) : prev.url,
-        version: detail && 'version' in detail ? (detail?.version ?? Date.now()) : Date.now(),
+        // Profile settings stores an empty URL when the owner removes their picture.
+        url: detail?.url === undefined ? prev.url : (detail.url ?? ''),
+        version: detail?.version ?? Date.now(),
       }))
     }
 
