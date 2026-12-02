@@ -1,5 +1,3 @@
-export const sensitiveTelemetryField = /password|token|secret|key|auth|credential|private/i
-
 const REDACTED_VALUE = '[redacted]'
 const CIRCULAR_VALUE = '[Circular]'
 const TRUNCATED_VALUE = '[truncated]'

@@ -603,11 +603,13 @@ describe('Executor', () => {
             data: expect.objectContaining(completedTiming),
           })
         )
-        expect(track).toHaveBeenCalledWith(
-          'workflow',
-          'block_execution',
-          expect.objectContaining(completedTiming)
-        )
+        expect(track).toHaveBeenCalledWith({
+          category: 'workflow',
+          action: 'block_execution',
+          durationMs: 183,
+          iterationIndex: undefined,
+          success: true,
+        })
       } finally {
         clock.mockRestore()
         track.mockRestore()

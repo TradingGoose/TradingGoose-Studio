@@ -55,10 +55,10 @@ export const useGeneralStore = create<GeneralStore>()(
             if (get().isTelemetryLoading) return
 
             const previous = get().telemetryEnabled
-            set({ telemetryEnabled, isTelemetryLoading: true })
+            set({ telemetryEnabled: false, isTelemetryLoading: true })
             try {
               await get().updateSetting('telemetryEnabled', telemetryEnabled)
-              set({ isTelemetryLoading: false })
+              set({ telemetryEnabled, isTelemetryLoading: false })
             } catch (error) {
               set({ telemetryEnabled: previous, isTelemetryLoading: false })
               logger.error('Failed to update telemetryEnabled, rolled back:', error)

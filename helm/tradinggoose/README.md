@@ -480,6 +480,8 @@ This creates persistent volume claims that can be shared across multiple pods fo
 
 The chart sets `app.env.NEXT_TELEMETRY_DISABLED` to `"1"`, disabling Studio telemetry and analytics. To export Studio traces, set it to `"0"` and set `app.env.TELEMETRY_ENDPOINT` to the collector's full HTTP `/v1/traces` URL. The separate `telemetry.enabled` option deploys the collector.
 
+When both `networkPolicy.enabled` and `telemetry.enabled` are true, add a `networkPolicy.egress` rule allowing TCP port `4318` to the collector pods in the release namespace. Match `app.kubernetes.io/component: telemetry` and `app.kubernetes.io/instance` set to your Helm release name.
+
 Enable comprehensive telemetry collection with OpenTelemetry:
 
 ```yaml

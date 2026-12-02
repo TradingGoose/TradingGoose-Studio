@@ -3,37 +3,74 @@ import { useGeneralStore } from './stores/settings/general/store'
 
 let vitalsObserver: PerformanceObserver | undefined
 let clsValue = 0
+let lcpTracked = false
+let pageHidden = false
 
-function trackError(action: string, message: string) {
-  queueTelemetry('error', action, { message, url: window.location.pathname })
+function trackVital(label: 'LCP' | 'CLS' | 'FID', value: number) {
+  queueTelemetry({ category: 'performance', action: 'web_vital', label, value }, pageHidden)
 }
 
-function trackVital(label: string, value: number, entryType: string) {
-  queueTelemetry('performance', 'web_vital', { label, value, entryType })
+function recordVitals(entries: PerformanceEntry[]) {
+  if (!canCollectClientTelemetry()) return
+  let lastPaint: PerformanceEntry | undefined
+  for (const entry of entries) {
+    if (entry.entryType === 'largest-contentful-paint') {
+      lastPaint = entry
+    } else if (entry.entryType === 'layout-shift') {
+      const shift = entry as PerformanceEntry & { hadRecentInput: boolean; value: number }
+      if (!shift.hadRecentInput) clsValue += shift.value
+    } else if (entry.entryType === 'first-input') {
+      trackVital('FID', (entry as PerformanceEventTiming).processingStart - entry.startTime)
+    }
+  }
+  if (lastPaint && !lcpTracked) {
+    lcpTracked = true
+    trackVital('LCP', lastPaint.startTime)
+  }
 }
 
-useGeneralStore.subscribe(({ telemetryEnabled }) => {
+function observeVitals(buffered: boolean) {
+  if (!vitalsObserver || pageHidden || !canCollectClientTelemetry()) return
+  for (const type of ['largest-contentful-paint', 'layout-shift', 'first-input']) {
+    if (PerformanceObserver.supportedEntryTypes.includes(type)) {
+      vitalsObserver.observe({ type, buffered })
+    }
+  }
+}
+
+useGeneralStore.subscribe(({ telemetryEnabled }, previous) => {
   if (!telemetryEnabled) {
     flushTelemetry()
     clsValue = 0
-    vitalsObserver?.takeRecords()
+    vitalsObserver?.disconnect()
+  } else if (!previous.telemetryEnabled) {
+    observeVitals(false)
   }
 })
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') flushTelemetry()
+  if (document.visibilityState === 'hidden') flushTelemetry(true)
 })
 window.addEventListener('pagehide', () => {
-  if (clsValue > 0) {
-    trackVital('CLS', clsValue, 'layout-shift')
+  pageHidden = true
+  if (vitalsObserver) {
+    recordVitals(vitalsObserver.takeRecords())
+    if (clsValue > 0) trackVital('CLS', clsValue)
     clsValue = 0
+    lcpTracked = false
+    vitalsObserver.disconnect()
   }
-  vitalsObserver?.disconnect()
-  flushTelemetry()
+  flushTelemetry(true)
+})
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) {
+    pageHidden = false
+    observeVitals(false)
+  }
 })
 
 window.addEventListener('error', (event) => {
-  if (!event.defaultPrevented) trackError('unhandled_error', event.message)
+  if (!event.defaultPrevented) queueTelemetry({ category: 'error', action: 'unhandled_error' })
 })
 window.addEventListener(
   'unhandledrejection',
@@ -50,9 +87,8 @@ window.addEventListener(
       event.preventDefault()
       return
     }
-    if (!event.defaultPrevented) {
-      trackError('unhandled_rejection', error instanceof Error ? error.message : String(error))
-    }
+    if (!event.defaultPrevented)
+      queueTelemetry({ category: 'error', action: 'unhandled_rejection' })
   },
   { capture: true }
 )
@@ -66,32 +102,8 @@ window.addEventListener(
       Math.random() >= 0.1
     )
       return
-    let lcpTracked = false
-    vitalsObserver = new PerformanceObserver((list) => {
-      if (!canCollectClientTelemetry()) return
-      const lcp = list.getEntriesByType('largest-contentful-paint').at(-1)
-      if (lcp && !lcpTracked) {
-        lcpTracked = true
-        trackVital('LCP', lcp.startTime, lcp.entryType)
-      }
-      for (const entry of list.getEntries()) {
-        if (entry.entryType === 'layout-shift') {
-          const shift = entry as PerformanceEntry & { hadRecentInput: boolean; value: number }
-          if (!shift.hadRecentInput) clsValue += shift.value
-        } else if (entry.entryType === 'first-input') {
-          trackVital(
-            'FID',
-            (entry as PerformanceEventTiming).processingStart - entry.startTime,
-            entry.entryType
-          )
-        }
-      }
-    })
-    for (const type of ['largest-contentful-paint', 'layout-shift', 'first-input']) {
-      if (PerformanceObserver.supportedEntryTypes.includes(type)) {
-        vitalsObserver.observe({ type, buffered: true })
-      }
-    }
+    vitalsObserver = new PerformanceObserver((list) => recordVitals(list.getEntries()))
+    observeVitals(true)
   },
   { once: true }
 )

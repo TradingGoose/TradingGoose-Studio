@@ -213,11 +213,11 @@ export class Executor {
     let finalOutput: NormalizedBlockOutput = this.checkpoint?.finalOutput ?? {}
 
     // Track workflow execution start
-    queueTelemetry('workflow', 'workflow_execution_started', {
-      workflowId,
+    queueTelemetry({
+      category: 'workflow',
+      action: 'workflow_execution_started',
       blockCount: this.actualWorkflow.blocks.length,
       connectionCount: this.actualWorkflow.connections.length,
-      startTime: startTime.toISOString(),
     })
 
     this.validateWorkflow(triggerBlockId)
@@ -303,12 +303,12 @@ export class Executor {
 
       // Handle cancellation
       if (this.isCancelled) {
-        queueTelemetry('workflow', 'workflow_execution_cancelled', {
-          workflowId,
+        queueTelemetry({
+          category: 'workflow',
+          action: 'workflow_execution_cancelled',
           duration,
           blockCount: this.actualWorkflow.blocks.length,
           executedBlockCount: context.executedBlocks.size,
-          startTime: startTime.toISOString(),
         })
 
         return {
@@ -327,13 +327,12 @@ export class Executor {
         }
       }
 
-      queueTelemetry('workflow', 'workflow_execution_completed', {
-        workflowId,
+      queueTelemetry({
+        category: 'workflow',
+        action: 'workflow_execution_completed',
         duration,
         blockCount: this.actualWorkflow.blocks.length,
         executedBlockCount: context.executedBlocks.size,
-        startTime: startTime.toISOString(),
-        endTime: endTime.toISOString(),
         success: true,
       })
 
@@ -356,10 +355,10 @@ export class Executor {
       const duration = previousDuration + Date.now() - startTime.getTime()
 
       // Track workflow execution failure
-      queueTelemetry('workflow', 'workflow_execution_failed', {
-        workflowId,
+      queueTelemetry({
+        category: 'workflow',
+        action: 'workflow_execution_failed',
         duration,
-        error: this.extractErrorMessage(error),
         executedBlockCount: context.executedBlocks.size,
         blockLogs: context.blockLogs.length,
       })
@@ -1693,13 +1692,10 @@ export class Executor {
           })
         }
 
-        queueTelemetry('workflow', 'block_execution', {
-          workflowId: context.workflowId,
-          blockId: block.id,
-          virtualBlockId: parallelInfo ? blockId : undefined,
+        queueTelemetry({
+          category: 'workflow',
+          action: 'block_execution',
           iterationIndex: parallelInfo?.iterationIndex,
-          blockType: block.metadata?.id || 'unknown',
-          blockName: block.metadata?.name || 'Unnamed Block',
           durationMs: Math.round(executionTime),
           success: true,
         })
@@ -1818,16 +1814,11 @@ export class Executor {
           }
         }
 
-        queueTelemetry('workflow', 'block_execution_error', {
-          workflowId: context.workflowId,
-          blockId: block.id,
-          virtualBlockId: parallelInfo ? blockId : undefined,
+        queueTelemetry({
+          category: 'workflow',
+          action: 'block_execution_error',
           iterationIndex: parallelInfo?.iterationIndex,
-          blockType: block.metadata?.id || 'unknown',
-          blockName: block.metadata?.name || 'Unnamed Block',
           durationMs: blockLog.durationMs,
-          errorType: error.name || 'Error',
-          errorMessage: this.extractErrorMessage(error),
         })
 
         const executionError = Object.assign(new Error(errorMessage), failure)
@@ -1843,15 +1834,11 @@ export class Executor {
       }
 
       // Track block execution start
-      queueTelemetry('workflow', 'block_execution_start', {
-        workflowId: context.workflowId,
-        blockId: block.id,
-        virtualBlockId: parallelInfo ? blockId : undefined,
+      queueTelemetry({
+        category: 'workflow',
+        action: 'block_execution_start',
         iterationIndex: parallelInfo?.iterationIndex,
-        blockType: block.metadata?.id || 'unknown',
-        blockName: block.metadata?.name || 'Unnamed Block',
         inputSize: Object.keys(inputs).length,
-        startTime: new Date().toISOString(),
       })
 
       // Find the appropriate handler

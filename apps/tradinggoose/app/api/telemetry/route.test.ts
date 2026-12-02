@@ -3,7 +3,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { POST } from './route'
 
 const send = vi.mocked(fetch)
-const event = { category: 'batch', action: 'client_events', events: [{ duration: 42 }] }
+const error = { category: 'error', action: 'unhandled_rejection' }
+const workflow = { category: 'workflow', action: 'block_execution', durationMs: 42 }
+const event = {
+  category: 'batch',
+  action: 'client_events',
+  events: [
+    { ...error, message: 'payment for alice@example.com', url: '/account/alice' },
+    { ...workflow, blockName: 'Alice', context: { account: 'alice' } },
+  ],
+  note: 'alice@example.com',
+}
 const request = (body = JSON.stringify(event)) =>
   new NextRequest('http://localhost/api/telemetry', { method: 'POST', body })
 beforeEach(() => {
@@ -31,16 +41,17 @@ it.each([200, 503, new DOMException('timed out', 'TimeoutError')])(
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ success: true, forwarded: outcome === 200 })
     expect(send).toHaveBeenCalledOnce()
-    const span = JSON.parse(send.mock.calls[0][1]!.body as string).resourceSpans[0].scopeSpans[0]
-      .spans[0]
+    const body = send.mock.calls[0][1]!.body as string
+    const span = JSON.parse(body).resourceSpans[0].scopeSpans[0].spans[0]
     expect(span.traceId).toMatch(/^[0-9a-f]{32}$/)
     expect(span.spanId).toMatch(/^[0-9a-f]{16}$/)
     expect(span.name).toBe('batch.client_events')
     expect(span.endTimeUnixNano).toBe(span.startTimeUnixNano)
     expect(span.attributes).toContainEqual({
       key: 'events',
-      value: { stringValue: '[{"duration":42}]' },
+      value: { stringValue: JSON.stringify([error, workflow]) },
     })
+    expect(body).not.toMatch(/alice/i)
   }
 )
 
@@ -50,10 +61,23 @@ it('skips export when no collector is configured', async () => {
   expect(send).not.toHaveBeenCalled()
 })
 
-it.each(['{', '{}', '{"category":"consent","action":"secret"}'])(
-  'rejects malformed or sensitive telemetry: %s',
-  async (body) => {
-    expect((await POST(request(body))).status).toBe(400)
-    expect(send).not.toHaveBeenCalled()
-  }
-)
+it('applies the same field policy to a direct event', async () => {
+  send.mockResolvedValueOnce(new Response())
+  expect((await POST(request(JSON.stringify(event.events[0])))).status).toBe(200)
+  const body = send.mock.calls[0][1]!.body as string
+  expect(body).toContain('error.unhandled_rejection')
+  expect(body).not.toMatch(/alice/i)
+})
+
+it.each([
+  '{',
+  '{}',
+  '{"category":"consent","action":"secret"}',
+  JSON.stringify({
+    ...event,
+    events: [{ ...workflow, durationMs: 'alice@example.com' }],
+  }),
+])('rejects malformed or sensitive telemetry: %s', async (body) => {
+  expect((await POST(request(body))).status).toBe(400)
+  expect(send).not.toHaveBeenCalled()
+})
