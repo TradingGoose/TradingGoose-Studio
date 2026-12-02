@@ -104,25 +104,13 @@ export function findLocalFile(filename: string): string | null {
     assertStorageReferenceAccess(filename)
     const sanitizedFilename = sanitizeFilename(filename)
 
-    const possiblePaths = [
-      join(UPLOAD_DIR, sanitizedFilename),
-      join(process.cwd(), 'uploads', sanitizedFilename),
-    ]
-
-    for (const path of possiblePaths) {
-      const resolvedPath = resolve(path)
-      const allowedDirs = [resolve(UPLOAD_DIR), resolve(process.cwd(), 'uploads')]
-
-      const isWithinAllowedDir = allowedDirs.some(
-        (allowedDir) => resolvedPath.startsWith(allowedDir + sep) || resolvedPath === allowedDir
-      )
-
-      if (!isWithinAllowedDir) {
-        continue
-      }
-
-      if (existsSync(resolvedPath)) {
-        return resolvedPath
+    for (const directory of [resolve(UPLOAD_DIR), join(process.cwd(), 'uploads')]) {
+      const filePath = join(/* turbopackIgnore: true */ directory, sanitizedFilename)
+      if (
+        filePath.startsWith(directory + sep) &&
+        existsSync(/* turbopackIgnore: true */ filePath)
+      ) {
+        return filePath
       }
     }
 
