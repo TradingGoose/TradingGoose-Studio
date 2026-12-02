@@ -198,7 +198,8 @@ async function postJsonToSocketServer<T = unknown>(
       mutation
     )
   } catch (error) {
-    if (!mutation) throw error
+    // Realtime authenticates the original write before admitting it to the document queue.
+    if (!mutation || (error instanceof SocketServerBridgeError && error.status === 401)) throw error
     // Re-enter the same document queue to confirm drainage without re-executing the edit.
     url.pathname += REALTIME_MUTATION_RECEIPT_SUFFIX
     const receipt = await fetchFromSocketServer(

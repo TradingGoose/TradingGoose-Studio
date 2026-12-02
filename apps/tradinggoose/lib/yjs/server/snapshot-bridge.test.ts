@@ -344,9 +344,27 @@ describe.each(['entity', 'layout', 'widget', 'structure'] as const)(
 )
 
 describe('applyWorkflowPatchInSocketServer', () => {
+  it('returns an unauthenticated write’s 401 without querying its receipt', async () => {
+    vi.useFakeTimers()
+    const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
+    const transport = vi.fn(async () => Response.json({ error: 'Unauthorized' }, { status: 401 }))
+    vi.stubGlobal('fetch', transport)
+    const result = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', {
+      variables: {},
+    }).catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(transport).toHaveBeenCalledOnce()
+    await expect(result).resolves.toMatchObject({ status: 401, message: 'Unauthorized' })
+  })
+
   it.each([true, false])(
-    'confirms a lost response before reporting commit %s',
+    'confirms a lost write response after a receipt lookup returns 401 (committed: %s)',
     async (committed) => {
+      const transport = vi
+        .fn(globalThis.fetch)
+        .mockImplementationOnce(mockFetch)
+        .mockResolvedValueOnce(Response.json({ error: 'Unauthorized' }, { status: 401 }))
+      vi.stubGlobal('fetch', transport)
       mockFetch.mockRejectedValueOnce(new TypeError('response lost'))
       mockSettle.mockResolvedValueOnce(JSON.stringify({ success: committed }))
       const { applyWorkflowPatchInSocketServer } = await import('./snapshot-bridge')
@@ -354,6 +372,12 @@ describe('applyWorkflowPatchInSocketServer', () => {
       const result = applyWorkflowPatchInSocketServer('workflow-1', 'user-1', patch)
       if (committed) await expect(result).resolves.toBeUndefined()
       else await expect(result).rejects.toThrow('response lost')
+      const writeUrl = 'http://socket.test/internal/yjs/workflows/workflow-1/apply-state'
+      expect(transport.mock.calls.map(([url]) => url)).toEqual([
+        writeUrl,
+        `${writeUrl}/receipt`,
+        `${writeUrl}/receipt`,
+      ])
       expect(mockFetch).toHaveBeenCalledOnce()
       expect(mockInspect).not.toHaveBeenCalled()
       expect(mockSettle).toHaveBeenCalledOnce()
