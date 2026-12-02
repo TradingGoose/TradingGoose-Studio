@@ -2311,6 +2311,7 @@
         "loadError": "无法加载个人资料。请重新打开个人资料后再试。",
         "profilePicture": "个人头像",
         "profilePictureAlt": "个人头像",
+        "removePicture": "移除个人头像",
         "dropImage": "拖放图片或点击上传",
         "imageHint": "PNG 或 JPG 格式，最大 5MB",
         "displayName": "显示名称",

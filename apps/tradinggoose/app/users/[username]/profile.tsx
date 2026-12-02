@@ -1,20 +1,39 @@
-import { cache } from 'react'
+import { createHash } from 'node:crypto'
+import { type ComponentType, cache, type SVGProps } from 'react'
 import { db } from '@tradinggoose/db'
 import { user } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import { ExternalLink } from 'lucide-react'
+import { Instagram, Link2 } from 'lucide-react'
 import type { Metadata } from 'next'
 import { notFound } from 'next/navigation'
 import { getLocale } from 'next-intl/server'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import {
+  FacebookIcon,
+  GithubIcon,
+  LinkedInIcon,
+  xIcon as XIcon,
+  YouTubeIcon,
+} from '@/components/icons/icons'
+import { buttonVariants } from '@/components/ui/button'
 import Footer from '@/app/(landing)/components/footer/footer'
 import PublicNav from '@/app/(landing)/components/nav/public-nav'
 import { soehne } from '@/app/fonts/soehne/soehne'
-import { getInitials } from '@/global-navbar/utils'
 import { getPublicCopy } from '@/i18n/public-copy'
 import { buildLocalizedAlternates, getOpenGraphLocale, localizeSiteUrl } from '@/i18n/utils'
+import { ProfileAvatar } from './profile-avatar'
 
 type ProfileProps = { params: Promise<{ username: string }> }
+
+const socialIcons = new Map<string, ComponentType<SVGProps<SVGSVGElement>>>([
+  ['facebook.com', FacebookIcon],
+  ['instagram.com', Instagram],
+  ['linkedin.com', LinkedInIcon],
+  ['youtube.com', YouTubeIcon],
+  ['youtu.be', YouTubeIcon],
+  ['github.com', GithubIcon],
+  ['x.com', XIcon],
+  ['twitter.com', XIcon],
+])
 
 const getPublicProfile = cache(async (username: string) => {
   const [profile] = await db
@@ -29,12 +48,14 @@ const getPublicProfile = cache(async (username: string) => {
     .limit(1)
   if (!profile?.username) notFound()
   const { image } = profile
-  const avatarSrc = image?.startsWith('/api/files/serve/')
+  const uploadPath = image?.startsWith('/api/files/serve/') ? image : undefined
+  const avatarSrc = uploadPath
     ? `/api/users/${profile.username}/avatar`
     : image && /^https?:\/\//i.test(image)
       ? image
       : undefined
-  return { ...profile, avatarSrc }
+  const uploadId = uploadPath ? createHash('sha256').update(uploadPath).digest('hex') : undefined
+  return { ...profile, avatarSrc, uploadId }
 })
 
 export async function generateMetadata({ params }: ProfileProps): Promise<Metadata> {
@@ -70,6 +91,7 @@ export default async function Profile({ params }: ProfileProps) {
   const {
     name,
     username,
+    uploadId,
     avatarSrc,
     profile: { about, profileLinks },
   } = await getPublicProfile((await params).username)
@@ -78,31 +100,36 @@ export default async function Profile({ params }: ProfileProps) {
   return (
     <div className={soehne.className}>
       <PublicNav />
-      <main className='mx-auto grid max-w-6xl gap-x-12 gap-y-7 px-5 py-8 sm:px-8 sm:py-16 lg:grid-cols-[300px_minmax(0,1fr)] lg:py-24'>
+      <main className='mx-auto grid w-full max-w-6xl gap-8 p-6 sm:gap-12 sm:p-8 lg:grid-cols-3 lg:py-24'>
         <aside className='mx-auto w-full max-w-xs space-y-5 self-start lg:sticky lg:top-24'>
-          <Avatar className='aspect-square h-auto w-full rounded-md border bg-muted'>
-            {avatarSrc && <AvatarImage src={avatarSrc} alt={name} className='object-cover' />}
-            <AvatarFallback className='rounded-md text-5xl'>{getInitials(name)}</AvatarFallback>
-          </Avatar>
+          <ProfileAvatar src={avatarSrc} uploadId={uploadId} name={name} />
           {profileLinks.length > 0 && (
-            <ul aria-label={copy.links} className='space-y-2'>
-              {profileLinks.map((url, index) => (
-                <li key={`${index}-${url}`}>
-                  <a
-                    href={url}
-                    target='_blank'
-                    rel='noopener noreferrer'
-                    className='flex items-center gap-2 rounded-md px-2 py-1 text-sm hover:underline focus-visible:ring-2'
-                  >
-                    <ExternalLink aria-hidden='true' className='size-4 shrink-0' />
-                    <span className='min-w-0 [overflow-wrap:anywhere]'>{url}</span>
-                  </a>
-                </li>
-              ))}
+            <ul
+              aria-label={copy.links}
+              className='flex flex-wrap items-center justify-center gap-3'
+            >
+              {profileLinks.map((url, index) => {
+                const hostname = new URL(url).hostname.replace(/^www\./, '')
+                const Icon = socialIcons.get(hostname) ?? Link2
+                return (
+                  <li key={`${index}-${url}`}>
+                    <a
+                      href={url}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      aria-label={url}
+                      title={url}
+                      className={buttonVariants({ variant: 'outline', size: 'icon' })}
+                    >
+                      <Icon aria-hidden='true' />
+                    </a>
+                  </li>
+                )
+              })}
             </ul>
           )}
         </aside>
-        <article className='min-w-0 [overflow-wrap:anywhere]'>
+        <article className='min-w-0 break-words lg:col-span-2'>
           <h1 className='font-semibold text-4xl tracking-tight'>{name}</h1>
           <p className='mt-2 text-muted-foreground text-xl'>@{username}</p>
           {about && (

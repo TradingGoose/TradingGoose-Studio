@@ -10,14 +10,18 @@ const mocks = vi.hoisted(() => ({
   where: vi.fn(),
   set: vi.fn(),
   returning: vi.fn(),
+  lock: vi.fn(),
+  deleteFile: vi.fn(),
 }))
 vi.mock('@/lib/auth', () => ({ getSession: mocks.session }))
-vi.mock('@tradinggoose/db', () => ({
-  db: {
+vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: mocks.deleteFile }))
+vi.mock('@tradinggoose/db', () => {
+  const queries = {
     select: mocks.select,
     update: () => ({ set: mocks.set }),
-  },
-}))
+  }
+  return { db: { ...queries, transaction: (run: (tx: typeof queries) => unknown) => run(queries) } }
+})
 
 const owner = {
   id: 'owner',
@@ -45,8 +49,10 @@ describe('owner profile', () => {
     mocks.set.mockReturnValue({ where: mocks.where })
     mocks.where.mockReturnValue({
       limit: () => [{ ...owner, emailVerified: true }],
+      for: mocks.lock,
       returning: mocks.returning,
     })
+    mocks.lock.mockResolvedValue([{ image: null }])
     mocks.returning.mockResolvedValue([owner])
   })
 
@@ -96,7 +102,34 @@ describe('owner profile', () => {
   })
 
   it('reports a failed database update', async () => {
+    mocks.lock.mockResolvedValue([{ image: '/api/files/serve/profile-pictures/owner/old.png' }])
     mocks.returning.mockRejectedValue(new Error('write failed'))
     expect((await patch({ image: null })).status).toBe(500)
+    expect(mocks.deleteFile).not.toHaveBeenCalled()
   })
+
+  const previous = '/api/files/serve/s3/profile-pictures%2Fowner%2Fold.png?context=general'
+  it.each([
+    [previous, '/api/files/serve/s3/profile-pictures%2Fowner%2Fnew.png', true],
+    [previous, null, true],
+    [previous, '/api/files/serve/profile-pictures/owner/old.png?version=2', false],
+    ['/api/files/serve/profile-pictures/someone-else/old.png', null, false],
+    ['https://avatars.githubusercontent.com/u/1', null, false],
+  ] as const)(
+    'cleans up only a superseded owned upload (%s to %s)',
+    async (image, next, remove) => {
+      mocks.lock.mockResolvedValue([{ image }])
+      mocks.returning.mockResolvedValue([{ ...owner, image: next }])
+      expect((await patch({ image: next })).status).toBe(200)
+      if (remove) {
+        expect(mocks.deleteFile).toHaveBeenCalledExactlyOnceWith({
+          key: 'profile-pictures/owner/old.png',
+          context: 'general',
+        })
+        expect(mocks.returning).toHaveBeenCalledBefore(mocks.deleteFile)
+      } else {
+        expect(mocks.deleteFile).not.toHaveBeenCalled()
+      }
+    }
+  )
 })

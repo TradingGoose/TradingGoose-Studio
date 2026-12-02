@@ -146,9 +146,8 @@ export function useProfilePictureUpload({
     [messages.uploadFailed]
   )
 
-  const handleFileChange = useCallback(
-    async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0]
+  const savePicture = useCallback(
+    async (file: File | null) => {
       if (file) {
         const validationError = validateFile(file)
         if (validationError) {
@@ -157,17 +156,16 @@ export function useProfilePictureUpload({
         }
 
         setLocalPreview(URL.createObjectURL(file))
-        setIsUploading(true)
-        try {
-          const serverUrl = await uploadFileToServer(file)
-          await onUpload?.(serverUrl)
-        } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : messages.uploadFailed
-          onError?.(errorMessage)
-        } finally {
-          setLocalPreview(null)
-          setIsUploading(false)
-        }
+      }
+      setIsUploading(true)
+      try {
+        const url = file ? await uploadFileToServer(file) : null
+        await onUpload?.(url)
+      } catch (error) {
+        onError?.(error instanceof Error ? error.message : messages.uploadFailed)
+      } finally {
+        setLocalPreview(null)
+        setIsUploading(false)
       }
     },
     [onUpload, onError, uploadFileToServer, validateFile]
@@ -177,7 +175,7 @@ export function useProfilePictureUpload({
     previewUrl: localPreview || currentImage || null,
     fileInputRef,
     handleThumbnailClick,
-    handleFileChange,
+    savePicture,
     isUploading,
   }
 }

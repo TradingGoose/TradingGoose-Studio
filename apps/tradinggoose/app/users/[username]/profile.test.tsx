@@ -2,9 +2,18 @@
 import { act } from 'react'
 import { user } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
+import { Instagram, Link2 } from 'lucide-react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  FacebookIcon,
+  GithubIcon,
+  LinkedInIcon,
+  xIcon as XIcon,
+  YouTubeIcon,
+} from '@/components/icons/icons'
+import { buttonVariants } from '@/components/ui/button'
 import Profile, { generateMetadata } from '@/app/[locale]/(landing)/users/[username]/page'
 
 const mocks = vi.hoisted(() => ({ select: vi.fn(), where: vi.fn(), limit: vi.fn() }))
@@ -79,6 +88,34 @@ describe('localized public profile', () => {
     expect(metadata.openGraph).toMatchObject({ ...preview, type: 'profile' })
   })
 
+  it('shows an accessible house icon button for each saved destination in order', async () => {
+    const destinations = [
+      ['https://www.facebook.com/jane', FacebookIcon],
+      ['https://instagram.com/jane', Instagram],
+      ['https://www.linkedin.com/in/jane', LinkedInIcon],
+      ['https://www.youtube.com/@jane', YouTubeIcon],
+      ['https://youtu.be/example', YouTubeIcon],
+      ['https://github.com/jane', GithubIcon],
+      ['https://x.com/jane', XIcon],
+      ['https://twitter.com/jane', XIcon],
+      ['https://github.com.example.org/research', Link2],
+      ['https://instagram.com/jane', Instagram],
+    ] as const
+    const profileLinks = destinations.map(([url]) => url)
+    mocks.limit.mockResolvedValue([{ ...row, profile: { ...row.profile, profileLinks } }])
+    const page = document.createElement('div')
+    page.innerHTML = renderToStaticMarkup(await Profile(props))
+    const links = [...page.querySelectorAll('aside li > a')]
+    expect(links.map((link) => link.getAttribute('href'))).toEqual(profileLinks)
+    for (const [index, [url, Icon]] of destinations.entries()) {
+      const link = links[index]
+      expect(link).toHaveAccessibleName(url)
+      expect(link).toHaveAttribute('title', url)
+      expect(link.className).toBe(buttonVariants({ variant: 'outline', size: 'icon' }))
+      expect(link.innerHTML).toBe(renderToStaticMarkup(<Icon aria-hidden='true' />))
+    }
+  })
+
   it.each([
     ['load', githubAvatar, githubAvatar],
     ['error', githubAvatar, githubAvatar],
@@ -118,6 +155,47 @@ describe('localized public profile', () => {
         expect(fallback).toHaveTextContent('JD')
       }
       expect(container.innerHTML).not.toContain('private-key')
+      if (image.startsWith('/api/')) {
+        const getImage = vi.fn().mockResolvedValueOnce(new Response('replacement image'))
+        const revokeObjectURL = vi.fn()
+        vi.stubGlobal('fetch', getImage)
+        vi.stubGlobal(
+          'URL',
+          class extends URL {
+            static createObjectURL = () => 'blob:replacement'
+            static revokeObjectURL = revokeObjectURL
+          }
+        )
+        mocks.limit.mockResolvedValue([{ ...row, name: 'New Name', image }])
+        await act(async () => root.render(await Profile(props)))
+        expect(getImage).not.toHaveBeenCalled()
+        preloader.removeAttribute('src')
+        mocks.limit.mockResolvedValue([
+          {
+            ...row,
+            image: '/api/files/serve/s3/replacement.png?context=general',
+          },
+        ])
+        await act(async () => root.render(await Profile(props)))
+        expect(getImage).toHaveBeenCalledExactlyOnceWith(expected, {
+          cache: 'no-store',
+          signal: expect.any(AbortSignal),
+        })
+        expect(preloader).toHaveAttribute('src', expected)
+        expect(preloader).toHaveAttribute('srcset', 'blob:replacement')
+        await act(async () => {
+          preloader.dispatchEvent(new Event('load'))
+        })
+        expect(container.querySelector('[data-slot="avatar-image"]')).toHaveAttribute(
+          'src',
+          expected
+        )
+        mocks.limit.mockResolvedValue([row])
+        await act(async () => root.render(await Profile(props)))
+        expect(container.querySelector(fallbackSelector)).toBeVisible()
+        expect(container.querySelector('[data-slot="avatar-image"]')).toBeNull()
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:replacement')
+      }
     } finally {
       await act(async () => root.unmount())
       container.remove()

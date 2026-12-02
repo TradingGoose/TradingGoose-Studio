@@ -5,6 +5,8 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
+import { getOwnedProfilePictureKey } from '@/lib/uploads/contexts/profile-pictures'
+import { deleteFile } from '@/lib/uploads/core/storage-service'
 import { generateRequestId } from '@/lib/utils'
 
 const logger = createLogger('UpdateUserProfileAPI')
@@ -50,14 +52,37 @@ export async function PATCH(request: NextRequest) {
 
     const validatedData = UpdateProfileSchema.parse(body)
 
-    const [updatedUser] = await db
-      .update(user)
-      .set({ ...validatedData, updatedAt: new Date() })
-      .where(eq(user.id, userId))
-      .returning(profileFields)
+    const owner = eq(user.id, userId)
+    let previousImage: string | null = null
+    const [updatedUser] = await db.transaction(async (tx) => {
+      if (validatedData.image !== undefined) {
+        const [previous] = await tx
+          .select({ image: user.image })
+          .from(user)
+          .where(owner)
+          .for('update')
+        previousImage = previous?.image ?? null
+      }
+      return tx
+        .update(user)
+        .set({ ...validatedData, updatedAt: new Date() })
+        .where(owner)
+        .returning(profileFields)
+    })
 
     if (!updatedUser) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 })
+    }
+
+    if (previousImage && previousImage !== updatedUser.image) {
+      try {
+        const key = getOwnedProfilePictureKey(userId, previousImage)
+        if (key && key !== getOwnedProfilePictureKey(userId, updatedUser.image)) {
+          await deleteFile({ key, context: 'general' })
+        }
+      } catch (error) {
+        logger.warn('Could not remove the previous profile picture', error)
+      }
     }
 
     logger.info(`[${requestId}] User profile updated`, {

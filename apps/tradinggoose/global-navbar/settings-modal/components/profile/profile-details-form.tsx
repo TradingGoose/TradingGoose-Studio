@@ -8,7 +8,13 @@ import { Textarea } from '@/components/ui/textarea'
 import { profileSchema, type UserProfile } from '@/lib/auth/profile'
 import { client } from '@/lib/auth-client'
 
-export function ProfileDetailsForm({ initial }: { initial: UserProfile }) {
+export function ProfileDetailsForm({
+  initial,
+  onSaved,
+}: {
+  initial: UserProfile
+  onSaved?: () => void
+}) {
   const t = useTranslations('workspace.settingsModal.profile')
   const [about, setAbout] = useState(initial.about ?? '')
   const [rows, setRows] = useState(() => initial.profileLinks.map((url, id) => ({ id, url })))
@@ -45,6 +51,7 @@ export function ProfileDetailsForm({ initial }: { initial: UserProfile }) {
       setAbout(profile.about ?? '')
       setRows(links.map(({ id }, index) => ({ id, url: profile.profileLinks[index] })))
       setStatus('saved')
+      onSaved?.()
     } catch {
       setStatus('error')
     }
