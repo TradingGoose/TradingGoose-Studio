@@ -112,6 +112,8 @@ describe('AccountSettings localization', () => {
   let container: HTMLDivElement
   let root: Root
   beforeEach(() => {
+    document.documentElement.dataset.telemetryDisabled = '0'
+    generalState.telemetryEnabled = false
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
     mockSetTelemetryEnabled.mockReset()
@@ -165,6 +167,7 @@ describe('AccountSettings localization', () => {
       root.unmount()
     })
     container.remove()
+    delete document.documentElement.dataset.telemetryDisabled
     vi.restoreAllMocks()
   })
   afterAll(() => {
@@ -184,6 +187,16 @@ describe('AccountSettings localization', () => {
     expect(container.textContent).toContain(copy.telemetry.label)
     expect(container.textContent).toContain(copy.telemetry.tooltipBody)
     expect(container.textContent).toContain(copy.telemetry.body)
+  })
+
+  it('forces the telemetry switch off when disabled by the deployment', async () => {
+    document.documentElement.dataset.telemetryDisabled = '1'
+    generalState.telemetryEnabled = true
+    await act(async () => renderAccountSettings(root, 'en'))
+    const telemetrySwitch = container.querySelector<HTMLButtonElement>('#telemetry')!
+
+    expect(telemetrySwitch).toBeDisabled()
+    expect(telemetrySwitch).toHaveAttribute('aria-checked', 'false')
   })
 
   it('selects the username for editing and cancels with the cancel button, Escape or blur', async () => {

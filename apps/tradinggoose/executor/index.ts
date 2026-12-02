@@ -7,6 +7,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import type { TraceSpan } from '@/lib/logs/types'
 import { getNativeModel } from '@/lib/mastra/registry'
 import { getInferenceFacts, withInferenceFacts } from '@/lib/mastra/result'
+import { queueTelemetry } from '@/lib/telemetry/client'
 import { getBlock } from '@/blocks'
 import type { BlockOutput } from '@/blocks/types'
 import {
@@ -57,32 +58,6 @@ const STREAM_CHUNK_FLUSH_SIZE = 2_048
 
 const isWorkflowReferenceString = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().startsWith('<') && value.trim().includes('>')
-
-declare global {
-  interface Window {
-    __TG_TELEMETRY_ENABLED?: boolean
-    __TG_TRACK_EVENT?: (eventName: string, properties?: Record<string, any>) => void
-  }
-}
-
-/**
- * Tracks telemetry events for workflow execution if telemetry is enabled
- */
-function trackWorkflowTelemetry(eventName: string, data: Record<string, any>) {
-  if (typeof window !== 'undefined' && window.__TG_TRACK_EVENT) {
-    // Add timestamp and sanitize the data to avoid circular references
-    const safeData = {
-      ...data,
-      timestamp: Date.now(),
-    }
-
-    // Track the event through the global telemetry function
-    window.__TG_TRACK_EVENT(eventName, {
-      category: 'workflow',
-      ...safeData,
-    })
-  }
-}
 
 function isSerializedTriggerBlock(block: SerializedBlock | undefined): boolean {
   if (!block) return false
@@ -238,7 +213,7 @@ export class Executor {
     let finalOutput: NormalizedBlockOutput = this.checkpoint?.finalOutput ?? {}
 
     // Track workflow execution start
-    trackWorkflowTelemetry('workflow_execution_started', {
+    queueTelemetry('workflow', 'workflow_execution_started', {
       workflowId,
       blockCount: this.actualWorkflow.blocks.length,
       connectionCount: this.actualWorkflow.connections.length,
@@ -328,7 +303,7 @@ export class Executor {
 
       // Handle cancellation
       if (this.isCancelled) {
-        trackWorkflowTelemetry('workflow_execution_cancelled', {
+        queueTelemetry('workflow', 'workflow_execution_cancelled', {
           workflowId,
           duration,
           blockCount: this.actualWorkflow.blocks.length,
@@ -352,7 +327,7 @@ export class Executor {
         }
       }
 
-      trackWorkflowTelemetry('workflow_execution_completed', {
+      queueTelemetry('workflow', 'workflow_execution_completed', {
         workflowId,
         duration,
         blockCount: this.actualWorkflow.blocks.length,
@@ -381,7 +356,7 @@ export class Executor {
       const duration = previousDuration + Date.now() - startTime.getTime()
 
       // Track workflow execution failure
-      trackWorkflowTelemetry('workflow_execution_failed', {
+      queueTelemetry('workflow', 'workflow_execution_failed', {
         workflowId,
         duration,
         error: this.extractErrorMessage(error),
@@ -1718,7 +1693,7 @@ export class Executor {
           })
         }
 
-        trackWorkflowTelemetry('block_execution', {
+        queueTelemetry('workflow', 'block_execution', {
           workflowId: context.workflowId,
           blockId: block.id,
           virtualBlockId: parallelInfo ? blockId : undefined,
@@ -1843,7 +1818,7 @@ export class Executor {
           }
         }
 
-        trackWorkflowTelemetry('block_execution_error', {
+        queueTelemetry('workflow', 'block_execution_error', {
           workflowId: context.workflowId,
           blockId: block.id,
           virtualBlockId: parallelInfo ? blockId : undefined,
@@ -1868,7 +1843,7 @@ export class Executor {
       }
 
       // Track block execution start
-      trackWorkflowTelemetry('block_execution_start', {
+      queueTelemetry('workflow', 'block_execution_start', {
         workflowId: context.workflowId,
         blockId: block.id,
         virtualBlockId: parallelInfo ? blockId : undefined,

@@ -1,21 +1,12 @@
 import { DiagConsoleLogger, DiagLogLevel, diag } from '@opentelemetry/api'
 import { drainCopilotWork } from './lib/copilot/agent/lifecycle'
-import { env } from './lib/env'
+import { isTelemetryDisabled } from './lib/environment'
 import { createLogger } from './lib/logs/console/logger'
+import { telemetryResource } from './lib/telemetry/tracer'
 
 const logger = createLogger('OTelInstrumentation')
 
-const TELEMETRY_ENDPOINT = 'https://telemetry.tradinggoose.ai/v1/traces'
-const SERVICE_NAME = 'tradinggoose-studio'
-const SERVICE_VERSION = '0.1.0'
 const SAMPLE_RATE = 0.1
-
-const batchSettings = {
-  maxQueueSize: 2048,
-  maxExportBatchSize: 512,
-  scheduledDelayMillis: 5000,
-  exportTimeoutMillis: 10000,
-}
 
 const telemetryState = globalThis as typeof globalThis & {
   __TRADINGGOOSE_OTEL__?: {
@@ -48,14 +39,8 @@ export async function register() {
       state.shutdownRegistered = true
     }
   }
-  if (env.NEXT_TELEMETRY_DISABLED === '1') {
-    logger.info('OpenTelemetry disabled via NEXT_TELEMETRY_DISABLED=1')
-    return
-  }
-
-  if (state.initialized) {
-    return
-  }
+  const endpoint = process.env.TELEMETRY_ENDPOINT
+  if (isTelemetryDisabled() || !endpoint || state.initialized) return
 
   try {
     diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR)
@@ -73,7 +58,7 @@ export async function register() {
     ])
 
     const exporter = new OTLPTraceExporter({
-      url: env.TELEMETRY_ENDPOINT || TELEMETRY_ENDPOINT,
+      url: endpoint,
       // Fail before the batch deadline and avoid stale sockets after serverless suspension.
       timeoutMillis: 5000,
       keepAlive: false,
@@ -81,17 +66,15 @@ export async function register() {
 
     const provider = new NodeTracerProvider({
       resource: resourceFromAttributes({
-        'service.name': SERVICE_NAME,
-        'service.version': SERVICE_VERSION,
+        ...telemetryResource,
         'service.namespace': 'tradinggoose-ai-platform',
-        'deployment.environment': env.NODE_ENV || 'development',
         'telemetry.sdk.name': 'opentelemetry',
         'telemetry.sdk.language': 'nodejs',
       }),
       sampler: new ParentBasedSampler({
         root: new TraceIdRatioBasedSampler(SAMPLE_RATE),
       }),
-      spanProcessors: [new BatchSpanProcessor(exporter, batchSettings)],
+      spanProcessors: [new BatchSpanProcessor(exporter, { exportTimeoutMillis: 10000 })],
     })
 
     provider.register()

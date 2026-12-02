@@ -130,7 +130,7 @@
             },
             "NEXT_TELEMETRY_DISABLED": {
               "type": "string",
-              "description": "Disable Next.js telemetry"
+              "description": "Set to exactly 1 to disable application telemetry, analytics, and Next.js telemetry"
             },
             "GOOGLE_CLIENT_ID": {
               "type": "string",

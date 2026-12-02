@@ -2,7 +2,7 @@ import { devtools, persist } from 'zustand/middleware'
 import { createWithEqualityFn as create } from 'zustand/traditional'
 import { createLogger } from '@/lib/logs/console/logger'
 import { syncThemeToNextThemes } from '@/lib/theme-sync'
-import type { General, GeneralStore, UserSettings } from '@/stores/settings/general/types'
+import type { General, GeneralStore } from '@/stores/settings/general/types'
 
 const logger = createLogger('GeneralStore')
 
@@ -18,26 +18,6 @@ export const useGeneralStore = create<GeneralStore>()(
           isThemeLoading: false,
           isTelemetryLoading: false,
           isBillingUsageNotificationsEnabled: true,
-        }
-
-        const updateSettingOptimistic = async <K extends keyof UserSettings>(
-          key: K,
-          value: UserSettings[K],
-          loadingKey: 'isThemeLoading' | 'isTelemetryLoading',
-          stateKey: 'theme' | 'telemetryEnabled'
-        ) => {
-          if (get()[loadingKey]) return
-
-          const originalValue = get()[stateKey]
-          set({ [stateKey]: value, [loadingKey]: true } as Partial<General>)
-
-          try {
-            await get().updateSetting(key, value)
-            set({ [loadingKey]: false } as Partial<General>)
-          } catch (error) {
-            set({ [stateKey]: originalValue, [loadingKey]: false } as Partial<General>)
-            logger.error(`Failed to update ${String(key)}, rolled back:`, error)
-          }
         }
 
         return {
@@ -71,13 +51,18 @@ export const useGeneralStore = create<GeneralStore>()(
               throw error
             }
           },
-          setTelemetryEnabled: async (enabled) => {
-            await updateSettingOptimistic(
-              'telemetryEnabled',
-              enabled,
-              'isTelemetryLoading',
-              'telemetryEnabled'
-            )
+          setTelemetryEnabled: async (telemetryEnabled) => {
+            if (get().isTelemetryLoading) return
+
+            const previous = get().telemetryEnabled
+            set({ telemetryEnabled, isTelemetryLoading: true })
+            try {
+              await get().updateSetting('telemetryEnabled', telemetryEnabled)
+              set({ isTelemetryLoading: false })
+            } catch (error) {
+              set({ telemetryEnabled: previous, isTelemetryLoading: false })
+              logger.error('Failed to update telemetryEnabled, rolled back:', error)
+            }
           },
           updateSetting: async (key, value) => {
             try {
@@ -91,11 +76,7 @@ export const useGeneralStore = create<GeneralStore>()(
                 throw new Error(`Failed to update setting: ${key}`)
               }
 
-              if (key === 'preferredLocale') {
-                set({ error: null })
-              } else {
-                set({ [key]: value, error: null } as Partial<General>)
-              }
+              set({ error: null })
             } catch (error) {
               logger.error(`Error updating setting ${key}:`, error)
               set({ error: error instanceof Error ? error.message : 'Unknown error' })
