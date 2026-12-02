@@ -15,6 +15,7 @@ export const user = pgTable('user', {
   name: text('display_name').notNull(),
   username: text('username').unique(),
   about: text('about'),
+  profileLinks: text('profile_links').array().notNull().default(sql`'{}'::text[]`),
   email: text('email').notNull().unique(),
   emailVerified: boolean('email_verified').notNull(),
   image: text('image'),
