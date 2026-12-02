@@ -292,7 +292,10 @@ describe('landing nav registration mode', () => {
     expect(dashboardLinks.some((link) => link.getAttribute('href') === '/workspace')).toBe(true)
   })
 
-  it('opens account settings from the authenticated landing profile menu', async () => {
+  it.each([
+    ['Account Detail', 'account'],
+    ['Profile', 'profile'],
+  ])('opens %s from the authenticated landing menu', async (label, section) => {
     mockSessionUser = {
       id: 'user-1',
       email: 'ada@example.com',
@@ -323,7 +326,7 @@ describe('landing nav registration mode', () => {
     })
 
     const accountItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
-      (item) => item.textContent?.includes('Account Detail')
+      (item) => item.textContent === label
     )
     if (!(accountItem instanceof HTMLElement)) {
       throw new Error('Expected account menu item')
@@ -334,7 +337,7 @@ describe('landing nav registration mode', () => {
       await flush()
     })
 
-    expect(container.querySelector('[data-testid="settings-dialog"]')?.textContent).toBe('account')
+    expect(container.querySelector('[data-testid="settings-dialog"]')?.textContent).toBe(section)
   })
 
   it('does not render auth controls when auth buttons are hidden', async () => {

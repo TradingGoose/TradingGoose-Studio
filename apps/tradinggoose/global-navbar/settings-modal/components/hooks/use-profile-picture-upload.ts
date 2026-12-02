@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { upload as uploadToVercelBlob } from '@vercel/blob/client'
 import { createLogger } from '@/lib/logs/console/logger'
+import { MAX_PROFILE_PICTURE_SIZE } from '@/lib/uploads/utils/validation'
 
 const logger = createLogger('ProfilePictureUpload')
-const MAX_FILE_SIZE = 5 * 1024 * 1024 // 5MB
 const ACCEPTED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/jpg']
 
 interface ProfilePictureUploadMessages {
@@ -14,7 +14,7 @@ interface ProfilePictureUploadMessages {
 
 interface UseProfilePictureUploadProps {
   messages: ProfilePictureUploadMessages
-  onUpload?: (url: string | null) => void
+  onUpload?: (url: string | null) => void | Promise<void>
   onError?: (error: string) => void
   currentImage?: string | null
 }
@@ -25,24 +25,19 @@ export function useProfilePictureUpload({
   onError,
   currentImage,
 }: UseProfilePictureUploadProps) {
-  const previewRef = useRef<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(currentImage || null)
+  const [localPreview, setLocalPreview] = useState<string | null>(null)
   const [isUploading, setIsUploading] = useState(false)
 
   useEffect(() => {
-    if (currentImage !== previewUrl) {
-      if (previewRef.current && previewRef.current !== currentImage) {
-        URL.revokeObjectURL(previewRef.current)
-        previewRef.current = null
-      }
-      setPreviewUrl(currentImage || null)
+    return () => {
+      if (localPreview) URL.revokeObjectURL(localPreview)
     }
-  }, [currentImage, previewUrl])
+  }, [localPreview])
 
   const validateFile = useCallback(
     (file: File): string | null => {
-      if (file.size > MAX_FILE_SIZE) {
+      if (file.size > MAX_PROFILE_PICTURE_SIZE) {
         return messages.fileTooLarge(file.name)
       }
       if (!ACCEPTED_IMAGE_TYPES.includes(file.type)) {
@@ -74,8 +69,6 @@ export function useProfilePictureUpload({
 
         if (presignedResponse.ok) {
           const presignedData = await presignedResponse.json()
-
-          logger.info('Presigned URL response:', presignedData)
 
           if (presignedData.storageProvider === 'vercel') {
             await uploadToVercelBlob(presignedData.fileInfo.key, file, {
@@ -131,7 +124,7 @@ export function useProfilePictureUpload({
         const formData = new FormData()
         formData.append('file', file)
 
-        const response = await fetch('/api/files/upload', {
+        const response = await fetch('/api/files/upload?type=profile-pictures', {
           method: 'POST',
           body: formData,
         })
@@ -153,9 +146,8 @@ export function useProfilePictureUpload({
     [messages.uploadFailed]
   )
 
-  const handleFileChange = useCallback(
-    async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const file = event.target.files?.[0]
+  const savePicture = useCallback(
+    async (file: File | null) => {
       if (file) {
         const validationError = validateFile(file)
         if (validationError) {
@@ -163,52 +155,27 @@ export function useProfilePictureUpload({
           return
         }
 
-        const newPreviewUrl = URL.createObjectURL(file)
-
-        if (previewRef.current) {
-          URL.revokeObjectURL(previewRef.current)
-        }
-
-        setPreviewUrl(newPreviewUrl)
-        previewRef.current = newPreviewUrl
-
-        setIsUploading(true)
-        try {
-          const serverUrl = await uploadFileToServer(file)
-
-          URL.revokeObjectURL(newPreviewUrl)
-          previewRef.current = null
-          setPreviewUrl(serverUrl)
-
-          onUpload?.(serverUrl)
-        } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : messages.uploadFailed
-          onError?.(errorMessage)
-
-          URL.revokeObjectURL(newPreviewUrl)
-          previewRef.current = null
-          setPreviewUrl(currentImage || null)
-        } finally {
-          setIsUploading(false)
-        }
+        setLocalPreview(URL.createObjectURL(file))
+      }
+      setIsUploading(true)
+      try {
+        const url = file ? await uploadFileToServer(file) : null
+        await onUpload?.(url)
+      } catch (error) {
+        onError?.(error instanceof Error ? error.message : messages.uploadFailed)
+      } finally {
+        setLocalPreview(null)
+        setIsUploading(false)
       }
     },
-    [onUpload, onError, uploadFileToServer, validateFile, currentImage]
+    [onUpload, onError, uploadFileToServer, validateFile]
   )
 
-  useEffect(() => {
-    return () => {
-      if (previewRef.current) {
-        URL.revokeObjectURL(previewRef.current)
-      }
-    }
-  }, [])
-
   return {
-    previewUrl,
+    previewUrl: localPreview || currentImage || null,
     fileInputRef,
     handleThumbnailClick,
-    handleFileChange,
+    savePicture,
     isUploading,
   }
 }

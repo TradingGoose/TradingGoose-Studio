@@ -1875,7 +1875,8 @@
         "system": "系统",
         "dark": "深色"
       },
-      "defaultAvatarAlt": "默认头像"
+      "defaultAvatarAlt": "默认头像",
+      "profile": "个人资料"
     },
     "settingsModal": {
       "titles": {
@@ -1884,7 +1885,8 @@
         "subscription": "订阅",
         "team": "团队管理",
         "sso": "单点登录",
-        "help": "帮助与支持"
+        "help": "帮助与支持",
+        "profile": "个人资料"
       },
       "common": {
         "cancel": "取消"
@@ -1899,13 +1901,6 @@
           "taken": "该用户名已被使用。",
           "failed": "无法保存用户名。"
         },
-        "profilePicture": "个人头像",
-        "profilePictureAlt": "个人头像",
-        "dropImage": "拖放图片或点击上传",
-        "imageHint": "PNG 或 JPG 格式，最大 5MB",
-        "profileDetails": "个人资料详情",
-        "profileDetailsDescription": "更新您的显示名称并管理访问权限。",
-        "displayName": "显示名称",
         "emailAddress": "电子邮箱",
         "verifyCurrentEmail": "请先验证 {email}，然后才能更改邮箱。验证后，请返回账户设置并请求新的链接。",
         "verifyEmailButton": "发送验证码",
@@ -1914,9 +1909,6 @@
         "passwordResetDescription": "我们将向您发送一封包含安全链接的邮件。",
         "sendLink": "发送链接",
         "sending": "发送中…",
-        "saveName": "保存显示名称",
-        "cancelEditingName": "取消编辑显示名称",
-        "editName": "编辑显示名称",
         "telemetry": {
           "label": "允许匿名遥测",
           "tooltipLabel": "了解更多关于遥测数据收集的信息",
@@ -1924,17 +1916,6 @@
           "body": "我们使用 OpenTelemetry 收集匿名使用数据，以改进 TradingGoose。所有数据的收集均遵守我们的隐私政策，您可随时选择退出。此设置适用于您在所有设备上的账户。"
         },
         "status": {
-          "profileSaved": "个人资料已保存。",
-          "nameRequired": "请输入显示名称。",
-          "saveError": "无法保存个人资料设置。",
-          "nameRequiredValidation": "显示名称为必填项",
-          "profilePictureFileTooLarge": "文件 {name} 过大，最大允许 5MB。",
-          "profilePictureUnsupportedFormat": "文件 {name} 不是受支持的图片格式。请使用 PNG 或 JPEG。",
-          "profilePictureUpdateError": "更新个人资料图片失败",
-          "profilePictureRemoveError": "移除个人资料图片失败",
-          "unableToUpdateProfilePicture": "无法更新个人资料图片。",
-          "failedUpdateName": "更新显示名称失败",
-          "unableToUpdateName": "无法更新显示名称。请重试。",
           "noEmail": "未找到此账户的电子邮件地址。",
           "verificationSendFailed": "无法向此账户发送验证码。请返回账户设置后重试。",
           "emailResetSent": "更改邮箱的链接已发送到您当前的邮箱。",
@@ -2314,6 +2295,41 @@
           "certificateRequired": "证书为必填项。",
           "providerLoadFailed": "加载 SSO 提供商失败",
           "providerLoadFailedGeneric": "加载SSO提供商配置失败"
+        }
+      },
+      "profile": {
+        "publicNote": "你的头像、显示名称、个人简介和链接将公开显示。",
+        "viewProfile": "查看公开资料",
+        "about": "个人简介",
+        "links": "链接",
+        "link": "链接 {number}",
+        "removeLink": "删除链接 {number}",
+        "addLink": "添加新链接",
+        "invalidLink": "请输入以 http:// 或 https:// 开头的完整网址。",
+        "save": "保存",
+        "saving": "正在保存…",
+        "loadError": "无法加载个人资料。请重新打开个人资料后再试。",
+        "profilePicture": "个人头像",
+        "profilePictureAlt": "个人头像",
+        "removePicture": "移除个人头像",
+        "dropImage": "拖放图片或点击上传",
+        "imageHint": "PNG 或 JPG 格式，最大 5MB",
+        "displayName": "显示名称",
+        "saveName": "保存显示名称",
+        "cancelEditingName": "取消编辑显示名称",
+        "editName": "编辑显示名称",
+        "status": {
+          "profileSaved": "个人资料已保存。",
+          "nameRequired": "请输入显示名称。",
+          "saveError": "无法保存个人资料设置。",
+          "nameRequiredValidation": "显示名称为必填项",
+          "profilePictureFileTooLarge": "文件 {name} 过大，最大允许 5MB。",
+          "profilePictureUnsupportedFormat": "文件 {name} 不是受支持的图片格式。请使用 PNG 或 JPEG。",
+          "profilePictureUpdateError": "更新个人资料图片失败",
+          "profilePictureRemoveError": "移除个人资料图片失败",
+          "unableToUpdateProfilePicture": "无法更新个人资料图片。",
+          "failedUpdateName": "更新显示名称失败",
+          "unableToUpdateName": "无法更新显示名称。请重试。"
         }
       }
     },

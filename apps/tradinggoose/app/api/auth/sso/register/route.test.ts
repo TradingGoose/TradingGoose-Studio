@@ -13,6 +13,7 @@ import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { authDatabase } from '@/lib/auth/database'
+import { profileField } from '@/lib/auth/profile'
 import { ssoOptions } from '@/lib/sso/options'
 
 const {
@@ -603,6 +604,7 @@ describe('SSO register route', () => {
       baseURL: origin,
       secret: 'local-integration-test-secret-safe-for-fixtures-only',
       database: authDatabase,
+      user: { additionalFields: { profile: profileField } },
       emailAndPassword: { enabled: true },
       plugins: [organization(), sso(ssoOptions)],
     })
@@ -650,13 +652,15 @@ describe('SSO register route', () => {
     const jwk = await exportJWK(publicKey)
     const subject = 'idp-member-1'
     const claims = { sub: subject, email, name: 'Member', email_verified: true }
-    const token = await new SignJWT(claims)
-      .setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
-      .setIssuer(issuer)
-      .setAudience('client')
-      .setIssuedAt()
-      .setExpirationTime('5m')
-      .sign(privateKey)
+    const signToken = (link: string) =>
+      new SignJWT({ ...claims, public_details: { about: '  OIDC bio  ', profileLinks: [link] } })
+        .setProtectedHeader({ alg: 'RS256', kid: 'fixture' })
+        .setIssuer(issuer)
+        .setAudience('client')
+        .setIssuedAt()
+        .setExpirationTime('5m')
+        .sign(privateKey)
+    let token = await signToken(' https://sso.example ')
     const discovery = vi.fn(() =>
       Response.json({
         issuer,
@@ -701,18 +705,21 @@ describe('SSO register route', () => {
       expect((await api('/sso/verify-domain', { providerId: 'okta' }, cookie)).status).toBe(204)
       expect(txt).toHaveBeenCalledWith('_better-auth-token-okta.example.com')
     }
-    const complete = async () => {
+    const callback = async () => {
       const started = await start()
       expect(started.status).toBe(200)
       const state = new URL((await started.json()).url).searchParams.get('state')
-      const callback = await api(
+      return api(
         `/sso/callback/okta?${new URLSearchParams({ code: 'idp-code', state: state! })}`,
         undefined,
         cookies(started)
       )
-      expect(callback.status).toBe(302)
-      expect(callback.headers.get('location')).toBe(callbackURL)
-      const session = await api('/get-session', undefined, cookies(callback))
+    }
+    const complete = async () => {
+      const response = await callback()
+      expect(response.status).toBe(302)
+      expect(response.headers.get('location')).toBe(callbackURL)
+      const session = await api('/get-session', undefined, cookies(response))
       expect((await session.json()).user.id).toBe(user.id)
     }
     try {
@@ -741,7 +748,11 @@ describe('SSO register route', () => {
         where,
         update: {
           domainVerified: null,
-          oidcConfig: JSON.stringify({ ...config, mapping: { ...config.mapping, id: 'sub' } }),
+          oidcConfig: JSON.stringify({
+            ...config,
+            overrideUserInfo: true,
+            mapping: { ...config.mapping, id: 'sub', extraFields: { profile: 'public_details' } },
+          }),
         },
       })
       expect((await start()).status).toBe(401)
@@ -753,6 +764,16 @@ describe('SSO register route', () => {
       txt.mockResolvedValue([[(await challenge.json()).domainVerificationToken]])
       await verifyDomain()
       await complete()
+      const stored = () =>
+        adapter.findOne({ model: 'user', where: [{ field: 'id', value: user.id }] })
+      const profile = { about: 'OIDC bio', profileLinks: ['https://sso.example'] }
+      expect(await stored()).toMatchObject({ profile })
+      token = await signToken('ftp://invalid.test')
+      const invalidCallback = await callback()
+      expect(
+        new URL(invalidCallback.headers.get('location')!, origin).searchParams.get('error')
+      ).toBe('VALIDATION_ERROR')
+      expect(await stored()).toMatchObject({ profile })
       expect((await internalAdapter.findAccounts(user.id)).map((row) => row.id).sort()).toEqual(
         accounts.map((row) => row.id).sort()
       )

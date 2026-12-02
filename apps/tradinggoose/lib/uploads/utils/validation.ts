@@ -2,6 +2,14 @@ import path from 'path'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 
 export const MAX_FILE_SIZE = 100 * 1024 * 1024 // 100MB
+export const MAX_PROFILE_PICTURE_SIZE = 5 * 1024 * 1024
+export const INLINE_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+])
 
 export const SUPPORTED_DOCUMENT_EXTENSIONS = [
   'pdf',
@@ -86,10 +94,6 @@ export function resolveUploadContext(typeParam: string | null | undefined): Stor
   }
 }
 
-export function isImageMimeType(mimeType: string): boolean {
-  return mimeType.toLowerCase().startsWith('image/')
-}
-
 export function validateUploadRequest(options: {
   fileName: string
   contentType: string
@@ -119,10 +123,11 @@ export function validateUploadRequest(options: {
     }
   }
 
-  if (fileSize > MAX_FILE_SIZE) {
+  const maxSize = context === 'profile-pictures' ? MAX_PROFILE_PICTURE_SIZE : MAX_FILE_SIZE
+  if (fileSize > maxSize) {
     return {
       code: 'VALIDATION_ERROR',
-      message: `File size (${fileSize} bytes) exceeds maximum allowed size (${MAX_FILE_SIZE} bytes)`,
+      message: `File size (${fileSize} bytes) exceeds maximum allowed size (${maxSize} bytes)`,
     }
   }
 
@@ -133,10 +138,10 @@ export function validateUploadRequest(options: {
     }
   }
 
-  if (context === 'profile-pictures' && !isImageMimeType(contentType)) {
+  if (context === 'profile-pictures' && !INLINE_IMAGE_TYPES.has(contentType.toLowerCase())) {
     return {
       code: 'VALIDATION_ERROR',
-      message: `Only image files (JPEG, PNG, GIF, WebP, SVG) are allowed for profile picture uploads`,
+      message: 'Only JPEG, PNG, GIF and WebP images are allowed for profile picture uploads',
     }
   }
 

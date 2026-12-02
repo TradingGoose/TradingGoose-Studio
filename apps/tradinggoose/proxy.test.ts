@@ -37,6 +37,27 @@ describe('proxy auth routing', () => {
     process.env.NEXT_PUBLIC_APP_URL = 'https://www.tradinggoose.ai'
   })
 
+  it.each(['alice', 'jane.doe'])('matches and localizes guest visits to %s', async (username) => {
+    const { unstable_doesMiddlewareMatch } = await import('next/experimental/testing/server')
+    const { config, proxy } = await import('./proxy')
+    for (const prefix of ['', '/en', '/es', '/zh']) {
+      const path = `${prefix}/users/${username}`
+      expect(unstable_doesMiddlewareMatch({ config, url: path })).toBe(true)
+      const response = await proxy(
+        new NextRequest(`http://localhost:3000${path}`, {
+          headers: { 'user-agent': 'vitest', 'accept-language': 'es' },
+        })
+      )
+      if (!prefix) {
+        expect(response.headers.get('location')).toBe(`http://localhost:3000/es/users/${username}`)
+      } else {
+        expect(response.status).toBe(200)
+        expect(response.headers.get('location')).toBeNull()
+      }
+    }
+    expect(unstable_doesMiddlewareMatch({ config, url: '/other/file.png' })).toBe(false)
+  })
+
   it('uses the request host for protected route locale redirects', async () => {
     const { proxy } = await import('./proxy')
     const response = await proxy(

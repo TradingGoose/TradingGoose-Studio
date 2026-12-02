@@ -2,11 +2,13 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { createLogger } from '@/lib/logs/console/logger'
 import '@/lib/uploads/core/setup.server'
 import { getSession } from '@/lib/auth'
+import { buildKnowledgeStorageKey } from '@/lib/knowledge/documents/storage'
 import {
-  buildKnowledgeStorageKey,
-  withKnowledgeStorageContext,
-} from '@/lib/knowledge/documents/storage'
+  buildProfilePictureKey,
+  getUploadStorageContext,
+} from '@/lib/uploads/contexts/profile-pictures'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
+import { withStorageContext } from '@/lib/uploads/utils/storage-path'
 import { resolveUploadContext, validateUploadRequest } from '@/lib/uploads/utils/validation'
 import { hasWorkflowWriteAccess, readWorkflowAccessContext } from '@/lib/workflows/utils'
 import {
@@ -98,6 +100,13 @@ export async function POST(request: NextRequest) {
     if (request.nextUrl.searchParams.get('type') === 'copilot')
       throw new InvalidRequestError('Copilot images are sent inline with the conversation')
     const isExecutionUpload = formData.has('workflowId') || formData.has('executionId')
+    if (
+      uploadContext === 'profile-pictures' &&
+      (isExecutionUpload || workspaceId || knowledgeBaseId)
+    ) {
+      throw new InvalidRequestError('Profile pictures must be uploaded for the signed-in user')
+    }
+    const storageContext = getUploadStorageContext(uploadContext)
     let executionUploadContext:
       | { workflowId: string; executionId: string; workspaceId: string }
       | undefined
@@ -187,6 +196,9 @@ export async function POST(request: NextRequest) {
       if (uploadContext === 'knowledge-base') {
         uploadFileName = buildKnowledgeStorageKey(workspaceId!, knowledgeBaseId!, originalName)
         preserveUploadKey = true
+      } else if (uploadContext === 'profile-pictures') {
+        uploadFileName = buildProfilePictureKey(session.user.id, contentType)
+        preserveUploadKey = true
       }
 
       // Priority 1: Execution-scoped storage (temporary, 5 min expiry)
@@ -251,12 +263,12 @@ export async function POST(request: NextRequest) {
           file: buffer,
           fileName: uploadFileName,
           contentType,
-          context: uploadContext,
+          context: storageContext,
           ...(preserveUploadKey ? { preserveKey: true, customKey: uploadFileName } : {}),
         })
         const filePath =
-          uploadContext === 'knowledge-base'
-            ? withKnowledgeStorageContext(fileInfo.path)
+          uploadContext === 'knowledge-base' || uploadContext === 'profile-pictures'
+            ? withStorageContext(fileInfo.path, storageContext)
             : fileInfo.path
 
         let downloadUrl: string | undefined
@@ -264,7 +276,7 @@ export async function POST(request: NextRequest) {
           try {
             downloadUrl = await storageService.generatePresignedDownloadUrl(
               fileInfo.key,
-              uploadContext,
+              storageContext,
               24 * 60 * 60 // 24 hours
             )
           } catch (error) {

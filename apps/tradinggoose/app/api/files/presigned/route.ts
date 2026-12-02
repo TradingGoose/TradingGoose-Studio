@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
+import { getUploadStorageContext } from '@/lib/uploads/contexts/profile-pictures'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { getStorageConfig } from '@/lib/uploads/core/config-resolver'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
@@ -74,10 +75,14 @@ export async function POST(request: NextRequest) {
 
     const sessionUserId = session.user.id
 
-    if (!hasCloudStorage()) {
-      logger.info(
-        `Local storage selected; presigned upload is unavailable for ${fileName}, client will upload through the API`
-      )
+    const storageProvider = hasCloudStorage() ? getStorageProvider() : 'local'
+    const storageContext = getUploadStorageContext(uploadType)
+    const storageConfig = getStorageConfig(storageContext)
+    // Azure SAS cannot cap the upload size. Profile uploads use the checked multipart route.
+    if (
+      storageProvider === 'local' ||
+      (uploadType === 'profile-pictures' && storageProvider === 'azure')
+    ) {
       return NextResponse.json({
         fileName,
         presignedUrl: '',
@@ -88,20 +93,12 @@ export async function POST(request: NextRequest) {
           size: fileSize,
           type: contentType,
         },
-        storageProvider: 'local',
+        storageProvider,
         directUploadSupported: false,
       })
     }
 
     logger.info(`Generating ${uploadType} presigned URL for ${fileName}`)
-
-    if (uploadType === 'profile-pictures') {
-      if (!sessionUserId?.trim()) {
-        throw new ValidationError(
-          'Authenticated user session is required for profile picture uploads'
-        )
-      }
-    }
 
     const presignedUrlResponse = await generatePresignedUploadUrl({
       fileName,
@@ -112,10 +109,8 @@ export async function POST(request: NextRequest) {
       expirationSeconds: 3600, // 1 hour
     })
 
-    const storageProvider = getStorageProvider()
-    const storageConfig = getStorageConfig(uploadType)
     const requiresClientUpload = storageProvider === 'vercel'
-    const finalPath = `/api/files/serve/${storageProvider}/${encodeURIComponent(presignedUrlResponse.key)}?context=${uploadType}`
+    const finalPath = `/api/files/serve/${storageProvider}/${encodeURIComponent(presignedUrlResponse.key)}?context=${storageContext}`
     const clientUploadAuthorization = requiresClientUpload
       ? await createVercelUploadToken(
           {

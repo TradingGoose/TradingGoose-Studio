@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react'
 import { useTranslations } from 'next-intl'
 import { AccountSettings } from './components/account/account-settings'
+import { ProfileSettings } from './components/profile/profile-settings'
 import { ServiceSettings } from './components/service/service-settings'
 import { SSOSettings } from './components/sso/sso-settings'
 import { SubscriptionSettings } from './components/subscription/subscription-settings'
@@ -30,6 +31,10 @@ const SECTION_CONFIG: Record<SettingsSection, SectionConfig> = {
   account: {
     titleKey: 'account',
     render: () => <AccountSettings />,
+  },
+  profile: {
+    titleKey: 'profile',
+    render: () => <ProfileSettings />,
   },
   service: {
     titleKey: 'service',
