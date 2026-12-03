@@ -16,6 +16,7 @@ import {
 import { AgentBlock } from '@/blocks/blocks/agent'
 import { LoopBlock } from '@/blocks/blocks/loop'
 import { ParallelContainerBlock } from '@/blocks/blocks/parallel_container'
+import { VariablesBlock } from '@/blocks/blocks/variables'
 import { useModelRegistry } from '@/stores/model-registry'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
@@ -155,13 +156,21 @@ describe('TagDropdown', () => {
 
   it('replaces the complete reference at the caret and preserves literal suffixes', () => {
     vi.mocked(useWorkflowBlocks).mockReturnValue({
-      source,
+      source: {
+        ...source,
+        type: 'variables',
+        subBlocks: buildInitialSubBlockStates(VariablesBlock.subBlocks, {
+          variables: [{ variableName: 'result' }, { variableName: 'Gross Profit' }],
+        }) as BlockState['subBlocks'],
+      },
       other: { ...source, id: 'other', name: 'Feed Prices' },
     })
     const completed = 'Use <fetchdata.result>'
     for (const [beforeCaret, afterCaret, suffix] of [
       ['fetchdata.', '> after <next>', ' after <next>'],
       ['fetchdata.', 'items[10][0].unit-price> after <next>', ' after <next>'],
+      ['fetchdata.', 'Gross Profit> after', ' after'],
+      ['fetchdata.', 'Gross Profit is high> after', 'Gross Profit is high> after'],
       ['fe', 'tchdata.x> zero', ' zero'],
       ['fe', 'tch Data.result> zero', ' zero'],
       ['fe', 'ed Prices.result> zero', ' zero'],
@@ -171,8 +180,9 @@ describe('TagDropdown', () => {
     ]) {
       const prefix = `Use <${beforeCaret}`
       render('target', 'source', true, prefix + afterCaret, prefix.length)
+      onSelect.mockClear()
       act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-      expect(onSelect).toHaveBeenLastCalledWith(completed + suffix, completed.length)
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith(completed + suffix, completed.length)
     }
   })
 
