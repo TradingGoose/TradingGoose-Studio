@@ -134,11 +134,12 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       parallels: {},
     })
     const peer = new Y.Doc()
+    peer.clientID = 4
     docs.push(peer)
     Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0]))
-    const addTool = (name: string, beforeSelect?: () => void) => {
+    const selectOption = (buttonLabel: string, name: string, beforeSelect?: () => void) => {
       const picker = Array.from(container.querySelectorAll('button')).find(
-        (button) => button.textContent?.trim() === 'Add Tool'
+        (button) => button.textContent?.trim() === buttonLabel
       )!
       act(() => picker.click())
       const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
@@ -149,15 +150,32 @@ it('preserves sibling tool parameters through editing, save, reload and executio
         item.click()
       })
     }
-    for (const doc of [docs[0], peer]) {
+    const addTool = (name: string, beforeSelect?: () => void) =>
+      selectOption('Add Tool', name, beforeSelect)
+    for (const [doc, field, param, value] of [
+      [docs[0], 'Enter your Serper API key', 'apiKey', '{{SERPER_KEY}}'],
+      [peer, 'Enter your search query...', 'query', 'market news'],
+    ] as const) {
       mount(doc)
       addTool('Serper')
+      if (doc === docs[0]) selectOption('US', 'GB')
+      const control = input(field)
+      act(() => {
+        control.focus()
+        type(control, value)
+        control.blur()
+      })
+      expect(tools(doc)[0].params[param]).toBe(value)
       addTool('ArXiv')
     }
     act(() => Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0])))
     const merged = tools(peer)
-    expect(merged.filter((tool: { type: string }) => tool.type === 'serper')).toHaveLength(1)
+    expect(merged.filter((tool: { type: string }) => tool.type === 'serper')).toMatchObject([
+      { params: { apiKey: '{{SERPER_KEY}}', query: 'market news', gl: 'GB' } },
+    ])
     expect(merged.filter((tool: { type: string }) => tool.type === 'arxiv')).toHaveLength(2)
+    Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(peer))
+    expect(tools(docs[0])).toEqual(merged)
     const imported = { ...serper, instanceId: 'imported' }
     act(() =>
       setWorkflowSubBlockValues(peer, [{ blockId: 'agent', subBlockId: 'tools', value: [] }])
@@ -198,14 +216,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       { params: { query: 'earnings report', language: '{{variable-name}}' } },
       { params: { query: 'original search', type: 'search', gl: 'US', hl: 'en' } },
     ])
-    const select = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'search'
-    )!
-    act(() => select.click())
-    const news = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
-      (item) => item.textContent === 'news'
-    )!
-    act(() => news.click())
+    selectOption('search', 'news')
     vi.useFakeTimers()
     act(() => {
       type(query, 'updated report')

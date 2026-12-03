@@ -347,6 +347,50 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
+  it('merges singleton edits over initial defaults and isolates a replacement from stale edits', () => {
+    const first = new Y.Doc()
+    const second = new Y.Doc()
+    const agent: BlockState = {
+      id: 'agent',
+      type: 'agent',
+      name: 'Agent',
+      enabled: true,
+      position: { x: 0, y: 0 },
+      outputs: {},
+      subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+    }
+    setWorkflowState(first, createWorkflowSnapshot({ blocks: { agent } }))
+    Y.applyUpdate(second, Y.encodeStateAsUpdate(first))
+    const sync = () => {
+      Y.applyUpdate(first, Y.encodeStateAsUpdate(second))
+      Y.applyUpdate(second, Y.encodeStateAsUpdate(first))
+    }
+    const write = (doc: Y.Doc, value: unknown[]) =>
+      setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
+    const serper = {
+      instanceId: 'builtin:serper',
+      type: 'serper',
+      toolId: 'serper_search',
+      params: { type: 'search' },
+      usageControl: 'auto',
+    }
+    for (const doc of [first, second]) write(doc, [serper])
+    write(first, [{ ...serper, params: { type: 'news' } }])
+    write(second, [{ ...serper, usageControl: 'none' }])
+    sync()
+    const [previous] = readWorkflowSubBlockFieldValue(second, 'agent', 'tools')
+    expect(previous).toEqual({ ...serper, params: { type: 'news' }, usageControl: 'none' })
+
+    write(first, [])
+    write(first, [serper])
+    write(second, [{ ...previous, params: { ...previous.params, apiKey: 'stale-test-key' } }])
+    sync()
+    for (const doc of [first, second]) {
+      expect(extractPersistedStateFromDoc(doc).blocks.agent.subBlocks.tools.value).toEqual([serper])
+      doc.destroy()
+    }
+  })
+
   it.each([
     [LoopBlock, 'while', 'whileCondition', 'false', 'true', 'loops'],
     [LoopBlock, 'doWhile', 'whileCondition', 'false', 'true', 'loops'],

@@ -18,6 +18,12 @@ import * as Y from 'yjs'
 import { resolveStoredDateValue } from '@/lib/time-format'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import {
+  readToolRows,
+  setToolRows,
+  type ToolFields,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
 import { getBlock } from '@/blocks/registry'
 import { resolveOutputType } from '@/blocks/utils'
 import type {
@@ -35,7 +41,7 @@ import { getToolParameterParents, getToolParametersConfig } from '@/tools/params
 
 export const YJS_KEYS = {
   WORKFLOW: 'workflow',
-  SUB_BLOCK_FIELDS: 'subBlockFields',
+  SUB_BLOCK_FIELDS: WORKFLOW_SUB_BLOCK_FIELDS,
   VARIABLES: 'variables',
   METADATA: 'metadata',
   BLOCKS: 'blocks',
@@ -109,78 +115,83 @@ function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): 
   })
 }
 
-function readToolParams(values: Y.Map<any>) {
-  const params = Object.fromEntries(values)
-  function read(key: string): any {
-    const entry = params[key]
-    if (!(entry instanceof Y.Map)) return entry
-    const [value, parents] = entry.get('selection') as [unknown, [string, unknown][]]
-    params[key] = ''
-    if (parents.every(([id, expected]) => isEqual(read(id) ?? null, expected))) params[key] = value
-    return params[key]
+function encodeToolFields(
+  tool: Record<string, any>,
+  order: number,
+  previous?: ToolFields
+): ToolFields {
+  const { instanceId, isExpanded, usageControl, ...config } = tool
+  const fields: ToolFields = { order: [order], config: [config] }
+  if (Object.hasOwn(tool, 'isExpanded')) fields.isExpanded = [isExpanded]
+  if (Object.hasOwn(tool, 'usageControl')) fields.usageControl = [usageControl]
+  const params = config.params
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return fields
+
+  config.params = {}
+  const previousParams = previous && decodeToolFields(instanceId, previous).params
+  const block = getBlock(tool.type)
+  const parameterConfig =
+    block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
+      ? getToolParametersConfig(tool.toolId, block, { ...params, operation: tool.operation })
+      : null
+  for (const [key, value] of Object.entries(params)) {
+    const field = `param:${key}`
+    // Preserve an invalidated selection's original parents until the user changes its value.
+    if (previous?.[field] && isEqual(previousParams?.[key], value)) {
+      fields[field] = previous[field]
+      continue
+    }
+    const parents = getToolParameterParents(
+      parameterConfig?.userInputParameters.find((param) => param.id === key),
+      params
+    )
+    fields[field] = parents.length && value !== '' ? [value, parents] : [value]
   }
-  for (const key of values.keys()) read(key)
-  return params
+  return fields
 }
 
-function readTools(rows: Y.Map<Y.Map<any>>) {
-  return [...rows]
-    .sort(([idA, a], [idB, b]) => a.get('order') - b.get('order') || idA.localeCompare(idB))
-    .map(([instanceId, row]) => {
-      const params: Y.Map<any> = row.get('params')
-      const isExpanded = row.get('isExpanded')
-      return {
-        ...row.get('tool'),
-        instanceId,
-        ...(isExpanded !== undefined && { isExpanded }),
-        ...(params.size && { params: readToolParams(params) }),
-      }
-    })
+function decodeToolFields(instanceId: string, fields: ToolFields) {
+  const tool = { ...fields.config[0], instanceId }
+  if (fields.isExpanded) tool.isExpanded = fields.isExpanded[0]
+  if (fields.usageControl) tool.usageControl = fields.usageControl[0]
+  const params = Object.create(null)
+  function readParam(key: string): any {
+    if (Object.hasOwn(params, key)) return params[key]
+    const entry = fields[`param:${key}`]
+    if (!entry) return undefined
+    const [value, parents] = entry
+    params[key] = ''
+    if (!parents || parents.every(([id, expected]) => isEqual(readParam(id) ?? null, expected))) {
+      params[key] = value
+    }
+    return params[key]
+  }
+  for (const key of Object.keys(fields)) {
+    if (key.startsWith('param:')) readParam(key.slice(6))
+  }
+  if (Object.keys(params).length) tool.params = { ...params }
+  return tool
+}
+
+function readTools(entries: Y.Map<any>) {
+  return Object.entries(readToolRows(entries))
+    .sort(([idA, a], [idB, b]) => a.order[0] - b.order[0] || idA.localeCompare(idB))
+    .map(([id, fields]) => decodeToolFields(id, fields))
 }
 
 function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
   const existing = fields.get(fieldId)
-  const rows: Y.Map<Y.Map<any>> = existing instanceof Y.Map ? existing : new Y.Map()
-  if (rows !== existing) fields.set(fieldId, rows)
-  const ids = new Set(tools.map((tool) => tool.instanceId))
-  for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id)
-  tools.forEach(({ instanceId, isExpanded, ...tool }, order) => {
-    let row = rows.get(instanceId)
-    if (!row) {
-      row = new Y.Map()
-      rows.set(instanceId, row)
-      row.set('params', new Y.Map())
-    }
-    const params =
-      tool.params && typeof tool.params === 'object' && !Array.isArray(tool.params)
-        ? tool.params
-        : {}
-    if (params === tool.params) tool.params = {}
-    if (row.get('order') !== order) row.set('order', order)
-    if (row.get('isExpanded') !== isExpanded) row.set('isExpanded', isExpanded)
-    if (!isEqual(row.get('tool'), tool)) row.set('tool', tool)
-    const values: Y.Map<any> = row.get('params')
-    const block = getBlock(tool.type)
-    const config =
-      block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
-        ? getToolParametersConfig(tool.toolId, block, { ...params, operation: tool.operation })
-        : null
-    for (const key of values.keys()) if (!Object.hasOwn(params, key)) values.delete(key)
-    for (const [key, value] of Object.entries(params)) {
-      const previous = values.get(key)
-      const parents = getToolParameterParents(
-        config?.userInputParameters.find((param) => param.id === key),
-        params
-      )
-      if (parents.length && value !== '') {
-        // The selection and the parent values it belongs to must win or lose together.
-        const selection = [value, parents]
-        if (!(previous instanceof Y.Map) || !isEqual(previous.get('selection'), selection)) {
-          values.set(key, new Y.Map([['selection', selection]]))
-        }
-      } else if (!isEqual(previous, value)) values.set(key, value)
-    }
-  })
+  const entries: Y.Map<any> = existing instanceof Y.Map ? existing : new Y.Map()
+  if (entries !== existing) fields.set(fieldId, entries)
+
+  const previous = readToolRows(entries)
+  const rows = Object.fromEntries(
+    tools.map((tool, order) => [
+      tool.instanceId,
+      encodeToolFields(tool, order, previous[tool.instanceId]),
+    ])
+  )
+  setToolRows(entries, rows, previous)
 }
 
 function readFieldValue(field: any) {

@@ -38,6 +38,20 @@ type DropdownOption = {
 const hasExplicitValue = (option: object): option is { value: unknown } =>
   Object.hasOwn(option, 'value')
 
+const getOptionValue = (option: string | SubBlockOption) =>
+  typeof option === 'string' ? option : hasExplicitValue(option) ? option.value : option.id
+
+export function getDropdownDefaultValue(
+  options: Array<string | SubBlockOption> | undefined,
+  autoSelectFirstOption = true,
+  defaultValue?: unknown
+) {
+  if (defaultValue !== undefined) return defaultValue
+  const firstOption = options?.[0]
+  if (autoSelectFirstOption === false || firstOption === undefined) return undefined
+  return getOptionValue(firstOption)
+}
+
 interface DropdownProps {
   options: Array<string | DropdownOptionObject> | (() => Array<string | DropdownOptionObject>)
   defaultValue?: any
@@ -213,21 +227,6 @@ export function Dropdown({
     return evaluatedOptions ?? []
   }, [entityListKind, entityListOptions, fetchOptions, normalizedFetchedOptions, evaluatedOptions])
 
-  const getOptionValue = (
-    option:
-      | string
-      | {
-          label: string
-          id: string
-          value?: unknown
-          icon?: React.ComponentType<{ className?: string }>
-          group?: string
-          disabled?: boolean
-        }
-  ) => {
-    return typeof option === 'string' ? option : hasExplicitValue(option) ? option.value : option.id
-  }
-
   const hasEntityListOptions = entityListOptions.length > 0
   const entityListOptionsUnavailable = Boolean(entityListOptionsError && !hasEntityListOptions)
   const resolvedFetchError = entityListKind
@@ -255,23 +254,11 @@ export function Dropdown({
     }
   }, [useStore, setStoreValue, onChange])
 
-  // Get the default option value (first option or provided defaultValue)
-  const defaultOptionValue = useMemo(() => {
-    if (defaultValue !== undefined) {
-      return defaultValue
-    }
-
-    if (resolvedConfig.autoSelectFirstOption === false) {
-      return undefined
-    }
-
-    if (availableOptions.length > 0) {
-      const firstOption = availableOptions[0]
-      return firstOption === undefined ? undefined : getOptionValue(firstOption)
-    }
-
-    return undefined
-  }, [defaultValue, availableOptions, getOptionValue, resolvedConfig.autoSelectFirstOption])
+  const defaultOptionValue = getDropdownDefaultValue(
+    availableOptions,
+    resolvedConfig.autoSelectFirstOption,
+    defaultValue
+  )
 
   useEffect(() => {
     if (!optionsReady || !hasValue) return
@@ -456,7 +443,7 @@ export function Dropdown({
       return {
         id: option.id,
         label: option.label,
-        value: hasExplicitValue(option) ? option.value : option.id,
+        value: getOptionValue(option),
         searchLabel: option.searchLabel,
         rightLabel: option.rightLabel,
         icon: resolveStatusIcon(option),

@@ -41,9 +41,15 @@ import {
   isPasswordParameter,
   type ToolParameterConfig,
 } from '@/tools/params'
-import { Dropdown } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components'
+import {
+  Dropdown,
+  getDropdownDefaultValue,
+} from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/dropdown'
 import { ToolCredentialSelector } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tool-credential-selector'
-import { ToolSubBlockRenderer } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
+import {
+  ToolSubBlockRenderer,
+  toToolParamValue,
+} from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
 const logger = createLogger('ToolInput')
@@ -241,15 +247,18 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
     const initialParams: Record<string, any> = {}
 
-    // Add default values from UI component configurations
-    toolParams.userInputParameters.forEach((param) => {
-      if (param.uiComponent?.value) {
-        initialParams[param.id] =
-          typeof param.uiComponent.value === 'function'
-            ? param.uiComponent.value()
-            : param.uiComponent.value
+    for (const { id, uiComponent } of toolParams.userInputParameters) {
+      if (!uiComponent) continue
+      const { type, value, options, autoSelectFirstOption, condition, dependsOn, fetchOptions } =
+        uiComponent
+      const configured = typeof value === 'function' ? value() : value
+      if (configured !== undefined) initialParams[id] = configured
+      else if (type === 'dropdown' && !condition && !dependsOn?.length && !fetchOptions) {
+        // Save static defaults with the new tool so mounting a field never competes with a user edit.
+        const option = getDropdownDefaultValue(options, autoSelectFirstOption)
+        if (option !== undefined) initialParams[id] = toToolParamValue(type, option)
       }
-    })
+    }
 
     addToolToStore(
       {

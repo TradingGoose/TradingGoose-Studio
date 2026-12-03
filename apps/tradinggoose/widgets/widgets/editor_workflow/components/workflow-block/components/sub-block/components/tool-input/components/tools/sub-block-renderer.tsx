@@ -18,7 +18,7 @@ interface ToolSubBlockRendererProps {
 
 const JSON_VALUE_TYPES = new Set(['checkbox-list', 'grouped-checkbox-list', 'file-upload', 'table'])
 
-const toParamValue = (type: string, value: unknown): any => {
+export const toToolParamValue = (type: string, value: unknown): any => {
   if (value === null || value === undefined) return ''
   if (typeof value === 'object' && !JSON_VALUE_TYPES.has(type)) return value
   return typeof value === 'string' ? value : JSON.stringify(value)
@@ -67,7 +67,7 @@ export function ToolSubBlockRenderer({
   const onParamChangeRef = useRef(onParamChange)
   onParamChangeRef.current = onParamChange
   const setValue = useCallback(
-    (value: any) => onParamChangeRef.current(paramId, toParamValue(subBlock.type, value)),
+    (value: any) => onParamChangeRef.current(paramId, toToolParamValue(subBlock.type, value)),
     [paramId, subBlock.type]
   )
   const options = getCheckboxListOptions(subBlock)

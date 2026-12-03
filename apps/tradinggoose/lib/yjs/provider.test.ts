@@ -13,6 +13,15 @@ import {
   encodeYjsDurableCheckpoint,
   encodeYjsPersistError,
 } from '@/lib/yjs/lifecycle-protocol'
+import {
+  createWorkflowSnapshot,
+  readWorkflowSnapshot,
+  readWorkflowSubBlockFieldValue,
+  setWorkflowState,
+  setWorkflowSubBlockValues,
+} from './workflow-session'
+
+vi.unmock('@/blocks/registry')
 
 const fetchMock = vi.fn()
 
@@ -335,6 +344,51 @@ describe('bootstrapYjsProvider', () => {
       pendingLocalEdits: undefined,
     })
     replacement.dispose()
+  })
+
+  it('recovers an offline tool edit after a room is rebuilt from saved workflow settings', async () => {
+    const original = new Y.Doc()
+    const rebuilt = new Y.Doc()
+    const serper = { instanceId: 'builtin:serper', type: 'serper', toolId: 'serper_search' }
+    const write = (doc: Y.Doc, params: Record<string, string>) =>
+      setWorkflowSubBlockValues(doc, [
+        { blockId: 'agent', subBlockId: 'tools', value: [{ ...serper, params }] },
+      ])
+    setWorkflowState(
+      original,
+      createWorkflowSnapshot({
+        blocks: {
+          agent: {
+            id: 'agent',
+            type: 'agent',
+            name: 'Agent',
+            enabled: true,
+            position: { x: 0, y: 0 },
+            outputs: {},
+            subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+          },
+        },
+      })
+    )
+    write(original, {})
+    write(original, { query: 'saved' })
+    setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+    write(rebuilt, { query: 'saved', type: 'news' })
+
+    const base = Y.encodeStateAsUpdate(original)
+    const vector = Y.encodeStateVector(original)
+    write(original, { query: 'offline' })
+    const update = Y.encodeStateAsUpdate(original, vector)
+    const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
+      base,
+      replay: [{ local: true, update }],
+    })
+    expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'tools')).toEqual([
+      { ...serper, params: { query: 'offline', type: 'news' } },
+    ])
+    recovered.dispose()
+    original.destroy()
+    rebuilt.destroy()
   })
 
   it('backs off read-session token rotation until a successful resync', async () => {

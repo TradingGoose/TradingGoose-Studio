@@ -19,6 +19,12 @@ import {
   YJS_MESSAGE_LIFECYCLE,
 } from '@/lib/yjs/lifecycle-protocol'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import {
+  readToolRows,
+  setToolRows,
+  type ToolRows,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
 
 export interface YjsPendingLocalEdits {
   readonly base: Uint8Array
@@ -135,6 +141,14 @@ function mergeYMapValue(
   allowStableIdCollection = false
 ): unknown {
   if (base instanceof Y.Map && local instanceof Y.Map && remote instanceof Y.Map) {
+    const blockFields = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+    if (blockFields && remote.parent?.parent === blockFields) {
+      // Rebuilt documents fold saved tool edits into new seeds. Compare their logical fields.
+      const previous = readToolRows(remote)
+      const merged = mergeYMapValue(readToolRows(base), readToolRows(local), previous) as ToolRows
+      if (merged !== previous) setToolRows(remote, merged, previous)
+      return remote
+    }
     for (const key of new Set([...base.keys(), ...local.keys()])) {
       const remoteValue = remote.has(key) ? remote.get(key) : MISSING_Y_MAP_VALUE
       const merged = mergeYMapValue(
