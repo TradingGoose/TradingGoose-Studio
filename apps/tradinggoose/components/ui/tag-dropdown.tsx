@@ -3,7 +3,11 @@ import { ChevronRight } from 'lucide-react'
 import { sanitizeSolidIconColor } from '@/lib/ui/icon-colors'
 import { cn } from '@/lib/utils'
 import { getBlockOutputPaths, getBlockOutputType } from '@/lib/workflows/block-outputs'
-import { getLoopContextId, getSubflowInsidePaths } from '@/lib/workflows/references'
+import {
+  getLoopContextId,
+  getSubflowInsidePaths,
+  isLikelyReferenceSegment,
+} from '@/lib/workflows/references'
 import {
   useWorkflowBlocks,
   useWorkflowEdges,
@@ -819,7 +823,9 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
 
       const prefix = liveValue.slice(0, fragment.index)
       const completed = `${prefix}<${processedTag}>`
-      const suffix = liveValue.slice(liveCursor).replace(/^[a-zA-Z0-9._]*>/, '')
+      const end = liveValue.indexOf('>', liveCursor) + 1
+      const existingTag = liveValue.slice(prefix.length, end)
+      const suffix = liveValue.slice(isLikelyReferenceSegment(existingTag) ? end : liveCursor)
       onSelect(completed + suffix, completed.length)
       onClose?.()
     },

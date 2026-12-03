@@ -849,7 +849,8 @@ describe('TagDropdown container references', () => {
         blockId: string,
         activeSourceBlockId: string | null = null,
         allowContextualTags = true,
-        inputValue = '<'
+        inputValue = '<',
+        cursorPosition = inputValue.length
       ) => {
         act(() =>
           root.render(
@@ -859,9 +860,7 @@ describe('TagDropdown container references', () => {
               blockId={blockId}
               activeSourceBlockId={activeSourceBlockId}
               inputValue={inputValue}
-              cursorPosition={
-                inputValue.includes('>') ? inputValue.indexOf('>') : inputValue.length
-              }
+              cursorPosition={cursorPosition}
               allowContextualTags={allowContextualTags}
             />
           )
@@ -892,9 +891,23 @@ describe('TagDropdown container references', () => {
       )
       const reference = `<${config.type}.index>`
       expect(onSelect).toHaveBeenLastCalledWith(reference, reference.length)
-      render(selfContext ? 'after' : 'child', null, true, `Use <${config.type}.> after`)
-      act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-      expect(onSelect).toHaveBeenLastCalledWith(`Use ${reference} after`, `Use ${reference}`.length)
+      const prefix = `Use <${config.type}.`
+      for (const path of ['', 'items[10][0].unit-price']) {
+        render(
+          selfContext ? 'after' : 'child',
+          null,
+          true,
+          `${prefix}${path}> after <next>`,
+          prefix.length
+        )
+        act(() =>
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+        )
+        expect(onSelect).toHaveBeenLastCalledWith(
+          `Use ${reference} after <next>`,
+          `Use ${reference}`.length
+        )
+      }
     }
   )
 
