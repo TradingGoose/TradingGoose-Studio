@@ -17,7 +17,6 @@ const mockPush = vi.fn()
 const mockReplace = vi.fn()
 const mockRefresh = vi.fn()
 const mockReplaceLocaleDocument = vi.fn()
-const mockUpdateSetting = vi.fn()
 const queryClient = new QueryClient()
 let mockSessionUser: {
   id: string
@@ -99,23 +98,6 @@ vi.mock('@/lib/auth-client', () => ({
   signOut: vi.fn(),
 }))
 
-vi.mock('@/stores/settings/general/store', () => ({
-  useGeneralStore: (
-    selector: (state: {
-      theme: 'system'
-      updateSetting: typeof mockUpdateSetting
-      isLoading: boolean
-      pendingThemes: ReadonlyMap<string, string>
-    }) => unknown
-  ) =>
-    selector({
-      theme: 'system',
-      updateSetting: mockUpdateSetting,
-      isLoading: false,
-      pendingThemes: new Map(),
-    }),
-}))
-
 vi.mock('@/hooks/queries/organization', () => ({
   useCurrentOrganizationAccessState: () => ({
     billingEnabled: false,
@@ -163,7 +145,6 @@ describe('landing nav registration mode', () => {
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
     vi.mocked(getRegistrationModeForRender).mockReset()
-    mockUpdateSetting.mockResolvedValue(undefined)
     mockSessionUser = null
     mockPathname = '/'
     mockSearchParams = ''
@@ -402,7 +383,7 @@ describe('landing nav registration mode', () => {
       await flush()
     })
 
-    expect(mockUpdateSetting).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalledWith('/api/users/me/settings', expect.anything())
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith(
       'zh',
       '/blog/trading-signals?from=nav&campaign=i18n'

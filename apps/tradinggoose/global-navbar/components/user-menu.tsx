@@ -11,7 +11,6 @@ import {
   LifeBuoy,
   LogIn,
   LogOut,
-  type LucideIcon,
   Monitor,
   Moon,
   ShieldCheck,
@@ -44,23 +43,18 @@ import { createLogger } from '@/lib/logs/console/logger'
 import { cn } from '@/lib/utils'
 import { HelpModal } from '@/global-navbar/settings-modal/components/help/help-modal'
 import type { SettingsSection } from '@/global-navbar/settings-modal/types'
-import { setAccountTheme } from '@/hooks/queries/general-settings'
+import { setAccountTheme, updateGeneralSetting } from '@/hooks/queries/general-settings'
 import { replaceLocaleDocument, usePathname, useRouter } from '@/i18n/navigation'
 import { getLocaleDisplayName, isLocaleCode, type LocaleCode, locales } from '@/i18n/utils'
 import { clearUserData } from '@/stores'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import { getInitials } from '../utils'
 
-type ThemeOption = {
-  value: 'light' | 'system' | 'dark'
-  Icon: LucideIcon
-}
-
-const THEME_OPTIONS: ThemeOption[] = [
+const THEME_OPTIONS = [
   { value: 'light', Icon: Sun },
   { value: 'system', Icon: Monitor },
   { value: 'dark', Icon: Moon },
-]
+] as const
 
 const DEFAULT_AVATAR_SRC = '/profile/avatar.png'
 
@@ -108,9 +102,9 @@ export function UserMenu({
   const logger = createLogger('UserMenu')
   const theme = useGeneralStore((state) => state.theme)
   const queryClient = useQueryClient()
-  const updateSetting = useGeneralStore((state) => state.updateSetting)
-  const isGeneralLoading = useGeneralStore((state) => state.isLoading)
-  const isThemeLoading = useGeneralStore((state) => !!userId && state.pendingThemes.has(userId))
+  const isThemeLoading = useGeneralStore(
+    (state) => state.isLoading || (!!userId && state.pendingThemes.has(userId))
+  )
   const userMenuCopy = useMemo(
     () => ({
       accountDetail: tUserMenu('accountDetail'),
@@ -254,8 +248,8 @@ export function UserMenu({
     }
   }
 
-  const handleThemeChange = async (value: ThemeOption['value']) => {
-    if (!userId || value === theme || isThemeLoading || isGeneralLoading) return
+  const handleThemeChange = async (value: typeof theme) => {
+    if (!userId || value === theme || isThemeLoading) return
     try {
       await setAccountTheme(queryClient, userId, value)
     } catch (error) {
@@ -270,7 +264,7 @@ export function UserMenu({
 
     const href = search ? `${pathname}?${search}` : pathname
     try {
-      await updateSetting('preferredLocale', nextLocale)
+      await updateGeneralSetting('preferredLocale', nextLocale)
     } catch (error) {
       logger.error('Failed to persist preferred locale:', { error, locale: nextLocale })
     }
@@ -326,7 +320,7 @@ export function UserMenu({
                   className={widgetHeaderControlClassName(
                     'group flex h-7 min-w-0 flex-1 justify-between gap-1.5 rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2'
                   )}
-                  disabled={isThemeLoading || isGeneralLoading}
+                  disabled={isThemeLoading}
                   title={currentThemeLabel}
                 />
               }
@@ -355,7 +349,7 @@ export function UserMenu({
                   <DropdownMenuItem
                     key={value}
                     className={cn(widgetHeaderMenuItemClassName, 'items-center')}
-                    disabled={isThemeLoading || isGeneralLoading}
+                    disabled={isThemeLoading}
                     closeOnClick={!isActive}
                     onClick={() => {
                       void handleThemeChange(value)

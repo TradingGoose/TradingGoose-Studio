@@ -6,7 +6,6 @@ import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryProvider } from '@/app/query-provider'
-import { getGeneralSettingsResponsePatch } from '@/hooks/queries/general-settings'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
@@ -350,40 +349,6 @@ describe('AccountSettings localization', () => {
     expect(auth.push).toHaveBeenCalledExactlyOnceWith('/verify')
   })
 
-  it('synchronizes each settings response around independent active mutations', async () => {
-    const settings = {
-      theme: 'light' as const,
-      preferredLocale: 'en' as const,
-      telemetryEnabled: true,
-      billingUsageNotificationsEnabled: true,
-    }
-    expect(
-      getGeneralSettingsResponsePatch(settings, 'user-1', {
-        pendingThemes: new Map(),
-        pendingTelemetryUserIds: ['other-user'],
-      })
-    ).toMatchObject({ theme: 'light', telemetryEnabled: true })
-    expect(
-      getGeneralSettingsResponsePatch(settings, 'user-1', {
-        pendingThemes: new Map([['user-1', 'dark']]),
-        pendingTelemetryUserIds: [],
-      })
-    ).toEqual({
-      theme: 'dark',
-      telemetryEnabled: true,
-      isBillingUsageNotificationsEnabled: true,
-    })
-    expect(
-      getGeneralSettingsResponsePatch(settings, 'user-1', {
-        pendingThemes: new Map(),
-        pendingTelemetryUserIds: ['user-1'],
-      })
-    ).toEqual({
-      theme: 'light',
-      telemetryEnabled: false,
-      isBillingUsageNotificationsEnabled: true,
-    })
-  })
   it('localizes display name validation, profile image validation, and password reset status in zh', async () => {
     const copy = getPublicCopy('zh').workspace.settingsModal.account
     await act(async () => {

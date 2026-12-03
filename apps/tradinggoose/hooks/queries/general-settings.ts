@@ -1,8 +1,11 @@
 import { useLayoutEffect } from 'react'
 import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query'
+import { createLogger } from '@/lib/logs/console/logger'
 import { defaultLocale, isLocaleCode, type LocaleCode } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import type { General } from '@/stores/settings/general/types'
+
+const logger = createLogger('GeneralSettings')
 
 export const generalSettingsKeys = {
   all: ['generalSettings'] as const,
@@ -10,17 +13,13 @@ export const generalSettingsKeys = {
 }
 
 export interface GeneralSettings {
-  theme: 'light' | 'dark' | 'system'
+  theme: General['theme']
   preferredLocale: LocaleCode
   telemetryEnabled: boolean
   billingUsageNotificationsEnabled: boolean
 }
 
-export async function fetchGeneralSettings({
-  signal,
-}: {
-  signal: AbortSignal
-}): Promise<GeneralSettings> {
+async function fetchGeneralSettings({ signal }: { signal: AbortSignal }): Promise<GeneralSettings> {
   const response = await fetch('/api/users/me/settings', { signal })
 
   if (!response.ok) {
@@ -34,6 +33,23 @@ export async function fetchGeneralSettings({
     preferredLocale: isLocaleCode(data.preferredLocale) ? data.preferredLocale : defaultLocale,
     telemetryEnabled: data.telemetryEnabled === true,
     billingUsageNotificationsEnabled: data.billingUsageNotificationsEnabled ?? true,
+  }
+}
+
+export async function updateGeneralSetting<K extends keyof GeneralSettings>(
+  key: K,
+  value: GeneralSettings[K]
+) {
+  try {
+    const response = await fetch('/api/users/me/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [key]: value }),
+    })
+    if (!response.ok) throw new Error(`Failed to update setting: ${key}`)
+  } catch (error) {
+    logger.error(`Error updating setting ${key}:`, error)
+    throw error
   }
 }
 
@@ -53,14 +69,14 @@ async function cacheSavedSettings(
 export async function setAccountTheme(
   queryClient: QueryClient,
   userId: string,
-  theme: General['theme']
+  theme: GeneralSettings['theme']
 ) {
   const state = useGeneralStore.getState()
   if (state.pendingThemes.has(userId)) return
 
   try {
     state.setSettings({ theme, pendingThemes: new Map(state.pendingThemes).set(userId, theme) })
-    await state.updateSetting('theme', theme)
+    await updateGeneralSetting('theme', theme)
     await cacheSavedSettings(queryClient, userId, { theme })
   } catch (error) {
     const activeQuery = queryClient.getQueryCache().find<GeneralSettings>({
@@ -95,7 +111,7 @@ export async function setTelemetryEnabled(
   })
   let savedValue = state.telemetryEnabled
   try {
-    await state.updateSetting('telemetryEnabled', telemetryEnabled)
+    await updateGeneralSetting('telemetryEnabled', telemetryEnabled)
     savedValue = telemetryEnabled
     await cacheSavedSettings(queryClient, userId, { telemetryEnabled })
     return useGeneralStore.getState().telemetryUserId === userId
@@ -106,31 +122,6 @@ export async function setTelemetryEnabled(
       pendingTelemetryUserIds: current.pendingTelemetryUserIds.filter((id) => id !== userId),
       ...(current.telemetryUserId === userId && { telemetryEnabled: savedValue }),
     }))
-  }
-}
-
-export async function patchBillingUsageNotifications(value: boolean): Promise<void> {
-  const response = await fetch('/api/users/me/settings', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ billingUsageNotificationsEnabled: value }),
-  })
-
-  if (!response.ok) {
-    throw new Error('Failed to update billing usage notifications')
-  }
-}
-
-export function getGeneralSettingsResponsePatch(
-  settings: GeneralSettings,
-  userId: string,
-  mutations: Pick<General, 'pendingThemes' | 'pendingTelemetryUserIds'>
-) {
-  return {
-    theme: mutations.pendingThemes.get(userId) ?? settings.theme,
-    telemetryEnabled:
-      settings.telemetryEnabled && !mutations.pendingTelemetryUserIds.includes(userId),
-    isBillingUsageNotificationsEnabled: settings.billingUsageNotificationsEnabled,
   }
 }
 
@@ -158,10 +149,11 @@ export function useGeneralSettings({
       return
     const state = useGeneralStore.getState()
     state.setSettings({
-      ...getGeneralSettingsResponsePatch(settings, userId, state),
+      theme: state.pendingThemes.get(userId) ?? settings.theme,
+      telemetryEnabled:
+        settings.telemetryEnabled && !state.pendingTelemetryUserIds.includes(userId),
+      isBillingUsageNotificationsEnabled: settings.billingUsageNotificationsEnabled,
       telemetryUserId: userId,
-      isLoading: false,
-      error: null,
     })
   }, [enabled, queryClient, query.data, query.dataUpdatedAt, userId])
 

@@ -60,32 +60,21 @@ it('persists only preferences and ignores in-flight mutations and account identi
     theme: 'dark',
     isBillingUsageNotificationsEnabled: false,
   } as const
-  useGeneralStore.setState({
-    ...preferences,
+  const inFlight = {
     pendingTelemetryUserIds: ['alice'],
-    pendingThemes: new Map([['alice', 'dark']]),
-  })
+    pendingThemes: new Map([['alice', 'dark']] as const),
+    telemetryUserId: 'alice',
+  }
+  useGeneralStore.setState({ ...preferences, ...inFlight })
   const saved = vi.mocked(localStorage.setItem).mock.lastCall![1]
   expect(JSON.parse(saved).state).toEqual(preferences)
   vi.mocked(localStorage.getItem).mockReturnValueOnce(
-    JSON.stringify({
-      state: {
-        ...preferences,
-        pendingTelemetryUserIds: ['alice'],
-        pendingThemes: new Map([['alice', 'dark']]),
-        telemetryUserId: 'alice',
-      },
-      version: 0,
-    })
+    JSON.stringify({ state: { ...preferences, ...inFlight }, version: 0 })
   )
-  useGeneralStore.setState(useGeneralStore.getInitialState())
+  const initial = useGeneralStore.getInitialState()
+  useGeneralStore.setState(initial)
   await useGeneralStore.persist.rehydrate()
-  expect(useGeneralStore.getState()).toMatchObject({
-    ...preferences,
-    pendingTelemetryUserIds: [],
-    pendingThemes: new Map(),
-    telemetryUserId: null,
-  })
+  expect(useGeneralStore.getState()).toEqual({ ...initial, ...preferences })
 })
 
 it.each([200, 500])(

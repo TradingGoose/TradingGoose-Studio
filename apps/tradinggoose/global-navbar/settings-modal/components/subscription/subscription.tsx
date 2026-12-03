@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils'
 import {
   type GeneralSettings,
   generalSettingsKeys,
-  patchBillingUsageNotifications,
+  updateGeneralSetting,
 } from '@/hooks/queries/general-settings'
 import { useOrganizationBilling } from '@/hooks/queries/organization'
 import { usePrivateTierAccessForm } from '@/hooks/queries/private-tier-access'
@@ -60,28 +60,27 @@ function BillingUsageNotificationsToggle({ userId }: { userId: string | null }) 
   const writeLockRef = useRef(false)
   const enabled = useGeneralStore((state) => state.isBillingUsageNotificationsEnabled)
   const settingsKey = generalSettingsKeys.settings(userId)
-  const mutation = useMutation<void, Error, boolean, { previousEnabled: boolean }>({
-    mutationFn: patchBillingUsageNotifications,
+  const setEnabled = (value: boolean) => {
+    queryClient.setQueryData<GeneralSettings>(settingsKey, (settings) =>
+      settings ? { ...settings, billingUsageNotificationsEnabled: value } : settings
+    )
+    if (queryClient.getQueryCache().find({ queryKey: settingsKey, type: 'active' })) {
+      useGeneralStore.setState({ isBillingUsageNotificationsEnabled: value })
+    }
+  }
+  const mutation = useMutation({
+    mutationFn: (value: boolean) => updateGeneralSetting('billingUsageNotificationsEnabled', value),
     onMutate: async (value) => {
       await queryClient.cancelQueries({ queryKey: settingsKey })
-      const previousEnabled = useGeneralStore.getState().isBillingUsageNotificationsEnabled
-      useGeneralStore.setState({ isBillingUsageNotificationsEnabled: value })
-      queryClient.setQueryData<GeneralSettings>(settingsKey, (settings) =>
-        settings ? { ...settings, billingUsageNotificationsEnabled: value } : settings
-      )
-      return { previousEnabled }
+      const previous =
+        queryClient.getQueryData<GeneralSettings>(settingsKey)?.billingUsageNotificationsEnabled ??
+        enabled
+      setEnabled(value)
+      return previous
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: settingsKey }),
-    onError: (_error, _value, context) => {
-      if (!context) return
-      useGeneralStore.setState({
-        isBillingUsageNotificationsEnabled: context.previousEnabled,
-      })
-      queryClient.setQueryData<GeneralSettings>(settingsKey, (settings) =>
-        settings
-          ? { ...settings, billingUsageNotificationsEnabled: context.previousEnabled }
-          : settings
-      )
+    onError: (_error, _value, previous) => {
+      if (previous !== undefined) setEnabled(previous)
     },
     onSettled: () => {
       writeLockRef.current = false
@@ -90,7 +89,6 @@ function BillingUsageNotificationsToggle({ userId }: { userId: string | null }) 
   const handleCheckedChange = (value: boolean) => {
     if (!userId || writeLockRef.current || value === enabled) return
     writeLockRef.current = true
-    mutation.reset()
     mutation.mutate(value)
   }
   const feedback = mutation.isPending
@@ -237,7 +235,7 @@ function openContactUrl(url: string | null) {
 export function Subscription({ onOpenChange }: SubscriptionProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
-  const { data: session } = useSession()
+  const userId = useSession().data?.user?.id ?? null
   const { handleUpgrade } = useSubscriptionUpgrade()
   const { workspaceId = '' } = useParams<{ workspaceId?: string }>()
   const {
@@ -255,7 +253,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     billingOwner?.type === 'organization' ? billingOwner.organizationId : ''
   const isOrganizationBillingSubject = billingOwner?.type === 'organization'
   const isOtherUserBillingSubject = Boolean(
-    billingOwner?.type === 'user' && billingOwner.userId !== session?.user?.id
+    billingOwner?.type === 'user' && billingOwner.userId !== userId
   )
 
   const {
@@ -773,7 +771,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
         )}
 
         {(subscription.isPaid || showPersonalSubscriptionManagement) && (
-          <BillingUsageNotificationsToggle userId={session?.user?.id ?? null} />
+          <BillingUsageNotificationsToggle key={userId} userId={userId} />
         )}
 
         {workspaceId ? (

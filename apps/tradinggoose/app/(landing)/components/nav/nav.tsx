@@ -24,6 +24,7 @@ import { soehne } from '@/app/fonts/soehne/soehne'
 import { UserMenu } from '@/global-navbar/components/user-menu'
 import { SettingsDialog } from '@/global-navbar/settings-modal/settings-dialog'
 import type { SettingsSection } from '@/global-navbar/settings-modal/types'
+import { updateGeneralSetting } from '@/hooks/queries/general-settings'
 import { useCurrentOrganizationAccessState } from '@/hooks/queries/organization'
 import { Link, replaceLocaleDocument, usePathname, useRouter } from '@/i18n/navigation'
 import {
@@ -33,7 +34,6 @@ import {
   locales,
   localizeDocsUrl,
 } from '@/i18n/utils'
-import { useGeneralStore } from '@/stores/settings/general/store'
 
 const logger = createLogger('nav')
 
@@ -48,7 +48,6 @@ function LanguageSwitcher() {
   const router = useRouter()
   const pathname = usePathname()
   const searchParams = useSearchParams()
-  const updateSetting = useGeneralStore((state) => state.updateSetting)
   const { data: session } = useSession()
   const [isOpen, setIsOpen] = useState(false)
 
@@ -64,7 +63,7 @@ function LanguageSwitcher() {
     const href = search ? `${pathname}?${search}` : pathname
     if (session?.user?.id) {
       try {
-        await updateSetting('preferredLocale', nextLocale)
+        await updateGeneralSetting('preferredLocale', nextLocale)
       } catch (error) {
         logger.error('Failed to persist preferred locale:', { error, locale: nextLocale })
       }
