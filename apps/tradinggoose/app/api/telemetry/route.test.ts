@@ -55,6 +55,17 @@ it.each([200, 503, new DOMException('timed out', 'TimeoutError')])(
   }
 )
 
+it.each([
+  [{}, true],
+  [{ partialSuccess: { rejectedSpans: '0', errorMessage: 'warning' } }, true],
+  [{ partialSuccess: { rejectedSpans: '1' } }, false],
+  [{ partialSuccess: { rejectedSpans: 1 } }, false],
+] as const)('reports the collector acknowledgment %j', async (acknowledgment, forwarded) => {
+  send.mockResolvedValueOnce(Response.json(acknowledgment))
+  expect(await (await POST(request())).json()).toEqual({ success: true, forwarded })
+  expect(send).toHaveBeenCalledOnce()
+})
+
 it('skips export when no collector is configured', async () => {
   vi.stubEnv('TELEMETRY_ENDPOINT', undefined)
   expect(await (await POST(request())).json()).toEqual({ success: true, forwarded: false })
