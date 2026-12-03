@@ -219,9 +219,12 @@ class McpService {
     )
 
     return servers.flatMap(({ entityId, entityName, fields: rawFields }) => {
+      const { enabled, url } = rawFields
+      if (enabled === false || url == null || (typeof url === 'string' && !url.trim())) return []
+
       try {
         const fields = normalizeEntityFields('mcp_server', rawFields)
-        return fields.enabled === false ? [] : [this.toServerConfig(entityId, entityName, fields)]
+        return [this.toServerConfig(entityId, entityName, fields)]
       } catch (error) {
         logger.warn(`Skipping invalid MCP server ${entityId} during workspace discovery:`, error)
         return []
