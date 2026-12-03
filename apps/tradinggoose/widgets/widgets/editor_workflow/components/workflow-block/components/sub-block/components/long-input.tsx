@@ -244,9 +244,8 @@ export function LongInput({
       // Get current cursor position or append to end
       const dropPosition = textareaRef.current?.selectionStart ?? value?.toString().length ?? 0
 
-      // Insert '<' at drop position to trigger the dropdown
       const currentValue = value?.toString() ?? ''
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
 
       // Focus the textarea first
       textareaRef.current?.focus()

@@ -322,7 +322,7 @@ Current code context: {context}
       if (data.type !== 'connectionBlock') return
       const editorHandle = editorRef.current
       const dropPosition = editorHandle?.getCursorOffset() ?? code.length
-      editorHandle?.insertTextAtCursor('<')
+      editorHandle?.insertTextAtCursor('<>')
 
       const newCursorPosition = dropPosition + 1
       setCursorPosition(newCursorPosition)

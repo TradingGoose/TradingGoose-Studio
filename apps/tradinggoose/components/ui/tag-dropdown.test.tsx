@@ -1069,6 +1069,11 @@ describe('TagDropdown Search and Filtering', () => {
 })
 
 describe('checkTagTrigger helper function', () => {
+  it('normalizes the block name and preserves the output path', () => {
+    const text = 'Use <Price Source.Quote.Last Price'
+    expect(checkTagTrigger(text, text.length).searchTerm).toBe('pricesource.Quote.Last Price')
+  })
+
   it.concurrent('should return true when there is an unclosed < bracket', () => {
     const testCases = [
       { text: 'Hello <', cursorPosition: 7, expected: true },

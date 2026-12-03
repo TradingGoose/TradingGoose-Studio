@@ -375,7 +375,7 @@ export function ConditionInput({
       shouldPersistRef.current = true
       setConditionalBlock(blockId, (block) => ({
         ...block,
-        value: `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`,
+        value: `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`,
         showTags: true,
         cursorPosition: dropPosition + 1,
         activeSourceBlockId: data.connectionData?.sourceBlockId || null,
