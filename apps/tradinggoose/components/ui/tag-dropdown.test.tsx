@@ -160,17 +160,18 @@ describe('TagDropdown', () => {
         ...source,
         type: 'variables',
         subBlocks: buildInitialSubBlockStates(VariablesBlock.subBlocks, {
-          variables: [{ variableName: 'result' }, { variableName: 'Gross Profit' }],
+          variables: [{ variableName: 'Result' }, { variableName: 'Gross Profit' }],
         }) as BlockState['subBlocks'],
       },
       other: { ...source, id: 'other', name: 'Feed Prices' },
     })
-    const completed = 'Use <fetchdata.result>'
+    const completed = 'Use <fetchdata.Result>'
     for (const [beforeCaret, afterCaret, suffix] of [
       ['fetchdata.', '> after <next>', ' after <next>'],
       ['fetchdata.', 'items[10][0].unit-price> after <next>', ' after <next>'],
       ['fetchdata.', 'Gross Profit> after', ' after'],
-      ['fetchdata.', 'Gross Profit is high> after', 'Gross Profit is high> after'],
+      ['FeTcHdAtA.', 'gross PROFIT> after', ' after'],
+      ['FeTcHdAtA.', 'gross PROFIT is high> after', 'gross PROFIT is high> after'],
       ['fe', 'tchdata.x> zero', ' zero'],
       ['fe', 'tch Data.result> zero', ' zero'],
       ['fe', 'ed Prices.result> zero', ' zero'],
