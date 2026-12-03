@@ -138,11 +138,11 @@ function encodeToolFields(
   for (const [key, value] of Object.entries(params)) {
     const field = `param:${key}`
     const stored = previous?.[field]
-    // A hidden selection reads as '' on unrelated edits. A parent change explicitly clears it.
-    const clearedByParentChange =
-      value === '' &&
-      stored?.[1]?.some(([id]) => !isEqual(previousParams[id] ?? null, params[id] ?? null))
-    if (stored && !clearedByParentChange && isEqual(previousParams[key], value)) {
+    // Unrelated writes echo hidden selections as ''. Preserve their original binding.
+    const parentsChanged = stored?.[1]?.some(
+      ([id]) => !isEqual(previousParams[id] ?? null, params[id] ?? null)
+    )
+    if (stored && !parentsChanged && isEqual(previousParams[key], value)) {
       fields[field] = stored
       continue
     }

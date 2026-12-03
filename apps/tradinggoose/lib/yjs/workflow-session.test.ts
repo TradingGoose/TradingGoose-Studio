@@ -348,6 +348,33 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
+  it('keeps an explicitly selected Slack channel when a workflow save changes its credential', () => {
+    const doc = new Y.Doc()
+    for (const credential of ['credential-a', 'credential-b']) {
+      const tool = {
+        instanceId: 'slack-1',
+        type: 'slack',
+        toolId: 'slack_message',
+        operation: 'send',
+        params: { credential, channel: 'C123' },
+      }
+      const agent: BlockState = {
+        id: 'agent',
+        type: 'agent',
+        name: 'Agent',
+        enabled: true,
+        position: { x: 0, y: 0 },
+        outputs: {},
+        subBlocks: buildInitialSubBlockStates(AgentBlock.subBlocks, {
+          tools: [tool],
+        }) as BlockState['subBlocks'],
+      }
+      setWorkflowState(doc, createWorkflowSnapshot({ blocks: { agent } }))
+      expect(extractPersistedStateFromDoc(doc).blocks.agent.subBlocks.tools.value).toEqual([tool])
+    }
+    doc.destroy()
+  })
+
   it('merges singleton edits and isolates replacements from stale edits and removals', () => {
     const first = new Y.Doc()
     const second = new Y.Doc()
