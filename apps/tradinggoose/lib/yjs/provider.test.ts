@@ -350,13 +350,13 @@ describe('bootstrapYjsProvider', () => {
   const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
   const write = (doc: Y.Doc, value: unknown[]) =>
     setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
-  const add = (doc: Y.Doc) =>
+  const add = (doc: Y.Doc, params: Record<string, string> = {}) =>
     write(doc, [
       {
         instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
         type: 'serper',
         toolId: 'serper_search',
-        params: {},
+        params,
       },
     ])
   const edit = (doc: Y.Doc, params: Record<string, string>) =>
@@ -417,6 +417,44 @@ describe('bootstrapYjsProvider', () => {
             toolState === 'kept'
               ? { query: 'offline', apiKey: 'removed-tool-test-key', type: 'news' }
               : { query: 'saved', type: 'news' },
+        },
+      ])
+      recovered.dispose()
+      original.destroy()
+      offline.destroy()
+      rebuilt.destroy()
+    }
+  )
+
+  it.each(['empty', 'configured'] as const)(
+    'recovers independently configured additions of the same tool (%s slot)',
+    async (slot) => {
+      const original = createSerperWorkflow()
+      if (slot === 'empty') write(original, [])
+      else edit(original, { query: 'offline', type: 'news' })
+      const base = Y.encodeStateAsUpdate(original)
+      const offline = new Y.Doc()
+      Y.applyUpdate(offline, base)
+      const vector = Y.encodeStateVector(offline)
+      const replace = (doc: Y.Doc, params: Record<string, string>) =>
+        doc.transact(() => {
+          write(doc, [])
+          add(doc, params)
+        })
+      replace(offline, { query: 'offline', type: 'search' })
+      replace(original, { apiKey: 'saved-test-key', type: 'news' })
+      expect(tools(offline)[0].instanceId).toBe(tools(original)[0].instanceId)
+
+      const rebuilt = new Y.Doc()
+      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
+        base,
+        replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],
+      })
+      expect(tools(recovered.doc)).toEqual([
+        {
+          ...tools(original)[0],
+          params: { query: 'offline', apiKey: 'saved-test-key', type: 'news' },
         },
       ])
       recovered.dispose()
