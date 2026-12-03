@@ -51,7 +51,7 @@ export function sanitizeAgentBlocks(blocks: Record<string, any>): {
         toolSanitizationWarnings.push(
           `Block ${block.name || blockId}: tools value is not an array; resetting`
         )
-        toolsSubBlock.value = []
+        subBlocks.tools = { ...toolsSubBlock, value: [] }
         continue
       }
 
@@ -76,7 +76,7 @@ export function sanitizeAgentBlocks(blocks: Record<string, any>): {
         )
       }
 
-      toolsSubBlock.value = cleaned
+      subBlocks.tools = { ...toolsSubBlock, value: cleaned }
     } catch (cause) {
       logger.error('Workflow agent tool sanitation failed', { blockId }, cause)
       toolSanitizationWarnings.push(`Block ${blockId}: tools sanitation could not be completed.`)

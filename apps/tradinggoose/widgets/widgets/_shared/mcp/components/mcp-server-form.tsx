@@ -18,6 +18,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { validateMcpServerUrl } from '@/lib/mcp/url-validator'
 import { cn } from '@/lib/utils'
 import type { McpServerTestResult } from '@/hooks/use-mcp-server-test'
 import type { McpServerFormData } from '@/widgets/widgets/_shared/mcp/utils'
@@ -173,6 +174,11 @@ export function McpServerForm({
   )
 
   const headerEntries = Object.entries(formData.headers || {})
+  const urlValidation = validateMcpServerUrl(formData.url)
+  const urlError =
+    (formData.enabled || formData.url.trim()) && !urlValidation.isValid
+      ? urlValidation.error
+      : undefined
 
   return (
     <div className={cn('w-full rounded-md border bg-background shadow-xs', className)}>
@@ -243,6 +249,8 @@ export function McpServerForm({
               id='server-url'
               placeholder='https://mcp.server.dev/{{YOUR_API_KEY}}/sse'
               value={formData.url}
+              aria-invalid={urlError ? true : undefined}
+              aria-describedby={urlError ? 'server-url-error' : undefined}
               onChange={(event) => handleInputChange('url', event.target.value)}
               onScroll={(event) => setUrlScrollLeft(event.currentTarget.scrollLeft)}
               onInput={(event) => setUrlScrollLeft(event.currentTarget.scrollLeft)}
@@ -257,6 +265,12 @@ export function McpServerForm({
               </div>
             </div>
           </div>
+
+          {urlError ? (
+            <p id='server-url-error' role='alert' className='mt-1 text-destructive text-xs'>
+              {urlError}
+            </p>
+          ) : null}
 
           {showEnvVars && activeInputField === 'url' && (
             <EnvVarDropdown
@@ -510,12 +524,15 @@ export function McpServerForm({
                   Enabled
                 </Label>
                 <p className='text-muted-foreground text-xs'>
-                  Controls whether this server is active.
+                  {urlValidation.isValid
+                    ? 'Controls whether this server is active.'
+                    : 'Enter a valid Server URL before enabling this server.'}
                 </p>
               </div>
               <Switch
                 id='server-enabled'
                 checked={formData.enabled}
+                disabled={!formData.enabled && !urlValidation.isValid}
                 onCheckedChange={(checked) => {
                   setFormData((prev) => ({ ...prev, enabled: checked }))
                 }}

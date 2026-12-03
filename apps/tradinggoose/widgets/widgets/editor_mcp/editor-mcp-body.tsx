@@ -12,8 +12,10 @@ import {
 import { useMessages } from 'next-intl'
 import type * as Y from 'yjs'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { validateMcpServerUrl } from '@/lib/mcp/url-validator'
 import { sanitizeRecord } from '@/lib/utils'
-import { getFieldsMap, setEntityField } from '@/lib/yjs/entity-session'
+import { getFieldsMap } from '@/lib/yjs/entity-session'
+import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { useEntityList, useSavedEntityYjsSession } from '@/lib/yjs/use-entity-fields'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
 import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
@@ -100,10 +102,12 @@ function useMcpServerYjsFormData(
       if (!doc || !canEditRef.current) return
       const value = typeof next === 'function' ? next(formData) : next
       setName(value.name)
-      for (const [key, fieldValue] of Object.entries(value)) {
-        if (key === 'name') continue
-        setEntityField(doc, key, fieldValue)
-      }
+      doc.transact(() => {
+        const fields = getFieldsMap(doc)
+        for (const [key, fieldValue] of Object.entries(value)) {
+          if (key !== 'name') fields.set(key, fieldValue)
+        }
+      }, YJS_ORIGINS.USER)
     },
     [canEditRef, doc, formData, setName]
   )
@@ -281,6 +285,12 @@ export function EditorMcpWidgetBody({
       return
     }
 
+    const urlValidation = validateMcpServerUrl(formDataState.url)
+    if ((formDataState.enabled || formDataState.url.trim()) && !urlValidation.isValid) {
+      setSaveError(urlValidation.error ?? copy.failedToSaveMcpServer)
+      return
+    }
+
     setSaveError(null)
 
     try {
@@ -453,7 +463,10 @@ export function EditorMcpWidgetBody({
         </div>
 
         {saveError ? (
-          <div className='rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-sm'>
+          <div
+            role='alert'
+            className='rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-sm'
+          >
             {saveError}
           </div>
         ) : null}

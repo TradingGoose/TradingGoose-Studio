@@ -269,4 +269,80 @@ describe('saved-entity editor access mode', () => {
     container.remove()
     doc.destroy()
   })
+
+  it('writes MCP form updates atomically and validates URLs before saving', async () => {
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    const doc = new Y.Doc()
+    seedEntitySession(doc, {
+      entityKind: 'mcp_server',
+      payload: { transport: 'streamable-http', url: '', enabled: false },
+    })
+    const updates = vi.fn((_update: Uint8Array, origin: unknown) => ({
+      origin,
+      fields: getFieldsMap(doc).toJSON(),
+    }))
+    doc.on('update', updates)
+    const save = vi.fn().mockResolvedValue(undefined)
+    mockUseEntityList.mockReturnValue({
+      members: [{ entityId: entityIds.mcp_server, entityName: 'Entity' }],
+      isLoading: false,
+      error: null,
+    })
+    mockUseSavedEntityYjsSession.mockReturnValue({ doc, save, isLoading: false, error: null })
+
+    try {
+      await act(async () =>
+        root.render(
+          cases[3]!.render({
+            channelId: 'mcp-editor-panel-1',
+            params: { mcpServerId: entityIds.mcp_server },
+            context: { workspaceId: 'workspace-1' },
+          })
+        )
+      )
+      await act(async () =>
+        mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+          ...current,
+          url: 'https://mcp.example.com',
+          enabled: true,
+        }))
+      )
+      expect(updates).toHaveBeenCalledOnce()
+      expect(updates.mock.results[0]?.value).toMatchObject({
+        origin: 'user',
+        fields: { url: 'https://mcp.example.com', enabled: true },
+      })
+
+      for (const [url, enabled, message] of [
+        ['', true, 'URL is required and must be a string'],
+        ['not-a-url', false, 'Invalid URL format'],
+      ] as const) {
+        await act(async () =>
+          mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+            ...current,
+            url,
+            enabled,
+          }))
+        )
+        await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
+        expect(save).not.toHaveBeenCalled()
+        expect(container.querySelector('[role="alert"]')).toHaveTextContent(message)
+      }
+
+      await act(async () =>
+        mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+          ...current,
+          url: '',
+          enabled: false,
+        }))
+      )
+      await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
+      expect(save).toHaveBeenCalledOnce()
+      expect(container.querySelector('[role="alert"]')).toBeNull()
+    } finally {
+      await act(async () => root.unmount())
+      doc.destroy()
+    }
+  })
 })

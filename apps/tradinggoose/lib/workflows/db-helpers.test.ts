@@ -828,7 +828,7 @@ describe('Database Helpers', () => {
       })
     })
 
-    it('saves declared Agent fields and valid custom tools back to the workflow document', async () => {
+    it('saves sanitized Agent tools from a frozen snapshot without mutating the source', async () => {
       let capturedBlockInserts: any[] = []
       const workflowState = {
         blocks: {
@@ -884,10 +884,12 @@ describe('Database Helpers', () => {
       })
 
       const doc = new Y.Doc()
+      Object.freeze(workflowState.blocks.agent.subBlocks.tools)
       setWorkflowState(doc, workflowState)
       await dbHelpers.saveWorkflowYjsDocToDb(mockWorkflowId, doc)
       const fields = capturedBlockInserts[0].subBlocks
 
+      expect(workflowState.blocks.agent.subBlocks.tools.value).toHaveLength(2)
       expect(Object.keys(fields).sort()).toEqual(['model', 'reasoningEffort', 'tools'])
       expect(fields.reasoningEffort.value).toBe('high')
       expect(fields.tools.value).toEqual([
