@@ -301,12 +301,7 @@ export interface WorkflowSnapshot {
   lastSaved?: string | number
 }
 
-/**
- * Applies safe defaults to a partial snapshot.  Used by both
- * `createWorkflowSnapshot` and `readWorkflowSnapshot` so the defaulting
- * logic is defined in exactly one place.
- */
-function applySnapshotDefaults(partial: Partial<WorkflowSnapshot>): WorkflowSnapshot {
+export function createWorkflowSnapshot(partial: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
   return {
     ...(partial.direction !== undefined ? { direction: partial.direction } : {}),
     blocks: partial.blocks ?? {},
@@ -315,14 +310,6 @@ function applySnapshotDefaults(partial: Partial<WorkflowSnapshot>): WorkflowSnap
     parallels: partial.parallels ?? {},
     lastSaved: partial.lastSaved,
   }
-}
-
-/**
- * Creates a WorkflowSnapshot with safe defaults for all fields.
- * Use this instead of manually spreading `?? {}` / `?? []` at every call site.
- */
-export function createWorkflowSnapshot(partial: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
-  return applySnapshotDefaults(partial)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,10 +329,10 @@ export function readWorkflowSnapshot(doc: Y.Doc): WorkflowSnapshot {
   const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
   const blocks = materializeWorkflowFields(wMap.get(YJS_KEYS.BLOCKS) ?? {}, subBlockFields)
 
-  return applySnapshotDefaults({
+  return createWorkflowSnapshot({
     direction: wMap.get(YJS_KEYS.DIRECTION),
     blocks,
-    edges: wMap.get(YJS_KEYS.EDGES) ?? [],
+    edges: wMap.get(YJS_KEYS.EDGES),
     loops: generateLoopBlocks(blocks),
     parallels: generateParallelBlocks(blocks),
     lastSaved: wMap.get(YJS_KEYS.LAST_SAVED),
@@ -419,12 +406,7 @@ export function replaceWorkflowDocumentState(
  * document, keyed by variable id.
  */
 export function getVariablesSnapshot(doc: Y.Doc): Record<string, any> {
-  const vMap = getVariablesMap(doc)
-  const result: Record<string, any> = {}
-  vMap.forEach((value, key) => {
-    result[key] = value
-  })
-  return result
+  return Object.fromEntries(getVariablesMap(doc))
 }
 
 /**
@@ -448,21 +430,9 @@ export function setVariables(doc: Y.Doc, variables: Record<string, any>, origin?
 // ---------------------------------------------------------------------------
 
 /**
- * Reads the full persisted workflow state (blocks, edges, loops, parallels,
- * variables) from a Y.Doc in one call.  This is the canonical extraction used
- * by the server-side Yjs loader.
+ * Materializes the workflow and its variables for persistence.
  */
-export interface PersistedDocState {
-  direction?: WorkflowDirection
-  blocks: Record<string, BlockState>
-  edges: Edge[]
-  loops: Record<string, Loop>
-  parallels: Record<string, Parallel>
-  variables: Record<string, any>
-  lastSaved: number
-}
-
-export function extractPersistedStateFromDoc(doc: Y.Doc): PersistedDocState {
+export function extractPersistedStateFromDoc(doc: Y.Doc) {
   const snapshot = readWorkflowSnapshot(doc)
   const variables = getVariablesSnapshot(doc)
   const lastSaved = resolveStoredDateValue(snapshot.lastSaved)?.getTime() ?? Date.now()

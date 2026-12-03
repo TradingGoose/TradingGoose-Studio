@@ -39,8 +39,8 @@ export interface YjsProviderBootstrapResult {
   readonly dispose: () => void
 }
 
-export type YjsProviderError = Error & { retryable: false }
-export type YjsProviderLifecycleEvent =
+type YjsProviderError = Error & { retryable: false }
+type YjsProviderLifecycleEvent =
   | { type: 'lineage-replaced'; pendingLocalEdits?: YjsPendingLocalEdits }
   | { type: 'terminal-failure'; error: YjsProviderError }
 
