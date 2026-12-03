@@ -3,7 +3,11 @@ import { ChevronRight } from 'lucide-react'
 import { sanitizeSolidIconColor } from '@/lib/ui/icon-colors'
 import { cn } from '@/lib/utils'
 import { getBlockOutputPaths, getBlockOutputType } from '@/lib/workflows/block-outputs'
-import { getLoopContextId, getSubflowInsidePaths } from '@/lib/workflows/references'
+import {
+  getLoopContextId,
+  getSubflowInsidePaths,
+  isLikelyReferenceSegment,
+} from '@/lib/workflows/references'
 import {
   useWorkflowBlocks,
   useWorkflowEdges,
@@ -51,9 +55,12 @@ interface TagDropdownProps {
   allowContextualTags?: boolean
 }
 
+const matchTagFragment = (text: string, cursor: number) =>
+  text.slice(0, Math.max(0, cursor)).match(/<([^<>]*)$/)
+
 export const checkTagTrigger = (text: string, cursorPosition: number) => {
-  const term = text.slice(0, Math.max(0, cursorPosition)).match(/<([^<>]*)$/)?.[1]
-  return { show: term !== undefined, searchTerm: term?.toLowerCase() ?? '' }
+  const term = matchTagFragment(text, cursorPosition)?.[1]
+  return { show: term !== undefined, searchTerm: term?.replace(/^[^.]*/, normalizeBlockName) ?? '' }
 }
 
 const BLOCK_COLORS = {
@@ -101,30 +108,6 @@ const ensureRootTag = (tags: string[], rootTag: string): string[] => {
 
   return [rootTag, ...tags]
 }
-
-const createTagEventHandlers = (
-  tag: string,
-  group: BlockTagGroup | undefined,
-  tagIndex: number,
-  handleTagSelect: (tag: string, group?: BlockTagGroup) => void,
-  setSelectedIndex: (index: number) => void,
-  setHoveredNested: (value: { tag: string; index: number } | null) => void
-) => ({
-  onMouseEnter: () => {
-    setSelectedIndex(tagIndex >= 0 ? tagIndex : 0)
-    setHoveredNested(null)
-  },
-  onMouseDown: (e: React.MouseEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    handleTagSelect(tag, group)
-  },
-  onClick: (e: React.MouseEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    handleTagSelect(tag, group)
-  },
-})
 
 const getOutputTypeForPath = (
   block: BlockState,
@@ -247,7 +230,7 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
   const workflowVariables = useMemo(() => Object.values(yjsVariables) as Variable[], [yjsVariables])
 
   const searchTerm = useMemo(() => {
-    return checkTagTrigger(inputValue, cursorPosition).searchTerm
+    return checkTagTrigger(inputValue, cursorPosition).searchTerm.toLowerCase()
   }, [inputValue, cursorPosition])
 
   const matchesOutputConstraints = useCallback(
@@ -799,27 +782,21 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
 
   const handleTagSelect = useCallback(
     (tag: string, blockGroup?: BlockTagGroup) => {
-      // Use the live DOM selection/value if available to avoid off-by-one state
-      // when users type and immediately confirm a selection.
-      let liveCursor = cursorPosition
-      let liveValue = inputValue
-
-      if (typeof window !== 'undefined' && document?.activeElement) {
-        const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null
-        if (activeEl && typeof activeEl.selectionStart === 'number') {
-          liveCursor = activeEl.selectionStart ?? cursorPosition
-          // Prefer the active element value if present. This ensures we include the most
-          // recently typed character(s) that might not yet be reflected in React state.
-          if ('value' in activeEl && typeof activeEl.value === 'string') {
-            liveValue = activeEl.value
-          }
-        }
+      const active = document.activeElement
+      // Monaco supplies its model value and cursor through the props.
+      const input =
+        (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+        active.selectionStart !== null &&
+        !active.closest('.monaco-editor')
+          ? active
+          : null
+      const liveValue = input?.value ?? inputValue
+      const liveCursor = input?.selectionStart ?? cursorPosition
+      const fragment = matchTagFragment(liveValue, liveCursor)
+      if (!fragment) {
+        onClose?.()
+        return
       }
-
-      const textBeforeCursor = liveValue.slice(0, liveCursor)
-      const textAfterCursor = liveValue.slice(liveCursor)
-
-      const lastOpenBracket = textBeforeCursor.lastIndexOf('<')
 
       let processedTag = tag
 
@@ -844,24 +821,15 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
         }
       }
 
-      const nextCloseBracket = textAfterCursor.indexOf('>')
-      let remainingTextAfterCursor = textAfterCursor
-
-      if (nextCloseBracket !== -1) {
-        const textBetween = textAfterCursor.slice(0, nextCloseBracket)
-        if (/^[a-zA-Z0-9._]*$/.test(textBetween)) {
-          remainingTextAfterCursor = textAfterCursor.slice(nextCloseBracket + 1)
-        }
-      }
-
-      const prefix =
-        lastOpenBracket === -1 ? textBeforeCursor : textBeforeCursor.slice(0, lastOpenBracket)
+      const prefix = liveValue.slice(0, fragment.index)
       const completed = `${prefix}<${processedTag}>`
-      const suffix = lastOpenBracket === -1 ? textAfterCursor : remainingTextAfterCursor
+      const end = liveValue.indexOf('>', liveCursor) + 1
+      const existingTag = liveValue.slice(prefix.length, end)
+      const suffix = liveValue.slice(isLikelyReferenceSegment(existingTag) ? end : liveCursor)
       onSelect(completed + suffix, completed.length)
       onClose?.()
     },
-    [inputValue, cursorPosition, onSelect, onClose]
+    [inputValue, cursorPosition, blocks, getMergedSubBlocks, onSelect, onClose]
   )
 
   useEffect(() => setSelectedIndex(0), [searchTerm])
@@ -1163,25 +1131,22 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
     updateSubmenuPlacement,
   ])
 
-  if (!visible || tags.length === 0 || orderedTags.length === 0) return null
-
   return (
-    <div
-      ref={containerRef}
-      className={cn(
-        'absolute left-0 z-[9999] w-full overflow-y-auto overflow-x-hidden rounded-md border bg-popover shadow-md',
-        verticalPlacement === 'top' ? 'bottom-[calc(100%+0.25rem)]' : 'top-[calc(100%+0.25rem)]',
-        className
-      )}
-      style={{
-        ...style,
-        maxHeight: menuMaxHeight ? `${menuMaxHeight}px` : style?.maxHeight,
-      }}
-    >
-      <div className='py-1'>
-        {orderedTags.length === 0 ? (
-          <div className='px-3 py-2 text-muted-foreground text-sm'>No matching tags found</div>
-        ) : (
+    visible &&
+    orderedTags.length > 0 && (
+      <div
+        ref={containerRef}
+        className={cn(
+          'absolute left-0 z-[9999] w-full overflow-y-auto overflow-x-hidden rounded-md border bg-popover shadow-md',
+          verticalPlacement === 'top' ? 'bottom-[calc(100%+0.25rem)]' : 'top-[calc(100%+0.25rem)]',
+          className
+        )}
+        style={{
+          ...style,
+          maxHeight: menuMaxHeight ? `${menuMaxHeight}px` : style?.maxHeight,
+        }}
+      >
+        <div className='py-1'>
           <>
             {/* Variables section */}
             {variableTags.length > 0 && (
@@ -1193,6 +1158,11 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                   {variableTags.map((tag: string) => {
                     const variableInfo = variableInfoMap?.[tag] || null
                     const tagIndex = tagIndexMap.get(tag) ?? -1
+                    const selectTag = (e: React.MouseEvent) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      handleTagSelect(tag)
+                    }
 
                     return (
                       <button
@@ -1205,14 +1175,12 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                             tagIndex >= 0 &&
                             'bg-accent text-accent-foreground'
                         )}
-                        {...createTagEventHandlers(
-                          tag,
-                          undefined,
-                          tagIndex,
-                          handleTagSelect,
-                          setSelectedIndex,
-                          setHoveredNested
-                        )}
+                        onMouseEnter={() => {
+                          setSelectedIndex(tagIndex >= 0 ? tagIndex : 0)
+                          setHoveredNested(null)
+                        }}
+                        onMouseDown={selectTag}
+                        onClick={selectTag}
                       >
                         <div
                           className='flex h-5 w-5 items-center justify-center rounded'
@@ -1322,6 +1290,26 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                             return tagIndex === selectedIndex && tagIndex >= 0
                           })()
 
+                          const selectTag = (e: React.MouseEvent<HTMLButtonElement>) => {
+                            if (nestedTag.fullTag) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              handleTagSelect(nestedTag.fullTag, group)
+                            } else if (hasChildren) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setParentHovered(parentKey)
+                              setHoveredNested({
+                                tag: parentKey,
+                                index,
+                              })
+                              updateSubmenuPlacement(
+                                e.currentTarget,
+                                nestedTag.children?.length ?? 0
+                              )
+                            }
+                          }
+
                           return (
                             <div
                               key={`${group.blockId}-${nestedTag.key}-${index}`}
@@ -1364,45 +1352,8 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                                     }
                                   }
                                 }}
-                                onMouseDown={(e) => {
-                                  if (nestedTag.fullTag) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    handleTagSelect(nestedTag.fullTag, group)
-                                  } else if (hasChildren) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    setParentHovered(parentKey)
-                                    setHoveredNested({
-                                      tag: parentKey,
-                                      index,
-                                    })
-                                    updateSubmenuPlacement(
-                                      e.currentTarget,
-                                      nestedTag.children?.length ?? 0
-                                    )
-                                  }
-                                }}
-                                onClick={(e) => {
-                                  if (nestedTag.fullTag) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    handleTagSelect(nestedTag.fullTag, group)
-                                  } else if (hasChildren) {
-                                    e.preventDefault()
-                                    e.stopPropagation()
-                                    setParentHovered(parentKey)
-                                    setHoveredNested({
-                                      tag: parentKey,
-                                      index,
-                                    })
-                                    updateSubmenuPlacement(
-                                      e.currentTarget,
-                                      nestedTag.children?.length ?? 0
-                                    )
-                                  }
-                                }}
-                                disabled={false}
+                                onMouseDown={selectTag}
+                                onClick={selectTag}
                               >
                                 <div
                                   className='flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-sm bg-background/60 text-foreground'
@@ -1475,6 +1426,15 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                                         )
                                       }
 
+                                      const selectChild = (
+                                        e: React.MouseEvent<HTMLButtonElement>
+                                      ) => {
+                                        e.preventDefault()
+                                        e.stopPropagation()
+                                        handleTagSelect(child.fullTag, group)
+                                        setHoveredNested(null)
+                                      }
+
                                       return (
                                         <button
                                           key={child.key}
@@ -1490,18 +1450,8 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
                                             setSubmenuIndex(childIndex)
                                             setInSubmenu(true)
                                           }}
-                                          onMouseDown={(e) => {
-                                            e.preventDefault()
-                                            e.stopPropagation()
-                                            handleTagSelect(child.fullTag, group)
-                                            setHoveredNested(null)
-                                          }}
-                                          onClick={(e) => {
-                                            e.preventDefault()
-                                            e.stopPropagation()
-                                            handleTagSelect(child.fullTag, group)
-                                            setHoveredNested(null)
-                                          }}
+                                          onMouseDown={selectChild}
+                                          onClick={selectChild}
                                         >
                                           <div
                                             className='flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-sm bg-background/60 text-foreground'
@@ -1539,8 +1489,8 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
               </>
             )}
           </>
-        )}
+        </div>
       </div>
-    </div>
+    )
   )
 }

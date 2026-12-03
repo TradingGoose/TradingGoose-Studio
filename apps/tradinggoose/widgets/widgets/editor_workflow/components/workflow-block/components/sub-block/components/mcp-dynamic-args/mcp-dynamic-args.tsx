@@ -73,7 +73,7 @@ function McpInputWithTags({
 
       const dropPosition = inputRef.current?.selectionStart ?? value.length ?? 0
       const currentValue = value ?? ''
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
 
       onChange(newValue)
       setCursorPosition(dropPosition + 1)
@@ -195,7 +195,7 @@ function McpTextareaWithTags({
 
       const dropPosition = textareaRef.current?.selectionStart ?? value.length ?? 0
       const currentValue = value ?? ''
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
 
       onChange(newValue)
       setCursorPosition(dropPosition + 1)

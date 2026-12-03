@@ -1,25 +1,21 @@
 import { SpanStatusCode, trace } from '@opentelemetry/api'
+import { version } from '../../package.json'
+import { isTelemetryDisabled } from '../environment'
 
-// Lazy-load tracer
-let _tracer: ReturnType<typeof trace.getTracer> | null = null
-
-function getTracer() {
-  if (!_tracer) {
-    _tracer = trace.getTracer('tradinggoose-ai-platform', '1.0.0')
-  }
-  return _tracer
+export const telemetryResource = {
+  'service.name': 'tradinggoose-studio',
+  'service.version': version,
+  'deployment.environment': process.env.NODE_ENV,
 }
 
-/**
- * Track platform events (workflow creation, knowledge base operations, etc.)
- */
 export function trackPlatformEvent(
   eventName: string,
   attributes: Record<string, string | number | boolean>
 ): void {
+  if (isTelemetryDisabled()) return
+
   try {
-    const tracer = getTracer()
-    const span = tracer.startSpan(eventName, {
+    const span = trace.getTracer('tradinggoose-ai-platform', '1.0.0').startSpan(eventName, {
       attributes: {
         ...attributes,
         'event.name': eventName,
@@ -28,7 +24,5 @@ export function trackPlatformEvent(
     })
     span.setStatus({ code: SpanStatusCode.OK })
     span.end()
-  } catch (error) {
-    // Silently fail
-  }
+  } catch {}
 }

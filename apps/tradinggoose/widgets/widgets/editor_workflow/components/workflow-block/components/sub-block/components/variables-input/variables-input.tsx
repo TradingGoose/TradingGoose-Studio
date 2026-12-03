@@ -170,7 +170,7 @@ export function VariablesInput({
     if (input) {
       const currentValue = input.value
       const dropPosition = input.selectionStart ?? currentValue.length
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
       updateValueAndCaret(assignmentId, newValue, dropPosition + 1)
       setActiveFieldId(assignmentId)
       setCursorPosition(dropPosition + 1)

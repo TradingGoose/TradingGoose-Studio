@@ -15,6 +15,7 @@ import { formatTemplate } from '@/i18n/utils'
 import {
   getModelGroups,
   getModelOptions,
+  modelCatalogEmptyLabels,
   rankModelSearchResults,
   retryFailedModelCatalog,
   useModelRegistry,
@@ -185,8 +186,8 @@ export function CopilotSettingsFields({
   const messages = useMessages()
   const copy = messages.admin.systemSettings.copilot
   const providers = useModelRegistry((state) => state.providers)
-  const failed = useModelRegistry((state) => state.status === 'failed')
-  const pickerDisabled = !providers.length && !failed
+  const status = useModelRegistry((state) => state.status)
+  const pickerDisabled = !providers.length && status !== 'failed'
   useEffect(retryFailedModelCatalog, [])
   const options = useMemo(() => getModelOptions(true), [providers])
   const groups = useMemo(getModelGroups, [providers])
@@ -220,7 +221,9 @@ export function CopilotSettingsFields({
                 groups={groups}
                 label={copy.model}
                 placeholder={copy.modelPlaceholder}
-                emptyContent={messages.workspace.widgets.workflowLabels.noMatchingOptionsFound}
+                emptyContent={
+                  messages.workspace.widgets.workflowLabels[modelCatalogEmptyLabels[status]]
+                }
                 disabled={pickerDisabled}
                 onChange={(selected) => updateRow(index, selected)}
               />

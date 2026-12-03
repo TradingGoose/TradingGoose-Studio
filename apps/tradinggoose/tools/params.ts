@@ -102,6 +102,13 @@ const resolveDependsOn = (dependsOn: SubBlockConfig['dependsOn']): string[] | un
   return dependsOn?.all ?? dependsOn?.any
 }
 
+export function getToolParameterParents(
+  field: ToolParameterConfig | undefined,
+  params: Record<string, unknown>
+): [string, unknown][] {
+  return field?.uiComponent?.dependsOn?.map((id) => [id, params[id] ?? null]) ?? []
+}
+
 const matchesConditionValue = (condition: ComponentCondition, value?: string): boolean => {
   if (!value) return false
   return evaluateSubBlockConditionValues(

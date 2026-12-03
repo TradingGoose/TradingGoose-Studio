@@ -3208,6 +3208,7 @@
         "noDocumentsFound": "未找到文档",
         "noKnowledgeBasesFound": "未找到知识库",
         "noMatchingOptionsFound": "未找到匹配的选项。",
+        "modelCatalogLoadFailed": "无法加载模型目录。请重新打开选择器以重试。",
         "noVariablesFound": "未找到变量",
         "searching": "正在搜索…",
         "noOrdersFound": "未找到订单。",

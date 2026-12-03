@@ -161,13 +161,23 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
       expect([restored.selectionStart, restored.selectionEnd]).toEqual([caret, caret])
     }
 
+    const stale = '<variable.lim> and <variable.lim'
+    await edit(restored, stale)
+    const closed = stale.indexOf('>') + 1
+    restored.setSelectionRange(closed, closed)
+    await confirm()
+    expect(restored.value).toBe(stale)
+    expect(restored.parentElement!.querySelector('button')).toBeNull()
+
+    const tail = 'label> threshold'
     for (const [query, expected] of [
       ['', '<pricesource.limit>'],
       ['pricesource.lim', '<pricesource.limit>'],
+      ['Price Source.lim', '<pricesource.limit>'],
       ['variable.lim', '<variable.limit>'],
       ['lim', '<variable.limit>'],
     ]) {
-      await edit(restored, '')
+      await edit(restored, tail, 0)
       const drop = new Event('drop', { bubbles: true, cancelable: true })
       Object.defineProperty(drop, 'dataTransfer', {
         value: { getData: () => JSON.stringify({ connectionData: { sourceBlockId: 'source' } }) },
@@ -175,9 +185,10 @@ it('opens the Variables panel and edits a saved assignment without rewriting its
       await act(async () => {
         restored.dispatchEvent(drop)
       })
-      if (query) await edit(restored, `<${query}`)
+      await new Promise(requestAnimationFrame)
+      if (query) await edit(restored, `<${query}${restored.value.slice(1)}`, query.length + 1)
       await confirm()
-      expect(restored.value).toBe(expected)
+      expect(restored.value).toBe(expected + tail)
     }
   } finally {
     await act(async () => root.unmount())

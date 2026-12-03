@@ -130,7 +130,7 @@
             },
             "NEXT_TELEMETRY_DISABLED": {
               "type": "string",
-              "description": "Disable Next.js telemetry"
+              "description": "Studio disables telemetry and analytics only for \"1\". Next.js disables its own telemetry for any nonempty value, so \"0\" permits Studio telemetry and keeps Next.js telemetry off."
             },
             "GOOGLE_CLIENT_ID": {
               "type": "string",

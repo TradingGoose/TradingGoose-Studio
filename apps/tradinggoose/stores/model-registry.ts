@@ -14,6 +14,12 @@ interface ModelRegistryState {
   load: (changedServiceId?: string) => Promise<void>
 }
 
+export const modelCatalogEmptyLabels = {
+  idle: 'loading',
+  failed: 'modelCatalogLoadFailed',
+  loaded: 'noMatchingOptionsFound',
+} as const
+
 async function fetchCatalog(): Promise<Pick<ModelRegistryState, 'providers' | 'managedProviders'>> {
   const response = await fetch('/api/models')
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -39,14 +45,17 @@ export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
         await new Promise((resolve) => setTimeout(resolve, 1000))
         return fetchCatalog()
       })
-      .then((catalog) => set({ ...catalog, status: 'loaded' }))
-      .catch((error) => {
-        set({ status: 'failed' })
-        logger.warn('Failed to load model registry', { error })
-      })
-      .finally(() => {
-        pendingLoad = undefined
-      })
+      .then(
+        (catalog) => {
+          pendingLoad = undefined
+          set({ ...catalog, status: 'loaded' })
+        },
+        (error) => {
+          pendingLoad = undefined
+          set({ status: 'failed' })
+          logger.warn('Failed to load model registry', { error })
+        }
+      )
     return pendingLoad
   },
 }))

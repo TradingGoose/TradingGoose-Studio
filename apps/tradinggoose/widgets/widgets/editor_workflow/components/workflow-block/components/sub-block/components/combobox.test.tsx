@@ -145,6 +145,7 @@ describe('workflow model and reasoning fields', () => {
     expect(isLanguageModel(provider, id.slice(provider.length + 1), true)).toBe(true)
     act(() =>
       useModelRegistry.setState({
+        status: 'loaded',
         providers: [
           {
             id: provider,
@@ -391,27 +392,51 @@ describe('workflow model and reasoning fields', () => {
     act(() => document.querySelector<HTMLButtonElement>('[data-option-index]')!.click())
     expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
   })
-  it('recovers on opening after both catalog requests fail and preserves the saved model', async () => {
+  it.each(['before opening', 'while open'])(
+    'recovers after the catalog fails %s and preserves the saved model',
+    async (timing) => {
+      mount('openai/gpt-5')
+      const input = container.querySelector('input')!
+      if (timing === 'while open') {
+        act(() => input.focus())
+        expect(document.querySelector('[role="dialog"]')).toHaveTextContent('Loading...')
+      }
+      const requests = vi.mocked(fetch).mockClear()
+      const failure = new Response(null, { status: 500 })
+      requests.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure)
+      requests.mockResolvedValueOnce(
+        Response.json({
+          providers: [{ id: 'deepseek', name: 'DeepSeek', models: [getNativeModel(deepseek)] }],
+          managedProviders: [],
+        })
+      )
+      await act(() => useModelRegistry.getState().load())
+      if (timing === 'before opening') {
+        expect(requests).toHaveBeenCalledTimes(2)
+        await act(async () => input.focus())
+      }
+      expect(requests).toHaveBeenCalledTimes(3)
+      expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
+      act(() => document.querySelector<HTMLButtonElement>('[data-option-index="0"]')!.click())
+      expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(deepseek)
+    }
+  )
+  it('keeps cached options usable when the open picker’s retry also fails', async () => {
+    loadModel(deepseek)
     mount('openai/gpt-5')
+    const input = container.querySelector('input')!
+    act(() => input.focus())
     const requests = vi.mocked(fetch).mockClear()
-    requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
-    requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+    const failure = new Response(null, { status: 503 })
+    requests.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure)
+    act(() => useModelRegistry.setState({ status: 'failed' }))
+    expect(requests).toHaveBeenCalledTimes(1)
     await act(() => useModelRegistry.getState().load())
     expect(requests).toHaveBeenCalledTimes(2)
-    expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
-    expect(container).not.toHaveTextContent('Try again')
-    requests.mockResolvedValueOnce(
-      Response.json({
-        providers: [{ id: 'deepseek', name: 'DeepSeek', models: [getNativeModel(deepseek)] }],
-        managedProviders: [],
-      })
+    expect(document.querySelector('[data-option-index]')).toHaveTextContent('deepseek-v4-pro')
+    type(input, 'missing')
+    expect(document.querySelector('[role="dialog"]')).toHaveTextContent(
+      'Could not load the model catalog.'
     )
-    const input = container.querySelector('input')!
-    await act(async () => input.focus())
-    expect(requests).toHaveBeenCalledTimes(3)
-    expect(input).toHaveValue('openai/gpt-5')
-    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe('openai/gpt-5')
-    act(() => document.querySelector<HTMLButtonElement>('[data-option-index="0"]')!.click())
-    expect(readWorkflowSnapshot(doc)!.blocks.agent.subBlocks.model.value).toBe(deepseek)
   })
 })

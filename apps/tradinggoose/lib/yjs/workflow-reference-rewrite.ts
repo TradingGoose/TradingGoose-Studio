@@ -1,7 +1,7 @@
 import type * as Y from 'yjs'
 import {
   readWorkflowSubBlockFieldsMap,
-  readWorkflowSubBlockFieldValueFromMap,
+  readWorkflowSubBlockFieldValue,
   setWorkflowSubBlockValues,
 } from './workflow-session'
 
@@ -14,7 +14,7 @@ export function rewriteWorkflowContentReferences(
   const updates: Array<{ blockId: string; subBlockId: string; value: any }> = []
   for (const [blockId, blockFields] of fields) {
     for (const subBlockId of blockFields.keys()) {
-      const currentValue = readWorkflowSubBlockFieldValueFromMap(fields, blockId, subBlockId)
+      const currentValue = readWorkflowSubBlockFieldValue(doc, blockId, subBlockId)
       const updatedValue = rewriteWorkflowReferenceValue(currentValue, regex, replacement)
       if (updatedValue !== currentValue) updates.push({ blockId, subBlockId, value: updatedValue })
     }

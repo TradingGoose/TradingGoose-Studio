@@ -82,7 +82,7 @@ describe('sanitizeAgentBlocks', () => {
   })
 
   it('retains ID-only custom tool selections and removes noncanonical runtime IDs', () => {
-    const { blocks, warnings } = sanitizeAgentBlocks({
+    const input = {
       agent_1: {
         type: 'agent',
         name: 'Agent',
@@ -92,11 +92,60 @@ describe('sanitizeAgentBlocks', () => {
           },
         },
       },
-    })
+    }
+    const { blocks, warnings } = sanitizeAgentBlocks(input)
 
     expect(warnings).toEqual(['Block Agent: removed 2 invalid tool(s)'])
     expect(blocks.agent_1.subBlocks.tools.value).toEqual([tool('custom_tool-1')])
+    expect(input.agent_1.subBlocks.tools.value).toEqual([
+      tool('custom_tool-1'),
+      tool(),
+      tool('tool-2'),
+    ])
   })
+
+  it.each([
+    {
+      name: 'valid tools',
+      value: Object.freeze([Object.freeze(tool('custom_tool-1'))]),
+      expected: [tool('custom_tool-1')],
+      warnings: [],
+    },
+    {
+      name: 'mixed valid and invalid tools',
+      value: Object.freeze([Object.freeze(tool('custom_tool-1')), Object.freeze(tool()), null]),
+      expected: [tool('custom_tool-1')],
+      warnings: ['Block Agent: removed 2 invalid tool(s)'],
+    },
+    { name: 'empty tools', value: Object.freeze([]), expected: [], warnings: [] },
+    {
+      name: 'a non-array value',
+      value: 'invalid',
+      expected: [],
+      warnings: ['Block Agent: tools value is not an array; resetting'],
+    },
+  ])(
+    'sanitizes $name from a frozen workflow without changing it',
+    ({ value, expected, warnings }) => {
+      const tools = Object.freeze({ id: 'tools', type: 'tool-input', value })
+      const input = Object.freeze({
+        agent_1: Object.freeze({
+          type: 'agent',
+          name: 'Agent',
+          subBlocks: Object.freeze({ tools }),
+        }),
+      })
+      const original = structuredClone(input)
+
+      const result = sanitizeAgentBlocks(input)
+
+      expect(result.blocks.agent_1.subBlocks.tools).toEqual({ ...tools, value: expected })
+      expect(result.blocks.agent_1.subBlocks.tools).not.toBe(tools)
+      expect(result.warnings).toEqual(warnings)
+      expect(validationMocks.loggerError).not.toHaveBeenCalled()
+      expect(input).toEqual(original)
+    }
+  )
 
   it('keeps unexpected validation details out of structured client errors', () => {
     const cause = new Error('database password=raw-secret')
