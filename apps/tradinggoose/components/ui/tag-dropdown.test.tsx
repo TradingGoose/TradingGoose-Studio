@@ -890,10 +890,11 @@ describe('TagDropdown container references', () => {
       act(() =>
         container.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       )
-      expect(onSelect).toHaveBeenLastCalledWith(`<${config.type}.index>`)
+      const reference = `<${config.type}.index>`
+      expect(onSelect).toHaveBeenLastCalledWith(reference, reference.length)
       render(selfContext ? 'after' : 'child', null, true, `Use <${config.type}.> after`)
       act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
-      expect(onSelect).toHaveBeenLastCalledWith(`Use <${config.type}.index> after`)
+      expect(onSelect).toHaveBeenLastCalledWith(`Use ${reference} after`, `Use ${reference}`.length)
     }
   )
 

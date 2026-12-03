@@ -8,7 +8,7 @@ import type { CopilotSettings } from '@/lib/copilot/settings'
 import '@/lib/mastra/__test-utils__/managed-services'
 import type { ReasoningOption } from '@/lib/mastra/reasoning'
 import { getModelRegistry } from '@/lib/mastra/registry'
-import { getModelOptions, useModelRegistry } from '@/stores/model-registry'
+import { getModelOptions, retryFailedModelCatalog, useModelRegistry } from '@/stores/model-registry'
 import { CopilotSettingsFields } from './copilot-settings-fields'
 
 let root: Root
@@ -112,8 +112,6 @@ beforeEach(() => {
         models: [{ id: 'deepseek/deepseek-chat', toolCall: true, reasoningOptions }],
       },
     ],
-    isLoading: false,
-    error: undefined,
     load: loadRegistry,
   })
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -125,6 +123,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   act(() => root.unmount())
   queryClient.clear()
   container.remove()
@@ -157,7 +156,7 @@ it('refuses an unlisted typed ID and still selects a listed model', async () => 
     'title',
     'openai/listed-model'
   )
-  expect(loadRegistry).toHaveBeenCalledOnce()
+  expect(loadRegistry).not.toHaveBeenCalled()
 })
 
 it('requires affirmative tools and active reasoning only for the Agent and Copilot projection', () => {
@@ -297,42 +296,149 @@ it('commits the exact listed ID when a longer model appears first in the same pr
   })
 })
 
-it('shows loading and retry states without offering fixed providers', async () => {
-  useModelRegistry.setState({ providers: [], isLoading: true })
-  await render({ models: [] })
-  expect(container.querySelector('[role="status"]')).toHaveTextContent('Loading models')
-  expect(container.querySelector('button')).toBeDisabled()
-  await act(async () => useModelRegistry.setState({ isLoading: false, error: 'Unavailable' }))
-  expect(container.querySelector('[role="alert"]')).toHaveTextContent(
-    'Model registry is unavailable'
+it.each(['idle', 'failed', 'loaded'] as const)(
+  'only retries a failed catalog on settings mount (status %s)',
+  async (status) => {
+    useModelRegistry.setState({ providers: [], status })
+    await render({ models: [] })
+    expect(loadRegistry).toHaveBeenCalledTimes(status === 'failed' ? 1 : 0)
+    expect(container.querySelector('button')!.disabled).toBe(status !== 'failed')
+    expect(container.querySelector('[role="alert"], [role="status"]')).toBeNull()
+    expect(container).not.toHaveTextContent('Try again')
+    expect(settings.models).toEqual([])
+  }
+)
+
+it('keeps the last catalog on HTTP and payload errors and accepts a valid empty catalog', async () => {
+  vi.useFakeTimers()
+  const { providers } = useModelRegistry.getState()
+  const requests = vi.mocked(fetch).mockClear()
+  useModelRegistry.setState({ load: originalRegistry.load })
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: ['openai'] }))
+  await originalRegistry.load()
+  for (const response of [
+    new Response(null, { status: 503 }),
+    new Response(''),
+    Response.json({}),
+  ]) {
+    const before = requests.mock.calls.length
+    requests.mockResolvedValueOnce(response.clone()).mockResolvedValueOnce(response)
+    const loading = originalRegistry.load('openai')
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
+    expect(requests).toHaveBeenCalledTimes(before + 2)
+    expect(useModelRegistry.getState()).toMatchObject({
+      providers,
+      managedProviders: ['openai'],
+      status: 'failed',
+    })
+  }
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  retryFailedModelCatalog()
+  await vi.waitFor(() =>
+    expect(useModelRegistry.getState()).toMatchObject({
+      providers,
+      managedProviders: [],
+      status: 'loaded',
+    })
   )
-  await click('Try again')
-  expect(loadRegistry).toHaveBeenCalledTimes(2)
-  await act(async () => useModelRegistry.setState({ error: undefined, providers: [] }))
-  expect(container.querySelector('[role="alert"]')).toBeNull()
-  expect(settings.models).toEqual([])
+  requests.mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  await originalRegistry.load()
+  expect(useModelRegistry.getState()).toMatchObject({ providers: [], managedProviders: [] })
 })
 
-it('retains the last registry on an unreadable response until retry returns an empty catalog', async () => {
-  const providers = useModelRegistry.getState().providers
-  const fetch = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(new Response('<html>failure</html>', { status: 500 }))
-    .mockResolvedValueOnce(new Response(''))
-    .mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
-  try {
-    for (const status of [500, 200]) {
-      await originalRegistry.load()
-      expect(useModelRegistry.getState().providers).toBe(providers)
-      expect(useModelRegistry.getState().error).toContain(`HTTP ${status}`)
-    }
-    await originalRegistry.load()
-    expect(useModelRegistry.getState().providers).toEqual([])
-    expect(useModelRegistry.getState().error).toBeUndefined()
-    expect(fetch).toHaveBeenCalledTimes(3)
-  } finally {
-    fetch.mockRestore()
+it('makes an already mounted picker usable after one shared automatic retry', async () => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], status: 'idle' })
+  await render({ models: [] })
+  expect(container.querySelector('button')).toBeDisabled()
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockRejectedValueOnce(new TypeError('Network error'))
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  vi.useFakeTimers()
+  await act(async () => {
+    const loading = Promise.all([originalRegistry.load(), originalRegistry.load()])
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
+  })
+  vi.useRealTimers()
+  expect(requests).toHaveBeenCalledTimes(2)
+  await click('Add model')
+  await choose(0, 'openai/listed-model', 'listed-model')
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'listed-model' }])
+})
+
+it.each(['Add model', 'saved picker'])('recovers from the same screen using %s', async (action) => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], status: 'idle', load: originalRegistry.load })
+  const initial = { models: action === 'Add model' ? [] : [{ provider: 'openai', model: 'first' }] }
+  await render(initial)
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  requests.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  vi.useFakeTimers()
+  await act(async () => {
+    const loading = originalRegistry.load()
+    await vi.advanceTimersByTimeAsync(1000)
+    await loading
+  })
+  vi.useRealTimers()
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(settings).toEqual(initial)
+
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: [] }))
+  if (action === 'Add model') {
+    await click(action)
+    expect(requests).toHaveBeenCalledTimes(3)
   }
+  await choose(0, 'openai/listed-model', 'listed-model')
+  expect(requests).toHaveBeenCalledTimes(3)
+  expect(settings.models).toEqual([{ provider: 'openai', model: 'listed-model' }])
+})
+
+it('refreshes on a credential save after bootstrap fails, including when the catalog is empty', async () => {
+  vi.useFakeTimers()
+  useModelRegistry.setState({ providers: [], status: 'idle' })
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  requests.mockResolvedValueOnce(new Response(null, { status: 500 }))
+  const loading = originalRegistry.load()
+  await vi.advanceTimersByTimeAsync(1000)
+  await loading
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(useModelRegistry.getState().status).toBe('failed')
+
+  requests.mockResolvedValueOnce(Response.json({ providers: [], managedProviders: [] }))
+  await originalRegistry.load('openai')
+  expect(useModelRegistry.getState().status).toBe('loaded')
+  await originalRegistry.load('openai')
+  expect(requests).toHaveBeenCalledTimes(3)
+})
+
+it('shares a pending fetch and refreshes only a catalog provider after its credential changes', async () => {
+  const { providers } = useModelRegistry.getState()
+  useModelRegistry.setState({ providers: [], managedProviders: [] })
+  let finishBootstrap!: (response: Response) => void
+  const requests = vi.mocked(fetch).mockClear()
+  requests.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finishBootstrap = resolve
+    })
+  )
+  requests.mockResolvedValueOnce(Response.json({ providers, managedProviders: ['openai'] }))
+
+  const bootstrap = originalRegistry.load()
+  const concurrent = originalRegistry.load()
+  const unrelated = originalRegistry.load('resend')
+  const changed = originalRegistry.load('openai')
+  expect(requests).toHaveBeenCalledTimes(1)
+  finishBootstrap(Response.json({ providers, managedProviders: [] }))
+  await Promise.all([bootstrap, concurrent, unrelated, changed])
+  expect(requests).toHaveBeenCalledTimes(2)
+  expect(useModelRegistry.getState().managedProviders).toEqual(['openai'])
+
+  await originalRegistry.load('resend')
+  expect(requests).toHaveBeenCalledTimes(2)
 })
 
 it('keeps an unlisted saved choice visible and leaves settings unchanged on registry failure', async () => {
@@ -347,15 +453,14 @@ it('keeps an unlisted saved choice visible and leaves settings unchanged on regi
   await key('Enter')
   expect(settings).toEqual(original)
   await key('Escape')
-  await act(async () => useModelRegistry.setState({ providers: [], error: 'Unavailable' }))
+  await act(async () => useModelRegistry.setState({ providers: [] }))
   expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
   expect(container.querySelector('#copilot-model-0')).toHaveAttribute(
     'title',
     'openai/future-model'
   )
   expect(settings).toEqual(original)
-  await click('Try again')
-  expect(settings).toEqual(original)
+  expect(loadRegistry).not.toHaveBeenCalled()
 })
 
 it('edits rows independently while preserving their order', async () => {

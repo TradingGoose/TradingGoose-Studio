@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { isEqual } from 'lodash'
 import type { SubBlockConfig } from '@/blocks/types'
+import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import { CheckboxList } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/checkbox-list'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/sub-block'
@@ -10,12 +11,12 @@ import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-
 interface ToolSubBlockRendererProps {
   blockId: string
   subBlockId: string
-  toolIndex: number
+  instanceId: string
   subBlock: SubBlockConfig
   effectiveParamId: string
   toolParams: Record<string, any> | undefined
   contextValues: Record<string, any> | undefined
-  onParamChange: (toolIndex: number, paramId: string, value: any) => void
+  onParamChange: (instanceId: string, paramId: string, value: any) => void
   isConnecting: boolean
   disabled: boolean
 }
@@ -64,12 +65,13 @@ const getCheckboxListOptions = (subBlock: SubBlockConfig) =>
     : null
 
 export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
+  const syntheticId = `${getToolParameterFieldPrefix(props.subBlockId)}${props.instanceId}-${props.effectiveParamId}`
   const options = getCheckboxListOptions(props.subBlock)
   if (options) {
     return (
       <CheckboxList
         blockId={props.blockId}
-        subBlockId={`${props.subBlockId}-tool-${props.toolIndex}-${props.effectiveParamId}`}
+        subBlockId={syntheticId}
         options={options}
         layout={props.subBlock.layout as 'full' | 'half' | undefined}
         disabled={props.disabled}
@@ -77,19 +79,19 @@ export function ToolSubBlockRenderer(props: ToolSubBlockRendererProps) {
           options.map((option) => [option.id, Boolean(props.toolParams?.[option.id])])
         )}
         onOptionChange={(optionId, checked) =>
-          props.onParamChange(props.toolIndex, optionId, checked)
+          props.onParamChange(props.instanceId, optionId, checked)
         }
       />
     )
   }
 
-  return <StoredToolSubBlockRenderer {...props} />
+  return <StoredToolSubBlockRenderer {...props} syntheticId={syntheticId} />
 }
 
 function StoredToolSubBlockRenderer({
   blockId,
-  subBlockId,
-  toolIndex,
+  syntheticId,
+  instanceId,
   subBlock,
   effectiveParamId,
   toolParams,
@@ -97,8 +99,7 @@ function StoredToolSubBlockRenderer({
   onParamChange,
   isConnecting,
   disabled,
-}: ToolSubBlockRendererProps) {
-  const syntheticId = `${subBlockId}-tool-${toolIndex}-${effectiveParamId}`
+}: ToolSubBlockRendererProps & { syntheticId: string }) {
   const toolParamValue = toolParams?.[effectiveParamId] ?? ''
   const [storeValue, setStoreValue] = useSubBlockValue<any>(blockId, syntheticId)
   const syncedSignatureRef = useRef<string | null>(null)
@@ -128,8 +129,8 @@ function StoredToolSubBlockRenderer({
     }
     if (nextSignature === syncedSignatureRef.current) return
     syncedSignatureRef.current = nextSignature
-    onParamChangeRef.current(toolIndex, effectiveParamId, nextParamValue)
-  }, [effectiveParamId, storeValue, subBlock.type, toolIndex])
+    onParamChangeRef.current(instanceId, effectiveParamId, nextParamValue)
+  }, [effectiveParamId, storeValue, subBlock.type, instanceId])
 
   const config = useMemo(
     () => ({

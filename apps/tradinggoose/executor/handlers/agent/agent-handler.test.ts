@@ -1630,6 +1630,7 @@ describe('native structured streams through the workflow executor', () => {
   it.each([
     ['```json\n{"answer":42}\n```', true],
     ['{"answer":"invalid"}', false],
+    [' \n\t ', false],
   ])('finalizes native output %s and retains completed accounting', async (finalText, valid) => {
     state.nativeCost = { total: 0.006 }
     vi.mocked(executeTool).mockResolvedValue({
@@ -1650,7 +1651,7 @@ describe('native structured streams through the workflow executor', () => {
         userPrompt: 'Lookup then answer',
         temperature: '{{RETIRED_AGENT_SETTING}}',
         tools: [customTool],
-        responseFormat: answerFormat,
+        responseFormat: JSON.stringify(answerFormat),
       },
     }
     const onExecutionEvent = vi.fn()
@@ -1696,6 +1697,8 @@ describe('native structured streams through the workflow executor', () => {
       expect(displayedText).toBe('{"answer":42}')
     } else {
       expect(result.error).toBeTruthy()
+      if (!finalText.trim())
+        expect(result.error).toContain('The model did not return a JSON object')
       expect(onExecutionEvent).not.toHaveBeenCalledWith(
         expect.objectContaining({ type: 'stream:done' })
       )

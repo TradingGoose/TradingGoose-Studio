@@ -5,13 +5,6 @@ import { isDev, isHosted } from '@/lib/environment'
 import { env, isTruthy } from './lib/env'
 import { getMainCSPPolicy, readWorkflowExecutionCSPPolicy } from './lib/security/csp'
 
-const MONACO_TRACE_ROOTS = ['./node_modules', './apps/tradinggoose/node_modules'] as const
-const MONACO_TRACE_FILES = MONACO_TRACE_ROOTS.flatMap((root) => [
-  `${root}/monaco-editor/esm/**/*.js`,
-  `${root}/monaco-editor/esm/**/*.js.map`,
-  `${root}/.bun/monaco-editor@*/node_modules/monaco-editor/esm/**/*.js`,
-  `${root}/.bun/monaco-editor@*/node_modules/monaco-editor/esm/**/*.js.map`,
-])
 const PUBLIC_LOCALE_ROUTE_PREFIX = '(?:en|es|zh)'
 const API_ROUTE_LOOKAHEAD = 'api(?:/.*)?$'
 const INGEST_ROUTE_LOOKAHEAD = 'ingest(?:/.*)?$'
@@ -86,7 +79,11 @@ const nextConfig: NextConfig = {
       '../../node_modules/postgres/package.json',
       '../../node_modules/postgres/src/*.js',
     ],
-    '/monaco-editor/esm/**/*': MONACO_TRACE_FILES,
+    '/monaco-editor/esm/*': [
+      './node_modules/monaco-editor/package.json',
+      './node_modules/monaco-editor/esm/**/*.js',
+      './node_modules/monaco-editor/esm/**/*.js.map',
+    ],
   },
   turbopack: {
     root: new URL('../..', import.meta.url).pathname,
@@ -101,6 +98,7 @@ const nextConfig: NextConfig = {
     'yjs',
   ],
   experimental: {
+    ...(isTruthy(env.VERCEL) && { cpus: 2 }),
     optimizeCss: true,
     turbopackSourceMaps: false,
     turbopackFileSystemCacheForDev: true,

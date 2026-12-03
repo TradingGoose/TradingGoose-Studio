@@ -3361,10 +3361,7 @@
         "pleaseSelectWealthboxCredentialsFirst": "Selecciona primero las credenciales de Wealthbox",
         "pleaseSelectGoogleDriveCredentialsFirst": "Selecciona primero las credenciales de Google Drive",
         "url": "URL",
-        "value": "Valor",
-        "loadingModels": "Cargando modelos…",
-        "modelRegistryUnavailable": "El registro de modelos no está disponible. Inténtalo de nuevo.",
-        "retryModels": "Intentar de nuevo"
+        "value": "Valor"
       },
       "blockEditor": {
         "blockNames": {

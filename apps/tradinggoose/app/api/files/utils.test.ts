@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { join } from 'node:path'
+import { existsSync } from 'fs'
+import { describe, expect, it, vi } from 'vitest'
 import { createFileResponse, findLocalFile } from './utils'
+
+vi.mock('fs', { spy: true })
 
 describe('File Serving Security Tests', () => {
   describe('createFileResponse security headers', () => {
@@ -236,6 +240,18 @@ describe('findLocalFile - Path Traversal Security Tests', () => {
   })
 
   describe('security validation passes for legitimate files', () => {
+    it('looks for a nested upload in the mounted directory before the app directory', () => {
+      const key = 'workspace/report.csv'
+      const mountedPath = join('/uploads', key)
+      const appPath = join(process.cwd(), 'uploads', key)
+      const exists = vi.mocked(existsSync)
+      exists.mockClear().mockReturnValueOnce(true)
+      expect(findLocalFile(key)).toBe(mountedPath)
+      exists.mockReturnValueOnce(false).mockReturnValueOnce(true)
+      expect(findLocalFile(key)).toBe(appPath)
+      expect(exists.mock.calls).toEqual([[mountedPath], [mountedPath], [appPath]])
+    })
+
     it.concurrent('should accept properly formatted filenames without throwing errors', () => {
       const legitimateInputs = [
         'document.pdf',

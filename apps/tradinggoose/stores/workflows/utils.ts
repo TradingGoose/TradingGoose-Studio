@@ -1,5 +1,9 @@
 import type { BlockState } from '@/stores/workflows/workflow/types'
 
+export function getToolParameterFieldPrefix(toolInputId: string): string {
+  return `${toolInputId}-tool-`
+}
+
 /**
  * Normalizes a block name for comparison by converting to lowercase and removing spaces
  * @param name - The block name to normalize

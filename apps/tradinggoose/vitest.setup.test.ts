@@ -30,7 +30,7 @@ it('blocks database constructors inside native Mastra storage', () => {
     () =>
       new PostgresStore({
         id: 'test',
-        connectionString: 'postgresql://studio@studio-test.invalid/test',
+        connectionString: 'postgresql:///test',
       })
   ).toThrow('Database connections are disabled in unit tests')
 })

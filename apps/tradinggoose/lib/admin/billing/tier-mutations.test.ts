@@ -65,6 +65,7 @@ describe('validateAdminBillingTierInput', () => {
       'Priority support',
       { text: 'Support' },
       { icon: 'constructor', text: 'Support' },
+      { icon: 'circle-help', text: 'Support' },
       { icon: 'unknown-icon', text: 'Support' },
       { icon: 'zap', text: '  ' },
     ]) {

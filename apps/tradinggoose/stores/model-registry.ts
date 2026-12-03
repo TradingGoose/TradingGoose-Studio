@@ -1,38 +1,60 @@
 import { createWithEqualityFn as create } from 'zustand/traditional'
+import { createLogger } from '@/lib/logs/console/logger'
 import type { RegistryModel, RegistryProvider } from '@/lib/mastra/registry'
 import { getProviderIcon } from '@/lib/ui/provider-icon'
 import type { SubBlockConfig } from '@/blocks/types'
 
+const logger = createLogger('ModelRegistry')
+let pendingLoad: Promise<void> | undefined
+
 interface ModelRegistryState {
   providers: RegistryProvider[]
   managedProviders: string[]
-  isLoading: boolean
-  error?: string
-  load: () => Promise<void>
+  status: 'idle' | 'loaded' | 'failed'
+  load: (changedServiceId?: string) => Promise<void>
+}
+
+async function fetchCatalog(): Promise<Pick<ModelRegistryState, 'providers' | 'managedProviders'>> {
+  const response = await fetch('/api/models')
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const data = await response.json()
+  if (!Array.isArray(data?.providers) || !Array.isArray(data.managedProviders)) {
+    throw new Error(`Invalid model registry response (HTTP ${response.status}).`)
+  }
+  return { providers: data.providers, managedProviders: data.managedProviders }
 }
 
 export const useModelRegistry = create<ModelRegistryState>((set, get) => ({
   providers: [],
   managedProviders: [],
-  isLoading: false,
-  load: async () => {
-    if (get().isLoading) return
-    set({ isLoading: true, error: undefined })
-    try {
-      const response = await fetch('/api/models')
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const data = await response.json().catch(() => null)
-      if (!Array.isArray(data?.providers) || !Array.isArray(data.managedProviders)) {
-        throw new Error(`Invalid model registry response (HTTP ${response.status}).`)
-      }
-      set({ providers: data.providers, managedProviders: data.managedProviders })
-    } catch (error) {
-      set({ error: error instanceof Error ? error.message : 'Model registry is unavailable.' })
-    } finally {
-      set({ isLoading: false })
+  status: 'idle',
+  load: async (changedServiceId) => {
+    if (changedServiceId) {
+      await pendingLoad
+      const { status, providers } = get()
+      if (status === 'loaded' && !providers.some(({ id }) => id === changedServiceId)) return
     }
+    pendingLoad ??= fetchCatalog()
+      .catch(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+        return fetchCatalog()
+      })
+      .then((catalog) => set({ ...catalog, status: 'loaded' }))
+      .catch((error) => {
+        set({ status: 'failed' })
+        logger.warn('Failed to load model registry', { error })
+      })
+      .finally(() => {
+        pendingLoad = undefined
+      })
+    return pendingLoad
   },
 }))
+
+export function retryFailedModelCatalog() {
+  const { status, load } = useModelRegistry.getState()
+  if (status === 'failed') void load()
+}
 
 export function getRegistryModel(model: string): RegistryModel | undefined {
   for (const provider of useModelRegistry.getState().providers) {

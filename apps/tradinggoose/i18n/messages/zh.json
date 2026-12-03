@@ -3348,10 +3348,7 @@
         "pleaseSelectWealthboxCredentialsFirst": "请先选择 Wealthbox 凭据",
         "pleaseSelectGoogleDriveCredentialsFirst": "请先选择 Google Drive 凭据",
         "url": "URL",
-        "value": "值",
-        "loadingModels": "正在加载模型…",
-        "modelRegistryUnavailable": "模型注册表不可用。请重试。",
-        "retryModels": "重试"
+        "value": "值"
       },
       "blockEditor": {
         "blockNames": {

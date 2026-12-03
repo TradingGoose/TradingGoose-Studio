@@ -1,5 +1,5 @@
 import type React from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { isEqual } from 'lodash'
 import { Server, WrenchIcon, XIcon } from 'lucide-react'
 import { useLocale } from 'next-intl'
@@ -16,7 +16,13 @@ import {
   type ProviderAvailability,
 } from '@/lib/workflows/block-availability'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
-import { useWorkflowMutations } from '@/lib/yjs/use-workflow-doc'
+import { YJS_ORIGINS, type YjsOrigin } from '@/lib/yjs/transaction-origins'
+import { useSubBlockValue, useWorkflowMutations } from '@/lib/yjs/use-workflow-doc'
+import {
+  readWorkflowSubBlockFieldValue,
+  setWorkflowSubBlockValues,
+} from '@/lib/yjs/workflow-session'
+import { useWorkflowSession } from '@/lib/yjs/workflow-session-host'
 import { getAllBlocks } from '@/blocks'
 import type { SubBlockConfig } from '@/blocks/types'
 import { useCustomTools } from '@/hooks/queries/custom-tools'
@@ -40,7 +46,6 @@ import {
 import { Dropdown } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components'
 import { ToolCredentialSelector } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tool-credential-selector'
 import { ToolSubBlockRenderer } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
-import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
 const logger = createLogger('ToolInput')
@@ -53,6 +58,7 @@ interface ToolInputProps {
 }
 
 interface StoredTool {
+  instanceId?: string
   type: string
   title?: string
   toolId: string
@@ -63,16 +69,24 @@ interface StoredTool {
   usageControl?: 'auto' | 'force' | 'none'
 }
 
+function storedTools(value: unknown): StoredTool[] {
+  return Array.isArray(value) && typeof value[0] === 'object' ? value : []
+}
+
 export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false }: ToolInputProps) {
   const locale = useLocale() as LocaleCode
   const copy = getToolInputCopy(locale)
   const workspaceId = useWorkspaceId()
   const router = useRouter()
   const { setSubBlockValue: yjsSetSubBlockValue } = useWorkflowMutations()
-  const [storeValue, setStoreValue] = useSubBlockValue(blockId, subBlockId)
+  const { canEdit, transactWorkflow } = useWorkflowSession()
+  const selectedTools = storedTools(useSubBlockValue(blockId, subBlockId))
+  const needsInstanceIds =
+    new Set(selectedTools.map((tool) => tool.instanceId).filter(Boolean)).size !==
+    selectedTools.length
   const [toolSelectorValue, setToolSelectorValue] = useState<string | undefined>()
-  const [draggedIndex, setDraggedIndex] = useState<number | null>(null)
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [draggedId, setDraggedId] = useState<string | null>(null)
+  const [dragOverId, setDragOverId] = useState<string | null>()
   const { data: customTools = [] } = useCustomTools(workspaceId)
 
   // MCP tools integration
@@ -116,10 +130,36 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     [allToolBlocks, providerAvailability]
   )
 
-  const selectedTools: StoredTool[] =
-    Array.isArray(storeValue) && storeValue.length > 0 && typeof storeValue[0] === 'object'
-      ? (storeValue as unknown as StoredTool[])
-      : []
+  const updateTools = useCallback(
+    (update: (tools: StoredTool[]) => StoredTool[], origin?: YjsOrigin) =>
+      transactWorkflow((doc) => {
+        const current = storedTools(readWorkflowSubBlockFieldValue(doc, blockId, subBlockId))
+        const next = update(current)
+        if (next.length === current.length && next.every((tool, index) => tool === current[index]))
+          return
+        setWorkflowSubBlockValues(doc, [{ blockId, subBlockId, value: next }])
+      }, origin),
+    [blockId, subBlockId, transactWorkflow]
+  )
+
+  // Imported tool selections can omit editor identity. Assign it once in the shared document.
+  useEffect(() => {
+    if (!canEdit || disabled || !needsInstanceIds) return
+    updateTools((tools) => {
+      const seen = new Set<string>()
+      return tools.map((tool) => {
+        const instanceId =
+          tool.instanceId && !seen.has(tool.instanceId) ? tool.instanceId : crypto.randomUUID()
+        seen.add(instanceId)
+        return tool.instanceId === instanceId ? tool : { ...tool, instanceId }
+      })
+    }, YJS_ORIGINS.SYSTEM)
+  }, [canEdit, disabled, needsInstanceIds, updateTools])
+
+  const updateTool = (instanceId: string, update: (tool: StoredTool) => StoredTool) =>
+    updateTools((tools) =>
+      tools.map((tool) => (tool.instanceId === instanceId ? update(tool) : tool))
+    )
 
   const toolSelectorOptions = useMemo(() => {
     const baseOptions: Array<{
@@ -242,12 +282,12 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
   }
 
   const addToolToStore = (newTool: StoredTool) => {
-    setStoreValue([
-      ...selectedTools.map((tool) => ({
+    updateTools((tools) => [
+      ...tools.map((tool) => ({
         ...tool,
         isExpanded: false,
       })),
-      newTool,
+      { ...newTool, instanceId: crypto.randomUUID() },
     ])
   }
 
@@ -364,204 +404,161 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     addToolToStore(newTool)
   }
 
-  const handleRemoveTool = (toolIndex: number) => {
+  const handleRemoveTool = (instanceId: string) => {
     if (disabled) return
-    setStoreValue(selectedTools.filter((_, index) => index !== toolIndex))
+    updateTools((tools) => tools.filter((tool) => tool.instanceId !== instanceId))
   }
 
-  const handleParamChange = (toolIndex: number, paramId: string, paramValue: any) => {
+  const handleParamChange = (instanceId: string, paramId: string, paramValue: any) => {
     if (disabled) return
 
-    const tool = selectedTools[toolIndex]
-    const currentValue = tool.params[paramId] ?? ''
-    if (isEqual(currentValue, paramValue)) {
-      return
-    }
+    updateTool(instanceId, (tool) => {
+      if (isEqual(tool.params[paramId] ?? '', paramValue)) return tool
 
-    const dependentParamIds = (() => {
-      const toolBlock = allToolBlocks.find((block) => block.type === tool.type)
-      if (!toolBlock) return []
-      const toolParams = getLocalizedToolParametersConfig(locale, tool.toolId, toolBlock, {
-        ...tool.params,
-        operation: tool.operation,
-      })
-      const params = toolParams?.userInputParameters ?? []
-      const dependencyMap = new Map<string, string[]>()
-
-      params.forEach((param) => {
-        const deps = param.uiComponent?.dependsOn ?? []
-        deps.forEach((dep) => {
-          const current = dependencyMap.get(dep) ?? []
-          current.push(param.id)
-          dependencyMap.set(dep, current)
+      const dependentParamIds = (() => {
+        const toolBlock = allToolBlocks.find((block) => block.type === tool.type)
+        if (!toolBlock) return []
+        const toolParams = getLocalizedToolParametersConfig(locale, tool.toolId, toolBlock, {
+          ...tool.params,
+          operation: tool.operation,
         })
-      })
+        const params = toolParams?.userInputParameters ?? []
+        const dependencyMap = new Map<string, string[]>()
 
-      const visited = new Set<string>()
-      const queue = [paramId]
-
-      while (queue.length > 0) {
-        const current = queue.shift()
-        if (!current) continue
-        const dependents = dependencyMap.get(current) ?? []
-        dependents.forEach((dependentId) => {
-          if (visited.has(dependentId)) return
-          visited.add(dependentId)
-          queue.push(dependentId)
+        params.forEach((param) => {
+          const deps = param.uiComponent?.dependsOn ?? []
+          deps.forEach((dep) => {
+            const current = dependencyMap.get(dep) ?? []
+            current.push(param.id)
+            dependencyMap.set(dep, current)
+          })
         })
-      }
 
-      return Array.from(visited)
-    })()
+        const visited = new Set<string>()
+        const queue = [paramId]
 
-    // Update the value in the workflow
-    setStoreValue(
-      selectedTools.map((tool, index) =>
-        index === toolIndex
-          ? {
-              ...tool,
-              params: {
-                ...tool.params,
-                [paramId]: paramValue,
-                ...dependentParamIds.reduce<Record<string, string>>((acc, dependentId) => {
-                  acc[dependentId] = ''
-                  return acc
-                }, {}),
-              },
-            }
-          : tool
-      )
-    )
+        while (queue.length > 0) {
+          const current = queue.shift()
+          if (!current) continue
+          const dependents = dependencyMap.get(current) ?? []
+          dependents.forEach((dependentId) => {
+            if (visited.has(dependentId)) return
+            visited.add(dependentId)
+            queue.push(dependentId)
+          })
+        }
+
+        return Array.from(visited)
+      })()
+
+      const params = { ...tool.params, [paramId]: paramValue }
+      for (const id of dependentParamIds) params[id] = ''
+      return { ...tool, params }
+    })
   }
 
-  const handleOperationChange = (toolIndex: number, operation: string) => {
+  const handleOperationChange = (instanceId: string, operation: string) => {
     if (disabled) {
       logger.info('❌ Early return: preview or disabled')
       return
     }
 
-    const tool = selectedTools[toolIndex]
+    updateTool(instanceId, (tool) => {
+      const newToolId = getToolIdForOperation(tool.type, operation)
 
-    const newToolId = getToolIdForOperation(tool.type, operation)
-
-    if (!newToolId) {
-      logger.info('❌ Early return: no newToolId')
-      return
-    }
-
-    // Get parameters for the new tool
-    const toolBlock = allToolBlocks.find((block) => block.type === tool.type)
-    const toolParams = getLocalizedToolParametersConfig(locale, newToolId, toolBlock, {
-      ...tool.params,
-      operation,
-    })
-
-    if (!toolParams) {
-      logger.info('❌ Early return: no toolParams')
-      return
-    }
-
-    // Preserve ALL existing parameters that also exist in the new tool configuration
-    // This mimics how regular blocks work - each field maintains its state independently
-    const newParamIds = new Set(toolParams.userInputParameters.map((p) => p.id))
-
-    // Preserve any parameter that exists in both configurations and has a value
-    const preservedParams: Record<string, any> = {}
-    Object.entries(tool.params).forEach(([paramId, value]) => {
-      if (newParamIds.has(paramId) && value) {
-        preservedParams[paramId] = value
+      if (!newToolId) {
+        logger.info('❌ Early return: no newToolId')
+        return tool
       }
+
+      // Get parameters for the new tool
+      const toolBlock = allToolBlocks.find((block) => block.type === tool.type)
+      const toolParams = getLocalizedToolParametersConfig(locale, newToolId, toolBlock, {
+        ...tool.params,
+        operation,
+      })
+
+      if (!toolParams) {
+        logger.info('❌ Early return: no toolParams')
+        return tool
+      }
+
+      // Preserve ALL existing parameters that also exist in the new tool configuration
+      // This mimics how regular blocks work - each field maintains its state independently
+      const newParamIds = new Set(toolParams.userInputParameters.map((p) => p.id))
+
+      // Preserve any parameter that exists in both configurations and has a value
+      const preservedParams: Record<string, any> = {}
+      Object.entries(tool.params).forEach(([paramId, value]) => {
+        if (newParamIds.has(paramId) && value) {
+          preservedParams[paramId] = value
+        }
+      })
+
+      // Clear fields when operation changes for Jira (special case)
+      if (tool.type === 'jira') {
+        // Clear all fields that might be shared between operations
+        yjsSetSubBlockValue(blockId, 'summary', '')
+        yjsSetSubBlockValue(blockId, 'description', '')
+        yjsSetSubBlockValue(blockId, 'issueKey', '')
+        yjsSetSubBlockValue(blockId, 'projectId', '')
+        yjsSetSubBlockValue(blockId, 'parentIssue', '')
+      }
+
+      return { ...tool, toolId: newToolId, operation, params: preservedParams }
     })
-
-    // Clear fields when operation changes for Jira (special case)
-    if (tool.type === 'jira') {
-      // Clear all fields that might be shared between operations
-      yjsSetSubBlockValue(blockId, 'summary', '')
-      yjsSetSubBlockValue(blockId, 'description', '')
-      yjsSetSubBlockValue(blockId, 'issueKey', '')
-      yjsSetSubBlockValue(blockId, 'projectId', '')
-      yjsSetSubBlockValue(blockId, 'parentIssue', '')
-    }
-
-    setStoreValue(
-      selectedTools.map((tool, index) =>
-        index === toolIndex
-          ? {
-              ...tool,
-              toolId: newToolId,
-              operation,
-              params: preservedParams,
-            }
-          : tool
-      )
-    )
   }
 
-  const handleUsageControlChange = (toolIndex: number, usageControl: string) => {
+  const handleUsageControlChange = (
+    instanceId: string,
+    usageControl: NonNullable<StoredTool['usageControl']>
+  ) => {
     if (disabled) return
 
-    setStoreValue(
-      selectedTools.map((tool, index) =>
-        index === toolIndex
-          ? {
-              ...tool,
-              usageControl: usageControl as 'auto' | 'force' | 'none',
-            }
-          : tool
-      )
-    )
+    updateTool(instanceId, (tool) => ({ ...tool, usageControl }))
   }
 
-  const toggleToolExpansion = (toolIndex: number) => {
+  const toggleToolExpansion = (instanceId: string) => {
     if (disabled) {
       return
     }
 
-    setStoreValue(
-      selectedTools.map((tool, index) =>
-        index === toolIndex ? { ...tool, isExpanded: !tool.isExpanded } : tool
-      )
-    )
+    updateTool(instanceId, (tool) => ({ ...tool, isExpanded: !tool.isExpanded }))
   }
 
-  const handleDragStart = (e: React.DragEvent, index: number) => {
+  const handleDragStart = (e: React.DragEvent, instanceId: string) => {
     if (disabled) return
-    setDraggedIndex(index)
+    setDraggedId(instanceId)
     e.dataTransfer.effectAllowed = 'move'
     e.dataTransfer.setData('text/html', '')
   }
 
-  const handleDragOver = (e: React.DragEvent, index: number) => {
-    if (disabled || draggedIndex === null) return
+  const handleDragOver = (e: React.DragEvent, targetId: string | null) => {
+    if (disabled || draggedId === null) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'move'
-    setDragOverIndex(index)
+    setDragOverId(targetId)
   }
 
   const handleDragEnd = () => {
-    setDraggedIndex(null)
-    setDragOverIndex(null)
+    setDraggedId(null)
+    setDragOverId(undefined)
   }
 
-  const handleDrop = (e: React.DragEvent, dropIndex: number) => {
-    if (disabled || draggedIndex === null || draggedIndex === dropIndex) return
+  const handleDrop = (e: React.DragEvent, targetId: string | null) => {
+    if (disabled || draggedId === null || draggedId === targetId) return
     e.preventDefault()
-
-    const newTools = [...selectedTools]
-    const draggedTool = newTools[draggedIndex]
-
-    newTools.splice(draggedIndex, 1)
-
-    if (dropIndex === selectedTools.length) {
-      newTools.push(draggedTool)
-    } else {
-      const adjustedDropIndex = draggedIndex < dropIndex ? dropIndex - 1 : dropIndex
-      newTools.splice(adjustedDropIndex, 0, draggedTool)
-    }
-
-    setStoreValue(newTools)
-    setDraggedIndex(null)
-    setDragOverIndex(null)
+    updateTools((tools) => {
+      const source = tools.find((tool) => tool.instanceId === draggedId)
+      if (!source) return tools
+      const next = tools.filter((tool) => tool !== source)
+      const target =
+        targetId === null ? next.length : next.findIndex((tool) => tool.instanceId === targetId)
+      if (target < 0) return tools
+      next.splice(target, 0, source)
+      return next
+    })
+    handleDragEnd()
   }
 
   const IconComponent = ({
@@ -580,7 +577,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
   // Tool parameters render through the same SubBlock path as first-class block fields.
   const renderParameterInput = (
     param: ToolParameterConfig,
-    toolIndex: number,
+    instanceId: string,
     currentToolParams: Record<string, any>,
     currentToolContext: Record<string, any>
   ) => {
@@ -611,7 +608,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       <ToolSubBlockRenderer
         blockId={blockId}
         subBlockId={subBlockId}
-        toolIndex={toolIndex}
+        instanceId={instanceId}
         subBlock={subBlock}
         effectiveParamId={param.id}
         toolParams={currentToolParams}
@@ -641,7 +638,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
         />
       ) : (
         <div className='flex min-h-[2.5rem] w-full flex-wrap gap-2 rounded-md border border-input bg-transparent p-2 text-sm ring-offset-background'>
-          {selectedTools.map((tool, toolIndex) => {
+          {selectedTools.map((tool, index) => {
+            if (needsInstanceIds && canEdit && !disabled) return null
+            const instanceId = tool.instanceId || String(index)
             const usageControl = tool.usageControl ?? 'auto'
             // Handle custom tools and MCP tools differently
             const isCustomTool = tool.type === 'custom-tool'
@@ -722,28 +721,26 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
             return (
               <div
-                key={`${tool.toolId}-${toolIndex}`}
+                key={needsInstanceIds ? index : instanceId}
                 className={cn(
                   'group relative flex flex-col transition-all duration-200 ease-in-out',
                   'w-full',
-                  draggedIndex === toolIndex ? 'scale-95 opacity-40' : '',
-                  dragOverIndex === toolIndex && draggedIndex !== toolIndex && draggedIndex !== null
+                  draggedId === instanceId ? 'scale-95 opacity-40' : '',
+                  dragOverId === instanceId && draggedId !== instanceId && draggedId !== null
                     ? 'translate-y-1 transform'
                     : '',
                   selectedTools.length > 1 && !disabled ? 'cursor-grab active:cursor-grabbing' : ''
                 )}
                 draggable={!disabled}
-                onDragStart={(e) => handleDragStart(e, toolIndex)}
-                onDragOver={(e) => handleDragOver(e, toolIndex)}
+                onDragStart={(e) => handleDragStart(e, instanceId)}
+                onDragOver={(e) => handleDragOver(e, instanceId)}
                 onDragEnd={handleDragEnd}
-                onDrop={(e) => handleDrop(e, toolIndex)}
+                onDrop={(e) => handleDrop(e, instanceId)}
               >
                 <div
                   className={cn(
                     'flex flex-col overflow-visible rounded-md border bg-card',
-                    dragOverIndex === toolIndex &&
-                      draggedIndex !== toolIndex &&
-                      draggedIndex !== null
+                    dragOverId === instanceId && draggedId !== instanceId && draggedId !== null
                       ? 'border-t-2 border-t-muted-foreground/40'
                       : ''
                   )}
@@ -753,7 +750,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                       'flex items-center justify-between rounded-md bg-accent p-2',
                       'cursor-pointer'
                     )}
-                    onClick={() => toggleToolExpansion(toolIndex)}
+                    onClick={() => toggleToolExpansion(instanceId)}
                   >
                     <div className='flex min-w-0 flex-shrink-1 items-center gap-2 overflow-hidden'>
                       {(() => {
@@ -811,7 +808,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                                       : usageControl === 'force'
                                         ? 'none'
                                         : 'auto'
-                                  handleUsageControlChange(toolIndex, nextState)
+                                  handleUsageControlChange(instanceId, nextState)
                                 }}
                                 aria-label={copy.toggleToolUsageControl}
                               >
@@ -865,7 +862,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                       <button
                         onClick={(e) => {
                           e.stopPropagation()
-                          handleRemoveTool(toolIndex)
+                          handleRemoveTool(instanceId)
                         }}
                         className='text-muted-foreground hover:text-foreground'
                       >
@@ -889,12 +886,12 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                             <div className='w-full min-w-0'>
                               <Dropdown
                                 blockId={blockId}
-                                subBlockId={`${subBlockId}-operation-${toolIndex}`}
+                                subBlockId={`${subBlockId}-operation-${instanceId}`}
                                 options={operationOptions}
                                 placeholder={copy.selectOperation}
                                 useStore={false}
                                 valueOverride={tool.operation}
-                                onChange={(value) => handleOperationChange(toolIndex, value)}
+                                onChange={(value) => handleOperationChange(instanceId, value)}
                                 disabled={disabled}
                               />
                             </div>
@@ -912,7 +909,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                             <ToolCredentialSelector
                               value={tool.params.credential || ''}
                               onChange={(value) =>
-                                handleParamChange(toolIndex, 'credential', value)
+                                handleParamChange(instanceId, 'credential', value)
                               }
                               provider={oauthConfig.provider as OAuthProvider}
                               requiredScopes={oauthConfig.additionalScopes || []}
@@ -941,7 +938,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                               <div className='relative w-full min-w-0'>
                                 {renderParameterInput(
                                   param,
-                                  toolIndex,
+                                  instanceId,
                                   currentToolParams,
                                   currentToolContext
                                 )}
@@ -957,16 +954,14 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
           })}
 
           {/* Drop zone for the end of the list */}
-          {selectedTools.length > 0 && draggedIndex !== null && (
+          {selectedTools.length > 0 && draggedId !== null && (
             <div
               className={cn(
                 'h-2 w-full rounded transition-all duration-200 ease-in-out',
-                dragOverIndex === selectedTools.length
-                  ? 'border-b-2 border-b-muted-foreground/40'
-                  : ''
+                dragOverId === null ? 'border-b-2 border-b-muted-foreground/40' : ''
               )}
-              onDragOver={(e) => handleDragOver(e, selectedTools.length)}
-              onDrop={(e) => handleDrop(e, selectedTools.length)}
+              onDragOver={(e) => handleDragOver(e, null)}
+              onDrop={(e) => handleDrop(e, null)}
             />
           )}
 
