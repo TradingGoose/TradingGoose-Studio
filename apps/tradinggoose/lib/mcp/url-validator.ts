@@ -67,12 +67,34 @@ export interface UrlValidationResult {
 
 export function validateMcpServerUrlTemplate(value: string): UrlValidationResult {
   const template = value.trim()
-  // Check literal URL components without serializing or lowercasing variable names.
-  const sample = template.replace(MCP_ENV_REFERENCE, (token, key: string, offset: number) => {
+  const reference = '{{env}}'
+  const shape = template.replace(MCP_ENV_REFERENCE, (token, key: string, offset: number) => {
     if (!key.trim()) return token
-    if (offset === 0) return 'https://example.com'
-    return template[offset - 1] === ':' ? '8080' : 'example'
+    return offset === 0 ? 'https://example.com' : reference
   })
+  const sample = shape
+    .replace(
+      /^(https?:[/\\]*(?:[^/?#\\]*@)?)(\[[^\]/?#\\]*\]|[^:/?#\\]*)(:[^/?#\\]*)?/i,
+      (_, prefix: string, host: string, port = '') => {
+        if (host.startsWith('[') && host.includes(reference)) {
+          // An IPv6 reference can supply one hex digit or several of the eight groups.
+          const otherGroups = host.split(':').length - 1 + Number(host.includes('.'))
+          const count = host.includes('::') ? 1 : Math.max(1, 8 - otherGroups)
+          host = host
+            .replace(reference, Array(count).fill('2').join(':'))
+            .replaceAll(reference, '2')
+        }
+        // Validate the literal digits here. The connection checks the resolved port against policy.
+        if (
+          port.includes(reference) &&
+          URL.canParse(`http://example.com${port.replaceAll(reference, '')}`)
+        ) {
+          port = ':8080'
+        }
+        return prefix + host + port
+      }
+    )
+    .replaceAll(reference, 'example')
   const result = validateMcpServerUrl(sample)
   return result.isValid && sample !== template ? { isValid: true, normalizedUrl: template } : result
 }
