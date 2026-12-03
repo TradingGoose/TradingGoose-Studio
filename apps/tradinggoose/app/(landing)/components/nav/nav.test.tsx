@@ -383,7 +383,10 @@ describe('landing nav registration mode', () => {
       await flush()
     })
 
-    expect(fetch).not.toHaveBeenCalledWith('/api/users/me/settings', expect.anything())
+    expect(fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/users/me/settings'),
+      expect.anything()
+    )
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith(
       'zh',
       '/blog/trading-signals?from=nav&campaign=i18n'

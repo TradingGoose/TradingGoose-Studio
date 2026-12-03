@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useSaveUsername } from '@/components/auth/username-form'
 import { SessionProvider } from '@/lib/session/session-context'
 import { canCollectClientTelemetry } from '@/lib/telemetry/client'
+import { GET, PATCH } from '@/app/api/users/me/settings/route'
 import { AppBootstrap } from '@/app/app-bootstrap'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import {
@@ -16,6 +17,9 @@ import {
 } from './general-settings'
 
 const getSession = vi.hoisted(() => vi.fn())
+const saveSettings = vi.hoisted(() => vi.fn(() => ({ onConflictDoUpdate: vi.fn() })))
+vi.mock('@tradinggoose/db', () => ({ db: { insert: () => ({ values: saveSettings }) } }))
+vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'bob' } }) }))
 vi.mock('better-auth/react', () => ({
   createAuthClient: () => ({
     getSession,
@@ -60,7 +64,7 @@ beforeEach(async () => {
   document.documentElement.dataset.telemetryDisabled = '0'
   useGeneralStore.setState(useGeneralStore.getInitialState())
   getSession.mockReset().mockResolvedValue(session('alice'))
-  queryClient = new QueryClient()
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   for (const id of ['alice', 'bob']) {
     queryClient.setQueryData(generalSettingsKeys.settings(id), {
       theme: 'system',
@@ -187,7 +191,7 @@ it('loads the complete account settings when the theme is saved during the initi
 })
 
 it.each(['alice', 'bob'])(
-  'rolls back a failed theme write only for its owner (%s active)',
+  'rolls back a failed theme write only for its owner while refreshing %s',
   async (active) => {
     const patch = deferred<Response>()
     vi.mocked(fetch).mockReturnValueOnce(patch.promise)
@@ -201,11 +205,41 @@ it.each(['alice', 'bob'])(
     }
     await refreshSession(active)
     expect(useGeneralStore.getState().theme).toBe(active === 'alice' ? 'dark' : 'light')
-    patch.resolve(new Response(null, { status: 500 }))
-    await expect(write).rejects.toThrow()
-    expect(useGeneralStore.getState().theme).toBe(active === 'alice' ? 'system' : 'light')
+    await refreshSession(active, async () => {
+      patch.resolve(new Response(null, { status: 500 }))
+      await expect(write).rejects.toThrow()
+      expect(useGeneralStore.getState().theme).toBe(active === 'alice' ? 'system' : 'light')
+    })
     expect(queryClient.getQueryData(generalSettingsKeys.settings('alice'))).toMatchObject({
       theme: 'system',
     })
   }
 )
+
+it('keeps settings reads and theme writes with their expected account when the session cookie changes', async () => {
+  const statuses: number[] = []
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const request = new Request(new URL(String(input), 'http://localhost'), init)
+    const response = await (request.method === 'PATCH' ? PATCH(request) : GET(request))
+    statuses.push(response.status)
+    return response
+  })
+  const alice = generalSettingsKeys.settings('alice')
+  const bob = generalSettingsKeys.settings('bob')
+  await expect(
+    queryClient.refetchQueries({ queryKey: alice }, { throwOnError: true })
+  ).rejects.toThrow()
+  act(() => root.render(null))
+  await expect(setAccountTheme(queryClient, 'alice', 'dark')).rejects.toThrow()
+  expect(saveSettings).not.toHaveBeenCalled()
+  expect(queryClient.getQueryData(alice)).toMatchObject({ theme: 'system' })
+  expect(queryClient.getQueryData(bob)).toMatchObject({ theme: 'system' })
+  expect(useGeneralStore.getState().theme).toBe('system')
+
+  await setAccountTheme(queryClient, 'bob', 'light')
+  expect(saveSettings).toHaveBeenCalledWith(
+    expect.objectContaining({ userId: 'bob', theme: 'light' })
+  )
+  expect(queryClient.getQueryData(bob)).toMatchObject({ theme: 'light' })
+  expect(statuses).toEqual([409, 409, 200])
+})

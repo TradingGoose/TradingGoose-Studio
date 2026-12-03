@@ -63,7 +63,7 @@ function LanguageSwitcher() {
     const href = search ? `${pathname}?${search}` : pathname
     if (session?.user?.id) {
       try {
-        await updateGeneralSetting('preferredLocale', nextLocale)
+        await updateGeneralSetting(session.user.id, 'preferredLocale', nextLocale)
       } catch (error) {
         logger.error('Failed to persist preferred locale:', { error, locale: nextLocale })
       }

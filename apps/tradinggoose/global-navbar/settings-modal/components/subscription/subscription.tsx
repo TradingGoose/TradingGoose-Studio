@@ -69,7 +69,8 @@ function BillingUsageNotificationsToggle({ userId }: { userId: string | null }) 
     }
   }
   const mutation = useMutation({
-    mutationFn: (value: boolean) => updateGeneralSetting('billingUsageNotificationsEnabled', value),
+    mutationFn: (value: boolean) =>
+      updateGeneralSetting(userId!, 'billingUsageNotificationsEnabled', value),
     onMutate: async (value) => {
       await queryClient.cancelQueries({ queryKey: settingsKey })
       const previous =

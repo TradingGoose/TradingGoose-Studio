@@ -264,7 +264,7 @@ export function UserMenu({
 
     const href = search ? `${pathname}?${search}` : pathname
     try {
-      await updateGeneralSetting('preferredLocale', nextLocale)
+      if (userId) await updateGeneralSetting(userId, 'preferredLocale', nextLocale)
     } catch (error) {
       logger.error('Failed to persist preferred locale:', { error, locale: nextLocale })
     }

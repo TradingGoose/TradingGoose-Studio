@@ -1,5 +1,5 @@
 import { useLayoutEffect } from 'react'
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type QueryClient, skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { createLogger } from '@/lib/logs/console/logger'
 import { defaultLocale, isLocaleCode, type LocaleCode } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
@@ -19,8 +19,12 @@ export interface GeneralSettings {
   billingUsageNotificationsEnabled: boolean
 }
 
-async function fetchGeneralSettings({ signal }: { signal: AbortSignal }): Promise<GeneralSettings> {
-  const response = await fetch('/api/users/me/settings', { signal })
+function settingsUrl(userId: string) {
+  return `/api/users/me/settings?userId=${encodeURIComponent(userId)}`
+}
+
+async function fetchGeneralSettings(userId: string, signal: AbortSignal): Promise<GeneralSettings> {
+  const response = await fetch(settingsUrl(userId), { signal })
 
   if (!response.ok) {
     throw new Error('Failed to fetch general settings')
@@ -37,11 +41,12 @@ async function fetchGeneralSettings({ signal }: { signal: AbortSignal }): Promis
 }
 
 export async function updateGeneralSetting<K extends keyof GeneralSettings>(
+  userId: string,
   key: K,
   value: GeneralSettings[K]
 ) {
   try {
-    const response = await fetch('/api/users/me/settings', {
+    const response = await fetch(settingsUrl(userId), {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [key]: value }),
@@ -76,15 +81,16 @@ export async function setAccountTheme(
 
   try {
     state.setSettings({ theme, pendingThemes: new Map(state.pendingThemes).set(userId, theme) })
-    await updateGeneralSetting('theme', theme)
+    await updateGeneralSetting(userId, 'theme', theme)
     await cacheSavedSettings(queryClient, userId, { theme })
   } catch (error) {
-    const activeQuery = queryClient.getQueryCache().find<GeneralSettings>({
-      queryKey: generalSettingsKeys.settings(userId),
-      type: 'active',
+    const observedQuery = queryClient.getQueryCache().find<GeneralSettings>({
+      queryKey: generalSettingsKeys.all,
+      exact: false,
+      predicate: (query) => query.getObserversCount() > 0,
     })
-    if (activeQuery) {
-      state.setSettings({ theme: activeQuery.state.data?.theme ?? state.theme })
+    if (!observedQuery || observedQuery.queryKey.at(-1) === userId) {
+      state.setSettings({ theme: observedQuery?.state.data?.theme ?? state.theme })
     }
     throw error
   } finally {
@@ -111,7 +117,7 @@ export async function setTelemetryEnabled(
   })
   let savedValue = state.telemetryEnabled
   try {
-    await updateGeneralSetting('telemetryEnabled', telemetryEnabled)
+    await updateGeneralSetting(userId, 'telemetryEnabled', telemetryEnabled)
     savedValue = telemetryEnabled
     await cacheSavedSettings(queryClient, userId, { telemetryEnabled })
     return useGeneralStore.getState().telemetryUserId === userId
@@ -135,8 +141,8 @@ export function useGeneralSettings({
   const queryClient = useQueryClient()
   const query = useQuery({
     queryKey: generalSettingsKeys.settings(userId),
-    queryFn: fetchGeneralSettings,
-    enabled: enabled && Boolean(userId),
+    queryFn: userId ? ({ signal }) => fetchGeneralSettings(userId, signal) : skipToken,
+    enabled,
     staleTime: 60 * 60 * 1000,
   })
 

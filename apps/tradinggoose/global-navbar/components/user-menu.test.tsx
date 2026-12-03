@@ -317,7 +317,7 @@ describe('UserMenu language selector', () => {
     )
     expect(mockReplace).not.toHaveBeenCalled()
     expect(fetch).toHaveBeenCalledWith(
-      '/api/users/me/settings',
+      '/api/users/me/settings?userId=user-1',
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({ preferredLocale: 'zh' }),
@@ -352,7 +352,7 @@ describe('UserMenu language selector', () => {
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith('en', '/workspace/ws-1/dashboard')
     expect(mockReplace).not.toHaveBeenCalled()
     expect(fetch).toHaveBeenCalledWith(
-      '/api/users/me/settings',
+      '/api/users/me/settings?userId=user-1',
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({ preferredLocale: 'en' }),
