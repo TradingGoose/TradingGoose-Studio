@@ -25,7 +25,7 @@ export const useGeneralStore = create<GeneralStore>()(
           isLoading: false,
           error: null,
           isThemeLoading: false,
-          isTelemetryLoading: false,
+          pendingTelemetryUserIds: [],
           isBillingUsageNotificationsEnabled: true,
         }
 

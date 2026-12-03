@@ -5,7 +5,7 @@ export interface General {
   isLoading: boolean
   error: string | null
   isThemeLoading: boolean
-  isTelemetryLoading: boolean
+  pendingTelemetryUserIds: readonly string[]
   isBillingUsageNotificationsEnabled: boolean
 }
 

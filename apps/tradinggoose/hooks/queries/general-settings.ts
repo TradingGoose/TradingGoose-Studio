@@ -2,6 +2,7 @@ import { useLayoutEffect } from 'react'
 import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query'
 import { defaultLocale, isLocaleCode, type LocaleCode } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
+import type { General } from '@/stores/settings/general/types'
 
 export const generalSettingsKeys = {
   all: ['generalSettings'] as const,
@@ -42,29 +43,31 @@ export async function setTelemetryEnabled(
   telemetryEnabled: boolean
 ) {
   const state = useGeneralStore.getState()
-  if (state.telemetryUserId !== userId || state.isTelemetryLoading) return false
+  if (state.telemetryUserId !== userId || state.pendingTelemetryUserIds.includes(userId))
+    return false
 
-  useGeneralStore.setState({ telemetryEnabled: false, isTelemetryLoading: true })
+  useGeneralStore.setState({
+    telemetryEnabled: false,
+    pendingTelemetryUserIds: [...state.pendingTelemetryUserIds, userId],
+  })
+  let savedValue = state.telemetryEnabled
   try {
     await state.updateSetting('telemetryEnabled', telemetryEnabled)
+    savedValue = telemetryEnabled
+    const queryKey = generalSettingsKeys.settings(userId)
+    await queryClient.cancelQueries({ queryKey, exact: true })
+    queryClient.setQueryData<GeneralSettings>(queryKey, (settings) =>
+      settings ? { ...settings, telemetryEnabled } : settings
+    )
+    return useGeneralStore.getState().telemetryUserId === userId
   } catch {
-    if (useGeneralStore.getState().telemetryUserId === userId) {
-      useGeneralStore.setState({
-        telemetryEnabled: state.telemetryEnabled,
-        isTelemetryLoading: false,
-      })
-    }
     return false
+  } finally {
+    useGeneralStore.setState((current) => ({
+      pendingTelemetryUserIds: current.pendingTelemetryUserIds.filter((id) => id !== userId),
+      ...(current.telemetryUserId === userId && { telemetryEnabled: savedValue }),
+    }))
   }
-
-  const queryKey = generalSettingsKeys.settings(userId)
-  await queryClient.cancelQueries({ queryKey, exact: true })
-  queryClient.setQueryData<GeneralSettings>(queryKey, (settings) =>
-    settings ? { ...settings, telemetryEnabled } : settings
-  )
-  if (useGeneralStore.getState().telemetryUserId !== userId) return false
-  useGeneralStore.setState({ telemetryEnabled, isTelemetryLoading: false })
-  return true
 }
 
 export async function patchBillingUsageNotifications(value: boolean): Promise<void> {
@@ -81,11 +84,13 @@ export async function patchBillingUsageNotifications(value: boolean): Promise<vo
 
 export function getGeneralSettingsResponsePatch(
   settings: GeneralSettings,
-  mutations: { isThemeLoading: boolean; isTelemetryLoading: boolean }
+  userId: string,
+  mutations: Pick<General, 'isThemeLoading' | 'pendingTelemetryUserIds'>
 ) {
   return {
     ...(!mutations.isThemeLoading ? { theme: settings.theme } : {}),
-    ...(!mutations.isTelemetryLoading ? { telemetryEnabled: settings.telemetryEnabled } : {}),
+    telemetryEnabled:
+      settings.telemetryEnabled && !mutations.pendingTelemetryUserIds.includes(userId),
     isBillingUsageNotificationsEnabled: settings.billingUsageNotificationsEnabled,
   }
 }
@@ -108,13 +113,13 @@ export function useGeneralSettings({
   useLayoutEffect(() => {
     const settings = enabled && userId && query.data
     if (!settings || useGeneralStore.getState().telemetryUserId !== userId) {
-      useGeneralStore.setState({ telemetryUserId: null, isTelemetryLoading: false })
+      useGeneralStore.setState({ telemetryUserId: null })
     }
     if (!settings || settings !== queryClient.getQueryData(generalSettingsKeys.settings(userId)))
       return
     const state = useGeneralStore.getState()
     state.setSettings({
-      ...getGeneralSettingsResponsePatch(settings, state),
+      ...getGeneralSettingsResponsePatch(settings, userId, state),
       telemetryUserId: userId,
     })
   }, [enabled, queryClient, query.data, query.dataUpdatedAt, userId])

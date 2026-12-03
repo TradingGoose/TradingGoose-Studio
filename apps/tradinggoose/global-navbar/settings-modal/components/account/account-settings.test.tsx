@@ -26,7 +26,7 @@ const generalState = {
   isLoading: false,
   telemetryEnabled: false,
   telemetryUserId: 'user-1' as string | null,
-  isTelemetryLoading: false,
+  pendingTelemetryUserIds: [] as string[],
 }
 const reactActEnvironment = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean
@@ -354,31 +354,32 @@ describe('AccountSettings localization', () => {
     const settings = {
       theme: 'light' as const,
       preferredLocale: 'en' as const,
-      telemetryEnabled: false,
+      telemetryEnabled: true,
       billingUsageNotificationsEnabled: true,
     }
     expect(
-      getGeneralSettingsResponsePatch(settings, {
+      getGeneralSettingsResponsePatch(settings, 'user-1', {
         isThemeLoading: false,
-        isTelemetryLoading: false,
+        pendingTelemetryUserIds: ['other-user'],
       })
-    ).toMatchObject({ theme: 'light', telemetryEnabled: false })
+    ).toMatchObject({ theme: 'light', telemetryEnabled: true })
     expect(
-      getGeneralSettingsResponsePatch(settings, {
+      getGeneralSettingsResponsePatch(settings, 'user-1', {
         isThemeLoading: true,
-        isTelemetryLoading: false,
+        pendingTelemetryUserIds: [],
       })
     ).toEqual({
-      telemetryEnabled: false,
+      telemetryEnabled: true,
       isBillingUsageNotificationsEnabled: true,
     })
     expect(
-      getGeneralSettingsResponsePatch(settings, {
+      getGeneralSettingsResponsePatch(settings, 'user-1', {
         isThemeLoading: false,
-        isTelemetryLoading: true,
+        pendingTelemetryUserIds: ['user-1'],
       })
     ).toEqual({
       theme: 'light',
+      telemetryEnabled: false,
       isBillingUsageNotificationsEnabled: true,
     })
   })

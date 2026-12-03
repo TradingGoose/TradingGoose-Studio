@@ -14,7 +14,7 @@ beforeEach(() => {
   useGeneralStore.setState({
     telemetryEnabled: true,
     telemetryUserId: 'alice',
-    isTelemetryLoading: false,
+    pendingTelemetryUserIds: [],
   })
 })
 afterEach(() => {
@@ -60,14 +60,18 @@ it('persists only preferences and ignores in-flight mutations and account identi
     theme: 'dark',
     isBillingUsageNotificationsEnabled: false,
   } as const
-  useGeneralStore.setState({ ...preferences, isTelemetryLoading: true, isThemeLoading: true })
+  useGeneralStore.setState({
+    ...preferences,
+    pendingTelemetryUserIds: ['alice'],
+    isThemeLoading: true,
+  })
   const saved = vi.mocked(localStorage.setItem).mock.lastCall![1]
   expect(JSON.parse(saved).state).toEqual(preferences)
   vi.mocked(localStorage.getItem).mockReturnValueOnce(
     JSON.stringify({
       state: {
         ...preferences,
-        isTelemetryLoading: true,
+        pendingTelemetryUserIds: ['alice'],
         isThemeLoading: true,
         telemetryUserId: 'alice',
       },
@@ -78,7 +82,7 @@ it('persists only preferences and ignores in-flight mutations and account identi
   await useGeneralStore.persist.rehydrate()
   expect(useGeneralStore.getState()).toMatchObject({
     ...preferences,
-    isTelemetryLoading: false,
+    pendingTelemetryUserIds: [],
     isThemeLoading: false,
     telemetryUserId: null,
   })

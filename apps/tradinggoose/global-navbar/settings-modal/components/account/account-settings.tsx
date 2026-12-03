@@ -227,7 +227,10 @@ export function AccountSettings() {
   const telemetryDisabled = isTelemetryDisabled()
   const isTelemetryLoading = useGeneralStore(
     (state) =>
-      !userId || state.telemetryUserId !== userId || state.isLoading || state.isTelemetryLoading
+      !userId ||
+      state.telemetryUserId !== userId ||
+      state.isLoading ||
+      state.pendingTelemetryUserIds.includes(userId)
   )
   const handleTelemetryToggle = async (checked: boolean) => {
     if (!userId || telemetryDisabled || checked === telemetryEnabled || isTelemetryLoading) {
