@@ -80,21 +80,28 @@ describe('review target identity helpers', () => {
       entityId: 'workflow-1',
     })
     expect(buildReviewTargetDescriptorFromEnvelope(envelope)).toEqual(descriptor)
+    const wire = serializeYjsTransportEnvelope(envelope)
+    expect(() =>
+      buildReviewTargetDescriptorFromEnvelope({ ...envelope, sessionId: wire.sessionId! })
+    ).toThrow('sessionId must equal entityId')
+    expect(parseYjsTransportEnvelope(wire)).toEqual(envelope)
+    expect(() => parseYjsTransportEnvelope({ ...wire, sessionId: descriptor.entityId })).toThrow()
   })
 
   it('round-trips canonical entity-list envelopes and rejects entity targets', () => {
-    const descriptor = buildEntityListDescriptor('skill', 'ws-1')
+    const descriptor = buildEntityListDescriptor('workflow', 'ws-1')
     const envelope = buildYjsTransportEnvelope(descriptor)
     expect(envelope.targetKind).toBe('entity_list')
     expect(envelope.entityId).toBeNull()
-    expect(envelope.sessionId).toBe('list:skill:ws-1')
+    expect(envelope.sessionId).toBe('list:workflow:ws-1')
     expect(buildReviewTargetDescriptorFromEnvelope(envelope)).toEqual(descriptor)
     const wire = serializeYjsTransportEnvelope(buildYjsTransportEnvelope(descriptor))
+    expect(wire.sessionId).toBe(envelope.sessionId)
     expect(buildReviewTargetDescriptorFromEnvelope(parseYjsTransportEnvelope(wire))).toEqual(
       descriptor
     )
     expect(() =>
-      buildReviewTargetDescriptorFromEnvelope({ ...envelope, entityId: 'skill-1' })
+      buildReviewTargetDescriptorFromEnvelope({ ...envelope, entityId: 'workflow-1' })
     ).toThrow(/cannot carry/)
   })
 
