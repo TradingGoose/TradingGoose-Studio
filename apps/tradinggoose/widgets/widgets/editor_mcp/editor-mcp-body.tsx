@@ -9,12 +9,13 @@ import {
   useRef,
   useState,
 } from 'react'
+import { isEqual } from 'lodash'
 import { useMessages } from 'next-intl'
 import type * as Y from 'yjs'
 import { LoadingAgent } from '@/components/ui/loading-agent'
 import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import { sanitizeRecord } from '@/lib/utils'
-import { getFieldsMap } from '@/lib/yjs/entity-session'
+import { getFieldsMap, setEntityField } from '@/lib/yjs/entity-session'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { useEntityList, useSavedEntityYjsSession } from '@/lib/yjs/use-entity-fields'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
@@ -100,16 +101,18 @@ function useMcpServerYjsFormData(
   const setFormData = useCallback(
     (next: SetStateAction<McpServerFormData>) => {
       if (!doc || !canEditRef.current) return
-      const value = typeof next === 'function' ? next(formData) : next
-      setName(value.name)
+      const current = read()
+      const value = typeof next === 'function' ? next(current) : next
+      if (value.name !== current.name) setName(value.name)
       doc.transact(() => {
-        const fields = getFieldsMap(doc)
-        for (const [key, fieldValue] of Object.entries(value)) {
-          if (key !== 'name') fields.set(key, fieldValue)
+        for (const key of Object.keys(value) as (keyof McpServerFormData)[]) {
+          if (key !== 'name' && !isEqual(current[key], value[key])) {
+            setEntityField(doc, key, value[key])
+          }
         }
       }, YJS_ORIGINS.USER)
     },
-    [canEditRef, doc, formData, setName]
+    [canEditRef, doc, read, setName]
   )
 
   return [formData, setFormData]
