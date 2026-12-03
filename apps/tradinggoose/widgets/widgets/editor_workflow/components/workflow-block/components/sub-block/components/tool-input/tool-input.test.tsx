@@ -8,7 +8,6 @@ import { expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { sanitizeAgentBlocks } from '@/lib/workflows/validation'
 import {
-  ensureWorkflowBlockFieldsMap,
   extractPersistedStateFromDoc,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldValue,
@@ -218,19 +217,12 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     const replace = (tools: unknown[]) =>
       setWorkflowSubBlockValues(docs[1], [{ blockId: 'agent', subBlockId: 'tools', value: tools }])
     const row = { ...tool, isExpanded: false }
-    const raw = new Y.Doc()
-    docs.push(raw)
-    Y.applyUpdate(raw, Y.encodeStateAsUpdate(docs[1]))
-    ensureWorkflowBlockFieldsMap(raw, 'agent').set('tools', [
-      row,
-      { ...row, params: { ...params, query: 'duplicate' } },
-    ])
-    act(() => Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(raw)))
+    act(() => replace([row, { ...row, params: { ...params, query: 'duplicate' } }]))
     const [first, second] = tools(docs[1])
     expect(first.instanceId).toEqual(expect.any(String))
     expect(second.instanceId).toEqual(expect.any(String))
     expect(second.instanceId).not.toBe(first.instanceId)
-    Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(raw))
+    Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(docs[1]))
     expect(tools(docs[2])).toEqual([first, second])
     const firstControl = container.querySelector<HTMLButtonElement>('button[aria-pressed]')!
     act(() => {

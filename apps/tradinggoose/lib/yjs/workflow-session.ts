@@ -97,11 +97,11 @@ function isToolInput(blockType: string, subBlockId: string): boolean {
 function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): any[] {
   const owners = new Map<string, number>()
   tools.forEach((tool, index) => {
-    const id = tool?.instanceId
+    const id = tool.instanceId
     if (typeof id === 'string' && id && !owners.has(id)) owners.set(id, index)
   })
   return tools.map((tool, index) => {
-    if (!tool || typeof tool !== 'object' || owners.get(tool.instanceId) === index) return tool
+    if (owners.get(tool.instanceId) === index) return tool
     let instanceId = uuidv5(JSON.stringify([blockId, fieldId, index, tool.toolId]), uuidv5.URL)
     while (owners.has(instanceId)) instanceId += '-'
     owners.set(instanceId, index)
@@ -180,23 +180,9 @@ function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
   })
 }
 
-function readFieldValue(
-  field: any,
-  block: BlockState | undefined,
-  blockId: string,
-  subBlockId: string
-) {
+function readFieldValue(field: any) {
   if (field instanceof Y.Text) return field.toString()
-  const raw = field === undefined ? block?.subBlocks?.[subBlockId]?.value : field
-  if (
-    (raw instanceof Y.Map || Array.isArray(raw)) &&
-    block &&
-    isToolInput(block.type, subBlockId)
-  ) {
-    if (raw instanceof Y.Map) return readTools(raw)
-    // Old binary snapshots can be inspected independently before either peer writes.
-    return assignToolInstanceIds(raw, blockId, subBlockId)
-  }
+  if (field instanceof Y.Map) return readTools(field)
   return field
 }
 
@@ -205,9 +191,7 @@ export function readWorkflowSubBlockFieldValue(
   blockId: string,
   subBlockId: string
 ): any {
-  const value = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId)
-  const block = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)?.[blockId]
-  return readFieldValue(value, block, blockId, subBlockId)
+  return readFieldValue(readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId))
 }
 
 export function readWorkflowTextField(
@@ -260,25 +244,13 @@ export function materializeWorkflowBlockFields(
   subBlockFields: Y.Map<Y.Map<any>>
 ): BlockState | null {
   const fields = subBlockFields.get(blockId)
-  if (!block) return block
+  if (!block || !fields) return block
   let nextBlock = block
-  function applyField(subBlockId: string, value: any) {
-    if (isEqual(nextBlock.subBlocks?.[subBlockId]?.value, value)) return
+  for (const [subBlockId, field] of fields) {
+    const value = readFieldValue(field)
+    if (isEqual(block.subBlocks?.[subBlockId]?.value, value)) continue
     if (nextBlock === block) nextBlock = { ...block, subBlocks: { ...block.subBlocks } }
-    nextBlock.subBlocks[subBlockId] = {
-      ...nextBlock.subBlocks?.[subBlockId],
-      id: subBlockId,
-      value,
-    }
-  }
-  for (const [subBlockId, field] of fields ?? []) {
-    applyField(subBlockId, readFieldValue(field, block, blockId, subBlockId))
-  }
-  for (const { id, type } of getBlock(block.type)?.subBlocks ?? []) {
-    const value = block.subBlocks?.[id]?.value
-    if (type === 'tool-input' && !fields?.has(id) && Array.isArray(value)) {
-      applyField(id, assignToolInstanceIds(value, blockId, id))
-    }
+    nextBlock.subBlocks[subBlockId] = { ...block.subBlocks?.[subBlockId], id: subBlockId, value }
   }
   if (nextBlock !== block) {
     nextBlock.outputs = resolveOutputType(
