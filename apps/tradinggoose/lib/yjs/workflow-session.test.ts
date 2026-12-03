@@ -266,12 +266,14 @@ describe('workflow session fields', () => {
     expect(Object.keys(snapshot.blocks)).toHaveLength(100)
     for (const scan of scans) scan.mockRestore()
 
-    const tools = [{ id: 'tool', params: { symbols: ['NVDA'], limit: 1 } }]
+    const tools = [{ toolId: 'tool', params: { symbols: ['NVDA'], limit: 1 } }]
     setWorkflowSubBlockValues(seed, [{ blockId: 'agent-1', subBlockId: 'tools', value: tools }])
     Y.applyUpdate(doc, Y.encodeStateAsUpdate(seed))
     const updated = readWorkflowSnapshot(doc)
     expect(updated.blocks['agent-1']).not.toBe(rawBlocks['agent-1'])
-    expect(updated.blocks['agent-1'].subBlocks.tools.value).toEqual(tools)
+    expect(updated.blocks['agent-1'].subBlocks.tools.value).toEqual([
+      { ...tools[0], instanceId: expect.any(String) },
+    ])
     expect(updated.blocks['agent-2']).toBe(rawBlocks['agent-2'])
     expect(readWorkflowSnapshot(doc).blocks['agent-2']).toBe(updated.blocks['agent-2'])
 
@@ -281,7 +283,7 @@ describe('workflow session fields', () => {
       {
         blockId: 'agent-1',
         subBlockId: 'tools',
-        value: [{ params: { limit: 1, symbols: ['NVDA'] }, id: 'tool' }],
+        value: [{ params: { limit: 1, symbols: ['NVDA'] }, toolId: 'tool' }],
       },
     ])
     expect(onUpdate).not.toHaveBeenCalled()

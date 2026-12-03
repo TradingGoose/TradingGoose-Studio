@@ -46,7 +46,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     'fetch',
     vi.fn(async () => Response.json({}))
   )
-  const docs = [new Y.Doc(), new Y.Doc()]
+  const docs = [new Y.Doc(), new Y.Doc(), new Y.Doc()]
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
@@ -64,7 +64,12 @@ it('preserves sibling tool parameters through editing, save, reload and executio
           <QueryClientProvider client={client}>
             <ReactFlowProvider>
               <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
-                <ToolInput blockId='agent' subBlockId='tools' isConnecting={false} />
+                <ToolInput
+                  blockId='agent'
+                  subBlockId='tools'
+                  isConnecting={false}
+                  disabled={!canEdit}
+                />
               </WorkflowRouteProvider>
             </ReactFlowProvider>
           </QueryClientProvider>
@@ -74,9 +79,21 @@ it('preserves sibling tool parameters through editing, save, reload and executio
   }
   const input = (field: string) =>
     container.querySelector<HTMLInputElement>(`input[placeholder="${field}"]`)!
+  const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
   const type = (control: HTMLInputElement, value: string) => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(control, value)
     control.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const echoSave = (doc: Y.Doc) => {
+    const staged = new Y.Doc()
+    docs.push(staged)
+    const liveState = Y.encodeStateVector(doc)
+    Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc))
+    const snapshot = extractPersistedStateFromDoc(staged)
+    const saved = { ...snapshot, blocks: sanitizeAgentBlocks(snapshot.blocks).blocks }
+    setWorkflowState(staged, saved)
+    act(() => Y.applyUpdate(doc, Y.encodeStateAsUpdate(staged, liveState)))
+    return saved
   }
   try {
     const params = { serverId: 'mcp-server', toolName: 'lookup' }
@@ -93,6 +110,12 @@ it('preserves sibling tool parameters through editing, save, reload and executio
         },
       },
     }
+    const serper = {
+      type: 'serper',
+      toolId: 'serper_search',
+      isExpanded: true,
+      params: { query: 'original search', type: 'search' },
+    }
     setWorkflowState(docs[0], {
       blocks: {
         agent: {
@@ -102,7 +125,8 @@ it('preserves sibling tool parameters through editing, save, reload and executio
           position: { x: 0, y: 0 },
           enabled: true,
           outputs: {},
-          subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+          // Mermaid overlays can carry generic field types; the Agent registry declares tools.
+          subBlocks: { tools: { id: 'tools', type: 'short-input', value: [] } },
         },
       },
       edges: [],
@@ -110,24 +134,15 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       parallels: {},
     })
     setWorkflowSubBlockValues(docs[0], [
-      {
-        blockId: 'agent',
-        subBlockId: 'tools',
-        value: [
-          tool,
-          {
-            type: 'serper',
-            toolId: 'serper_search',
-            isExpanded: true,
-            params: { query: 'original search', type: 'search' },
-          },
-        ],
-      },
+      { blockId: 'agent', subBlockId: 'tools', value: [tool, serper] },
     ])
+    const importedTools = tools(docs[0])
+    expect(importedTools[0].instanceId).toEqual(expect.any(String))
     mount(docs[0], false)
-    expect(readWorkflowSubBlockFieldValue(docs[0], 'agent', 'tools')[0]).not.toHaveProperty(
-      'instanceId'
-    )
+    expect(input('Search term').disabled).toBe(true)
+    expect(tools(docs[0])).toBe(importedTools)
+    // The inspector unmounts its fields while the writable workflow session opens.
+    act(() => root.render(null))
     mount(docs[0])
     const query = input('Search term')
     const language = input('Language filter')
@@ -140,7 +155,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     const option = container.querySelector<HTMLButtonElement>('[data-env-var-index="0"]')!
     act(() => option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })))
     act(() => language.blur())
-    expect(readWorkflowSnapshot(docs[0]).blocks.agent.subBlocks.tools.value).toMatchObject([
+    expect(tools(docs[0])).toMatchObject([
       { params: { query: 'earnings report', language: '{{variable-name}}' } },
       { params: { query: 'original search', type: 'search', gl: 'US', hl: 'en' } },
     ])
@@ -156,28 +171,25 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     act(() => {
       type(query, 'updated report')
       type(language, 'locale={{variable-name}}')
+      type(input('Enter your search query...'), 'market news')
     })
     act(() => vi.advanceTimersByTime(300))
-    const saved = extractPersistedStateFromDoc(docs[0])
-    const blocks = sanitizeAgentBlocks(saved.blocks).blocks
+    const saved = echoSave(docs[0])
     const expected = { ...params, query: 'updated report', language: 'locale={{variable-name}}' }
-    expect(blocks.agent.subBlocks.tools.value[0].params).toEqual(expected)
-    expect(blocks.agent.subBlocks.tools.value[1].params).toMatchObject({
-      query: 'original search',
-      type: 'news',
-    })
+    const builtIn = { query: 'market news', type: 'news' }
+    expect(input('Search term').value).toBe(expected.query)
+    expect(input('Language filter').value).toBe(expected.language)
+    expect(input('Enter your search query...').value).toBe(builtIn.query)
+    expect(tools(docs[0])).toMatchObject([{ params: expected }, { params: builtIn }])
     act(() => root.render(null))
-    setWorkflowState(docs[1], { ...saved, blocks })
+    setWorkflowState(docs[1], saved)
     mount(docs[1])
     expect(input('Search term').value).toBe(expected.query)
     expect(input('Language filter').value).toBe(expected.language)
     const restored = readWorkflowSnapshot(docs[1])
     const serialized = new Serializer().serializeWorkflow(restored.blocks, [], {})
     expect(serialized.blocks[0].config.params.tools[0].params).toEqual(expected)
-    expect(serialized.blocks[0].config.params.tools[1].params).toMatchObject({
-      query: 'original search',
-      type: 'news',
-    })
+    expect(serialized.blocks[0].config.params.tools[1].params).toMatchObject(builtIn)
     const resolver = new InputResolver(serialized, { 'variable-name': 'en' }, {}, new Map())
     const inputs = resolver.resolveInputs(
       serialized.blocks[0],
@@ -185,24 +197,39 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     )
     expect(inputs.tools[0].params).toEqual({ ...expected, language: 'locale=en' })
 
+    act(() => type(input('Language filter'), ''))
+    act(() => vi.advanceTimersByTime(300))
+    echoSave(docs[1])
+    expect(input('Language filter').value).toBe('')
+    act(() => type(input('Search term'), 'last edit before close'))
+    act(() => root.render(null))
+    mount(docs[1])
+    expect(input('Search term').value).toBe('last edit before close')
+    expect(tools(docs[1])).toMatchObject([
+      { params: { query: 'last edit before close', language: '' } },
+      { params: builtIn },
+    ])
+
     // The click still belongs to the previous render while the Yjs transaction already sees the reorder.
-    const selected = () => readWorkflowSubBlockFieldValue(docs[1], 'agent', 'tools')
     const replace = (tools: unknown[]) =>
       setWorkflowSubBlockValues(docs[1], [{ blockId: 'agent', subBlockId: 'tools', value: tools }])
-    act(() => replace([tool, { ...tool, params: { ...params, query: 'duplicate' } }]))
-    const [first, second] = selected()
-    expect(first.instanceId).toEqual(expect.any(String))
+    const row = { ...tool, instanceId: 'lookup-row', isExpanded: false }
+    act(() => replace([row, { ...row, params: { ...params, query: 'duplicate' } }]))
+    const [first, second] = tools(docs[1])
+    expect(first.instanceId).toBe('lookup-row')
+    expect(second.instanceId).toEqual(expect.any(String))
     expect(second.instanceId).not.toBe(first.instanceId)
+    Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(docs[1]))
     const firstControl = container.querySelector<HTMLButtonElement>('button[aria-pressed]')!
     act(() => {
       replace([second, first])
       firstControl.click()
     })
-    expect(selected()).toMatchObject([
+    expect(tools(docs[1])).toMatchObject([
       { instanceId: second.instanceId, params: { query: 'duplicate' } },
       { instanceId: first.instanceId, usageControl: 'force' },
     ])
-    expect(selected()[0].usageControl).toBeUndefined()
+    expect(tools(docs[1])[0].usageControl).toBeUndefined()
     const staleWrites = vi.fn()
     act(() => {
       replace([second])
@@ -211,7 +238,15 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       docs[1].off('update', staleWrites)
     })
     expect(staleWrites).not.toHaveBeenCalled()
-    expect(selected()).toEqual([second])
+
+    const stalePeer = docs[2]
+    stalePeer.on('update', staleWrites)
+    mount(stalePeer)
+    expect(staleWrites).not.toHaveBeenCalled()
+    act(() => Y.applyUpdate(stalePeer, Y.encodeStateAsUpdate(docs[1])))
+    expect(tools(stalePeer)).toEqual([second])
+    Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
+    expect(tools(docs[1])).toEqual([second])
   } finally {
     act(() => root.unmount())
     client.clear()

@@ -84,6 +84,25 @@ function isWorkflowTextField(blockType: string, subBlockId: string): boolean | u
     : undefined
 }
 
+function assignToolInstanceIds(tools: any[], existing?: any[]): any[] {
+  const owners = new Map<string, number>()
+  tools.forEach((tool, index) => {
+    const id = tool?.instanceId
+    if (typeof id === 'string' && id && !owners.has(id)) owners.set(id, index)
+  })
+  return tools.map((tool, index) => {
+    if (!tool || typeof tool !== 'object' || owners.get(tool.instanceId) === index) return tool
+    // Replaying an unchanged import should keep the identity assigned by its first write.
+    const previous = existing?.[index]
+    const id = previous?.instanceId
+    if (id && !owners.has(id) && isEqual({ ...tool, instanceId: id }, previous)) {
+      owners.set(id, index)
+      return previous
+    }
+    return { ...tool, instanceId: crypto.randomUUID() }
+  })
+}
+
 export function readWorkflowSubBlockFieldValueFromMap(
   subBlockFields: Y.Map<Y.Map<any>>,
   blockId: string,
@@ -124,9 +143,10 @@ export function setWorkflowSubBlockValues(
     if (!block) continue
     const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
     const existing = fields.get(subBlockId)
-    const textField =
-      isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text
-    if (typeof value === 'string' && textField) {
+    if (
+      typeof value === 'string' &&
+      (isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text)
+    ) {
       if (existing instanceof Y.Text) {
         if (existing.toString() === value) continue
         existing.delete(0, existing.length)
@@ -134,8 +154,16 @@ export function setWorkflowSubBlockValues(
       } else {
         fields.set(subBlockId, new Y.Text(value))
       }
-    } else if (!fields.has(subBlockId) || existing instanceof Y.Text || !isEqual(existing, value)) {
-      fields.set(subBlockId, value)
+    } else {
+      const toolInput =
+        Array.isArray(value) &&
+        getBlock(block.type)?.subBlocks.some(
+          ({ id, type }) => id === subBlockId && type === 'tool-input'
+        )
+      const next = toolInput ? assignToolInstanceIds(value, existing) : value
+      if (!fields.has(subBlockId) || existing instanceof Y.Text || !isEqual(existing, next)) {
+        fields.set(subBlockId, next)
+      }
     }
   }
 }
