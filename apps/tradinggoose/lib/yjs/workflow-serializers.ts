@@ -5,9 +5,9 @@ export const WORKFLOW_SUB_BLOCK_FIELDS = 'subBlockFields'
 
 // A field and its optional parameter dependencies always change together.
 export type ToolFields = Record<string, [value: any, parents?: [string, unknown][]]>
-export type ToolRows = Record<string, ToolFields>
+type ToolRows = Record<string, ToolFields>
 
-// [id] holds initial values. [id, generation, field] holds a later edit, or [] for a cleared field.
+// [] holds the list UUID, [id] holds initial values, and [id, generation, field] holds a later edit.
 export function readToolRows(entries: Y.Map<any>): ToolRows {
   const rows: ToolRows = Object.create(null)
   for (const [key, value] of entries) {
@@ -32,10 +32,11 @@ export function setToolRows(entries: Y.Map<any>, rows: ToolRows, previous: ToolR
   }
   for (const [id, fields] of Object.entries(rows)) {
     const key = JSON.stringify([id])
-    const generation = entries.get(key)?.generation ?? 0
+    let generation = entries.get(key)?.generation ?? 0
     const before = previous[id]
-    if (!before) {
+    if (!before || before.config[0].instanceId !== fields.config[0].instanceId) {
       // Concurrent additions share defaults. Explicit edits occupy their own map keys.
+      if (before) generation++
       entries.set(key, { generation, fields })
       continue
     }

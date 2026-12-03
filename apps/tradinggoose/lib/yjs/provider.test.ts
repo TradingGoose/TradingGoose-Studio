@@ -14,6 +14,7 @@ import {
   encodeYjsPersistError,
 } from '@/lib/yjs/lifecycle-protocol'
 import {
+  createBuiltinToolInstanceId,
   createWorkflowSnapshot,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldValue,
@@ -346,50 +347,78 @@ describe('bootstrapYjsProvider', () => {
     replacement.dispose()
   })
 
-  it('recovers an offline tool edit after a room is rebuilt from saved workflow settings', async () => {
-    const original = new Y.Doc()
-    const rebuilt = new Y.Doc()
-    const serper = { instanceId: 'builtin:serper', type: 'serper', toolId: 'serper_search' }
-    const write = (doc: Y.Doc, params: Record<string, string>) =>
-      setWorkflowSubBlockValues(doc, [
-        { blockId: 'agent', subBlockId: 'tools', value: [{ ...serper, params }] },
-      ])
-    setWorkflowState(
-      original,
-      createWorkflowSnapshot({
-        blocks: {
-          agent: {
-            id: 'agent',
-            type: 'agent',
-            name: 'Agent',
-            enabled: true,
-            position: { x: 0, y: 0 },
-            outputs: {},
-            subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+  it.each(['kept', 'replaced before rebuild', 're-added to empty rebuilt room'] as const)(
+    'replays offline parameters only onto their original tool (%s)',
+    async (toolState) => {
+      const original = new Y.Doc()
+      const offline = new Y.Doc()
+      const rebuilt = new Y.Doc()
+      const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
+      const write = (doc: Y.Doc, value: unknown[]) =>
+        setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
+      const add = (doc: Y.Doc) =>
+        write(doc, [
+          {
+            instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
+            type: 'serper',
+            toolId: 'serper_search',
+            params: {},
           },
-        },
-      })
-    )
-    write(original, {})
-    write(original, { query: 'saved' })
-    setWorkflowState(rebuilt, readWorkflowSnapshot(original))
-    write(rebuilt, { query: 'saved', type: 'news' })
+        ])
+      const edit = (doc: Y.Doc, params: Record<string, string>) =>
+        write(doc, [{ ...tools(doc)[0], params }])
+      setWorkflowState(
+        original,
+        createWorkflowSnapshot({
+          blocks: {
+            agent: {
+              id: 'agent',
+              type: 'agent',
+              name: 'Agent',
+              enabled: true,
+              position: { x: 0, y: 0 },
+              outputs: {},
+              subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+            },
+          },
+        })
+      )
+      add(original)
+      if (toolState === 'kept') {
+        write(original, [])
+        add(original)
+      }
+      edit(original, { query: 'saved' })
+      const base = Y.encodeStateAsUpdate(original)
+      Y.applyUpdate(offline, base)
+      const vector = Y.encodeStateVector(offline)
+      edit(offline, { query: 'offline', apiKey: 'removed-tool-test-key' })
 
-    const base = Y.encodeStateAsUpdate(original)
-    const vector = Y.encodeStateVector(original)
-    write(original, { query: 'offline' })
-    const update = Y.encodeStateAsUpdate(original, vector)
-    const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
-      base,
-      replay: [{ local: true, update }],
-    })
-    expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'tools')).toEqual([
-      { ...serper, params: { query: 'offline', type: 'news' } },
-    ])
-    recovered.dispose()
-    original.destroy()
-    rebuilt.destroy()
-  })
+      if (toolState !== 'kept') write(original, [])
+      if (toolState === 'replaced before rebuild') add(original)
+      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      if (toolState === 're-added to empty rebuilt room') add(rebuilt)
+      edit(rebuilt, { query: 'saved', type: 'news' })
+
+      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
+        base,
+        replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],
+      })
+      expect(tools(recovered.doc)).toEqual([
+        {
+          ...tools(rebuilt)[0],
+          params:
+            toolState === 'kept'
+              ? { query: 'offline', apiKey: 'removed-tool-test-key', type: 'news' }
+              : { query: 'saved', type: 'news' },
+        },
+      ])
+      recovered.dispose()
+      original.destroy()
+      offline.destroy()
+      rebuilt.destroy()
+    }
+  )
 
   it('backs off read-session token rotation until a successful resync', async () => {
     const result = await bootstrapSyncedProvider(undefined, undefined, 'lineage-1', 'read')

@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { isEqual } from 'lodash'
 import { Server, WrenchIcon, XIcon } from 'lucide-react'
 import { useLocale } from 'next-intl'
+import type { Doc } from 'yjs'
 import { Toggle } from '@/components/ui/toggle'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { createCustomToolRuntimeId } from '@/lib/custom-tools/schema'
@@ -15,6 +16,7 @@ import { getProviderIdsForBlocks, isBlockAvailable } from '@/lib/workflows/block
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { useSubBlockValue } from '@/lib/yjs/use-workflow-doc'
 import {
+  createBuiltinToolInstanceId,
   readWorkflowSubBlockFieldValue,
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
@@ -105,10 +107,10 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     [allToolBlocks, providerAvailability]
   )
 
-  const updateTools = (update: (tools: StoredTool[]) => StoredTool[]) =>
+  const updateTools = (update: (tools: StoredTool[], doc: Doc) => StoredTool[]) =>
     transactWorkflow((doc) => {
       const current = storedTools(readWorkflowSubBlockFieldValue(doc, blockId, subBlockId))
-      const next = update(current)
+      const next = update(current, doc)
       if (next.length === current.length && next.every((tool, index) => tool === current[index]))
         return
       setWorkflowSubBlockValues(doc, [{ blockId, subBlockId, value: next }])
@@ -221,9 +223,11 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
   }
 
   const addToolToStore = (newTool: ToolSelection, singleInstance = false) => {
-    updateTools((tools) => {
+    updateTools((tools, doc) => {
       if (singleInstance && tools.some((tool) => tool.type === newTool.type)) return tools
-      const instanceId = singleInstance ? `builtin:${newTool.type}` : crypto.randomUUID()
+      const instanceId = singleInstance
+        ? createBuiltinToolInstanceId(doc, blockId, subBlockId, newTool.type)
+        : crypto.randomUUID()
       return [...tools.map((tool) => ({ ...tool, isExpanded: false })), { ...newTool, instanceId }]
     })
   }

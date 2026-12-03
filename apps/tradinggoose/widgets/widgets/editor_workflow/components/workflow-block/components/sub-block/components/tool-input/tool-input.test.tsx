@@ -168,6 +168,9 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       expect(tools(doc)[0].params[param]).toBe(value)
       addTool('ArXiv')
     }
+    const serperId = tools(docs[0])[0].instanceId
+    expect(serperId).toEqual(expect.any(String))
+    expect(tools(peer)[0].instanceId).toBe(serperId)
     act(() => Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0])))
     const merged = tools(peer)
     expect(merged.filter((tool: { type: string }) => tool.type === 'serper')).toMatchObject([
@@ -180,6 +183,10 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     act(() =>
       setWorkflowSubBlockValues(peer, [{ blockId: 'agent', subBlockId: 'tools', value: [] }])
     )
+    addTool('Serper')
+    expect(tools(peer)[0].instanceId).not.toBe(serperId)
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-pressed] + button')!.click())
+    expect(tools(peer)).toEqual([])
     addTool('Serper', () =>
       setWorkflowSubBlockValues(peer, [
         { blockId: 'agent', subBlockId: 'tools', value: [imported] },

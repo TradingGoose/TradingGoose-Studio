@@ -120,7 +120,7 @@ function encodeToolFields(
   order: number,
   previous?: ToolFields
 ): ToolFields {
-  const { instanceId, isExpanded, usageControl, ...config } = tool
+  const { isExpanded, usageControl, ...config } = tool
   const fields: ToolFields = { order: [order], config: [config] }
   if (Object.hasOwn(tool, 'isExpanded')) fields.isExpanded = [isExpanded]
   if (Object.hasOwn(tool, 'usageControl')) fields.usageControl = [usageControl]
@@ -128,7 +128,7 @@ function encodeToolFields(
   if (!params || typeof params !== 'object' || Array.isArray(params)) return fields
 
   config.params = {}
-  const previousParams = previous && decodeToolFields(instanceId, previous).params
+  const previousParams = previous && decodeToolFields(tool.instanceId, previous).params
   const block = getBlock(tool.type)
   const parameterConfig =
     block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
@@ -151,7 +151,7 @@ function encodeToolFields(
 }
 
 function decodeToolFields(instanceId: string, fields: ToolFields) {
-  const tool = { ...fields.config[0], instanceId }
+  const tool = { instanceId, ...fields.config[0] }
   if (fields.isExpanded) tool.isExpanded = fields.isExpanded[0]
   if (fields.usageControl) tool.usageControl = fields.usageControl[0]
   const params = Object.create(null)
@@ -179,17 +179,40 @@ function readTools(entries: Y.Map<any>) {
     .map(([id, fields]) => decodeToolFields(id, fields))
 }
 
-function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
-  const existing = fields.get(fieldId)
-  const entries: Y.Map<any> = existing instanceof Y.Map ? existing : new Y.Map()
-  if (entries !== existing) fields.set(fieldId, entries)
+const TOOL_LIST_ID = '[]'
 
+function ensureToolEntries(fields: Y.Map<any>, fieldId: string): Y.Map<any> {
+  const existing = fields.get(fieldId)
+  if (existing instanceof Y.Map) return existing
+  const entries = new Y.Map<any>([[TOOL_LIST_ID, crypto.randomUUID()]])
+  fields.set(fieldId, entries)
+  return entries
+}
+
+export function createBuiltinToolInstanceId(
+  doc: Y.Doc,
+  blockId: string,
+  fieldId: string,
+  type: string
+): string {
+  const entries = ensureToolEntries(ensureWorkflowBlockFieldsMap(doc, blockId), fieldId)
+  const slot = `builtin:${type}`
+  const generation = entries.get(JSON.stringify([slot]))?.generation ?? 0
+  // Peers share the list ID. A rebuilt list gets a fresh ID even if it has no tombstones.
+  return `${slot}:${entries.get(TOOL_LIST_ID)}:${generation}`
+}
+
+function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
+  const entries = ensureToolEntries(fields, fieldId)
   const previous = readToolRows(entries)
   const rows = Object.fromEntries(
-    tools.map((tool, order) => [
-      tool.instanceId,
-      encodeToolFields(tool, order, previous[tool.instanceId]),
-    ])
+    tools.map((tool, order) => {
+      const slot = `builtin:${tool.type}`
+      const id = tool.instanceId.startsWith(`${slot}:`) ? slot : tool.instanceId
+      const before = previous[id]
+      const sameInstance = before?.config[0].instanceId === tool.instanceId
+      return [id, encodeToolFields(tool, order, sameInstance ? before : undefined)]
+    })
   )
   setToolRows(entries, rows, previous)
 }

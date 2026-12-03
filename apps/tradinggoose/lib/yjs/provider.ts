@@ -22,7 +22,7 @@ import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
   readToolRows,
   setToolRows,
-  type ToolRows,
+  type ToolFields,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
 
@@ -143,10 +143,25 @@ function mergeYMapValue(
   if (base instanceof Y.Map && local instanceof Y.Map && remote instanceof Y.Map) {
     const blockFields = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
     if (blockFields && remote.parent?.parent === blockFields) {
-      // Rebuilt documents fold saved tool edits into new seeds. Compare their logical fields.
+      const baseRows = readToolRows(base)
+      const localRows = readToolRows(local)
+      if (isEqual(baseRows, localRows)) return remote
       const previous = readToolRows(remote)
-      const merged = mergeYMapValue(readToolRows(base), readToolRows(local), previous) as ToolRows
-      if (merged !== previous) setToolRows(remote, merged, previous)
+      const merged = new Map(Object.entries(previous))
+      for (const slot of new Set([...Object.keys(baseRows), ...Object.keys(localRows)])) {
+        const before = baseRows[slot]
+        const edited = localRows[slot]
+        const saved = previous[slot]
+        // Different instances in the same singleton slot must never share parameters.
+        if (saved && edited && saved.config[0].instanceId !== edited.config[0].instanceId) {
+          if (isEqual(saved, before)) merged.set(slot, edited)
+          continue
+        }
+        const fields = mergeYMapValue(before, edited, saved) as ToolFields | undefined
+        if (fields) merged.set(slot, fields)
+        else merged.delete(slot)
+      }
+      setToolRows(remote, Object.fromEntries(merged), previous)
       return remote
     }
     for (const key of new Set([...base.keys(), ...local.keys()])) {
