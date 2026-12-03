@@ -7,7 +7,9 @@ const { warn } = vi.hoisted(() => ({ warn: vi.fn() }))
 vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ warn, debug: vi.fn(), info: vi.fn(), error: vi.fn() }),
 }))
-vi.mock('@/lib/environment/utils', () => ({ getEffectiveDecryptedEnv: async () => ({}) }))
+vi.mock('@/lib/environment/utils', () => ({
+  getEffectiveDecryptedEnv: async () => ({ MCP_HOST: 'example.com' }),
+}))
 vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
   readSavedEntityListFieldsForExecution: vi.fn(),
 }))
@@ -25,7 +27,7 @@ it('discovers configured servers while an enabled server is being edited', async
     server('missing', null),
     server('disabled', 'unfinished', false),
     server('malformed', 'not-a-url'),
-    server('ready', 'https://example.com/mcp'),
+    server('ready', 'https://{{MCP_HOST}}/mcp'),
   ])
   const tool = {
     name: 'lookup',
@@ -38,8 +40,8 @@ it('discovers configured servers while an enabled server is being edited', async
   await expect(mcpService.discoverTools('user', 'workspace', false)).resolves.toEqual([tool])
   expect(McpClient).toHaveBeenCalledTimes(1)
   expect(McpClient).toHaveBeenCalledWith(
-    expect.objectContaining({ id: 'ready' }),
-    expect.anything()
+    expect.objectContaining({ id: 'ready', url: 'https://example.com/mcp' }),
+    expect.objectContaining({ allowedOrigins: ['https://example.com'] })
   )
   expect(warn).toHaveBeenCalledTimes(1)
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('malformed'), expect.any(Error))

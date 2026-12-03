@@ -328,6 +328,14 @@ const length = input.int(14, 'Length', 1, 50, 1)
     ).toMatchObject({ url: '', enabled: false })
   })
 
+  it.each([
+    '{{MCP_ENDPOINT}}',
+    '{{MCP_ENDPOINT}}/tools',
+    'https://{{Mcp-Host}}:8443/{{API_KEY}}?key={{QueryKey}}',
+  ])('preserves the MCP URL template %s when saving', (url) => {
+    expect(normalizeEntityFields('mcp_server', { transport: 'http', url })).toMatchObject({ url })
+  })
+
   it('rejects MCP server edit documents without a URL before persisting state', async () => {
     await expect(
       executeUpdateEntityDocumentMutation(

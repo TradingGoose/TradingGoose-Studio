@@ -48,9 +48,11 @@ it('requires a valid URL to enable a server and allows disabling an invalid acti
     expect(url).toHaveAttribute('aria-invalid', 'true')
     expect(container.querySelector('#server-url-error')).toHaveTextContent('Invalid URL format')
 
-    await enterUrl('https://mcp.example.com')
-    expect(enabled).not.toBeDisabled()
-    expect(url).not.toHaveAttribute('aria-invalid')
+    for (const value of ['https://mcp.example.com', 'https://{{MCP_HOST}}/mcp', '{{MCP_URL}}']) {
+      await enterUrl(value)
+      expect(enabled).not.toBeDisabled()
+      expect(url).not.toHaveAttribute('aria-invalid')
+    }
     await act(async () => enabled.click())
     expect(enabled).toHaveAttribute('aria-checked', 'true')
 

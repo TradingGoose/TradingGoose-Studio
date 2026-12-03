@@ -5,9 +5,7 @@
  * MCP server URLs against common attack patterns and dangerous destinations.
  */
 
-import { createLogger } from '@/lib/logs/console/logger'
-
-const logger = createLogger('McpUrlValidator')
+export const MCP_ENV_REFERENCE = /\{\{([^{}]+)\}\}/g
 
 // Blocked IPv4 ranges
 const PRIVATE_IP_RANGES = [
@@ -67,12 +65,28 @@ export interface UrlValidationResult {
   normalizedUrl?: string
 }
 
+export function validateMcpServerUrlTemplate(value: string): UrlValidationResult {
+  const template = value.trim()
+  // Check literal URL components without serializing or lowercasing variable names.
+  const sample = template.replace(MCP_ENV_REFERENCE, (token, key: string, offset: number) => {
+    if (!key.trim()) return token
+    if (offset === 0) return 'https://example.com'
+    return template[offset - 1] === ':' ? '8080' : 'example'
+  })
+  const result = validateMcpServerUrl(sample)
+  return result.isValid && sample !== template ? { isValid: true, normalizedUrl: template } : result
+}
+
 export function validateMcpServerUrl(urlString: string): UrlValidationResult {
   if (!urlString || typeof urlString !== 'string') {
     return {
       isValid: false,
       error: 'URL is required and must be a string',
     }
+  }
+
+  if (urlString.includes('{{') || urlString.includes('}}')) {
+    return { isValid: false, error: 'Invalid URL format' }
   }
 
   let url: URL
@@ -112,9 +126,10 @@ export function validateMcpServerUrl(urlString: string): UrlValidationResult {
     }
   }
 
-  if (isIPv6(hostname)) {
+  if (hostname.startsWith('[')) {
+    const address = hostname.slice(1, -1)
     for (const range of PRIVATE_IPV6_RANGES) {
-      if (range.test(hostname)) {
+      if (range.test(address)) {
         return {
           isValid: false,
           error: `Private IPv6 addresses are not allowed: ${hostname}`,
@@ -154,8 +169,6 @@ export function validateMcpServerUrl(urlString: string): UrlValidationResult {
     }
   }
 
-  logger.debug(`Validated MCP server URL: ${hostname}`)
-
   return {
     isValid: true,
     normalizedUrl: url.toString(),
@@ -166,13 +179,4 @@ function isIPv4(hostname: string): boolean {
   const ipv4Regex =
     /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/
   return ipv4Regex.test(hostname)
-}
-
-function isIPv6(hostname: string): boolean {
-  const cleanHostname = hostname.replace(/^\[|\]$/g, '')
-
-  const ipv6Regex =
-    /^(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^::$|^::1$|^(?:[0-9a-fA-F]{1,4}:)*::[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*$/
-
-  return ipv6Regex.test(cleanHostname)
 }

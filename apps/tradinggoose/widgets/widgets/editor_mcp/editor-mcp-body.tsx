@@ -12,7 +12,7 @@ import {
 import { useMessages } from 'next-intl'
 import type * as Y from 'yjs'
 import { LoadingAgent } from '@/components/ui/loading-agent'
-import { validateMcpServerUrl } from '@/lib/mcp/url-validator'
+import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import { sanitizeRecord } from '@/lib/utils'
 import { getFieldsMap } from '@/lib/yjs/entity-session'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
@@ -285,7 +285,7 @@ export function EditorMcpWidgetBody({
       return
     }
 
-    const urlValidation = validateMcpServerUrl(formDataState.url)
+    const urlValidation = validateMcpServerUrlTemplate(formDataState.url)
     if ((formDataState.enabled || formDataState.url.trim()) && !urlValidation.isValid) {
       setSaveError(urlValidation.error ?? copy.failedToSaveMcpServer)
       return

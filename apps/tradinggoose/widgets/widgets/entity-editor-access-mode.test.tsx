@@ -317,6 +317,8 @@ describe('saved-entity editor access mode', () => {
       for (const [url, enabled, message] of [
         ['', true, 'URL is required and must be a string'],
         ['not-a-url', false, 'Invalid URL format'],
+        ['ftp://{{MCP_HOST}}/mcp', true, 'Only HTTP and HTTPS protocols are allowed'],
+        ['https://{{MCP_HOST}}:25', true, 'Port 25 is not allowed'],
       ] as const) {
         await act(async () =>
           mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
@@ -330,16 +332,21 @@ describe('saved-entity editor access mode', () => {
         expect(container.querySelector('[role="alert"]')).toHaveTextContent(message)
       }
 
-      await act(async () =>
-        mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
-          ...current,
-          url: '',
-          enabled: false,
-        }))
-      )
-      await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
-      expect(save).toHaveBeenCalledOnce()
-      expect(container.querySelector('[role="alert"]')).toBeNull()
+      for (const [url, enabled] of [
+        ['', false],
+        ['{{MCP_URL}}', true],
+      ] as const) {
+        await act(async () =>
+          mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+            ...current,
+            url,
+            enabled,
+          }))
+        )
+        await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
+        expect(container.querySelector('[role="alert"]')).toBeNull()
+      }
+      expect(save).toHaveBeenCalledTimes(2)
     } finally {
       await act(async () => root.unmount())
       doc.destroy()

@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { validateMcpServerUrl } from '@/lib/mcp/url-validator'
+import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import { cn } from '@/lib/utils'
 import type { McpServerTestResult } from '@/hooks/use-mcp-server-test'
 import type { McpServerFormData } from '@/widgets/widgets/_shared/mcp/utils'
@@ -174,7 +174,7 @@ export function McpServerForm({
   )
 
   const headerEntries = Object.entries(formData.headers || {})
-  const urlValidation = validateMcpServerUrl(formData.url)
+  const urlValidation = validateMcpServerUrlTemplate(formData.url)
   const urlError =
     (formData.enabled || formData.url.trim()) && !urlValidation.isValid
       ? urlValidation.error

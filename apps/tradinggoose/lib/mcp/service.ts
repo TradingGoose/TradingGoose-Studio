@@ -11,7 +11,7 @@ import type {
   McpToolResult,
   McpTransport,
 } from '@/lib/mcp/types'
-import { generateRequestId } from '@/lib/utils'
+import { MCP_ENV_REFERENCE, validateMcpServerUrl } from '@/lib/mcp/url-validator'
 import { savedEntityRowToContent } from '@/lib/yjs/entity-state'
 import {
   readSavedEntityFieldsForExecution,
@@ -44,71 +44,38 @@ export class McpServerConfigError extends Error {
   }
 }
 
+export async function resolveMcpServerConfig(
+  config: McpServerConfig,
+  userId: string,
+  workspaceId: string
+) {
+  const url = config.url ?? ''
+  const headers = Object.entries(config.headers ?? {})
+  const needsEnv = url.includes('{{') || headers.some(([, value]) => value.includes('{{'))
+  const envVars: Record<string, string> = needsEnv
+    ? await getEffectiveDecryptedEnv(userId, workspaceId)
+    : {}
+  const resolve = (value: string) =>
+    value.replace(MCP_ENV_REFERENCE, (_, key: string) => {
+      const name = key.trim()
+      if (!Object.hasOwn(envVars, name)) {
+        throw new McpServerConfigError(`Missing required environment variable: ${name}`)
+      }
+      return envVars[name]
+    })
+
+  const validation = validateMcpServerUrl(resolve(url))
+  if (!validation.normalizedUrl) {
+    throw new McpServerConfigError(`Invalid MCP server URL: ${validation.error}`)
+  }
+  return {
+    ...config,
+    url: validation.normalizedUrl,
+    headers: Object.fromEntries(headers.map(([name, value]) => [name, resolve(value)])),
+  }
+}
+
 class McpService {
-  /**
-   * Resolve environment variables in strings
-   */
-  private resolveEnvVars(value: string, envVars: Record<string, string>): string {
-    const envMatches = value.match(/\{\{([^}]+)\}\}/g)
-    if (!envMatches) return value
-
-    let resolvedValue = value
-    const missingVars: string[] = []
-
-    for (const match of envMatches) {
-      const envKey = match.slice(2, -2).trim()
-      const envValue = envVars[envKey]
-
-      if (envValue === undefined) {
-        missingVars.push(envKey)
-        continue
-      }
-
-      resolvedValue = resolvedValue.replace(match, envValue)
-    }
-
-    if (missingVars.length > 0) {
-      throw new Error(
-        `Missing required environment variable${missingVars.length > 1 ? 's' : ''}: ${missingVars.join(', ')}. ` +
-          `Please set ${missingVars.length > 1 ? 'these variables' : 'this variable'} in your workspace or personal environment settings.`
-      )
-    }
-
-    return resolvedValue
-  }
-
-  /**
-   * Resolve environment variables in server config
-   */
-  private async resolveConfigEnvVars(
-    config: McpServerConfig,
-    userId: string,
-    workspaceId?: string
-  ): Promise<McpServerConfig> {
-    try {
-      const envVars = await getEffectiveDecryptedEnv(userId, workspaceId)
-
-      const resolvedConfig = { ...config }
-
-      if (resolvedConfig.url) {
-        resolvedConfig.url = this.resolveEnvVars(resolvedConfig.url, envVars)
-      }
-
-      if (resolvedConfig.headers) {
-        const resolvedHeaders: Record<string, string> = {}
-        for (const [key, value] of Object.entries(resolvedConfig.headers)) {
-          resolvedHeaders[key] = this.resolveEnvVars(value, envVars)
-        }
-        resolvedConfig.headers = resolvedHeaders
-      }
-
-      return resolvedConfig
-    } catch (error) {
-      logger.error('Failed to resolve environment variables for MCP server config:', error)
-      return config
-    }
-  }
-
   private toServerConfig(
     serverId: string,
     name: string,
@@ -185,8 +152,8 @@ class McpService {
   private async getServerConfig(
     serverId: string,
     workspaceId: string,
-    isDeployedContext = true
-  ): Promise<McpServerConfig | null> {
+    isDeployedContext: boolean
+  ): Promise<McpServerConfig> {
     try {
       const [rawFields, members] = await Promise.all([
         readSavedEntityFieldsForExecution('mcp_server', serverId, workspaceId, isDeployedContext),
@@ -194,18 +161,13 @@ class McpService {
       ])
       const fields = normalizeEntityFields('mcp_server', rawFields)
       const name = members.find((member) => member.id === serverId)?.name
-      if (name === undefined) return null
-      return fields.enabled === false ? null : this.toServerConfig(serverId, name, fields)
-    } catch (error) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { status?: number }).status === 404
-      ) {
-        return null
+      if (name !== undefined && fields.enabled !== false) {
+        return this.toServerConfig(serverId, name, fields)
       }
-      throw error
+    } catch (error) {
+      if ((error as { status?: number } | null)?.status !== 404) throw error
     }
+    throw new McpServerNotFoundError(serverId)
   }
 
   private async getWorkspaceServers(
@@ -232,25 +194,27 @@ class McpService {
     })
   }
 
-  /**
-   * Create and connect to an MCP client with security policy
-   */
-  private async createClient(config: McpServerConfig): Promise<McpClient> {
-    const securityPolicy = {
+  private async withClient<T>(
+    config: McpServerConfig,
+    userId: string,
+    workspaceId: string,
+    run: (client: McpClient) => Promise<T>
+  ): Promise<T> {
+    const resolved = await resolveMcpServerConfig(config, userId, workspaceId)
+    const client = new McpClient(resolved, {
       requireConsent: true,
-      auditLevel: 'basic' as const,
+      auditLevel: 'basic',
       maxToolExecutionsPerHour: 1000,
-      allowedOrigins: config.url ? [new URL(config.url).origin] : undefined,
+      allowedOrigins: [new URL(resolved.url).origin],
+    })
+    try {
+      await client.connect()
+      return await run(client)
+    } finally {
+      await client.disconnect()
     }
-
-    const client = new McpClient(config, securityPolicy)
-    await client.connect()
-    return client
   }
 
-  /**
-   * Execute a tool on a specific server
-   */
   async executeTool(
     userId: string,
     serverId: string,
@@ -258,130 +222,36 @@ class McpService {
     workspaceId: string,
     isDeployedContext = true
   ): Promise<McpToolResult> {
-    const requestId = generateRequestId()
-
-    try {
-      logger.info(
-        `[${requestId}] Executing MCP tool ${toolCall.name} on server ${serverId} for user ${userId}`
-      )
-
-      const config = await this.getServerConfig(serverId, workspaceId, isDeployedContext)
-      if (!config) {
-        throw new McpServerNotFoundError(serverId)
-      }
-
-      const resolvedConfig = await this.resolveConfigEnvVars(config, userId, workspaceId)
-
-      const client = await this.createClient(resolvedConfig)
-
-      try {
-        const result = await client.callTool(toolCall)
-        logger.info(`[${requestId}] Successfully executed tool ${toolCall.name}`)
-        return result
-      } finally {
-        await client.disconnect()
-      }
-    } catch (error) {
-      logger.error(
-        `[${requestId}] Failed to execute tool ${toolCall.name} on server ${serverId}:`,
-        error
-      )
-      throw error
-    }
+    const config = await this.getServerConfig(serverId, workspaceId, isDeployedContext)
+    return this.withClient(config, userId, workspaceId, (client) => client.callTool(toolCall))
   }
 
-  /**
-   * Discover tools from all workspace servers
-   */
   async discoverTools(
     userId: string,
     workspaceId: string,
     isDeployedContext = true
   ): Promise<McpTool[]> {
-    const requestId = generateRequestId()
-
-    try {
-      logger.info(`[${requestId}] Discovering MCP tools for workspace ${workspaceId}`)
-
-      const servers = await this.getWorkspaceServers(workspaceId, isDeployedContext)
-
-      if (servers.length === 0) {
-        logger.info(`[${requestId}] No servers found for workspace ${workspaceId}`)
-        return []
-      }
-
-      const allTools: McpTool[] = []
-      const results = await Promise.allSettled(
-        servers.map(async (config) => {
-          const resolvedConfig = await this.resolveConfigEnvVars(config, userId, workspaceId)
-          const client = await this.createClient(resolvedConfig)
-          try {
-            const tools = await client.listTools()
-            logger.debug(
-              `[${requestId}] Discovered ${tools.length} tools from server ${config.name}`
-            )
-            return tools
-          } finally {
-            await client.disconnect()
-          }
-        })
+    const servers = await this.getWorkspaceServers(workspaceId, isDeployedContext)
+    const results = await Promise.allSettled(
+      servers.map((config) =>
+        this.withClient(config, userId, workspaceId, (client) => client.listTools())
       )
-
-      results.forEach((result, index) => {
-        if (result.status === 'fulfilled') {
-          allTools.push(...result.value)
-        } else {
-          logger.warn(
-            `[${requestId}] Failed to discover tools from server ${servers[index].name}:`,
-            result.reason
-          )
-        }
-      })
-
-      logger.info(
-        `[${requestId}] Discovered ${allTools.length} tools from ${servers.length} servers`
-      )
-      return allTools
-    } catch (error) {
-      logger.error(`[${requestId}] Failed to discover MCP tools for user ${userId}:`, error)
-      throw error
-    }
+    )
+    return results.flatMap((result, index) => {
+      if (result.status === 'fulfilled') return result.value
+      logger.warn(`Failed to discover tools from server ${servers[index].name}:`, result.reason)
+      return []
+    })
   }
 
-  /**
-   * Discover tools from a specific server
-   */
   async discoverServerTools(
     userId: string,
     serverId: string,
     workspaceId: string,
     isDeployedContext = true
   ): Promise<McpTool[]> {
-    const requestId = generateRequestId()
-
-    try {
-      logger.info(`[${requestId}] Discovering tools from server ${serverId} for user ${userId}`)
-
-      const config = await this.getServerConfig(serverId, workspaceId, isDeployedContext)
-      if (!config) {
-        throw new McpServerNotFoundError(serverId)
-      }
-
-      const resolvedConfig = await this.resolveConfigEnvVars(config, userId, workspaceId)
-
-      const client = await this.createClient(resolvedConfig)
-
-      try {
-        const tools = await client.listTools()
-        logger.info(`[${requestId}] Discovered ${tools.length} tools from server ${config.name}`)
-        return tools
-      } finally {
-        await client.disconnect()
-      }
-    } catch (error) {
-      logger.error(`[${requestId}] Failed to discover tools from server ${serverId}:`, error)
-      throw error
-    }
+    const config = await this.getServerConfig(serverId, workspaceId, isDeployedContext)
+    return this.withClient(config, userId, workspaceId, (client) => client.listTools())
   }
 }
 
