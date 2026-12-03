@@ -313,7 +313,7 @@ export function buildReviewTargetDescriptorFromEnvelope(
 // Version the workflow wire format so incompatible tool updates cannot enter a live room.
 function wireSessionPrefix(envelope: YjsTransportEnvelope): string {
   return envelope.targetKind === 'entity' && envelope.entityKind === 'workflow'
-    ? 'workflow-v3:'
+    ? 'workflow-v4:'
     : ''
 }
 

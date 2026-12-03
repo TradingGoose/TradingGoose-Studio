@@ -426,37 +426,56 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it.each(['empty', 'configured'] as const)(
-    'recovers independently configured additions of the same tool (%s slot)',
-    async (slot) => {
+  it.each([
+    { slot: 'empty', savedId: 1, offlineId: 2, liveType: 'images', liveNum: '50' },
+    { slot: 'configured', savedId: 2, offlineId: 1, liveType: 'news', liveNum: '20' },
+  ])(
+    'merges configured additions in live and rebuilt rooms ($slot slot)',
+    async ({ slot, savedId, offlineId, liveType, liveNum }) => {
       const original = createSerperWorkflow()
       if (slot === 'empty') write(original, [])
       else edit(original, { query: 'offline', type: 'news' })
       const base = Y.encodeStateAsUpdate(original)
       const offline = new Y.Doc()
       Y.applyUpdate(offline, base)
+      original.clientID = savedId
+      offline.clientID = offlineId
       const vector = Y.encodeStateVector(offline)
       const replace = (doc: Y.Doc, params: Record<string, string>) =>
         doc.transact(() => {
           write(doc, [])
           add(doc, params)
         })
-      replace(offline, { query: 'offline', type: 'search' })
-      replace(original, { apiKey: 'saved-test-key', type: 'news' })
+      replace(offline, { query: 'offline', type: 'images', gl: 'GB', hl: 'en', num: '50' })
+      replace(original, { apiKey: 'saved-test-key', type: 'news', gl: 'US', num: '20' })
       expect(tools(offline)[0].instanceId).toBe(tools(original)[0].instanceId)
+      expect(tools(original)[0].params).not.toHaveProperty('hl')
 
       const rebuilt = new Y.Doc()
       setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      edit(rebuilt, { ...tools(rebuilt)[0].params, num: '10' })
       const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
         base,
         replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],
       })
-      expect(tools(recovered.doc)).toEqual([
-        {
-          ...tools(original)[0],
-          params: { query: 'offline', apiKey: 'saved-test-key', type: 'news' },
+      const merged = {
+        ...tools(original)[0],
+        params: {
+          query: 'offline',
+          apiKey: 'saved-test-key',
+          type: 'news',
+          gl: 'GB',
+          hl: 'en',
+          num: '10',
         },
+      }
+      expect(tools(recovered.doc)).toEqual([merged])
+      Y.applyUpdate(original, Y.encodeStateAsUpdate(offline))
+      Y.applyUpdate(offline, Y.encodeStateAsUpdate(original))
+      expect(tools(original)).toEqual([
+        { ...merged, params: { ...merged.params, type: liveType, num: liveNum } },
       ])
+      expect(tools(offline)).toEqual(tools(original))
       recovered.dispose()
       original.destroy()
       offline.destroy()

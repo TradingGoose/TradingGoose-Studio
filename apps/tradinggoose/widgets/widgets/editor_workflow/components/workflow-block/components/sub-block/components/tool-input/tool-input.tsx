@@ -38,20 +38,16 @@ import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
 import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import {
+  getInitialToolParams,
   getRenderableToolParameters,
   getToolParameterParents,
   isPasswordParameter,
+  TOOL_SELECTION_DEFAULTS,
   type ToolParameterConfig,
 } from '@/tools/params'
-import {
-  Dropdown,
-  getDropdownDefaultValue,
-} from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/dropdown'
+import { Dropdown } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/dropdown'
 import { ToolCredentialSelector } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tool-credential-selector'
-import {
-  ToolSubBlockRenderer,
-  toToolParamValue,
-} from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
+import { ToolSubBlockRenderer } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
 const logger = createLogger('ToolInput')
@@ -228,7 +224,10 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       const instanceId = singleInstance
         ? createBuiltinToolInstanceId(doc, blockId, subBlockId, newTool.type)
         : crypto.randomUUID()
-      return [...tools.map((tool) => ({ ...tool, isExpanded: false })), { ...newTool, instanceId }]
+      return [
+        ...tools.map((tool) => ({ ...tool, isExpanded: false })),
+        { ...TOOL_SELECTION_DEFAULTS, ...newTool, instanceId },
+      ]
     })
   }
 
@@ -243,30 +242,13 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     })
     if (!toolParams) return
 
-    const initialParams: Record<string, any> = {}
-
-    for (const { id, uiComponent } of toolParams.userInputParameters) {
-      if (!uiComponent) continue
-      const { type, value, options, autoSelectFirstOption, condition, dependsOn, fetchOptions } =
-        uiComponent
-      const configured = typeof value === 'function' ? value() : value
-      if (configured !== undefined) initialParams[id] = configured
-      else if (type === 'dropdown' && !condition && !dependsOn?.length && !fetchOptions) {
-        // Save static defaults with the new tool so mounting a field never competes with a user edit.
-        const option = getDropdownDefaultValue(options, autoSelectFirstOption)
-        if (option !== undefined) initialParams[id] = toToolParamValue(type, option)
-      }
-    }
-
     addToolToStore(
       {
         type: toolBlock.type,
         title: getLocalizedBlockName(locale, toolBlock),
         toolId,
-        params: initialParams,
-        isExpanded: true,
+        params: getInitialToolParams(toolParams.userInputParameters),
         operation: defaultOperation,
-        usageControl: 'auto',
       },
       toolBlock.tools.access.length === 1
     )
@@ -290,8 +272,6 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
           type: 'custom-tool',
           toolId: createCustomToolRuntimeId(customTool.id),
           params: {},
-          isExpanded: true,
-          usageControl: 'auto',
         })
       }
       return
@@ -309,8 +289,6 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
             serverId: mcpTool.serverId,
             toolName: mcpTool.name,
           },
-          isExpanded: true,
-          usageControl: 'auto',
           schema: mcpTool.inputSchema,
         })
       }

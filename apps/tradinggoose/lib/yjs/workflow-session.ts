@@ -12,7 +12,7 @@
  */
 
 import type { Edge } from '@xyflow/react'
-import { isEqual } from 'lodash'
+import { isEqual, pickBy } from 'lodash'
 import { v5 as uuidv5 } from 'uuid'
 import * as Y from 'yjs'
 import { resolveStoredDateValue } from '@/lib/time-format'
@@ -34,7 +34,12 @@ import type {
   WorkflowDirection,
 } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
-import { getToolParameterParents, getToolParametersConfig } from '@/tools/params'
+import {
+  getInitialToolParams,
+  getToolParameterParents,
+  getToolParametersConfig,
+  TOOL_SELECTION_DEFAULTS,
+} from '@/tools/params'
 
 // ---------------------------------------------------------------------------
 // Yjs map key constants (avoids stringly-typed keys across the codebase)
@@ -207,19 +212,41 @@ export function createBuiltinToolInstanceId(
   return `${slot}:${entries.get(TOOL_LIST_ID)}:${generation}`
 }
 
+function getToolDefaultFields(fields: ToolFields): ToolFields {
+  const { type, toolId, operation } = fields.config[0]
+  const block = getBlock(type)
+  const config = block?.tools?.access.includes(toolId)
+    ? getToolParametersConfig(toolId, block, { operation })
+    : null
+  const params = getInitialToolParams(config?.userInputParameters ?? [])
+  const defaults: Record<string, unknown> = { ...TOOL_SELECTION_DEFAULTS }
+  for (const [id, value] of Object.entries(params)) defaults[`param:${id}`] = value
+  // A matching value under different parent settings is still a configured selection.
+  return pickBy(
+    fields,
+    ([value, parents], key) =>
+      Object.hasOwn(defaults, key) &&
+      isEqual(value, defaults[key]) &&
+      (!parents || parents.every(([id, expected]) => isEqual(params[id] ?? null, expected)))
+  )
+}
+
 function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
   const entries = ensureToolEntries(fields, fieldId)
   const previous = readToolRows(entries)
+  const defaults: Record<string, ToolFields> = Object.create(null)
   const rows = Object.fromEntries(
     tools.map((tool, order) => {
       const slot = `builtin:${tool.type}`
       const id = tool.instanceId.startsWith(`${slot}:`) ? slot : tool.instanceId
       const before = previous[id]
       const sameInstance = before?.config[0].instanceId === tool.instanceId
-      return [id, encodeToolFields(tool, order, sameInstance ? before : undefined)]
+      const encoded = encodeToolFields(tool, order, sameInstance ? before : undefined)
+      if (!sameInstance) defaults[id] = getToolDefaultFields(encoded)
+      return [id, encoded]
     })
   )
-  setToolRows(entries, rows, previous)
+  setToolRows(entries, rows, previous, defaults)
 }
 
 function readFieldValue(field: any) {

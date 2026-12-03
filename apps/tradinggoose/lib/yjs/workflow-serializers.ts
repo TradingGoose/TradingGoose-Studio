@@ -10,6 +10,7 @@ type ToolKey =
   | []
   | [id: string, generation: number]
   | [id: string, generation: number, field: string | null]
+  | [id: string, generation: number, field: string, source: 'default']
 
 // Removing generation n writes [id, n + 1]. Concurrent removals can only advance the generation.
 export function readToolGenerations(entries: Y.Map<any>): Map<string, number> {
@@ -23,26 +24,35 @@ export function readToolGenerations(entries: Y.Map<any>): Map<string, number> {
   return generations
 }
 
-// [] holds the list UUID. Each generation has initial fields at [id, n, null] and edits at [id, n, field].
-export function readToolRows(entries: Y.Map<any>): ToolRows {
+// The seed holds config and order. Explicit fields, including clears, take priority over defaults.
+export function readToolRows(entries: Y.Map<any>, defaults?: ToolRows): ToolRows {
   const generations = readToolGenerations(entries)
   const rows: ToolRows = Object.create(null)
   for (const [key, value] of entries) {
     const parts = JSON.parse(key) as ToolKey
-    if (parts.length !== 3) continue
-    const [id, generation, field] = parts
+    if (parts.length !== 3 && parts.length !== 4) continue
+    const [id, generation, field, source] = parts
     if (generation !== (generations.get(id) ?? 0)) continue
     const seed = field === null ? value : entries.get(JSON.stringify([id, generation, null]))
     if (!seed) continue
     const fields = (rows[id] ??= { ...seed })
     if (field === null) continue
+    if (source === 'default') {
+      if (entries.has(JSON.stringify([id, generation, field]))) continue
+      if (defaults) (defaults[id] ??= {})[field] = value
+    }
     if (value.length) fields[field] = value
     else delete fields[field]
   }
   return rows
 }
 
-export function setToolRows(entries: Y.Map<any>, rows: ToolRows, previous: ToolRows): void {
+export function setToolRows(
+  entries: Y.Map<any>,
+  rows: ToolRows,
+  previous: ToolRows,
+  defaults?: ToolRows
+): void {
   const generations = readToolGenerations(entries)
   for (const [id, before] of Object.entries(previous)) {
     if (Object.hasOwn(rows, id) && rows[id].config[0].instanceId === before.config[0].instanceId) {
@@ -58,15 +68,16 @@ export function setToolRows(entries: Y.Map<any>, rows: ToolRows, previous: ToolR
   }
   for (const [id, fields] of Object.entries(rows)) {
     const generation = generations.get(id) ?? 0
-    const before = previous[id]
+    let before = previous[id]
     if (!before || before.config[0].instanceId !== fields.config[0].instanceId) {
-      // Concurrent additions share defaults. Explicit edits occupy their own map keys.
-      entries.set(JSON.stringify([id, generation, null]), fields)
-      continue
+      before = { order: fields.order, config: fields.config }
+      entries.set(JSON.stringify([id, generation, null]), before)
     }
     for (const field of new Set([...Object.keys(before), ...Object.keys(fields)])) {
       if (!isEqual(before[field], fields[field])) {
-        entries.set(JSON.stringify([id, generation, field]), fields[field] ?? [])
+        const key = [id, generation, field]
+        if (fields[field] && isEqual(defaults?.[id]?.[field], fields[field])) key.push('default')
+        entries.set(JSON.stringify(key), fields[field] ?? [])
       }
     }
   }

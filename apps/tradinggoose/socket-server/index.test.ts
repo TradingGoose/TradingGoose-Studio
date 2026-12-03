@@ -711,7 +711,7 @@ describe('Socket Server Index Integration', () => {
 
       const response = await sendHttpRequestWithOptions(
         PORT,
-        '/internal/yjs/sessions/workflow-state-update/snapshot?targetKind=entity&sessionId=workflow-v3:workflow-state-update&entityKind=workflow&entityId=workflow-state-update',
+        '/internal/yjs/sessions/workflow-state-update/snapshot?targetKind=entity&sessionId=workflow-v4:workflow-state-update&entityKind=workflow&entityId=workflow-state-update',
         {
           method: 'GET',
           headers: {
@@ -753,7 +753,7 @@ describe('Socket Server Index Integration', () => {
     it('should bootstrap a saved workflow snapshot into a live Yjs document', async () => {
       const response = await sendHttpRequestWithOptions(
         PORT,
-        '/internal/yjs/sessions/missing-workflow/snapshot?targetKind=entity&sessionId=workflow-v3:missing-workflow&entityKind=workflow&entityId=missing-workflow',
+        '/internal/yjs/sessions/missing-workflow/snapshot?targetKind=entity&sessionId=workflow-v4:missing-workflow&entityKind=workflow&entityId=missing-workflow',
         {
           method: 'GET',
           headers: {

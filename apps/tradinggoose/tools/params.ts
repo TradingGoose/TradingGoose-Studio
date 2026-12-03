@@ -1,6 +1,7 @@
 import { LISTING_IDENTITY_JSON_SCHEMA, LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
 import { createLogger } from '@/lib/logs/console/logger'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
+import { getDropdownDefaultValue } from '@/lib/workflows/subblock-values'
 import type {
   BlockConfig,
   SubBlockCondition as ComponentCondition,
@@ -107,6 +108,49 @@ export function getToolParameterParents(
   params: Record<string, unknown>
 ): [string, unknown][] {
   return field?.uiComponent?.dependsOn?.map((id) => [id, params[id] ?? null]) ?? []
+}
+
+export const TOOL_SELECTION_DEFAULTS = { isExpanded: true, usageControl: 'auto' } as const
+
+const JSON_VALUE_TYPES = new Set(['checkbox-list', 'grouped-checkbox-list', 'file-upload', 'table'])
+
+export const toToolParamValue = (type: string, value: unknown): any => {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'object' && !JSON_VALUE_TYPES.has(type)) return value
+  return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
+export function toToolInputValue(type: string, value: any): any {
+  if (value === null || value === undefined || value === '') return ''
+  if (type === 'switch') return value === true || value === 'true' || value === 'True'
+  if (type === 'slider') {
+    const numericValue = Number(value)
+    return Number.isNaN(numericValue) ? '' : numericValue
+  }
+  if (JSON_VALUE_TYPES.has(type) && typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
+export function getInitialToolParams(parameters: ToolParameterConfig[]): Record<string, any> {
+  const initialParams: Record<string, any> = {}
+  for (const { id, uiComponent } of parameters) {
+    if (!uiComponent) continue
+    const { type, value, options, autoSelectFirstOption, condition, dependsOn, fetchOptions } =
+      uiComponent
+    const configured = typeof value === 'function' ? value(initialParams) : value
+    if (configured !== undefined) initialParams[id] = configured
+    else if (type === 'dropdown' && !condition && !dependsOn?.length && !fetchOptions) {
+      const option = getDropdownDefaultValue(options, autoSelectFirstOption)
+      if (option !== undefined) initialParams[id] = toToolParamValue(type, option)
+    }
+  }
+  return initialParams
 }
 
 const matchesConditionValue = (condition: ComponentCondition, value?: string): boolean => {

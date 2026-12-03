@@ -1,5 +1,5 @@
 import { diffChars } from 'diff'
-import { isEqual, isPlainObject } from 'lodash'
+import { isEqual, isPlainObject, pick } from 'lodash'
 import { messageSync, WebsocketProvider } from 'y-websocket'
 import * as Y from 'yjs'
 import {
@@ -144,9 +144,11 @@ function mergeYMapValue(
     const blockFields = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
     if (blockFields && remote.parent?.parent === blockFields) {
       const baseRows = readToolRows(base)
-      const localRows = readToolRows(local)
+      const localDefaults: Record<string, ToolFields> = Object.create(null)
+      const localRows = readToolRows(local, localDefaults)
       if (isEqual(baseRows, localRows)) return remote
-      const previous = readToolRows(remote)
+      const savedDefaults: Record<string, ToolFields> = Object.create(null)
+      const previous = readToolRows(remote, savedDefaults)
       const merged = new Map(Object.entries(previous))
       for (const slot of new Set([...Object.keys(baseRows), ...Object.keys(localRows)])) {
         const before = baseRows[slot]
@@ -154,8 +156,11 @@ function mergeYMapValue(
         const saved = previous[slot]
         const originalId = before?.config[0].instanceId
         const editedId = edited?.config[0].instanceId
+        // Preserve defaults on additions. Changes to an existing instance replay as edits.
+        if (originalId === editedId) delete localDefaults[slot]
         if (saved && edited && saved.config[0].instanceId === editedId) {
-          const baseFields = originalId === editedId ? before : {}
+          const baseFields =
+            originalId === editedId ? before : pick(savedDefaults[slot] ?? {}, Object.keys(edited))
           merged.set(slot, mergeYMapValue(baseFields, edited, saved) as ToolFields)
           continue
         }
@@ -164,7 +169,7 @@ function mergeYMapValue(
         if (edited && editedId !== originalId) merged.set(slot, edited)
         else merged.delete(slot)
       }
-      setToolRows(remote, Object.fromEntries(merged), previous)
+      setToolRows(remote, Object.fromEntries(merged), previous, localDefaults)
       return remote
     }
     for (const key of new Set([...base.keys(), ...local.keys()])) {

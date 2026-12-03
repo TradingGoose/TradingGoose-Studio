@@ -12,6 +12,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { extractReferencePrefixes, isEnvironmentReference } from '@/lib/workflows/references'
+import { getDropdownDefaultValue, getDropdownOptionValue } from '@/lib/workflows/subblock-values'
 import { useEntityList } from '@/lib/yjs/use-entity-fields'
 import { useWorkflowBlocks } from '@/lib/yjs/use-workflow-doc'
 import type { SubBlockConfig, SubBlockOption } from '@/blocks/types'
@@ -23,20 +24,6 @@ import { useOptionalWorkflowRoute } from '@/widgets/widgets/editor_workflow/cont
 import { useWorkflowBlockEditorCopy } from '@/widgets/widgets/editor_workflow/copy'
 
 type DropdownOption = SubBlockOption & { value: unknown }
-
-const getOptionValue = (option: string | SubBlockOption) =>
-  typeof option === 'string' ? option : Object.hasOwn(option, 'value') ? option.value : option.id
-
-export function getDropdownDefaultValue(
-  options: Array<string | SubBlockOption> | undefined,
-  autoSelectFirstOption = true,
-  defaultValue?: unknown
-) {
-  if (defaultValue !== undefined) return defaultValue
-  const firstOption = options?.[0]
-  if (autoSelectFirstOption === false || firstOption === undefined) return undefined
-  return getOptionValue(firstOption)
-}
 
 interface DropdownProps {
   options: Array<string | SubBlockOption> | (() => Array<string | SubBlockOption>)
@@ -225,7 +212,9 @@ export function Dropdown({
 
   useEffect(() => {
     if (!optionsReady || !hasValue) return
-    const isValid = availableOptions.some((option) => isEqual(getOptionValue(option), value))
+    const isValid = availableOptions.some((option) =>
+      isEqual(getDropdownOptionValue(option), value)
+    )
     if (!isValid) {
       clearSelectedValue()
     }
@@ -405,7 +394,7 @@ export function Dropdown({
       }
       return {
         ...option,
-        value: getOptionValue(option),
+        value: getDropdownOptionValue(option),
         icon: resolveStatusIcon(option),
       }
     })
