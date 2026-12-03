@@ -115,7 +115,7 @@ export async function setTelemetryEnabled(
     telemetryEnabled: false,
     pendingTelemetryUserIds: [...state.pendingTelemetryUserIds, userId],
   })
-  let savedValue = state.telemetryEnabled
+  let savedValue: boolean | undefined
   try {
     await updateGeneralSetting(userId, 'telemetryEnabled', telemetryEnabled)
     savedValue = telemetryEnabled
@@ -126,7 +126,13 @@ export async function setTelemetryEnabled(
   } finally {
     useGeneralStore.setState((current) => ({
       pendingTelemetryUserIds: current.pendingTelemetryUserIds.filter((id) => id !== userId),
-      ...(current.telemetryUserId === userId && { telemetryEnabled: savedValue }),
+      ...(current.telemetryUserId === userId && {
+        telemetryEnabled:
+          savedValue ??
+          queryClient.getQueryData<GeneralSettings>(generalSettingsKeys.settings(userId))
+            ?.telemetryEnabled ??
+          state.telemetryEnabled,
+      }),
     }))
   }
 }

@@ -129,6 +129,22 @@ it('keeps a pending opt-out with its account when switching away and back', asyn
   expect(canCollectClientTelemetry()).toBe(false)
 })
 
+it('keeps the consent returned by a settings read when a pending opt-out fails', async () => {
+  const patch = deferred<Response>()
+  vi.mocked(fetch)
+    .mockReturnValueOnce(patch.promise)
+    .mockResolvedValueOnce(Response.json({ data: { telemetryEnabled: false } }))
+  const write = setTelemetryEnabled(queryClient, 'alice', false)
+  const queryKey = generalSettingsKeys.settings('alice')
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey })
+  })
+  expect(queryClient.getQueryData(queryKey)).toMatchObject({ telemetryEnabled: false })
+  patch.resolve(new Response(null, { status: 500 }))
+  expect(await write).toBe(false)
+  expect(canCollectClientTelemetry()).toBe(false)
+})
+
 it.each(['telemetry', 'username'])('keeps the saved theme after changing %s', async (next) => {
   vi.mocked(fetch).mockResolvedValue(new Response())
   await act(async () => setAccountTheme(queryClient, 'alice', 'dark'))
