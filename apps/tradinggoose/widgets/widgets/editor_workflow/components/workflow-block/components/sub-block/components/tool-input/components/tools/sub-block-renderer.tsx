@@ -8,11 +8,10 @@ import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-
 
 interface ToolSubBlockRendererProps {
   blockId: string
-  instanceId: string
   subBlock: SubBlockConfig & { canonicalParamId: string }
   toolParams: Record<string, any> | undefined
   contextValues: Record<string, any> | undefined
-  onParamChange: (instanceId: string, paramId: string, value: any) => void
+  onParamChange: (paramId: string, value: any) => void
   isConnecting: boolean
   disabled: boolean
 }
@@ -57,7 +56,6 @@ const getCheckboxListOptions = (subBlock: SubBlockConfig) =>
 
 export function ToolSubBlockRenderer({
   blockId,
-  instanceId,
   subBlock,
   toolParams,
   contextValues,
@@ -69,9 +67,8 @@ export function ToolSubBlockRenderer({
   const onParamChangeRef = useRef(onParamChange)
   onParamChangeRef.current = onParamChange
   const setValue = useCallback(
-    (value: any) =>
-      onParamChangeRef.current(instanceId, paramId, toParamValue(subBlock.type, value)),
-    [instanceId, paramId, subBlock.type]
+    (value: any) => onParamChangeRef.current(paramId, toParamValue(subBlock.type, value)),
+    [paramId, subBlock.type]
   )
   const options = getCheckboxListOptions(subBlock)
   if (options) {
@@ -85,7 +82,7 @@ export function ToolSubBlockRenderer({
         valueById={Object.fromEntries(
           options.map((option) => [option.id, Boolean(toolParams?.[option.id])])
         )}
-        onOptionChange={(optionId, checked) => onParamChange(instanceId, optionId, checked)}
+        onOptionChange={onParamChange}
       />
     )
   }

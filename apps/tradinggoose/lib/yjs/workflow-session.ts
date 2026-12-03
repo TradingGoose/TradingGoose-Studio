@@ -27,6 +27,7 @@ import type {
   WorkflowDirection,
 } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import { getToolParameterParents, getToolParametersConfig } from '@/tools/params'
 
 // ---------------------------------------------------------------------------
 // Yjs map key constants (avoids stringly-typed keys across the codebase)
@@ -108,12 +109,30 @@ function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): 
   })
 }
 
+function readToolParams(values: Y.Map<any>) {
+  const params = Object.fromEntries(values)
+  function read(key: string): any {
+    const entry = params[key]
+    if (!(entry instanceof Y.Map)) return entry
+    const [value, parents] = entry.get('selection') as [unknown, [string, unknown][]]
+    params[key] = ''
+    if (parents.every(([id, expected]) => isEqual(read(id) ?? null, expected))) params[key] = value
+    return params[key]
+  }
+  for (const key of values.keys()) read(key)
+  return params
+}
+
 function readTools(rows: Y.Map<Y.Map<any>>) {
   return [...rows]
     .sort(([idA, a], [idB, b]) => a.get('order') - b.get('order') || idA.localeCompare(idB))
     .map(([instanceId, row]) => {
       const params: Y.Map<any> = row.get('params')
-      return { ...row.get('tool'), instanceId, ...(params.size && { params: params.toJSON() }) }
+      return {
+        ...row.get('tool'),
+        instanceId,
+        ...(params.size && { params: readToolParams(params) }),
+      }
     })
 }
 
@@ -138,9 +157,25 @@ function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
     if (row.get('order') !== order) row.set('order', order)
     if (!isEqual(row.get('tool'), tool)) row.set('tool', tool)
     const values: Y.Map<any> = row.get('params')
+    const block = getBlock(tool.type)
+    const config =
+      block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
+        ? getToolParametersConfig(tool.toolId, block, { ...params, operation: tool.operation })
+        : null
     for (const key of values.keys()) if (!Object.hasOwn(params, key)) values.delete(key)
     for (const [key, value] of Object.entries(params)) {
-      if (!isEqual(values.get(key), value)) values.set(key, value)
+      const previous = values.get(key)
+      const parents = getToolParameterParents(
+        config?.userInputParameters.find((param) => param.id === key),
+        params
+      )
+      if (parents.length && value !== '') {
+        // The selection and the parent values it belongs to must win or lose together.
+        const selection = [value, parents]
+        if (!(previous instanceof Y.Map) || !isEqual(previous.get('selection'), selection)) {
+          values.set(key, new Y.Map([['selection', selection]]))
+        }
+      } else if (!isEqual(previous, value)) values.set(key, value)
     }
   })
 }
@@ -165,27 +200,14 @@ function readFieldValue(
   return field
 }
 
-export function readWorkflowSubBlockFieldValueFromMap(
-  subBlockFields: Y.Map<Y.Map<any>>,
-  blockId: string,
-  subBlockId: string
-): any {
-  const value = subBlockFields.get(blockId)?.get(subBlockId)
-  const block =
-    subBlockFields.doc && readWorkflowMap(subBlockFields.doc).get(YJS_KEYS.BLOCKS)?.[blockId]
-  return readFieldValue(value, block, blockId, subBlockId)
-}
-
 export function readWorkflowSubBlockFieldValue(
   doc: Y.Doc,
   blockId: string,
   subBlockId: string
 ): any {
-  return readWorkflowSubBlockFieldValueFromMap(
-    readWorkflowSubBlockFieldsMap(doc),
-    blockId,
-    subBlockId
-  )
+  const value = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId)
+  const block = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)?.[blockId]
+  return readFieldValue(value, block, blockId, subBlockId)
 }
 
 export function readWorkflowTextField(
@@ -253,8 +275,9 @@ export function materializeWorkflowBlockFields(
     applyField(subBlockId, readFieldValue(field, block, blockId, subBlockId))
   }
   for (const { id, type } of getBlock(block.type)?.subBlocks ?? []) {
-    if (type === 'tool-input' && !fields?.has(id) && Array.isArray(block.subBlocks?.[id]?.value)) {
-      applyField(id, readFieldValue(undefined, block, blockId, id))
+    const value = block.subBlocks?.[id]?.value
+    if (type === 'tool-input' && !fields?.has(id) && Array.isArray(value)) {
+      applyField(id, assignToolInstanceIds(value, blockId, id))
     }
   }
   if (nextBlock !== block) {

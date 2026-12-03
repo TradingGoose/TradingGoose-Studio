@@ -41,13 +41,13 @@ vi.mock('@/hooks/queries/environment', () => ({
 }))
 vi.mock('@/hooks/use-webhook-management', () => ({ useWebhookManagement: () => ({}) }))
 
-it('preserves sibling tool parameters through editing, save, reload and execution serialization', () => {
+it('preserves sibling tool parameters through editing, save, reload and execution serialization', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => Response.json({}))
-  )
+  vi.stubGlobal('fetch', async () => Response.json({}))
   const docs = [new Y.Doc(), new Y.Doc(), new Y.Doc()]
+  docs.forEach((doc, index) => {
+    doc.clientID = index + 1
+  })
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
@@ -259,6 +259,37 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     expect(tools(stalePeer)).toEqual([second])
     Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
     expect(tools(docs[1])).toEqual([second])
+
+    const airtable = {
+      type: 'airtable',
+      toolId: 'airtable_list_records',
+      operation: 'list',
+      isExpanded: true,
+      params: { credential: 'account', baseId: 'base-A', tableId: 'A1' },
+    }
+    replace([airtable])
+    await act(async () => Y.applyUpdate(stalePeer, Y.encodeStateAsUpdate(docs[1])))
+    const table = () => input('Enter table ID (e.g., tblXXXXXXXXXXXXXX)')
+    act(() => {
+      table().focus()
+      type(table(), 'A2')
+      vi.advanceTimersByTime(300)
+      type(table(), 'pending edit')
+    })
+    expect(document.activeElement).toBe(table())
+    const [selection] = tools(docs[1])
+    replace([{ ...selection, params: { ...selection.params, baseId: 'base-B', tableId: '' } }])
+    act(() => Y.applyUpdate(stalePeer, Y.encodeStateAsUpdate(docs[1])))
+    act(() => {
+      table().blur()
+      vi.advanceTimersByTime(300)
+    })
+    Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
+    expect(table().value).toBe('')
+    expect(tools(docs[1])[0].params).toMatchObject({ baseId: 'base-B', tableId: '' })
+    act(() => type(table(), 'B1'))
+    act(() => vi.advanceTimersByTime(300))
+    expect(tools(stalePeer)[0].params).toMatchObject({ baseId: 'base-B', tableId: 'B1' })
   } finally {
     act(() => root.unmount())
     client.clear()

@@ -1,20 +1,17 @@
 import type React from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { isEqual } from 'lodash'
 import { Server, WrenchIcon, XIcon } from 'lucide-react'
 import { useLocale } from 'next-intl'
 import { Toggle } from '@/components/ui/toggle'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { createCustomToolRuntimeId } from '@/lib/custom-tools/schema'
+import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { OAuthProvider } from '@/lib/oauth/oauth'
 import { getIconTileStyle } from '@/lib/ui/icon-colors'
 import { cn } from '@/lib/utils'
-import {
-  getProviderIdsForBlocks,
-  isBlockAvailable,
-  type ProviderAvailability,
-} from '@/lib/workflows/block-availability'
+import { getProviderIdsForBlocks, isBlockAvailable } from '@/lib/workflows/block-availability'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { useSubBlockValue } from '@/lib/yjs/use-workflow-doc'
 import {
@@ -25,6 +22,7 @@ import { useWorkflowSession } from '@/lib/yjs/workflow-session-host'
 import { getBlock, getBlocksByCategory } from '@/blocks'
 import type { SubBlockConfig } from '@/blocks/types'
 import { useCustomTools } from '@/hooks/queries/custom-tools'
+import { useOAuthProviderAvailability } from '@/hooks/queries/oauth-provider-availability'
 import { useMcpTools } from '@/hooks/use-mcp-tools'
 import {
   getLocalizedBlockName,
@@ -39,6 +37,7 @@ import { formatTemplate } from '@/i18n/utils'
 import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import {
   getRenderableToolParameters,
+  getToolParameterParents,
   isPasswordParameter,
   type ToolParameterConfig,
 } from '@/tools/params'
@@ -92,35 +91,11 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     []
   )
 
-  const [providerAvailability, setProviderAvailability] = useState<ProviderAvailability>({})
-
-  useEffect(() => {
-    let isMounted = true
-    const providerIds = getProviderIdsForBlocks(allToolBlocks)
-    if (providerIds.length === 0) return
-
-    const loadAvailability = async () => {
-      try {
-        const query = `?providers=${encodeURIComponent(providerIds.join(','))}`
-        const response = await fetch(`/api/auth/oauth/providers${query}`, {
-          cache: 'no-store',
-        })
-        if (!response.ok || !isMounted) return
-        const data = (await response.json()) as ProviderAvailability
-        if (isMounted) setProviderAvailability(data)
-      } catch {
-        // Keep default availability on failure
-      }
-    }
-
-    void loadAvailability()
-    return () => {
-      isMounted = false
-    }
-  }, [allToolBlocks])
+  const providerIds = useMemo(() => getProviderIdsForBlocks(allToolBlocks), [allToolBlocks])
+  const { data: providerAvailability } = useOAuthProviderAvailability(providerIds)
 
   const toolBlocks = useMemo(
-    () => allToolBlocks.filter((block) => isBlockAvailable(block, providerAvailability)),
+    () => allToolBlocks.filter((block) => isBlockAvailable(block, providerAvailability ?? {})),
     [allToolBlocks, providerAvailability]
   )
 
@@ -272,12 +247,11 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
     // Add default values from UI component configurations
     toolParams.userInputParameters.forEach((param) => {
-      if (param.uiComponent?.value && !initialParams[param.id]) {
-        const defaultValue =
+      if (param.uiComponent?.value) {
+        initialParams[param.id] =
           typeof param.uiComponent.value === 'function'
             ? param.uiComponent.value()
             : param.uiComponent.value
-        initialParams[param.id] = defaultValue
       }
     })
 
@@ -351,26 +325,26 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     updateTools((tools) => tools.filter((tool) => tool.instanceId !== instanceId))
   }
 
-  const handleParamChange = (instanceId: string, paramId: string, paramValue: any) => {
+  const handleParamChange = (
+    instanceId: string,
+    paramId: string,
+    paramValue: any,
+    fields: ToolParameterConfig[],
+    parents: [string, unknown][] = []
+  ) => {
     if (disabled) return
 
     updateTool(instanceId, (tool) => {
+      if (parents.some(([id, expected]) => !isEqual(tool.params[id] ?? null, expected))) return tool
       if (isEqual(tool.params[paramId] ?? '', paramValue)) return tool
 
       const params = { ...tool.params, [paramId]: paramValue }
-      const block = allToolBlocks.find((block) => block.type === tool.type)
-      if (block) {
-        const config = getLocalizedToolParametersConfig(locale, tool.toolId, block, {
-          ...tool.params,
-          operation: tool.operation,
-        })
-        const changed = new Set([paramId])
-        for (const field of changed) {
-          for (const { id, uiComponent } of config?.userInputParameters ?? []) {
-            if (changed.has(id) || !uiComponent?.dependsOn?.includes(field)) continue
-            params[id] = ''
-            changed.add(id)
-          }
+      const changed = new Set([paramId])
+      for (const field of changed) {
+        for (const { id, uiComponent } of fields) {
+          if (changed.has(id) || !uiComponent?.dependsOn?.includes(field)) continue
+          params[id] = ''
+          changed.add(id)
         }
       }
       return { ...tool, params }
@@ -456,9 +430,11 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     param: ToolParameterConfig,
     instanceId: string,
     currentToolParams: Record<string, any>,
-    currentToolContext: Record<string, any>
+    currentToolContext: Record<string, any>,
+    fields: ToolParameterConfig[]
   ) => {
     const uiComponent = param.uiComponent
+    const parents = getToolParameterParents(param, currentToolParams)
     const subBlock = {
       ...uiComponent,
       id: `${getToolParameterFieldPrefix(subBlockId)}${instanceId}-${param.id}`,
@@ -472,23 +448,18 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
         ? uiComponent.acceptedTypes.join(',')
         : uiComponent?.acceptedTypes,
       value: uiComponent?.value as SubBlockConfig['value'],
-      fetchOptions: uiComponent?.fetchOptions
-        ? async (blockId, subBlockId, context) =>
-            uiComponent.fetchOptions?.(blockId, subBlockId, {
-              ...context,
-              contextValues: currentToolContext,
-            } as any) ?? []
-        : undefined,
     } satisfies SubBlockConfig
 
     return (
       <ToolSubBlockRenderer
+        key={parents.length ? stableStringifyJsonValue(parents) : undefined}
         blockId={blockId}
-        instanceId={instanceId}
         subBlock={subBlock}
         toolParams={currentToolParams}
         contextValues={currentToolContext}
-        onParamChange={handleParamChange}
+        onParamChange={(field, value) =>
+          handleParamChange(instanceId, field, value, fields, parents)
+        }
         isConnecting={isConnecting}
         disabled={disabled}
       />
@@ -528,7 +499,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
               : undefined
             const toolBlock =
               !isCustomTool && !isMcpTool
-                ? toolBlocks.find((block) => block.type === tool.type)
+                ? allToolBlocks.find((block) => block.type === tool.type)
                 : null
 
             // Get the current tool ID (may change based on operation)
@@ -698,7 +669,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                             <ToolCredentialSelector
                               value={tool.params.credential || ''}
                               onChange={(value) =>
-                                handleParamChange(instanceId, 'credential', value)
+                                handleParamChange(instanceId, 'credential', value, displayParams)
                               }
                               provider={oauthConfig.provider as OAuthProvider}
                               requiredScopes={oauthConfig.additionalScopes || []}
@@ -726,7 +697,8 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                               param,
                               instanceId,
                               tool.params,
-                              currentToolContext
+                              currentToolContext,
+                              displayParams
                             )}
                           </div>
                         ))}
