@@ -825,7 +825,9 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
       const completed = `${prefix}<${processedTag}>`
       const end = liveValue.indexOf('>', liveCursor) + 1
       const existingTag = liveValue.slice(prefix.length, end)
-      const suffix = liveValue.slice(isLikelyReferenceSegment(existingTag) ? end : liveCursor)
+      const suffix = liveValue.slice(
+        isLikelyReferenceSegment(existingTag, blocks) ? end : liveCursor
+      )
       onSelect(completed + suffix, completed.length)
       onClose?.()
     },

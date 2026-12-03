@@ -834,7 +834,7 @@ describe('TagDropdown container references', () => {
           data: {},
         },
         child,
-        after: { ...child, id: 'after', name: 'After', data: {} },
+        after: { ...child, id: 'after', name: `${config.type} After`, data: {} },
       }
       vi.mocked(useWorkflowBlocks).mockReturnValue(blocks)
       vi.mocked(useWorkflowEdges).mockReturnValue([
@@ -891,20 +891,23 @@ describe('TagDropdown container references', () => {
       )
       const reference = `<${config.type}.index>`
       expect(onSelect).toHaveBeenLastCalledWith(reference, reference.length)
-      const prefix = `Use <${config.type}.`
-      for (const path of ['', 'items[10][0].unit-price']) {
-        render(
-          selfContext ? 'after' : 'child',
-          null,
-          true,
-          `${prefix}${path}> after <next>`,
-          prefix.length
-        )
+      const firstLetters = config.type.slice(0, 2)
+      for (const [beforeCaret, afterCaret, suffix] of [
+        [`${config.type}.`, '> after <next>', ' after <next>'],
+        [`${config.type}.`, 'items[10][0].unit-price> after <next>', ' after <next>'],
+        [firstLetters, `${config.type.slice(2)}.x> zero`, ' zero'],
+        [firstLetters, `${config.type.slice(2)} After.results> zero`, ' zero'],
+        [firstLetters, ' when price > zero', ' when price > zero'],
+        [firstLetters, ' literal.text> zero', ' literal.text> zero'],
+        [`${config.type}.`, 'x\nwhen> zero', 'x\nwhen> zero'],
+      ]) {
+        const prefix = `Use <${beforeCaret}`
+        render(selfContext ? 'after' : 'child', null, true, prefix + afterCaret, prefix.length)
         act(() =>
           window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
         )
         expect(onSelect).toHaveBeenLastCalledWith(
-          `Use ${reference} after <next>`,
+          `Use ${reference}${suffix}`,
           `Use ${reference}`.length
         )
       }

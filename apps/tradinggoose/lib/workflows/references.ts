@@ -1,5 +1,5 @@
 import { normalizeBlockName } from '@/stores/workflows/utils'
-import type { Loop, Parallel } from '@/stores/workflows/workflow/types'
+import type { BlockState, Loop, Parallel } from '@/stores/workflows/workflow/types'
 
 export const SYSTEM_REFERENCE_PREFIXES = new Set(['start', 'loop', 'parallel', 'variable'])
 
@@ -45,42 +45,31 @@ export function getSubflowInsidePaths(
   return paths
 }
 
-export function isLikelyReferenceSegment(segment: string): boolean {
+export function isLikelyReferenceSegment(
+  segment: string,
+  blocks?: Record<string, BlockState>
+): boolean {
   if (!segment.startsWith('<') || !segment.endsWith('>')) {
     return false
   }
 
   const inner = segment.slice(1, -1)
 
-  if (inner.startsWith(' ')) {
+  if (/^\s/.test(inner) || INVALID_REFERENCE_CHARS.test(inner)) {
     return false
   }
 
-  if (inner.match(/^\s*[<>=!]+\s*$/) || inner.match(/\s[<>=!]+\s/)) {
+  const dot = inner.indexOf('.')
+  const name = dot === -1 ? inner : inner.slice(0, dot)
+  if (
+    blocks &&
+    /\s/.test(name) &&
+    !Object.values(blocks).some((block) => block?.name?.toLowerCase() === name.toLowerCase())
+  ) {
     return false
   }
 
-  if (inner.match(/^[<>=!]+\s/)) {
-    return false
-  }
-
-  if (inner.includes('.')) {
-    const dotIndex = inner.indexOf('.')
-    const beforeDot = inner.substring(0, dotIndex)
-    const afterDot = inner.substring(dotIndex + 1)
-
-    if (afterDot.includes(' ')) {
-      return false
-    }
-
-    if (INVALID_REFERENCE_CHARS.test(beforeDot) || INVALID_REFERENCE_CHARS.test(afterDot)) {
-      return false
-    }
-  } else if (INVALID_REFERENCE_CHARS.test(inner) || inner.match(/^\d/) || inner.match(/\s\d/)) {
-    return false
-  }
-
-  return true
+  return dot === -1 ? !/^\d|\s\d/.test(name) : !/\s/.test(inner.slice(dot + 1))
 }
 
 export function extractReferencePrefixes(value: string): Array<{ raw: string; prefix: string }> {
