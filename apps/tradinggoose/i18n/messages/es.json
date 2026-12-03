@@ -3221,6 +3221,7 @@
         "noDocumentsFound": "No se encontraron documentos",
         "noKnowledgeBasesFound": "No se encontraron bases de conocimiento",
         "noMatchingOptionsFound": "No se encontraron opciones coincidentes.",
+        "modelCatalogLoadFailed": "No se pudo cargar el catálogo de modelos. Vuelve a abrir el selector para reintentar.",
         "noVariablesFound": "No se encontraron variables",
         "searching": "Buscando...",
         "noOrdersFound": "No se encontraron órdenes.",

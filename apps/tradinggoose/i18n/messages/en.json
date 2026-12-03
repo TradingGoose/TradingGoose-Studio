@@ -3221,6 +3221,7 @@
         "noDocumentsFound": "No documents found",
         "noKnowledgeBasesFound": "No knowledge bases found",
         "noMatchingOptionsFound": "No matching options found.",
+        "modelCatalogLoadFailed": "Could not load the model catalog. Reopen the picker to try again.",
         "noVariablesFound": "No variables found",
         "searching": "Searching...",
         "noOrdersFound": "No orders found.",

@@ -112,6 +112,7 @@ beforeEach(() => {
         models: [{ id: 'deepseek/deepseek-chat', toolCall: true, reasoningOptions }],
       },
     ],
+    status: 'loaded',
     load: loadRegistry,
   })
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -450,17 +451,18 @@ it('keeps an unlisted saved choice visible and leaves settings unchanged on regi
   expect(candidate('future-model')).toBeUndefined()
   expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
   await search('openai/future-model')
+  const popup = document.querySelector('[role="dialog"]')!
+  expect(popup).toHaveTextContent('No matching options found.')
+  await act(async () => useModelRegistry.setState({ providers: [], status: 'failed' }))
+  expect(popup).toHaveTextContent('Could not load the model catalog.')
   await key('Enter')
-  expect(settings).toEqual(original)
   await key('Escape')
-  await act(async () => useModelRegistry.setState({ providers: [] }))
   expect(container.querySelector('#copilot-model-0')?.textContent).toBe('future-model')
   expect(container.querySelector('#copilot-model-0')).toHaveAttribute(
     'title',
     'openai/future-model'
   )
   expect(settings).toEqual(original)
-  expect(loadRegistry).not.toHaveBeenCalled()
 })
 
 it('edits rows independently while preserving their order', async () => {
