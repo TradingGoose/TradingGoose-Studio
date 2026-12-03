@@ -158,13 +158,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     return [...baseOptions, ...customToolOptions, ...mcpToolOptions, ...builtInOptions]
   }, [copy, customTools, locale, mcpTools, toolBlocks])
 
-  const hasMultipleOperations = (blockType: string) =>
-    (getBlock(blockType)?.tools?.access.length ?? 0) > 1
-
-  // Get operation options for a block
   const getOperationOptions = (blockType: string): { label: string; id: string }[] => {
     const block = getBlock(blockType)
-    if (!block || !block.tools?.access) return []
+    if (!block || block.tools.access.length < 2) return []
 
     // Look for an operation dropdown in the block's subBlocks
     const operationSubBlock = block.subBlocks.find((sb) => sb.id === 'operation')
@@ -233,9 +229,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
   }
 
   const handleSelectTool = (toolBlock: (typeof toolBlocks)[0]) => {
-    const hasOperations = hasMultipleOperations(toolBlock.type)
-    const operationOptions = hasOperations ? getOperationOptions(toolBlock.type) : []
-    const defaultOperation = operationOptions.length > 0 ? operationOptions[0].id : undefined
+    const defaultOperation = getOperationOptions(toolBlock.type)[0]?.id
 
     const toolId = getToolIdForOperation(toolBlock.type, defaultOperation)
     if (!toolId) return
@@ -270,7 +264,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
         operation: defaultOperation,
         usageControl: 'auto',
       },
-      !hasOperations
+      toolBlock.tools.access.length === 1
     )
   }
 
@@ -515,6 +509,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
               !isCustomTool && !isMcpTool
                 ? getToolIdForOperation(tool.type, tool.operation) || tool.toolId
                 : tool.toolId
+            const operationOptions = tool.isExpanded ? getOperationOptions(tool.type) : []
             const currentToolContext = { ...tool.params, operation: tool.operation }
 
             const toolParams =
@@ -641,31 +636,25 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
                   {tool.isExpanded && (
                     <div className='space-y-3 overflow-visible p-3'>
-                      {/* Operation dropdown for tools with multiple operations */}
-                      {(() => {
-                        const hasOperations = hasMultipleOperations(tool.type)
-                        const operationOptions = hasOperations ? getOperationOptions(tool.type) : []
-
-                        return hasOperations && operationOptions.length > 0 ? (
-                          <div className='relative min-w-0 space-y-1.5'>
-                            <div className='font-medium text-muted-foreground text-xs'>
-                              {copy.operation}
-                            </div>
-                            <div className='w-full min-w-0'>
-                              <Dropdown
-                                blockId={blockId}
-                                subBlockId={`${subBlockId}-operation-${instanceId}`}
-                                options={operationOptions}
-                                placeholder={copy.selectOperation}
-                                useStore={false}
-                                valueOverride={tool.operation}
-                                onChange={(value) => handleOperationChange(instanceId, value)}
-                                disabled={disabled}
-                              />
-                            </div>
+                      {operationOptions.length > 0 && (
+                        <div className='relative min-w-0 space-y-1.5'>
+                          <div className='font-medium text-muted-foreground text-xs'>
+                            {copy.operation}
                           </div>
-                        ) : null
-                      })()}
+                          <div className='w-full min-w-0'>
+                            <Dropdown
+                              blockId={blockId}
+                              subBlockId={`${subBlockId}-operation-${instanceId}`}
+                              options={operationOptions}
+                              placeholder={copy.selectOperation}
+                              useStore={false}
+                              valueOverride={tool.operation}
+                              onChange={(value) => handleOperationChange(instanceId, value)}
+                              disabled={disabled}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       {/* OAuth credential selector if required */}
                       {oauthConfig?.required && (

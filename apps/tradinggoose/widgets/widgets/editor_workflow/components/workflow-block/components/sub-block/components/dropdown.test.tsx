@@ -219,6 +219,7 @@ describe('workflow Dropdown', () => {
           options={[
             { id: 'first', label: 'First option', group: 'First group' },
             { id: 'second', label: 'Second option', group: 'Second group' },
+            { id: 'third', label: 'Third option', group: 'First group' },
           ]}
         />
       )
@@ -232,9 +233,9 @@ describe('workflow Dropdown', () => {
       trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
 
-    expect(document.body).toHaveTextContent('First option')
-    expect(document.body).toHaveTextContent('First group')
-    expect(document.body).toHaveTextContent('Second group')
+    expect(document.body).toHaveTextContent(
+      /First group.*First option.*Third option.*Second group.*Second option/
+    )
     expect(container).not.toHaveTextContent('First option')
   })
 
