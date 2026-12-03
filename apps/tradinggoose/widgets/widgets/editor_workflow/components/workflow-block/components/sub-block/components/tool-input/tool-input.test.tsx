@@ -8,6 +8,7 @@ import { expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { sanitizeAgentBlocks } from '@/lib/workflows/validation'
 import {
+  ensureWorkflowBlockFieldsMap,
   extractPersistedStateFromDoc,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldValue,
@@ -138,9 +139,12 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     ])
     const importedTools = tools(docs[0])
     expect(importedTools[0].instanceId).toEqual(expect.any(String))
+    const readOnlyWrites = vi.fn()
+    docs[0].on('update', readOnlyWrites)
     mount(docs[0], false)
     expect(input('Search term').disabled).toBe(true)
-    expect(tools(docs[0])).toBe(importedTools)
+    expect(readOnlyWrites).not.toHaveBeenCalled()
+    docs[0].off('update', readOnlyWrites)
     // The inspector unmounts its fields while the writable workflow session opens.
     act(() => root.render(null))
     mount(docs[0])
@@ -213,13 +217,21 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     // The click still belongs to the previous render while the Yjs transaction already sees the reorder.
     const replace = (tools: unknown[]) =>
       setWorkflowSubBlockValues(docs[1], [{ blockId: 'agent', subBlockId: 'tools', value: tools }])
-    const row = { ...tool, instanceId: 'lookup-row', isExpanded: false }
-    act(() => replace([row, { ...row, params: { ...params, query: 'duplicate' } }]))
+    const row = { ...tool, isExpanded: false }
+    const raw = new Y.Doc()
+    docs.push(raw)
+    Y.applyUpdate(raw, Y.encodeStateAsUpdate(docs[1]))
+    ensureWorkflowBlockFieldsMap(raw, 'agent').set('tools', [
+      row,
+      { ...row, params: { ...params, query: 'duplicate' } },
+    ])
+    act(() => Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(raw)))
     const [first, second] = tools(docs[1])
-    expect(first.instanceId).toBe('lookup-row')
+    expect(first.instanceId).toEqual(expect.any(String))
     expect(second.instanceId).toEqual(expect.any(String))
     expect(second.instanceId).not.toBe(first.instanceId)
-    Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(docs[1]))
+    Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(raw))
+    expect(tools(docs[2])).toEqual([first, second])
     const firstControl = container.querySelector<HTMLButtonElement>('button[aria-pressed]')!
     act(() => {
       replace([second, first])

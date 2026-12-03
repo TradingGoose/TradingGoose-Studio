@@ -291,38 +291,43 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
-  it('merges independent first field edits on an initially empty block', () => {
+  it('merges concurrent edits to separate block fields and tool parameters', () => {
     const seed = new Y.Doc()
+    const block: BlockState = {
+      id: 'block',
+      type: 'agent',
+      name: 'Agent',
+      enabled: true,
+      position: { x: 0, y: 0 },
+      subBlocks: {},
+      outputs: {},
+    }
     setWorkflowState(
       seed,
-      createWorkflowSnapshot({
-        blocks: {
-          block: {
-            id: 'block',
-            type: 'function',
-            name: 'Function',
-            enabled: true,
-            position: { x: 0, y: 0 },
-            subBlocks: {},
-            outputs: {},
-          },
-        },
-      })
+      createWorkflowSnapshot({ blocks: { block, agent: { ...block, id: 'agent' } } })
     )
     expect(readWorkflowSubBlockFieldsMap(seed).get('block')?.size).toBe(0)
+    const toolField = { blockId: 'agent', subBlockId: 'tools' }
+    setWorkflowSubBlockValues(seed, [{ ...toolField, value: [{ toolId: 'lookup', params: {} }] }])
     const initial = Y.encodeStateAsUpdate(seed)
-    const clients = ['first', 'second'].map((subBlockId, index) => {
-      const client = new Y.Doc()
-      Y.applyUpdate(client, initial)
-      setWorkflowSubBlockValues(client, [{ blockId: 'block', subBlockId, value: index + 8 }])
-      return client
+    const peers = ['first', 'second'].map((key, index) => {
+      const peer = new Y.Doc()
+      Y.applyUpdate(peer, initial)
+      const [tool] = readWorkflowSubBlockFieldValue(peer, 'agent', 'tools')
+      setWorkflowSubBlockValues(peer, [
+        { blockId: 'block', subBlockId: key, value: index },
+        { ...toolField, value: [{ ...tool, params: { ...tool.params, [key]: index } }] },
+      ])
+      return peer
     })
-    for (const client of clients) Y.applyUpdate(seed, Y.encodeStateAsUpdate(client))
-    expect(readWorkflowSnapshot(seed).blocks.block.subBlocks).toMatchObject({
-      first: { value: 8 },
-      second: { value: 9 },
-    })
-    for (const client of clients) client.destroy()
+    for (const peer of peers) Y.applyUpdate(seed, Y.encodeStateAsUpdate(peer))
+    for (const peer of peers) {
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(seed))
+      const { block, agent } = extractPersistedStateFromDoc(peer).blocks
+      expect(block.subBlocks).toMatchObject({ first: { value: 0 }, second: { value: 1 } })
+      expect(agent.subBlocks.tools.value).toMatchObject([{ params: { first: 0, second: 1 } }])
+      peer.destroy()
+    }
     seed.destroy()
   })
 

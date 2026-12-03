@@ -124,7 +124,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     [allToolBlocks, providerAvailability]
   )
 
-  const updateTools = (update: (tools: StoredTool[]) => ToolSelection[]) =>
+  const updateTools = (update: (tools: StoredTool[]) => StoredTool[]) =>
     transactWorkflow((doc) => {
       const current = storedTools(readWorkflowSubBlockFieldValue(doc, blockId, subBlockId))
       const next = update(current)
@@ -249,7 +249,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
         ...tool,
         isExpanded: false,
       })),
-      newTool,
+      { ...newTool, instanceId: crypto.randomUUID() },
     ])
   }
 

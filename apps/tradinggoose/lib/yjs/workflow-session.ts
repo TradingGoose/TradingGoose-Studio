@@ -13,6 +13,7 @@
 
 import type { Edge } from '@xyflow/react'
 import { isEqual } from 'lodash'
+import { v5 as uuidv5 } from 'uuid'
 import * as Y from 'yjs'
 import { resolveStoredDateValue } from '@/lib/time-format'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
@@ -84,7 +85,15 @@ function isWorkflowTextField(blockType: string, subBlockId: string): boolean | u
     : undefined
 }
 
-function assignToolInstanceIds(tools: any[], existing?: any[]): any[] {
+function isToolInput(blockType: string, subBlockId: string): boolean {
+  return (
+    getBlock(blockType)?.subBlocks.some(
+      ({ id, type }) => id === subBlockId && type === 'tool-input'
+    ) ?? false
+  )
+}
+
+function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): any[] {
   const owners = new Map<string, number>()
   tools.forEach((tool, index) => {
     const id = tool?.instanceId
@@ -92,15 +101,68 @@ function assignToolInstanceIds(tools: any[], existing?: any[]): any[] {
   })
   return tools.map((tool, index) => {
     if (!tool || typeof tool !== 'object' || owners.get(tool.instanceId) === index) return tool
-    // Replaying an unchanged import should keep the identity assigned by its first write.
-    const previous = existing?.[index]
-    const id = previous?.instanceId
-    if (id && !owners.has(id) && isEqual({ ...tool, instanceId: id }, previous)) {
-      owners.set(id, index)
-      return previous
-    }
-    return { ...tool, instanceId: crypto.randomUUID() }
+    let instanceId = uuidv5(JSON.stringify([blockId, fieldId, index, tool.toolId]), uuidv5.URL)
+    while (owners.has(instanceId)) instanceId += '-'
+    owners.set(instanceId, index)
+    return { ...tool, instanceId }
   })
+}
+
+function readTools(rows: Y.Map<Y.Map<any>>) {
+  return [...rows]
+    .sort(([idA, a], [idB, b]) => a.get('order') - b.get('order') || idA.localeCompare(idB))
+    .map(([instanceId, row]) => {
+      const params: Y.Map<any> = row.get('params')
+      return { ...row.get('tool'), instanceId, ...(params.size && { params: params.toJSON() }) }
+    })
+}
+
+function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
+  const existing = fields.get(fieldId)
+  const rows: Y.Map<Y.Map<any>> = existing instanceof Y.Map ? existing : new Y.Map()
+  if (rows !== existing) fields.set(fieldId, rows)
+  const ids = new Set(tools.map((tool) => tool.instanceId))
+  for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id)
+  tools.forEach(({ instanceId, ...tool }, order) => {
+    let row = rows.get(instanceId)
+    if (!row) {
+      row = new Y.Map()
+      rows.set(instanceId, row)
+      row.set('params', new Y.Map())
+    }
+    const params =
+      tool.params && typeof tool.params === 'object' && !Array.isArray(tool.params)
+        ? tool.params
+        : {}
+    if (params === tool.params) tool.params = {}
+    if (row.get('order') !== order) row.set('order', order)
+    if (!isEqual(row.get('tool'), tool)) row.set('tool', tool)
+    const values: Y.Map<any> = row.get('params')
+    for (const key of values.keys()) if (!Object.hasOwn(params, key)) values.delete(key)
+    for (const [key, value] of Object.entries(params)) {
+      if (!isEqual(values.get(key), value)) values.set(key, value)
+    }
+  })
+}
+
+function readFieldValue(
+  field: any,
+  block: BlockState | undefined,
+  blockId: string,
+  subBlockId: string
+) {
+  if (field instanceof Y.Text) return field.toString()
+  const raw = field === undefined ? block?.subBlocks?.[subBlockId]?.value : field
+  if (
+    (raw instanceof Y.Map || Array.isArray(raw)) &&
+    block &&
+    isToolInput(block.type, subBlockId)
+  ) {
+    if (raw instanceof Y.Map) return readTools(raw)
+    // Old binary snapshots can be inspected independently before either peer writes.
+    return assignToolInstanceIds(raw, blockId, subBlockId)
+  }
+  return field
 }
 
 export function readWorkflowSubBlockFieldValueFromMap(
@@ -109,7 +171,9 @@ export function readWorkflowSubBlockFieldValueFromMap(
   subBlockId: string
 ): any {
   const value = subBlockFields.get(blockId)?.get(subBlockId)
-  return value instanceof Y.Text ? value.toString() : value
+  const block =
+    subBlockFields.doc && readWorkflowMap(subBlockFields.doc).get(YJS_KEYS.BLOCKS)?.[blockId]
+  return readFieldValue(value, block, blockId, subBlockId)
 }
 
 export function readWorkflowSubBlockFieldValue(
@@ -154,16 +218,16 @@ export function setWorkflowSubBlockValues(
       } else {
         fields.set(subBlockId, new Y.Text(value))
       }
-    } else {
-      const toolInput =
-        Array.isArray(value) &&
-        getBlock(block.type)?.subBlocks.some(
-          ({ id, type }) => id === subBlockId && type === 'tool-input'
-        )
-      const next = toolInput ? assignToolInstanceIds(value, existing) : value
-      if (!fields.has(subBlockId) || existing instanceof Y.Text || !isEqual(existing, next)) {
-        fields.set(subBlockId, next)
-      }
+    } else if (
+      Array.isArray(value) &&
+      isToolInput(block.type, subBlockId) &&
+      value.every((row) => row && typeof row === 'object' && !Array.isArray(row))
+    ) {
+      doc.transact(() =>
+        setTools(fields, subBlockId, assignToolInstanceIds(value, blockId, subBlockId))
+      )
+    } else if (!fields.has(subBlockId) || !isEqual(existing, value)) {
+      fields.set(subBlockId, value)
     }
   }
 }
@@ -174,13 +238,24 @@ export function materializeWorkflowBlockFields(
   subBlockFields: Y.Map<Y.Map<any>>
 ): BlockState | null {
   const fields = subBlockFields.get(blockId)
-  if (!block || !fields) return block
+  if (!block) return block
   let nextBlock = block
-  for (const [subBlockId, field] of fields) {
-    const value = field instanceof Y.Text ? field.toString() : field
-    if (isEqual(block.subBlocks?.[subBlockId]?.value, value)) continue
+  function applyField(subBlockId: string, value: any) {
+    if (isEqual(nextBlock.subBlocks?.[subBlockId]?.value, value)) return
     if (nextBlock === block) nextBlock = { ...block, subBlocks: { ...block.subBlocks } }
-    nextBlock.subBlocks[subBlockId] = { ...block.subBlocks?.[subBlockId], id: subBlockId, value }
+    nextBlock.subBlocks[subBlockId] = {
+      ...nextBlock.subBlocks?.[subBlockId],
+      id: subBlockId,
+      value,
+    }
+  }
+  for (const [subBlockId, field] of fields ?? []) {
+    applyField(subBlockId, readFieldValue(field, block, blockId, subBlockId))
+  }
+  for (const { id, type } of getBlock(block.type)?.subBlocks ?? []) {
+    if (type === 'tool-input' && !fields?.has(id) && Array.isArray(block.subBlocks?.[id]?.value)) {
+      applyField(id, readFieldValue(undefined, block, blockId, id))
+    }
   }
   if (nextBlock !== block) {
     nextBlock.outputs = resolveOutputType(
