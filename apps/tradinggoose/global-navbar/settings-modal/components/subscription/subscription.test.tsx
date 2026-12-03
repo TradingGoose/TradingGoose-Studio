@@ -1,14 +1,20 @@
 /** @vitest-environment jsdom */
 
-import { act } from 'react'
+import { act, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
+import {
+  generalSettingsKeys,
+  setTelemetryEnabled,
+  useGeneralSettings,
+} from '@/hooks/queries/general-settings'
 import { getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
+import { useGeneralStore } from '@/stores/settings/general/store'
 import { Subscription } from './subscription'
 
 const mocks = vi.hoisted(() => ({
@@ -32,6 +38,7 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: 'user-1', email: 'user@example.com' } } }),
 }))
+vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
 
 vi.mock('@/lib/subscription/upgrade', () => ({
   useSubscriptionUpgrade: () => ({ handleUpgrade: mocks.handleUpgrade }),
@@ -126,9 +133,10 @@ vi.mock('../shared/usage-header', () => ({
   UsageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
 }))
 
-vi.mock('@/stores/settings/general/store', () => ({
-  useGeneralStore: () => false,
-}))
+function SettingsSync({ userId }: { userId: string }) {
+  useGeneralSettings({ userId })
+  return null
+}
 
 function tier(
   id: string,
@@ -265,11 +273,12 @@ describe('Subscription billing subject', () => {
     vi.clearAllMocks()
   })
 
-  function render(locale: LocaleCode = 'en', onOpenChange = vi.fn()) {
+  function render(locale: LocaleCode = 'en', onOpenChange = vi.fn(), children?: ReactNode) {
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+            {children}
             <Subscription onOpenChange={onOpenChange} />
           </NextIntlClientProvider>
         </QueryClientProvider>
@@ -277,6 +286,83 @@ describe('Subscription billing subject', () => {
     })
     return onOpenChange
   }
+
+  it('keeps billing notification changes independent of a saved telemetry opt-out', async () => {
+    const userId = 'user-1'
+    const queryKey = generalSettingsKeys.settings(userId)
+    const settings = {
+      theme: 'system',
+      preferredLocale: 'en',
+      billingUsageNotificationsEnabled: true,
+      telemetryEnabled: true,
+    }
+    queryClient.setQueryData(queryKey, { ...settings })
+    render('en', undefined, <SettingsSync userId={userId} />)
+
+    let releaseRead!: () => void
+    const slowRead = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    const requests = vi.mocked(fetch)
+    let oldReadSignal: AbortSignal | null | undefined
+    requests
+      .mockImplementationOnce(async (_input, init) => {
+        oldReadSignal = init?.signal
+        const stale = Response.json({ data: { ...settings } })
+        await slowRead
+        return stale
+      })
+      .mockImplementation(async (_input, init) => {
+        if (init?.method === 'PATCH') Object.assign(settings, JSON.parse(String(init.body)))
+        return Response.json({ data: settings })
+      })
+    const oldRead = queryClient.refetchQueries({ queryKey })
+    await act(async () => {
+      expect(await setTelemetryEnabled(queryClient, userId, false)).toBe(true)
+    })
+    expect(oldReadSignal?.aborted).toBe(true)
+    releaseRead()
+    await oldRead
+    expect(queryClient.getQueryData(queryKey)).toMatchObject({
+      telemetryEnabled: false,
+      billingUsageNotificationsEnabled: true,
+    })
+
+    const preferences: boolean[] = []
+    const unsubscribe = useGeneralStore.subscribe((state) =>
+      preferences.push(state.telemetryEnabled)
+    )
+    vi.stubGlobal('PointerEvent', MouseEvent)
+    try {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[role="switch"]')!.click()
+        await vi.waitFor(() => expect(settings.billingUsageNotificationsEnabled).toBe(false))
+      })
+      const patches = requests.mock.calls.filter(([, init]) => init?.method === 'PATCH')
+      expect(patches.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { telemetryEnabled: false },
+        { billingUsageNotificationsEnabled: false },
+      ])
+      expect(queryClient.getQueryData(queryKey)).toMatchObject({
+        telemetryEnabled: false,
+        billingUsageNotificationsEnabled: false,
+      })
+      expect(useGeneralStore.getState().telemetryEnabled).toBe(false)
+      expect(preferences).not.toContain(true)
+
+      settings.telemetryEnabled = true
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey })
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+      expect(useGeneralStore.getState().telemetryEnabled).toBe(true)
+      render('en', undefined, <SettingsSync userId='other-account' />)
+      expect(useGeneralStore.getState().telemetryUserId).toBeNull()
+    } finally {
+      unsubscribe()
+      vi.unstubAllGlobals()
+    }
+  })
 
   it('uses the exact workspace billing organization while keeping redemption user-scoped', () => {
     mocks.workspaceSettings = workspaceBillingOwner({

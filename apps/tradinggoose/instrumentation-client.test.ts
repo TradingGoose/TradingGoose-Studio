@@ -1,5 +1,8 @@
 /** @vitest-environment jsdom */
+
+import { QueryClient } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { setTelemetryEnabled } from './hooks/queries/general-settings'
 import { canCollectClientTelemetry, queueTelemetry, sendTelemetry } from './lib/telemetry/client'
 import { useGeneralStore } from './stores/settings/general/store'
 import './instrumentation-client'
@@ -8,7 +11,11 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.mocked(fetch).mockClear()
   document.documentElement.dataset.telemetryDisabled = '0'
-  useGeneralStore.setState({ telemetryEnabled: true, isTelemetryLoading: false })
+  useGeneralStore.setState({
+    telemetryEnabled: true,
+    telemetryUserId: 'alice',
+    isTelemetryLoading: false,
+  })
 })
 afterEach(() => {
   useGeneralStore.setState({ telemetryEnabled: false })
@@ -39,12 +46,50 @@ it('discards queued events when the account opts out', () => {
   expect(fetch).not.toHaveBeenCalled()
 })
 
+it('drops early errors before the current account preference has loaded', async () => {
+  useGeneralStore.setState({ telemetryUserId: null })
+  window.dispatchEvent(new Event('error'))
+  useGeneralStore.setState({ telemetryUserId: 'alice' })
+  await vi.runAllTimersAsync()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('persists only preferences and ignores in-flight mutations and account identity on reload', async () => {
+  const preferences = {
+    telemetryEnabled: false,
+    theme: 'dark',
+    isBillingUsageNotificationsEnabled: false,
+  } as const
+  useGeneralStore.setState({ ...preferences, isTelemetryLoading: true, isThemeLoading: true })
+  const saved = vi.mocked(localStorage.setItem).mock.lastCall![1]
+  expect(JSON.parse(saved).state).toEqual(preferences)
+  vi.mocked(localStorage.getItem).mockReturnValueOnce(
+    JSON.stringify({
+      state: {
+        ...preferences,
+        isTelemetryLoading: true,
+        isThemeLoading: true,
+        telemetryUserId: 'alice',
+      },
+      version: 0,
+    })
+  )
+  useGeneralStore.setState(useGeneralStore.getInitialState())
+  await useGeneralStore.persist.rehydrate()
+  expect(useGeneralStore.getState()).toMatchObject({
+    ...preferences,
+    isTelemetryLoading: false,
+    isThemeLoading: false,
+    telemetryUserId: null,
+  })
+})
+
 it.each([200, 500])(
   'enables collection only after a successful preference write (%s)',
   async (status) => {
     useGeneralStore.setState({ telemetryEnabled: false })
     vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status }))
-    const write = useGeneralStore.getState().setTelemetryEnabled(true)
+    const write = setTelemetryEnabled(new QueryClient(), 'alice', true)
     expect(canCollectClientTelemetry()).toBe(false)
     queueTelemetry({ category: 'error', action: 'unhandled_error' })
     await write

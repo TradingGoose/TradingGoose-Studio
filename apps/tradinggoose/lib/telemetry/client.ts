@@ -11,6 +11,7 @@ export function canCollectClientTelemetry() {
     !isTelemetryDisabled() &&
     typeof window !== 'undefined' &&
     useGeneralStore.persist?.hasHydrated() &&
+    !!useGeneralStore.getState().telemetryUserId &&
     useGeneralStore.getState().telemetryEnabled
   )
 }

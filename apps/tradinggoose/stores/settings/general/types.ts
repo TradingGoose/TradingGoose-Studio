@@ -1,6 +1,7 @@
 export interface General {
   theme: 'system' | 'light' | 'dark'
   telemetryEnabled: boolean
+  telemetryUserId: string | null
   isLoading: boolean
   error: string | null
   isThemeLoading: boolean
@@ -11,7 +12,6 @@ export interface General {
 export interface GeneralActions {
   setSettings: (settings: Partial<General>) => void
   setTheme: (theme: 'system' | 'light' | 'dark') => Promise<void>
-  setTelemetryEnabled: (enabled: boolean) => Promise<void>
   updateSetting: <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => Promise<void>
 }
 

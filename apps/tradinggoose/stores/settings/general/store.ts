@@ -6,6 +6,14 @@ import type { General, GeneralStore } from '@/stores/settings/general/types'
 
 const logger = createLogger('GeneralStore')
 
+function persistedPreferences({
+  theme,
+  telemetryEnabled,
+  isBillingUsageNotificationsEnabled,
+}: GeneralStore) {
+  return { theme, telemetryEnabled, isBillingUsageNotificationsEnabled }
+}
+
 export const useGeneralStore = create<GeneralStore>()(
   devtools(
     persist(
@@ -13,6 +21,7 @@ export const useGeneralStore = create<GeneralStore>()(
         const store: General = {
           theme: 'system',
           telemetryEnabled: true,
+          telemetryUserId: null,
           isLoading: false,
           error: null,
           isThemeLoading: false,
@@ -51,19 +60,6 @@ export const useGeneralStore = create<GeneralStore>()(
               throw error
             }
           },
-          setTelemetryEnabled: async (telemetryEnabled) => {
-            if (get().isTelemetryLoading) return
-
-            const previous = get().telemetryEnabled
-            set({ telemetryEnabled: false, isTelemetryLoading: true })
-            try {
-              await get().updateSetting('telemetryEnabled', telemetryEnabled)
-              set({ telemetryEnabled, isTelemetryLoading: false })
-            } catch (error) {
-              set({ telemetryEnabled: previous, isTelemetryLoading: false })
-              logger.error('Failed to update telemetryEnabled, rolled back:', error)
-            }
-          },
           updateSetting: async (key, value) => {
             try {
               const response = await fetch('/api/users/me/settings', {
@@ -87,6 +83,11 @@ export const useGeneralStore = create<GeneralStore>()(
       },
       {
         name: 'general-settings',
+        partialize: persistedPreferences,
+        merge: (saved, current) => ({
+          ...current,
+          ...persistedPreferences({ ...current, ...(saved as Partial<General>) }),
+        }),
       }
     ),
     { name: 'general-store' }

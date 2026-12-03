@@ -17,7 +17,7 @@ it('drains pending shifts and resumes only permitted cached views without sampli
   vi.stubGlobal(
     'PerformanceObserver',
     class {
-      static supportedEntryTypes = ['layout-shift']
+      static supportedEntryTypes = ['layout-shift', 'largest-contentful-paint', 'first-input']
       observe = observe
       disconnect = disconnect
       takeRecords = takeRecords
@@ -27,23 +27,44 @@ it('drains pending shifts and resumes only permitted cached views without sampli
     }
   )
   const sample = vi.spyOn(Math, 'random').mockReturnValue(0)
+  vi.spyOn(performance, 'now').mockReturnValue(100)
   const grant = (allowed: boolean) => {
     vi.mocked(canCollectClientTelemetry).mockReturnValue(allowed)
     useGeneralStore.setState({ telemetryEnabled: allowed })
   }
-  const shift = (value: number, hadRecentInput = false) => ({
+  const shift = (value: number, hadRecentInput = false, startTime = 100) => ({
     entryType: 'layout-shift',
+    startTime,
     value,
     hadRecentInput,
   })
   const restore = () =>
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
   await import('./instrumentation-client')
-  grant(true)
   window.dispatchEvent(new Event('load'))
+  expect(observe).not.toHaveBeenCalled()
+  grant(true)
   expect(observe).toHaveBeenCalledWith({ type: 'layout-shift', buffered: true })
-  deliver([shift(0.25)])
-  takeRecords.mockReturnValueOnce([shift(0.125), shift(1, true)])
+  deliver([
+    shift(1, false, 99),
+    { entryType: 'largest-contentful-paint', startTime: 99 },
+    { entryType: 'first-input', startTime: 99, processingStart: 104 },
+  ])
+  expect(queueTelemetry).not.toHaveBeenCalled()
+  deliver([
+    shift(0.25),
+    { entryType: 'largest-contentful-paint', startTime: 101 },
+    { entryType: 'first-input', startTime: 102, processingStart: 105 },
+  ])
+  expect(queueTelemetry).toHaveBeenCalledWith(
+    expect.objectContaining({ label: 'FID', value: 3 }),
+    false
+  )
+  expect(queueTelemetry).toHaveBeenCalledWith(
+    expect.objectContaining({ label: 'LCP', value: 101 }),
+    false
+  )
+  takeRecords.mockReturnValueOnce([shift(0.125), shift(1, true), shift(1, false, 99)])
   window.dispatchEvent(new Event('pagehide'))
   expect(queueTelemetry).toHaveBeenLastCalledWith(
     expect.objectContaining({ label: 'CLS', value: 0.375 }),
@@ -52,10 +73,10 @@ it('drains pending shifts and resumes only permitted cached views without sampli
   expect(flushTelemetry).toHaveBeenLastCalledWith(true)
   expect(disconnect).toHaveBeenCalledOnce()
   window.dispatchEvent(new Event('pageshow'))
-  expect(observe).toHaveBeenCalledTimes(1)
+  expect(observe).toHaveBeenCalledTimes(3)
   restore()
-  expect(observe).toHaveBeenCalledTimes(2)
-  expect(observe).toHaveBeenLastCalledWith({ type: 'layout-shift', buffered: false })
+  expect(observe).toHaveBeenCalledTimes(6)
+  expect(observe).toHaveBeenCalledWith({ type: 'layout-shift', buffered: false })
   takeRecords.mockReturnValueOnce([shift(0.5)])
   window.dispatchEvent(new Event('pagehide'))
   expect(queueTelemetry).toHaveBeenLastCalledWith(
@@ -64,7 +85,7 @@ it('drains pending shifts and resumes only permitted cached views without sampli
   )
   grant(false)
   restore()
-  expect(observe).toHaveBeenCalledTimes(2)
+  expect(observe).toHaveBeenCalledTimes(6)
   expect(sample).toHaveBeenCalledOnce()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()

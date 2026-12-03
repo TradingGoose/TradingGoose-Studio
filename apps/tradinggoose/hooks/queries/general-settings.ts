@@ -1,5 +1,5 @@
-import { useEffect } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useLayoutEffect } from 'react'
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query'
 import { defaultLocale, isLocaleCode, type LocaleCode } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
 
@@ -15,8 +15,12 @@ export interface GeneralSettings {
   billingUsageNotificationsEnabled: boolean
 }
 
-export async function fetchGeneralSettings(): Promise<GeneralSettings> {
-  const response = await fetch('/api/users/me/settings')
+export async function fetchGeneralSettings({
+  signal,
+}: {
+  signal: AbortSignal
+}): Promise<GeneralSettings> {
+  const response = await fetch('/api/users/me/settings', { signal })
 
   if (!response.ok) {
     throw new Error('Failed to fetch general settings')
@@ -27,9 +31,40 @@ export async function fetchGeneralSettings(): Promise<GeneralSettings> {
   return {
     theme: data.theme || 'system',
     preferredLocale: isLocaleCode(data.preferredLocale) ? data.preferredLocale : defaultLocale,
-    telemetryEnabled: data.telemetryEnabled ?? true,
+    telemetryEnabled: data.telemetryEnabled === true,
     billingUsageNotificationsEnabled: data.billingUsageNotificationsEnabled ?? true,
   }
+}
+
+export async function setTelemetryEnabled(
+  queryClient: QueryClient,
+  userId: string,
+  telemetryEnabled: boolean
+) {
+  const state = useGeneralStore.getState()
+  if (state.telemetryUserId !== userId || state.isTelemetryLoading) return false
+
+  useGeneralStore.setState({ telemetryEnabled: false, isTelemetryLoading: true })
+  try {
+    await state.updateSetting('telemetryEnabled', telemetryEnabled)
+  } catch {
+    if (useGeneralStore.getState().telemetryUserId === userId) {
+      useGeneralStore.setState({
+        telemetryEnabled: state.telemetryEnabled,
+        isTelemetryLoading: false,
+      })
+    }
+    return false
+  }
+
+  const queryKey = generalSettingsKeys.settings(userId)
+  await queryClient.cancelQueries({ queryKey, exact: true })
+  queryClient.setQueryData<GeneralSettings>(queryKey, (settings) =>
+    settings ? { ...settings, telemetryEnabled } : settings
+  )
+  if (useGeneralStore.getState().telemetryUserId !== userId) return false
+  useGeneralStore.setState({ telemetryEnabled, isTelemetryLoading: false })
+  return true
 }
 
 export async function patchBillingUsageNotifications(value: boolean): Promise<void> {
@@ -62,6 +97,7 @@ export function useGeneralSettings({
   enabled?: boolean
   userId: string | null
 }) {
+  const queryClient = useQueryClient()
   const query = useQuery({
     queryKey: generalSettingsKeys.settings(userId),
     queryFn: fetchGeneralSettings,
@@ -69,12 +105,19 @@ export function useGeneralSettings({
     staleTime: 60 * 60 * 1000,
   })
 
-  useEffect(() => {
-    if (!userId || !query.data) return
-
+  useLayoutEffect(() => {
+    const settings = enabled && userId && query.data
+    if (!settings || useGeneralStore.getState().telemetryUserId !== userId) {
+      useGeneralStore.setState({ telemetryUserId: null, isTelemetryLoading: false })
+    }
+    if (!settings || settings !== queryClient.getQueryData(generalSettingsKeys.settings(userId)))
+      return
     const state = useGeneralStore.getState()
-    state.setSettings(getGeneralSettingsResponsePatch(query.data, state))
-  }, [query.data, query.dataUpdatedAt, userId])
+    state.setSettings({
+      ...getGeneralSettingsResponsePatch(settings, state),
+      telemetryUserId: userId,
+    })
+  }, [enabled, queryClient, query.data, query.dataUpdatedAt, userId])
 
   return query
 }
