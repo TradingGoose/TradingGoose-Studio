@@ -212,12 +212,7 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
 
   const readSub = (bId: string, key: string) => blocks[bId]?.subBlocks?.[key]?.value ?? null
 
-  const rawAccessiblePrefixes = useAccessibleReferencePrefixes(blockId)
-
-  const combinedAccessiblePrefixes = useMemo(() => {
-    if (!rawAccessiblePrefixes) return new Set<string>()
-    return new Set<string>(rawAccessiblePrefixes)
-  }, [rawAccessiblePrefixes])
+  const accessiblePrefixes = useAccessibleReferencePrefixes(blockId)
 
   const getMergedSubBlocks = useCallback(
     (targetBlockId: string): Record<string, any> => {
@@ -351,17 +346,12 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
           } else {
             blockTags = []
           }
-        } else if (sourceBlock?.triggerMode && blockConfig.triggers?.enabled) {
-          // Use selected trigger from subblocks to determine outputs
-          const dynamicOutputs = getBlockOutputPaths(sourceBlock.type, mergedSubBlocks, true)
-          if (dynamicOutputs.length > 0) {
-            blockTags = dynamicOutputs.map((path) => `${normalizedBlockName}.${path}`)
-          } else {
-            const outputPaths = getBlockOutputPaths(sourceBlock.type, mergedSubBlocks, true)
-            blockTags = outputPaths.map((path) => `${normalizedBlockName}.${path}`)
-          }
         } else {
-          const outputPaths = getBlockOutputPaths(sourceBlock.type, mergedSubBlocks, false)
+          const outputPaths = getBlockOutputPaths(
+            sourceBlock.type,
+            mergedSubBlocks,
+            sourceBlock.triggerMode
+          )
           blockTags = outputPaths.map((path) => `${normalizedBlockName}.${path}`)
         }
       }
@@ -510,11 +500,7 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
     const blockTagGroups: BlockTagGroup[] = []
     const allBlockTags: string[] = []
 
-    // Use the combinedAccessiblePrefixes to iterate through accessible blocks
-    const accessibleBlockIds = combinedAccessiblePrefixes
-      ? Array.from(combinedAccessiblePrefixes)
-      : []
-    for (const accessibleBlockId of accessibleBlockIds) {
+    for (const accessibleBlockId of accessiblePrefixes ?? []) {
       const accessibleBlock = blocks[accessibleBlockId]
       if (!accessibleBlock) continue
 
@@ -527,7 +513,6 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
       }
 
       const blockConfig = getBlock(accessibleBlock.type)
-      const blockState = blocks[accessibleBlockId]
 
       if (!blockConfig) continue
 
@@ -579,19 +564,12 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
       } else if (!blockConfig.outputs || Object.keys(blockConfig.outputs).length === 0) {
         blockTags = [normalizedBlockName]
       } else {
-        if (blockState?.triggerMode && blockConfig.triggers?.enabled) {
-          // Use selected trigger (from subblocks) rather than defaulting to the first one
-          const dynamicOutputs = getBlockOutputPaths(accessibleBlock.type, mergedSubBlocks, true)
-          if (dynamicOutputs.length > 0) {
-            blockTags = dynamicOutputs.map((path) => `${normalizedBlockName}.${path}`)
-          } else {
-            const outputPaths = getBlockOutputPaths(accessibleBlock.type, mergedSubBlocks, true)
-            blockTags = outputPaths.map((path) => `${normalizedBlockName}.${path}`)
-          }
-        } else {
-          const outputPaths = getBlockOutputPaths(accessibleBlock.type, mergedSubBlocks, false)
-          blockTags = outputPaths.map((path) => `${normalizedBlockName}.${path}`)
-        }
+        const outputPaths = getBlockOutputPaths(
+          accessibleBlock.type,
+          mergedSubBlocks,
+          accessibleBlock.triggerMode
+        )
+        blockTags = outputPaths.map((path) => `${normalizedBlockName}.${path}`)
       }
 
       blockTags = ensureRootTag(blockTags, normalizedBlockName)
@@ -649,7 +627,7 @@ export const TagDropdown: React.FC<TagDropdownProps> = ({
     }
   }, [
     activeSourceBlockId,
-    combinedAccessiblePrefixes,
+    accessiblePrefixes,
     blockId,
     blocks,
     edges,

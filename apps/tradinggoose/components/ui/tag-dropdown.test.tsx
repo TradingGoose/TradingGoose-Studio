@@ -22,772 +22,34 @@ import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/w
 
 vi.unmock('@/blocks/registry')
 
-// Mock getTool function for testing tool output types
-vi.mock('@/lib/get-tool', () => ({
-  getTool: vi.fn((toolId: string) => {
-    // Mock different tool configurations for testing
-    const mockTools: Record<string, any> = {
-      exa_search: {
-        outputs: {
-          results: {
-            type: 'array',
-            description: 'Search results with titles, URLs, and text snippets',
-            items: {
-              type: 'object',
-              properties: {
-                title: { type: 'string', description: 'The title of the search result' },
-                url: { type: 'string', description: 'The URL of the search result' },
-                score: { type: 'number', description: 'Relevance score for the search result' },
-              },
-            },
-          },
-        },
-      },
-      pinecone_search_text: {
-        outputs: {
-          matches: {
-            type: 'array',
-            description: 'Search results with ID, score, and metadata',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string', description: 'Vector ID' },
-                score: { type: 'number', description: 'Similarity score' },
-                metadata: { type: 'object', description: 'Associated metadata' },
-              },
-            },
-          },
-          usage: {
-            type: 'object',
-            description: 'Usage statistics including tokens, read units, and rerank units',
-            properties: {
-              total_tokens: { type: 'number', description: 'Total tokens used for embedding' },
-              read_units: { type: 'number', description: 'Read units consumed' },
-              rerank_units: { type: 'number', description: 'Rerank units used' },
-            },
-          },
-        },
-      },
-      notion_query_database: {
-        outputs: {
-          content: {
-            type: 'string',
-            description: 'Formatted list of database entries with their properties',
-          },
-          metadata: {
-            type: 'object',
-            description:
-              'Query metadata including total results count, pagination info, and raw results array',
-            properties: {
-              totalResults: { type: 'number', description: 'Number of results returned' },
-              hasMore: { type: 'boolean', description: 'Whether more results are available' },
-              results: {
-                type: 'array',
-                description: 'Raw Notion page objects',
-                items: {
-                  type: 'object',
-                  properties: {
-                    id: { type: 'string', description: 'Page ID' },
-                    properties: { type: 'object', description: 'Page properties' },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    }
-    return mockTools[toolId] || null
-  }),
-}))
-
-// Mock getBlock function for testing
-vi.mock('@/lib/get-block', () => ({
-  getBlock: vi.fn((blockType: string) => {
-    const mockBlockConfigs: Record<string, any> = {
-      exa: {
-        tools: {
-          config: {
-            tool: ({ operation }: { operation: string }) => `exa_${operation}`,
-          },
-        },
-      },
-      tools: {
-        tools: {
-          config: {
-            tool: ({ operation }: { operation: string }) => `pinecone_${operation}`,
-          },
-        },
-      },
-      notion: {
-        tools: {
-          config: {
-            tool: ({ operation }: { operation: string }) => `notion_${operation}`,
-          },
-        },
-      },
-    }
-    return mockBlockConfigs[blockType] || null
-  }),
-}))
-
-vi.mock('@/stores/workflows/registry/store', () => ({
-  useWorkflowRegistry: vi.fn((selector?: (state: any) => any) => {
-    const state = {
-      getActiveWorkflowId: () => 'test-workflow',
-    }
-    return typeof selector === 'function' ? selector(state) : state
-  }),
-}))
-
 vi.mock('@/lib/yjs/use-workflow-doc', () => ({
-  useWorkflowBlocks: vi.fn(() => ({})),
-  useWorkflowEdges: vi.fn(() => []),
-  useWorkflowLoops: vi.fn(() => ({})),
-  useWorkflowParallels: vi.fn(() => ({})),
-  useWorkflowVariables: vi.fn(() => ({})),
+  useWorkflowBlocks: vi.fn(),
+  useWorkflowEdges: vi.fn(),
+  useWorkflowLoops: vi.fn(),
+  useWorkflowParallels: vi.fn(),
+  useWorkflowVariables: vi.fn(),
 }))
 
-vi.mock('@/lib/yjs/workflow-session-registry', () => ({
-  getRegisteredWorkflowSession: vi.fn(() => null),
-}))
-
-vi.mock('@/lib/yjs/workflow-session', () => ({
-  getWorkflowSnapshot: vi.fn(() => ({ blocks: {}, edges: [], loops: {}, parallels: {} })),
-  getVariablesSnapshot: vi.fn(() => ({})),
-}))
-
-// Mock trigger functions
-vi.mock('@/triggers/utils', () => ({
-  getTriggersByWebhookProvider: vi.fn((provider: string) => {
-    const mockTriggers: Record<string, any[]> = {
-      outlook: [
-        {
-          id: 'outlook_poller',
-          name: 'Outlook Email Trigger',
-          outputs: {
-            email: {
-              id: { type: 'string', description: 'Outlook message ID' },
-              conversationId: { type: 'string', description: 'Outlook conversation ID' },
-              subject: { type: 'string', description: 'Email subject line' },
-              hasAttachments: { type: 'boolean', description: 'Whether email has attachments' },
-              isRead: { type: 'boolean', description: 'Whether email is read' },
-              from: { type: 'string', description: 'Email sender' },
-              to: { type: 'string', description: 'Email recipient' },
-              cc: { type: 'string', description: 'CC recipients' },
-              date: { type: 'string', description: 'Email date' },
-              bodyText: { type: 'string', description: 'Email body text' },
-              bodyHtml: { type: 'string', description: 'Email body HTML' },
-              folderId: { type: 'string', description: 'Folder ID' },
-              messageId: { type: 'string', description: 'Message ID' },
-              threadId: { type: 'string', description: 'Thread ID' },
-            },
-            timestamp: { type: 'string', description: 'Event timestamp' },
-            rawEmail: {
-              type: 'json',
-              description: 'Complete raw email data from Microsoft Graph API',
-            },
-          },
-        },
-      ],
-      slack: [
-        {
-          id: 'slack_message',
-          name: 'Slack Message Trigger',
-          outputs: {
-            message: {
-              text: { type: 'string', description: 'Message text' },
-              user: { type: 'string', description: 'User ID' },
-              channel: { type: 'string', description: 'Channel ID' },
-              timestamp: { type: 'string', description: 'Message timestamp' },
-            },
-            channel: { type: 'string', description: 'Channel information' },
-          },
-        },
-      ],
-    }
-    return mockTriggers[provider] || []
-  }),
-}))
-
-describe('TagDropdown Trigger Output Parsing', () => {
-  it.concurrent('should parse trigger outputs correctly for outlook trigger', () => {
-    // Mock getTriggersByWebhookProvider function directly
-    const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-      const mockTriggers: Record<string, any[]> = {
-        outlook: [
-          {
-            id: 'outlook_poller',
-            name: 'Outlook Email Trigger',
-            outputs: {
-              email: {
-                id: { type: 'string', description: 'Outlook message ID' },
-                conversationId: { type: 'string', description: 'Outlook conversation ID' },
-                subject: { type: 'string', description: 'Email subject line' },
-                hasAttachments: { type: 'boolean', description: 'Whether email has attachments' },
-                isRead: { type: 'boolean', description: 'Whether email is read' },
-              },
-              timestamp: { type: 'string', description: 'Event timestamp' },
-              rawEmail: { type: 'json', description: 'Complete raw email data' },
-            },
-          },
-        ],
-      }
-      return mockTriggers[provider] || []
-    })
-
-    const triggers = getTriggersByWebhookProvider('outlook')
-    const firstTrigger = triggers[0]
-
-    expect(firstTrigger).toBeDefined()
-    expect(firstTrigger.outputs).toBeDefined()
-    expect(firstTrigger.outputs.email).toBeDefined()
-    expect(firstTrigger.outputs.timestamp).toBeDefined()
-    expect(firstTrigger.outputs.rawEmail).toBeDefined()
-
-    // Verify email nested properties
-    expect(firstTrigger.outputs.email.id.type).toBe('string')
-    expect(firstTrigger.outputs.email.subject.type).toBe('string')
-    expect(firstTrigger.outputs.email.hasAttachments.type).toBe('boolean')
-    expect(firstTrigger.outputs.email.isRead.type).toBe('boolean')
-  })
-
-  it.concurrent(
-    'should get correct output type for trigger paths using getOutputTypeForPath',
-    () => {
-      // Mock getTriggersByWebhookProvider function directly
-      const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-        const mockTriggers: Record<string, any[]> = {
-          outlook: [
-            {
-              id: 'outlook_poller',
-              outputs: {
-                email: {
-                  id: { type: 'string' },
-                  subject: { type: 'string' },
-                  hasAttachments: { type: 'boolean' },
-                  isRead: { type: 'boolean' },
-                  from: { type: 'string' },
-                  to: { type: 'string' },
-                },
-                timestamp: { type: 'string' },
-                rawEmail: { type: 'json' },
-              },
-            },
-          ],
-        }
-        return mockTriggers[provider] || []
-      })
-
-      // Mock the getOutputTypeForPath function behavior for triggers
-      const getOutputTypeForPath = (
-        block: any,
-        blockConfig: any,
-        blockId: string,
-        outputPath: string
-      ): string => {
-        if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-          const triggers = getTriggersByWebhookProvider(block.type)
-          const firstTrigger = triggers[0]
-
-          if (firstTrigger?.outputs) {
-            const pathParts = outputPath.split('.')
-            let currentObj: any = firstTrigger.outputs
-
-            for (const part of pathParts) {
-              if (currentObj && typeof currentObj === 'object') {
-                currentObj = currentObj[part]
-              } else {
-                break
-              }
-            }
-
-            if (
-              currentObj &&
-              typeof currentObj === 'object' &&
-              'type' in currentObj &&
-              currentObj.type
-            ) {
-              return currentObj.type
-            }
-          }
-        }
-
-        return 'any'
-      }
-
-      const block = {
-        id: 'outlook1',
-        type: 'outlook',
-        triggerMode: true,
-      }
-
-      const blockConfig = {
-        triggers: { enabled: true },
-      }
-
-      // Test top-level trigger outputs
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'timestamp')).toBe('string')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'rawEmail')).toBe('json')
-
-      // Test nested email properties
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.id')).toBe('string')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.subject')).toBe('string')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.hasAttachments')).toBe(
-        'boolean'
-      )
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.isRead')).toBe('boolean')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.from')).toBe('string')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.to')).toBe('string')
-
-      // Test non-existent paths
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email.nonexistent')).toBe('any')
-      expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'nonexistent')).toBe('any')
-    }
-  )
-
-  it.concurrent('should handle trigger output navigation for parent objects', () => {
-    const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-      const mockTriggers: Record<string, any[]> = {
-        outlook: [
-          {
-            outputs: {
-              email: {
-                id: { type: 'string' },
-                subject: { type: 'string' },
-              },
-              timestamp: { type: 'string' },
-            },
-          },
-        ],
-      }
-      return mockTriggers[provider] || []
-    })
-
-    const getOutputTypeForPath = (
-      block: any,
-      blockConfig: any,
-      blockId: string,
-      outputPath: string
-    ): string => {
-      if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-        const triggers = getTriggersByWebhookProvider(block.type)
-        const firstTrigger = triggers[0]
-
-        if (firstTrigger?.outputs) {
-          const pathParts = outputPath.split('.')
-          let currentObj: any = firstTrigger.outputs
-
-          for (const part of pathParts) {
-            if (currentObj && typeof currentObj === 'object') {
-              currentObj = currentObj[part]
-            } else {
-              break
-            }
-          }
-
-          if (
-            currentObj &&
-            typeof currentObj === 'object' &&
-            'type' in currentObj &&
-            currentObj.type
-          ) {
-            return currentObj.type
-          }
-
-          // Check if currentObj is a parent object with nested properties
-          if (currentObj && typeof currentObj === 'object' && !('type' in currentObj)) {
-            return 'object'
-          }
-        }
-      }
-
-      return 'any'
-    }
-
-    const block = {
-      id: 'outlook1',
-      type: 'outlook',
-      triggerMode: true,
-    }
-
-    const blockConfig = {
-      triggers: { enabled: true },
-    }
-
-    // Test parent object (email should be treated as object type)
-    expect(getOutputTypeForPath(block, blockConfig, 'outlook1', 'email')).toBe('object')
-  })
-
-  it.concurrent('should return "any" for non-trigger blocks', () => {
-    const getOutputTypeForPath = (
-      block: any,
-      blockConfig: any,
-      blockId: string,
-      outputPath: string
-    ): string => {
-      if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-        const { getTriggersByWebhookProvider } = require('@/triggers/utils')
-        const triggers = getTriggersByWebhookProvider(block.type)
-        const firstTrigger = triggers[0]
-
-        if (firstTrigger?.outputs) {
-          const pathParts = outputPath.split('.')
-          let currentObj: any = firstTrigger.outputs
-
-          for (const part of pathParts) {
-            if (currentObj && typeof currentObj === 'object') {
-              currentObj = currentObj[part]
-            } else {
-              break
-            }
-          }
-
-          if (
-            currentObj &&
-            typeof currentObj === 'object' &&
-            'type' in currentObj &&
-            currentObj.type
-          ) {
-            return currentObj.type
-          }
-        }
-      }
-
-      return 'any'
-    }
-
-    // Test block without trigger mode
-    const normalBlock = {
-      id: 'outlook1',
-      type: 'outlook',
-      triggerMode: false,
-    }
-
-    const blockConfig = {
-      triggers: { enabled: true },
-    }
-
-    expect(getOutputTypeForPath(normalBlock, blockConfig, 'outlook1', 'email.id')).toBe('any')
-
-    // Test block with trigger mode but triggers not enabled
-    const triggerBlockNoConfig = {
-      id: 'outlook1',
-      type: 'outlook',
-      triggerMode: true,
-    }
-
-    const noTriggersConfig = {
-      triggers: { enabled: false },
-    }
-
-    expect(
-      getOutputTypeForPath(triggerBlockNoConfig, noTriggersConfig, 'outlook1', 'email.id')
-    ).toBe('any')
-  })
-
-  it.concurrent('should handle different trigger providers correctly', () => {
-    const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-      const mockTriggers: Record<string, any[]> = {
-        slack: [
-          {
-            outputs: {
-              message: {
-                text: { type: 'string' },
-                user: { type: 'string' },
-                channel: { type: 'string' },
-              },
-              channel: { type: 'string' },
-            },
-          },
-        ],
-      }
-      return mockTriggers[provider] || []
-    })
-
-    const getOutputTypeForPath = (
-      block: any,
-      blockConfig: any,
-      blockId: string,
-      outputPath: string
-    ): string => {
-      if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-        const triggers = getTriggersByWebhookProvider(block.type)
-        const firstTrigger = triggers[0]
-
-        if (firstTrigger?.outputs) {
-          const pathParts = outputPath.split('.')
-          let currentObj: any = firstTrigger.outputs
-
-          for (const part of pathParts) {
-            if (currentObj && typeof currentObj === 'object') {
-              currentObj = currentObj[part]
-            } else {
-              break
-            }
-          }
-
-          if (
-            currentObj &&
-            typeof currentObj === 'object' &&
-            'type' in currentObj &&
-            currentObj.type
-          ) {
-            return currentObj.type
-          }
-        }
-      }
-
-      return 'any'
-    }
-
-    // Test Slack trigger
-    const slackBlock = {
-      id: 'slack1',
-      type: 'slack',
-      triggerMode: true,
-    }
-
-    const blockConfig = {
-      triggers: { enabled: true },
-    }
-
-    expect(getOutputTypeForPath(slackBlock, blockConfig, 'slack1', 'message.text')).toBe('string')
-    expect(getOutputTypeForPath(slackBlock, blockConfig, 'slack1', 'message.user')).toBe('string')
-    expect(getOutputTypeForPath(slackBlock, blockConfig, 'slack1', 'channel')).toBe('string')
-  })
-
-  it.concurrent('should handle malformed or missing trigger configurations gracefully', () => {
-    const getOutputTypeForPath = (
-      block: any,
-      blockConfig: any,
-      blockId: string,
-      outputPath: string
-    ): string => {
-      if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-        try {
-          const { getTriggersByWebhookProvider } = require('@/triggers/utils')
-          const triggers = getTriggersByWebhookProvider(block.type)
-          const firstTrigger = triggers[0]
-
-          if (firstTrigger?.outputs) {
-            const pathParts = outputPath.split('.')
-            let currentObj: any = firstTrigger.outputs
-
-            for (const part of pathParts) {
-              if (currentObj && typeof currentObj === 'object') {
-                currentObj = currentObj[part]
-              } else {
-                break
-              }
-            }
-
-            if (
-              currentObj &&
-              typeof currentObj === 'object' &&
-              'type' in currentObj &&
-              currentObj.type
-            ) {
-              return currentObj.type
-            }
-          }
-        } catch (error) {
-          return 'any'
-        }
-      }
-
-      return 'any'
-    }
-
-    // Test with unknown trigger provider
-    const unknownBlock = {
-      id: 'unknown1',
-      type: 'unknown_provider',
-      triggerMode: true,
-    }
-
-    const blockConfig = {
-      triggers: { enabled: true },
-    }
-
-    expect(getOutputTypeForPath(unknownBlock, blockConfig, 'unknown1', 'any.path')).toBe('any')
-
-    // Test with null/undefined configurations
-    expect(getOutputTypeForPath(null, blockConfig, 'test', 'path')).toBe('any')
-    expect(getOutputTypeForPath(unknownBlock, null, 'test', 'path')).toBe('any')
-  })
-
-  it.concurrent('should generate correct trigger output tags for dropdown', () => {
-    const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-      const mockTriggers: Record<string, any[]> = {
-        outlook: [
-          {
-            outputs: {
-              email: {
-                id: { type: 'string' },
-                subject: { type: 'string' },
-                hasAttachments: { type: 'boolean' },
-                isRead: { type: 'boolean' },
-              },
-              timestamp: { type: 'string' },
-              rawEmail: { type: 'json' },
-            },
-          },
-        ],
-        slack: [
-          {
-            outputs: {
-              message: {
-                text: { type: 'string' },
-                user: { type: 'string' },
-              },
-              channel: { type: 'string' },
-            },
-          },
-        ],
-      }
-      return mockTriggers[provider] || []
-    })
-
-    // Mock trigger output tag generation
-    const generateTriggerOutputTags = (blockType: string, blockId: string): string[] => {
-      const triggers = getTriggersByWebhookProvider(blockType)
-      const firstTrigger = triggers[0]
-
-      if (!firstTrigger?.outputs) return []
-
-      const tags: string[] = []
-      const normalizedBlockId = blockId.replace(/\s+/g, '').toLowerCase()
-
-      const traverseOutputs = (outputs: any, prefix = '') => {
-        for (const [key, output] of Object.entries(outputs)) {
-          const currentPath = prefix ? `${prefix}.${key}` : key
-          const fullTag = `${normalizedBlockId}.${currentPath}`
-
-          tags.push(fullTag)
-
-          // If this is a parent object with nested properties, recurse
-          if (output && typeof output === 'object' && !('type' in output)) {
-            traverseOutputs(output, currentPath)
-          }
-        }
-      }
-
-      traverseOutputs(firstTrigger.outputs)
-      return tags
-    }
-
-    // Test Outlook trigger tags
-    const outlookTags = generateTriggerOutputTags('outlook', 'Outlook 1')
-
-    expect(outlookTags).toContain('outlook1.email')
-    expect(outlookTags).toContain('outlook1.email.id')
-    expect(outlookTags).toContain('outlook1.email.subject')
-    expect(outlookTags).toContain('outlook1.email.hasAttachments')
-    expect(outlookTags).toContain('outlook1.email.isRead')
-    expect(outlookTags).toContain('outlook1.timestamp')
-    expect(outlookTags).toContain('outlook1.rawEmail')
-
-    // Test Slack trigger tags
-    const slackTags = generateTriggerOutputTags('slack', 'Slack 1')
-
-    expect(slackTags).toContain('slack1.message')
-    expect(slackTags).toContain('slack1.message.text')
-    expect(slackTags).toContain('slack1.message.user')
-    expect(slackTags).toContain('slack1.channel')
-  })
-
-  it.concurrent('should correctly identify trigger vs tool output resolution', () => {
-    const getTriggersByWebhookProvider = vi.fn((provider: string) => {
-      const mockTriggers: Record<string, any[]> = {
-        outlook: [
-          {
-            outputs: {
-              email: {
-                id: { type: 'string' },
-              },
-            },
-          },
-        ],
-      }
-      return mockTriggers[provider] || []
-    })
-
-    const getOutputTypeForPath = (
-      block: any,
-      blockConfig: any,
-      blockId: string,
-      outputPath: string
-    ): string => {
-      if (block?.triggerMode && blockConfig?.triggers?.enabled) {
-        // Trigger mode logic
-        const triggers = getTriggersByWebhookProvider(block.type)
-        const firstTrigger = triggers[0]
-
-        if (firstTrigger?.outputs) {
-          const pathParts = outputPath.split('.')
-          let currentObj: any = firstTrigger.outputs
-
-          for (const part of pathParts) {
-            if (currentObj && typeof currentObj === 'object') {
-              currentObj = currentObj[part]
-            } else {
-              break
-            }
-          }
-
-          if (
-            currentObj &&
-            typeof currentObj === 'object' &&
-            'type' in currentObj &&
-            currentObj.type
-          ) {
-            return currentObj.type
-          }
-        }
-      } else {
-        // Tool mode logic - simplified mock
-        if (blockConfig && outputPath === 'results') {
-          return 'array'
-        }
-      }
-
-      return 'any'
-    }
-
-    // Test trigger mode
-    const triggerBlock = {
-      id: 'outlook1',
-      type: 'outlook',
-      triggerMode: true,
-    }
-
-    const triggerConfig = {
-      triggers: { enabled: true },
-    }
-
-    expect(getOutputTypeForPath(triggerBlock, triggerConfig, 'outlook1', 'email.id')).toBe('string')
-
-    // Test tool mode
-    const toolBlock = {
-      id: 'outlook1',
-      type: 'outlook',
-      triggerMode: false,
-    }
-
-    const toolConfig = {
-      triggers: { enabled: false },
-    }
-
-    expect(getOutputTypeForPath(toolBlock, toolConfig, 'outlook1', 'results')).toBe('array')
-    expect(getOutputTypeForPath(toolBlock, toolConfig, 'outlook1', 'email.id')).toBe('any')
-  })
-})
-
-describe('TagDropdown container references', () => {
+describe('TagDropdown', () => {
   let container: HTMLDivElement
   let root: Root
+  const onSelect = vi.fn()
+  const source: BlockState = {
+    id: 'source',
+    type: 'function',
+    name: 'FetchData',
+    position: { x: 0, y: 0 },
+    subBlocks: {},
+    outputs: {},
+    enabled: true,
+  }
   beforeEach(() => {
+    onSelect.mockClear()
+    vi.mocked(useWorkflowBlocks).mockReturnValue({ source })
+    vi.mocked(useWorkflowEdges).mockReturnValue([])
+    vi.mocked(useWorkflowLoops).mockReturnValue({})
+    vi.mocked(useWorkflowParallels).mockReturnValue({})
+    vi.mocked(useWorkflowVariables).mockReturnValue({})
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -798,6 +60,29 @@ describe('TagDropdown container references', () => {
     container.remove()
     vi.unstubAllGlobals()
   })
+
+  const render = (
+    blockId: string,
+    activeSourceBlockId: string | null = null,
+    allowContextualTags = true,
+    inputValue = '<',
+    cursorPosition = inputValue.length
+  ) => {
+    act(() =>
+      root.render(
+        <TagDropdown
+          visible
+          onSelect={onSelect}
+          blockId={blockId}
+          activeSourceBlockId={activeSourceBlockId}
+          inputValue={inputValue}
+          cursorPosition={cursorPosition}
+          allowContextualTags={allowContextualTags}
+        />
+      )
+    )
+    return container.innerHTML
+  }
 
   it.each([
     ['for', LoopBlock, 'function', 'for'],
@@ -811,15 +96,13 @@ describe('TagDropdown container references', () => {
     'keeps %s context separate from completed outputs',
     (mode, config, childType, childMode) => {
       const child: BlockState = {
+        ...source,
         id: 'child',
         type: childType,
         name: 'Child',
-        position: { x: 0, y: 0 },
         subBlocks: buildInitialSubBlockStates(childType === 'loop' ? LoopBlock.subBlocks : [], {
           loopType: childMode,
         }) as BlockState['subBlocks'],
-        outputs: {},
-        enabled: true,
         data: { parentId: 'container' },
       }
       const blocks = {
@@ -834,7 +117,7 @@ describe('TagDropdown container references', () => {
           data: {},
         },
         child,
-        after: { ...child, id: 'after', name: `${config.type} After`, data: {} },
+        after: { ...child, id: 'after', name: 'After', data: {} },
       }
       vi.mocked(useWorkflowBlocks).mockReturnValue(blocks)
       vi.mocked(useWorkflowEdges).mockReturnValue([
@@ -843,30 +126,6 @@ describe('TagDropdown container references', () => {
       ])
       vi.mocked(useWorkflowLoops).mockReturnValue(generateLoopBlocks(blocks))
       vi.mocked(useWorkflowParallels).mockReturnValue(generateParallelBlocks(blocks))
-
-      const onSelect = vi.fn()
-      const render = (
-        blockId: string,
-        activeSourceBlockId: string | null = null,
-        allowContextualTags = true,
-        inputValue = '<',
-        cursorPosition = inputValue.length
-      ) => {
-        act(() =>
-          root.render(
-            <TagDropdown
-              visible
-              onSelect={onSelect}
-              blockId={blockId}
-              activeSourceBlockId={activeSourceBlockId}
-              inputValue={inputValue}
-              cursorPosition={cursorPosition}
-              allowContextualTags={allowContextualTags}
-            />
-          )
-        )
-        return container.innerHTML
-      }
 
       const selfContext = childType === 'loop' && (childMode === 'while' || childMode === 'doWhile')
       const collectionContext = !selfContext && (mode === 'forEach' || mode === 'collection')
@@ -891,27 +150,65 @@ describe('TagDropdown container references', () => {
       )
       const reference = `<${config.type}.index>`
       expect(onSelect).toHaveBeenLastCalledWith(reference, reference.length)
-      const firstLetters = config.type.slice(0, 2)
-      for (const [beforeCaret, afterCaret, suffix] of [
-        [`${config.type}.`, '> after <next>', ' after <next>'],
-        [`${config.type}.`, 'items[10][0].unit-price> after <next>', ' after <next>'],
-        [firstLetters, `${config.type.slice(2)}.x> zero`, ' zero'],
-        [firstLetters, `${config.type.slice(2)} After.results> zero`, ' zero'],
-        [firstLetters, `${config.type.slice(2)}A fter.results> zero`, ' zero'],
-        [firstLetters, ' when price > zero', ' when price > zero'],
-        [firstLetters, ' literal.text> zero', ' literal.text> zero'],
-        [`${config.type}.`, 'x\nwhen> zero', 'x\nwhen> zero'],
-      ]) {
-        const prefix = `Use <${beforeCaret}`
-        render(selfContext ? 'after' : 'child', null, true, prefix + afterCaret, prefix.length)
-        act(() =>
-          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-        )
-        expect(onSelect).toHaveBeenLastCalledWith(
-          `Use ${reference}${suffix}`,
-          `Use ${reference}`.length
-        )
-      }
+    }
+  )
+
+  it('replaces the complete reference at the caret and preserves literal suffixes', () => {
+    vi.mocked(useWorkflowBlocks).mockReturnValue({
+      source,
+      other: { ...source, id: 'other', name: 'Feed Prices' },
+    })
+    const completed = 'Use <fetchdata.result>'
+    for (const [beforeCaret, afterCaret, suffix] of [
+      ['fetchdata.', '> after <next>', ' after <next>'],
+      ['fetchdata.', 'items[10][0].unit-price> after <next>', ' after <next>'],
+      ['fe', 'tchdata.x> zero', ' zero'],
+      ['fe', 'tch Data.result> zero', ' zero'],
+      ['fe', 'ed Prices.result> zero', ' zero'],
+      ['fe', ' when price > zero', ' when price > zero'],
+      ['fe', ' literal.text> zero', ' literal.text> zero'],
+      ['fetchdata.', 'x\nwhen> zero', 'x\nwhen> zero'],
+    ]) {
+      const prefix = `Use <${beforeCaret}`
+      render('target', 'source', true, prefix + afterCaret, prefix.length)
+      act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+      expect(onSelect).toHaveBeenLastCalledWith(completed + suffix, completed.length)
+    }
+  })
+
+  it('filters variable suggestions and selects them in the order shown', () => {
+    vi.mocked(useWorkflowVariables).mockReturnValue({
+      name: { id: 'name', name: 'User Name', type: 'plain' },
+      age: { id: 'age', name: 'User Age', type: 'number' },
+      active: { id: 'active', name: 'Is Active', type: 'boolean' },
+    })
+    render('target', null, true, '<user')
+    expect(
+      Array.from(container.querySelectorAll('button'), (button) => button.textContent)
+    ).toEqual(['VUserNameplain', 'VUserAgenumber'])
+    for (const key of ['ArrowDown', 'Enter']) {
+      act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })))
+    }
+    const tag = '<variable.UserAge>'
+    expect(onSelect).toHaveBeenLastCalledWith(tag, tag.length)
+  })
+
+  it.each([
+    ['outlook', 'email.subject', 'results'],
+    ['slack', 'event.text', 'messages'],
+  ])(
+    'shows the selected %s trigger outputs and switches back to tool outputs',
+    (type, path, toolOutput) => {
+      const search = `<source.${path}`
+      const trigger = { ...source, type, name: 'Source', triggerMode: true }
+      vi.mocked(useWorkflowBlocks).mockReturnValue({ source: trigger })
+      render('target', 'source', true, search)
+      expect(container.querySelector('button')?.textContent).toContain(path.split('.')[0])
+      vi.mocked(useWorkflowBlocks).mockReturnValue({ source: { ...trigger, triggerMode: false } })
+      render('target', 'source', true, search)
+      expect(container.querySelector('button')).toBeNull()
+      render('target', 'source', true, `<source.${toolOutput}`)
+      expect(container.querySelector('button')?.textContent).toContain(toolOutput)
     }
   )
 
@@ -923,35 +220,11 @@ describe('TagDropdown container references', () => {
         schema: { type: 'object', properties: { answer: { type: 'number' } } },
       }),
     }) as BlockState['subBlocks']
-    const agent: BlockState = {
-      id: 'agent',
-      type: 'agent',
-      name: 'Agent',
-      position: { x: 0, y: 0 },
-      subBlocks,
-      outputs: {},
-      enabled: true,
-    }
-    const blocks = { agent }
+    const blocks = { agent: { ...source, id: 'agent', type: 'agent', name: 'Agent', subBlocks } }
     vi.mocked(useWorkflowBlocks).mockReturnValue(blocks)
-    vi.mocked(useWorkflowEdges).mockReturnValue([])
-    vi.mocked(useWorkflowLoops).mockReturnValue({})
-    vi.mocked(useWorkflowParallels).mockReturnValue({})
-    vi.mocked(useWorkflowVariables).mockReturnValue({})
     useModelRegistry.setState({ providers: [] })
     try {
-      act(() =>
-        root.render(
-          <TagDropdown
-            visible
-            onSelect={vi.fn()}
-            blockId='after'
-            activeSourceBlockId='agent'
-            inputValue='<'
-            cursorPosition={1}
-          />
-        )
-      )
+      render('after', 'agent')
       expect(container.innerHTML).toContain('>answer<')
       act(() =>
         useModelRegistry.setState({
@@ -974,907 +247,58 @@ describe('TagDropdown container references', () => {
   })
 })
 
-describe('TagDropdown Variable Suggestions', () => {
-  it.concurrent('should generate variable tags with correct format', () => {
-    const variables = [
-      { id: 'var1', name: 'User Name', type: 'plain' },
-      { id: 'var2', name: 'User Age', type: 'number' },
-      { id: 'var3', name: 'Is Active', type: 'boolean' },
-    ]
-
-    // Simulate variable tag generation
-    const variableTags = variables.map(
-      (variable) => `variable.${variable.name.replace(/\s+/g, '')}`
-    )
-
-    expect(variableTags).toEqual(['variable.UserName', 'variable.UserAge', 'variable.IsActive'])
+describe('checkTagTrigger', () => {
+  it('reads only the fragment before the caret', () => {
+    expect(checkTagTrigger('<Fetch Data.result>', 3)).toEqual({ show: true, searchTerm: 'fe' })
+    expect(checkTagTrigger('Use <Fetch', 0)).toEqual({ show: false, searchTerm: '' })
   })
 
-  it.concurrent('should create variable info map correctly', () => {
-    const variables = [
-      { id: 'var1', name: 'User Name', type: 'plain' },
-      { id: 'var2', name: 'User Age', type: 'number' },
-    ]
-
-    // Simulate variable info map creation
-    const variableInfoMap = variables.reduce(
-      (acc, variable) => {
-        const tagName = `variable.${variable.name.replace(/\s+/g, '')}`
-        acc[tagName] = {
-          type: variable.type,
-          id: variable.id,
-        }
-        return acc
-      },
-      {} as Record<string, { type: string; id: string }>
-    )
-
-    expect(variableInfoMap).toEqual({
-      'variable.UserName': { type: 'plain', id: 'var1' },
-      'variable.UserAge': { type: 'number', id: 'var2' },
-    })
+  it.each([
+    ['', false, ''],
+    ['Hello world', false, ''],
+    ['Hello <var> and more', false, ''],
+    ['Hello <var> and <loop>', false, ''],
+    ['Hello <var> and <loo', true, 'loo'],
+    ['Hello <', true, ''],
+    ['Hello <Variable.', true, 'variable.'],
+    ['Use <Price Source.Quote.Last Price', true, 'pricesource.Quote.Last Price'],
+  ] as const)('recognizes the unfinished reference in %j', (text, show, searchTerm) => {
+    expect(checkTagTrigger(text, text.length)).toEqual({ show, searchTerm })
   })
 })
 
-describe('TagDropdown Search and Filtering', () => {
-  it.concurrent('should extract search term from input correctly', () => {
-    const testCases = [
-      { input: 'Hello <var', cursorPosition: 10, expected: 'var' },
-      { input: 'Hello <Variable.', cursorPosition: 16, expected: 'variable.' },
-      { input: 'Hello <loop.in', cursorPosition: 14, expected: 'loop.in' },
-      { input: 'Hello world', cursorPosition: 11, expected: '' },
-      { input: 'Hello <var> and <loo', cursorPosition: 20, expected: 'loo' },
-    ]
+describe('response format fields', () => {
+  const schema = {
+    properties: {
+      user: { type: 'object', description: 'Profile', properties: { age: { type: 'number' } } },
+      active: { type: 'boolean' },
+      tags: ['string', 'array'],
+      label: { description: 'Label' },
+    },
+  }
 
-    testCases.forEach(({ input, cursorPosition, expected }) => {
-      const textBeforeCursor = input.slice(0, cursorPosition)
-      const match = textBeforeCursor.match(/<([^>]*)$/)
-      const searchTerm = match ? match[1].toLowerCase() : ''
-
-      expect(searchTerm).toBe(expected)
-    })
-  })
-
-  it.concurrent('should filter tags based on search term', () => {
-    const tags = [
-      'variable.userName',
-      'variable.userAge',
-      'loop.index',
-      'loop.currentItem',
-      'parallel.index',
-      'block.data',
-    ]
-
-    const searchTerm = 'user'
-    const filteredTags = tags.filter((tag) => tag.toLowerCase().includes(searchTerm))
-
-    expect(filteredTags).toEqual(['variable.userName', 'variable.userAge'])
-  })
-
-  it.concurrent('should group tags correctly by type', () => {
-    const tags = [
-      'variable.userName',
-      'loop.index',
-      'parallel.currentItem',
-      'block.data',
-      'variable.userAge',
-      'loop.currentItem',
-    ]
-
-    const variableTags: string[] = []
-    const loopTags: string[] = []
-    const parallelTags: string[] = []
-    const blockTags: string[] = []
-
-    tags.forEach((tag) => {
-      if (tag.startsWith('variable.')) {
-        variableTags.push(tag)
-      } else if (tag.startsWith('loop.')) {
-        loopTags.push(tag)
-      } else if (tag.startsWith('parallel.')) {
-        parallelTags.push(tag)
-      } else {
-        blockTags.push(tag)
-      }
-    })
-
-    expect(variableTags).toEqual(['variable.userName', 'variable.userAge'])
-    expect(loopTags).toEqual(['loop.index', 'loop.currentItem'])
-    expect(parallelTags).toEqual(['parallel.currentItem'])
-    expect(blockTags).toEqual(['block.data'])
-  })
-})
-
-describe('checkTagTrigger helper function', () => {
-  it('normalizes the block name and preserves the output path', () => {
-    const text = 'Use <Price Source.Quote.Last Price'
-    expect(checkTagTrigger(text, text.length).searchTerm).toBe('pricesource.Quote.Last Price')
-  })
-
-  it.concurrent('should return true when there is an unclosed < bracket', () => {
-    const testCases = [
-      { text: 'Hello <', cursorPosition: 7, expected: true },
-      { text: 'Hello <var', cursorPosition: 10, expected: true },
-      { text: 'Hello <variable.', cursorPosition: 16, expected: true },
-    ]
-
-    testCases.forEach(({ text, cursorPosition, expected }) => {
-      const result = checkTagTrigger(text, cursorPosition)
-      expect(result.show).toBe(expected)
-    })
-  })
-
-  it.concurrent('should return false when there is no unclosed < bracket', () => {
-    const testCases = [
-      { text: 'Hello world', cursorPosition: 11, expected: false },
-      { text: 'Hello <var>', cursorPosition: 11, expected: false },
-      { text: 'Hello <var> and more', cursorPosition: 20, expected: false },
-      { text: '', cursorPosition: 0, expected: false },
-    ]
-
-    testCases.forEach(({ text, cursorPosition, expected }) => {
-      const result = checkTagTrigger(text, cursorPosition)
-      expect(result.show).toBe(expected)
-    })
-  })
-
-  it.concurrent('should handle edge cases correctly', () => {
-    // Cursor at position 0
-    expect(checkTagTrigger('Hello', 0).show).toBe(false)
-
-    // Multiple brackets with unclosed one at the end
-    expect(checkTagTrigger('Hello <var> and <loo', 20).show).toBe(true)
-
-    // Multiple brackets all closed
-    expect(checkTagTrigger('Hello <var> and <loop>', 22).show).toBe(false)
-  })
-})
-
-describe('extractFieldsFromSchema helper function logic', () => {
-  it.concurrent('should extract fields from JSON Schema format', () => {
-    const responseFormat = {
-      schema: {
-        properties: {
-          name: { type: 'string', description: 'User name' },
-          age: { type: 'number', description: 'User age' },
-          tags: { type: 'array', description: 'User tags' },
-        },
-      },
-    }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'name', type: 'string', description: 'User name' },
-      { name: 'age', type: 'number', description: 'User age' },
-      { name: 'tags', type: 'array', description: 'User tags' },
-    ])
-  })
-
-  it.concurrent('should handle direct schema format', () => {
-    const responseFormat = {
-      properties: {
-        status: { type: 'boolean', description: 'Status flag' },
-        data: { type: 'object', description: 'Response data' },
-      },
-    }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'status', type: 'boolean', description: 'Status flag' },
-      { name: 'data', type: 'object', description: 'Response data' },
-    ])
-  })
-
-  it.concurrent('should return empty array for invalid or missing schema', () => {
-    expect(extractFieldsFromSchema(null)).toEqual([])
-    expect(extractFieldsFromSchema(undefined)).toEqual([])
-    expect(extractFieldsFromSchema({})).toEqual([])
-    expect(extractFieldsFromSchema({ schema: null })).toEqual([])
-    expect(extractFieldsFromSchema({ schema: { properties: null } })).toEqual([])
-    expect(extractFieldsFromSchema('invalid')).toEqual([])
-  })
-
-  it.concurrent('should handle array properties correctly', () => {
-    const responseFormat = {
-      properties: {
-        items: ['string', 'array'],
-        name: { type: 'string' },
-      },
-    }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'items', type: 'array', description: undefined },
-      { name: 'name', type: 'string', description: undefined },
-    ])
-  })
-
-  it.concurrent('should default to string type when type is missing', () => {
-    const responseFormat = {
-      properties: {
-        name: { description: 'User name' },
-        age: { type: 'number' },
-      },
-    }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'name', type: 'string', description: 'User name' },
-      { name: 'age', type: 'number', description: undefined },
-    ])
-  })
-
-  it.concurrent('should handle flattened response format (new format)', () => {
-    const responseFormat = {
-      schema: {
-        properties: {
-          name: { type: 'string', description: 'User name' },
-          age: { type: 'number', description: 'User age' },
-          status: { type: 'boolean', description: 'Active status' },
-        },
-      },
-    }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'name', type: 'string', description: 'User name' },
-      { name: 'age', type: 'number', description: 'User age' },
-      { name: 'status', type: 'boolean', description: 'Active status' },
-    ])
-  })
-})
-
-describe('TagDropdown Tag Ordering', () => {
-  it.concurrent('should create ordered tags array in correct sequence', () => {
-    const variableTags = ['variable.userName', 'variable.userAge']
-    const loopTags = ['loop.index', 'loop.currentItem']
-    const parallelTags = ['parallel.index']
-    const blockTags = ['block.data']
-
-    const orderedTags = [...variableTags, ...loopTags, ...parallelTags, ...blockTags]
-
-    expect(orderedTags).toEqual([
-      'variable.userName',
-      'variable.userAge',
-      'loop.index',
-      'loop.currentItem',
-      'parallel.index',
-      'block.data',
-    ])
-  })
-
-  it.concurrent('should create tag index map correctly', () => {
-    const orderedTags = ['variable.userName', 'loop.index', 'block.data']
-
-    const tagIndexMap = new Map<string, number>()
-    orderedTags.forEach((tag, index) => {
-      tagIndexMap.set(tag, index)
-    })
-
-    expect(tagIndexMap.get('variable.userName')).toBe(0)
-    expect(tagIndexMap.get('loop.index')).toBe(1)
-    expect(tagIndexMap.get('block.data')).toBe(2)
-    expect(tagIndexMap.get('nonexistent')).toBeUndefined()
-  })
-})
-
-describe('TagDropdown Response Format Support', () => {
-  it.concurrent(
-    'should use custom schema properties when response format is specified',
-    async () => {
-      const responseFormatValue = JSON.stringify({
-        name: 'short_schema',
-        description: 'A minimal example schema with a single string property.',
-        strict: true,
-        schema: {
-          type: 'object',
-          properties: {
-            example_property: {
-              type: 'string',
-              description: 'A simple string property.',
-            },
-          },
-          additionalProperties: false,
-          required: ['example_property'],
-        },
-      })
-
-      // Test the parseResponseFormatSafely function
-      const parsedFormat = parseResponseFormatSafely(responseFormatValue, 'agent1')
-
-      expect(parsedFormat).toEqual({
-        name: 'short_schema',
-        description: 'A minimal example schema with a single string property.',
-        strict: true,
-        schema: {
-          type: 'object',
-          properties: {
-            example_property: {
-              type: 'string',
-              description: 'A simple string property.',
-            },
-          },
-          additionalProperties: false,
-          required: ['example_property'],
-        },
-      })
-
-      // Test the extractFieldsFromSchema function with the parsed format
-      const fields = extractFieldsFromSchema(parsedFormat)
-
-      expect(fields).toEqual([
-        {
-          name: 'example_property',
-          type: 'string',
-          description: 'A simple string property.',
-        },
+  it.each([schema, { schema }])(
+    'reads top-level fields from parsed or serialized schemas',
+    (format) => {
+      expect(parseResponseFormatSafely(format, 'agent')).toBe(format)
+      const parsed = parseResponseFormatSafely(JSON.stringify(format), 'agent')
+      expect(parsed).toEqual(format)
+      expect(extractFieldsFromSchema(parsed)).toEqual([
+        { name: 'user', type: 'object', description: 'Profile' },
+        { name: 'active', type: 'boolean', description: undefined },
+        { name: 'tags', type: 'array', description: undefined },
+        { name: 'label', type: 'string', description: 'Label' },
       ])
     }
   )
 
-  it.concurrent('uses default outputs when response format parsing fails', async () => {
-    // Test with invalid JSON
-    const invalidFormat = parseResponseFormatSafely('invalid json', 'agent1')
-    expect(invalidFormat).toBeNull()
-
-    // Test with null/undefined values
-    expect(parseResponseFormatSafely(null, 'agent1')).toBeNull()
-    expect(parseResponseFormatSafely(undefined, 'agent1')).toBeNull()
-    expect(parseResponseFormatSafely('', 'agent1')).toBeNull()
-  })
-
-  it.concurrent('should handle response format with nested schema correctly', async () => {
-    const responseFormat = {
-      schema: {
-        type: 'object',
-        properties: {
-          user: {
-            type: 'object',
-            description: 'User information',
-            properties: {
-              name: { type: 'string', description: 'User name' },
-              age: { type: 'number', description: 'User age' },
-            },
-          },
-          status: { type: 'string', description: 'Response status' },
-        },
-      },
+  it('ignores invalid or missing response formats', () => {
+    for (const value of [null, undefined, '', 'invalid']) {
+      expect(parseResponseFormatSafely(value, 'agent')).toBeNull()
+      expect(extractFieldsFromSchema(value)).toEqual([])
     }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'user', type: 'object', description: 'User information' },
-      { name: 'status', type: 'string', description: 'Response status' },
-    ])
-  })
-
-  it.concurrent('should handle response format without schema wrapper', async () => {
-    const responseFormat = {
-      type: 'object',
-      properties: {
-        result: { type: 'boolean', description: 'Operation result' },
-        message: { type: 'string', description: 'Status message' },
-      },
+    for (const value of [{}, { schema: null }, { schema: { properties: null } }]) {
+      expect(extractFieldsFromSchema(value)).toEqual([])
     }
-
-    const fields = extractFieldsFromSchema(responseFormat)
-
-    expect(fields).toEqual([
-      { name: 'result', type: 'boolean', description: 'Operation result' },
-      { name: 'message', type: 'string', description: 'Status message' },
-    ])
-  })
-
-  it.concurrent('should return object as-is when it is already parsed', async () => {
-    const responseFormat = {
-      name: 'test_schema',
-      schema: {
-        properties: {
-          data: { type: 'string' },
-        },
-      },
-    }
-
-    const result = parseResponseFormatSafely(responseFormat, 'agent1')
-
-    expect(result).toEqual(responseFormat)
-  })
-
-  it.concurrent('should simulate block tag generation with custom response format', async () => {
-    // Simulate the tag generation logic that would happen in the component
-    const blockName = 'Agent 1'
-    const normalizedBlockName = blockName.replace(/\s+/g, '').toLowerCase() // 'agent1'
-
-    // Mock response format
-    const responseFormat = {
-      schema: {
-        properties: {
-          example_property: { type: 'string', description: 'A simple string property.' },
-          another_field: { type: 'number', description: 'Another field.' },
-        },
-      },
-    }
-
-    const schemaFields = extractFieldsFromSchema(responseFormat)
-
-    // Generate block tags as they would be in the component
-    const blockTags = schemaFields.map((field) => `${normalizedBlockName}.${field.name}`)
-
-    expect(blockTags).toEqual(['agent1.example_property', 'agent1.another_field'])
-
-    // Verify the fields extracted correctly
-    expect(schemaFields).toEqual([
-      { name: 'example_property', type: 'string', description: 'A simple string property.' },
-      { name: 'another_field', type: 'number', description: 'Another field.' },
-    ])
-  })
-})
-
-describe('TagDropdown Type Display Functionality', () => {
-  it.concurrent(
-    'should extract types correctly from tool outputs using generateOutputPathsWithTypes',
-    () => {
-      // Test with Exa search tool outputs
-      const exaSearchOutputs = {
-        results: {
-          type: 'array',
-          description: 'Search results with titles, URLs, and text snippets',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string', description: 'The title of the search result' },
-              url: { type: 'string', description: 'The URL of the search result' },
-              score: { type: 'number', description: 'Relevance score for the search result' },
-            },
-          },
-        },
-      }
-
-      // Mock the generateOutputPathsWithTypes function behavior
-      const generateOutputPathsWithTypes = (
-        outputs: Record<string, any>,
-        prefix = ''
-      ): Array<{ path: string; type: string }> => {
-        const paths: Array<{ path: string; type: string }> = []
-
-        for (const [key, output] of Object.entries(outputs)) {
-          const currentPath = prefix ? `${prefix}.${key}` : key
-          if (output && typeof output === 'object' && 'type' in output) {
-            paths.push({ path: currentPath, type: output.type as string })
-
-            // Handle nested properties
-            if ((output as any).properties) {
-              const nestedPaths = generateOutputPathsWithTypes(
-                (output as any).properties,
-                currentPath
-              )
-              paths.push(...nestedPaths)
-            }
-
-            // Handle array items properties
-            if ((output as any).items?.properties) {
-              const itemPaths = generateOutputPathsWithTypes(
-                (output as any).items.properties,
-                currentPath
-              )
-              paths.push(...itemPaths)
-            }
-          }
-        }
-
-        return paths
-      }
-
-      const paths = generateOutputPathsWithTypes(exaSearchOutputs)
-
-      expect(paths).toEqual([
-        { path: 'results', type: 'array' },
-        { path: 'results.title', type: 'string' },
-        { path: 'results.url', type: 'string' },
-        { path: 'results.score', type: 'number' },
-      ])
-    }
-  )
-
-  it.concurrent('should extract types correctly for complex nested structures', () => {
-    // Test with Pinecone tool outputs
-    const pineconeOutputs = {
-      matches: {
-        type: 'array',
-        description: 'Search results with ID, score, and metadata',
-        items: {
-          type: 'object',
-          properties: {
-            id: { type: 'string', description: 'Vector ID' },
-            score: { type: 'number', description: 'Similarity score' },
-            metadata: { type: 'object', description: 'Associated metadata' },
-          },
-        },
-      },
-      usage: {
-        type: 'object',
-        description: 'Usage statistics including tokens, read units, and rerank units',
-        properties: {
-          total_tokens: { type: 'number', description: 'Total tokens used for embedding' },
-          read_units: { type: 'number', description: 'Read units consumed' },
-          rerank_units: { type: 'number', description: 'Rerank units used' },
-        },
-      },
-    }
-
-    const generateOutputPathsWithTypes = (
-      outputs: Record<string, any>,
-      prefix = ''
-    ): Array<{ path: string; type: string }> => {
-      const paths: Array<{ path: string; type: string }> = []
-
-      for (const [key, output] of Object.entries(outputs)) {
-        const currentPath = prefix ? `${prefix}.${key}` : key
-        if (output && typeof output === 'object' && 'type' in output) {
-          paths.push({ path: currentPath, type: output.type as string })
-
-          if ((output as any).properties) {
-            const nestedPaths = generateOutputPathsWithTypes(
-              (output as any).properties,
-              currentPath
-            )
-            paths.push(...nestedPaths)
-          }
-
-          if ((output as any).items?.properties) {
-            const itemPaths = generateOutputPathsWithTypes(
-              (output as any).items.properties,
-              currentPath
-            )
-            paths.push(...itemPaths)
-          }
-        }
-      }
-
-      return paths
-    }
-
-    const paths = generateOutputPathsWithTypes(pineconeOutputs)
-
-    expect(paths).toEqual([
-      { path: 'matches', type: 'array' },
-      { path: 'matches.id', type: 'string' },
-      { path: 'matches.score', type: 'number' },
-      { path: 'matches.metadata', type: 'object' },
-      { path: 'usage', type: 'object' },
-      { path: 'usage.total_tokens', type: 'number' },
-      { path: 'usage.read_units', type: 'number' },
-      { path: 'usage.rerank_units', type: 'number' },
-    ])
-  })
-
-  it.concurrent('should get tool output type for specific paths using getToolOutputType', () => {
-    // Mock block configuration for Exa
-    const blockConfig = {
-      tools: {
-        config: {
-          tool: ({ operation }: { operation: string }) => `exa_${operation}`,
-        },
-      },
-    }
-
-    // Mock getToolOutputType function behavior
-    const getToolOutputType = (blockConfig: any, operation: string, path: string): string => {
-      // Get tool ID from block config
-      const toolId = blockConfig?.tools?.config?.tool?.({ operation })
-      if (!toolId) return ''
-
-      // Mock tool lookup (would use getTool in real implementation)
-      const mockTools: Record<string, any> = {
-        exa_search: {
-          outputs: {
-            results: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  url: { type: 'string' },
-                  score: { type: 'number' },
-                },
-              },
-            },
-          },
-        },
-      }
-
-      const tool = mockTools[toolId]
-      if (!tool?.outputs) return ''
-
-      // Navigate to the specific path
-      const pathParts = path.split('.')
-      let current = tool.outputs
-
-      for (const part of pathParts) {
-        if (!current[part]) {
-          // Check if we're looking at array items
-          if (current.items?.properties?.[part]) {
-            current = current.items.properties
-          } else {
-            return ''
-          }
-        }
-        current = current[part]
-      }
-
-      return current?.type || ''
-    }
-
-    // Test various path types
-    expect(getToolOutputType(blockConfig, 'search', 'results')).toBe('array')
-    expect(getToolOutputType(blockConfig, 'search', 'results.title')).toBe('string')
-    expect(getToolOutputType(blockConfig, 'search', 'results.url')).toBe('string')
-    expect(getToolOutputType(blockConfig, 'search', 'results.score')).toBe('number')
-    expect(getToolOutputType(blockConfig, 'search', 'nonexistent')).toBe('')
-  })
-
-  it.concurrent('should generate tool output paths with type information', () => {
-    // Mock the generateToolOutputPaths function that returns both path and type
-    const generateToolOutputPaths = (
-      blockConfig: any,
-      operation: string
-    ): Array<{ path: string; type: string }> => {
-      const toolId = blockConfig?.tools?.config?.tool?.({ operation })
-      if (!toolId) return []
-
-      // Mock tool configurations
-      const mockTools: Record<string, any> = {
-        exa_search: {
-          outputs: {
-            results: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  url: { type: 'string' },
-                  score: { type: 'number' },
-                },
-              },
-            },
-          },
-        },
-      }
-
-      const tool = mockTools[toolId]
-      if (!tool?.outputs) return []
-
-      const paths: Array<{ path: string; type: string }> = []
-
-      const traverse = (obj: any, prefix = '') => {
-        for (const [key, value] of Object.entries(obj)) {
-          const currentPath = prefix ? `${prefix}.${key}` : key
-          if (value && typeof value === 'object' && 'type' in value) {
-            paths.push({ path: currentPath, type: (value as any).type })
-
-            if ((value as any).properties) {
-              traverse((value as any).properties, currentPath)
-            }
-
-            if ((value as any).items?.properties) {
-              traverse((value as any).items.properties, currentPath)
-            }
-          }
-        }
-      }
-
-      traverse(tool.outputs)
-      return paths
-    }
-
-    const blockConfig = {
-      tools: {
-        config: {
-          tool: ({ operation }: { operation: string }) => `exa_${operation}`,
-        },
-      },
-    }
-
-    const paths = generateToolOutputPaths(blockConfig, 'search')
-
-    expect(paths).toEqual([
-      { path: 'results', type: 'array' },
-      { path: 'results.title', type: 'string' },
-      { path: 'results.url', type: 'string' },
-      { path: 'results.score', type: 'number' },
-    ])
-  })
-
-  it.concurrent('should handle missing or invalid tool configurations gracefully', () => {
-    const getToolOutputType = (blockConfig: any, operation: string, path: string): string => {
-      try {
-        const toolId = blockConfig?.tools?.config?.tool?.({ operation })
-        if (!toolId) return ''
-
-        // Mock empty tool configurations
-        const mockTools: Record<string, any> = {}
-        const tool = mockTools[toolId]
-        if (!tool?.outputs) return ''
-
-        return ''
-      } catch (error) {
-        return ''
-      }
-    }
-
-    // Test with null/undefined block config
-    expect(getToolOutputType(null, 'search', 'results')).toBe('')
-    expect(getToolOutputType(undefined, 'search', 'results')).toBe('')
-    expect(getToolOutputType({}, 'search', 'results')).toBe('')
-
-    // Test with invalid block config structure
-    const invalidBlockConfig = { tools: null }
-    expect(getToolOutputType(invalidBlockConfig, 'search', 'results')).toBe('')
-
-    // Test with missing tool function
-    const incompleteBlockConfig = {
-      tools: {
-        config: {},
-      },
-    }
-    expect(getToolOutputType(incompleteBlockConfig, 'search', 'results')).toBe('')
-  })
-
-  it.concurrent(
-    'should only show types when reliable data is available from tool configuration',
-    () => {
-      // Mock tag info creation that only includes type when available
-      const createTagInfo = (
-        blockConfig: any,
-        operation: string,
-        path: string
-      ): { type?: string; description?: string } => {
-        const getToolOutputType = (blockConfig: any, operation: string, path: string): string => {
-          const toolId = blockConfig?.tools?.config?.tool?.({ operation })
-          if (!toolId) return ''
-
-          const mockTools: Record<string, any> = {
-            exa_search: {
-              outputs: {
-                results: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      title: { type: 'string' },
-                    },
-                  },
-                },
-              },
-            },
-          }
-
-          const tool = mockTools[toolId]
-          if (!tool?.outputs) return ''
-
-          const pathParts = path.split('.')
-          let current = tool.outputs
-
-          for (const part of pathParts) {
-            if (!current[part]) {
-              if ((current as any).items?.properties?.[part]) {
-                current = (current as any).items.properties
-              } else {
-                return ''
-              }
-            }
-            current = current[part]
-          }
-
-          return (current as any)?.type || ''
-        }
-
-        const type = getToolOutputType(blockConfig, operation, path)
-
-        // Only return type information if we have reliable data
-        if (type) {
-          return { type }
-        }
-
-        return {}
-      }
-
-      const blockConfig = {
-        tools: {
-          config: {
-            tool: ({ operation }: { operation: string }) => `exa_${operation}`,
-          },
-        },
-      }
-
-      // Should have type for valid paths
-      expect(createTagInfo(blockConfig, 'search', 'results')).toEqual({ type: 'array' })
-      expect(createTagInfo(blockConfig, 'search', 'results.title')).toEqual({ type: 'string' })
-
-      // Should not have type for invalid paths
-      expect(createTagInfo(blockConfig, 'search', 'nonexistent')).toEqual({})
-      expect(createTagInfo(blockConfig, 'invalid_operation', 'results')).toEqual({})
-      expect(createTagInfo(null, 'search', 'results')).toEqual({})
-    }
-  )
-
-  it.concurrent('should handle deeply nested structures correctly', () => {
-    // Test with Notion query_database tool structure
-    const notionOutputs = {
-      content: {
-        type: 'string',
-        description: 'Formatted list of database entries with their properties',
-      },
-      metadata: {
-        type: 'object',
-        description:
-          'Query metadata including total results count, pagination info, and raw results array',
-        properties: {
-          totalResults: { type: 'number', description: 'Number of results returned' },
-          hasMore: { type: 'boolean', description: 'Whether more results are available' },
-          results: {
-            type: 'array',
-            description: 'Raw Notion page objects',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string', description: 'Page ID' },
-                properties: { type: 'object', description: 'Page properties' },
-              },
-            },
-          },
-        },
-      },
-    }
-
-    const generateOutputPathsWithTypes = (
-      outputs: Record<string, any>,
-      prefix = ''
-    ): Array<{ path: string; type: string }> => {
-      const paths: Array<{ path: string; type: string }> = []
-
-      for (const [key, output] of Object.entries(outputs)) {
-        const currentPath = prefix ? `${prefix}.${key}` : key
-        if (output && typeof output === 'object' && 'type' in output) {
-          paths.push({ path: currentPath, type: output.type as string })
-
-          if ((output as any).properties) {
-            const nestedPaths = generateOutputPathsWithTypes(
-              (output as any).properties,
-              currentPath
-            )
-            paths.push(...nestedPaths)
-          }
-
-          if ((output as any).items?.properties) {
-            const itemPaths = generateOutputPathsWithTypes(
-              (output as any).items.properties,
-              currentPath
-            )
-            paths.push(...itemPaths)
-          }
-        }
-      }
-
-      return paths
-    }
-
-    const paths = generateOutputPathsWithTypes(notionOutputs)
-
-    expect(paths).toEqual([
-      { path: 'content', type: 'string' },
-      { path: 'metadata', type: 'object' },
-      { path: 'metadata.totalResults', type: 'number' },
-      { path: 'metadata.hasMore', type: 'boolean' },
-      { path: 'metadata.results', type: 'array' },
-      { path: 'metadata.results.id', type: 'string' },
-      { path: 'metadata.results.properties', type: 'object' },
-    ])
   })
 })
