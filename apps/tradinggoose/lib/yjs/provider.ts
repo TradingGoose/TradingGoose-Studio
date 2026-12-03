@@ -152,13 +152,14 @@ function mergeYMapValue(
         const before = baseRows[slot]
         const edited = localRows[slot]
         const saved = previous[slot]
-        // Different instances in the same singleton slot must never share parameters.
-        if (saved && edited && saved.config[0].instanceId !== edited.config[0].instanceId) {
-          if (isEqual(saved, before)) merged.set(slot, edited)
+        if (saved && edited && saved.config[0].instanceId === edited.config[0].instanceId) {
+          merged.set(slot, mergeYMapValue(before, edited, saved) as ToolFields)
           continue
         }
-        const fields = mergeYMapValue(before, edited, saved) as ToolFields | undefined
-        if (fields) merged.set(slot, fields)
+        // Removing an instance wins over edits to it. Keep any independently saved replacement.
+        const originalId = before?.config[0].instanceId
+        if (saved && saved.config[0].instanceId !== originalId) continue
+        if (edited && edited.config[0].instanceId !== originalId) merged.set(slot, edited)
         else merged.delete(slot)
       }
       setToolRows(remote, Object.fromEntries(merged), previous)

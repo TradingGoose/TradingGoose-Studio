@@ -347,43 +347,49 @@ describe('bootstrapYjsProvider', () => {
     replacement.dispose()
   })
 
+  const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
+  const write = (doc: Y.Doc, value: unknown[]) =>
+    setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
+  const add = (doc: Y.Doc) =>
+    write(doc, [
+      {
+        instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
+        type: 'serper',
+        toolId: 'serper_search',
+        params: {},
+      },
+    ])
+  const edit = (doc: Y.Doc, params: Record<string, string>) =>
+    write(doc, [{ ...tools(doc)[0], params }])
+
+  function createSerperWorkflow() {
+    const original = new Y.Doc()
+    setWorkflowState(
+      original,
+      createWorkflowSnapshot({
+        blocks: {
+          agent: {
+            id: 'agent',
+            type: 'agent',
+            name: 'Agent',
+            enabled: true,
+            position: { x: 0, y: 0 },
+            outputs: {},
+            subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+          },
+        },
+      })
+    )
+    add(original)
+    return original
+  }
+
   it.each(['kept', 'replaced before rebuild', 're-added to empty rebuilt room'] as const)(
     'replays offline parameters only onto their original tool (%s)',
     async (toolState) => {
-      const original = new Y.Doc()
+      const original = createSerperWorkflow()
       const offline = new Y.Doc()
       const rebuilt = new Y.Doc()
-      const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
-      const write = (doc: Y.Doc, value: unknown[]) =>
-        setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
-      const add = (doc: Y.Doc) =>
-        write(doc, [
-          {
-            instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
-            type: 'serper',
-            toolId: 'serper_search',
-            params: {},
-          },
-        ])
-      const edit = (doc: Y.Doc, params: Record<string, string>) =>
-        write(doc, [{ ...tools(doc)[0], params }])
-      setWorkflowState(
-        original,
-        createWorkflowSnapshot({
-          blocks: {
-            agent: {
-              id: 'agent',
-              type: 'agent',
-              name: 'Agent',
-              enabled: true,
-              position: { x: 0, y: 0 },
-              outputs: {},
-              subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
-            },
-          },
-        })
-      )
-      add(original)
       if (toolState === 'kept') {
         write(original, [])
         add(original)
@@ -413,6 +419,40 @@ describe('bootstrapYjsProvider', () => {
               : { query: 'saved', type: 'news' },
         },
       ])
+      recovered.dispose()
+      original.destroy()
+      offline.destroy()
+      rebuilt.destroy()
+    }
+  )
+
+  it.each(['separate transactions', 'one transaction'] as const)(
+    'keeps an offline replacement when the server edited the original (%s)',
+    async (batching) => {
+      const original = createSerperWorkflow()
+      const base = Y.encodeStateAsUpdate(original)
+      const offline = new Y.Doc()
+      Y.applyUpdate(offline, base)
+      const updates: Uint8Array[] = []
+      offline.on('update', (update) => updates.push(update))
+      const replace = () => {
+        write(offline, [])
+        add(offline)
+        edit(offline, { query: 'new search' })
+      }
+      if (batching === 'one transaction') offline.transact(replace)
+      else replace()
+      const replacement = tools(offline)
+      expect(replacement[0].instanceId).not.toBe(tools(original)[0].instanceId)
+
+      edit(original, { apiKey: 'old-test-key' })
+      const rebuilt = new Y.Doc()
+      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
+        base,
+        replay: updates.map((update) => ({ local: true, update })),
+      })
+      expect(tools(recovered.doc)).toEqual(replacement)
       recovered.dispose()
       original.destroy()
       offline.destroy()
