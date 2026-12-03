@@ -61,12 +61,12 @@ export function isLikelyReferenceSegment(
 
   const dot = inner.indexOf('.')
   const name = dot === -1 ? inner : inner.slice(0, dot)
-  if (
-    blocks &&
-    /\s/.test(name) &&
-    !Object.values(blocks).some((block) => block?.name?.toLowerCase() === name.toLowerCase())
-  ) {
-    return false
+  if (blocks && /\s/.test(name)) {
+    const normalizedName = normalizeBlockName(name)
+    const matchesBlock = Object.values(blocks).some(
+      (block) => block?.name && normalizeBlockName(block.name) === normalizedName
+    )
+    if (!matchesBlock) return false
   }
 
   return dot === -1 ? !/^\d|\s\d/.test(name) : !/\s/.test(inner.slice(dot + 1))

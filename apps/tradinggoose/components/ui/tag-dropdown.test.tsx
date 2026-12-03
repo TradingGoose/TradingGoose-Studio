@@ -897,6 +897,7 @@ describe('TagDropdown container references', () => {
         [`${config.type}.`, 'items[10][0].unit-price> after <next>', ' after <next>'],
         [firstLetters, `${config.type.slice(2)}.x> zero`, ' zero'],
         [firstLetters, `${config.type.slice(2)} After.results> zero`, ' zero'],
+        [firstLetters, `${config.type.slice(2)}A fter.results> zero`, ' zero'],
         [firstLetters, ' when price > zero', ' when price > zero'],
         [firstLetters, ' literal.text> zero', ' literal.text> zero'],
         [`${config.type}.`, 'x\nwhen> zero', 'x\nwhen> zero'],
