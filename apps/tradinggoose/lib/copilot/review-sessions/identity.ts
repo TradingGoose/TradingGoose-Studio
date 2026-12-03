@@ -310,10 +310,10 @@ export function buildReviewTargetDescriptorFromEnvelope(
   throw new Error('Invalid Yjs target kind')
 }
 
-// Earlier workflow clients use incompatible Y.Map keys and require unprefixed IDs.
+// Version the workflow wire format so incompatible tool updates cannot enter a live room.
 function wireSessionPrefix(envelope: YjsTransportEnvelope): string {
   return envelope.targetKind === 'entity' && envelope.entityKind === 'workflow'
-    ? 'workflow-v2:'
+    ? 'workflow-v3:'
     : ''
 }
 

@@ -19,6 +19,7 @@ import { resolveStoredDateValue } from '@/lib/time-format'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
+  readToolGenerations,
   readToolRows,
   setToolRows,
   type ToolFields,
@@ -201,7 +202,7 @@ export function createBuiltinToolInstanceId(
 ): string {
   const entries = ensureToolEntries(ensureWorkflowBlockFieldsMap(doc, blockId), fieldId)
   const slot = `builtin:${type}`
-  const generation = entries.get(JSON.stringify([slot]))?.generation ?? 0
+  const generation = readToolGenerations(entries).get(slot) ?? 0
   // Peers share the list ID. A rebuilt list gets a fresh ID even if it has no tombstones.
   return `${slot}:${entries.get(TOOL_LIST_ID)}:${generation}`
 }

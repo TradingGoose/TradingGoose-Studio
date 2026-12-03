@@ -212,15 +212,7 @@ describe('handleYjsUpgrade', () => {
     Y.applyUpdate(stale, Y.encodeStateAsUpdate(live))
     const before = Y.encodeStateVector(stale)
     const oldTools = stale.getMap<Y.Map<Y.Map<any>>>('subBlockFields').get('agent')!.get('tools')!
-    oldTools.clear()
-    oldTools.set(
-      'builtin:serper',
-      new Y.Map<any>([
-        ['tool', { type: 'serper', toolId: 'serper_search' }],
-        ['order', 0],
-        ['params', new Y.Map()],
-      ])
-    )
+    oldTools.set(JSON.stringify(['builtin:serper']), { generation: 1 })
     const frame = encoding.createEncoder()
     encoding.writeVarUint(frame, 0)
     syncProtocol.writeUpdate(frame, Y.encodeStateAsUpdate(stale, before))
@@ -231,7 +223,7 @@ describe('handleYjsUpgrade', () => {
     const wss = websocketServer([Buffer.from(encoding.toUint8Array(frame))])
     handleYjsUpgrade(
       wss,
-      requestFor(target, 'write', target.sessionId),
+      requestFor(target, 'write', `workflow-v2:${target.sessionId}`),
       {} as Duplex,
       Buffer.alloc(0)
     )

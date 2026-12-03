@@ -12,6 +12,7 @@ import { Serializer } from '@/serializer'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
 import {
+  createBuiltinToolInstanceId,
   createWorkflowSnapshot,
   ensureWorkflowBlockFieldsMap,
   extractPersistedStateFromDoc,
@@ -347,9 +348,11 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
-  it('merges singleton edits over initial defaults and isolates a replacement from stale edits', () => {
+  it('merges singleton edits and isolates replacements from stale edits and removals', () => {
     const first = new Y.Doc()
     const second = new Y.Doc()
+    first.clientID = 1
+    second.clientID = 2
     const agent: BlockState = {
       id: 'agent',
       type: 'agent',
@@ -367,14 +370,15 @@ describe('workflow session fields', () => {
     }
     const write = (doc: Y.Doc, value: unknown[]) =>
       setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
-    const serper = {
-      instanceId: 'builtin:serper',
+    const newSerper = (doc: Y.Doc) => ({
+      instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
       type: 'serper',
       toolId: 'serper_search',
       params: { type: 'search' },
       usageControl: 'auto',
-    }
-    for (const doc of [first, second]) write(doc, [serper])
+    })
+    const serper = newSerper(first)
+    for (const doc of [first, second]) write(doc, [newSerper(doc)])
     write(first, [{ ...serper, params: { type: 'news' } }])
     write(second, [{ ...serper, usageControl: 'none' }])
     sync()
@@ -387,8 +391,27 @@ describe('workflow session fields', () => {
     sync()
     for (const doc of [first, second]) {
       expect(extractPersistedStateFromDoc(doc).blocks.agent.subBlocks.tools.value).toEqual([serper])
-      doc.destroy()
     }
+
+    for (const [replacing, removing] of [
+      [second, first],
+      [first, second],
+    ] as const) {
+      const [original] = readWorkflowSubBlockFieldValue(removing, 'agent', 'tools')
+      write(replacing, [])
+      const next = newSerper(replacing)
+      expect(next.instanceId).not.toBe(original.instanceId)
+      write(replacing, [next])
+      const configured = { ...next, params: { ...next.params, query: 'new search' } }
+      write(replacing, [configured])
+      write(removing, [])
+      sync()
+      for (const doc of [first, second]) {
+        expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')).toEqual([configured])
+      }
+    }
+    first.destroy()
+    second.destroy()
   })
 
   it.each([
