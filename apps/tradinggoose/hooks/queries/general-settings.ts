@@ -37,6 +37,49 @@ export async function fetchGeneralSettings({
   }
 }
 
+async function cacheSavedSettings(
+  queryClient: QueryClient,
+  userId: string,
+  patch: Partial<GeneralSettings>
+) {
+  const queryKey = generalSettingsKeys.settings(userId)
+  await queryClient.cancelQueries({ queryKey, exact: true })
+  const settings = queryClient.setQueryData<GeneralSettings>(queryKey, (current) =>
+    current ? { ...current, ...patch } : current
+  )
+  if (!settings) await queryClient.invalidateQueries({ queryKey, exact: true })
+}
+
+export async function setAccountTheme(
+  queryClient: QueryClient,
+  userId: string,
+  theme: General['theme']
+) {
+  const state = useGeneralStore.getState()
+  if (state.pendingThemes.has(userId)) return
+
+  try {
+    state.setSettings({ theme, pendingThemes: new Map(state.pendingThemes).set(userId, theme) })
+    await state.updateSetting('theme', theme)
+    await cacheSavedSettings(queryClient, userId, { theme })
+  } catch (error) {
+    const activeQuery = queryClient.getQueryCache().find<GeneralSettings>({
+      queryKey: generalSettingsKeys.settings(userId),
+      type: 'active',
+    })
+    if (activeQuery) {
+      state.setSettings({ theme: activeQuery.state.data?.theme ?? state.theme })
+    }
+    throw error
+  } finally {
+    useGeneralStore.setState((current) => {
+      const pendingThemes = new Map(current.pendingThemes)
+      pendingThemes.delete(userId)
+      return { pendingThemes }
+    })
+  }
+}
+
 export async function setTelemetryEnabled(
   queryClient: QueryClient,
   userId: string,
@@ -54,11 +97,7 @@ export async function setTelemetryEnabled(
   try {
     await state.updateSetting('telemetryEnabled', telemetryEnabled)
     savedValue = telemetryEnabled
-    const queryKey = generalSettingsKeys.settings(userId)
-    await queryClient.cancelQueries({ queryKey, exact: true })
-    queryClient.setQueryData<GeneralSettings>(queryKey, (settings) =>
-      settings ? { ...settings, telemetryEnabled } : settings
-    )
+    await cacheSavedSettings(queryClient, userId, { telemetryEnabled })
     return useGeneralStore.getState().telemetryUserId === userId
   } catch {
     return false
@@ -85,10 +124,10 @@ export async function patchBillingUsageNotifications(value: boolean): Promise<vo
 export function getGeneralSettingsResponsePatch(
   settings: GeneralSettings,
   userId: string,
-  mutations: Pick<General, 'isThemeLoading' | 'pendingTelemetryUserIds'>
+  mutations: Pick<General, 'pendingThemes' | 'pendingTelemetryUserIds'>
 ) {
   return {
-    ...(!mutations.isThemeLoading ? { theme: settings.theme } : {}),
+    theme: mutations.pendingThemes.get(userId) ?? settings.theme,
     telemetryEnabled:
       settings.telemetryEnabled && !mutations.pendingTelemetryUserIds.includes(userId),
     isBillingUsageNotificationsEnabled: settings.billingUsageNotificationsEnabled,
@@ -121,6 +160,8 @@ export function useGeneralSettings({
     state.setSettings({
       ...getGeneralSettingsResponsePatch(settings, userId, state),
       telemetryUserId: userId,
+      isLoading: false,
+      error: null,
     })
   }, [enabled, queryClient, query.data, query.dataUpdatedAt, userId])
 

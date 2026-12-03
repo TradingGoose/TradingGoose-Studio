@@ -359,22 +359,23 @@ describe('AccountSettings localization', () => {
     }
     expect(
       getGeneralSettingsResponsePatch(settings, 'user-1', {
-        isThemeLoading: false,
+        pendingThemes: new Map(),
         pendingTelemetryUserIds: ['other-user'],
       })
     ).toMatchObject({ theme: 'light', telemetryEnabled: true })
     expect(
       getGeneralSettingsResponsePatch(settings, 'user-1', {
-        isThemeLoading: true,
+        pendingThemes: new Map([['user-1', 'dark']]),
         pendingTelemetryUserIds: [],
       })
     ).toEqual({
+      theme: 'dark',
       telemetryEnabled: true,
       isBillingUsageNotificationsEnabled: true,
     })
     expect(
       getGeneralSettingsResponsePatch(settings, 'user-1', {
-        isThemeLoading: false,
+        pendingThemes: new Map(),
         pendingTelemetryUserIds: ['user-1'],
       })
     ).toEqual({

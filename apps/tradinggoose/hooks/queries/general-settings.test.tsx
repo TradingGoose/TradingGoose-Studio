@@ -8,7 +8,12 @@ import { SessionProvider } from '@/lib/session/session-context'
 import { canCollectClientTelemetry } from '@/lib/telemetry/client'
 import { AppBootstrap } from '@/app/app-bootstrap'
 import { useGeneralStore } from '@/stores/settings/general/store'
-import { generalSettingsKeys, setTelemetryEnabled } from './general-settings'
+import {
+  type GeneralSettings,
+  generalSettingsKeys,
+  setAccountTheme,
+  setTelemetryEnabled,
+} from './general-settings'
 
 const getSession = vi.hoisted(() => vi.fn())
 vi.mock('better-auth/react', () => ({
@@ -122,3 +127,94 @@ it('keeps a pending opt-out with its account when switching away and back', asyn
   await write
   expect(canCollectClientTelemetry()).toBe(false)
 })
+
+it.each(['telemetry', 'username'])('keeps the saved theme after changing %s', async (next) => {
+  vi.mocked(fetch).mockResolvedValue(new Response())
+  await act(async () => setAccountTheme(queryClient, 'alice', 'dark'))
+  if (next === 'telemetry') {
+    await act(async () => {
+      await setTelemetryEnabled(queryClient, 'alice', false)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  } else {
+    const refresh = deferred<ReturnType<typeof session>>()
+    getSession.mockReturnValueOnce(refresh.promise)
+    let saved!: ReturnType<typeof saveUsername>
+    await act(async () => {
+      saved = saveUsername('renamed')
+    })
+    await act(async () => {
+      refresh.resolve(session('alice'))
+      await saved
+    })
+  }
+  expect(useGeneralStore.getState().theme).toBe('dark')
+  expect(queryClient.getQueryData(generalSettingsKeys.settings('alice'))).toMatchObject({
+    theme: 'dark',
+  })
+})
+
+it('discards a settings read started before a successful theme write', async () => {
+  const read = deferred<Response>()
+  vi.mocked(fetch).mockReturnValueOnce(read.promise).mockResolvedValueOnce(new Response())
+  const queryKey = generalSettingsKeys.settings('alice')
+  const stale = queryClient.refetchQueries({ queryKey })
+  const signal = vi.mocked(fetch).mock.lastCall?.[1]?.signal
+  await act(async () => setAccountTheme(queryClient, 'alice', 'dark'))
+  read.resolve(Response.json({ data: { theme: 'system', telemetryEnabled: true } }))
+  await act(async () => {
+    await stale
+  })
+  expect(signal?.aborted).toBe(true)
+  expect(queryClient.getQueryData(queryKey)).toMatchObject({ theme: 'dark' })
+})
+
+it('loads the complete account settings when the theme is saved during the initial read', async () => {
+  const read = deferred<Response>()
+  vi.mocked(fetch).mockReturnValueOnce(read.promise)
+  getSession.mockResolvedValueOnce(session('new-account'))
+  await act(async () => {
+    await saveUsername('name')
+  })
+  const queryKey = generalSettingsKeys.settings('new-account')
+  expect(queryClient.getQueryData(queryKey)).toBeUndefined()
+  vi.mocked(fetch)
+    .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(
+      Response.json({ data: { theme: 'dark', preferredLocale: 'es', telemetryEnabled: false } })
+    )
+  await act(async () => setAccountTheme(queryClient, 'new-account', 'dark'))
+  read.resolve(Response.json({ data: { theme: 'system', telemetryEnabled: true } }))
+  expect(queryClient.getQueryData(queryKey)).toMatchObject({
+    theme: 'dark',
+    preferredLocale: 'es',
+    telemetryEnabled: false,
+  })
+})
+
+it.each(['alice', 'bob'])(
+  'rolls back a failed theme write only for its owner (%s active)',
+  async (active) => {
+    const patch = deferred<Response>()
+    vi.mocked(fetch).mockReturnValueOnce(patch.promise)
+    const write = setAccountTheme(queryClient, 'alice', 'dark')
+    expect(useGeneralStore.getState().theme).toBe('dark')
+    if (active === 'bob') {
+      queryClient.setQueryData<GeneralSettings>(
+        generalSettingsKeys.settings('bob'),
+        (cached) => cached && { ...cached, theme: 'light' }
+      )
+      getSession.mockResolvedValueOnce(session('bob'))
+      await act(async () => {
+        await saveUsername('bob-name')
+      })
+      expect(useGeneralStore.getState().theme).toBe('light')
+    }
+    patch.resolve(new Response(null, { status: 500 }))
+    await expect(write).rejects.toThrow()
+    expect(useGeneralStore.getState().theme).toBe(active === 'alice' ? 'system' : 'light')
+    expect(queryClient.getQueryData(generalSettingsKeys.settings('alice'))).toMatchObject({
+      theme: 'system',
+    })
+  }
+)

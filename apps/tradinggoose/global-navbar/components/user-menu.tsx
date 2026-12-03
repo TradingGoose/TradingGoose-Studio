@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   Check,
   ChevronDown,
@@ -43,6 +44,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import { cn } from '@/lib/utils'
 import { HelpModal } from '@/global-navbar/settings-modal/components/help/help-modal'
 import type { SettingsSection } from '@/global-navbar/settings-modal/types'
+import { setAccountTheme } from '@/hooks/queries/general-settings'
 import { replaceLocaleDocument, usePathname, useRouter } from '@/i18n/navigation'
 import { getLocaleDisplayName, isLocaleCode, type LocaleCode, locales } from '@/i18n/utils'
 import { clearUserData } from '@/stores'
@@ -105,10 +107,10 @@ export function UserMenu({
   }>({ url: null, version: null })
   const logger = createLogger('UserMenu')
   const theme = useGeneralStore((state) => state.theme)
-  const setTheme = useGeneralStore((state) => state.setTheme)
+  const queryClient = useQueryClient()
   const updateSetting = useGeneralStore((state) => state.updateSetting)
   const isGeneralLoading = useGeneralStore((state) => state.isLoading)
-  const isThemeLoading = useGeneralStore((state) => state.isThemeLoading)
+  const isThemeLoading = useGeneralStore((state) => !!userId && state.pendingThemes.has(userId))
   const userMenuCopy = useMemo(
     () => ({
       accountDetail: tUserMenu('accountDetail'),
@@ -253,9 +255,9 @@ export function UserMenu({
   }
 
   const handleThemeChange = async (value: ThemeOption['value']) => {
-    if (value === theme || isThemeLoading || isGeneralLoading) return
+    if (!userId || value === theme || isThemeLoading || isGeneralLoading) return
     try {
-      await setTheme(value)
+      await setAccountTheme(queryClient, userId, value)
     } catch (error) {
       logger.error('Error updating theme:', { error })
     }

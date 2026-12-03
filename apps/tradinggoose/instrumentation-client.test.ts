@@ -63,7 +63,7 @@ it('persists only preferences and ignores in-flight mutations and account identi
   useGeneralStore.setState({
     ...preferences,
     pendingTelemetryUserIds: ['alice'],
-    isThemeLoading: true,
+    pendingThemes: new Map([['alice', 'dark']]),
   })
   const saved = vi.mocked(localStorage.setItem).mock.lastCall![1]
   expect(JSON.parse(saved).state).toEqual(preferences)
@@ -72,7 +72,7 @@ it('persists only preferences and ignores in-flight mutations and account identi
       state: {
         ...preferences,
         pendingTelemetryUserIds: ['alice'],
-        isThemeLoading: true,
+        pendingThemes: new Map([['alice', 'dark']]),
         telemetryUserId: 'alice',
       },
       version: 0,
@@ -83,7 +83,7 @@ it('persists only preferences and ignores in-flight mutations and account identi
   expect(useGeneralStore.getState()).toMatchObject({
     ...preferences,
     pendingTelemetryUserIds: [],
-    isThemeLoading: false,
+    pendingThemes: new Map(),
     telemetryUserId: null,
   })
 })

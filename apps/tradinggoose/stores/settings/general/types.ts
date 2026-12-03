@@ -4,14 +4,13 @@ export interface General {
   telemetryUserId: string | null
   isLoading: boolean
   error: string | null
-  isThemeLoading: boolean
+  pendingThemes: ReadonlyMap<string, General['theme']>
   pendingTelemetryUserIds: readonly string[]
   isBillingUsageNotificationsEnabled: boolean
 }
 
 export interface GeneralActions {
   setSettings: (settings: Partial<General>) => void
-  setTheme: (theme: 'system' | 'light' | 'dark') => Promise<void>
   updateSetting: <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => Promise<void>
 }
 

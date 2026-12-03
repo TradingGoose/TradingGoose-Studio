@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { act } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,7 +14,7 @@ const mockPush = vi.fn()
 const mockReplace = vi.fn()
 const mockRefresh = vi.fn()
 const mockReplaceLocaleDocument = vi.fn()
-const mockSetTheme = vi.fn()
+const queryClient = new QueryClient()
 const mockUpdateSetting = vi.fn()
 const mockOpenSettings = vi.fn()
 const userMenuCopy = getPublicCopy('en').workspace.userMenu
@@ -22,10 +23,9 @@ let mockSearchParams = ''
 
 const generalState = {
   theme: 'system' as const,
-  setTheme: mockSetTheme,
   updateSetting: mockUpdateSetting,
   isLoading: false,
-  isThemeLoading: false,
+  pendingThemes: new Map(),
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -103,7 +103,9 @@ function renderUserMenu(
 
   root.render(
     <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-      {options.sidebarTrigger ? <SidebarProvider>{userMenu}</SidebarProvider> : userMenu}
+      <QueryClientProvider client={queryClient}>
+        {options.sidebarTrigger ? <SidebarProvider>{userMenu}</SidebarProvider> : userMenu}
+      </QueryClientProvider>
     </NextIntlClientProvider>
   )
 }
@@ -186,7 +188,6 @@ describe('UserMenu language selector', () => {
     mockReplace.mockReset()
     mockRefresh.mockReset()
     mockReplaceLocaleDocument.mockReset()
-    mockSetTheme.mockReset()
     mockUpdateSetting.mockReset()
     mockOpenSettings.mockReset()
     mockUpdateSetting.mockResolvedValue(undefined)

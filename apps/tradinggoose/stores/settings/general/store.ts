@@ -17,14 +17,14 @@ function persistedPreferences({
 export const useGeneralStore = create<GeneralStore>()(
   devtools(
     persist(
-      (set, get) => {
+      (set) => {
         const store: General = {
           theme: 'system',
           telemetryEnabled: true,
           telemetryUserId: null,
           isLoading: false,
           error: null,
-          isThemeLoading: false,
+          pendingThemes: new Map(),
           pendingTelemetryUserIds: [],
           isBillingUsageNotificationsEnabled: true,
         }
@@ -36,29 +36,7 @@ export const useGeneralStore = create<GeneralStore>()(
               syncThemeToNextThemes(settings.theme)
             }
 
-            set((state) => ({
-              ...state,
-              ...settings,
-              isLoading: false,
-              error: null,
-            }))
-          },
-          setTheme: async (theme) => {
-            if (get().isThemeLoading) return
-
-            const originalTheme = get().theme
-            set({ theme, isThemeLoading: true })
-            syncThemeToNextThemes(theme)
-
-            try {
-              await get().updateSetting('theme', theme)
-              set({ isThemeLoading: false })
-            } catch (error) {
-              set({ theme: originalTheme, isThemeLoading: false })
-              syncThemeToNextThemes(originalTheme)
-              logger.error('Failed to sync theme to database:', error)
-              throw error
-            }
+            set(settings)
           },
           updateSetting: async (key, value) => {
             try {
