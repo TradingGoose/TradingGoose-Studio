@@ -6,13 +6,6 @@ import type { McpTransport } from '@/lib/mcp/types'
 
 const logger = createLogger('useMcpServerTest')
 
-/**
- * Check if transport type requires a URL
- */
-function isUrlBasedTransport(transport: McpTransport): boolean {
-  return transport === 'http' || transport === 'sse' || transport === 'streamable-http'
-}
-
 export interface McpServerTestConfig {
   name: string
   transport: McpTransport
@@ -27,7 +20,6 @@ export interface McpServerTestResult {
   message: string
   error?: string
   negotiatedVersion?: string
-  supportedCapabilities?: string[]
   toolCount?: number
   warnings?: string[]
 }
@@ -48,7 +40,7 @@ export function useMcpServerTest() {
         return result
       }
 
-      if (isUrlBasedTransport(config.transport) && !config.url?.trim()) {
+      if (!config.url?.trim()) {
         const result: McpServerTestResult = {
           success: false,
           message: 'Missing server URL',
@@ -62,23 +54,12 @@ export function useMcpServerTest() {
       setTestResult(null)
 
       try {
-        const cleanConfig = {
-          ...config,
-          headers: config.headers
-            ? Object.fromEntries(
-                Object.entries(config.headers).filter(
-                  ([key, value]) => key.trim() !== '' && value.trim() !== ''
-                )
-              )
-            : {},
-        }
-
         const response = await fetch('/api/mcp/servers/test-connection', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify(cleanConfig),
+          body: JSON.stringify(config),
         })
 
         const result = await response.json()
