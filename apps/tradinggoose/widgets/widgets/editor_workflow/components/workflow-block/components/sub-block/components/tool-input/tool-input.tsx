@@ -218,14 +218,12 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     return block.tools.access[0]
   }
 
-  const addToolToStore = (newTool: ToolSelection) => {
-    updateTools((tools) => [
-      ...tools.map((tool) => ({
-        ...tool,
-        isExpanded: false,
-      })),
-      { ...newTool, instanceId: crypto.randomUUID() },
-    ])
+  const addToolToStore = (newTool: ToolSelection, singleInstance = false) => {
+    updateTools((tools) => {
+      if (singleInstance && tools.some((tool) => tool.type === newTool.type)) return tools
+      const instanceId = singleInstance ? `builtin:${newTool.type}` : crypto.randomUUID()
+      return [...tools.map((tool) => ({ ...tool, isExpanded: false })), { ...newTool, instanceId }]
+    })
   }
 
   const handleSelectTool = (toolBlock: (typeof toolBlocks)[0]) => {
@@ -235,8 +233,6 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
     const toolId = getToolIdForOperation(toolBlock.type, defaultOperation)
     if (!toolId) return
-
-    if (!hasOperations && selectedTools.some((tool) => tool.toolId === toolId)) return
 
     const toolParams = getLocalizedToolParametersConfig(locale, toolId, toolBlock, {
       operation: defaultOperation,
@@ -255,15 +251,18 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       }
     })
 
-    addToolToStore({
-      type: toolBlock.type,
-      title: getLocalizedBlockName(locale, toolBlock),
-      toolId,
-      params: initialParams,
-      isExpanded: true,
-      operation: defaultOperation,
-      usageControl: 'auto',
-    })
+    addToolToStore(
+      {
+        type: toolBlock.type,
+        title: getLocalizedBlockName(locale, toolBlock),
+        toolId,
+        params: initialParams,
+        isExpanded: true,
+        operation: defaultOperation,
+        usageControl: 'auto',
+      },
+      !hasOperations
+    )
   }
 
   const handleToolSelection = (selectedId: string) => {

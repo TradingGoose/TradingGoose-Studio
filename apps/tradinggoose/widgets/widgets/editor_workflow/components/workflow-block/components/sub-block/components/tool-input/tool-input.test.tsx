@@ -133,6 +133,42 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       loops: {},
       parallels: {},
     })
+    const peer = new Y.Doc()
+    docs.push(peer)
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0]))
+    const addTool = (name: string, beforeSelect?: () => void) => {
+      const picker = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Add Tool'
+      )!
+      act(() => picker.click())
+      const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+        (option) => option.textContent === name
+      )!
+      act(() => {
+        beforeSelect?.()
+        item.click()
+      })
+    }
+    for (const doc of [docs[0], peer]) {
+      mount(doc)
+      addTool('Serper')
+      addTool('ArXiv')
+    }
+    act(() => Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0])))
+    const merged = tools(peer)
+    expect(merged.filter((tool: { type: string }) => tool.type === 'serper')).toHaveLength(1)
+    expect(merged.filter((tool: { type: string }) => tool.type === 'arxiv')).toHaveLength(2)
+    const imported = { ...serper, instanceId: 'imported' }
+    act(() =>
+      setWorkflowSubBlockValues(peer, [{ blockId: 'agent', subBlockId: 'tools', value: [] }])
+    )
+    addTool('Serper', () =>
+      setWorkflowSubBlockValues(peer, [
+        { blockId: 'agent', subBlockId: 'tools', value: [imported] },
+      ])
+    )
+    expect(tools(peer)).toMatchObject([imported])
+    act(() => root.render(null))
     setWorkflowSubBlockValues(docs[0], [
       { blockId: 'agent', subBlockId: 'tools', value: [tool, serper] },
     ])

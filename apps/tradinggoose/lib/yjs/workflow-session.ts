@@ -128,9 +128,11 @@ function readTools(rows: Y.Map<Y.Map<any>>) {
     .sort(([idA, a], [idB, b]) => a.get('order') - b.get('order') || idA.localeCompare(idB))
     .map(([instanceId, row]) => {
       const params: Y.Map<any> = row.get('params')
+      const isExpanded = row.get('isExpanded')
       return {
         ...row.get('tool'),
         instanceId,
+        ...(isExpanded !== undefined && { isExpanded }),
         ...(params.size && { params: readToolParams(params) }),
       }
     })
@@ -142,7 +144,7 @@ function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
   if (rows !== existing) fields.set(fieldId, rows)
   const ids = new Set(tools.map((tool) => tool.instanceId))
   for (const id of rows.keys()) if (!ids.has(id)) rows.delete(id)
-  tools.forEach(({ instanceId, ...tool }, order) => {
+  tools.forEach(({ instanceId, isExpanded, ...tool }, order) => {
     let row = rows.get(instanceId)
     if (!row) {
       row = new Y.Map()
@@ -155,6 +157,7 @@ function setTools(fields: Y.Map<any>, fieldId: string, tools: any[]) {
         : {}
     if (params === tool.params) tool.params = {}
     if (row.get('order') !== order) row.set('order', order)
+    if (row.get('isExpanded') !== isExpanded) row.set('isExpanded', isExpanded)
     if (!isEqual(row.get('tool'), tool)) row.set('tool', tool)
     const values: Y.Map<any> = row.get('params')
     const block = getBlock(tool.type)

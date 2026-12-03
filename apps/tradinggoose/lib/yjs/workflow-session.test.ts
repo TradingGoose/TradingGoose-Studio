@@ -291,7 +291,7 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
-  it('merges concurrent edits to separate block fields and tool parameters', () => {
+  it('merges concurrent edits to separate block fields, tool parameters and tool expansion', () => {
     const seed = new Y.Doc()
     const block: BlockState = {
       id: 'block',
@@ -308,7 +308,12 @@ describe('workflow session fields', () => {
     )
     expect(readWorkflowSubBlockFieldsMap(seed).get('block')?.size).toBe(0)
     const toolField = { blockId: 'agent', subBlockId: 'tools' }
-    setWorkflowSubBlockValues(seed, [{ ...toolField, value: [{ toolId: 'lookup', params: {} }] }])
+    setWorkflowSubBlockValues(seed, [
+      {
+        ...toolField,
+        value: [{ toolId: 'lookup', params: {}, isExpanded: true, usageControl: 'auto' }],
+      },
+    ])
     const initial = Y.encodeStateAsUpdate(seed)
     const peers = ['first', 'second'].map((key, index) => {
       const peer = new Y.Doc()
@@ -316,7 +321,16 @@ describe('workflow session fields', () => {
       const [tool] = readWorkflowSubBlockFieldValue(peer, 'agent', 'tools')
       setWorkflowSubBlockValues(peer, [
         { blockId: 'block', subBlockId: key, value: index },
-        { ...toolField, value: [{ ...tool, params: { ...tool.params, [key]: index } }] },
+        {
+          ...toolField,
+          value: [
+            {
+              ...tool,
+              ...(index === 0 ? { usageControl: 'none' } : { isExpanded: false }),
+              params: { ...tool.params, [key]: index },
+            },
+          ],
+        },
       ])
       return peer
     })
@@ -325,7 +339,9 @@ describe('workflow session fields', () => {
       Y.applyUpdate(peer, Y.encodeStateAsUpdate(seed))
       const { block, agent } = extractPersistedStateFromDoc(peer).blocks
       expect(block.subBlocks).toMatchObject({ first: { value: 0 }, second: { value: 1 } })
-      expect(agent.subBlocks.tools.value).toMatchObject([{ params: { first: 0, second: 1 } }])
+      expect(agent.subBlocks.tools.value).toMatchObject([
+        { params: { first: 0, second: 1 }, usageControl: 'none', isExpanded: false },
+      ])
       peer.destroy()
     }
     seed.destroy()
