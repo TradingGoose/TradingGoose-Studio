@@ -27,9 +27,15 @@ import {
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
 
+interface PendingUpdate {
+  local: boolean
+  update: Uint8Array
+  undoneBlocks?: { id: string; pairedIndex: number }[]
+}
+
 export interface YjsPendingLocalEdits {
   readonly base: Uint8Array
-  readonly replay: ReadonlyArray<{ local: boolean; update: Uint8Array }>
+  readonly replay: ReadonlyArray<PendingUpdate>
 }
 
 export interface YjsProviderBootstrapResult {
@@ -216,26 +222,7 @@ function mergeYMapValue(
       }
       return remote
     }
-    for (const key of new Set([...base.keys(), ...local.keys()])) {
-      const remoteValue = remote.has(key) ? remote.get(key) : MISSING_Y_MAP_VALUE
-      const merged = mergeYMapValue(
-        base.has(key) ? base.get(key) : MISSING_Y_MAP_VALUE,
-        local.has(key) ? local.get(key) : MISSING_Y_MAP_VALUE,
-        remoteValue,
-        pending,
-        true
-      )
-      if (merged === MISSING_Y_MAP_VALUE) {
-        remote.delete(key)
-      } else if (!yValuesEqual(remoteValue, merged)) {
-        remote.set(
-          key,
-          merged instanceof Y.Map || merged instanceof Y.Text
-            ? merged.clone()
-            : structuredClone(merged)
-        )
-      }
-    }
+    mergeYMapEntries(base, local, remote, pending)
     return remote
   }
   if (base instanceof Y.Text && local instanceof Y.Text && remote instanceof Y.Text) {
@@ -287,6 +274,90 @@ function mergeYMapValue(
   return remote
 }
 
+type MapEntries = Pick<Y.Map<unknown>, 'get' | 'has' | 'keys'>
+
+function mergeYMapEntries(
+  base: MapEntries,
+  local: Y.Map<unknown>,
+  remote: Y.Map<unknown>,
+  pending: ToolEdits
+): void {
+  for (const key of new Set([...base.keys(), ...local.keys()])) {
+    const remoteValue = remote.has(key) ? remote.get(key) : MISSING_Y_MAP_VALUE
+    const merged = mergeYMapValue(
+      base.has(key) ? base.get(key) : MISSING_Y_MAP_VALUE,
+      local.has(key) ? local.get(key) : MISSING_Y_MAP_VALUE,
+      remoteValue,
+      pending,
+      true
+    )
+    if (merged === MISSING_Y_MAP_VALUE) {
+      remote.delete(key)
+    } else if (!yValuesEqual(remoteValue, merged)) {
+      remote.set(
+        key,
+        merged instanceof Y.Map || merged instanceof Y.Text
+          ? merged.clone()
+          : structuredClone(merged)
+      )
+    }
+  }
+}
+
+type RemovedBlock = { block: unknown; edges: StableIdRecord[] }
+
+// Leave an undone deletion out of the target. Its inverse must compare against the original
+// block fields, block record and incident edges, even if other updates occurred between them.
+function blockUndoBaselines(
+  base: Y.Doc,
+  current: Y.Doc,
+  index: number,
+  paired: NonNullable<PendingUpdate['undoneBlocks']>,
+  removedFields: Y.Map<Y.Map<unknown>>,
+  removedBlocks: Map<string, RemovedBlock>
+): Map<string, MapEntries> {
+  const fields = new Map(base.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS))
+  const workflow = new Map(base.getMap('workflow'))
+  const blocks = new Map(Object.entries(workflow.get('blocks') ?? {}))
+  const originalEdges = indexStableIdArray(workflow.get('edges'))
+  const edges = new Map(originalEdges)
+  const currentWorkflow = current.getMap('workflow')
+  const currentBlocks = currentWorkflow.get('blocks') ?? {}
+  const currentEdges = indexStableIdArray(currentWorkflow.get('edges'))
+
+  for (const { id, pairedIndex } of paired) {
+    if (pairedIndex < index) {
+      fields.set(id, removedFields.get(id)!)
+      const original = removedBlocks.get(id)
+      if (original) {
+        blocks.set(id, original.block)
+        for (const edge of original.edges) if (!edges.has(edge.id)) edges.set(edge.id, edge)
+        removedBlocks.delete(id)
+      }
+    } else {
+      removedFields.set(id, fields.get(id)!.clone())
+      fields.delete(id)
+      if (blocks.has(id) && !Object.hasOwn(currentBlocks, id)) {
+        const incidentEdges =
+          originalEdges && currentEdges
+            ? [...originalEdges.values()].filter(
+                (edge) => (edge.source === id || edge.target === id) && !currentEdges.has(edge.id)
+              )
+            : []
+        removedBlocks.set(id, { block: blocks.get(id), edges: incidentEdges })
+        blocks.delete(id)
+        for (const edge of incidentEdges) edges.delete(edge.id)
+      }
+    }
+  }
+  workflow.set('blocks', Object.fromEntries(blocks))
+  if (originalEdges) workflow.set('edges', [...edges.values()])
+  return new Map<string, MapEntries>([
+    ['workflow', workflow],
+    [WORKFLOW_SUB_BLOCK_FIELDS, fields],
+  ])
+}
+
 function replayYjsPendingLocalEdits(
   target: Y.Doc,
   pending: YjsPendingLocalEdits | undefined
@@ -294,18 +365,39 @@ function replayYjsPendingLocalEdits(
   if (!pending) return
   const base = new Y.Doc()
   const current = new Y.Doc()
+  let archives: Y.Doc | undefined
   const toolEdits: ToolEdits = new Map()
   try {
     Y.applyUpdate(base, pending.base, YJS_ORIGINS.SYSTEM)
     Y.applyUpdate(current, pending.base, YJS_ORIGINS.SYSTEM)
-    for (const { local, update } of pending.replay) {
-      const alreadyApplied = local && Y.snapshotContainsUpdate(Y.snapshot(target), update)
+    const saved = Y.snapshot(target)
+    const needsReplay = pending.replay.map(
+      ({ local, update }) => local && !Y.snapshotContainsUpdate(saved, update)
+    )
+    const removedBlocks = new Map<string, RemovedBlock>()
+    for (const [index, { undoneBlocks, update }] of pending.replay.entries()) {
       Y.applyUpdate(current, update, YJS_ORIGINS.SYSTEM)
-      if (local && !alreadyApplied)
+      if (needsReplay[index])
         target.transact(() => {
+          const paired = undoneBlocks?.filter(({ pairedIndex }) => needsReplay[pairedIndex])
+          const baselines = paired?.length
+            ? blockUndoBaselines(
+                base,
+                current,
+                index,
+                paired,
+                (archives ??= new Y.Doc()).getMap<Y.Map<unknown>>(),
+                removedBlocks
+              )
+            : undefined
           for (const name of current.share.keys()) {
             if (name === 'metadata') continue
-            mergeYMapValue(base.getMap(name), current.getMap(name), target.getMap(name), toolEdits)
+            mergeYMapEntries(
+              baselines?.get(name) ?? base.getMap(name),
+              current.getMap(name),
+              target.getMap(name),
+              toolEdits
+            )
           }
         }, YJS_ORIGINS.SYSTEM)
       Y.applyUpdate(base, update, YJS_ORIGINS.SYSTEM)
@@ -314,6 +406,7 @@ function replayYjsPendingLocalEdits(
   } finally {
     base.destroy()
     current.destroy()
+    archives?.destroy()
   }
 }
 
@@ -377,7 +470,8 @@ export async function bootstrapYjsProvider(
   })
   let localBase: Uint8Array | null = null
   const localUpdates: Uint8Array[] = []
-  const replayUpdates: YjsPendingLocalEdits['replay'][number][] = []
+  const replayUpdates: PendingUpdate[] = []
+  const removedBlockFrames = new Map<string, number>()
   let lineageId: string | null = null
   let resolveLineage!: () => void
   const lineage = new Promise<void>((resolve) => {
@@ -403,6 +497,7 @@ export async function bootstrapYjsProvider(
       localBase = null
       localUpdates.length = 0
       replayUpdates.length = 0
+      removedBlockFrames.clear()
     }
   }
 
@@ -412,11 +507,35 @@ export async function bootstrapYjsProvider(
     }
   }
 
-  function handleDocumentUpdate(update: Uint8Array, origin: unknown): void {
+  function handleDocumentUpdate(
+    update: Uint8Array,
+    origin: unknown,
+    _doc: Y.Doc,
+    transaction: Y.Transaction
+  ): void {
     if (!active) return
     const local = origin !== provider
     if (local) localUpdates.push(update)
-    if (localBase) replayUpdates.push({ local, update })
+    if (!localBase) return
+    const entry: PendingUpdate = { local, update }
+    const index = replayUpdates.length
+    replayUpdates.push(entry)
+    if (descriptor.entityKind !== 'workflow') return
+    const fields = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+    const keys = fields && transaction.changed.get(fields)
+    if (!keys || !(fields instanceof Y.Map)) return
+    for (const id of keys) {
+      if (id === null) continue
+      const removal = removedBlockFrames.get(id)
+      removedBlockFrames.delete(id)
+      if (!fields.has(id)) {
+        if (local) removedBlockFrames.set(id, index)
+      } else if (origin instanceof Y.UndoManager && removal !== undefined) {
+        const previous = replayUpdates[removal]
+        ;(previous.undoneBlocks ??= []).push({ id, pairedIndex: index })
+        ;(entry.undoneBlocks ??= []).push({ id, pairedIndex: removal })
+      }
+    }
   }
 
   function getPendingLocalEdits(): YjsPendingLocalEdits | undefined {
@@ -569,7 +688,7 @@ export async function bootstrapYjsProvider(
       const timeout = setTimeout(() => settle(new Error('Yjs persistence timed out')), 60_000)
       persistRequests.set(requestId, settle)
       try {
-        provider.ws!.send(encodeYjsPersistRequest(requestId, identityName))
+        provider.ws!.send(encodeYjsPersistRequest(requestId, identityName).slice())
       } catch (error) {
         settle(error instanceof Error ? error : new Error('Failed to request Yjs persistence'))
       }
