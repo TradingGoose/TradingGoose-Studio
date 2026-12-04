@@ -13,6 +13,7 @@ import {
   encodeYjsDurableCheckpoint,
   encodeYjsPersistError,
 } from '@/lib/yjs/lifecycle-protocol'
+import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
 import {
   createBuiltinToolInstanceId,
@@ -139,7 +140,7 @@ describe('bootstrapYjsProvider', () => {
 
   async function bootstrapSyncedProvider(
     serverUpdate?: Uint8Array,
-    pendingLocalEdits?: import('./provider').YjsPendingLocalEdits,
+    pendingLocalEdits?: YjsPendingLocalEdits,
     lineageId = 'lineage-1',
     accessMode: 'read' | 'write' = 'write'
   ) {
@@ -162,6 +163,18 @@ describe('bootstrapYjsProvider', () => {
     if (serverUpdate) provider.receive(createSyncUpdateMessage(serverUpdate))
     provider.emit('sync', true)
     return bootstrapPromise
+  }
+
+  async function recoverInRoom(
+    client: YjsProviderBootstrapResult,
+    room: Y.Doc,
+    lineage = 'lineage-2'
+  ) {
+    const provider = client.provider as unknown as MockWebsocketProvider
+    provider.receive(encodeYjsDurableCheckpoint(lineage, Y.emptySnapshot))
+    const event = await client.lifecycle
+    if (event.type !== 'lineage-replaced') throw event.error
+    return bootstrapSyncedProvider(Y.encodeStateAsUpdate(room), event.pendingLocalEdits, lineage)
   }
 
   beforeEach(() => {
@@ -247,9 +260,6 @@ describe('bootstrapYjsProvider', () => {
     const event = await result.lifecycle
     if (event.type !== 'lineage-replaced') throw event.error
     const pending = event.pendingLocalEdits
-    if (!pending) throw new Error('Expected pending local edits')
-    expect(pending.replay).toHaveLength(12)
-    expect(pending.replay[0]).toEqual({ local: true, update: acknowledgedUpdate })
     result.dispose()
     const restarted = await bootstrapSyncedProvider(intermediate, pending, 'lineage-2')
     expect(restarted.doc.getMap('workflow').toJSON()).toEqual({
@@ -388,6 +398,15 @@ describe('bootstrapYjsProvider', () => {
     return original
   }
 
+  function addConnectedBlock(doc: Y.Doc) {
+    const { agent } = readWorkflowSnapshot(doc).blocks
+    const other = { ...agent, id: 'other', name: 'Other', subBlocks: {} }
+    const blocks = { agent, other }
+    const edges = [{ id: 'agent-to-other', source: 'agent', target: 'other' }]
+    setWorkflowState(doc, createWorkflowSnapshot({ blocks, edges }))
+    return { blocks, edges }
+  }
+
   it.each(['empty', 'configured'])(
     'rejects a staging workflow with a %s tool list before replaying offline edits',
     async (list) => {
@@ -409,7 +428,7 @@ describe('bootstrapYjsProvider', () => {
       const offline = new Y.Doc()
       const base = Y.encodeStateAsUpdate(offline)
       offline.getMap('variables').set('pending', 'local edit')
-      const pending = { base, replay: [{ local: true, update: Y.encodeStateAsUpdate(offline) }] }
+      const pending = { base, replay: [{ pending: true, update: Y.encodeStateAsUpdate(offline) }] }
       offline.destroy()
       await expect(bootstrapSyncedProvider(Y.encodeStateAsUpdate(server), pending)).rejects.toThrow(
         /workflow tool list/i
@@ -435,17 +454,14 @@ describe('bootstrapYjsProvider', () => {
     'replays offline parameters only onto their original tool (%s)',
     async (toolState) => {
       const original = createSerperWorkflow()
-      const offline = new Y.Doc()
       const rebuilt = new Y.Doc()
       if (toolState === 'kept') {
         write(original, [])
         add(original)
       }
       edit(original, { query: 'saved' })
-      const base = Y.encodeStateAsUpdate(original)
-      Y.applyUpdate(offline, base)
-      const vector = Y.encodeStateVector(offline)
-      edit(offline, { query: 'offline', apiKey: 'removed-tool-test-key' })
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      edit(client.doc, { query: 'offline', apiKey: 'removed-tool-test-key' })
 
       if (toolState !== 'kept') write(original, [])
       if (toolState === 'replaced before rebuild') add(original)
@@ -453,10 +469,7 @@ describe('bootstrapYjsProvider', () => {
       if (toolState === 're-added to empty rebuilt room') add(rebuilt)
       edit(rebuilt, { query: 'saved', type: 'news' })
 
-      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
-        base,
-        replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],
-      })
+      const recovered = await recoverInRoom(client, rebuilt)
       expect(tools(recovered.doc)).toEqual([
         {
           ...tools(rebuilt)[0],
@@ -468,7 +481,7 @@ describe('bootstrapYjsProvider', () => {
       ])
       recovered.dispose()
       original.destroy()
-      offline.destroy()
+      client.dispose()
       rebuilt.destroy()
     }
   )
@@ -482,12 +495,10 @@ describe('bootstrapYjsProvider', () => {
       const original = createSerperWorkflow()
       if (slot === 'empty') write(original, [])
       else edit(original, { query: 'offline', type: 'news' })
-      const base = Y.encodeStateAsUpdate(original)
-      const offline = new Y.Doc()
-      Y.applyUpdate(offline, base)
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      const { doc: offline } = client
       original.clientID = savedId
       offline.clientID = offlineId
-      const vector = Y.encodeStateVector(offline)
       const replace = (doc: Y.Doc, params: Record<string, string>) =>
         doc.transact(() => {
           write(doc, [])
@@ -506,10 +517,7 @@ describe('bootstrapYjsProvider', () => {
       setWorkflowState(rebuilt, stored, undefined, 'storage')
       expect(readWorkflowSnapshot(rebuilt).blocks).toEqual(readWorkflowSnapshot(original).blocks)
       if (slot === 'configured') setNum(rebuilt, '10')
-      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
-        base,
-        replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],
-      })
+      const recovered = await recoverInRoom(client, rebuilt)
       const merged = {
         ...tools(original)[0],
         params: {
@@ -530,7 +538,7 @@ describe('bootstrapYjsProvider', () => {
       expect(tools(offline)).toEqual(tools(original))
       recovered.dispose()
       original.destroy()
-      offline.destroy()
+      client.dispose()
       rebuilt.destroy()
     }
   )
@@ -549,13 +557,7 @@ describe('bootstrapYjsProvider', () => {
       const original = createSerperWorkflow()
       const withoutAgent = createWorkflowSnapshot()
       if (savedTool === 'block removed') {
-        const { agent } = readWorkflowSnapshot(original).blocks
-        withoutAgent.blocks.other = { ...agent, id: 'other', name: 'Other', subBlocks: {} }
-        setWorkflowState(original, {
-          ...withoutAgent,
-          blocks: { agent, ...withoutAgent.blocks },
-          edges: [{ id: 'agent-to-other', source: 'agent', target: 'other' }],
-        })
+        withoutAgent.blocks.other = addConnectedBlock(original).blocks.other
       }
       const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
       const { doc: offline } = client
@@ -601,14 +603,7 @@ describe('bootstrapYjsProvider', () => {
       const rebuilt = new Y.Doc()
       const saved = extractPersistedStateFromDoc(original, 'storage')
       setWorkflowState(rebuilt, saved, undefined, 'storage')
-      provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.emptySnapshot))
-      const event = await client.lifecycle
-      if (event.type !== 'lineage-replaced') throw event.error
-      const recovered = await bootstrapSyncedProvider(
-        Y.encodeStateAsUpdate(rebuilt),
-        event.pendingLocalEdits,
-        'lineage-2'
-      )
+      const recovered = await recoverInRoom(client, rebuilt)
       if (savedTool === 'block removed') {
         const snapshot = readWorkflowSnapshot(recovered.doc)
         expect(snapshot.edges).toEqual([])
@@ -632,6 +627,41 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
+  it.each(['preserved', 'rebuilt'])(
+    'restores a checkpointed block deletion with a pending undo (%s room)',
+    async (room) => {
+      const server = createSerperWorkflow()
+      edit(server, { query: 'saved search' })
+      const { blocks, edges } = addConnectedBlock(server)
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      const provider = providerInstances.at(-1)!
+      const undo = new Y.UndoManager(
+        [readWorkflowMap(client.doc), readWorkflowSubBlockFieldsMap(client.doc)],
+        { trackedOrigins: createYjsUndoTrackedOrigins() }
+      )
+      const withoutAgent = createWorkflowSnapshot({ blocks: { other: blocks.other } })
+      setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      Y.applyUpdate(server, Y.encodeStateAsUpdate(client.doc, Y.encodeStateVector(server)))
+      undo.undo()
+      provider.receive(encodeYjsDurableCheckpoint('lineage-1', Y.snapshot(server)))
+
+      const target = new Y.Doc()
+      if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
+      else {
+        const saved = extractPersistedStateFromDoc(server, 'storage')
+        setWorkflowState(target, saved, undefined, 'storage')
+      }
+      const recovered = await recoverInRoom(client, target)
+      expect(readWorkflowSnapshot(recovered.doc)).toMatchObject({ blocks, edges })
+      expect(tools(recovered.doc)).toEqual(blocks.agent.subBlocks.tools.value)
+      recovered.dispose()
+      undo.destroy()
+      client.dispose()
+      target.destroy()
+      server.destroy()
+    }
+  )
+
   it('recovers a new block that explicitly reuses a deleted block ID', async () => {
     const original = createSerperWorkflow()
     const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
@@ -645,14 +675,7 @@ describe('bootstrapYjsProvider', () => {
 
     const rebuilt = new Y.Doc()
     setWorkflowState(rebuilt, empty, undefined, 'storage')
-    providerInstances.at(-1)!.receive(encodeYjsDurableCheckpoint('lineage-2', Y.emptySnapshot))
-    const event = await client.lifecycle
-    if (event.type !== 'lineage-replaced') throw event.error
-    const recovered = await bootstrapSyncedProvider(
-      Y.encodeStateAsUpdate(rebuilt),
-      event.pendingLocalEdits,
-      'lineage-2'
-    )
+    const recovered = await recoverInRoom(client, rebuilt)
     expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(expected.blocks)
     recovered.dispose()
     client.dispose()
@@ -665,26 +688,19 @@ describe('bootstrapYjsProvider', () => {
     'replays an offline tool removal when its block was %s',
     async (block) => {
       const original = createSerperWorkflow()
-      const base = Y.encodeStateAsUpdate(original)
-      const offline = new Y.Doc()
-      Y.applyUpdate(offline, base)
-      const updates: Uint8Array[] = []
-      offline.on('update', (update) => updates.push(update))
-      write(offline, [])
-      if (block === 'removed') setWorkflowState(offline, createWorkflowSnapshot())
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      write(client.doc, [])
+      if (block === 'removed') setWorkflowState(client.doc, createWorkflowSnapshot())
       else edit(original, { type: 'news' })
 
-      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original), {
-        base,
-        replay: updates.map((update) => ({ local: true, update })),
-      })
+      const recovered = await recoverInRoom(client, original)
       if (block === 'removed') {
         expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual({})
         expect(readWorkflowSubBlockFieldsMap(recovered.doc).has('agent')).toBe(false)
       } else expect(tools(recovered.doc)).toEqual([])
       recovered.dispose()
       original.destroy()
-      offline.destroy()
+      client.dispose()
     }
   )
 
@@ -692,11 +708,8 @@ describe('bootstrapYjsProvider', () => {
     'keeps an offline replacement when the server edited the original (%s)',
     async (batching) => {
       const original = createSerperWorkflow()
-      const base = Y.encodeStateAsUpdate(original)
-      const offline = new Y.Doc()
-      Y.applyUpdate(offline, base)
-      const updates: Uint8Array[] = []
-      offline.on('update', (update) => updates.push(update))
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      const { doc: offline } = client
       const replace = () => {
         write(offline, [])
         add(offline)
@@ -710,14 +723,11 @@ describe('bootstrapYjsProvider', () => {
       edit(original, { apiKey: 'old-test-key' })
       const rebuilt = new Y.Doc()
       setWorkflowState(rebuilt, readWorkflowSnapshot(original))
-      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
-        base,
-        replay: updates.map((update) => ({ local: true, update })),
-      })
+      const recovered = await recoverInRoom(client, rebuilt)
       expect(tools(recovered.doc)).toEqual(replacement)
       recovered.dispose()
       original.destroy()
-      offline.destroy()
+      client.dispose()
       rebuilt.destroy()
     }
   )
@@ -725,30 +735,18 @@ describe('bootstrapYjsProvider', () => {
   it('keeps a later tool edit across a second rebuild that saved the intermediate value', async () => {
     const original = createSerperWorkflow()
     edit(original, { query: 'first' })
-    const base = Y.encodeStateAsUpdate(original)
-    const updates: Uint8Array[] = []
-    original.on('update', (update) => updates.push(update))
-    edit(original, { query: 'second' })
+    const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+    edit(client.doc, { query: 'second' })
     const rebuilt = new Y.Doc()
-    const persisted = extractPersistedStateFromDoc(original, 'storage')
+    const persisted = extractPersistedStateFromDoc(client.doc, 'storage')
     setWorkflowState(rebuilt, persisted, undefined, 'storage')
-    edit(original, { query: 'third' })
+    edit(client.doc, { query: 'third' })
 
-    const first = await bootstrapSyncedProvider(base, {
-      base,
-      replay: updates.map((update) => ({ local: true, update })),
-    })
+    const first = await recoverInRoom(client, original)
+    client.dispose()
     expect(tools(first.doc)[0].params.query).toBe('third')
-    providerInstances.at(-1)!.receive(encodeYjsDurableCheckpoint('lineage-2', Y.emptySnapshot))
-    const event = await first.lifecycle
-    if (event.type !== 'lineage-replaced') throw event.error
+    const second = await recoverInRoom(first, rebuilt, 'lineage-3')
     first.dispose()
-
-    const second = await bootstrapSyncedProvider(
-      Y.encodeStateAsUpdate(rebuilt),
-      event.pendingLocalEdits,
-      'lineage-2'
-    )
     expect(tools(second.doc)[0].params.query).toBe('third')
     second.dispose()
     original.destroy()

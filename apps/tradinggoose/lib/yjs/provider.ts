@@ -28,14 +28,14 @@ import {
 } from '@/lib/yjs/workflow-serializers'
 
 interface PendingUpdate {
-  local: boolean
+  pending: boolean
   update: Uint8Array
   undoneBlocks?: { id: string; pairedIndex: number }[]
 }
 
 export interface YjsPendingLocalEdits {
   readonly base: Uint8Array
-  readonly replay: ReadonlyArray<PendingUpdate>
+  readonly replay: PendingUpdate[]
 }
 
 export interface YjsProviderBootstrapResult {
@@ -372,7 +372,7 @@ function replayYjsPendingLocalEdits(
     Y.applyUpdate(current, pending.base, YJS_ORIGINS.SYSTEM)
     const saved = Y.snapshot(target)
     const needsReplay = pending.replay.map(
-      ({ local, update }) => local && !Y.snapshotContainsUpdate(saved, update)
+      (entry) => entry.pending && !Y.snapshotContainsUpdate(saved, entry.update)
     )
     const removedBlocks = new Map<string, RemovedBlock>()
     for (const [index, { undoneBlocks, update }] of pending.replay.entries()) {
@@ -468,9 +468,7 @@ export async function bootstrapYjsProvider(
     connect: false,
     disableBc: true,
   })
-  let localBase: Uint8Array | null = null
-  const localUpdates: Uint8Array[] = []
-  const replayUpdates: PendingUpdate[] = []
+  let localEdits: YjsPendingLocalEdits | undefined
   const removedBlockFrames = new Map<string, number>()
   let lineageId: string | null = null
   let resolveLineage!: () => void
@@ -489,21 +487,20 @@ export async function bootstrapYjsProvider(
   })
 
   function acceptPersistedSnapshot(snapshot: Y.Snapshot): void {
-    if (
-      active &&
-      localUpdates.length > 0 &&
-      localUpdates.every((update) => Y.snapshotContainsUpdate(snapshot, update))
-    ) {
-      localBase = null
-      localUpdates.length = 0
-      replayUpdates.length = 0
+    if (!localEdits) return
+    // Acknowledged frames still supply the baseline for later pending edits.
+    for (const entry of localEdits.replay) {
+      if (entry.pending && Y.snapshotContainsUpdate(snapshot, entry.update)) entry.pending = false
+    }
+    if (!localEdits.replay.some((entry) => entry.pending)) {
+      localEdits = undefined
       removedBlockFrames.clear()
     }
   }
 
   function handleBeforeTransaction(transaction: Y.Transaction): void {
-    if (active && transaction.origin !== provider && !localBase) {
-      localBase = Y.encodeStateAsUpdate(doc)
+    if (active && transaction.origin !== provider && !localEdits) {
+      localEdits = { base: Y.encodeStateAsUpdate(doc), replay: [] }
     }
   }
 
@@ -513,13 +510,10 @@ export async function bootstrapYjsProvider(
     _doc: Y.Doc,
     transaction: Y.Transaction
   ): void {
-    if (!active) return
-    const local = origin !== provider
-    if (local) localUpdates.push(update)
-    if (!localBase) return
-    const entry: PendingUpdate = { local, update }
-    const index = replayUpdates.length
-    replayUpdates.push(entry)
+    if (!active || !localEdits) return
+    const entry: PendingUpdate = { pending: origin !== provider, update }
+    const index = localEdits.replay.length
+    localEdits.replay.push(entry)
     if (descriptor.entityKind !== 'workflow') return
     const fields = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
     const keys = fields && transaction.changed.get(fields)
@@ -529,19 +523,13 @@ export async function bootstrapYjsProvider(
       const removal = removedBlockFrames.get(id)
       removedBlockFrames.delete(id)
       if (!fields.has(id)) {
-        if (local) removedBlockFrames.set(id, index)
+        if (entry.pending) removedBlockFrames.set(id, index)
       } else if (origin instanceof Y.UndoManager && removal !== undefined) {
-        const previous = replayUpdates[removal]
+        const previous = localEdits.replay[removal]
         ;(previous.undoneBlocks ??= []).push({ id, pairedIndex: index })
         ;(entry.undoneBlocks ??= []).push({ id, pairedIndex: removal })
       }
     }
-  }
-
-  function getPendingLocalEdits(): YjsPendingLocalEdits | undefined {
-    return localBase && localUpdates.length > 0
-      ? { base: localBase, replay: [...replayUpdates] }
-      : undefined
   }
 
   provider.messageHandlers[YJS_MESSAGE_LIFECYCLE] = (_encoder, decoder) => {
@@ -556,7 +544,9 @@ export async function bootstrapYjsProvider(
       provider.messageHandlers[messageSync] = () => undefined
       finishLifecycle({
         type: 'lineage-replaced',
-        pendingLocalEdits: getPendingLocalEdits(),
+        pendingLocalEdits: localEdits?.replay.some((entry) => entry.pending)
+          ? localEdits
+          : undefined,
       })
       return
     }
@@ -673,14 +663,14 @@ export async function bootstrapYjsProvider(
     }
     const requestId = crypto.randomUUID()
     return new Promise((resolve, reject) => {
-      const updates = [...localUpdates]
+      const updates = localEdits?.replay.filter((entry) => entry.pending) ?? []
       const settle = (error?: Error, snapshot?: Y.Snapshot) => {
         if (!persistRequests.delete(requestId)) return
         clearTimeout(timeout)
         if (error) reject(error)
         else if (
           snapshot &&
-          updates.every((update) => Y.snapshotContainsUpdate(snapshot, update))
+          updates.every(({ update }) => Y.snapshotContainsUpdate(snapshot, update))
         ) {
           resolve()
         } else reject(new Error('Persistence checkpoint omitted requested Yjs updates'))
