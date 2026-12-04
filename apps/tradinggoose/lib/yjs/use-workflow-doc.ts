@@ -643,7 +643,7 @@ export function useWorkflowMutations() {
 
         fields.set(WORKFLOW_BLOCK_STATE, { ...block, name: trimmedName })
 
-        if (block.name !== trimmedName && block.name.trim() !== '') {
+        if (block.name.trim() !== '') {
           const normalizedOld = normalizeBlockName(block.name)
           const regex = new RegExp(`<${escapeRegExp(normalizedOld)}(?=(?:>|\\.))`, 'gi')
           const replacement = `<${normalizedRequestedName}`

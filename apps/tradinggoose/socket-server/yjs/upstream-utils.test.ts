@@ -14,6 +14,7 @@ import {
   type ReviewTargetDescriptor,
   YJS_CLOSE_CODE_DOCUMENT_REJECTED,
 } from '@/lib/copilot/review-sessions/types'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import {
   getDashboardWidgetMap,
   readDashboardWidgetDocument,
@@ -26,6 +27,7 @@ import {
   YJS_MESSAGE_LIFECYCLE,
 } from '@/lib/yjs/lifecycle-protocol'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { rewriteWorkflowContentReferences } from '@/lib/yjs/workflow-reference-rewrite'
 import {
   readToolRows,
   setToolRows,
@@ -35,7 +37,20 @@ import {
   WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
-import { getToolInputFields } from '@/lib/yjs/workflow-session'
+import {
+  createWorkflowSnapshot,
+  getToolInputFields,
+  readWorkflowSnapshot,
+  readWorkflowSnapshotCloned,
+  setWorkflowBlock,
+  setWorkflowState,
+  setWorkflowSubBlockValues,
+} from '@/lib/yjs/workflow-session'
+import { getBlock } from '@/blocks/registry'
+import { InputResolver } from '@/executor/resolver/resolver'
+import { Serializer } from '@/serializer'
+import { getUniqueBlockName, normalizeBlockName } from '@/stores/workflows/utils'
+import type { BlockState } from '@/stores/workflows/workflow/types'
 import {
   acquireDocument,
   cleanupAllDocuments,
@@ -656,6 +671,14 @@ describe('document mutation queue', () => {
       const candidates = validateDocument.mock.calls.map(([candidate]) => candidate)
       expect(candidates.length).toBeGreaterThanOrEqual(2)
       expect(new Set(candidates).size).toBe(1)
+      const subscriptions = vi.spyOn(candidates[0], 'on')
+      for (const character of 'DEF') {
+        title.insert(title.length, character)
+        sender.emit('message', createSyncUpdateMessage(updates.at(-1)!))
+      }
+      await vi.waitFor(() => expect(doc.getText('title').toString()).toBe('ABCDEF'))
+      expect(subscriptions).not.toHaveBeenCalledWith('destroy', expect.any(Function))
+      subscriptions.mockRestore()
 
       doc.transact(() => doc.getMap('fields').set('locked', true), YJS_ORIGINS.SYSTEM)
       const sentBeforeRejection = peer.send.mock.calls.length
@@ -695,6 +718,175 @@ describe('document mutation queue', () => {
     }
   })
 
+  it.each(
+    ['rename', 'aggregated'].flatMap((scenario) =>
+      [false, true].map((reverse) => ({ scenario, reverse }))
+    )
+  )(
+    'compensates conflicting workflow $scenario updates without disconnecting (reverse=$reverse)',
+    async ({ scenario, reverse }) => {
+      const clients = [new Y.Doc(), new Y.Doc()]
+      const sockets = [new TestSocket(), new TestSocket()]
+      const [first, second] = reverse ? [1, 0] : [0, 1]
+      const block = (id: string, type: string, name: string): BlockState => ({
+        id,
+        type,
+        name,
+        position: { x: 0, y: 0 },
+        enabled: true,
+        outputs: {},
+        subBlocks: buildInitialSubBlockStates(getBlock(type)!.subBlocks) as BlockState['subBlocks'],
+      })
+      const blocks: Record<string, BlockState> = { notes: block('notes', 'function', 'Notes') }
+      if (scenario === 'rename') {
+        blocks.a = block('a', 'function', 'Alpha')
+        blocks.b = block('b', 'function', 'Beta')
+        blocks.consumer = block('consumer', 'agent', 'Consumer')
+      }
+      setWorkflowState(clients[0], createWorkflowSnapshot({ blocks }))
+      setWorkflowSubBlockValues(clients[0], [
+        { blockId: 'notes', subBlockId: 'code', value: 'base' },
+        ...(scenario === 'rename'
+          ? [
+              { blockId: 'consumer', subBlockId: 'systemPrompt', value: '<alpha.result>' },
+              { blockId: 'consumer', subBlockId: 'userPrompt', value: '<beta.result>' },
+            ]
+          : []),
+      ])
+      const seed = Y.encodeStateAsUpdate(clients[0])
+      Y.applyUpdate(clients[1], seed)
+      for (const [index, socket] of sockets.entries()) {
+        socket.send.mockImplementation((message, _options, callback) => {
+          const decoder = decoding.createDecoder(message)
+          if (decoding.readVarUint(decoder) === 0)
+            syncProtocol.readSyncMessage(
+              decoder,
+              encoding.createEncoder(),
+              clients[index],
+              'server'
+            )
+          callback?.()
+        })
+      }
+      try {
+        const sessionId = 'workflow-conflict'
+        const doc = await acquireDocument(
+          sessionId,
+          {
+            workspaceId: 'workspace-1',
+            initialize: () => ({
+              state: seed,
+              validateDocument: validateWorkflowToolLists.bind(null, getToolInputFields),
+            }),
+          },
+          (doc) => {
+            for (const socket of sockets)
+              setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+                doc,
+                userId: 'user-1',
+                accessMode: 'write',
+                descriptor: buildSavedEntityDescriptor('workflow', sessionId, 'workspace-1'),
+              })
+            return doc
+          }
+        )
+        const transmit = async (index: number, update: Uint8Array) => {
+          sockets[index].emit('message', createSyncUpdateMessage(update))
+          await runDocumentMutation(doc, () => undefined, false)
+        }
+        const beforeNotes = Y.encodeStateVector(clients[first])
+        setWorkflowSubBlockValues(clients[first], [
+          { blockId: 'notes', subBlockId: 'code', value: 'kept' },
+        ])
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeNotes))
+        expect(readWorkflowSnapshot(doc).blocks.notes.subBlocks.code.value).toBe('kept')
+
+        const updates = clients.map((client, index) => {
+          const before = Y.encodeStateVector(client)
+          const id = index === 0 ? 'a' : 'b'
+          const current = readWorkflowSnapshot(client).blocks
+          client.transact(() => {
+            if (scenario === 'rename') {
+              setWorkflowBlock(client, id, {
+                ...current[id],
+                name: index === 0 ? 'Same Name' : 's a m e n a m e',
+              })
+              rewriteWorkflowContentReferences(
+                client,
+                new RegExp(`<${normalizeBlockName(current[id].name)}(?=(?:>|\\.))`, 'gi'),
+                '<samename'
+              )
+            } else {
+              const name = getUniqueBlockName('Function', current)
+              setWorkflowBlock(client, id, block(id, 'function', name))
+            }
+          })
+          // Two local transactions share one transport update, so compensation rolls back both.
+          if (scenario === 'aggregated' && index === second)
+            setWorkflowSubBlockValues(client, [
+              { blockId: 'notes', subBlockId: 'code', value: 'bundled' },
+            ])
+          return Y.encodeStateAsUpdate(client, before)
+        })
+        await transmit(first, updates[first])
+        const accepted = readWorkflowSnapshotCloned(doc)
+        await transmit(second, updates[second])
+        for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
+        for (const client of [doc, ...clients])
+          expect(readWorkflowSnapshot(client)).toEqual(accepted)
+        expect(accepted.blocks.notes.subBlocks.code.value).toBe('kept')
+        if (scenario === 'rename') {
+          const serialized = new Serializer().serializeWorkflow(
+            accepted.blocks,
+            accepted.edges,
+            accepted.loops,
+            accepted.parallels
+          )
+          const resolver = new InputResolver(
+            serialized,
+            {},
+            {},
+            new Map([['consumer', new Set(['a', 'b'])]])
+          )
+          const context = {
+            blockStates: new Map([
+              ['a', { output: { result: 'A' } }],
+              ['b', { output: { result: 'B' } }],
+            ]),
+          }
+          const consumer = serialized.blocks.find((block) => block.id === 'consumer')!
+          expect(
+            ['systemPrompt', 'userPrompt'].map((field) =>
+              resolver.resolveBlockReferences(
+                accepted.blocks.consumer.subBlocks[field].value as string,
+                context as any,
+                consumer,
+                { native: true }
+              )
+            )
+          ).toEqual(['A', 'B'])
+        }
+        const fresh = new Y.Doc()
+        Y.applyUpdate(fresh, Y.encodeStateAsUpdate(doc))
+        validateWorkflowToolLists(getToolInputFields, fresh)
+        expect(readWorkflowSnapshot(fresh)).toEqual(accepted)
+        fresh.destroy()
+        const beforeRetry = Y.encodeStateVector(clients[second])
+        setWorkflowSubBlockValues(clients[second], [
+          { blockId: 'notes', subBlockId: 'code', value: 'after-conflict' },
+        ])
+        await transmit(second, Y.encodeStateAsUpdate(clients[second], beforeRetry))
+        for (const client of [doc, ...clients])
+          expect(readWorkflowSnapshot(client).blocks.notes.subBlocks.code.value).toBe(
+            'after-conflict'
+          )
+      } finally {
+        for (const socket of sockets) socket.emit('close')
+        for (const client of clients) client.destroy()
+      }
+    }
+  )
+
   async function expectRejectedUpdate(input: {
     sessionId: string
     descriptor: ReviewTargetDescriptor
@@ -721,19 +913,15 @@ describe('document mutation queue', () => {
           }),
         },
         (doc) => {
-          setupWSConnection(sender as unknown as WebSocket, {} as IncomingMessage, {
-            doc,
-            userId: 'user-1',
-            accessMode: 'write',
-            descriptor: input.descriptor,
-            onDocumentUpdate: persist,
-          })
-          setupWSConnection(peer as unknown as WebSocket, {} as IncomingMessage, {
-            doc,
-            userId: 'user-1',
-            accessMode: 'write',
-            descriptor: input.descriptor,
-          })
+          for (const socket of [sender, peer]) {
+            setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+              doc,
+              userId: 'user-1',
+              accessMode: 'write',
+              descriptor: input.descriptor,
+              onDocumentUpdate: persist,
+            })
+          }
           return doc
         }
       )

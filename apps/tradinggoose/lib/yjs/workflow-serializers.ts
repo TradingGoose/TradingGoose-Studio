@@ -1,9 +1,12 @@
 import { isEqual } from 'lodash'
 import * as Y from 'yjs'
+import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 
 export const WORKFLOW_SUB_BLOCK_FIELDS = 'subBlockFields'
 export const WORKFLOW_BLOCK_STATE = '$block'
 export const TOOL_LIST_ID = '[]'
+
+export class WorkflowGraphConflictError extends Error {}
 
 export function readWorkflowSubBlockFieldsMap(doc: Y.Doc): Y.Map<Y.Map<any>> {
   if (doc.getMap('workflow').has('blocks')) throw new Error('Incompatible workflow block layout')
@@ -59,15 +62,18 @@ export function validateWorkflowToolLists(
   const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
   const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
   const changed = new Map<string, boolean>()
+  let topologyChanged = !transaction
   if (transaction) {
     for (const [type, keys] of transaction.changed) {
       if (type === root) {
+        topologyChanged = true
         for (const id of keys) if (id !== null) changed.set(id, true)
       } else if (type instanceof Y.Map) {
         const parent = type.parent
         const fields = parent === fieldsByBlock ? type : parent
         if (fields instanceof Y.Map && fields.parent === fieldsByBlock && fields._item?.parentSub) {
           const id = fields._item.parentSub
+          if (type === fields && keys.has(WORKFLOW_BLOCK_STATE)) topologyChanged = true
           const structureOnly = type === fields && keys.size === 1 && keys.has(WORKFLOW_BLOCK_STATE)
           if (!changed.get(id)) changed.set(id, !structureOnly)
         }
@@ -86,6 +92,13 @@ export function validateWorkflowToolLists(
     if (!transaction || changed.get(id)) {
       for (const value of fields.values()) if (value instanceof Y.Map) readToolRows(value)
     }
+  }
+  if (topologyChanged) {
+    const blocks = Object.fromEntries(
+      Array.from(fieldsByBlock, ([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
+    )
+    const issue = getWorkflowGraphIssue(blocks)
+    if (issue) throw new WorkflowGraphConflictError(issue)
   }
 }
 

@@ -419,7 +419,9 @@ describe('workflow session fields', () => {
       subBlocks: {},
       outputs: {},
     }
-    const state = createWorkflowSnapshot({ blocks: { block, agent: { ...block, id: 'agent' } } })
+    const state = createWorkflowSnapshot({
+      blocks: { block, agent: { ...block, id: 'agent', name: 'Other Agent' } },
+    })
     setWorkflowState(seed, state)
     const sharedTools = readWorkflowSubBlockFieldsMap(seed).get('block')!.get('tools')
     expect(sharedTools).toBeInstanceOf(Y.Map)

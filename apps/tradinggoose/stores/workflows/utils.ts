@@ -13,6 +13,10 @@ export function normalizeBlockName(name: string): string {
   return name.toLowerCase().replace(/\s+/g, '')
 }
 
+export function isSingleInstanceTrigger(type: string): boolean {
+  return ['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'].includes(type)
+}
+
 /**
  * Generates a unique block name by finding the highest number suffix among existing blocks
  * with the same base name and incrementing it

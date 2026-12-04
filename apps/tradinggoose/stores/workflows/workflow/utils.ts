@@ -1,5 +1,34 @@
 import type { Edge } from '@xyflow/react'
+import { isSingleInstanceTrigger, normalizeBlockName } from '@/stores/workflows/utils'
 import type { BlockState, Loop, Parallel } from '@/stores/workflows/workflow/types'
+
+export function getWorkflowGraphIssue(
+  blocks: Record<string, Pick<BlockState, 'type' | 'name' | 'data'>>
+): string | null {
+  const names = new Set<string>()
+  const types = new Set<string>()
+  const checked = new Set<string>()
+  for (const [id, block] of Object.entries(blocks)) {
+    if (typeof block.name === 'string' && block.name.trim()) {
+      const name = normalizeBlockName(block.name)
+      if (names.has(name)) return `Duplicate block name ${block.name}`
+      names.add(name)
+    }
+    if (types.has(block.type) && isSingleInstanceTrigger(block.type)) {
+      return `Duplicate single-instance trigger ${block.type}`
+    }
+    types.add(block.type)
+    const path = new Set<string>()
+    let parent: string | undefined = id
+    while (parent && blocks[parent] && !checked.has(parent)) {
+      if (path.has(parent)) return `Circular block parenting at ${parent}`
+      path.add(parent)
+      parent = blocks[parent].data?.parentId
+    }
+    for (const ancestor of path) checked.add(ancestor)
+  }
+  return null
+}
 
 export function convertLoopBlockToLoop(
   loopBlockId: string,
@@ -72,12 +101,11 @@ export function findAllDescendantNodes(
   blocks: Record<string, BlockState>
 ): string[] {
   const descendants: string[] = []
+  const visited = new Set([containerId])
   const findDescendants = (parentId: string) => {
-    const children = Object.values(blocks)
-      .filter((block) => block.data?.parentId === parentId)
-      .map((block) => block.id)
-
-    children.forEach((childId) => {
+    findChildNodes(parentId, blocks).forEach((childId) => {
+      if (visited.has(childId)) return
+      visited.add(childId)
       descendants.push(childId)
       findDescendants(childId)
     })

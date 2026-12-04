@@ -34,6 +34,7 @@ import {
   YjsSessionAdmissionError,
 } from '@/lib/yjs/server/revocation-fence'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { WorkflowGraphConflictError } from '@/lib/yjs/workflow-serializers'
 import { YjsAuthError } from './auth'
 
 const messageSync = 0
@@ -93,6 +94,7 @@ class WSSharedDoc extends Y.Doc {
   onDocumentReconcile?: DocumentReconciler
   validateDocument?: DocumentValidator
   validationDoc?: Y.Doc
+  validationUndoManager?: Y.UndoManager
   onDocumentUpdateDebounceMs = 0
   hasUnsavedChanges = false
   changeGeneration = 0
@@ -170,8 +172,10 @@ class WSSharedDoc extends Y.Doc {
   }
 
   discardValidationDoc(): void {
+    this.validationUndoManager?.clear()
     this.validationDoc?.destroy()
     this.validationDoc = undefined
+    this.validationUndoManager = undefined
   }
 }
 
@@ -397,15 +401,32 @@ function applySyncMessage(
       const cached = doc.validationDoc
       const staged = (doc.validationDoc ??= new Y.Doc({ gc: doc.gc }))
       if (!cached) Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
-      staged.transact((transaction) => {
-        Y.applyUpdate(staged, update, conn)
-        validateDocument(staged, cached ? transaction : undefined)
-      }, conn)
-      Y.applyUpdate(doc, update, conn)
+      const undoManager = (doc.validationUndoManager ??= new Y.UndoManager(staged, {
+        trackedOrigins: new Set(),
+      }))
+      undoManager.addTrackedOrigin(conn)
+      let acceptedUpdate = update
+      try {
+        staged.transact((transaction) => {
+          Y.applyUpdate(staged, update, conn)
+          validateDocument(staged, cached ? transaction : undefined)
+        }, conn)
+      } catch (error) {
+        if (!(error instanceof WorkflowGraphConflictError)) throw error
+        undoManager.undo()
+        validateDocument(staged)
+        // Include the incoming structs and their inverse so the author's subsequent edits can sync.
+        acceptedUpdate = Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc))
+        syncProtocol.writeUpdate(encoder, acceptedUpdate)
+      }
+      Y.applyUpdate(doc, acceptedUpdate, conn)
     } catch {
       doc.discardValidationDoc()
       closeConn(doc, conn, YJS_CLOSE_CODE_DOCUMENT_REJECTED, 'Canonical document rejected')
       return
+    } finally {
+      doc.validationUndoManager?.clear()
+      doc.validationUndoManager?.removeTrackedOrigin(conn)
     }
   }
   if (encoding.length(encoder) > 1) {

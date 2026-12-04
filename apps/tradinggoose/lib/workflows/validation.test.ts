@@ -14,6 +14,7 @@ import { WaitBlock } from '@/blocks/blocks/wait'
 import { YouTubeBlock } from '@/blocks/blocks/youtube'
 import { ZepBlock } from '@/blocks/blocks/zep'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
+import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 import { sanitizeAgentBlocks, validateToolReference, validateWorkflowState } from './validation'
 
 const validationMocks = vi.hoisted(() => ({
@@ -186,6 +187,37 @@ describe('canonical sub-block validation', () => {
       inputs: { attempts: { type: 'number' }, message: { type: 'string' } },
     })
   })
+
+  it('rejects ambiguous names and circular parents through workflow validation', () => {
+    validationMocks.getBlock.mockReturnValue(WaitBlock)
+    const state = workflowWithValues('wait', {})
+    state.blocks.other = { ...state.blocks.sample, id: 'other', name: 's a m p l e' }
+    expect(validateWorkflowState(state).errors).toContain('Duplicate block name s a m p l e')
+    state.blocks.other.name = 'Other'
+    state.blocks.sample.data = { parentId: 'other' }
+    state.blocks.other.data = { parentId: 'sample' }
+    expect(validateWorkflowState(state).errors).toContain('Circular block parenting at sample')
+  })
+
+  it('allows repeated ordinary blocks and distinct singleton trigger types', () => {
+    const state = workflowWithValues('wait', {})
+    state.blocks.other = { ...state.blocks.sample, id: 'other', name: 'Other' }
+    expect(getWorkflowGraphIssue(state.blocks)).toBeNull()
+    state.blocks.sample.type = 'input_trigger'
+    state.blocks.other.type = 'manual_trigger'
+    expect(getWorkflowGraphIssue(state.blocks)).toBeNull()
+  })
+
+  it.each(['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'])(
+    'rejects repeated %s blocks through workflow validation',
+    (type) => {
+      const state = workflowWithValues(type, {})
+      state.blocks.other = { ...state.blocks.sample, id: 'other', name: 'Other' }
+      expect(validateWorkflowState(state).errors).toContain(
+        `Duplicate single-instance trigger ${type}`
+      )
+    }
+  )
 
   it.each([
     ['attempts', 0],

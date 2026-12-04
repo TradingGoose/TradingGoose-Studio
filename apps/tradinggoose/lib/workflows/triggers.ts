@@ -2,6 +2,7 @@ import { sanitizeSolidIconColor } from '@/lib/ui/icon-colors'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
 import { getBlock } from '@/blocks'
 import type { QueuedWorkflowTriggerType } from '@/services/queue'
+import { isSingleInstanceTrigger } from '@/stores/workflows/utils'
 import { getTrigger } from '@/triggers'
 import { resolveTriggerExecutionIdentity } from '@/triggers/resolution'
 import type { TriggerConfig } from '@/triggers/types'
@@ -60,12 +61,7 @@ export class TriggerUtils {
     blocks: T[] | Record<string, T>,
     triggerType: string
   ): boolean {
-    if (
-      triggerType !== TRIGGER_TYPES.API &&
-      triggerType !== TRIGGER_TYPES.INPUT &&
-      triggerType !== TRIGGER_TYPES.MANUAL &&
-      triggerType !== TRIGGER_TYPES.CHAT
-    ) {
+    if (!isSingleInstanceTrigger(triggerType)) {
       return false
     }
 

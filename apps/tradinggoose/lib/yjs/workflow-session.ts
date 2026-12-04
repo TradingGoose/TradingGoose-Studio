@@ -26,6 +26,7 @@ import {
   TOOL_LIST_ID,
   type ToolFields,
   WORKFLOW_BLOCK_STATE,
+  WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
 import { getBlock } from '@/blocks/registry'
 import { resolveOutputType } from '@/blocks/utils'
@@ -35,7 +36,11 @@ import type {
   Parallel,
   WorkflowDirection,
 } from '@/stores/workflows/workflow/types'
-import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import {
+  generateLoopBlocks,
+  generateParallelBlocks,
+  getWorkflowGraphIssue,
+} from '@/stores/workflows/workflow/utils'
 import {
   getInitialToolParams,
   getToolParameterParents,
@@ -465,6 +470,8 @@ export function setWorkflowState(
   origin?: string,
   format: WorkflowFormat = 'runtime'
 ): void {
+  const issue = getWorkflowGraphIssue(state.blocks)
+  if (issue) throw new WorkflowGraphConflictError(issue)
   doc.transact(() => {
     const wMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)

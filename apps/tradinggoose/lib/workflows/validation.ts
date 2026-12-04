@@ -12,7 +12,11 @@ import { AgentBlock } from '@/blocks/blocks/agent'
 import { getBlock } from '@/blocks/registry'
 import type { BlockConfig } from '@/blocks/types'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
-import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import {
+  generateLoopBlocks,
+  generateParallelBlocks,
+  getWorkflowGraphIssue,
+} from '@/stores/workflows/workflow/utils'
 import { getTool } from '@/tools/utils'
 
 const logger = createLogger('WorkflowValidation')
@@ -254,6 +258,9 @@ export function validateWorkflowState(
         sanitizedBlocks[blockId] = block
       }
     }
+
+    const graphIssue = getWorkflowGraphIssue(sanitizedBlocks)
+    if (graphIssue) workflowIssues.push(graphIssue)
 
     // Validate edges reference existing blocks
     if (workflowState.edges && Array.isArray(workflowState.edges)) {

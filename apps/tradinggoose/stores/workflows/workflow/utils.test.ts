@@ -7,6 +7,7 @@ import {
   buildExecutableWorkflowData,
   convertLoopBlockToLoop,
   convertParallelBlockToParallel,
+  findAllDescendantNodes,
 } from '@/stores/workflows/workflow/utils'
 
 const block = (id: string, type = 'agent', extra: Partial<BlockState> = {}): BlockState => ({
@@ -24,6 +25,18 @@ const block = (id: string, type = 'agent', extra: Partial<BlockState> = {}): Blo
   outputs: {},
   enabled: true,
   ...extra,
+})
+
+it('visits descendants once during a transient parent cycle', () => {
+  const blocks = {
+    a: block('a', 'loop'),
+    b: block('b', 'loop', { data: { parentId: 'a' } }),
+    child: block('child', 'function', { data: { parentId: 'b' } }),
+  }
+  expect(findAllDescendantNodes('a', blocks)).toEqual(['b', 'child'])
+  blocks.a.data = { parentId: 'b' }
+  expect(findAllDescendantNodes('a', blocks)).toEqual(['b', 'child'])
+  expect(findAllDescendantNodes('b', blocks)).toEqual(['a', 'child'])
 })
 
 describe('buildExecutableWorkflowData', () => {
