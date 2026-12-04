@@ -18,6 +18,7 @@ import {
   createWorkflowSnapshot,
   extractPersistedStateFromDoc,
   readWorkflowSnapshot,
+  readWorkflowSubBlockFieldsMap,
   readWorkflowSubBlockFieldValue,
   setWorkflowState,
   setWorkflowSubBlockValues,
@@ -532,6 +533,93 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
+  it.each([
+    { savedTool: 'edited', temporaryReplacement: false },
+    { savedTool: 'edited', temporaryReplacement: true },
+    { savedTool: 'removed', temporaryReplacement: false },
+  ])(
+    'recovers an undone tool removal (saved tool $savedTool, temporary replacement $temporaryReplacement)',
+    async ({ savedTool, temporaryReplacement }) => {
+      const original = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      const { doc: offline } = client
+      const provider = client.provider as unknown as MockWebsocketProvider
+      const undo = new Y.UndoManager(readWorkflowSubBlockFieldsMap(offline))
+      edit(offline, { query: 'offline search' })
+      const retained = tools(offline)
+      undo.stopCapturing()
+      write(offline, [])
+      expect(tools(offline)).toEqual([])
+      original.getMap('variables').set('unrelated', true)
+      provider.receive(
+        createSyncUpdateMessage(Y.encodeStateAsUpdate(original, Y.encodeStateVector(offline)))
+      )
+      if (temporaryReplacement) {
+        undo.stopCapturing()
+        add(offline, { query: 'temporary' })
+        expect(tools(offline)[0].instanceId).not.toBe(retained[0].instanceId)
+        undo.undo()
+      }
+      undo.undo()
+      expect(tools(offline)).toEqual(retained)
+
+      if (savedTool === 'edited') edit(original, { type: 'news' })
+      else write(original, [])
+      original.getMap('variables').delete('unrelated')
+      const rebuilt = new Y.Doc()
+      const saved = extractPersistedStateFromDoc(original, 'storage')
+      setWorkflowState(rebuilt, saved, undefined, 'storage')
+      provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.emptySnapshot))
+      const event = await client.lifecycle
+      if (event.type !== 'lineage-replaced') throw event.error
+      const recovered = await bootstrapSyncedProvider(
+        Y.encodeStateAsUpdate(rebuilt),
+        event.pendingLocalEdits,
+        'lineage-2'
+      )
+      expect(tools(recovered.doc)).toEqual(
+        savedTool === 'edited'
+          ? [{ ...retained[0], params: { query: 'offline search', type: 'news' } }]
+          : []
+      )
+      const nextId = (doc: Y.Doc) => createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper')
+      expect(nextId(recovered.doc)).toBe(nextId(rebuilt))
+      expect(recovered.doc.getMap('variables').has('unrelated')).toBe(false)
+      recovered.dispose()
+      undo.destroy()
+      original.destroy()
+      client.dispose()
+      rebuilt.destroy()
+    }
+  )
+
+  it.each(['kept', 'removed'] as const)(
+    'replays an offline tool removal when its block was %s',
+    async (block) => {
+      const original = createSerperWorkflow()
+      const base = Y.encodeStateAsUpdate(original)
+      const offline = new Y.Doc()
+      Y.applyUpdate(offline, base)
+      const updates: Uint8Array[] = []
+      offline.on('update', (update) => updates.push(update))
+      write(offline, [])
+      if (block === 'removed') setWorkflowState(offline, createWorkflowSnapshot())
+      else edit(original, { type: 'news' })
+
+      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original), {
+        base,
+        replay: updates.map((update) => ({ local: true, update })),
+      })
+      if (block === 'removed') {
+        expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual({})
+        expect(readWorkflowSubBlockFieldsMap(recovered.doc).has('agent')).toBe(false)
+      } else expect(tools(recovered.doc)).toEqual([])
+      recovered.dispose()
+      original.destroy()
+      offline.destroy()
+    }
+  )
+
   it.each(['separate transactions', 'one transaction'] as const)(
     'keeps an offline replacement when the server edited the original (%s)',
     async (batching) => {
@@ -565,6 +653,39 @@ describe('bootstrapYjsProvider', () => {
       rebuilt.destroy()
     }
   )
+
+  it('keeps a later tool edit across a second rebuild that saved the intermediate value', async () => {
+    const original = createSerperWorkflow()
+    edit(original, { query: 'first' })
+    const base = Y.encodeStateAsUpdate(original)
+    const updates: Uint8Array[] = []
+    original.on('update', (update) => updates.push(update))
+    edit(original, { query: 'second' })
+    const rebuilt = new Y.Doc()
+    const persisted = extractPersistedStateFromDoc(original, 'storage')
+    setWorkflowState(rebuilt, persisted, undefined, 'storage')
+    edit(original, { query: 'third' })
+
+    const first = await bootstrapSyncedProvider(base, {
+      base,
+      replay: updates.map((update) => ({ local: true, update })),
+    })
+    expect(tools(first.doc)[0].params.query).toBe('third')
+    providerInstances.at(-1)!.receive(encodeYjsDurableCheckpoint('lineage-2', Y.emptySnapshot))
+    const event = await first.lifecycle
+    if (event.type !== 'lineage-replaced') throw event.error
+    first.dispose()
+
+    const second = await bootstrapSyncedProvider(
+      Y.encodeStateAsUpdate(rebuilt),
+      event.pendingLocalEdits,
+      'lineage-2'
+    )
+    expect(tools(second.doc)[0].params.query).toBe('third')
+    second.dispose()
+    original.destroy()
+    rebuilt.destroy()
+  })
 
   it('backs off read-session token rotation until a successful resync', async () => {
     const result = await bootstrapSyncedProvider(undefined, undefined, 'lineage-1', 'read')

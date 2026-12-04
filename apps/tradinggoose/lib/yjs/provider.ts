@@ -135,10 +135,48 @@ function mergeYTextValue(base: Y.Text, local: Y.Text, remote: Y.Text): Y.Text {
   return remote
 }
 
+type ToolEdit = { before?: ToolFields; edited?: ToolFields; defaults?: ToolFields }
+type ToolEdits = Map<Y.Map<unknown>, Map<string, ToolEdit>[]>
+
+function applyToolEdits(pending: ToolEdits, parent?: Y.Map<unknown>): void {
+  for (const [entries, batches] of pending) {
+    if (parent && ![entries, entries.parent, entries.parent?.parent].includes(parent)) continue
+    pending.delete(entries)
+    for (const batch of batches) {
+      if (!batch.size) continue
+      const savedDefaults: Record<string, ToolFields> = Object.create(null)
+      const localDefaults: Record<string, ToolFields> = Object.create(null)
+      const previous = readToolRows(entries, savedDefaults)
+      const merged = new Map(Object.entries(previous))
+      for (const [slot, { before, edited, defaults }] of batch) {
+        const saved = previous[slot]
+        const originalId = before?.config[0].instanceId
+        const editedId = edited?.config[0].instanceId
+        if (defaults && originalId !== editedId) localDefaults[slot] = defaults
+        if (saved && edited && saved.config[0].instanceId === editedId) {
+          const baseFields =
+            originalId === editedId ? before : pick(savedDefaults[slot] ?? {}, Object.keys(edited))
+          merged.set(slot, mergeYMapValue(baseFields, edited, saved, pending) as ToolFields)
+          continue
+        }
+        // Removing an instance wins over edits to it. Keep any independently saved replacement.
+        if (saved && saved.config[0].instanceId !== originalId) continue
+        if (edited && editedId !== originalId) merged.set(slot, edited)
+        else merged.delete(slot)
+      }
+      entries.doc!.transact(
+        () => setToolRows(entries, Object.fromEntries(merged), previous, localDefaults),
+        YJS_ORIGINS.SYSTEM
+      )
+    }
+  }
+}
+
 function mergeYMapValue(
   base: unknown,
   local: unknown,
   remote: unknown,
+  pending: ToolEdits,
   allowStableIdCollection = false
 ): unknown {
   if (base instanceof Y.Map && local instanceof Y.Map && remote instanceof Y.Map) {
@@ -148,29 +186,34 @@ function mergeYMapValue(
       const localDefaults: Record<string, ToolFields> = Object.create(null)
       const localRows = readToolRows(local, localDefaults)
       if (isEqual(baseRows, localRows)) return remote
-      const savedDefaults: Record<string, ToolFields> = Object.create(null)
-      const previous = readToolRows(remote, savedDefaults)
-      const merged = new Map(Object.entries(previous))
+      const batches = pending.get(remote) ?? []
+      const batch = new Map<string, ToolEdit>()
       for (const slot of new Set([...Object.keys(baseRows), ...Object.keys(localRows)])) {
-        const before = baseRows[slot]
+        let before: ToolFields | undefined = baseRows[slot]
         const edited = localRows[slot]
-        const saved = previous[slot]
-        const originalId = before?.config[0].instanceId
-        const editedId = edited?.config[0].instanceId
-        // Preserve defaults on additions. Changes to an existing instance replay as edits.
-        if (originalId === editedId) delete localDefaults[slot]
-        if (saved && edited && saved.config[0].instanceId === editedId) {
-          const baseFields =
-            originalId === editedId ? before : pick(savedDefaults[slot] ?? {}, Object.keys(edited))
-          merged.set(slot, mergeYMapValue(baseFields, edited, saved) as ToolFields)
-          continue
+        const restoredId = edited?.config[0].instanceId
+        let priorId = before?.config[0].instanceId
+        if (restoredId && priorId !== restoredId) {
+          // Undo restored this instance. Cancel its removal and any temporary replacement.
+          for (let i = batches.length - 1; i >= 0; i--) {
+            const prior = batches[i].get(slot)
+            if (!prior) continue
+            if (prior.edited?.config[0].instanceId !== priorId) break
+            priorId = prior.before?.config[0].instanceId
+            if (priorId === restoredId) {
+              before = prior.before
+              for (let j = i; j < batches.length; j++) batches[j].delete(slot)
+              break
+            }
+          }
         }
-        // Removing an instance wins over edits to it. Keep any independently saved replacement.
-        if (saved && saved.config[0].instanceId !== originalId) continue
-        if (edited && editedId !== originalId) merged.set(slot, edited)
-        else merged.delete(slot)
+        if (!isEqual(before, edited))
+          batch.set(slot, { before, edited, defaults: localDefaults[slot] })
       }
-      setToolRows(remote, Object.fromEntries(merged), previous, localDefaults)
+      if (batch.size) {
+        batches.push(batch)
+        pending.set(remote, batches)
+      }
       return remote
     }
     for (const key of new Set([...base.keys(), ...local.keys()])) {
@@ -179,6 +222,7 @@ function mergeYMapValue(
         base.has(key) ? base.get(key) : MISSING_Y_MAP_VALUE,
         local.has(key) ? local.get(key) : MISSING_Y_MAP_VALUE,
         remoteValue,
+        pending,
         true
       )
       if (merged === MISSING_Y_MAP_VALUE) {
@@ -198,6 +242,8 @@ function mergeYMapValue(
     return mergeYTextValue(base, local, remote)
   }
   if (yValuesEqual(local, base)) return remote
+  // A parent deletion or type change compares the whole subtree, including pending tool edits.
+  if (remote instanceof Y.Map) applyToolEdits(pending, remote)
   if (yValuesEqual(remote, base)) return local
   const baseItems = allowStableIdCollection ? indexStableIdArray(base) : null
   const localItems = allowStableIdCollection ? indexStableIdArray(local) : null
@@ -209,7 +255,7 @@ function mergeYMapValue(
         baseItems.get(id) ?? MISSING_Y_MAP_VALUE,
         localItems.get(id) ?? MISSING_Y_MAP_VALUE,
         remoteItems.get(id) ?? MISSING_Y_MAP_VALUE,
-        false
+        pending
       )
       if (value === MISSING_Y_MAP_VALUE) merged.delete(id)
       else merged.set(id, value)
@@ -231,7 +277,7 @@ function mergeYMapValue(
         Object.hasOwn(baseRecord, key) ? baseRecord[key] : MISSING_Y_MAP_VALUE,
         Object.hasOwn(localRecord, key) ? localRecord[key] : MISSING_Y_MAP_VALUE,
         Object.hasOwn(remoteRecord, key) ? remoteRecord[key] : MISSING_Y_MAP_VALUE,
-        false
+        pending
       )
       if (value === MISSING_Y_MAP_VALUE) merged.delete(key)
       else merged.set(key, value)
@@ -248,6 +294,7 @@ function replayYjsPendingLocalEdits(
   if (!pending) return
   const base = new Y.Doc()
   const current = new Y.Doc()
+  const toolEdits: ToolEdits = new Map()
   try {
     Y.applyUpdate(base, pending.base, YJS_ORIGINS.SYSTEM)
     Y.applyUpdate(current, pending.base, YJS_ORIGINS.SYSTEM)
@@ -258,11 +305,12 @@ function replayYjsPendingLocalEdits(
         target.transact(() => {
           for (const name of current.share.keys()) {
             if (name === 'metadata') continue
-            mergeYMapValue(base.getMap(name), current.getMap(name), target.getMap(name))
+            mergeYMapValue(base.getMap(name), current.getMap(name), target.getMap(name), toolEdits)
           }
         }, YJS_ORIGINS.SYSTEM)
       Y.applyUpdate(base, update, YJS_ORIGINS.SYSTEM)
     }
+    applyToolEdits(toolEdits)
   } finally {
     base.destroy()
     current.destroy()
