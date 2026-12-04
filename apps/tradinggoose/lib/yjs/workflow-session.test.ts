@@ -17,6 +17,7 @@ import {
   createWorkflowSnapshot,
   ensureWorkflowBlockFieldsMap,
   extractPersistedStateFromDoc,
+  getToolInputFields,
   materializeWorkflowBlockFields,
   readWorkflowMap,
   readWorkflowSnapshot,
@@ -42,16 +43,26 @@ describe('workflow session fields', () => {
     const readList = vi.spyOn(tools, 'get')
     doc.transact((transaction) => {
       script.insert(0, 'a')
-      readWorkflowMap(doc).set('blocks', { agent: { position: { x: 20, y: 5 } } })
-      validateWorkflowToolLists(doc, transaction)
+      readWorkflowMap(doc).set('blocks', { agent: { type: 'agent', position: { x: 20, y: 5 } } })
+      validateWorkflowToolLists(getToolInputFields, doc, transaction)
     })
     expect(readList).not.toHaveBeenCalled()
+    doc.transact((transaction) => {
+      fields.set('skills', [])
+      validateWorkflowToolLists(getToolInputFields, doc, transaction)
+    })
     expect(() =>
       doc.transact((transaction) => {
         tools.delete(TOOL_LIST_ID)
-        validateWorkflowToolLists(doc, transaction)
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
       })
     ).toThrow('Workflow tool list is missing its shared identity')
+    expect(() =>
+      doc.transact((transaction) => {
+        fields.set('tools', [])
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
+      })
+    ).toThrow('Missing workflow tool list')
     doc.destroy()
   })
 
@@ -76,7 +87,7 @@ describe('workflow session fields', () => {
       fieldEdit.fields.set('enabled', true)
       const replacement = addBlock('replaced')
       blocks.delete('removed')
-      validateWorkflowToolLists(doc, transaction)
+      validateWorkflowToolLists(getToolInputFields, doc, transaction)
       expect(replacement.read).toHaveBeenCalledWith(TOOL_LIST_ID)
     })
     expect(toolEdit.read).toHaveBeenCalledWith(TOOL_LIST_ID)
@@ -94,7 +105,7 @@ describe('workflow session fields', () => {
     expect(() =>
       candidate.transact((transaction) => {
         Y.applyUpdate(candidate, Y.encodeStateAsUpdate(source))
-        validateWorkflowToolLists(candidate, transaction)
+        validateWorkflowToolLists(getToolInputFields, candidate, transaction)
       })
     ).toThrow('Workflow tool list is missing its shared identity')
     candidate.destroy()
@@ -106,7 +117,7 @@ describe('workflow session fields', () => {
     expect(() =>
       doc.transact((transaction) => {
         doc.getMap(YJS_KEYS.SUB_BLOCK_FIELDS).set('agent', null)
-        validateWorkflowToolLists(doc, transaction)
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
       })
     ).toThrow()
     doc.destroy()
@@ -384,11 +395,12 @@ describe('workflow session fields', () => {
       subBlocks: {},
       outputs: {},
     }
-    setWorkflowState(
-      seed,
-      createWorkflowSnapshot({ blocks: { block, agent: { ...block, id: 'agent' } } })
-    )
-    expect(readWorkflowSubBlockFieldsMap(seed).get('block')?.size).toBe(0)
+    const state = createWorkflowSnapshot({ blocks: { block, agent: { ...block, id: 'agent' } } })
+    setWorkflowState(seed, state)
+    const sharedTools = readWorkflowSubBlockFieldsMap(seed).get('block')!.get('tools')
+    expect(sharedTools).toBeInstanceOf(Y.Map)
+    setWorkflowState(seed, state)
+    expect(readWorkflowSubBlockFieldsMap(seed).get('block')!.get('tools')).toBe(sharedTools)
     const toolField = { blockId: 'agent', subBlockId: 'tools' }
     setWorkflowSubBlockValues(seed, [
       {
@@ -401,8 +413,10 @@ describe('workflow session fields', () => {
       const peer = new Y.Doc()
       Y.applyUpdate(peer, initial)
       const [tool] = readWorkflowSubBlockFieldValue(peer, 'agent', 'tools')
+      const instanceId = createBuiltinToolInstanceId(peer, 'block', 'tools', key)
       setWorkflowSubBlockValues(peer, [
         { blockId: 'block', subBlockId: key, value: index },
+        { blockId: 'block', subBlockId: 'tools', value: [{ type: key, toolId: key, instanceId }] },
         {
           ...toolField,
           value: [
@@ -421,6 +435,11 @@ describe('workflow session fields', () => {
       Y.applyUpdate(peer, Y.encodeStateAsUpdate(seed))
       const { block, agent } = extractPersistedStateFromDoc(peer).blocks
       expect(block.subBlocks).toMatchObject({ first: { value: 0 }, second: { value: 1 } })
+      expect(
+        readWorkflowSubBlockFieldValue(peer, 'block', 'tools').map(
+          (row: { toolId: string }) => row.toolId
+        )
+      ).toEqual(['first', 'second'])
       expect(agent.subBlocks.tools.value).toMatchObject([
         { params: { first: 0, second: 1 }, usageControl: 'none', isExpanded: false },
       ])

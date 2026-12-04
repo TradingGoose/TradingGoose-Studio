@@ -34,6 +34,7 @@ import {
   validateWorkflowToolLists,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
+import { getToolInputFields } from '@/lib/yjs/workflow-session'
 import {
   acquireDocument,
   cleanupAllDocuments,
@@ -48,6 +49,8 @@ import {
   setDocumentReconciler,
   setupWSConnection,
 } from './upstream-utils'
+
+vi.unmock('@/blocks/registry')
 
 const accessMocks = vi.hoisted(() => ({ verifyReviewTargetAccess: vi.fn() }))
 const fenceMocks = vi.hoisted(() => {
@@ -697,7 +700,7 @@ describe('document mutation queue', () => {
     seed: (doc: Y.Doc) => void
     prepareLive?: (doc: Y.Doc) => void
     mutate: (doc: Y.Doc) => void
-    read: (doc: Y.Doc) => unknown
+    read: (doc: Y.Doc, transaction?: Y.Transaction) => unknown
     afterReject?: () => void
     checkPeer?: (doc: Y.Doc, peer: TestSocket) => Promise<void>
   }) {
@@ -761,36 +764,41 @@ describe('document mutation queue', () => {
     }
   }
 
-  it('rejects a raw tool row and keeps the current tool editable', async () => {
+  const slot = 'builtin:serper'
+  const tool = { type: 'serper', toolId: 'serper_search', instanceId: `${slot}:list-1:0` }
+  const invalidToolWrites = [
+    ['nested row', 'tool-1', new Y.Map([['order', 0]])],
+    ['array replacement', null, [tool]],
+    ['seed missing config', JSON.stringify([slot, 0, null]), { order: [0] }],
+    [
+      'invalid dependency tuple',
+      JSON.stringify([slot, 0, 'param:query']),
+      ['query', 'bad parents'],
+    ],
+    ['cleared config', JSON.stringify([slot, 0, 'config']), []],
+    ['missing instance ID', JSON.stringify([slot, 0, 'config']), [{ type: 'serper' }]],
+    ['duplicate instance ID', JSON.stringify(['other', 0, null]), { config: [tool], order: [1] }],
+  ] as const
+  it.each(invalidToolWrites)('rejects tool %s before sync', async (_, key, value) => {
     const tools = (doc: Y.Doc) =>
       doc.getMap<Y.Map<Y.Map<any>>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.get('tools')!
-    const tool = { type: 'serper', toolId: 'serper_search' }
-    const slot = 'builtin:serper'
     await expectRejectedUpdate({
       sessionId: 'workflow-tools',
       descriptor: buildSavedEntityDescriptor('workflow', 'workflow-tools', 'workspace-1'),
       seed: (doc) => {
+        doc.getMap('workflow').set('blocks', { agent: { type: 'agent' } })
         const entries = new Y.Map<any>([[TOOL_LIST_ID, 'list-1']])
         doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set('agent', new Y.Map([['tools', entries]]))
-        setToolRows(
-          entries,
-          { [slot]: { config: [{ ...tool, instanceId: `${slot}:list-1:0` }], order: [0] } },
-          {}
-        )
+        setToolRows(entries, { [slot]: { config: [tool], order: [0] } }, {})
       },
       mutate: (doc) => {
-        tools(doc).set(
-          'tool-1',
-          new Y.Map<any>([
-            ['tool', tool],
-            ['order', 0],
-            ['params', new Y.Map([['query', 'stale search']])],
-          ])
-        )
+        if (key === null) {
+          doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.set('tools', value)
+        } else tools(doc).set(key, value)
       },
-      read: (doc) => {
-        validateWorkflowToolLists(doc)
-        return tools(doc).toJSON()
+      read: (doc, transaction) => {
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
+        return doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).toJSON()
       },
       checkPeer: async (doc, peer) => {
         const client = new Y.Doc()
@@ -807,6 +815,24 @@ describe('document mutation queue', () => {
         }
       },
     })
+  })
+
+  it('ignores invalid removal markers and preserves explicit clears and valid removals', () => {
+    const doc = new Y.Doc()
+    const entries = doc.getMap('tools')
+    entries.set(TOOL_LIST_ID, 'list-1')
+    const row: ToolFields = { config: [tool], order: [0], 'param:query': ['saved'] }
+    setToolRows(entries, { [slot]: row }, {})
+    for (const generation of ['1', 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      entries.set(JSON.stringify([slot, generation]), true)
+    }
+    entries.set(JSON.stringify([slot, 1]), false)
+    expect(readToolRows(entries)[slot]).toEqual(row)
+    entries.set(JSON.stringify([slot, 0, 'param:query']), [])
+    expect(readToolRows(entries)[slot]).toEqual({ config: [tool], order: [0] })
+    entries.set(JSON.stringify([slot, 1]), true)
+    expect(readToolRows(entries)).toEqual({})
+    doc.destroy()
   })
 
   it('rejects unsafe widget paths before merging them', async () => {

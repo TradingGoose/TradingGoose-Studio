@@ -693,10 +693,14 @@ export async function bootstrapYjsProvider(
   doc.on('destroy', deactivate)
 
   try {
+    const toolFields =
+      descriptor.entityKind === 'workflow' && descriptor.entityId
+        ? (await import('@/lib/yjs/workflow-session')).getToolInputFields
+        : undefined
     const initialSync = waitForYjsSync(provider)
     provider.connect()
     await Promise.all([initialSync, lineage])
-    if (descriptor.entityKind === 'workflow' && descriptor.entityId) validateWorkflowToolLists(doc)
+    if (toolFields) validateWorkflowToolLists(toolFields, doc)
     replayYjsPendingLocalEdits(doc, pendingLocalEdits)
     ready = true
   } catch (error) {

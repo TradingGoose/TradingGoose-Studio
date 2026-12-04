@@ -73,12 +73,23 @@ export function readWorkflowSubBlockFieldsMap(doc: Y.Doc): Y.Map<Y.Map<any>> {
   return doc.getMap<Y.Map<any>>(YJS_KEYS.SUB_BLOCK_FIELDS)
 }
 
+export function getToolInputFields(blockType: string) {
+  return getBlock(blockType)?.subBlocks.filter(({ type }) => type === 'tool-input') ?? []
+}
+
 export function ensureWorkflowBlockFieldsMap(doc: Y.Doc, blockId: string): Y.Map<any> {
   const fields = readWorkflowSubBlockFieldsMap(doc)
-  const existing = fields.get(blockId)
-  if (existing) return existing
-  const blockFields = new Y.Map<any>()
-  fields.set(blockId, blockFields)
+  let blockFields = fields.get(blockId)
+  if (!blockFields) {
+    blockFields = new Y.Map<any>()
+    fields.set(blockId, blockFields)
+  }
+  const block = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)?.[blockId]
+  for (const { id } of getToolInputFields(block?.type)) {
+    if (!(blockFields.get(id) instanceof Y.Map)) {
+      blockFields.set(id, new Y.Map([[TOOL_LIST_ID, crypto.randomUUID()]]))
+    }
+  }
   return blockFields
 }
 
@@ -97,14 +108,6 @@ function isWorkflowTextField(blockType: string, subBlockId: string): boolean | u
           variant.type === 'code'
       )
     : undefined
-}
-
-function isToolInput(blockType: string, subBlockId: string): boolean {
-  return (
-    getBlock(blockType)?.subBlocks.some(
-      ({ id, type }) => id === subBlockId && type === 'tool-input'
-    ) ?? false
-  )
 }
 
 function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): any[] {
@@ -201,21 +204,14 @@ function readTools(entries: Y.Map<any>, storedDefaults?: StoredToolDefaults) {
     })
 }
 
-function ensureToolEntries(fields: Y.Map<any>, fieldId: string): Y.Map<any> {
-  const existing = fields.get(fieldId)
-  if (existing instanceof Y.Map) return existing
-  const entries = new Y.Map<any>([[TOOL_LIST_ID, crypto.randomUUID()]])
-  fields.set(fieldId, entries)
-  return entries
-}
-
 export function createBuiltinToolInstanceId(
   doc: Y.Doc,
   blockId: string,
   fieldId: string,
   type: string
 ): string {
-  const entries = ensureToolEntries(ensureWorkflowBlockFieldsMap(doc, blockId), fieldId)
+  const entries = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(fieldId)
+  if (!(entries instanceof Y.Map)) throw new Error('Workflow tool list is missing')
   const slot = `builtin:${type}`
   const generation = readToolGenerations(entries).get(slot) ?? 0
   // Peers share the list ID. A rebuilt list gets a fresh ID even if it has no tombstones.
@@ -241,13 +237,7 @@ function getToolDefaultFields(fields: ToolFields): ToolFields {
   )
 }
 
-function setTools(
-  fields: Y.Map<any>,
-  fieldId: string,
-  tools: any[],
-  storedDefaults?: StoredToolDefaults
-) {
-  const entries = ensureToolEntries(fields, fieldId)
+function setTools(entries: Y.Map<any>, tools: any[], storedDefaults?: StoredToolDefaults) {
   const previous = readToolRows(entries)
   const defaults: Record<string, ToolFields> = Object.create(null)
   const rows = Object.fromEntries(
@@ -303,38 +293,43 @@ export function setWorkflowSubBlockValues(
   }>
 ): void {
   const blocks = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)
+  const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
   for (const { blockId, subBlockId, value, collaborative, toolDefaults } of updates) {
     const block = blocks?.[blockId]
     if (!block) continue
-    const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
-    const existing = fields.get(subBlockId)
+    const fields = fieldsByBlock.get(blockId)
+    const existing = fields?.get(subBlockId)
+    let next = value
     if (
       typeof value === 'string' &&
       (isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text)
     ) {
       if (existing instanceof Y.Text) {
-        if (existing.toString() === value) continue
-        existing.delete(0, existing.length)
-        existing.insert(0, value)
-      } else {
-        fields.set(subBlockId, new Y.Text(value))
+        if (existing.toString() !== value) {
+          existing.delete(0, existing.length)
+          existing.insert(0, value)
+        }
+        continue
       }
-    } else if (
-      Array.isArray(value) &&
-      isToolInput(block.type, subBlockId) &&
-      value.every((row) => row && typeof row === 'object' && !Array.isArray(row))
-    ) {
+      next = new Y.Text(value)
+    } else if (getToolInputFields(block.type).some(({ id }) => id === subBlockId)) {
+      if (!(existing instanceof Y.Map)) throw new Error('Workflow tool list is missing')
+      const tools = typeof value === 'string' ? JSON.parse(value.trim() || '[]') : (value ?? [])
+      if (
+        !Array.isArray(tools) ||
+        !tools.every((row) => row && typeof row === 'object' && !Array.isArray(row))
+      ) {
+        throw new Error('Workflow tool list must contain tool records')
+      }
       doc.transact(() =>
-        setTools(
-          fields,
-          subBlockId,
-          assignToolInstanceIds(value, blockId, subBlockId),
-          toolDefaults
-        )
+        setTools(existing, assignToolInstanceIds(tools, blockId, subBlockId), toolDefaults)
       )
-    } else if (!fields.has(subBlockId) || !isEqual(existing, value)) {
-      fields.set(subBlockId, value)
+      continue
+    } else if (fields?.has(subBlockId) && isEqual(existing, value)) {
+      continue
     }
+    const target = fields ?? ensureWorkflowBlockFieldsMap(doc, blockId)
+    target.set(subBlockId, next)
   }
 }
 
@@ -467,9 +462,13 @@ export function setWorkflowState(
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
     if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
     let blocks = state.blocks
-    const updates = Object.entries(state.blocks).flatMap(([blockId, block]) =>
-      Object.entries<StoredSubBlock>(block.subBlocks).map(([subBlockId, subBlock]) => {
-        if (Object.hasOwn(subBlock, 'toolDefaults')) {
+    const updates = Object.entries(state.blocks).flatMap(([blockId, block]) => {
+      let subBlocks = block.subBlocks
+      for (const { id, type } of getToolInputFields(block.type)) {
+        if (!subBlocks[id]) subBlocks = { ...subBlocks, [id]: { id, type, value: [] } }
+      }
+      return Object.entries<StoredSubBlock>(subBlocks).map(([subBlockId, subBlock]) => {
+        if (!block.subBlocks[subBlockId] || Object.hasOwn(subBlock, 'toolDefaults')) {
           if (blocks === state.blocks) blocks = { ...blocks }
           if (blocks[blockId] === block)
             blocks[blockId] = { ...block, subBlocks: { ...block.subBlocks } }
@@ -482,7 +481,7 @@ export function setWorkflowState(
           toolDefaults: format === 'storage' ? (subBlock.toolDefaults ?? {}) : undefined,
         }
       })
-    )
+    })
     wMap.set(YJS_KEYS.BLOCKS, blocks)
     wMap.set(YJS_KEYS.EDGES, state.edges)
     if (state.lastSaved !== undefined) wMap.set(YJS_KEYS.LAST_SAVED, state.lastSaved)
@@ -490,11 +489,9 @@ export function setWorkflowState(
     for (const blockId of Array.from(subBlockFields.keys())) {
       if (!state.blocks[blockId]) subBlockFields.delete(blockId)
     }
-    for (const [blockId, block] of Object.entries(state.blocks)) {
+    for (const [blockId, block] of Object.entries(blocks)) {
       const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
-      for (const subBlockId of Array.from(fields.keys())) {
-        if (!block.subBlocks[subBlockId]) fields.delete(subBlockId)
-      }
+      for (const id of fields.keys()) if (!block.subBlocks[id]) fields.delete(id)
     }
     setWorkflowSubBlockValues(doc, updates)
   }, origin ?? YJS_ORIGINS.SYSTEM)

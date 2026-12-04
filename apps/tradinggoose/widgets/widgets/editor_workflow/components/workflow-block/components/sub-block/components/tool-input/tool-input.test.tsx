@@ -344,6 +344,17 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     act(() => type(table(), 'A3'))
     act(() => vi.advanceTimersByTime(300))
     expect(tools(stalePeer)[0].params).toMatchObject({ baseId: 'base-A', tableId: 'A3' })
+
+    Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
+    replace([{ ...tools(docs[1])[0], operation: 'get', toolId: 'airtable_get_record' }])
+    act(() => {
+      type(input('Maximum records to return (optional)'), '20')
+      type(table(), 'A4')
+      Y.applyUpdate(stalePeer, Y.encodeStateAsUpdate(docs[1]))
+      vi.advanceTimersByTime(300)
+    })
+    expect(tools(stalePeer)[0].params).toMatchObject({ tableId: 'A4' })
+    expect(tools(stalePeer)[0].params).not.toHaveProperty('maxRecords')
   } finally {
     act(() => root.unmount())
     client.clear()
