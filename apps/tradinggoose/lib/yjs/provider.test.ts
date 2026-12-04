@@ -205,7 +205,7 @@ describe('bootstrapYjsProvider', () => {
       return update
     }
     const nested = (owned: string, foreign: string) => new Y.Map(Object.entries({ owned, foreign }))
-    const blocks = (blockA: string, blockB: string) => ({
+    const records = (blockA: string, blockB: string) => ({
       blockA: { id: 'blockA', name: blockA },
       blockB: { id: 'blockB', name: blockB },
     })
@@ -218,7 +218,7 @@ describe('bootstrapYjsProvider', () => {
     const initial = snapshot({
       text: new Y.Text('a'),
       same: new Y.Text('ab'),
-      blocks: blocks('Base A', 'Base B'),
+      records: records('Base A', 'Base B'),
       edges: [edge('B')],
       layout: layout(['B']),
       positional: ['base'],
@@ -235,7 +235,7 @@ describe('bootstrapYjsProvider', () => {
     })
     ;(fields.get('text') as Y.Text).insert(1, 'b')
     provider.receive(createSyncUpdateMessage(acknowledgedUpdate))
-    fields.set('blocks', blocks('Local A', 'Base B'))
+    fields.set('records', records('Local A', 'Base B'))
     fields.set('deleted', 'intermediate')
     ;(fields.get('nested') as Y.Map<unknown>).set('owned', 'b')
     const remote = new Y.Doc()
@@ -265,7 +265,7 @@ describe('bootstrapYjsProvider', () => {
     expect(restarted.doc.getMap('workflow').toJSON()).toEqual({
       text: 'abc',
       same: 'ab',
-      blocks: blocks('Local A', 'Base B'),
+      records: records('Local A', 'Base B'),
       edges: [edge('B'), edge('L')],
       layout: layout(['B', 'L']),
       positional: ['local'],
@@ -282,7 +282,7 @@ describe('bootstrapYjsProvider', () => {
     const concurrent = snapshot({
       text: new Y.Text('aX'),
       same: new Y.Text('aXb'),
-      blocks: blocks('Local A', 'Remote B'),
+      records: records('Local A', 'Remote B'),
       edges: [edge('B'), edge('R')],
       layout: layout(['B', 'R']),
       positional: ['remote'],
@@ -298,7 +298,7 @@ describe('bootstrapYjsProvider', () => {
       owned: 'c',
       foreign: 'server',
     })
-    expect(mergedFields.get('blocks')).toEqual(blocks('Local A', 'Remote B'))
+    expect(mergedFields.get('records')).toEqual(records('Local A', 'Remote B'))
     expect(mergedFields.get('edges')).toEqual([edge('B'), edge('R'), edge('L')])
     expect(mergedFields.get('layout')).toEqual(layout(['B', 'R']))
     expect(mergedFields.get('positional')).toEqual(['remote'])

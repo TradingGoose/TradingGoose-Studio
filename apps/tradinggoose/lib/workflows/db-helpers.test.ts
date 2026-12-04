@@ -9,11 +9,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import {
-  readWorkflowMap,
+  readWorkflowBlocks,
   readWorkflowSnapshot,
   setVariables,
   setWorkflowState,
-  YJS_KEYS,
 } from '@/lib/yjs/workflow-session'
 import { AgentBlock } from '@/blocks/blocks/agent'
 import { getBlock } from '@/blocks/registry'
@@ -916,7 +915,7 @@ describe('Database Helpers', () => {
       const { toolDefaults, ...tools } = fields.tools
       expect(toolDefaults).toEqual({ 'tool-1': ['usageControl'] })
       expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual({ ...fields, tools })
-      expect(readWorkflowMap(doc).get(YJS_KEYS.BLOCKS).agent.subBlocks.tools).toEqual(tools)
+      expect(readWorkflowBlocks(doc).agent.subBlocks.tools).toEqual(tools)
       doc.destroy()
     })
 

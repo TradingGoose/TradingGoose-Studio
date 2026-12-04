@@ -337,7 +337,7 @@ describe('workflow shared session lifecycle', () => {
     const workflowMap = doc.getMap('workflow')
 
     doc.transact(() => {
-      workflowMap.set('blocks', { blockA: { id: 'blockA' } })
+      workflowMap.set('direction', 'LR')
     }, YJS_ORIGINS.USER)
 
     await waitForCondition(() => {
@@ -355,12 +355,12 @@ describe('workflow shared session lifecycle', () => {
     undoSharedWorkflowSession('workflow-1')
 
     await waitForCondition(() => {
-      expect(workflowMap.get('blocks')).toBeUndefined()
+      expect(workflowMap.get('direction')).toBeUndefined()
       expect(getSharedWorkflowSessionState('workflow-1').canRedo).toBe(true)
     })
 
     doc.transact(() => {
-      workflowMap.set('blocks', { blockB: { id: 'blockB' } })
+      workflowMap.set('direction', 'TD')
     }, YJS_ORIGINS.COPILOT_REVIEW_ACCEPT)
 
     await waitForCondition(() => {
@@ -370,7 +370,7 @@ describe('workflow shared session lifecycle', () => {
     undoSharedWorkflowSession('workflow-1')
 
     await waitForCondition(() => {
-      expect(workflowMap.get('blocks')).toBeUndefined()
+      expect(workflowMap.get('direction')).toBeUndefined()
     })
 
     release()

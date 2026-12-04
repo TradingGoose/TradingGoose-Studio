@@ -304,53 +304,39 @@ function mergeYMapEntries(
   }
 }
 
-type RemovedBlock = { block: unknown; edges: StableIdRecord[] }
-
 // Leave an undone deletion out of the target. Its inverse must compare against the original
-// block fields, block record and incident edges, even if other updates occurred between them.
+// block and incident edges, even if other updates occurred between them.
 function blockUndoBaselines(
   base: Y.Doc,
   current: Y.Doc,
   index: number,
   paired: NonNullable<PendingUpdate['undoneBlocks']>,
   removedFields: Y.Map<Y.Map<unknown>>,
-  removedBlocks: Map<string, RemovedBlock>
+  removedEdges: Map<string, StableIdRecord[]>
 ): Map<string, MapEntries> {
   const fields = new Map(base.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS))
   const workflow = new Map(base.getMap('workflow'))
-  const blocks = new Map(Object.entries(workflow.get('blocks') ?? {}))
   const originalEdges = indexStableIdArray(workflow.get('edges'))
   const edges = new Map(originalEdges)
-  const currentWorkflow = current.getMap('workflow')
-  const currentBlocks = currentWorkflow.get('blocks') ?? {}
-  const currentEdges = indexStableIdArray(currentWorkflow.get('edges'))
+  const currentEdges = indexStableIdArray(current.getMap('workflow').get('edges'))
 
   for (const { id, pairedIndex } of paired) {
     if (pairedIndex < index) {
       fields.set(id, removedFields.get(id)!)
-      const original = removedBlocks.get(id)
-      if (original) {
-        blocks.set(id, original.block)
-        for (const edge of original.edges) if (!edges.has(edge.id)) edges.set(edge.id, edge)
-        removedBlocks.delete(id)
-      }
+      for (const edge of removedEdges.get(id) ?? [])
+        if (!edges.has(edge.id)) edges.set(edge.id, edge)
+      removedEdges.delete(id)
     } else {
       removedFields.set(id, fields.get(id)!.clone())
       fields.delete(id)
-      if (blocks.has(id) && !Object.hasOwn(currentBlocks, id)) {
-        const incidentEdges =
-          originalEdges && currentEdges
-            ? [...originalEdges.values()].filter(
-                (edge) => (edge.source === id || edge.target === id) && !currentEdges.has(edge.id)
-              )
-            : []
-        removedBlocks.set(id, { block: blocks.get(id), edges: incidentEdges })
-        blocks.delete(id)
-        for (const edge of incidentEdges) edges.delete(edge.id)
-      }
+      if (!originalEdges || !currentEdges) continue
+      const incidentEdges = [...originalEdges.values()].filter(
+        (edge) => (edge.source === id || edge.target === id) && !currentEdges.has(edge.id)
+      )
+      removedEdges.set(id, incidentEdges)
+      for (const edge of incidentEdges) edges.delete(edge.id)
     }
   }
-  workflow.set('blocks', Object.fromEntries(blocks))
   if (originalEdges) workflow.set('edges', [...edges.values()])
   return new Map<string, MapEntries>([
     ['workflow', workflow],
@@ -374,7 +360,7 @@ function replayYjsPendingLocalEdits(
     const needsReplay = pending.replay.map(
       (entry) => entry.pending && !Y.snapshotContainsUpdate(saved, entry.update)
     )
-    const removedBlocks = new Map<string, RemovedBlock>()
+    const removedEdges = new Map<string, StableIdRecord[]>()
     for (const [index, { undoneBlocks, update }] of pending.replay.entries()) {
       Y.applyUpdate(current, update, YJS_ORIGINS.SYSTEM)
       if (needsReplay[index])
@@ -387,7 +373,7 @@ function replayYjsPendingLocalEdits(
                 index,
                 paired,
                 (archives ??= new Y.Doc()).getMap<Y.Map<unknown>>(),
-                removedBlocks
+                removedEdges
               )
             : undefined
           for (const name of current.share.keys()) {

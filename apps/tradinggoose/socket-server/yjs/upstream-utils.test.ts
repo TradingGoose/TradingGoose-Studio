@@ -32,6 +32,7 @@ import {
   TOOL_LIST_ID,
   type ToolFields,
   validateWorkflowToolLists,
+  WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
 import { getToolInputFields } from '@/lib/yjs/workflow-session'
@@ -786,9 +787,14 @@ describe('document mutation queue', () => {
       sessionId: 'workflow-tools',
       descriptor: buildSavedEntityDescriptor('workflow', 'workflow-tools', 'workspace-1'),
       seed: (doc) => {
-        doc.getMap('workflow').set('blocks', { agent: { type: 'agent' } })
         const entries = new Y.Map<any>([[TOOL_LIST_ID, 'list-1']])
-        doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set('agent', new Y.Map([['tools', entries]]))
+        doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set(
+          'agent',
+          new Y.Map<unknown>([
+            [WORKFLOW_BLOCK_STATE, { type: 'agent' }],
+            ['tools', entries],
+          ])
+        )
         setToolRows(entries, { [slot]: { config: [tool], order: [0] } }, {})
       },
       mutate: (doc) => {

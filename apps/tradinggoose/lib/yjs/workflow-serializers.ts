@@ -2,7 +2,13 @@ import { isEqual } from 'lodash'
 import * as Y from 'yjs'
 
 export const WORKFLOW_SUB_BLOCK_FIELDS = 'subBlockFields'
+export const WORKFLOW_BLOCK_STATE = '$block'
 export const TOOL_LIST_ID = '[]'
+
+export function readWorkflowSubBlockFieldsMap(doc: Y.Doc): Y.Map<Y.Map<any>> {
+  if (doc.getMap('workflow').has('blocks')) throw new Error('Incompatible workflow block layout')
+  return doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS)
+}
 
 // A field and its optional parameter dependencies always change together.
 export type ToolFields = Record<string, [value: any, parents?: [string, unknown][]]>
@@ -51,34 +57,35 @@ export function validateWorkflowToolLists(
 ): void {
   // A first remote update can record the root before getMap materializes it as a Y.Map.
   const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
-  if (transaction && !root) return
-  const fieldsByBlock = doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
-  const blocks = doc.getMap<Record<string, { type: string }>>('workflow').get('blocks') ?? {}
-  const changed = new Set<string>()
+  const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
+  const changed = new Map<string, boolean>()
   if (transaction) {
     for (const [type, keys] of transaction.changed) {
       if (type === root) {
-        for (const id of keys) if (id !== null) changed.add(id)
+        for (const id of keys) if (id !== null) changed.set(id, true)
       } else if (type instanceof Y.Map) {
         const parent = type.parent
         const fields = parent === fieldsByBlock ? type : parent
         if (fields instanceof Y.Map && fields.parent === fieldsByBlock && fields._item?.parentSub) {
-          changed.add(fields._item.parentSub)
+          const id = fields._item.parentSub
+          const structureOnly = type === fields && keys.size === 1 && keys.has(WORKFLOW_BLOCK_STATE)
+          if (!changed.get(id)) changed.set(id, !structureOnly)
         }
       }
     }
   }
-  const ids = transaction ? changed : new Set([...fieldsByBlock.keys(), ...Object.keys(blocks)])
-  for (const id of ids) {
-    const fields = fieldsByBlock.get(id)
-    const block = blocks[id]
-    if (block) {
-      for (const field of toolFields(block.type)) {
-        if (!(fields?.get(field.id) instanceof Y.Map)) throw new Error('Missing workflow tool list')
-      }
-    }
+  for (const id of transaction ? changed.keys() : fieldsByBlock.keys()) {
     if (!fieldsByBlock.has(id)) continue
-    for (const value of fields!.values()) if (value instanceof Y.Map) readToolRows(value)
+    const fields = fieldsByBlock.get(id)!
+    const block = fields.get(WORKFLOW_BLOCK_STATE)
+    if (!block || typeof block.type !== 'string' || !block.type)
+      throw new Error('Missing workflow block structure')
+    for (const field of toolFields(block.type)) {
+      if (!(fields.get(field.id) instanceof Y.Map)) throw new Error('Missing workflow tool list')
+    }
+    if (!transaction || changed.get(id)) {
+      for (const value of fields.values()) if (value instanceof Y.Map) readToolRows(value)
+    }
   }
 }
 

@@ -5,7 +5,12 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
-import { ensureWorkflowBlockFieldsMap, readWorkflowSnapshot } from '@/lib/yjs/workflow-session'
+import {
+  createWorkflowSnapshot,
+  readWorkflowSnapshot,
+  readWorkflowSubBlockFieldsMap,
+  setWorkflowState,
+} from '@/lib/yjs/workflow-session'
 
 const mockAddBlock = vi.hoisted(() => vi.fn())
 const mockUpdateBlockPosition = vi.hoisted(() => vi.fn())
@@ -134,36 +139,37 @@ describe('useWorkflowEditorActions', () => {
 
   it('duplicates blocks from the materialized live workflow snapshot', async () => {
     const doc = new Y.Doc()
-    const workflowMap = doc.getMap('workflow')
-    const textFields = ensureWorkflowBlockFieldsMap(doc, 'block-1')
-
-    workflowMap.set('blocks', {
-      'block-1': {
-        id: 'block-1',
-        type: 'script',
-        name: 'Script',
-        enabled: true,
-        position: { x: 10, y: 20 },
-        data: {},
-        layout: {
-          measuredHeight: 180,
-        },
-        height: 0,
-        subBlocks: {
-          code: {
-            id: 'code',
-            type: 'code',
-            value: 'stale-block-value',
+    setWorkflowState(
+      doc,
+      createWorkflowSnapshot({
+        blocks: {
+          'block-1': {
+            id: 'block-1',
+            type: 'script',
+            name: 'Script',
+            enabled: true,
+            position: { x: 10, y: 20 },
+            data: {},
+            layout: {
+              measuredHeight: 180,
+            },
+            height: 0,
+            subBlocks: {
+              code: {
+                id: 'code',
+                type: 'code',
+                value: 'stale-block-value',
+              },
+            },
+            outputs: {},
           },
         },
-        outputs: {},
-      },
-    })
-    workflowMap.set('edges', [])
+      })
+    )
 
     const sharedText = new Y.Text()
     sharedText.insert(0, 'live-ytext-value')
-    textFields.set('code', sharedText)
+    readWorkflowSubBlockFieldsMap(doc).get('block-1')!.set('code', sharedText)
 
     mockSession.readWorkflowSnapshot.mockReturnValue(readWorkflowSnapshot(doc))
 
@@ -196,24 +202,20 @@ describe('useWorkflowEditorActions', () => {
   })
 
   it('duplicates generated default names using canonical stored names and next available suffix', async () => {
-    const doc = new Y.Doc()
-    const workflowMap = doc.getMap('workflow')
-
-    workflowMap.set('blocks', {
-      'block-1': {
-        id: 'block-1',
-        type: 'human_in_the_loop',
-        name: 'Human in the Loop 1',
-        enabled: true,
-        position: { x: 10, y: 20 },
-        data: {},
-        subBlocks: {},
-        outputs: {},
+    mockSession.readWorkflowSnapshot.mockReturnValue({
+      blocks: {
+        'block-1': {
+          id: 'block-1',
+          type: 'human_in_the_loop',
+          name: 'Human in the Loop 1',
+          enabled: true,
+          position: { x: 10, y: 20 },
+          data: {},
+          subBlocks: {},
+          outputs: {},
+        },
       },
     })
-    workflowMap.set('edges', [])
-
-    mockSession.readWorkflowSnapshot.mockReturnValue(readWorkflowSnapshot(doc))
 
     const { useWorkflowEditorActions } = await import('./use-workflow-editor-actions')
 
@@ -240,34 +242,6 @@ describe('useWorkflowEditorActions', () => {
   })
 
   it('writes block position updates with the requested transaction origin', async () => {
-    const doc = new Y.Doc()
-    const workflowMap = doc.getMap('workflow')
-
-    workflowMap.set('blocks', {
-      'block-1': {
-        id: 'block-1',
-        type: 'script',
-        name: 'Script',
-        enabled: true,
-        position: { x: 10, y: 20 },
-        data: {},
-        subBlocks: {},
-        outputs: {},
-      },
-    })
-    workflowMap.set('edges', [])
-
-    mockSession.readWorkflowSnapshot.mockReturnValue(readWorkflowSnapshot(doc))
-    mockUpdateBlockPosition.mockImplementation((id: string, position: { x: number; y: number }) => {
-      const blocks = { ...(workflowMap.get('blocks') as Record<string, any>) }
-      if (!blocks[id]) {
-        return
-      }
-
-      blocks[id] = { ...blocks[id], position }
-      workflowMap.set('blocks', blocks)
-    })
-
     const { useWorkflowEditorActions } = await import('./use-workflow-editor-actions')
 
     let actions: ReturnType<typeof useWorkflowEditorActions> | null = null
@@ -297,19 +271,11 @@ describe('useWorkflowEditorActions', () => {
       { x: 30, y: 40 },
       { origin: YJS_ORIGINS.SYSTEM }
     )
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.position).toEqual({
-      x: 30,
-      y: 40,
-    })
 
     await act(async () => {
       actions?.collaborativeUpdateBlockPosition('block-1', { x: 50, y: 60 })
     })
 
     expect(mockUpdateBlockPosition).toHaveBeenLastCalledWith('block-1', { x: 50, y: 60 }, undefined)
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.position).toEqual({
-      x: 50,
-      y: 60,
-    })
   })
 })

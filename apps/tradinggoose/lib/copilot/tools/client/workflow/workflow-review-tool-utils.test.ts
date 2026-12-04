@@ -1,5 +1,8 @@
+import type { Edge } from '@xyflow/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as Y from 'yjs'
 import { nativeToolCallId } from '@/lib/copilot/native/identity'
+import { createWorkflowSnapshot, replaceWorkflowDocumentState } from '@/lib/yjs/workflow-session'
 import { executeWorkflowWithFullLogging } from './workflow-execution-utils'
 import { getReadableWorkflowState, resolveWorkflowTarget } from './workflow-review-tool-utils'
 
@@ -26,22 +29,12 @@ describe('workflow-review-tool-utils', () => {
   const workflowDoc = (
     blocks: Record<string, any>,
     variables: Record<string, any> = {},
-    edges: Array<{ source: string; target: string }> = []
-  ) => ({
-    getMap: vi.fn((key: string) => {
-      const values: Record<string, unknown> = {
-        workflow: new Map([
-          ['blocks', blocks],
-          ['edges', edges],
-          ['loops', {}],
-          ['parallels', {}],
-        ]),
-        subBlockFields: new Map(),
-        variables: new Map(Object.entries(variables)),
-      }
-      return values[key]
-    }),
-  })
+    edges: Edge[] = []
+  ) => {
+    const doc = new Y.Doc()
+    replaceWorkflowDocumentState(doc, createWorkflowSnapshot({ blocks, edges }), variables)
+    return doc
+  }
 
   beforeEach(() => {
     vi.resetAllMocks()
@@ -57,7 +50,7 @@ describe('workflow-review-tool-utils', () => {
           output: { type: 'response', subBlocks: {}, outputs: {} },
         },
         {},
-        [{ source: 'trigger', target: 'output' }]
+        [{ id: 'trigger-output', source: 'trigger', target: 'output' }]
       ),
     })
     const targets = ['run-a', 'run-b', 'run-a'].map((runId) => ({

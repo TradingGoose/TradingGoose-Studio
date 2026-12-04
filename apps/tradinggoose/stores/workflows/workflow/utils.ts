@@ -87,31 +87,21 @@ export function findAllDescendantNodes(
   return descendants
 }
 
-/**
- * Checks if any ancestor container of a block is locked.
- * Unlike {@link isBlockProtected}, this ignores the block's own locked state.
- */
-export function isAncestorProtected(blockId: string, blocks: Record<string, BlockState>): boolean {
+/** A lock protects the block and all of its descendants. */
+export function isBlockProtected(
+  blockId: string,
+  blocks: Record<string, BlockState> | ((id: string) => BlockState | undefined)
+): boolean {
+  const getBlock = typeof blocks === 'function' ? blocks : (id: string) => blocks[id]
   const visited = new Set<string>()
-  let parentId = blocks[blockId]?.data?.parentId
-
-  while (parentId && !visited.has(parentId)) {
-    visited.add(parentId)
-    if (blocks[parentId]?.locked) return true
-    parentId = blocks[parentId]?.data?.parentId
+  let id: string | undefined = blockId
+  while (id && !visited.has(id)) {
+    const block = getBlock(id)
+    if (block?.locked) return true
+    visited.add(id)
+    id = block?.data?.parentId
   }
-
   return false
-}
-
-/**
- * A block is protected if it is locked or inside a locked ancestor container.
- */
-export function isBlockProtected(blockId: string, blocks: Record<string, BlockState>): boolean {
-  const block = blocks[blockId]
-  if (!block) return false
-  if (block.locked) return true
-  return isAncestorProtected(blockId, blocks)
 }
 
 /**

@@ -12,6 +12,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react'
 import type { Edge } from '@xyflow/react'
+import { omit } from 'lodash'
 import type * as Y from 'yjs'
 import { escapeRegExp } from '@/lib/utils'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
@@ -19,15 +20,17 @@ import { buildInitialSubBlockStates, stringifySubBlockValue } from '@/lib/workfl
 import { YJS_ORIGINS, type YjsOrigin } from '@/lib/yjs/transaction-origins'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
 import { rewriteWorkflowContentReferences } from '@/lib/yjs/workflow-reference-rewrite'
+import { WORKFLOW_BLOCK_STATE } from '@/lib/yjs/workflow-serializers'
 import {
-  ensureWorkflowBlockFieldsMap,
   getVariablesMap,
   materializeWorkflowBlockFields,
   materializeWorkflowFields,
+  readWorkflowBlocks,
   readWorkflowMap,
   readWorkflowSubBlockFieldsMap,
   readWorkflowSubBlockFieldValue,
   readWorkflowTextField,
+  setWorkflowBlock,
   setWorkflowState,
   setWorkflowSubBlockValues,
   type WorkflowSnapshot,
@@ -66,7 +69,7 @@ import {
 function useYjsMapValue<T>(doc: Y.Doc | null, mapName: string, key: string, fallback: T): T {
   // Perf: use shallow observe instead of observeDeep so that changes to
   // other keys on the same Y.Map (e.g. edges changes) don't wake up
-  // subscribers that only care about a single key (e.g. blocks).
+  // subscribers that only care about a single key (e.g. lastSaved).
   const subscribe = useMemo(() => {
     if (!doc) return (cb: () => void) => () => {}
     const ymap = doc.getMap(mapName)
@@ -120,32 +123,17 @@ export function useWorkflowBlocks(): Record<string, BlockState> {
   const subscribe = useMemo(() => {
     if (!doc) return (cb: () => void) => () => {}
 
-    const workflowMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
-
     return (cb: () => void) => {
-      const workflowHandler = (event: Y.YMapEvent<any>) => {
-        if (!event.keysChanged.has(YJS_KEYS.BLOCKS)) return
-        cb()
-      }
-
-      workflowMap.observe(workflowHandler)
       subBlockFields.observeDeep(cb)
-
-      return () => {
-        workflowMap.unobserve(workflowHandler)
-        subBlockFields.unobserveDeep(cb)
-      }
+      return () => subBlockFields.unobserveDeep(cb)
     }
   }, [doc])
 
   const extract = useCallback(() => {
     if (!doc) return EMPTY_BLOCKS
 
-    return materializeWorkflowFields(
-      readWorkflowMap(doc).get(YJS_KEYS.BLOCKS) ?? EMPTY_BLOCKS,
-      readWorkflowSubBlockFieldsMap(doc)
-    )
+    return materializeWorkflowFields(readWorkflowSubBlockFieldsMap(doc))
   }, [doc])
 
   return useYjsSubscription(subscribe, extract, EMPTY_BLOCKS, areWorkflowBlocksStructurallyEqual)
@@ -176,20 +164,9 @@ export function useBlock(blockId: string): BlockState | null {
 
   const subscribe = useMemo(() => {
     if (!doc) return (cb: () => void) => () => {}
-    const workflowMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
 
     return (cb: () => void) => {
-      let observedBlock = workflowMap.get(YJS_KEYS.BLOCKS)?.[blockId]
-
-      const workflowHandler = (event: Y.YMapEvent<any>) => {
-        if (!event.keysChanged.has(YJS_KEYS.BLOCKS)) return
-        const nextBlock = workflowMap.get(YJS_KEYS.BLOCKS)?.[blockId]
-        if (nextBlock === observedBlock) return
-        observedBlock = nextBlock
-        cb()
-      }
-
       const subBlockFieldsHandler = (events: Y.YEvent<any>[]) => {
         for (const event of events) {
           if (
@@ -202,23 +179,14 @@ export function useBlock(blockId: string): BlockState | null {
         }
       }
 
-      workflowMap.observe(workflowHandler)
       subBlockFields.observeDeep(subBlockFieldsHandler)
-
-      return () => {
-        workflowMap.unobserve(workflowHandler)
-        subBlockFields.unobserveDeep(subBlockFieldsHandler)
-      }
+      return () => subBlockFields.unobserveDeep(subBlockFieldsHandler)
     }
   }, [blockId, doc])
 
   const extract = useCallback(() => {
     if (!doc) return null
-    const blocks = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS) as
-      | Record<string, BlockState>
-      | undefined
-    const block = blocks?.[blockId] ?? null
-    return materializeWorkflowBlockFields(blockId, block, readWorkflowSubBlockFieldsMap(doc))
+    return materializeWorkflowBlockFields(readWorkflowSubBlockFieldsMap(doc).get(blockId))
   }, [blockId, doc])
 
   const isEqual = useCallback((a: BlockState | null, b: BlockState | null) => {
@@ -240,24 +208,31 @@ export function useBlockProtection(blockId: string): boolean {
 
   const subscribe = useMemo(() => {
     if (!doc) return (cb: () => void) => () => {}
-    const ymap = doc.getMap(YJS_KEYS.WORKFLOW)
+    const fields = readWorkflowSubBlockFieldsMap(doc)
     return (cb: () => void) => {
-      const handler = (event: Y.YMapEvent<any>) => {
-        if (!event.keysChanged.has(YJS_KEYS.BLOCKS)) return
-        cb()
+      const handler = (events: Y.YEvent<any>[]) => {
+        for (const event of events) {
+          if (event.path.length === 0) return cb()
+          if (event.path.length !== 1) continue
+          const change = event.changes.keys.get(WORKFLOW_BLOCK_STATE)
+          if (!change) continue
+          const block = event.target.get(WORKFLOW_BLOCK_STATE)
+          if (
+            change.oldValue?.locked !== block?.locked ||
+            change.oldValue?.data?.parentId !== block?.data?.parentId
+          )
+            return cb()
+        }
       }
-      ymap.observe(handler)
-      return () => ymap.unobserve(handler)
+      fields.observeDeep(handler)
+      return () => fields.unobserveDeep(handler)
     }
   }, [doc])
 
   const extract = useCallback(() => {
     if (!doc || !blockId) return false
-    const blocks =
-      (doc.getMap(YJS_KEYS.WORKFLOW).get(YJS_KEYS.BLOCKS) as
-        | Record<string, BlockState>
-        | undefined) ?? EMPTY_BLOCKS
-    return isBlockProtected(blockId, blocks)
+    const blocks = readWorkflowSubBlockFieldsMap(doc)
+    return isBlockProtected(blockId, (id) => blocks.get(id)?.get(WORKFLOW_BLOCK_STATE))
   }, [blockId, doc])
 
   return useYjsSubscription(subscribe, extract, false)
@@ -458,10 +433,6 @@ export function useWorkflowMutations() {
   const { doc, transactWorkflow } = session
   const binding = useContext(WorkflowFieldBinding)
 
-  /**
-   * Shared helper: read blocks, apply an updater to one block, write back.
-   * If the updater returns the same reference the write is skipped (no-op).
-   */
   const patchBlock = useCallback(
     (
       id: string,
@@ -471,14 +442,11 @@ export function useWorkflowMutations() {
       }
     ) => {
       transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
-        const block = blocks[id]
-        if (!block) return
+        const fields = readWorkflowSubBlockFieldsMap(d).get(id)
+        const block = fields?.get(WORKFLOW_BLOCK_STATE)
+        if (!fields || !block) return
         const updated = updater(block)
-        if (updated === block) return
-        blocks[id] = updated
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
+        if (updated !== block) fields.set(WORKFLOW_BLOCK_STATE, updated)
       }, options?.origin ?? YJS_ORIGINS.USER)
     },
     [transactWorkflow]
@@ -506,9 +474,6 @@ export function useWorkflowMutations() {
       }
     ) => {
       transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
-
         const blockConfig = getBlock(type)
         let subBlocks: Record<string, SubBlockState> = {}
         const outputs: Record<string, any> = {}
@@ -546,9 +511,7 @@ export function useWorkflowMutations() {
           },
         }
 
-        blocks[id] = block
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
-        ensureWorkflowBlockFieldsMap(d, id)
+        setWorkflowBlock(d, id, block)
         setWorkflowSubBlockValues(
           d,
           Object.entries(subBlocks).map(([subBlockId, field]) => ({
@@ -567,26 +530,18 @@ export function useWorkflowMutations() {
       transactWorkflow((d) => {
         const wMap = readWorkflowMap(d)
         const subBlockFields = readWorkflowSubBlockFieldsMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
-        const edges: Edge[] = [...(wMap.get(YJS_KEYS.EDGES) ?? [])]
-
-        // Find all descendants (for container nodes)
-        const descendants = findAllDescendantNodes(id, blocks)
+        const edges: Edge[] = wMap.get(YJS_KEYS.EDGES) ?? []
+        const descendants = findAllDescendantNodes(id, readWorkflowBlocks(d))
         const allIdsToRemove = new Set([id, ...descendants])
 
-        // Remove blocks
-        for (const blockId of allIdsToRemove) {
-          delete blocks[blockId]
-          subBlockFields.delete(blockId)
-        }
+        for (const blockId of allIdsToRemove) subBlockFields.delete(blockId)
 
         // Remove connected edges
         const filteredEdges = edges.filter(
           (e) => !allIdsToRemove.has(e.source) && !allIdsToRemove.has(e.target)
         )
 
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
-        wMap.set(YJS_KEYS.EDGES, filteredEdges)
+        if (filteredEdges.length !== edges.length) wMap.set(YJS_KEYS.EDGES, filteredEdges)
       }, YJS_ORIGINS.USER)
     },
     [transactWorkflow]
@@ -625,17 +580,6 @@ export function useWorkflowMutations() {
     [transactWorkflow]
   )
 
-  const updateBlockPosition = useCallback(
-    (
-      id: string,
-      position: Position,
-      options?: {
-        origin?: YjsOrigin
-      }
-    ) => patchBlock(id, (b) => ({ ...b, position }), options),
-    [patchBlock]
-  )
-
   const updateBlockPositions = useCallback(
     (
       updates: Array<{ id: string; position: Position }>,
@@ -644,17 +588,26 @@ export function useWorkflowMutations() {
       }
     ) => {
       transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
+        const blocks = readWorkflowSubBlockFieldsMap(d)
         for (const { id, position } of updates) {
-          if (blocks[id]) {
-            blocks[id] = { ...blocks[id], position }
-          }
+          const fields = blocks.get(id)
+          const block = fields?.get(WORKFLOW_BLOCK_STATE)
+          if (fields && block) fields.set(WORKFLOW_BLOCK_STATE, { ...block, position })
         }
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
       }, options?.origin ?? YJS_ORIGINS.USER)
     },
     [transactWorkflow]
+  )
+
+  const updateBlockPosition = useCallback(
+    (
+      id: string,
+      position: Position,
+      options?: {
+        origin?: YjsOrigin
+      }
+    ) => updateBlockPositions([{ id, position }], options),
+    [updateBlockPositions]
   )
 
   const updateBlockName = useCallback(
@@ -668,25 +621,27 @@ export function useWorkflowMutations() {
       // to avoid a TOCTOU race in collaborative sessions where another user
       // could mutate blocks between the read and the write.
       transactWorkflow((d) => {
-        const wm = readWorkflowMap(d)
-        const blocks: Record<string, any> = wm.get(YJS_KEYS.BLOCKS) ?? {}
-        const block = blocks[id]
-        if (!block) return
+        const blocks = readWorkflowSubBlockFieldsMap(d)
+        const fields = blocks.get(id)
+        const block = fields?.get(WORKFLOW_BLOCK_STATE)
+        if (!fields || !block) return
 
         const normalizedRequestedName = normalizeBlockName(trimmedName)
-        const hasCollision = Object.entries(blocks).some(
-          ([blockId, otherBlock]: [string, any]) =>
+        for (const [blockId, otherFields] of blocks) {
+          const name = otherFields.get(WORKFLOW_BLOCK_STATE)?.name
+          if (
             blockId !== id &&
-            typeof otherBlock.name === 'string' &&
-            normalizeBlockName(otherBlock.name) === normalizedRequestedName
-        )
-        if (hasCollision) return
+            typeof name === 'string' &&
+            normalizeBlockName(name) === normalizedRequestedName
+          )
+            return
+        }
         if (block.name === trimmedName) {
           success = true
           return
         }
 
-        wm.set(YJS_KEYS.BLOCKS, { ...blocks, [id]: { ...block, name: trimmedName } })
+        fields.set(WORKFLOW_BLOCK_STATE, { ...block, name: trimmedName })
 
         if (block.name !== trimmedName && block.name.trim() !== '') {
           const normalizedOld = normalizeBlockName(block.name)
@@ -725,30 +680,25 @@ export function useWorkflowMutations() {
   const setBlockTriggerMode = useCallback(
     (id: string, triggerMode: boolean) => {
       transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
-        const block = blocks[id]
-        const blockConfig = block ? getBlock(block.type) : undefined
-        if (!block || !blockConfig) return
+        const fields = readWorkflowSubBlockFieldsMap(d).get(id)
+        const block = fields?.get(WORKFLOW_BLOCK_STATE)
+        if (!fields || !block || !getBlock(block.type)) return
 
-        const updated = {
+        fields.set(WORKFLOW_BLOCK_STATE, {
           ...block,
           subBlocks: block.subBlocks ?? {},
           outputs: resolveOutputType(
             readBlockOutputs(
               block.type,
-              materializeWorkflowBlockFields(id, block, readWorkflowSubBlockFieldsMap(d))!
-                .subBlocks,
+              materializeWorkflowBlockFields(fields)!.subBlocks,
               triggerMode
             )
           ),
           triggerMode,
-        }
-
-        blocks[id] = updated
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
+        })
 
         if (triggerMode) {
+          const wMap = readWorkflowMap(d)
           const edges: Edge[] = [...(wMap.get(YJS_KEYS.EDGES) ?? [])]
           wMap.set(
             YJS_KEYS.EDGES,
@@ -788,53 +738,27 @@ export function useWorkflowMutations() {
     [patchBlock]
   )
 
-  const updateParentId = useCallback(
-    (id: string, parentId: string, extent: 'parent') =>
-      patchBlock(id, (b) => {
-        if (parentId) {
-          return { ...b, data: { ...b.data, parentId, extent } }
-        }
-
-        const {
-          parentId: _parentId,
-          extent: _extent,
-          width: _width,
-          height: _height,
-          ...data
-        } = b.data ?? {}
-        return { ...b, data }
-      }),
-    [patchBlock]
-  )
-
   const updateParentIds = useCallback(
     (updates: Array<{ id: string; parentId: string; extent: 'parent' }>) => {
       transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const blocks: Record<string, any> = { ...(wMap.get(YJS_KEYS.BLOCKS) ?? {}) }
+        const blocks = readWorkflowSubBlockFieldsMap(d)
         for (const { id, parentId, extent } of updates) {
-          if (blocks[id]) {
-            blocks[id] = {
-              ...blocks[id],
-              data: parentId
-                ? { ...blocks[id].data, parentId, extent }
-                : (() => {
-                    const {
-                      parentId: _parentId,
-                      extent: _extent,
-                      width: _width,
-                      height: _height,
-                      ...data
-                    } = blocks[id].data ?? {}
-                    return data
-                  })(),
-            }
-          }
+          const fields = blocks.get(id)
+          const block = fields?.get(WORKFLOW_BLOCK_STATE)
+          if (!fields || !block) continue
+          const data = parentId
+            ? { ...block.data, parentId, extent }
+            : omit(block.data, ['parentId', 'extent', 'width', 'height'])
+          fields.set(WORKFLOW_BLOCK_STATE, { ...block, data })
         }
-        wMap.set(YJS_KEYS.BLOCKS, blocks)
       }, YJS_ORIGINS.USER)
     },
     [transactWorkflow]
+  )
+
+  const updateParentId = useCallback(
+    (id: string, parentId: string, extent: 'parent') => updateParentIds([{ id, parentId, extent }]),
+    [updateParentIds]
   )
 
   const setSubBlockValue = useCallback(
@@ -905,7 +829,6 @@ export function useWorkflowMutations() {
   const clear = useCallback(() => {
     transactWorkflow((d) => {
       const wMap = readWorkflowMap(d)
-      wMap.set(YJS_KEYS.BLOCKS, {})
       wMap.set(YJS_KEYS.EDGES, [])
       readWorkflowSubBlockFieldsMap(d).clear()
     }, YJS_ORIGINS.SYSTEM)
