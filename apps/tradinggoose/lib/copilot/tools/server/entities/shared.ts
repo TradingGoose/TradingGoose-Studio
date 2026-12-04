@@ -214,13 +214,6 @@ function parseEntityMutationDocument(
     throw new Error('entityDocument is required')
   }
 
-  const expectedFormat = getEntityDocumentFormat(kind)
-  if (args.documentFormat && args.documentFormat !== expectedFormat) {
-    throw new Error(
-      `Unsupported documentFormat "${args.documentFormat}". Expected ${expectedFormat}`
-    )
-  }
-
   try {
     return parseEntityDocument(kind, entityDocument)
   } catch (error) {

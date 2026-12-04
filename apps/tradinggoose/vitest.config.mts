@@ -37,6 +37,7 @@ export default defineConfig({
     },
   },
   resolve: {
+    dedupe: ['pg'],
     alias: [
       {
         find: '@tradinggoose/db',

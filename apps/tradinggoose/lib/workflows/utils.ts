@@ -6,6 +6,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import type { PermissionType } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
 import type { ExecutionResult } from '@/executor/types'
+import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
 
 const logger = createLogger('WorkflowUtils')
@@ -216,16 +217,8 @@ export async function updateWorkflowRunCounts(workflowId: string, runs = 1) {
  * @param tools - The tools array to sanitize
  * @returns A sanitized tools array
  */
-function sanitizeToolsForComparison(tools: any[] | undefined): any[] {
-  if (!Array.isArray(tools)) {
-    return []
-  }
-
-  return tools.map((tool) => {
-    // Remove UI-only field: isExpanded
-    const { isExpanded, ...cleanTool } = tool
-    return cleanTool
-  })
+function sanitizeToolsForComparison(tools: any[]): any[] {
+  return tools.map(({ isExpanded, instanceId, ...tool }) => tool)
 }
 
 /**
@@ -375,18 +368,17 @@ export function hasWorkflowChanged(
       subBlocks: undefined,
     }
 
-    // Get all subBlock IDs from both states
-    const allSubBlockIds = [
-      ...new Set([...Object.keys(currentSubBlocks), ...Object.keys(deployedSubBlocks)]),
-    ].sort()
-
-    // Check if any subBlocks are missing in either state
-    if (Object.keys(currentSubBlocks).length !== Object.keys(deployedSubBlocks).length) {
-      return true
-    }
+    const currentIds = Object.keys(currentSubBlocks)
+    const toolInputIds = currentIds.filter(
+      (id) => id === 'tools' || currentSubBlocks[id]?.type === 'tool-input'
+    )
+    const toolParameterPrefixes = toolInputIds.map(getToolParameterFieldPrefix)
+    const allSubBlockIds = new Set([...currentIds, ...Object.keys(deployedSubBlocks)])
 
     // Normalize and compare each subBlock
     for (const subBlockId of allSubBlockIds) {
+      // Tool parameters are compared in their owning tool array.
+      if (toolParameterPrefixes.some((prefix) => subBlockId.startsWith(prefix))) continue
       // If the subBlock doesn't exist in either state, there's a difference
       if (!currentSubBlocks[subBlockId] || !deployedSubBlocks[subBlockId]) {
         return true
@@ -396,8 +388,11 @@ export function hasWorkflowChanged(
       let currentValue = currentSubBlocks[subBlockId].value ?? null
       let deployedValue = deployedSubBlocks[subBlockId].value ?? null
 
-      // Special handling for 'tools' subBlock - sanitize UI-only fields
-      if (subBlockId === 'tools' && Array.isArray(currentValue) && Array.isArray(deployedValue)) {
+      if (
+        toolInputIds.includes(subBlockId) &&
+        Array.isArray(currentValue) &&
+        Array.isArray(deployedValue)
+      ) {
         currentValue = sanitizeToolsForComparison(currentValue)
         deployedValue = sanitizeToolsForComparison(deployedValue)
       }

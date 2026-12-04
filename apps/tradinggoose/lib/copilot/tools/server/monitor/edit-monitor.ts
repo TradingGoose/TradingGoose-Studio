@@ -31,12 +31,6 @@ type EditMonitorArgs = {
 export const editMonitorServerTool: BaseServerTool<EditMonitorArgs> = {
   name: 'edit_monitor',
   async execute(args, context) {
-    if (args.documentFormat && args.documentFormat !== MONITOR_DOCUMENT_FORMAT) {
-      throw new Error(
-        `Unsupported documentFormat "${args.documentFormat}". Expected ${MONITOR_DOCUMENT_FORMAT}`
-      )
-    }
-
     const row = await getMonitorRowById(args.monitorId)
     if (!row) {
       throw new Error('Monitor not found')

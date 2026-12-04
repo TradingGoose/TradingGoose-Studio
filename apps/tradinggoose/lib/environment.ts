@@ -47,3 +47,13 @@ export const isEmailVerificationEnabled = isTruthy(env.EMAIL_VERIFICATION_ENABLE
 export function needsSignupEmailVerification(user: { emailVerified: boolean }) {
   return isEmailVerificationEnabled && !user.emailVerified
 }
+
+export function isTelemetryDisabled() {
+  if (typeof document === 'undefined') return process.env.NEXT_TELEMETRY_DISABLED === '1'
+  // Only start collecting once the server-rendered page explicitly allows it.
+  return document.documentElement.dataset.telemetryDisabled !== '0'
+}
+
+export function isPostHogDisabled() {
+  return isTelemetryDisabled() || getEnv('NEXT_PUBLIC_POSTHOG_DISABLED') === '1'
+}

@@ -4,16 +4,15 @@ import { useState } from 'react'
 import { Combobox } from '@base-ui/react/combobox'
 import type { BillingTierFeature } from '@tradinggoose/db/schema'
 import { ChevronDown, Plus, X } from 'lucide-react'
-import { iconNames } from 'lucide-react/dynamic'
 import { BillingFeatureIcon } from '@/components/billing-feature-icon'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { billingFeatureIconNames } from '@/lib/billing/feature-icons'
 import type { AdminBillingCopy } from './tier-editor'
 
 export type PricingFeatureRow = BillingTierFeature & { key: number }
 
 const ICON_PAGE_SIZE = 32
-const featureIcons = [...iconNames].sort()
 
 export function PricingFeaturesField({
   copy,
@@ -36,7 +35,7 @@ export function PricingFeaturesField({
       {rows.map((row, index) => (
         <div key={row.key} className='flex items-center gap-2'>
           <Combobox.Root<string>
-            items={featureIcons}
+            items={billingFeatureIconNames}
             value={row.icon || null}
             onValueChange={(icon) => updateRow(row.key, { icon: icon ?? '' })}
             limit={limit}
@@ -68,7 +67,7 @@ export function PricingFeaturesField({
                     onScroll={({ currentTarget: list }) => {
                       if (list.scrollTop + list.clientHeight >= list.scrollHeight - 32) {
                         setLimit((current) =>
-                          Math.min(current + ICON_PAGE_SIZE, featureIcons.length)
+                          Math.min(current + ICON_PAGE_SIZE, billingFeatureIconNames.length)
                         )
                       }
                     }}

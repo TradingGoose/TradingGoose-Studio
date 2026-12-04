@@ -387,11 +387,6 @@ export const editWorkflowVariableServerTool: BaseServerTool<
 > = {
   name: 'edit_workflow_variable',
   async execute(args, context) {
-    if (args.documentFormat && args.documentFormat !== WORKFLOW_VARIABLE_DOCUMENT_FORMAT) {
-      throw new Error(
-        `Unsupported documentFormat "${args.documentFormat}". Expected ${WORKFLOW_VARIABLE_DOCUMENT_FORMAT}`
-      )
-    }
     const workflowId = requireCopilotEntityId(args, { toolName: 'edit_workflow_variable' })
     const { entityName, workspaceId, variables } = await loadWorkflowSnapshotForCopilot(
       workflowId,

@@ -10,7 +10,7 @@
  * This is the SOLE source of truth for workflow editing state.
  */
 
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react'
 import type { Edge } from '@xyflow/react'
 import type * as Y from 'yjs'
 import { escapeRegExp } from '@/lib/utils'
@@ -265,6 +265,19 @@ export function useBlockProtection(blockId: string): boolean {
 
 const EMPTY_FIELD = { value: null as any, yText: null as Y.Text | null }
 
+// Nested editors bind their field to its owning tool's params.
+export const WorkflowFieldBinding = createContext<{
+  blockId: string
+  subBlockId: string
+  value: any
+  setValue: (value: any) => void
+} | null>(null)
+
+function useFieldBinding(blockId: string, subBlockId: string) {
+  const binding = useContext(WorkflowFieldBinding)
+  return binding?.blockId === blockId && binding.subBlockId === subBlockId ? binding : null
+}
+
 function useWorkflowFieldState(blockId: string, subBlockId: string, enabled = true) {
   const session = useOptionalWorkflowSession()
   const doc = enabled ? (session?.doc ?? null) : null
@@ -312,7 +325,9 @@ function useWorkflowFieldState(blockId: string, subBlockId: string, enabled = tr
 
 /** Subscribe to a specific subblock value. */
 export function useSubBlockValue(blockId: string, subBlockId: string): any {
-  return useWorkflowFieldState(blockId, subBlockId).value
+  const binding = useFieldBinding(blockId, subBlockId)
+  const field = useWorkflowFieldState(blockId, subBlockId, !binding)
+  return binding ? binding.value : field.value
 }
 
 export function useWorkflowField(
@@ -329,8 +344,10 @@ export function useWorkflowField(
   const transactWorkflow = session?.transactWorkflow
   const enabled = options.enabled ?? true
   const collaborative = options.collaborative ?? true
-  const doc = enabled ? (session?.doc ?? null) : null
-  const field = useWorkflowFieldState(blockId, subBlockId, enabled)
+  const binding = useFieldBinding(blockId, subBlockId)
+  const useDocument = enabled && !binding
+  const doc = useDocument ? (session?.doc ?? null) : null
+  const field = useWorkflowFieldState(blockId, subBlockId, useDocument)
   const value = field.value === undefined || !doc ? fallback : stringifySubBlockValue(field.value)
 
   const setValue = useCallback(
@@ -358,7 +375,9 @@ export function useWorkflowField(
     }, YJS_ORIGINS.SYSTEM)
   }, [blockId, collaborative, doc, fallback, field, subBlockId, transactWorkflow])
 
-  return { value, yText: field.yText, setValue }
+  return enabled && binding
+    ? { value: stringifySubBlockValue(binding.value), yText: null, setValue: binding.setValue }
+    : { value, yText: field.yText, setValue }
 }
 
 /** Subscribe to all variables from the Yjs doc */
@@ -437,6 +456,7 @@ export function useWorkflowVariables(): Record<string, any> {
 export function useWorkflowMutations() {
   const session = useWorkflowSession()
   const { doc, transactWorkflow } = session
+  const binding = useContext(WorkflowFieldBinding)
 
   /**
    * Shared helper: read blocks, apply an updater to one block, write back.
@@ -818,12 +838,15 @@ export function useWorkflowMutations() {
   )
 
   const setSubBlockValue = useCallback(
-    (blockId: string, subBlockId: string, value: any) =>
-      transactWorkflow(
+    (blockId: string, subBlockId: string, value: any) => {
+      if (binding?.blockId === blockId && binding.subBlockId === subBlockId)
+        return binding.setValue(value)
+      return transactWorkflow(
         (doc) => setWorkflowSubBlockValues(doc, [{ blockId, subBlockId, value }]),
         YJS_ORIGINS.USER
-      ),
-    [transactWorkflow]
+      )
+    },
+    [binding, transactWorkflow]
   )
 
   /** Batch multiple subblock value updates into a single Yjs transaction */

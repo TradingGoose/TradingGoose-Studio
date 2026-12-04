@@ -1,15 +1,8 @@
-import { loadSettings, resolveDefaultThinkingLevel } from '@mastra/code-sdk/onboarding/settings'
 import { getCredentialProviderId } from '@mastra/code-sdk/providers/model-ids'
-import {
-  getAvailableThinkingLevelsForModel,
-  runThinkingLevel,
-  type ThinkingLevelSetting,
-} from '@mastra/code-sdk/thinking'
+import { getAvailableThinkingLevelsForModel } from '@mastra/code-sdk/thinking'
 import { getModelReasoningOptions } from '@mastra/core/llm'
 import type { NativeModelConnection } from './connections'
 import type { Reasoning, ReasoningOption } from './reasoning'
-
-let sessionDefault: ThinkingLevelSetting | undefined
 
 export function getReasoningOptions(model: string): ReasoningOption[] | undefined {
   const options = getModelReasoningOptions(model)
@@ -19,10 +12,7 @@ export function getReasoningOptions(model: string): ReasoningOption[] | undefine
     (level) => level !== 'off'
   )
   if (!values.length) return []
-  sessionDefault ??= resolveDefaultThinkingLevel(loadSettings()).level
-  const resolved = runThinkingLevel(model, sessionDefault, options)
-  const defaultValue = values.find((value) => value === resolved) ?? values[0]
-  return [{ type: 'effort', values, defaultValue }]
+  return [{ type: 'effort', values, defaultValue: values[0] }]
 }
 
 export async function createNativeModel(

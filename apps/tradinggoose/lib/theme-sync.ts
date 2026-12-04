@@ -1,12 +1,10 @@
-/**
- * Theme synchronization utilities for managing theme across next-themes and database
- */
+import type { General } from '@/stores/settings/general/types'
 
 /**
  * Updates the theme in next-themes by dispatching a storage event
  * This works by updating localStorage and notifying next-themes of the change
  */
-export function syncThemeToNextThemes(theme: 'system' | 'light' | 'dark') {
+export function syncThemeToNextThemes(theme: General['theme']) {
   if (typeof window === 'undefined') return
 
   // Update localStorage
@@ -32,12 +30,4 @@ export function syncThemeToNextThemes(theme: 'system' | 'light' | 'dark') {
   root.classList.remove('light', 'dark')
   // Add new theme class
   root.classList.add(actualTheme)
-}
-
-/**
- * Gets the current theme from next-themes localStorage
- */
-export function getThemeFromNextThemes(): 'system' | 'light' | 'dark' {
-  if (typeof window === 'undefined') return 'system'
-  return (localStorage.getItem('system-theme') as 'system' | 'light' | 'dark') || 'system'
 }

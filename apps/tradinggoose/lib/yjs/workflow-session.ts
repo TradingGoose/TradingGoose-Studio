@@ -12,11 +12,20 @@
  */
 
 import type { Edge } from '@xyflow/react'
-import { isEqual } from 'lodash'
+import { isEqual, omit, pickBy } from 'lodash'
+import { v5 as uuidv5 } from 'uuid'
 import * as Y from 'yjs'
 import { resolveStoredDateValue } from '@/lib/time-format'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import {
+  readToolGenerations,
+  readToolRows,
+  setToolRows,
+  TOOL_LIST_ID,
+  type ToolFields,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
 import { getBlock } from '@/blocks/registry'
 import { resolveOutputType } from '@/blocks/utils'
 import type {
@@ -26,6 +35,12 @@ import type {
   WorkflowDirection,
 } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import {
+  getInitialToolParams,
+  getToolParameterParents,
+  getToolParametersConfig,
+  TOOL_SELECTION_DEFAULTS,
+} from '@/tools/params'
 
 // ---------------------------------------------------------------------------
 // Yjs map key constants (avoids stringly-typed keys across the codebase)
@@ -33,7 +48,7 @@ import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/w
 
 export const YJS_KEYS = {
   WORKFLOW: 'workflow',
-  SUB_BLOCK_FIELDS: 'subBlockFields',
+  SUB_BLOCK_FIELDS: WORKFLOW_SUB_BLOCK_FIELDS,
   VARIABLES: 'variables',
   METADATA: 'metadata',
   BLOCKS: 'blocks',
@@ -84,13 +99,180 @@ function isWorkflowTextField(blockType: string, subBlockId: string): boolean | u
     : undefined
 }
 
-export function readWorkflowSubBlockFieldValueFromMap(
-  subBlockFields: Y.Map<Y.Map<any>>,
+function isToolInput(blockType: string, subBlockId: string): boolean {
+  return (
+    getBlock(blockType)?.subBlocks.some(
+      ({ id, type }) => id === subBlockId && type === 'tool-input'
+    ) ?? false
+  )
+}
+
+function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): any[] {
+  const owners = new Map<string, number>()
+  tools.forEach((tool, index) => {
+    const id = tool.instanceId
+    if (typeof id === 'string' && id && !owners.has(id)) owners.set(id, index)
+  })
+  return tools.map((tool, index) => {
+    if (owners.get(tool.instanceId) === index) return tool
+    let instanceId = uuidv5(JSON.stringify([blockId, fieldId, index, tool.toolId]), uuidv5.URL)
+    while (owners.has(instanceId)) instanceId += '-'
+    owners.set(instanceId, index)
+    return { ...tool, instanceId }
+  })
+}
+
+function encodeToolFields(
+  tool: Record<string, any>,
+  order: number,
+  previous?: ToolFields
+): ToolFields {
+  const { isExpanded, usageControl, ...config } = tool
+  const fields: ToolFields = { order: [order], config: [config] }
+  if (Object.hasOwn(tool, 'isExpanded')) fields.isExpanded = [isExpanded]
+  if (Object.hasOwn(tool, 'usageControl')) fields.usageControl = [usageControl]
+  const params = config.params
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return fields
+
+  config.params = {}
+  const previousParams = previous && decodeToolFields(tool.instanceId, previous).params
+  const block = getBlock(tool.type)
+  const parameterConfig =
+    block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
+      ? getToolParametersConfig(tool.toolId, block, { ...params, operation: tool.operation })
+      : null
+  for (const [key, value] of Object.entries(params)) {
+    const field = `param:${key}`
+    const stored = previous?.[field]
+    // Unrelated writes echo hidden selections as ''. Preserve their original binding.
+    const parentsChanged = stored?.[1]?.some(
+      ([id]) => !isEqual(previousParams[id] ?? null, params[id] ?? null)
+    )
+    if (stored && !parentsChanged && isEqual(previousParams[key], value)) {
+      fields[field] = stored
+      continue
+    }
+    const parents = getToolParameterParents(
+      parameterConfig?.userInputParameters.find((param) => param.id === key),
+      params
+    )
+    fields[field] = parents.length && value !== '' ? [value, parents] : [value]
+  }
+  return fields
+}
+
+function decodeToolFields(instanceId: string, fields: ToolFields) {
+  const tool = { instanceId, ...fields.config[0] }
+  if (fields.isExpanded) tool.isExpanded = fields.isExpanded[0]
+  if (fields.usageControl) tool.usageControl = fields.usageControl[0]
+  const params = Object.create(null)
+  function readParam(key: string): any {
+    if (Object.hasOwn(params, key)) return params[key]
+    const entry = fields[`param:${key}`]
+    if (!entry) return undefined
+    const [value, parents] = entry
+    params[key] = ''
+    if (!parents || parents.every(([id, expected]) => isEqual(readParam(id) ?? null, expected))) {
+      params[key] = value
+    }
+    return params[key]
+  }
+  for (const key of Object.keys(fields)) {
+    if (key.startsWith('param:')) readParam(key.slice(6))
+  }
+  if (Object.keys(params).length) tool.params = { ...params }
+  return tool
+}
+
+type WorkflowFormat = 'runtime' | 'storage'
+// Storage lists untouched fields by instance ID. A saved reset can equal the catalog default.
+type StoredToolDefaults = Record<string, string[]>
+type StoredSubBlock = BlockState['subBlocks'][string] & { toolDefaults?: StoredToolDefaults }
+
+function readTools(entries: Y.Map<any>, storedDefaults?: StoredToolDefaults) {
+  const defaults: Record<string, ToolFields> | undefined = storedDefaults && Object.create(null)
+  return Object.entries(readToolRows(entries, defaults))
+    .sort(([idA, a], [idB, b]) => a.order[0] - b.order[0] || idA.localeCompare(idB))
+    .map(([id, fields]) => {
+      const tool = decodeToolFields(id, fields)
+      if (storedDefaults && defaults?.[id])
+        storedDefaults[tool.instanceId] = Object.keys(defaults[id])
+      return tool
+    })
+}
+
+function ensureToolEntries(fields: Y.Map<any>, fieldId: string): Y.Map<any> {
+  const existing = fields.get(fieldId)
+  if (existing instanceof Y.Map) return existing
+  const entries = new Y.Map<any>([[TOOL_LIST_ID, crypto.randomUUID()]])
+  fields.set(fieldId, entries)
+  return entries
+}
+
+export function createBuiltinToolInstanceId(
+  doc: Y.Doc,
   blockId: string,
-  subBlockId: string
-): any {
-  const value = subBlockFields.get(blockId)?.get(subBlockId)
-  return value instanceof Y.Text ? value.toString() : value
+  fieldId: string,
+  type: string
+): string {
+  const entries = ensureToolEntries(ensureWorkflowBlockFieldsMap(doc, blockId), fieldId)
+  const slot = `builtin:${type}`
+  const generation = readToolGenerations(entries).get(slot) ?? 0
+  // Peers share the list ID. A rebuilt list gets a fresh ID even if it has no tombstones.
+  return `${slot}:${entries.get(TOOL_LIST_ID)}:${generation}`
+}
+
+function getToolDefaultFields(fields: ToolFields): ToolFields {
+  const { type, toolId, operation } = fields.config[0]
+  const block = getBlock(type)
+  const config = block?.tools?.access.includes(toolId)
+    ? getToolParametersConfig(toolId, block, { operation })
+    : null
+  const params = getInitialToolParams(config?.userInputParameters ?? [])
+  const defaults: Record<string, unknown> = { ...TOOL_SELECTION_DEFAULTS }
+  for (const [id, value] of Object.entries(params)) defaults[`param:${id}`] = value
+  // A matching value under different parent settings is still a configured selection.
+  return pickBy(
+    fields,
+    ([value, parents], key) =>
+      Object.hasOwn(defaults, key) &&
+      isEqual(value, defaults[key]) &&
+      (!parents || parents.every(([id, expected]) => isEqual(params[id] ?? null, expected)))
+  )
+}
+
+function setTools(
+  fields: Y.Map<any>,
+  fieldId: string,
+  tools: any[],
+  storedDefaults?: StoredToolDefaults
+) {
+  const entries = ensureToolEntries(fields, fieldId)
+  const previous = readToolRows(entries)
+  const defaults: Record<string, ToolFields> = Object.create(null)
+  const rows = Object.fromEntries(
+    tools.map((tool, order) => {
+      const slot = `builtin:${tool.type}`
+      const id = tool.instanceId.startsWith(`${slot}:`) ? slot : tool.instanceId
+      const before = previous[id]
+      const sameInstance = before?.config[0].instanceId === tool.instanceId
+      const encoded = encodeToolFields(tool, order, sameInstance ? before : undefined)
+      if (!sameInstance) {
+        const names = storedDefaults?.[tool.instanceId]
+        if (Array.isArray(names))
+          defaults[id] = pickBy(encoded, (_, field) => names.includes(field))
+        else if (!storedDefaults) defaults[id] = getToolDefaultFields(encoded)
+      }
+      return [id, encoded]
+    })
+  )
+  setToolRows(entries, rows, previous, defaults)
+}
+
+function readFieldValue(field: any, storedDefaults?: StoredToolDefaults) {
+  if (field instanceof Y.Text) return field.toString()
+  if (field instanceof Y.Map) return readTools(field, storedDefaults)
+  return field
 }
 
 export function readWorkflowSubBlockFieldValue(
@@ -98,11 +280,7 @@ export function readWorkflowSubBlockFieldValue(
   blockId: string,
   subBlockId: string
 ): any {
-  return readWorkflowSubBlockFieldValueFromMap(
-    readWorkflowSubBlockFieldsMap(doc),
-    blockId,
-    subBlockId
-  )
+  return readFieldValue(readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId))
 }
 
 export function readWorkflowTextField(
@@ -116,17 +294,24 @@ export function readWorkflowTextField(
 
 export function setWorkflowSubBlockValues(
   doc: Y.Doc,
-  updates: Array<{ blockId: string; subBlockId: string; value: any; collaborative?: boolean }>
+  updates: Array<{
+    blockId: string
+    subBlockId: string
+    value: any
+    collaborative?: boolean
+    toolDefaults?: StoredToolDefaults
+  }>
 ): void {
   const blocks = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)
-  for (const { blockId, subBlockId, value, collaborative } of updates) {
+  for (const { blockId, subBlockId, value, collaborative, toolDefaults } of updates) {
     const block = blocks?.[blockId]
     if (!block) continue
     const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
     const existing = fields.get(subBlockId)
-    const textField =
-      isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text
-    if (typeof value === 'string' && textField) {
+    if (
+      typeof value === 'string' &&
+      (isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text)
+    ) {
       if (existing instanceof Y.Text) {
         if (existing.toString() === value) continue
         existing.delete(0, existing.length)
@@ -134,7 +319,20 @@ export function setWorkflowSubBlockValues(
       } else {
         fields.set(subBlockId, new Y.Text(value))
       }
-    } else if (!fields.has(subBlockId) || existing instanceof Y.Text || !isEqual(existing, value)) {
+    } else if (
+      Array.isArray(value) &&
+      isToolInput(block.type, subBlockId) &&
+      value.every((row) => row && typeof row === 'object' && !Array.isArray(row))
+    ) {
+      doc.transact(() =>
+        setTools(
+          fields,
+          subBlockId,
+          assignToolInstanceIds(value, blockId, subBlockId),
+          toolDefaults
+        )
+      )
+    } else if (!fields.has(subBlockId) || !isEqual(existing, value)) {
       fields.set(subBlockId, value)
     }
   }
@@ -143,18 +341,30 @@ export function setWorkflowSubBlockValues(
 export function materializeWorkflowBlockFields(
   blockId: string,
   block: BlockState | null,
-  subBlockFields: Y.Map<Y.Map<any>>
+  subBlockFields: Y.Map<Y.Map<any>>,
+  format: WorkflowFormat = 'runtime'
 ): BlockState | null {
   const fields = subBlockFields.get(blockId)
   if (!block || !fields) return block
   let nextBlock = block
+  let valuesChanged = false
   for (const [subBlockId, field] of fields) {
-    const value = field instanceof Y.Text ? field.toString() : field
-    if (isEqual(block.subBlocks?.[subBlockId]?.value, value)) continue
+    const defaults: StoredToolDefaults | undefined =
+      format === 'storage' && field instanceof Y.Map ? Object.create(null) : undefined
+    const value = readFieldValue(field, defaults)
+    const hasDefaults = defaults && Object.keys(defaults).length > 0
+    const changed = !isEqual(block.subBlocks?.[subBlockId]?.value, value)
+    if (!changed && !hasDefaults) continue
+    valuesChanged ||= changed
     if (nextBlock === block) nextBlock = { ...block, subBlocks: { ...block.subBlocks } }
-    nextBlock.subBlocks[subBlockId] = { ...block.subBlocks?.[subBlockId], id: subBlockId, value }
+    nextBlock.subBlocks[subBlockId] = {
+      ...block.subBlocks?.[subBlockId],
+      id: subBlockId,
+      value,
+      ...(hasDefaults && { toolDefaults: defaults }),
+    }
   }
-  if (nextBlock !== block) {
+  if (valuesChanged) {
     nextBlock.outputs = resolveOutputType(
       readBlockOutputs(block.type, nextBlock.subBlocks, block.triggerMode === true)
     )
@@ -164,11 +374,12 @@ export function materializeWorkflowBlockFields(
 
 export function materializeWorkflowFields(
   blocks: Record<string, BlockState>,
-  subBlockFields: Y.Map<Y.Map<any>>
+  subBlockFields: Y.Map<Y.Map<any>>,
+  format: WorkflowFormat = 'runtime'
 ): Record<string, BlockState> {
   let nextBlocks = blocks
   for (const [blockId, block] of Object.entries(blocks)) {
-    const materialized = materializeWorkflowBlockFields(blockId, block, subBlockFields)!
+    const materialized = materializeWorkflowBlockFields(blockId, block, subBlockFields, format)!
     if (materialized === block) continue
     if (nextBlocks === blocks) nextBlocks = { ...blocks }
     nextBlocks[blockId] = materialized
@@ -189,12 +400,7 @@ export interface WorkflowSnapshot {
   lastSaved?: string | number
 }
 
-/**
- * Applies safe defaults to a partial snapshot.  Used by both
- * `createWorkflowSnapshot` and `readWorkflowSnapshot` so the defaulting
- * logic is defined in exactly one place.
- */
-function applySnapshotDefaults(partial: Partial<WorkflowSnapshot>): WorkflowSnapshot {
+export function createWorkflowSnapshot(partial: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
   return {
     ...(partial.direction !== undefined ? { direction: partial.direction } : {}),
     blocks: partial.blocks ?? {},
@@ -203,14 +409,6 @@ function applySnapshotDefaults(partial: Partial<WorkflowSnapshot>): WorkflowSnap
     parallels: partial.parallels ?? {},
     lastSaved: partial.lastSaved,
   }
-}
-
-/**
- * Creates a WorkflowSnapshot with safe defaults for all fields.
- * Use this instead of manually spreading `?? {}` / `?? []` at every call site.
- */
-export function createWorkflowSnapshot(partial: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
-  return applySnapshotDefaults(partial)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,15 +423,18 @@ export function createWorkflowSnapshot(partial: Partial<WorkflowSnapshot> = {}):
  * **Callers must treat the result as read-only.** If you need to mutate
  * any field, use `readWorkflowSnapshotCloned` instead.
  */
-export function readWorkflowSnapshot(doc: Y.Doc): WorkflowSnapshot {
+export function readWorkflowSnapshot(
+  doc: Y.Doc,
+  format: WorkflowFormat = 'runtime'
+): WorkflowSnapshot {
   const wMap = readWorkflowMap(doc)
   const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
-  const blocks = materializeWorkflowFields(wMap.get(YJS_KEYS.BLOCKS) ?? {}, subBlockFields)
+  const blocks = materializeWorkflowFields(wMap.get(YJS_KEYS.BLOCKS) ?? {}, subBlockFields, format)
 
-  return applySnapshotDefaults({
+  return createWorkflowSnapshot({
     direction: wMap.get(YJS_KEYS.DIRECTION),
     blocks,
-    edges: wMap.get(YJS_KEYS.EDGES) ?? [],
+    edges: wMap.get(YJS_KEYS.EDGES),
     loops: generateLoopBlocks(blocks),
     parallels: generateParallelBlocks(blocks),
     lastSaved: wMap.get(YJS_KEYS.LAST_SAVED),
@@ -255,12 +456,34 @@ export function readWorkflowSnapshotCloned(doc: Y.Doc): WorkflowSnapshot {
  *
  * @param origin - Yjs transaction origin tag (defaults to `'system'`)
  */
-export function setWorkflowState(doc: Y.Doc, state: WorkflowSnapshot, origin?: string): void {
+export function setWorkflowState(
+  doc: Y.Doc,
+  state: WorkflowSnapshot,
+  origin?: string,
+  format: WorkflowFormat = 'runtime'
+): void {
   doc.transact(() => {
     const wMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
     if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
-    wMap.set(YJS_KEYS.BLOCKS, state.blocks)
+    let blocks = state.blocks
+    const updates = Object.entries(state.blocks).flatMap(([blockId, block]) =>
+      Object.entries<StoredSubBlock>(block.subBlocks).map(([subBlockId, subBlock]) => {
+        if (Object.hasOwn(subBlock, 'toolDefaults')) {
+          if (blocks === state.blocks) blocks = { ...blocks }
+          if (blocks[blockId] === block)
+            blocks[blockId] = { ...block, subBlocks: { ...block.subBlocks } }
+          blocks[blockId].subBlocks[subBlockId] = omit(subBlock, 'toolDefaults')
+        }
+        return {
+          blockId,
+          subBlockId,
+          value: subBlock.value,
+          toolDefaults: format === 'storage' ? (subBlock.toolDefaults ?? {}) : undefined,
+        }
+      })
+    )
+    wMap.set(YJS_KEYS.BLOCKS, blocks)
     wMap.set(YJS_KEYS.EDGES, state.edges)
     if (state.lastSaved !== undefined) wMap.set(YJS_KEYS.LAST_SAVED, state.lastSaved)
 
@@ -273,16 +496,7 @@ export function setWorkflowState(doc: Y.Doc, state: WorkflowSnapshot, origin?: s
         if (!block.subBlocks[subBlockId]) fields.delete(subBlockId)
       }
     }
-    setWorkflowSubBlockValues(
-      doc,
-      Object.entries(state.blocks).flatMap(([blockId, block]) =>
-        Object.entries(block.subBlocks).map(([subBlockId, subBlock]) => ({
-          blockId,
-          subBlockId,
-          value: subBlock.value,
-        }))
-      )
-    )
+    setWorkflowSubBlockValues(doc, updates)
   }, origin ?? YJS_ORIGINS.SYSTEM)
 }
 
@@ -307,12 +521,7 @@ export function replaceWorkflowDocumentState(
  * document, keyed by variable id.
  */
 export function getVariablesSnapshot(doc: Y.Doc): Record<string, any> {
-  const vMap = getVariablesMap(doc)
-  const result: Record<string, any> = {}
-  vMap.forEach((value, key) => {
-    result[key] = value
-  })
-  return result
+  return Object.fromEntries(getVariablesMap(doc))
 }
 
 /**
@@ -336,22 +545,10 @@ export function setVariables(doc: Y.Doc, variables: Record<string, any>, origin?
 // ---------------------------------------------------------------------------
 
 /**
- * Reads the full persisted workflow state (blocks, edges, loops, parallels,
- * variables) from a Y.Doc in one call.  This is the canonical extraction used
- * by the server-side Yjs loader.
+ * Materializes the workflow and its variables for persistence.
  */
-export interface PersistedDocState {
-  direction?: WorkflowDirection
-  blocks: Record<string, BlockState>
-  edges: Edge[]
-  loops: Record<string, Loop>
-  parallels: Record<string, Parallel>
-  variables: Record<string, any>
-  lastSaved: number
-}
-
-export function extractPersistedStateFromDoc(doc: Y.Doc): PersistedDocState {
-  const snapshot = readWorkflowSnapshot(doc)
+export function extractPersistedStateFromDoc(doc: Y.Doc, format: WorkflowFormat = 'runtime') {
+  const snapshot = readWorkflowSnapshot(doc, format)
   const variables = getVariablesSnapshot(doc)
   const lastSaved = resolveStoredDateValue(snapshot.lastSaved)?.getTime() ?? Date.now()
 

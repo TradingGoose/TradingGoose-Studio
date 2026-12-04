@@ -34,6 +34,44 @@ const baseState = {
 }
 
 describe('hasWorkflowChanged', () => {
+  it.each([
+    ['agent', 'tools'],
+    ['human_in_the_loop', 'notification'],
+  ])('compares executable %s tools independently of their editor fields', (type, fieldId) => {
+    const stateWithTool = (tool: Record<string, unknown>, fields = {}) => ({
+      ...baseState,
+      blocks: {
+        block: {
+          type,
+          subBlocks: { [fieldId]: { type: 'tool-input', value: [tool] }, ...fields },
+        } as any,
+      },
+    })
+    const tool = { toolId: 'serper_search', isExpanded: false, params: { query: 'before' } }
+    const deployed = stateWithTool(tool)
+    const initialized = { ...tool, instanceId: 'editor-row' }
+    const parameterField = `${fieldId}-tool-editor-row-query`
+    const editorFields = { [parameterField]: { value: 'before' } }
+    const inspected = stateWithTool(initialized, editorFields)
+    expect(hasWorkflowChanged(inspected, deployed)).toBe(false)
+    expect(hasWorkflowChanged(deployed, inspected)).toBe(false)
+    expect(
+      hasWorkflowChanged(
+        stateWithTool(initialized, { [parameterField]: { value: 'stale' } }),
+        inspected
+      )
+    ).toBe(false)
+    expect(
+      hasWorkflowChanged(stateWithTool(tool, { 'other-tool-row-query': { value: '' } }), deployed)
+    ).toBe(true)
+    expect(
+      hasWorkflowChanged(
+        stateWithTool({ ...initialized, params: { query: 'after' } }, editorFields),
+        inspected
+      )
+    ).toBe(true)
+  })
+
   it('detects variable-only workflow changes', () => {
     const deployedState = {
       ...baseState,

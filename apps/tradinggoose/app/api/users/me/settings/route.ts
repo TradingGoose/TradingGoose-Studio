@@ -58,19 +58,28 @@ async function getRuntimeLocale() {
   return locale && isLocaleCode(locale) ? locale : defaultLocale
 }
 
-export async function GET() {
+function checkSettingsAccount(request: Request, userId?: string) {
+  const expected = new URL(request.url).searchParams.get('userId')
+  if ((expected !== null || request.method === 'PATCH') && expected !== userId) {
+    return NextResponse.json({ error: 'Settings account changed' }, { status: 409 })
+  }
+}
+
+export async function GET(request: Request) {
   const requestId = generateRequestId()
 
   try {
     const session = await getSession()
 
-    if (!session?.user?.id) {
+    const userId = session?.user?.id
+    const conflict = checkSettingsAccount(request, userId)
+    if (conflict) return conflict
+    if (!userId) {
       const preferredLocale = await getRuntimeLocale()
       logger.info(`[${requestId}] Returning runtime settings for unauthenticated user`)
       return NextResponse.json({ data: { ...defaultSettings, preferredLocale } }, { status: 200 })
     }
 
-    const userId = session.user.id
     const result = await db.select().from(settings).where(eq(settings.userId, userId)).limit(1)
 
     if (!result.length) {
@@ -114,6 +123,8 @@ export async function PATCH(request: Request) {
     }
 
     const userId = session.user.id
+    const conflict = checkSettingsAccount(request, userId)
+    if (conflict) return conflict
     const body = await request.json()
 
     try {

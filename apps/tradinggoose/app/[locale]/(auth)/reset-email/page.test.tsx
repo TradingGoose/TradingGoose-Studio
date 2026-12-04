@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getOrganizationAccessState } from '@/lib/organization/access'
 import { getUserRole } from '@/lib/organization/helpers'
-import { PostHogProvider } from '@/lib/posthog/provider'
+import { PostHogAnalytics } from '@/lib/posthog'
 import { organizationKeys } from '@/hooks/queries/organization'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import ResetEmailPage from './page'
@@ -21,11 +21,8 @@ const auth = vi.hoisted(() => ({
   router: { replace: vi.fn(), push: vi.fn() },
   user: { id: 'owner', email: 'old@example.com' } as { id: string; email: string } | null,
 }))
-const initAnalytics = vi.hoisted(() => vi.fn())
-vi.mock('posthog-js', () => ({ default: { init: initAnalytics } }))
-vi.mock('posthog-js/react', () => ({
-  PostHogProvider: ({ children }: { children: React.ReactNode }) => children,
-}))
+const analytics = vi.hoisted(() => ({ init: vi.fn(), identify: vi.fn() }))
+vi.mock('posthog-js', () => ({ default: analytics }))
 vi.mock('next/navigation', () => ({ usePathname: () => location.pathname }))
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: auth.user }, isPending: false, refetch: auth.refetch }),
@@ -106,20 +103,26 @@ afterEach(() => {
   act(() => root.unmount())
   container.remove()
   queryClient.clear()
+  delete document.documentElement.dataset.telemetryDisabled
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
 })
 
 describe('localized account email change', () => {
-  it('defers analytics if the page is still hydrating with a private link fragment', async () => {
-    vi.stubEnv('NEXT_PUBLIC_POSTHOG_KEY', 'local-fixture')
-    vi.stubEnv('NEXT_PUBLIC_POSTHOG_DISABLED', '0')
-    await act(async () => root.render(<PostHogProvider>{null}</PostHogProvider>))
-    expect(initAnalytics).not.toHaveBeenCalled()
-    window.history.replaceState(null, '', '/es/login?callbackUrl=%2Freset-email')
-    await act(async () => root.render(<PostHogProvider>{null}</PostHogProvider>))
-    expect(initAnalytics).toHaveBeenCalledOnce()
-  })
+  it.each(['0', '1'])(
+    'defers analytics on private links and honors the global opt-out (%s)',
+    async (flag) => {
+      document.documentElement.dataset.telemetryDisabled = flag
+      vi.stubEnv('NEXT_PUBLIC_POSTHOG_KEY', 'local-fixture')
+      vi.stubEnv('NEXT_PUBLIC_POSTHOG_DISABLED', '0')
+      await act(async () => root.render(<PostHogAnalytics />))
+      expect(analytics.init).not.toHaveBeenCalled()
+      window.history.replaceState(null, '', '/es/login?callbackUrl=%2Freset-email')
+      await act(async () => root.render(<PostHogAnalytics />))
+      expect(analytics.init).toHaveBeenCalledTimes(flag === '0' ? 1 : 0)
+      expect(analytics.identify).toHaveBeenCalledTimes(flag === '0' ? 1 : 0)
+    }
+  )
 
   it.each(['', '#otp=654321', '#accountId=owner&otp=no-code'])(
     'rejects an incomplete link (%s)',

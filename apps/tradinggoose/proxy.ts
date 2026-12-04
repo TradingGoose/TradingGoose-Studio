@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from 'next/server'
 import createMiddleware from 'next-intl/middleware'
 import { appendHomepageDiscoveryLinks } from '@/lib/discovery/link-headers'
+import { isPostHogDisabled } from '@/lib/environment'
 import {
   appendVaryHeader,
   isMarkdownRenderablePath,
@@ -69,8 +70,6 @@ function isCanonicalRouteHandlerPath(pathname: string) {
   return (
     pathname === '/api' ||
     pathname.startsWith('/api/') ||
-    pathname === '/ingest' ||
-    pathname.startsWith('/ingest/') ||
     pathname.startsWith('/.well-known/') ||
     pathname.startsWith('/blog-images/') ||
     pathname.startsWith('/monaco-editor/') ||
@@ -290,6 +289,36 @@ function handleSecurityFiltering(request: NextRequest): NextResponse | null {
 
 export async function proxy(request: NextRequest) {
   const url = request.nextUrl
+  if (url.pathname === '/ingest' || url.pathname.startsWith('/ingest/')) {
+    if (isPostHogDisabled()) {
+      return new NextResponse(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
+    }
+
+    const pathname = url.pathname.slice('/ingest'.length)
+    const upstream = new URL(
+      pathname === '/static' || pathname.startsWith('/static/')
+        ? 'https://us-assets.i.posthog.com'
+        : 'https://us.i.posthog.com'
+    )
+    upstream.pathname = pathname
+    upstream.search = url.search
+    // Only forward ingestion headers, keeping app credentials out of PostHog.
+    const headers = new Headers({ host: upstream.host })
+    for (const name of [
+      'accept',
+      'accept-encoding',
+      'content-type',
+      'content-encoding',
+      'origin',
+      'user-agent',
+      'x-forwarded-for',
+    ]) {
+      const value = request.headers.get(name)
+      if (value) headers.set(name, value)
+    }
+    return NextResponse.rewrite(upstream, { request: { headers } })
+  }
+
   const initialRoute = resolveLocaleRoute(url.pathname)
   const route = resolveCanonicalLocaleRoute(request, initialRoute)
   const { locale, pathname: normalizedPathname } = route
@@ -345,6 +374,7 @@ export async function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     '/api/:path*',
+    '/ingest/:path*',
     '/((?!api|_next|_vercel|ingest|blog-images|monaco-editor|favicon|logo|static|footer|social|enterprise|twitter|.*\\..*).*)',
   ],
 }

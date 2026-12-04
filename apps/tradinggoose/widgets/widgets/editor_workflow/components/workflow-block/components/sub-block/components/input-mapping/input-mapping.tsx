@@ -253,7 +253,7 @@ function InputMappingField({
 
     if (input) {
       const dropPosition = input.selectionStart ?? value.length
-      const newValue = `${value.slice(0, dropPosition)}<${value.slice(dropPosition)}`
+      const newValue = `${value.slice(0, dropPosition)}<>${value.slice(dropPosition)}`
       onChange(newValue)
       setCursorPosition(dropPosition + 1)
       setShowTags(true)

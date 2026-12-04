@@ -10,9 +10,9 @@ const fixture = vi.hoisted(() => ({
   query: vi.fn(async () => ({ rows: [] as unknown[] })),
   release: vi.fn(),
   connect: vi.fn(),
-  poolOptions: [] as unknown[],
+  poolCreated: vi.fn(),
   createAgent: vi.fn(),
-  pubsubOptions: [] as unknown[],
+  pubsubCreated: vi.fn(),
 }))
 vi.mock('pg', async (importOriginal) => {
   const { EventEmitter } = await import('node:events')
@@ -20,7 +20,7 @@ vi.mock('pg', async (importOriginal) => {
   class Pool extends EventEmitter {
     constructor(options: unknown) {
       super()
-      fixture.poolOptions.push(options)
+      fixture.poolCreated(options)
     }
     end = fixture.end
     connect = fixture.connect
@@ -35,7 +35,7 @@ vi.mock('@mastra/redis-streams', async () => {
     RedisStreamsPubSub: class extends EventEmitterPubSub {
       constructor(options: unknown) {
         super()
-        fixture.pubsubOptions.push(options)
+        fixture.pubsubCreated(options)
       }
     },
   }
@@ -51,8 +51,6 @@ beforeEach(async () => {
   processRuntime.__studioMastraRuntime = undefined
   vi.resetModules()
   vi.clearAllMocks()
-  fixture.poolOptions.length = 0
-  fixture.pubsubOptions.length = 0
   fixture.memoryInit.mockResolvedValue(undefined)
   fixture.workflowInit.mockResolvedValue(undefined)
   fixture.end.mockResolvedValue(undefined)
@@ -60,7 +58,7 @@ beforeEach(async () => {
   postgres = await import('@mastra/pg')
   vi.spyOn(postgres.MemoryPG.prototype, 'init').mockImplementation(fixture.memoryInit)
   vi.spyOn(postgres.WorkflowsPG.prototype, 'init').mockImplementation(fixture.workflowInit)
-  vi.stubEnv('DATABASE_URL', 'postgresql://studio@studio-test.invalid/studio_test')
+  vi.stubEnv('DATABASE_URL', 'postgresql:///studio_test?user=studio')
   vi.stubEnv('REDIS_URL', '')
   const { Agent } = await import('@mastra/core/agent')
   fixture.createAgent.mockImplementation(
@@ -93,13 +91,6 @@ it('initializes only native memory and workflow domains on one shared pool', asy
   expect(fixture.createAgent).toHaveBeenCalledWith(await runtime.getAgentMemory())
   expect((await runtime.getAgentMemory()).getConfig().options).toMatchObject({ lastMessages: 10 })
   expect((await runtime.getAgentMemory()).getConfig().options?.messageHistory).toBeUndefined()
-  expect(fixture.poolOptions).toEqual([
-    expect.objectContaining({
-      host: 'studio-test.invalid',
-      database: 'studio_test',
-      user: 'studio',
-    }),
-  ])
   expect(storage).toBeInstanceOf(postgres.PostgresStore)
   expect(
     Object.entries(storage.stores!)
@@ -113,10 +104,12 @@ it('initializes only native memory and workflow domains on one shared pool', asy
   expect(fixture.release).toHaveBeenCalledOnce()
   expect(await runtime.getNativeMemoryStore()).toBe(storage.stores.memory)
   expect(await runtime.getNativeWorkflowsStore()).toBe(storage.stores.workflows)
-  expect(fixture.poolOptions).toHaveLength(1)
+  expect(fixture.poolCreated).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ database: 'studio_test', user: 'studio' })
+  )
   expect(fixture.end).not.toHaveBeenCalled()
   expect(first.recoveryConfig).toMatchObject({ workflows: 'off', durableAgents: 'off' })
-  expect(fixture.pubsubOptions).toEqual([])
+  expect(fixture.pubsubCreated).not.toHaveBeenCalled()
 })
 it('saves a thread title without reading or rewriting the admitted Copilot job', async () => {
   const memory = await runtime.getNativeMemoryStore()
@@ -159,14 +152,15 @@ it.each(['memoryInit', 'workflowInit'] as const)(
   }
 )
 it('shares configured Redis transport and the active runtime across module reloads', async () => {
-  vi.stubEnv('REDIS_URL', 'redis://studio-test.invalid:6379')
+  const url = 'redis://localhost:6379'
+  vi.stubEnv('REDIS_URL', url)
   const mastra = await runtime.getMastra()
   vi.resetModules()
   const reloaded = await import('./runtime')
   expect(await reloaded.getMastra()).toBe(mastra)
-  expect(fixture.pubsubOptions).toEqual([{ url: 'redis://studio-test.invalid:6379' }])
+  expect(fixture.pubsubCreated).toHaveBeenCalledExactlyOnceWith({ url })
   expect(mastra.pubsub).toBeDefined()
-  expect(fixture.poolOptions).toHaveLength(1)
+  expect(fixture.poolCreated).toHaveBeenCalledOnce()
   expect(fixture.createAgent).not.toHaveBeenCalled()
 })
 it.each(['08006', '40P01'])(
@@ -182,7 +176,7 @@ it.each(['08006', '40P01'])(
     expect(fixture.release).toHaveBeenCalledOnce()
     expect(fixture.end).toHaveBeenCalledOnce()
     await expect(runtime.getMastra()).resolves.toBeDefined()
-    expect(fixture.poolOptions).toHaveLength(2)
+    expect(fixture.poolCreated).toHaveBeenCalledTimes(2)
   }
 )
 it('handles idle and transactional client errors through the native pool guards', async () => {
@@ -206,7 +200,7 @@ it('handles idle and transactional client errors through the native pool guards'
   storage.pool.emit('release', undefined, client)
   expect(() => storage.pool.emit('error', error)).not.toThrow()
   expect(await runtime.getMastra()).toBe(mastra)
-  expect(fixture.poolOptions).toHaveLength(1)
+  expect(fixture.poolCreated).toHaveBeenCalledOnce()
   expect(fixture.end).not.toHaveBeenCalled()
 })
 it.each([{ generation: 2, ownerId: 'owner' }, { generation: 1, ownerId: 'successor' }, null])(
@@ -272,7 +266,7 @@ it.each([false, true])(
         ['thread:thread']
       )
     }
-    expect(fixture.poolOptions).toHaveLength(1)
+    expect(fixture.poolCreated).toHaveBeenCalledOnce()
     expect(fixture.memoryInit).toHaveBeenCalledOnce()
   }
 )
@@ -285,10 +279,10 @@ it('keeps shared storage available when Copilot registration fails', async () =>
   expect(fixture.end).not.toHaveBeenCalled()
   expect(await runtime.getMastra()).toBe(mastra)
   expect(await runtime.getCopilotAgent()).toBe(mastra.getAgent('copilot'))
-  expect(fixture.poolOptions).toHaveLength(1)
+  expect(fixture.poolCreated).toHaveBeenCalledOnce()
 })
 it('requires the Studio database before constructing storage', async () => {
   vi.stubEnv('DATABASE_URL', '')
   await expect(runtime.getMastra()).rejects.toThrow('DATABASE_URL is required')
-  expect(fixture.poolOptions).toHaveLength(0)
+  expect(fixture.poolCreated).not.toHaveBeenCalled()
 })

@@ -26,6 +26,7 @@ import {
 } from '@/components/ui'
 import type {
   AdminSystemService,
+  AdminSystemServiceCredential,
   AdminSystemServicesSnapshot,
 } from '@/lib/admin/system-services/types'
 import { AdminInlineSecretField } from '@/app/admin/admin-inline-secret-field'
@@ -75,7 +76,6 @@ export function AdminServices() {
   const writeLockRef = useRef(false)
   const saveServiceMutation = useMutation({
     mutationFn: ({ controlId: _controlId, ...input }: SaveServiceAction) => saveAdminService(input),
-    onSuccess: () => useModelRegistry.getState().load(),
   })
   const [searchTerm, setSearchTerm] = useState('')
   const [draft, setDraft] = useState<AdminSystemServicesSnapshot | null>(null)
@@ -304,7 +304,7 @@ export function AdminServices() {
                                         onSave={(value) =>
                                           persistCredentialPatch(
                                             service.id,
-                                            credential.key,
+                                            credential,
                                             {
                                               value,
                                               hasValue: true,
@@ -315,7 +315,7 @@ export function AdminServices() {
                                         onClear={() =>
                                           persistCredentialPatch(
                                             service.id,
-                                            credential.key,
+                                            credential,
                                             {
                                               value: '',
                                               hasValue: false,
@@ -603,21 +603,22 @@ export function AdminServices() {
     }
   }
 
-  function persistCredentialPatch(
+  async function persistCredentialPatch(
     serviceId: string,
-    key: string,
+    credential: AdminSystemServiceCredential,
     patch: { value: string; hasValue: boolean },
     controlId: string
   ) {
-    const nextSnapshot = updateCredentialDraft(draft, serviceId, key, {
-      value: patch.value,
-      hasValue: patch.hasValue,
-    })
+    const nextSnapshot = updateCredentialDraft(draft, serviceId, credential.key, patch)
     if (!nextSnapshot) {
-      return Promise.resolve(false)
+      return false
     }
 
-    return persistServiceSnapshot(serviceId, nextSnapshot, controlId)
+    const saved = await persistServiceSnapshot(serviceId, nextSnapshot, controlId)
+    if (saved && credential.hasValue !== patch.hasValue) {
+      await useModelRegistry.getState().load(serviceId)
+    }
+    return saved
   }
 
   function persistSettingPatch(

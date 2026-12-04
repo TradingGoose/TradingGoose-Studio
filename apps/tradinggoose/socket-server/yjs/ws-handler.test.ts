@@ -8,9 +8,11 @@ import type { Duplex } from 'stream'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RawData, WebSocketServer } from 'ws'
 import * as Y from 'yjs'
+import { serializeYjsTransportEnvelope } from '@/lib/copilot/review-sessions/identity'
 import {
   YJS_CLOSE_CODE_AUTHORIZATION_REVOKED,
   YJS_CLOSE_CODE_RETRY_REQUIRED,
+  type YjsDocumentKind,
 } from '@/lib/copilot/review-sessions/types'
 import type { DocumentAdmission } from './upstream-utils'
 import { handleYjsUpgrade } from './ws-handler'
@@ -94,7 +96,7 @@ function authentication(target: TestTarget) {
       sessionId: target.sessionId,
       workspaceId: target.workspaceId ?? 'workspace-1',
       ownerUserId: target.ownerUserId ?? null,
-      entityKind: target.entityKind,
+      entityKind: target.entityKind as YjsDocumentKind,
       entityId: entityId(target),
     },
   }
@@ -102,19 +104,10 @@ function authentication(target: TestTarget) {
 
 function requestFor(target: TestTarget, accessMode: 'read' | 'write' = 'write') {
   const params = new URLSearchParams({
+    ...serializeYjsTransportEnvelope(authentication(target).envelope),
     token: 'test-token',
     accessMode,
-    targetKind: target.targetKind ?? 'entity',
-    sessionId: target.sessionId,
-    entityKind: target.entityKind,
   })
-  for (const [key, value] of Object.entries({
-    entityId: entityId(target),
-    workspaceId: target.workspaceId,
-    ownerUserId: target.ownerUserId,
-  })) {
-    if (value) params.set(key, value)
-  }
   return {
     url: `/yjs/${encodeURIComponent(target.sessionId)}?${params}`,
     headers: { host: 'localhost:3000' },

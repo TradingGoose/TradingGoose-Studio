@@ -83,6 +83,7 @@ function safeCreateEnv() {
     TWILIO_PHONE_NUMBER: z.string().min(1).optional(),           // Twilio phone number for sending SMS
 
     // Monitoring & Analytics
+    NEXT_TELEMETRY_DISABLED: z.string().optional(),           // Set to "1" to disable Studio telemetry
     TELEMETRY_ENDPOINT: z.string().url().optional(),            // Custom telemetry/analytics endpoint
     LOG_LEVEL: z.enum(['DEBUG', 'INFO', 'WARN', 'ERROR']).optional(), // Minimum log level to display (defaults to ERROR in production, DEBUG in development)
 
@@ -159,7 +160,6 @@ function safeCreateEnv() {
   // Variables available on both server and client
   shared: {
     NODE_ENV: z.enum(['development', 'test', 'production']).optional(), // Runtime environment
-    NEXT_TELEMETRY_DISABLED: z.string().optional(),                // Disable Next.js telemetry collection
   },
 
   experimental__runtimeEnv: {
@@ -169,7 +169,6 @@ function safeCreateEnv() {
     NEXT_PUBLIC_POSTHOG_DISABLED: process.env.NEXT_PUBLIC_POSTHOG_DISABLED,
     NEXT_PUBLIC_POSTHOG_KEY: process.env.NEXT_PUBLIC_POSTHOG_KEY,
     NODE_ENV: process.env.NODE_ENV,
-    NEXT_TELEMETRY_DISABLED: process.env.NEXT_TELEMETRY_DISABLED,
   },
 })
   } catch {

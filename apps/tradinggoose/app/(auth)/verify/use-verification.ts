@@ -7,6 +7,7 @@ import { useLocale } from 'next-intl'
 import { normalizeAuthErrorCode } from '@/lib/auth/auth-error-copy'
 import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
+import { updateGeneralSetting } from '@/hooks/queries/general-settings'
 import { useRouter } from '@/i18n/navigation'
 import { type LocaleCode, normalizeCallbackUrl } from '@/i18n/utils'
 
@@ -115,23 +116,6 @@ export function useVerification({
 
   const isOtpComplete = otp.length === 6
 
-  async function persistPreferredLocale() {
-    try {
-      const response = await fetch('/api/users/me/settings', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preferredLocale: locale }),
-      })
-
-      if (!response.ok) {
-        throw new Error('Failed to persist preferred locale after verification')
-      }
-    } catch (error) {
-      logger.warn('Failed to persist preferred locale after verification', { error, locale })
-    }
-  }
-
   async function finishVerification() {
     const session = await client.getSession()
     if (
@@ -143,7 +127,11 @@ export function useVerification({
     }
     setIsVerified(true)
     await refetchSession()
-    await persistPreferredLocale()
+    try {
+      await updateGeneralSetting(session.data.user.id, 'preferredLocale', locale)
+    } catch (error) {
+      logger.warn('Failed to persist preferred locale after verification', { error, locale })
+    }
     sessionStorage.removeItem('verificationEmail')
     router.push(destination)
   }

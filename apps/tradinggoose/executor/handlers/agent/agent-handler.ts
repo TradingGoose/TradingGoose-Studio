@@ -133,17 +133,16 @@ export class AgentBlockHandler implements BlockHandler {
         reasoning: reasoningFromChoice(inputs.reasoningEffort, reasoningOptions),
       }
     )
-    const agent = new Agent<string, typeof tools, NormalizedBlockOutput | undefined>({
+    const agent = new Agent({
       id: block.id,
       name: block.metadata?.name || 'Workflow Agent',
       instructions: selectedSystemMessages,
       model: work.model,
-      defaultOptions: schema ? { structuredOutput: { schema } } : undefined,
       tools,
       memory: await getAgentMemory(),
       mastra: work.mastra,
     })
-    const options: AgentExecutionOptions = {
+    const options = {
       ...work.options,
       maxSteps,
       memory: {
@@ -167,18 +166,23 @@ export class AgentBlockHandler implements BlockHandler {
         if (step.stepNumber === maxSteps - 1) return { tools: {}, toolChoice: 'none' }
         return policy.prepareStep(step)
       },
-    }
+    } satisfies AgentExecutionOptions
     const cancellation = watchExecutionCancellation(context.shouldCancelExecution, abortController)
     const generate = async () => {
       try {
-        const result = await agent.generate(modelMessages, options)
+        const result = schema
+          ? await agent.generate<NormalizedBlockOutput>(modelMessages, {
+              ...options,
+              structuredOutput: { schema },
+            })
+          : await agent.generate(modelMessages, options)
         const accounting = await work.complete(result)
         await cancellation.check()
         policy.assertComplete(result.steps)
         const answer = schema ? result.object : getNativeFinalText(result)
         const business = schema ? answer : { content: answer }
         if (!business || typeof business !== 'object' || Array.isArray(business))
-          throw new Error('Agent response format requires a JSON object')
+          throw new Error('The model did not return a JSON object')
         const facts = { model, ...accounting }
         const output = withInferenceFacts(
           { ...facts, ...business },

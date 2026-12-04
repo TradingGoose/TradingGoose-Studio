@@ -106,7 +106,7 @@ export default async function Layout({ children, params }: LayoutProps) {
           >
             {children}
           </DocsLayout>
-          <Analytics />
+          {process.env.NEXT_TELEMETRY_DISABLED !== '1' && <Analytics />}
         </DocsProvider>
       </body>
     </html>

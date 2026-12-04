@@ -181,10 +181,9 @@ describe('useVerification', () => {
       otp: '123456',
     })
     expect(mockFetch).toHaveBeenCalledWith(
-      '/api/users/me/settings',
+      '/api/users/me/settings?userId=user-1',
       expect.objectContaining({
         method: 'PATCH',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preferredLocale: 'zh' }),
       })
@@ -264,10 +263,9 @@ describe('useVerification', () => {
 
     expect(mockRefetchSession).toHaveBeenCalled()
     expect(mockFetch).toHaveBeenCalledWith(
-      '/api/users/me/settings',
+      '/api/users/me/settings?userId=user-1',
       expect.objectContaining({
         method: 'PATCH',
-        credentials: 'include',
         body: JSON.stringify({ preferredLocale: 'es' }),
       })
     )
