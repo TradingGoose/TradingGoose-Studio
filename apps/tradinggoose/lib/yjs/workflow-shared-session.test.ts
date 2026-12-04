@@ -239,7 +239,7 @@ describe('workflow shared session lifecycle', () => {
 
     const pendingLocalEdits = {
       base: new Uint8Array([0]),
-      replay: [{ local: true, update: new Uint8Array([1]) }],
+      replay: [{ pending: true, update: new Uint8Array([1]) }],
     }
     stale.emitLineageReplaced(pendingLocalEdits)
     await waitForCondition(() => {

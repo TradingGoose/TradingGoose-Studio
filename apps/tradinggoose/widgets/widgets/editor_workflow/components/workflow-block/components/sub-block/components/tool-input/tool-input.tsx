@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react'
 import { isEqual } from 'lodash'
 import { Server, WrenchIcon, XIcon } from 'lucide-react'
 import { useLocale } from 'next-intl'
+import type { Doc } from 'yjs'
 import { Toggle } from '@/components/ui/toggle'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { createCustomToolRuntimeId } from '@/lib/custom-tools/schema'
@@ -15,6 +16,7 @@ import { getProviderIdsForBlocks, isBlockAvailable } from '@/lib/workflows/block
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
 import { useSubBlockValue } from '@/lib/yjs/use-workflow-doc'
 import {
+  createBuiltinToolInstanceId,
   readWorkflowSubBlockFieldValue,
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
@@ -36,12 +38,14 @@ import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
 import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
 import {
+  getInitialToolParams,
   getRenderableToolParameters,
   getToolParameterParents,
   isPasswordParameter,
+  TOOL_SELECTION_DEFAULTS,
   type ToolParameterConfig,
 } from '@/tools/params'
-import { Dropdown } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components'
+import { Dropdown } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/dropdown'
 import { ToolCredentialSelector } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tool-credential-selector'
 import { ToolSubBlockRenderer } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/tool-input/components/tools/sub-block-renderer'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
@@ -99,10 +103,10 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     [allToolBlocks, providerAvailability]
   )
 
-  const updateTools = (update: (tools: StoredTool[]) => StoredTool[]) =>
+  const updateTools = (update: (tools: StoredTool[], doc: Doc) => StoredTool[]) =>
     transactWorkflow((doc) => {
       const current = storedTools(readWorkflowSubBlockFieldValue(doc, blockId, subBlockId))
-      const next = update(current)
+      const next = update(current, doc)
       if (next.length === current.length && next.every((tool, index) => tool === current[index]))
         return
       setWorkflowSubBlockValues(doc, [{ blockId, subBlockId, value: next }])
@@ -152,13 +156,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     return [...baseOptions, ...customToolOptions, ...mcpToolOptions, ...builtInOptions]
   }, [copy, customTools, locale, mcpTools, toolBlocks])
 
-  const hasMultipleOperations = (blockType: string) =>
-    (getBlock(blockType)?.tools?.access.length ?? 0) > 1
-
-  // Get operation options for a block
   const getOperationOptions = (blockType: string): { label: string; id: string }[] => {
     const block = getBlock(blockType)
-    if (!block || !block.tools?.access) return []
+    if (!block || block.tools.access.length < 2) return []
 
     // Look for an operation dropdown in the block's subBlocks
     const operationSubBlock = block.subBlocks.find((sb) => sb.id === 'operation')
@@ -218,52 +218,40 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     return block.tools.access[0]
   }
 
-  const addToolToStore = (newTool: ToolSelection) => {
-    updateTools((tools) => [
-      ...tools.map((tool) => ({
-        ...tool,
-        isExpanded: false,
-      })),
-      { ...newTool, instanceId: crypto.randomUUID() },
-    ])
+  const addToolToStore = (newTool: ToolSelection, singleInstance = false) => {
+    updateTools((tools, doc) => {
+      if (singleInstance && tools.some((tool) => tool.type === newTool.type)) return tools
+      const instanceId = singleInstance
+        ? createBuiltinToolInstanceId(doc, blockId, subBlockId, newTool.type)
+        : crypto.randomUUID()
+      return [
+        ...tools.map((tool) => ({ ...tool, isExpanded: false })),
+        { ...TOOL_SELECTION_DEFAULTS, ...newTool, instanceId },
+      ]
+    })
   }
 
   const handleSelectTool = (toolBlock: (typeof toolBlocks)[0]) => {
-    const hasOperations = hasMultipleOperations(toolBlock.type)
-    const operationOptions = hasOperations ? getOperationOptions(toolBlock.type) : []
-    const defaultOperation = operationOptions.length > 0 ? operationOptions[0].id : undefined
+    const defaultOperation = getOperationOptions(toolBlock.type)[0]?.id
 
     const toolId = getToolIdForOperation(toolBlock.type, defaultOperation)
     if (!toolId) return
-
-    if (!hasOperations && selectedTools.some((tool) => tool.toolId === toolId)) return
 
     const toolParams = getLocalizedToolParametersConfig(locale, toolId, toolBlock, {
       operation: defaultOperation,
     })
     if (!toolParams) return
 
-    const initialParams: Record<string, any> = {}
-
-    // Add default values from UI component configurations
-    toolParams.userInputParameters.forEach((param) => {
-      if (param.uiComponent?.value) {
-        initialParams[param.id] =
-          typeof param.uiComponent.value === 'function'
-            ? param.uiComponent.value()
-            : param.uiComponent.value
-      }
-    })
-
-    addToolToStore({
-      type: toolBlock.type,
-      title: getLocalizedBlockName(locale, toolBlock),
-      toolId,
-      params: initialParams,
-      isExpanded: true,
-      operation: defaultOperation,
-      usageControl: 'auto',
-    })
+    addToolToStore(
+      {
+        type: toolBlock.type,
+        title: getLocalizedBlockName(locale, toolBlock),
+        toolId,
+        params: getInitialToolParams(toolParams.userInputParameters),
+        operation: defaultOperation,
+      },
+      toolBlock.tools.access.length === 1
+    )
   }
 
   const handleToolSelection = (selectedId: string) => {
@@ -284,8 +272,6 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
           type: 'custom-tool',
           toolId: createCustomToolRuntimeId(customTool.id),
           params: {},
-          isExpanded: true,
-          usageControl: 'auto',
         })
       }
       return
@@ -303,8 +289,6 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
             serverId: mcpTool.serverId,
             toolName: mcpTool.name,
           },
-          isExpanded: true,
-          usageControl: 'auto',
           schema: mcpTool.inputSchema,
         })
       }
@@ -507,6 +491,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
               !isCustomTool && !isMcpTool
                 ? getToolIdForOperation(tool.type, tool.operation) || tool.toolId
                 : tool.toolId
+            const operationOptions = tool.isExpanded ? getOperationOptions(tool.type) : []
             const currentToolContext = { ...tool.params, operation: tool.operation }
 
             const toolParams =
@@ -633,31 +618,25 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
 
                   {tool.isExpanded && (
                     <div className='space-y-3 overflow-visible p-3'>
-                      {/* Operation dropdown for tools with multiple operations */}
-                      {(() => {
-                        const hasOperations = hasMultipleOperations(tool.type)
-                        const operationOptions = hasOperations ? getOperationOptions(tool.type) : []
-
-                        return hasOperations && operationOptions.length > 0 ? (
-                          <div className='relative min-w-0 space-y-1.5'>
-                            <div className='font-medium text-muted-foreground text-xs'>
-                              {copy.operation}
-                            </div>
-                            <div className='w-full min-w-0'>
-                              <Dropdown
-                                blockId={blockId}
-                                subBlockId={`${subBlockId}-operation-${instanceId}`}
-                                options={operationOptions}
-                                placeholder={copy.selectOperation}
-                                useStore={false}
-                                valueOverride={tool.operation}
-                                onChange={(value) => handleOperationChange(instanceId, value)}
-                                disabled={disabled}
-                              />
-                            </div>
+                      {operationOptions.length > 0 && (
+                        <div className='relative min-w-0 space-y-1.5'>
+                          <div className='font-medium text-muted-foreground text-xs'>
+                            {copy.operation}
                           </div>
-                        ) : null
-                      })()}
+                          <div className='w-full min-w-0'>
+                            <Dropdown
+                              blockId={blockId}
+                              subBlockId={`${subBlockId}-operation-${instanceId}`}
+                              options={operationOptions}
+                              placeholder={copy.selectOperation}
+                              useStore={false}
+                              valueOverride={tool.operation}
+                              onChange={(value) => handleOperationChange(instanceId, value)}
+                              disabled={disabled}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       {/* OAuth credential selector if required */}
                       {oauthConfig?.required && (

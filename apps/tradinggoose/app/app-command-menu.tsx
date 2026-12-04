@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { BookOpen, House, LayoutDashboard, LogIn, MoonStar, Newspaper } from 'lucide-react'
 import { useLocale, useMessages } from 'next-intl'
 import { useTheme } from 'next-themes'
@@ -15,6 +16,7 @@ import {
   CommandShortcut,
 } from '@/components/ui/command'
 import { useSession } from '@/lib/auth-client'
+import { setAccountTheme } from '@/hooks/queries/general-settings'
 import { useRouter } from '@/i18n/navigation'
 import { formatTemplate, type LocaleCode, localizeDocsUrl } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
@@ -39,9 +41,10 @@ export function AppCommandMenu() {
   const locale = useLocale() as LocaleCode
   const router = useRouter()
   const { data: session } = useSession()
+  const queryClient = useQueryClient()
+  const userId = session?.user?.id
   const { resolvedTheme, setTheme } = useTheme()
-  const persistTheme = useGeneralStore((state) => state.setTheme)
-  const isThemeLoading = useGeneralStore((state) => state.isThemeLoading)
+  const isThemeLoading = useGeneralStore((state) => !!userId && state.pendingThemes.has(userId))
   const nextTheme = resolvedTheme === 'dark' ? 'light' : 'dark'
   const nextThemeLabel = copy.workspace.userMenu.themeOptions[nextTheme]
 
@@ -50,12 +53,9 @@ export function AppCommandMenu() {
       return
     }
 
-    setTheme(nextTheme)
-
     try {
-      if (session?.user?.id) {
-        await persistTheme(nextTheme)
-      }
+      if (userId) await setAccountTheme(queryClient, userId, nextTheme)
+      else setTheme(nextTheme)
       toast.success(
         formatTemplate(copy.nav.commandMenu.themeChanged, {
           theme: nextThemeLabel,
@@ -70,8 +70,8 @@ export function AppCommandMenu() {
     isThemeLoading,
     nextTheme,
     nextThemeLabel,
-    persistTheme,
-    session?.user?.id,
+    queryClient,
+    userId,
     setTheme,
   ])
 

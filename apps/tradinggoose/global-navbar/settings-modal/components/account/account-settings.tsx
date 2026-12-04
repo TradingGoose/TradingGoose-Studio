@@ -1,6 +1,7 @@
 'use client'
 
 import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Check, Info, Loader2, Pencil, X } from 'lucide-react'
 import Image from 'next/image'
 import { useTranslations } from 'next-intl'
@@ -23,6 +24,7 @@ import { isTelemetryDisabled } from '@/lib/environment'
 import { createLogger } from '@/lib/logs/console/logger'
 import { sendTelemetry } from '@/lib/telemetry/client'
 import { useProfilePictureUpload } from '@/global-navbar/settings-modal/components/hooks/use-profile-picture-upload'
+import { setTelemetryEnabled } from '@/hooks/queries/general-settings'
 import { useGeneralStore } from '@/stores/settings/general/store'
 
 const logger = createLogger('AccountSettings')
@@ -218,21 +220,24 @@ export function AccountSettings() {
   const authRedirectUrls = useAuthRedirectUrls()
   const tAccount = useTranslations('workspace.settingsModal.account')
   const userId = session?.user?.id ?? null
+  const queryClient = useQueryClient()
   const [verification, setVerification] = useState<CurrentEmailVerification | null>(null)
 
   const telemetryEnabled = useGeneralStore((state) => state.telemetryEnabled)
   const telemetryDisabled = isTelemetryDisabled()
-  const isTelemetryLoading = useGeneralStore((state) => state.isLoading || state.isTelemetryLoading)
-  const setTelemetryEnabled = useGeneralStore((state) => state.setTelemetryEnabled)
-
+  const isTelemetryLoading = useGeneralStore(
+    (state) =>
+      !userId ||
+      state.telemetryUserId !== userId ||
+      state.isLoading ||
+      state.pendingTelemetryUserIds.includes(userId)
+  )
   const handleTelemetryToggle = async (checked: boolean) => {
-    if (telemetryDisabled || checked === telemetryEnabled || isTelemetryLoading) {
+    if (!userId || telemetryDisabled || checked === telemetryEnabled || isTelemetryLoading) {
       return
     }
 
-    await setTelemetryEnabled(checked)
-
-    if (checked) {
+    if ((await setTelemetryEnabled(queryClient, userId, checked)) && checked) {
       sendTelemetry({
         category: 'consent',
         action: 'enable_from_settings',

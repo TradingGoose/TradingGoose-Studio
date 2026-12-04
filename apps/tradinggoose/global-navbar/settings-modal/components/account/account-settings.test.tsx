@@ -5,7 +5,7 @@ import { act } from 'react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getGeneralSettingsResponsePatch } from '@/hooks/queries/general-settings'
+import { QueryProvider } from '@/app/query-provider'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { formatTemplate } from '@/i18n/utils'
@@ -21,12 +21,11 @@ const auth = vi.hoisted(() => ({
   push: vi.fn(),
 }))
 vi.mock('@/i18n/navigation', () => ({ useRouter: () => ({ replace: vi.fn(), push: auth.push }) }))
-const mockSetTelemetryEnabled = vi.fn()
 const generalState = {
   isLoading: false,
   telemetryEnabled: false,
-  isTelemetryLoading: false,
-  setTelemetryEnabled: mockSetTelemetryEnabled,
+  telemetryUserId: 'user-1' as string | null,
+  pendingTelemetryUserIds: [] as string[],
 }
 const reactActEnvironment = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean
@@ -74,7 +73,9 @@ vi.mock('@/stores/settings/general/store', () => ({
 function renderAccountSettings(root: Root, locale: LocaleCode) {
   root.render(
     <NextIntlClientProvider locale={locale} messages={getClientMessages(locale, 'workspace')}>
-      <AccountSettings />
+      <QueryProvider>
+        <AccountSettings />
+      </QueryProvider>
     </NextIntlClientProvider>
   )
 }
@@ -114,9 +115,9 @@ describe('AccountSettings localization', () => {
   beforeEach(() => {
     document.documentElement.dataset.telemetryDisabled = '0'
     generalState.telemetryEnabled = false
+    generalState.telemetryUserId = 'user-1'
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
-    mockSetTelemetryEnabled.mockReset()
     mockUseSession.mockReturnValue({
       refetch: mockRefetch,
       data: {
@@ -197,6 +198,12 @@ describe('AccountSettings localization', () => {
 
     expect(telemetrySwitch).toBeDisabled()
     expect(telemetrySwitch).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('disables the telemetry switch until this account’s preference loads', async () => {
+    generalState.telemetryUserId = null
+    await act(async () => renderAccountSettings(root, 'en'))
+    expect(container.querySelector('#telemetry')).toBeDisabled()
   })
 
   it('selects the username for editing and cancels with the cancel button, Escape or blur', async () => {
@@ -342,38 +349,6 @@ describe('AccountSettings localization', () => {
     expect(auth.push).toHaveBeenCalledExactlyOnceWith('/verify')
   })
 
-  it('synchronizes each settings response around independent active mutations', async () => {
-    const settings = {
-      theme: 'light' as const,
-      preferredLocale: 'en' as const,
-      telemetryEnabled: false,
-      billingUsageNotificationsEnabled: true,
-    }
-    expect(
-      getGeneralSettingsResponsePatch(settings, {
-        isThemeLoading: false,
-        isTelemetryLoading: false,
-      })
-    ).toMatchObject({ theme: 'light', telemetryEnabled: false })
-    expect(
-      getGeneralSettingsResponsePatch(settings, {
-        isThemeLoading: true,
-        isTelemetryLoading: false,
-      })
-    ).toEqual({
-      telemetryEnabled: false,
-      isBillingUsageNotificationsEnabled: true,
-    })
-    expect(
-      getGeneralSettingsResponsePatch(settings, {
-        isThemeLoading: false,
-        isTelemetryLoading: true,
-      })
-    ).toEqual({
-      theme: 'light',
-      isBillingUsageNotificationsEnabled: true,
-    })
-  })
   it('localizes display name validation, profile image validation, and password reset status in zh', async () => {
     const copy = getPublicCopy('zh').workspace.settingsModal.account
     await act(async () => {

@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { act } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,20 +14,11 @@ const mockPush = vi.fn()
 const mockReplace = vi.fn()
 const mockRefresh = vi.fn()
 const mockReplaceLocaleDocument = vi.fn()
-const mockSetTheme = vi.fn()
-const mockUpdateSetting = vi.fn()
+const queryClient = new QueryClient()
 const mockOpenSettings = vi.fn()
 const userMenuCopy = getPublicCopy('en').workspace.userMenu
 let mockPathname = '/workspace/ws-1/dashboard'
 let mockSearchParams = ''
-
-const generalState = {
-  theme: 'system' as const,
-  setTheme: mockSetTheme,
-  updateSetting: mockUpdateSetting,
-  isLoading: false,
-  isThemeLoading: false,
-}
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 const reactActEnvironment = globalThis as typeof globalThis & {
@@ -50,10 +42,6 @@ vi.mock('@/i18n/navigation', () => ({
   }),
   replaceLocaleDocument: (...args: Parameters<typeof mockReplaceLocaleDocument>) =>
     mockReplaceLocaleDocument(...args),
-}))
-
-vi.mock('@/stores/settings/general/store', () => ({
-  useGeneralStore: (selector: (state: typeof generalState) => unknown) => selector(generalState),
 }))
 
 vi.mock('@/lib/auth-client', () => ({
@@ -103,7 +91,9 @@ function renderUserMenu(
 
   root.render(
     <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-      {options.sidebarTrigger ? <SidebarProvider>{userMenu}</SidebarProvider> : userMenu}
+      <QueryClientProvider client={queryClient}>
+        {options.sidebarTrigger ? <SidebarProvider>{userMenu}</SidebarProvider> : userMenu}
+      </QueryClientProvider>
     </NextIntlClientProvider>
   )
 }
@@ -186,10 +176,8 @@ describe('UserMenu language selector', () => {
     mockReplace.mockReset()
     mockRefresh.mockReset()
     mockReplaceLocaleDocument.mockReset()
-    mockSetTheme.mockReset()
-    mockUpdateSetting.mockReset()
+    vi.mocked(fetch).mockClear()
     mockOpenSettings.mockReset()
-    mockUpdateSetting.mockResolvedValue(undefined)
     mockPathname = '/workspace/ws-1/dashboard'
     mockSearchParams = ''
     container = document.createElement('div')
@@ -328,7 +316,13 @@ describe('UserMenu language selector', () => {
       '/workspace/ws-1/dashboard?layout=main'
     )
     expect(mockReplace).not.toHaveBeenCalled()
-    expect(mockUpdateSetting).toHaveBeenCalledWith('preferredLocale', 'zh')
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/users/me/settings?userId=user-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ preferredLocale: 'zh' }),
+      })
+    )
     expect(mockRefresh).not.toHaveBeenCalled()
 
     mockPathname = '/workspace/ws-1/dashboard'
@@ -357,6 +351,12 @@ describe('UserMenu language selector', () => {
 
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith('en', '/workspace/ws-1/dashboard')
     expect(mockReplace).not.toHaveBeenCalled()
-    expect(mockUpdateSetting).toHaveBeenCalledWith('preferredLocale', 'en')
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/users/me/settings?userId=user-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ preferredLocale: 'en' }),
+      })
+    )
   })
 })

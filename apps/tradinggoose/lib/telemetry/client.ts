@@ -7,12 +7,15 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let inFlightKeepaliveBytes = 0
 
 export function canCollectClientTelemetry() {
-  return (
-    !isTelemetryDisabled() &&
-    typeof window !== 'undefined' &&
-    useGeneralStore.persist?.hasHydrated() &&
-    useGeneralStore.getState().telemetryEnabled
-  )
+  if (
+    typeof window === 'undefined' ||
+    isTelemetryDisabled() ||
+    !useGeneralStore.persist?.hasHydrated()
+  ) {
+    return false
+  }
+  const { telemetryUserId, telemetryEnabled } = useGeneralStore.getState()
+  return !!telemetryUserId && telemetryEnabled
 }
 
 export async function sendTelemetry(event: ClientTelemetryPayload, exiting = false) {

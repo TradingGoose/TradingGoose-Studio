@@ -44,8 +44,10 @@ async function forwardToCollector(data: z.infer<typeof telemetrySchema>) {
         status: response.status,
         statusText: response.statusText,
       })
+      return false
     }
-    return response.ok
+    const body = await response.text()
+    return body === '' || Number(JSON.parse(body).partialSuccess?.rejectedSpans ?? 0) === 0
   } catch (error) {
     logger.error('Failed to send telemetry to collector', error)
     return false

@@ -133,6 +133,67 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       loops: {},
       parallels: {},
     })
+    const peer = new Y.Doc()
+    peer.clientID = 4
+    docs.push(peer)
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0]))
+    const selectOption = (buttonLabel: string, name: string, beforeSelect?: () => void) => {
+      const picker = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === buttonLabel
+      )!
+      act(() => picker.click())
+      const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+        (option) => option.textContent === name
+      )!
+      act(() => {
+        beforeSelect?.()
+        item.click()
+      })
+    }
+    const addTool = (name: string, beforeSelect?: () => void) =>
+      selectOption('Add Tool', name, beforeSelect)
+    for (const [doc, field, param, value] of [
+      [docs[0], 'Enter your Serper API key', 'apiKey', '{{SERPER_KEY}}'],
+      [peer, 'Enter your search query...', 'query', 'market news'],
+    ] as const) {
+      mount(doc)
+      addTool('Serper')
+      if (doc === docs[0]) selectOption('US', 'GB')
+      const control = input(field)
+      act(() => {
+        control.focus()
+        type(control, value)
+        control.blur()
+      })
+      expect(tools(doc)[0].params[param]).toBe(value)
+      addTool('ArXiv')
+    }
+    const serperId = tools(docs[0])[0].instanceId
+    expect(serperId).toEqual(expect.any(String))
+    expect(tools(peer)[0].instanceId).toBe(serperId)
+    act(() => Y.applyUpdate(peer, Y.encodeStateAsUpdate(docs[0])))
+    const merged = tools(peer)
+    expect(merged.filter((tool: { type: string }) => tool.type === 'serper')).toMatchObject([
+      { params: { apiKey: '{{SERPER_KEY}}', query: 'market news', gl: 'GB' } },
+    ])
+    expect(merged.filter((tool: { type: string }) => tool.type === 'arxiv')).toHaveLength(2)
+    Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(peer))
+    expect(tools(docs[0])).toEqual(merged)
+    const imported = { ...serper, instanceId: 'imported' }
+    act(() =>
+      setWorkflowSubBlockValues(peer, [{ blockId: 'agent', subBlockId: 'tools', value: [] }])
+    )
+    addTool('Serper')
+    expect(tools(peer)[0].instanceId).not.toBe(serperId)
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-pressed] + button')!.click())
+    expect(tools(peer)).toEqual([])
+    addTool('Serper', () =>
+      setWorkflowSubBlockValues(peer, [
+        { blockId: 'agent', subBlockId: 'tools', value: [imported] },
+      ])
+    )
+    expect(tools(peer)).toMatchObject([imported])
+    act(() => root.render(null))
     setWorkflowSubBlockValues(docs[0], [
       { blockId: 'agent', subBlockId: 'tools', value: [tool, serper] },
     ])
@@ -162,14 +223,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       { params: { query: 'earnings report', language: '{{variable-name}}' } },
       { params: { query: 'original search', type: 'search', gl: 'US', hl: 'en' } },
     ])
-    const select = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'search'
-    )!
-    act(() => select.click())
-    const news = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
-      (item) => item.textContent === 'news'
-    )!
-    act(() => news.click())
+    selectOption('search', 'news')
     vi.useFakeTimers()
     act(() => {
       type(query, 'updated report')
@@ -279,9 +333,17 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
     expect(table().value).toBe('')
     expect(tools(docs[1])[0].params).toMatchObject({ baseId: 'base-B', tableId: '' })
-    act(() => type(table(), 'B1'))
+    const beforeEcho = Y.encodeStateVector(docs[1])
+    replace(tools(docs[1]))
+    expect(Y.encodeStateVector(docs[1])).toEqual(beforeEcho)
+    act(() => type(input('Enter your base ID (e.g., appXXXXXXXXXXXXXX)'), 'base-A'))
     act(() => vi.advanceTimersByTime(300))
-    expect(tools(stalePeer)[0].params).toMatchObject({ baseId: 'base-B', tableId: 'B1' })
+    Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
+    expect(tools(docs[1])[0].params).toMatchObject({ baseId: 'base-A', tableId: '' })
+    expect(table().value).toBe('')
+    act(() => type(table(), 'A3'))
+    act(() => vi.advanceTimersByTime(300))
+    expect(tools(stalePeer)[0].params).toMatchObject({ baseId: 'base-A', tableId: 'A3' })
   } finally {
     act(() => root.unmount())
     client.clear()

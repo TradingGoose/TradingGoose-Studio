@@ -27,6 +27,14 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
+  readToolRows,
+  setToolRows,
+  TOOL_LIST_ID,
+  type ToolFields,
+  validateWorkflowToolLists,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
+import {
   acquireDocument,
   cleanupAllDocuments,
   discardDocument,
@@ -606,6 +614,83 @@ describe('realtime shutdown', () => {
 })
 
 describe('document mutation queue', () => {
+  it('reuses validation state across incremental edits and rejects against current server state', async () => {
+    const sender = new TestSocket()
+    const peer = new TestSocket()
+    const client = new Y.Doc()
+    const validateDocument = vi.fn((candidate: Y.Doc) => {
+      const fields = candidate.getMap('fields')
+      if (fields.get('locked') && fields.get('forbidden')) throw new Error('Field is locked')
+    })
+    try {
+      const sessionId = 'incremental-validation'
+      const doc = await acquireDocument(
+        sessionId,
+        { initialize: () => ({ validateDocument }) },
+        (doc) => {
+          for (const socket of [sender, peer]) {
+            setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+              doc,
+              userId: 'user-1',
+              accessMode: 'write',
+              descriptor: buildSavedEntityDescriptor('workflow', sessionId, 'workspace-1'),
+            })
+          }
+          return doc
+        }
+      )
+
+      const updates: Uint8Array[] = []
+      client.on('update', (update: Uint8Array) => updates.push(update))
+      const title = client.getText('title')
+      title.insert(0, 'A')
+      title.insert(1, 'B')
+      title.insert(2, 'C')
+      // The second character references the first. Deliver its dependency in the next frame.
+      for (const index of [1, 0, 2]) sender.emit('message', createSyncUpdateMessage(updates[index]))
+      await vi.waitFor(() => expect(doc.getText('title').toString()).toBe('ABC'))
+      const candidates = validateDocument.mock.calls.map(([candidate]) => candidate)
+      expect(candidates.length).toBeGreaterThanOrEqual(2)
+      expect(new Set(candidates).size).toBe(1)
+
+      doc.transact(() => doc.getMap('fields').set('locked', true), YJS_ORIGINS.SYSTEM)
+      const sentBeforeRejection = peer.send.mock.calls.length
+      sender.emit('message', createSyncUpdateMessage(createFieldsUpdate(doc, 'forbidden', true)))
+      await vi.waitFor(() =>
+        expect(sender.close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
+        )
+      )
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+      expect(peer.send).toHaveBeenCalledTimes(sentBeforeRejection)
+
+      peer.emit('message', createSyncUpdateMessage(createFieldsUpdate(doc, 'allowed', true)))
+      await vi.waitFor(() => expect(doc.getMap('fields').get('allowed')).toBe(true))
+
+      const fields = client.getMap('fields')
+      fields.set('prerequisite', true)
+      const prerequisite = updates.at(-1)!
+      fields.set('forbidden', true)
+      // The server receives the second write first. The socket frame would make it visible.
+      Y.applyUpdate(doc, updates.at(-1)!, YJS_ORIGINS.SYSTEM)
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+      peer.emit('message', createSyncUpdateMessage(prerequisite))
+      await vi.waitFor(() =>
+        expect(peer.close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
+        )
+      )
+      expect(doc.getMap('fields').has('prerequisite')).toBe(false)
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+    } finally {
+      sender.emit('close')
+      peer.emit('close')
+      client.destroy()
+    }
+  })
+
   async function expectRejectedUpdate(input: {
     sessionId: string
     descriptor: ReviewTargetDescriptor
@@ -614,6 +699,7 @@ describe('document mutation queue', () => {
     mutate: (doc: Y.Doc) => void
     read: (doc: Y.Doc) => unknown
     afterReject?: () => void
+    checkPeer?: (doc: Y.Doc, peer: TestSocket) => Promise<void>
   }) {
     const source = new Y.Doc()
     const sender = new TestSocket()
@@ -667,12 +753,61 @@ describe('document mutation queue', () => {
       expect(peer.send).toHaveBeenCalledTimes(sentBeforeRejection)
       expect(sender.send).toHaveBeenCalledTimes(senderMessagesBeforeRejection)
       expect(persist).not.toHaveBeenCalled()
+      await input.checkPeer?.(doc, peer)
     } finally {
       sender.emit('close')
       peer.emit('close')
       source.destroy()
     }
   }
+
+  it('rejects a raw tool row and keeps the current tool editable', async () => {
+    const tools = (doc: Y.Doc) =>
+      doc.getMap<Y.Map<Y.Map<any>>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.get('tools')!
+    const tool = { type: 'serper', toolId: 'serper_search' }
+    const slot = 'builtin:serper'
+    await expectRejectedUpdate({
+      sessionId: 'workflow-tools',
+      descriptor: buildSavedEntityDescriptor('workflow', 'workflow-tools', 'workspace-1'),
+      seed: (doc) => {
+        const entries = new Y.Map<any>([[TOOL_LIST_ID, 'list-1']])
+        doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set('agent', new Y.Map([['tools', entries]]))
+        setToolRows(
+          entries,
+          { [slot]: { config: [{ ...tool, instanceId: `${slot}:list-1:0` }], order: [0] } },
+          {}
+        )
+      },
+      mutate: (doc) => {
+        tools(doc).set(
+          'tool-1',
+          new Y.Map<any>([
+            ['tool', tool],
+            ['order', 0],
+            ['params', new Y.Map([['query', 'stale search']])],
+          ])
+        )
+      },
+      read: (doc) => {
+        validateWorkflowToolLists(doc)
+        return tools(doc).toJSON()
+      },
+      checkPeer: async (doc, peer) => {
+        const client = new Y.Doc()
+        try {
+          Y.applyUpdate(client, Y.encodeStateAsUpdate(doc))
+          const before = Y.encodeStateVector(client)
+          const rows = readToolRows(tools(client))
+          const edited: ToolFields = { ...rows[slot], 'param:query': ['new search'] }
+          setToolRows(tools(client), { [slot]: edited }, rows)
+          peer.emit('message', createSyncUpdateMessage(Y.encodeStateAsUpdate(client, before)))
+          await vi.waitFor(() => expect(readToolRows(tools(doc))[slot]).toEqual(edited))
+        } finally {
+          client.destroy()
+        }
+      },
+    })
+  })
 
   it('rejects unsafe widget paths before merging them', async () => {
     await expectRejectedUpdate({

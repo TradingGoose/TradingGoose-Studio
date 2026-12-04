@@ -4,6 +4,7 @@
 
 import type React from 'react'
 import { act } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,8 +17,7 @@ const mockPush = vi.fn()
 const mockReplace = vi.fn()
 const mockRefresh = vi.fn()
 const mockReplaceLocaleDocument = vi.fn()
-const mockUpdateSetting = vi.fn()
-const mockSetTheme = vi.fn()
+const queryClient = new QueryClient()
 let mockSessionUser: {
   id: string
   email: string
@@ -98,25 +98,6 @@ vi.mock('@/lib/auth-client', () => ({
   signOut: vi.fn(),
 }))
 
-vi.mock('@/stores/settings/general/store', () => ({
-  useGeneralStore: (
-    selector: (state: {
-      theme: 'system'
-      setTheme: typeof mockSetTheme
-      updateSetting: typeof mockUpdateSetting
-      isLoading: boolean
-      isThemeLoading: boolean
-    }) => unknown
-  ) =>
-    selector({
-      theme: 'system',
-      setTheme: mockSetTheme,
-      updateSetting: mockUpdateSetting,
-      isLoading: false,
-      isThemeLoading: false,
-    }),
-}))
-
 vi.mock('@/hooks/queries/organization', () => ({
   useCurrentOrganizationAccessState: () => ({
     billingEnabled: false,
@@ -164,8 +145,6 @@ describe('landing nav registration mode', () => {
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
     vi.mocked(getRegistrationModeForRender).mockReset()
-    mockUpdateSetting.mockResolvedValue(undefined)
-    mockSetTheme.mockResolvedValue(undefined)
     mockSessionUser = null
     mockPathname = '/'
     mockSearchParams = ''
@@ -266,7 +245,9 @@ describe('landing nav registration mode', () => {
     await act(async () => {
       root.render(
         <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
-          <Nav registrationMode='open' />
+          <QueryClientProvider client={queryClient}>
+            <Nav registrationMode='open' />
+          </QueryClientProvider>
         </NextIntlClientProvider>
       )
       await flush()
@@ -302,7 +283,9 @@ describe('landing nav registration mode', () => {
     await act(async () => {
       root.render(
         <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
-          <Nav registrationMode='open' />
+          <QueryClientProvider client={queryClient}>
+            <Nav registrationMode='open' />
+          </QueryClientProvider>
         </NextIntlClientProvider>
       )
       await flush()
@@ -400,7 +383,10 @@ describe('landing nav registration mode', () => {
       await flush()
     })
 
-    expect(mockUpdateSetting).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/users/me/settings'),
+      expect.anything()
+    )
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith(
       'zh',
       '/blog/trading-signals?from=nav&campaign=i18n'

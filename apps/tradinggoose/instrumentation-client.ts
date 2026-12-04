@@ -5,15 +5,18 @@ let vitalsObserver: PerformanceObserver | undefined
 let clsValue = 0
 let lcpTracked = false
 let pageHidden = false
+let sampled = false
+let consentStart = canCollectClientTelemetry() ? performance.now() : undefined
 
 function trackVital(label: 'LCP' | 'CLS' | 'FID', value: number) {
   queueTelemetry({ category: 'performance', action: 'web_vital', label, value }, pageHidden)
 }
 
 function recordVitals(entries: PerformanceEntry[]) {
-  if (!canCollectClientTelemetry()) return
+  if (consentStart === undefined || !canCollectClientTelemetry()) return
   let lastPaint: PerformanceEntry | undefined
   for (const entry of entries) {
+    if (entry.startTime < consentStart) continue
     if (entry.entryType === 'largest-contentful-paint') {
       lastPaint = entry
     } else if (entry.entryType === 'layout-shift') {
@@ -30,7 +33,8 @@ function recordVitals(entries: PerformanceEntry[]) {
 }
 
 function observeVitals(buffered: boolean) {
-  if (!vitalsObserver || pageHidden || !canCollectClientTelemetry()) return
+  if (!sampled || pageHidden || !canCollectClientTelemetry()) return
+  vitalsObserver ??= new PerformanceObserver((list) => recordVitals(list.getEntries()))
   for (const type of ['largest-contentful-paint', 'layout-shift', 'first-input']) {
     if (PerformanceObserver.supportedEntryTypes.includes(type)) {
       vitalsObserver.observe({ type, buffered })
@@ -38,13 +42,16 @@ function observeVitals(buffered: boolean) {
   }
 }
 
-useGeneralStore.subscribe(({ telemetryEnabled }, previous) => {
-  if (!telemetryEnabled) {
+useGeneralStore.subscribe(() => {
+  if (canCollectClientTelemetry()) {
+    if (consentStart !== undefined) return
+    consentStart = performance.now()
+    observeVitals(true)
+  } else if (consentStart !== undefined) {
+    consentStart = undefined
     flushTelemetry()
     clsValue = 0
     vitalsObserver?.disconnect()
-  } else if (!previous.telemetryEnabled) {
-    observeVitals(false)
   }
 })
 
@@ -96,13 +103,7 @@ window.addEventListener(
 window.addEventListener(
   'load',
   () => {
-    if (
-      !canCollectClientTelemetry() ||
-      typeof PerformanceObserver === 'undefined' ||
-      Math.random() >= 0.1
-    )
-      return
-    vitalsObserver = new PerformanceObserver((list) => recordVitals(list.getEntries()))
+    sampled = typeof PerformanceObserver !== 'undefined' && Math.random() < 0.1
     observeVitals(true)
   },
   { once: true }

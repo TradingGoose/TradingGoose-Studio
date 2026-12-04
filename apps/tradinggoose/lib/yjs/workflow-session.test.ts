@@ -11,7 +11,9 @@ import { getBlock } from '@/blocks/registry'
 import { Serializer } from '@/serializer'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import { TOOL_LIST_ID, validateWorkflowToolLists } from './workflow-serializers'
 import {
+  createBuiltinToolInstanceId,
   createWorkflowSnapshot,
   ensureWorkflowBlockFieldsMap,
   extractPersistedStateFromDoc,
@@ -30,6 +32,86 @@ import {
 vi.unmock('@/blocks/registry')
 
 describe('workflow session fields', () => {
+  it('validates tool map changes without reading tool lists on text edits or node moves', () => {
+    const doc = new Y.Doc()
+    const fields = ensureWorkflowBlockFieldsMap(doc, 'agent')
+    const script = new Y.Text()
+    const tools = new Y.Map([[TOOL_LIST_ID, 'list-1']])
+    fields.set('script', script)
+    fields.set('tools', tools)
+    const readList = vi.spyOn(tools, 'get')
+    doc.transact((transaction) => {
+      script.insert(0, 'a')
+      readWorkflowMap(doc).set('blocks', { agent: { position: { x: 20, y: 5 } } })
+      validateWorkflowToolLists(doc, transaction)
+    })
+    expect(readList).not.toHaveBeenCalled()
+    expect(() =>
+      doc.transact((transaction) => {
+        tools.delete(TOOL_LIST_ID)
+        validateWorkflowToolLists(doc, transaction)
+      })
+    ).toThrow('Workflow tool list is missing its shared identity')
+    doc.destroy()
+  })
+
+  it('checks only the affected surviving blocks in a multi-block edit', () => {
+    const doc = new Y.Doc()
+    const blocks = readWorkflowSubBlockFieldsMap(doc)
+    const addBlock = (id: string) => {
+      const tools = new Y.Map<unknown>([[TOOL_LIST_ID, id]])
+      const fields = new Y.Map<unknown>([['tools', tools]])
+      blocks.set(id, fields)
+      return { fields, tools, read: vi.spyOn(tools, 'get') }
+    }
+    const toolEdit = addBlock('tool-edit')
+    const fieldEdit = addBlock('field-edit')
+    const previous = addBlock('replaced')
+    const removed = addBlock('removed')
+    const untouched = addBlock('untouched')
+    const readUntouchedFields = vi.spyOn(untouched.fields, 'values')
+
+    doc.transact((transaction) => {
+      toolEdit.tools.set(JSON.stringify(['builtin:serper', 1]), true)
+      fieldEdit.fields.set('enabled', true)
+      const replacement = addBlock('replaced')
+      blocks.delete('removed')
+      validateWorkflowToolLists(doc, transaction)
+      expect(replacement.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    })
+    expect(toolEdit.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    expect(fieldEdit.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    expect(previous.read).not.toHaveBeenCalled()
+    expect(removed.read).not.toHaveBeenCalled()
+    expect(readUntouchedFields).not.toHaveBeenCalled()
+    doc.destroy()
+  })
+
+  it('checks tool lists inside a newly received block', () => {
+    const source = new Y.Doc()
+    ensureWorkflowBlockFieldsMap(source, 'agent').set('tools', new Y.Map())
+    const candidate = new Y.Doc()
+    expect(() =>
+      candidate.transact((transaction) => {
+        Y.applyUpdate(candidate, Y.encodeStateAsUpdate(source))
+        validateWorkflowToolLists(candidate, transaction)
+      })
+    ).toThrow('Workflow tool list is missing its shared identity')
+    candidate.destroy()
+    source.destroy()
+  })
+
+  it('rejects a stored null block during incremental validation', () => {
+    const doc = new Y.Doc()
+    expect(() =>
+      doc.transact((transaction) => {
+        doc.getMap(YJS_KEYS.SUB_BLOCK_FIELDS).set('agent', null)
+        validateWorkflowToolLists(doc, transaction)
+      })
+    ).toThrow()
+    doc.destroy()
+  })
+
   it('materializes canonical fields, derives outputs, and preserves null and synthetic values', () => {
     const doc = new Y.Doc()
     setWorkflowState(
@@ -291,7 +373,7 @@ describe('workflow session fields', () => {
     seed.destroy()
   })
 
-  it('merges concurrent edits to separate block fields and tool parameters', () => {
+  it('merges concurrent edits to separate block fields, tool parameters and tool expansion', () => {
     const seed = new Y.Doc()
     const block: BlockState = {
       id: 'block',
@@ -308,7 +390,12 @@ describe('workflow session fields', () => {
     )
     expect(readWorkflowSubBlockFieldsMap(seed).get('block')?.size).toBe(0)
     const toolField = { blockId: 'agent', subBlockId: 'tools' }
-    setWorkflowSubBlockValues(seed, [{ ...toolField, value: [{ toolId: 'lookup', params: {} }] }])
+    setWorkflowSubBlockValues(seed, [
+      {
+        ...toolField,
+        value: [{ toolId: 'lookup', params: {}, isExpanded: true, usageControl: 'auto' }],
+      },
+    ])
     const initial = Y.encodeStateAsUpdate(seed)
     const peers = ['first', 'second'].map((key, index) => {
       const peer = new Y.Doc()
@@ -316,7 +403,16 @@ describe('workflow session fields', () => {
       const [tool] = readWorkflowSubBlockFieldValue(peer, 'agent', 'tools')
       setWorkflowSubBlockValues(peer, [
         { blockId: 'block', subBlockId: key, value: index },
-        { ...toolField, value: [{ ...tool, params: { ...tool.params, [key]: index } }] },
+        {
+          ...toolField,
+          value: [
+            {
+              ...tool,
+              ...(index === 0 ? { usageControl: 'none' } : { isExpanded: false }),
+              params: { ...tool.params, [key]: index },
+            },
+          ],
+        },
       ])
       return peer
     })
@@ -325,10 +421,105 @@ describe('workflow session fields', () => {
       Y.applyUpdate(peer, Y.encodeStateAsUpdate(seed))
       const { block, agent } = extractPersistedStateFromDoc(peer).blocks
       expect(block.subBlocks).toMatchObject({ first: { value: 0 }, second: { value: 1 } })
-      expect(agent.subBlocks.tools.value).toMatchObject([{ params: { first: 0, second: 1 } }])
+      expect(agent.subBlocks.tools.value).toMatchObject([
+        { params: { first: 0, second: 1 }, usageControl: 'none', isExpanded: false },
+      ])
       peer.destroy()
     }
     seed.destroy()
+  })
+
+  it('keeps an explicitly selected Slack channel when a workflow save changes its credential', () => {
+    const doc = new Y.Doc()
+    for (const credential of ['credential-a', 'credential-b']) {
+      const tool = {
+        instanceId: 'slack-1',
+        type: 'slack',
+        toolId: 'slack_message',
+        operation: 'send',
+        params: { credential, channel: 'C123' },
+      }
+      const agent: BlockState = {
+        id: 'agent',
+        type: 'agent',
+        name: 'Agent',
+        enabled: true,
+        position: { x: 0, y: 0 },
+        outputs: {},
+        subBlocks: buildInitialSubBlockStates(AgentBlock.subBlocks, {
+          tools: [tool],
+        }) as BlockState['subBlocks'],
+      }
+      setWorkflowState(doc, createWorkflowSnapshot({ blocks: { agent } }))
+      expect(extractPersistedStateFromDoc(doc).blocks.agent.subBlocks.tools.value).toEqual([tool])
+    }
+    doc.destroy()
+  })
+
+  it('merges singleton edits and isolates replacements from stale edits and removals', () => {
+    const first = new Y.Doc()
+    const second = new Y.Doc()
+    first.clientID = 1
+    second.clientID = 2
+    const agent: BlockState = {
+      id: 'agent',
+      type: 'agent',
+      name: 'Agent',
+      enabled: true,
+      position: { x: 0, y: 0 },
+      outputs: {},
+      subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+    }
+    setWorkflowState(first, createWorkflowSnapshot({ blocks: { agent } }))
+    Y.applyUpdate(second, Y.encodeStateAsUpdate(first))
+    const sync = () => {
+      Y.applyUpdate(first, Y.encodeStateAsUpdate(second))
+      Y.applyUpdate(second, Y.encodeStateAsUpdate(first))
+    }
+    const write = (doc: Y.Doc, value: unknown[]) =>
+      setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value }])
+    const newSerper = (doc: Y.Doc) => ({
+      instanceId: createBuiltinToolInstanceId(doc, 'agent', 'tools', 'serper'),
+      type: 'serper',
+      toolId: 'serper_search',
+      params: { type: 'search' },
+      usageControl: 'auto',
+    })
+    const serper = newSerper(first)
+    for (const doc of [first, second]) write(doc, [newSerper(doc)])
+    write(first, [{ ...serper, params: { type: 'news' } }])
+    write(second, [{ ...serper, usageControl: 'none' }])
+    sync()
+    const [previous] = readWorkflowSubBlockFieldValue(second, 'agent', 'tools')
+    expect(previous).toEqual({ ...serper, params: { type: 'news' }, usageControl: 'none' })
+
+    write(first, [])
+    write(first, [serper])
+    write(second, [{ ...previous, params: { ...previous.params, apiKey: 'stale-test-key' } }])
+    sync()
+    for (const doc of [first, second]) {
+      expect(extractPersistedStateFromDoc(doc).blocks.agent.subBlocks.tools.value).toEqual([serper])
+    }
+
+    for (const [replacing, removing] of [
+      [second, first],
+      [first, second],
+    ] as const) {
+      const [original] = readWorkflowSubBlockFieldValue(removing, 'agent', 'tools')
+      write(replacing, [])
+      const next = newSerper(replacing)
+      expect(next.instanceId).not.toBe(original.instanceId)
+      write(replacing, [next])
+      const configured = { ...next, params: { ...next.params, query: 'new search' } }
+      write(replacing, [configured])
+      write(removing, [])
+      sync()
+      for (const doc of [first, second]) {
+        expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')).toEqual([configured])
+      }
+    }
+    first.destroy()
+    second.destroy()
   })
 
   it.each([

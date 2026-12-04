@@ -1,8 +1,22 @@
 import { getBaseUrl } from '@/lib/urls/utils'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
-import type { SubBlockConfig } from '@/blocks/types'
+import type { SubBlockConfig, SubBlockOption } from '@/blocks/types'
 
 type SubBlockStateLike = Record<string, { value?: unknown } | undefined>
+
+export const getDropdownOptionValue = (option: string | SubBlockOption) =>
+  typeof option === 'string' ? option : Object.hasOwn(option, 'value') ? option.value : option.id
+
+export function getDropdownDefaultValue(
+  options: Array<string | SubBlockOption> | undefined,
+  autoSelectFirstOption = true,
+  defaultValue?: unknown
+) {
+  if (defaultValue !== undefined) return defaultValue
+  const firstOption = options?.[0]
+  if (autoSelectFirstOption === false || firstOption === undefined) return undefined
+  return getDropdownOptionValue(firstOption)
+}
 
 export function stringifySubBlockValue(value: unknown): string {
   if (value === null || value === undefined) return ''
