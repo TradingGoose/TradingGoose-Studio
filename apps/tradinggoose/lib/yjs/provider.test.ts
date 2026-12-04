@@ -16,6 +16,7 @@ import {
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
+  extractPersistedStateFromDoc,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldValue,
   setWorkflowState,
@@ -427,8 +428,8 @@ describe('bootstrapYjsProvider', () => {
   )
 
   it.each([
-    { slot: 'empty', savedId: 1, offlineId: 2, liveType: 'images', liveNum: '50' },
-    { slot: 'configured', savedId: 2, offlineId: 1, liveType: 'news', liveNum: '20' },
+    { slot: 'empty', savedId: 2, offlineId: 1, liveType: 'news', liveNum: '10' },
+    { slot: 'configured', savedId: 1, offlineId: 2, liveType: 'images', liveNum: '50' },
   ])(
     'merges configured additions in live and rebuilt rooms ($slot slot)',
     async ({ slot, savedId, offlineId, liveType, liveNum }) => {
@@ -447,13 +448,18 @@ describe('bootstrapYjsProvider', () => {
           add(doc, params)
         })
       replace(offline, { query: 'offline', type: 'images', gl: 'GB', hl: 'en', num: '50' })
-      replace(original, { apiKey: 'saved-test-key', type: 'news', gl: 'US', num: '20' })
+      replace(original, { apiKey: 'saved-test-key', type: 'news', gl: 'US', num: '10' })
+      const setNum = (doc: Y.Doc, num: string) => edit(doc, { ...tools(doc)[0].params, num })
+      setNum(original, '20')
       expect(tools(offline)[0].instanceId).toBe(tools(original)[0].instanceId)
       expect(tools(original)[0].params).not.toHaveProperty('hl')
 
       const rebuilt = new Y.Doc()
-      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
-      edit(rebuilt, { ...tools(rebuilt)[0].params, num: '10' })
+      if (slot === 'empty') setNum(original, '10')
+      const stored = JSON.parse(JSON.stringify(extractPersistedStateFromDoc(original, 'storage')))
+      setWorkflowState(rebuilt, stored, undefined, 'storage')
+      expect(readWorkflowSnapshot(rebuilt).blocks).toEqual(readWorkflowSnapshot(original).blocks)
+      if (slot === 'configured') setNum(rebuilt, '10')
       const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), {
         base,
         replay: [{ local: true, update: Y.encodeStateAsUpdate(offline, vector) }],

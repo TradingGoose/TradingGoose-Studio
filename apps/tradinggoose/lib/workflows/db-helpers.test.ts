@@ -8,7 +8,15 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
-import { readWorkflowSnapshot, setVariables, setWorkflowState } from '@/lib/yjs/workflow-session'
+import {
+  readWorkflowMap,
+  readWorkflowSnapshot,
+  setVariables,
+  setWorkflowState,
+  YJS_KEYS,
+} from '@/lib/yjs/workflow-session'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import { getBlock } from '@/blocks/registry'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
 
 const mockDb = {
@@ -829,6 +837,7 @@ describe('Database Helpers', () => {
     })
 
     it('saves sanitized Agent tools from a frozen snapshot without mutating the source', async () => {
+      vi.mocked(getBlock).mockReturnValue(AgentBlock)
       let capturedBlockInserts: any[] = []
       const workflowState = {
         blocks: {
@@ -846,9 +855,11 @@ describe('Database Helpers', () => {
                 type: 'tool-input',
                 value: [
                   {
+                    instanceId: 'tool-1',
                     type: 'custom-tool',
                     title: 'Valid tool',
                     toolId: 'custom_valid-tool',
+                    usageControl: 'auto',
                     schema: {
                       function: {
                         parameters: { type: 'object', properties: {} },
@@ -894,13 +905,18 @@ describe('Database Helpers', () => {
       expect(fields.reasoningEffort.value).toBe('high')
       expect(fields.tools.value).toEqual([
         {
+          instanceId: 'tool-1',
           type: 'custom-tool',
           title: 'Valid tool',
           toolId: 'custom_valid-tool',
+          usageControl: 'auto',
           schema: { function: { parameters: { type: 'object', properties: {} } } },
         },
       ])
-      expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual(fields)
+      const { toolDefaults, ...tools } = fields.tools
+      expect(toolDefaults).toEqual({ 'tool-1': ['usageControl'] })
+      expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual({ ...fields, tools })
+      expect(readWorkflowMap(doc).get(YJS_KEYS.BLOCKS).agent.subBlocks.tools).toEqual(tools)
       doc.destroy()
     })
 

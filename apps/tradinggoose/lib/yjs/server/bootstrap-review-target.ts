@@ -267,7 +267,8 @@ export async function createSavedReviewTargetBootstrapUpdate(
           parallels: workflowState.parallels,
           lastSaved: new Date(workflowState.lastSaved).toISOString(),
         }),
-        YJS_ORIGINS.SYSTEM
+        YJS_ORIGINS.SYSTEM,
+        'storage'
       )
       setVariables(doc, workflowState.variables, YJS_ORIGINS.SYSTEM)
     } else if (descriptor.entityKind === 'dashboard_widget') {
