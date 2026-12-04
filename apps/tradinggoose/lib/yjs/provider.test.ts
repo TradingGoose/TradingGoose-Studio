@@ -385,6 +385,49 @@ describe('bootstrapYjsProvider', () => {
     return original
   }
 
+  it.each(['empty', 'configured'])(
+    'rejects a staging workflow with a %s tool list before replaying offline edits',
+    async (list) => {
+      const server = createSerperWorkflow()
+      const tool = { type: 'serper', toolId: 'serper_search', params: { query: 'saved' } }
+      const selection = list === 'empty' ? [] : [{ ...tool, instanceId: 'tool-1' }]
+      write(server, selection)
+      const saved = readWorkflowSnapshot(server)
+      const rows = new Y.Map<Y.Map<unknown>>()
+      if (list === 'configured') {
+        const row = new Y.Map<unknown>()
+        row.set('tool', { ...tool, params: {} })
+        row.set('order', 0)
+        row.set('params', new Y.Map(Object.entries(tool.params)))
+        rows.set('tool-1', row)
+      }
+      server.getMap<Y.Map<unknown>>('subBlockFields').get('agent')!.set('tools', rows)
+
+      const offline = new Y.Doc()
+      const base = Y.encodeStateAsUpdate(offline)
+      offline.getMap('variables').set('pending', 'local edit')
+      const pending = { base, replay: [{ local: true, update: Y.encodeStateAsUpdate(offline) }] }
+      offline.destroy()
+      await expect(bootstrapSyncedProvider(Y.encodeStateAsUpdate(server), pending)).rejects.toThrow(
+        /workflow tool list/i
+      )
+      server.destroy()
+      const rejected = providerInstances.at(-1)!
+      expect(rejected.disconnect).toHaveBeenCalledOnce()
+      expect(rejected.destroy).toHaveBeenCalledOnce()
+      expect(rejected.doc.getMap('variables').has('pending')).toBe(false)
+      expect(rejected.ws.send).not.toHaveBeenCalled()
+
+      const rebuilt = new Y.Doc()
+      setWorkflowState(rebuilt, saved, undefined, 'storage')
+      const recovered = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(rebuilt), pending)
+      expect(tools(recovered.doc)).toEqual(selection)
+      expect(recovered.doc.getMap('variables').get('pending')).toBe('local edit')
+      recovered.dispose()
+      rebuilt.destroy()
+    }
+  )
+
   it.each(['kept', 'replaced before rebuild', 're-added to empty rebuilt room'] as const)(
     'replays offline parameters only onto their original tool (%s)',
     async (toolState) => {

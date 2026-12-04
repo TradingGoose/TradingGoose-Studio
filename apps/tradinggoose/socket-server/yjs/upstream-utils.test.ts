@@ -27,6 +27,14 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
+  readToolRows,
+  setToolRows,
+  TOOL_LIST_ID,
+  type ToolFields,
+  validateWorkflowToolLists,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
+import {
   acquireDocument,
   cleanupAllDocuments,
   discardDocument,
@@ -614,6 +622,7 @@ describe('document mutation queue', () => {
     mutate: (doc: Y.Doc) => void
     read: (doc: Y.Doc) => unknown
     afterReject?: () => void
+    checkPeer?: (doc: Y.Doc, peer: TestSocket) => Promise<void>
   }) {
     const source = new Y.Doc()
     const sender = new TestSocket()
@@ -667,12 +676,61 @@ describe('document mutation queue', () => {
       expect(peer.send).toHaveBeenCalledTimes(sentBeforeRejection)
       expect(sender.send).toHaveBeenCalledTimes(senderMessagesBeforeRejection)
       expect(persist).not.toHaveBeenCalled()
+      await input.checkPeer?.(doc, peer)
     } finally {
       sender.emit('close')
       peer.emit('close')
       source.destroy()
     }
   }
+
+  it('rejects a raw tool row and keeps the current tool editable', async () => {
+    const tools = (doc: Y.Doc) =>
+      doc.getMap<Y.Map<Y.Map<any>>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.get('tools')!
+    const tool = { type: 'serper', toolId: 'serper_search' }
+    const slot = 'builtin:serper'
+    await expectRejectedUpdate({
+      sessionId: 'workflow-tools',
+      descriptor: buildSavedEntityDescriptor('workflow', 'workflow-tools', 'workspace-1'),
+      seed: (doc) => {
+        const entries = new Y.Map<any>([[TOOL_LIST_ID, 'list-1']])
+        doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set('agent', new Y.Map([['tools', entries]]))
+        setToolRows(
+          entries,
+          { [slot]: { config: [{ ...tool, instanceId: `${slot}:list-1:0` }], order: [0] } },
+          {}
+        )
+      },
+      mutate: (doc) => {
+        tools(doc).set(
+          'tool-1',
+          new Y.Map<any>([
+            ['tool', tool],
+            ['order', 0],
+            ['params', new Y.Map([['query', 'stale search']])],
+          ])
+        )
+      },
+      read: (doc) => {
+        validateWorkflowToolLists(doc)
+        return tools(doc).toJSON()
+      },
+      checkPeer: async (doc, peer) => {
+        const client = new Y.Doc()
+        try {
+          Y.applyUpdate(client, Y.encodeStateAsUpdate(doc))
+          const before = Y.encodeStateVector(client)
+          const rows = readToolRows(tools(client))
+          const edited: ToolFields = { ...rows[slot], 'param:query': ['new search'] }
+          setToolRows(tools(client), { [slot]: edited }, rows)
+          peer.emit('message', createSyncUpdateMessage(Y.encodeStateAsUpdate(client, before)))
+          await vi.waitFor(() => expect(readToolRows(tools(doc))[slot]).toEqual(edited))
+        } finally {
+          client.destroy()
+        }
+      },
+    })
+  })
 
   it('rejects unsafe widget paths before merging them', async () => {
     await expectRejectedUpdate({

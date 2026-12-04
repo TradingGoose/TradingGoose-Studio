@@ -1,7 +1,8 @@
 import { isEqual } from 'lodash'
-import type * as Y from 'yjs'
+import * as Y from 'yjs'
 
 export const WORKFLOW_SUB_BLOCK_FIELDS = 'subBlockFields'
+export const TOOL_LIST_ID = '[]'
 
 // A field and its optional parameter dependencies always change together.
 export type ToolFields = Record<string, [value: any, parents?: [string, unknown][]]>
@@ -14,14 +15,26 @@ type ToolKey =
 
 // Removing generation n writes [id, n + 1]. Concurrent removals can only advance the generation.
 export function readToolGenerations(entries: Y.Map<any>): Map<string, number> {
+  if (typeof entries.get(TOOL_LIST_ID) !== 'string') {
+    throw new Error('Workflow tool list is missing its shared identity')
+  }
   const generations = new Map<string, number>()
-  for (const key of entries.keys()) {
+  for (const [key, value] of entries) {
+    if (value instanceof Y.Map) throw new Error('Unexpected nested record in workflow tool list')
     const parts = JSON.parse(key) as ToolKey
     if (parts.length !== 2) continue
     const [id, generation] = parts
     generations.set(id, Math.max(generations.get(id) ?? 0, generation))
   }
   return generations
+}
+
+export function validateWorkflowToolLists(doc: Y.Doc): void {
+  for (const fields of doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS).values()) {
+    for (const field of fields.values()) {
+      if (field instanceof Y.Map) readToolGenerations(field)
+    }
+  }
 }
 
 // The seed holds config and order. Explicit fields, including clears, take priority over defaults.

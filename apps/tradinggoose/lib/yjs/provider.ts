@@ -23,6 +23,7 @@ import {
   readToolRows,
   setToolRows,
   type ToolFields,
+  validateWorkflowToolLists,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
 
@@ -538,6 +539,7 @@ export async function bootstrapYjsProvider(
     const initialSync = waitForYjsSync(provider)
     provider.connect()
     await Promise.all([initialSync, lineage])
+    if (descriptor.entityKind === 'workflow' && descriptor.entityId) validateWorkflowToolLists(doc)
     replayYjsPendingLocalEdits(doc, pendingLocalEdits)
     ready = true
   } catch (error) {

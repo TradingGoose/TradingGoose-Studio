@@ -22,6 +22,7 @@ import {
   readToolGenerations,
   readToolRows,
   setToolRows,
+  TOOL_LIST_ID,
   type ToolFields,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
@@ -199,8 +200,6 @@ function readTools(entries: Y.Map<any>, storedDefaults?: StoredToolDefaults) {
       return tool
     })
 }
-
-const TOOL_LIST_ID = '[]'
 
 function ensureToolEntries(fields: Y.Map<any>, fieldId: string): Y.Map<any> {
   const existing = fields.get(fieldId)

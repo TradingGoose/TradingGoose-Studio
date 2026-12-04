@@ -38,6 +38,7 @@ import {
 } from '@/lib/yjs/server/entity-loaders'
 import { getYjsSnapshot, SocketServerBridgeError } from '@/lib/yjs/server/snapshot-bridge'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { validateWorkflowToolLists } from '@/lib/yjs/workflow-serializers'
 import {
   createWorkflowSnapshot,
   getMetadataMap,
@@ -271,6 +272,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
         'storage'
       )
       setVariables(doc, workflowState.variables, YJS_ORIGINS.SYSTEM)
+      validateDocument = validateWorkflowToolLists
     } else if (descriptor.entityKind === 'dashboard_widget') {
       const target = parseDashboardWidgetSessionId(descriptor.yjsSessionId)
       if (!target || target.identityId !== descriptor.entityId) {

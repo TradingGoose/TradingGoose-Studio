@@ -143,6 +143,8 @@ describe('reseedEntityListSessionFromDb', () => {
     const doc = new Y.Doc()
     try {
       Y.applyUpdate(doc, resolved.state)
+      expect(resolved.validateDocument).toBeTypeOf('function')
+      resolved.validateDocument!(doc)
       const agent = extractPersistedStateFromDoc(doc).blocks.agent
       expect(agent.subBlocks.tools).toEqual(tools)
       expect(extractPersistedStateFromDoc(doc, 'storage').blocks.agent).toEqual({
