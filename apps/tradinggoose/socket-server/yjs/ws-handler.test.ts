@@ -5,19 +5,15 @@
 import { EventEmitter } from 'node:events'
 import type { IncomingMessage } from 'http'
 import type { Duplex } from 'stream'
-import * as syncProtocol from '@y/protocols/sync'
-import * as encoding from 'lib0/encoding'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RawData, WebSocketServer } from 'ws'
 import * as Y from 'yjs'
 import { serializeYjsTransportEnvelope } from '@/lib/copilot/review-sessions/identity'
 import {
   YJS_CLOSE_CODE_AUTHORIZATION_REVOKED,
-  YJS_CLOSE_CODE_DOCUMENT_REJECTED,
   YJS_CLOSE_CODE_RETRY_REQUIRED,
   type YjsDocumentKind,
 } from '@/lib/copilot/review-sessions/types'
-import { readToolRows, setToolRows, type ToolFields } from '@/lib/yjs/workflow-serializers'
 import type { DocumentAdmission } from './upstream-utils'
 import { handleYjsUpgrade } from './ws-handler'
 
@@ -56,9 +52,6 @@ vi.mock('@/lib/logs/console/logger', () => ({
 vi.mock('./auth', () => ({
   authenticateYjsConnection: mocks.authenticate,
   YjsAuthError: mocks.YjsAuthError,
-}))
-vi.mock('@/lib/auth', () => ({
-  auth: { api: { verifyOneTimeToken: vi.fn(async () => ({ user: { id: 'user-1' } })) } },
 }))
 vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
   initializeSavedReviewTargetDocument: mocks.initialize,
@@ -109,17 +102,12 @@ function authentication(target: TestTarget) {
   }
 }
 
-function requestFor(
-  target: TestTarget,
-  accessMode: 'read' | 'write' = 'write',
-  wireSessionId?: string
-) {
+function requestFor(target: TestTarget, accessMode: 'read' | 'write' = 'write') {
   const params = new URLSearchParams({
     ...serializeYjsTransportEnvelope(authentication(target).envelope),
     token: 'test-token',
     accessMode,
   })
-  if (wireSessionId) params.set('sessionId', wireSessionId)
   return {
     url: `/yjs/${encodeURIComponent(target.sessionId)}?${params}`,
     headers: { host: 'localhost:3000' },
@@ -200,58 +188,6 @@ beforeEach(() => {
 })
 
 describe('handleYjsUpgrade', () => {
-  it('rejects a buffered update from an incompatible workflow editor before it touches the room', async () => {
-    const target = { sessionId: 'workflow-1', entityKind: 'workflow' }
-    const live = new Y.Doc()
-    documents.set(target.sessionId, { doc: live, seeded: true })
-    const tools = new Y.Map<any>([['[]', 'list-1']])
-    live.getMap('subBlockFields').set('agent', new Y.Map([['tools', tools]]))
-    const stale = new Y.Doc()
-    Y.applyUpdate(stale, Y.encodeStateAsUpdate(live))
-    const before = Y.encodeStateVector(stale)
-    const saved: ToolFields = {
-      order: [0],
-      config: [
-        {
-          instanceId: 'builtin:serper:list-1:0',
-          type: 'serper',
-          toolId: 'serper_search',
-          params: {},
-        },
-      ],
-    }
-    setToolRows(tools, { 'builtin:serper': saved }, {})
-    const oldTools = stale.getMap<Y.Map<Y.Map<any>>>('subBlockFields').get('agent')!.get('tools')!
-    oldTools.set(JSON.stringify(['builtin:serper', 0, null]), {
-      ...saved,
-      'param:query': ['v3 search'],
-    })
-    const frame = encoding.createEncoder()
-    encoding.writeVarUint(frame, 0)
-    syncProtocol.writeUpdate(frame, Y.encodeStateAsUpdate(stale, before))
-    stale.destroy()
-
-    const { authenticateYjsConnection } = await vi.importActual<typeof import('./auth')>('./auth')
-    mocks.authenticate.mockImplementationOnce(authenticateYjsConnection)
-    const wss = websocketServer([Buffer.from(encoding.toUint8Array(frame))])
-    handleYjsUpgrade(
-      wss,
-      requestFor(target, 'write', `workflow-v3:${target.sessionId}`),
-      {} as Duplex,
-      Buffer.alloc(0)
-    )
-    await tick()
-    expect(mocks.close).toHaveBeenCalledWith(
-      YJS_CLOSE_CODE_DOCUMENT_REJECTED,
-      'Failed to attach Yjs session'
-    )
-    expect(mocks.acquire).not.toHaveBeenCalled()
-    expect(readToolRows(tools)).toEqual({ 'builtin:serper': saved })
-    const edited: ToolFields = { ...saved, 'param:query': ['new search'] }
-    setToolRows(tools, { 'builtin:serper': edited }, readToolRows(tools))
-    expect(readToolRows(tools)).toEqual({ 'builtin:serper': edited })
-  })
-
   it('upgrades once before authentication and rejects shutdown races', async () => {
     const target = { sessionId: 'workflow-shutdown-race', entityKind: 'workflow' }
     let resolveAuthentication!: (value: unknown) => void

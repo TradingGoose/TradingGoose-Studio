@@ -310,13 +310,6 @@ export function buildReviewTargetDescriptorFromEnvelope(
   throw new Error('Invalid Yjs target kind')
 }
 
-// Version the workflow wire format so incompatible tool updates cannot enter a live room.
-function wireSessionPrefix(envelope: YjsTransportEnvelope): string {
-  return envelope.targetKind === 'entity' && envelope.entityKind === 'workflow'
-    ? 'workflow-v4:'
-    : ''
-}
-
 /**
  * Serializes a YjsTransportEnvelope into a flat key/value record
  * suitable for websocket query params and snapshot query strings.
@@ -326,7 +319,7 @@ export function serializeYjsTransportEnvelope(
 ): Record<string, string> {
   const result: Record<string, string> = {
     targetKind: envelope.targetKind,
-    sessionId: wireSessionPrefix(envelope) + envelope.sessionId,
+    sessionId: envelope.sessionId,
     entityKind: envelope.entityKind,
   }
 
@@ -363,9 +356,6 @@ export function parseYjsTransportEnvelope(
     entityId: normalizeNullableString(payload.entityId),
   }
 
-  const prefix = wireSessionPrefix(envelope)
-  if (!envelope.sessionId.startsWith(prefix)) throw new Error('Incompatible workflow Yjs format')
-  envelope.sessionId = envelope.sessionId.slice(prefix.length)
   buildReviewTargetDescriptorFromEnvelope(envelope)
   return envelope
 }

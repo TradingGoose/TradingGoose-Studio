@@ -81,11 +81,11 @@ describe('review target identity helpers', () => {
     })
     expect(buildReviewTargetDescriptorFromEnvelope(envelope)).toEqual(descriptor)
     const wire = serializeYjsTransportEnvelope(envelope)
-    expect(() =>
-      buildReviewTargetDescriptorFromEnvelope({ ...envelope, sessionId: wire.sessionId! })
-    ).toThrow('sessionId must equal entityId')
+    expect(wire.sessionId).toBe(descriptor.entityId)
     expect(parseYjsTransportEnvelope(wire)).toEqual(envelope)
-    expect(() => parseYjsTransportEnvelope({ ...wire, sessionId: descriptor.entityId })).toThrow()
+    expect(() => parseYjsTransportEnvelope({ ...wire, sessionId: 'workflow-2' })).toThrow(
+      'sessionId must equal entityId'
+    )
   })
 
   it('round-trips canonical entity-list envelopes and rejects entity targets', () => {
