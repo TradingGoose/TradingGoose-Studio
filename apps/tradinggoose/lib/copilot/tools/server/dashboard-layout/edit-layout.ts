@@ -1,4 +1,3 @@
-import { DASHBOARD_LAYOUT_STRUCTURE_DOCUMENT_FORMAT } from '@/lib/copilot/document-formats'
 import { CopilotTool } from '@/lib/copilot/registry'
 import {
   type BaseServerTool,
@@ -28,11 +27,6 @@ export const editLayoutServerTool: BaseServerTool<EditLayoutArgs, any> = {
   name: CopilotTool.edit_layout,
   async execute(args, context) {
     const entityId = requireEntityId(args, 'edit_layout')
-    if (args.documentFormat && args.documentFormat !== DASHBOARD_LAYOUT_STRUCTURE_DOCUMENT_FORMAT) {
-      throw new Error(
-        `Unsupported documentFormat "${args.documentFormat}". Expected ${DASHBOARD_LAYOUT_STRUCTURE_DOCUMENT_FORMAT}`
-      )
-    }
     const { userId: ownerUserId, workspaceId } = await verifySavedEntityContext(
       context,
       'dashboard_layout',

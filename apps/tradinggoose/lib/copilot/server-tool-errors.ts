@@ -220,7 +220,7 @@ export function buildCopilotServerToolErrorResponse(
   }
   if (
     toolName === 'edit_workflow_variable' &&
-    /^(Invalid edited workflow variables:|Duplicate workflow variable|Unsupported workflow variable|Unsupported documentFormat ")/.test(
+    /^(Invalid edited workflow variables:|Duplicate workflow variable|Unsupported workflow variable)/.test(
       message
     )
   ) {
