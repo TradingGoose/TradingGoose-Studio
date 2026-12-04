@@ -55,6 +55,38 @@ describe('workflow session fields', () => {
     doc.destroy()
   })
 
+  it('checks only the affected surviving blocks in a multi-block edit', () => {
+    const doc = new Y.Doc()
+    const blocks = readWorkflowSubBlockFieldsMap(doc)
+    const addBlock = (id: string) => {
+      const tools = new Y.Map<unknown>([[TOOL_LIST_ID, id]])
+      const fields = new Y.Map<unknown>([['tools', tools]])
+      blocks.set(id, fields)
+      return { fields, tools, read: vi.spyOn(tools, 'get') }
+    }
+    const toolEdit = addBlock('tool-edit')
+    const fieldEdit = addBlock('field-edit')
+    const previous = addBlock('replaced')
+    const removed = addBlock('removed')
+    const untouched = addBlock('untouched')
+    const readUntouchedFields = vi.spyOn(untouched.fields, 'values')
+
+    doc.transact((transaction) => {
+      toolEdit.tools.set(JSON.stringify(['builtin:serper', 1]), true)
+      fieldEdit.fields.set('enabled', true)
+      const replacement = addBlock('replaced')
+      blocks.delete('removed')
+      validateWorkflowToolLists(doc, transaction)
+      expect(replacement.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    })
+    expect(toolEdit.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    expect(fieldEdit.read).toHaveBeenCalledWith(TOOL_LIST_ID)
+    expect(previous.read).not.toHaveBeenCalled()
+    expect(removed.read).not.toHaveBeenCalled()
+    expect(readUntouchedFields).not.toHaveBeenCalled()
+    doc.destroy()
+  })
+
   it('checks tool lists inside a newly received block', () => {
     const source = new Y.Doc()
     ensureWorkflowBlockFieldsMap(source, 'agent').set('tools', new Y.Map())
@@ -67,6 +99,17 @@ describe('workflow session fields', () => {
     ).toThrow('Workflow tool list is missing its shared identity')
     candidate.destroy()
     source.destroy()
+  })
+
+  it('rejects a stored null block during incremental validation', () => {
+    const doc = new Y.Doc()
+    expect(() =>
+      doc.transact((transaction) => {
+        doc.getMap(YJS_KEYS.SUB_BLOCK_FIELDS).set('agent', null)
+        validateWorkflowToolLists(doc, transaction)
+      })
+    ).toThrow()
+    doc.destroy()
   })
 
   it('materializes canonical fields, derives outputs, and preserves null and synthetic values', () => {

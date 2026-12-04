@@ -30,18 +30,25 @@ export function readToolGenerations(entries: Y.Map<any>): Map<string, number> {
 }
 
 export function validateWorkflowToolLists(doc: Y.Doc, transaction?: Y.Transaction): void {
+  // A first remote update can record the root before getMap materializes it as a Y.Map.
+  const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+  if (transaction && !root) return
+  const blocks = doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
+  const changedBlocks = new Set<Y.Map<unknown>>()
   if (transaction) {
-    // A new subtree is reported as a change to its containing map.
-    const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
-    if (!root) return
-    const mapsChanged = [...transaction.changed.keys()].some(
-      (type) =>
-        type === root ||
-        (type instanceof Y.Map && (type.parent === root || type.parent?.parent === root))
-    )
-    if (!mapsChanged) return
+    for (const [type, keys] of transaction.changed) {
+      if (type === root) {
+        for (const id of keys) {
+          if (id !== null && blocks.has(id)) changedBlocks.add(blocks.get(id)!)
+        }
+      } else if (type instanceof Y.Map) {
+        const parent = type.parent
+        if (parent === blocks) changedBlocks.add(type)
+        else if (parent instanceof Y.Map && parent.parent === blocks) changedBlocks.add(parent)
+      }
+    }
   }
-  for (const fields of doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS).values()) {
+  for (const fields of transaction ? changedBlocks : blocks.values()) {
     for (const field of fields.values()) {
       if (field instanceof Y.Map) readToolGenerations(field)
     }
