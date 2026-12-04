@@ -11,6 +11,7 @@ import { getBlock } from '@/blocks/registry'
 import { Serializer } from '@/serializer'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import { TOOL_LIST_ID, validateWorkflowToolLists } from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
@@ -31,6 +32,43 @@ import {
 vi.unmock('@/blocks/registry')
 
 describe('workflow session fields', () => {
+  it('validates tool map changes without reading tool lists on text edits or node moves', () => {
+    const doc = new Y.Doc()
+    const fields = ensureWorkflowBlockFieldsMap(doc, 'agent')
+    const script = new Y.Text()
+    const tools = new Y.Map([[TOOL_LIST_ID, 'list-1']])
+    fields.set('script', script)
+    fields.set('tools', tools)
+    const readList = vi.spyOn(tools, 'get')
+    doc.transact((transaction) => {
+      script.insert(0, 'a')
+      readWorkflowMap(doc).set('blocks', { agent: { position: { x: 20, y: 5 } } })
+      validateWorkflowToolLists(doc, transaction)
+    })
+    expect(readList).not.toHaveBeenCalled()
+    expect(() =>
+      doc.transact((transaction) => {
+        tools.delete(TOOL_LIST_ID)
+        validateWorkflowToolLists(doc, transaction)
+      })
+    ).toThrow('Workflow tool list is missing its shared identity')
+    doc.destroy()
+  })
+
+  it('checks tool lists inside a newly received block', () => {
+    const source = new Y.Doc()
+    ensureWorkflowBlockFieldsMap(source, 'agent').set('tools', new Y.Map())
+    const candidate = new Y.Doc()
+    expect(() =>
+      candidate.transact((transaction) => {
+        Y.applyUpdate(candidate, Y.encodeStateAsUpdate(source))
+        validateWorkflowToolLists(candidate, transaction)
+      })
+    ).toThrow('Workflow tool list is missing its shared identity')
+    candidate.destroy()
+    source.destroy()
+  })
+
   it('materializes canonical fields, derives outputs, and preserves null and synthetic values', () => {
     const doc = new Y.Doc()
     setWorkflowState(

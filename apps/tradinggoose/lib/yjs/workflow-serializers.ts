@@ -29,7 +29,18 @@ export function readToolGenerations(entries: Y.Map<any>): Map<string, number> {
   return generations
 }
 
-export function validateWorkflowToolLists(doc: Y.Doc): void {
+export function validateWorkflowToolLists(doc: Y.Doc, transaction?: Y.Transaction): void {
+  if (transaction) {
+    // A new subtree is reported as a change to its containing map.
+    const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+    if (!root) return
+    const mapsChanged = [...transaction.changed.keys()].some(
+      (type) =>
+        type === root ||
+        (type instanceof Y.Map && (type.parent === root || type.parent?.parent === root))
+    )
+    if (!mapsChanged) return
+  }
   for (const fields of doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS).values()) {
     for (const field of fields.values()) {
       if (field instanceof Y.Map) readToolGenerations(field)

@@ -45,6 +45,7 @@ import {
   setVariables,
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
+import type { DocumentValidator } from '@/socket-server/yjs/upstream-utils'
 import {
   collectDashboardTopologyReferences,
   type DashboardLayoutDocument,
@@ -241,7 +242,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
 ): Promise<{
   descriptor: ReviewTargetDescriptor
   state: Uint8Array
-  validateDocument?: (doc: Y.Doc) => void
+  validateDocument?: DocumentValidator
 }> {
   if (!descriptor.entityId) {
     throw new ReviewTargetBootstrapError(404, 'Saved entity id is required')
@@ -250,7 +251,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
   const doc = new Y.Doc()
   try {
     let resolvedWorkspaceId: string | null = descriptor.workspaceId
-    let validateDocument: ((doc: Y.Doc) => void) | undefined
+    let validateDocument: DocumentValidator | undefined
     if (descriptor.entityKind === 'workflow') {
       const workflowState = await loadWorkflowBootstrapStateFromDb(descriptor.entityId, readStore)
       if (!workflowState) {
