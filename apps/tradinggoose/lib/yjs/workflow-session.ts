@@ -150,7 +150,7 @@ function encodeToolFields(
   if (!params || typeof params !== 'object' || Array.isArray(params)) return fields
 
   config.params = {}
-  const previousParams = previous && decodeToolFields(tool.instanceId, previous).params
+  const previousParams = previous && decodeToolFields(previous).params
   const block = getBlock(tool.type)
   const parameterConfig =
     block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
@@ -176,8 +176,8 @@ function encodeToolFields(
   return fields
 }
 
-function decodeToolFields(instanceId: string, fields: ToolFields) {
-  const tool = { instanceId, ...fields.config[0] }
+function decodeToolFields(fields: ToolFields) {
+  const tool = { ...fields.config[0] }
   if (fields.isExpanded) tool.isExpanded = fields.isExpanded[0]
   if (fields.usageControl) tool.usageControl = fields.usageControl[0]
   const params = Object.create(null)
@@ -209,7 +209,7 @@ function readTools(entries: Y.Map<any>, storedDefaults?: StoredToolDefaults) {
   return Object.entries(readToolRows(entries, defaults))
     .sort(([idA, a], [idB, b]) => a.order[0] - b.order[0] || idA.localeCompare(idB))
     .map(([id, fields]) => {
-      const tool = decodeToolFields(id, fields)
+      const tool = decodeToolFields(fields)
       if (storedDefaults && defaults?.[id])
         storedDefaults[tool.instanceId] = Object.keys(defaults[id])
       return tool

@@ -337,10 +337,8 @@ describe('useWorkflowMutations', () => {
       doc = moving
       renderToStaticMarkup(React.createElement(Harness))
       const position = { x: 10, y: 20 }
-      mutations.updateBlockPositions([
-        { id: 'agent', position },
-        { id: 'other', position },
-      ])
+      mutations.updateBlockPosition('agent', position)
+      mutations.updateBlockPosition('other', position)
 
       const room = new Y.Doc()
       Y.applyUpdate(room, seed)
@@ -491,17 +489,13 @@ describe('useWorkflowMutations', () => {
         )
       )
       expectPersisted(['child'])
-      await act(async () => editor.mutations.setBlockTriggerMode('upstream', true))
+      await act(async () => editor.mutations.toggleBlockEnabled('upstream'))
       expectPersisted(['child'])
 
       await act(async () => editor.mutations.updateParentId('child', 'other-container', 'parent'))
       expect(expectPersisted([])[mapKey]['other-container'].nodes).toEqual(['child'])
 
-      await act(async () => {
-        editor.mutations.updateParentIds([
-          { id: 'child', parentId: 'container-1', extent: 'parent' },
-        ])
-      })
+      await act(async () => editor.mutations.updateParentId('child', 'container-1', 'parent'))
       expect(expectPersisted(['child'])[mapKey]['other-container'].nodes).toEqual([])
 
       await act(async () => {
@@ -754,9 +748,7 @@ describe('useWorkflowMutations', () => {
       mutations?.deleteVariable('variable-1'),
       mutations?.duplicateVariable('variable-1'),
     ]).toEqual(['', false, false, null])
-    mutations?.replaceWorkflowState({ blocks: {}, edges: [], loops: {}, parallels: {} })
-
-    expect(transactWorkflow).toHaveBeenCalledTimes(5)
+    expect(transactWorkflow).toHaveBeenCalledTimes(4)
     expect(Y.encodeStateAsUpdate(doc)).toEqual(before)
   })
 
@@ -1054,7 +1046,7 @@ describe('useWorkflowField', () => {
     for (const client of clients) client.destroy()
   })
 
-  it('keeps provider and synthetic field edits undoable through removal and clear', async () => {
+  it('keeps provider and synthetic field edits undoable through removal and replacement', async () => {
     vi.resetModules()
     const fields = await import('./workflow-session')
     const doc = new Y.Doc()
@@ -1147,7 +1139,9 @@ describe('useWorkflowField', () => {
     expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
     await act(async () => mutations.addBlock('block-1', 'function', 'Script', { x: 0, y: 0 }))
     expect(field.value).toBe('return 1')
-    await act(async () => mutations.clear())
+    await act(async () =>
+      fields.setWorkflowState(doc, fields.createWorkflowSnapshot(), YJS_ORIGINS.SYSTEM)
+    )
     expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
     expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     undo.destroy()

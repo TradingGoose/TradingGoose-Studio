@@ -14,7 +14,6 @@ import {
 
 const mockAddBlock = vi.hoisted(() => vi.fn())
 const mockUpdateBlockPosition = vi.hoisted(() => vi.fn())
-const mockUpdateBlockPositions = vi.hoisted(() => vi.fn())
 const mockSetSubBlockValue = vi.hoisted(() => vi.fn())
 const mockSession = vi.hoisted(() => ({
   readWorkflowSnapshot: vi.fn(),
@@ -37,7 +36,6 @@ vi.mock('@/lib/yjs/use-workflow-doc', () => ({
   useWorkflowMutations: () => ({
     addBlock: mockAddBlock,
     updateBlockPosition: mockUpdateBlockPosition,
-    updateBlockPositions: mockUpdateBlockPositions,
     setSubBlockValue: mockSetSubBlockValue,
   }),
 }))
@@ -66,7 +64,6 @@ describe('useWorkflowEditorActions', () => {
   beforeEach(() => {
     mockAddBlock.mockReset()
     mockUpdateBlockPosition.mockReset()
-    mockUpdateBlockPositions.mockReset()
     mockSetSubBlockValue.mockReset()
     mockSession.readWorkflowSnapshot.mockReset()
     mockUseWorkflowRegistry.mockClear()
