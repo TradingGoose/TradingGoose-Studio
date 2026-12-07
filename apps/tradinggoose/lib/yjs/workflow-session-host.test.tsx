@@ -139,11 +139,9 @@ describe('WorkflowSessionProvider', () => {
       })
 
       await renderSession('workflow-b')
-      expect(mocks.observations).not.toHaveBeenCalledWith({
-        workflowId: 'workflow-b',
-        doc: workflowADoc,
-        canEdit: true,
-      })
+      expect(mocks.observations).not.toHaveBeenCalledWith(
+        expect.objectContaining({ workflowId: 'workflow-b', doc: workflowADoc })
+      )
       expect(mocks.observations).toHaveBeenCalledWith({
         workflowId: 'workflow-b',
         doc: null,
