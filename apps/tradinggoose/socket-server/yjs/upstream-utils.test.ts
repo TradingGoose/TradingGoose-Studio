@@ -914,6 +914,13 @@ describe('document mutation queue', () => {
           }
         }
         await transmit(second, updates[second])
+        const decoder = decoding.createDecoder(sockets[second].send.mock.lastCall![0])
+        expect(decoding.readVarUint(decoder)).toBe(YJS_MESSAGE_LIFECYCLE)
+        const rejection = decodeYjsLifecycleMessage(decoder)
+        if (rejection.type !== 'update-rejected') throw new Error('Expected rejection')
+        expect(Y.snapshotContainsUpdate(rejection.before, updates[first])).toBe(true)
+        expect(Y.snapshotContainsUpdate(rejection.before, updates[second])).toBe(false)
+        expect(Y.snapshotContainsUpdate(rejection.rejected, updates[second])).toBe(true)
         for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
         for (const client of [doc, ...clients]) {
           validateWorkflowToolLists(getToolInputFields, client)

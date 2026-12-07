@@ -12,7 +12,7 @@ export type YjsLifecycleMessage =
   | { type: 'checkpoint'; lineageId: string; snapshot: Y.Snapshot; requestId?: string }
   | { type: 'persist-request'; requestId: string; identityName?: string }
   | { type: 'persist-error'; requestId: string; error: string }
-  | { type: 'update-rejected'; correction: Uint8Array }
+  | { type: 'update-rejected'; correction: Uint8Array; before: Y.Snapshot; rejected: Y.Snapshot }
 
 function lifecycleEncoder(type: number): encoding.Encoder {
   const encoder = encoding.createEncoder()
@@ -47,16 +47,27 @@ export function encodeYjsPersistError(requestId: string, error: string): Uint8Ar
   return encoding.toUint8Array(encoder)
 }
 
-export function encodeYjsUpdateRejection(correction: Uint8Array): Uint8Array {
+export function encodeYjsUpdateRejection(
+  correction: Uint8Array,
+  before: Y.Snapshot,
+  rejected: Y.Snapshot
+): Uint8Array {
   const encoder = lifecycleEncoder(UPDATE_REJECTED)
   encoding.writeVarUint8Array(encoder, correction)
+  encoding.writeVarUint8Array(encoder, Y.encodeSnapshot(before))
+  encoding.writeVarUint8Array(encoder, Y.encodeSnapshot(rejected))
   return encoding.toUint8Array(encoder)
 }
 
 export function decodeYjsLifecycleMessage(decoder: decoding.Decoder): YjsLifecycleMessage {
   const type = decoding.readVarUint(decoder)
   if (type === UPDATE_REJECTED)
-    return { type: 'update-rejected', correction: decoding.readVarUint8Array(decoder) }
+    return {
+      type: 'update-rejected',
+      correction: decoding.readVarUint8Array(decoder),
+      before: Y.decodeSnapshot(decoding.readVarUint8Array(decoder)),
+      rejected: Y.decodeSnapshot(decoding.readVarUint8Array(decoder)),
+    }
   if (type === CHECKPOINT) {
     const lineageId = decoding.readVarString(decoder)
     const snapshot = Y.decodeSnapshot(decoding.readVarUint8Array(decoder))

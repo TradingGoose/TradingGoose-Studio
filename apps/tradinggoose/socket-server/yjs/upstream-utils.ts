@@ -417,11 +417,12 @@ function applySyncMessage(
         }, conn)
       } catch (error) {
         if (!(error instanceof WorkflowGraphConflictError)) throw error
+        const rejected = Y.snapshot(staged)
         undoManager.undo()
         validateDocument(staged)
         // Include the incoming structs and their inverse so the author's subsequent edits can sync.
         acceptedUpdate = Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc))
-        rejection = encodeYjsUpdateRejection(acceptedUpdate)
+        rejection = encodeYjsUpdateRejection(acceptedUpdate, Y.snapshot(doc), rejected)
       }
       Y.applyUpdate(doc, acceptedUpdate, conn)
       if (rejection) send(doc, conn, rejection)

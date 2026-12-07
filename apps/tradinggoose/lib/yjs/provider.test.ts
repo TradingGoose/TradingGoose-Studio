@@ -16,6 +16,7 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
+import { rewriteWorkflowContentReferences } from './workflow-reference-rewrite'
 import { validateWorkflowToolLists } from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
@@ -26,6 +27,7 @@ import {
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldsMap,
   readWorkflowSubBlockFieldValue,
+  setWorkflowBlock,
   setWorkflowState,
   setWorkflowSubBlockValues,
 } from './workflow-session'
@@ -410,6 +412,92 @@ describe('bootstrapYjsProvider', () => {
     return { blocks, edges }
   }
 
+  it.each(['base', 'winner', 'newer reference'])(
+    'recovers valid edits without replaying a rejected rename (%s)',
+    async (savedState) => {
+      const server = createSerperWorkflow()
+      addConnectedBlock(server)
+      setWorkflowSubBlockValues(server, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: '<other.result>' },
+      ])
+      const initial = readWorkflowSnapshot(server)
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      const provider = client.provider as unknown as MockWebsocketProvider
+      const rename = (doc: Y.Doc, id: string) =>
+        doc.transact(() => {
+          const block = readWorkflowSnapshot(doc).blocks[id]
+          setWorkflowBlock(doc, id, { ...block, name: 'Shared' })
+          rewriteWorkflowContentReferences(
+            doc,
+            new RegExp(`<${block.name.toLowerCase()}(?=[.>])`, 'gi'),
+            '<shared'
+          )
+        }, YJS_ORIGINS.USER)
+      rename(server, 'agent')
+      const winner = readWorkflowSnapshot(server)
+      client.doc.getMap('variables').set('before', 'accepted but not persisted')
+      Y.applyUpdate(
+        server,
+        Y.encodeStateAsUpdate(client.doc, Y.encodeStateVector(server)),
+        provider
+      )
+      const rejectedBase = Y.encodeStateVector(client.doc)
+      rename(client.doc, 'other')
+      const update = Y.encodeStateAsUpdate(client.doc, rejectedBase)
+      client.doc.getMap('variables').set('inflight', 'not in rejected batch')
+      provider.receive(
+        createSyncUpdateMessage(Y.encodeStateAsUpdate(server, Y.encodeStateVector(client.doc)))
+      )
+      const before = Y.snapshot(server)
+      const serverVector = Y.encodeStateVector(server)
+      const undo = new Y.UndoManager(server, {
+        trackedOrigins: new Set([provider]),
+        ignoreRemoteMapChanges: true,
+      })
+      const rebuilt = new Y.Doc()
+      try {
+        Y.applyUpdate(server, update, provider)
+        const rejected = Y.snapshot(server)
+        expect(() => validateWorkflowToolLists(getToolInputFields, server)).toThrow(
+          /Duplicate block name/
+        )
+        undo.undo()
+        expect(() => validateWorkflowToolLists(getToolInputFields, server)).not.toThrow()
+        provider.receive(
+          encodeYjsUpdateRejection(Y.encodeStateAsUpdate(server, serverVector), before, rejected)
+        )
+        expect(readWorkflowSnapshot(client.doc).blocks.other.name).toBe('Other')
+        client.doc.getMap('variables').set('after', 'valid later edit')
+        setWorkflowState(rebuilt, savedState === 'base' ? initial : winner)
+        if (savedState === 'newer reference')
+          setWorkflowSubBlockValues(rebuilt, [
+            { blockId: 'agent', subBlockId: 'userPrompt', value: '<remote.result>' },
+          ])
+        const recovered = await recoverInRoom(client, rebuilt)
+        try {
+          const { blocks } = readWorkflowSnapshot(recovered.doc)
+          expect(blocks.agent.name).toBe(savedState === 'base' ? 'Agent' : 'Shared')
+          expect(blocks.other.name).toBe('Other')
+          expect(blocks.agent.subBlocks.userPrompt.value).toBe(
+            savedState === 'newer reference' ? '<remote.result>' : '<other.result>'
+          )
+          expect(recovered.doc.getMap('variables').toJSON()).toEqual({
+            before: 'accepted but not persisted',
+            inflight: 'not in rejected batch',
+            after: 'valid later edit',
+          })
+        } finally {
+          recovered.dispose()
+        }
+      } finally {
+        undo.destroy()
+        client.dispose()
+        server.destroy()
+        rebuilt.destroy()
+      }
+    }
+  )
+
   it('clears rejected undo history without disabling ordinary collaborative undo', async () => {
     const server = createSerperWorkflow()
     const prompt = (doc: Y.Doc, value: string) =>
@@ -444,14 +532,20 @@ describe('bootstrapYjsProvider', () => {
       )
       expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
 
+      const before = Y.snapshot(server)
       Y.applyUpdate(server, Y.encodeStateAsUpdate(doc, Y.encodeStateVector(server)), provider)
+      const rejected = Y.snapshot(server)
       undo.undo()
       const received: unknown[] = []
       doc.on('update', (_update, origin, _doc, transaction) => {
         received.push({ origin, rejected: transaction.meta.get('update-rejected') })
       })
       provider.receive(
-        encodeYjsUpdateRejection(Y.encodeStateAsUpdate(server, Y.encodeStateVector(doc)))
+        encodeYjsUpdateRejection(
+          Y.encodeStateAsUpdate(server, Y.encodeStateVector(doc)),
+          before,
+          rejected
+        )
       )
       expect(received).toEqual([{ origin: provider, rejected: true }])
       expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({

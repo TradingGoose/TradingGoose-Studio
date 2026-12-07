@@ -527,6 +527,15 @@ export async function bootstrapYjsProvider(
         transaction.meta.set(message.type, true)
         Y.applyUpdate(doc, message.correction, provider)
       }, provider)
+      // Retire rejected frames, keeping earlier unsaved edits and all replay baselines.
+      for (const entry of localEdits?.replay ?? []) {
+        if (
+          entry.pending &&
+          Y.snapshotContainsUpdate(message.rejected, entry.update) &&
+          !Y.snapshotContainsUpdate(message.before, entry.update)
+        )
+          entry.pending = false
+      }
       return
     }
     if (message.type !== 'checkpoint') return
