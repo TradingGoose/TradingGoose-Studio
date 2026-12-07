@@ -1,4 +1,5 @@
 import * as mastraLlm from '@mastra/core/llm'
+import { toStandardSchema } from '@mastra/core/schema'
 import { InMemoryStore } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
@@ -85,9 +86,6 @@ import { executeTool, getToolAsync } from '@/tools'
 import { elasticsearchSearchTool } from '@/tools/elasticsearch'
 import { exaGetContentsTool, exaSearchTool } from '@/tools/exa'
 import { createLLMToolSchema, filterSchemaForLLM, getConfiguredToolParamIds } from '@/tools/params'
-import { updateEventDefinitionTool } from '@/tools/posthog/update_event_definition'
-import { updatePropertyDefinitionTool } from '@/tools/posthog/update_property_definition'
-import { updateSurveyTool } from '@/tools/posthog/update_survey'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
 
@@ -172,7 +170,11 @@ const customDefinition: ToolConfig = {
   inputSchema: schema,
   request: { url: '/api/function/execute', method: 'POST', headers: () => ({}) },
 }
-function fixture(text = 'Native response', toolText?: string) {
+function fixture(
+  text = 'Native response',
+  toolText?: string,
+  input = { query: 'generated' } as Record<string, unknown>
+) {
   return new MastraLanguageModelV2Mock({
     doGenerate: async (options) => ({
       content:
@@ -183,7 +185,7 @@ function fixture(text = 'Native response', toolText?: string) {
                 type: 'tool-call' as const,
                 toolCallId: crypto.randomUUID(),
                 toolName: options.toolChoice.toolName,
-                input: '{"query":"generated"}',
+                input: JSON.stringify(input),
               },
             ]
           : [{ type: 'text' as const, text }],
@@ -253,43 +255,119 @@ async function invokeGenerated(
 }
 
 describe('Agent input ownership', () => {
-  describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved references', (family) => {
+  describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved inputs', (family) => {
     it.each(
-      [false, true].flatMap((stream) =>
-        [
-          { label: 'empty reference', saved: '<variable.owned>', value: '', owned: true },
-          { label: 'null reference', saved: '<variable.owned>', value: null, owned: true },
-          {
-            label: 'nullable text template',
-            saved: 'prefix <variable.owned>',
-            value: null,
-            expected: 'prefix ',
-            owned: true,
-          },
-          { label: 'literal empty', saved: '', value: '', owned: false },
-          { label: 'literal null', saved: null, value: null, owned: false },
-        ].map((test) => ({
-          ...test,
-          expected: 'expected' in test ? test.expected : test.value,
-          stream,
-        }))
-      )
+      [
+        ...['', null, undefined].map((value) => ({ saved: '<variable.owned>', value })),
+        ...['', null].map((value) => ({ saved: '<variable.owned>', value, stream: true })),
+        { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
+        ...[undefined, null, ''].map((value) => ({ saved: value, value, owned: false })),
+        ...['fixed', ' ', false, 0, [], {}, ['item'], { nested: null }].map((value) => ({
+          saved: value,
+          value,
+        })),
+        { value: [{ id: 1 }], variableType: 'array', type: 'string', expected: '[{"id":1}]' },
+        { value: { id: 1 }, variableType: 'object', type: 'string', expected: '{"id":1}' },
+        { value: 123, variableType: 'number', type: 'string', expected: '123' },
+        { value: false, variableType: 'boolean', type: 'string', expected: 'false' },
+        { value: 0, variableType: 'number', expected: '0' },
+        { value: [1], variableType: 'array', type: 'array' },
+        { value: { id: 1 }, variableType: 'object', type: 'object' },
+        { value: 0, variableType: 'number', type: 'number' },
+        { value: false, variableType: 'boolean', type: 'boolean' },
+        ...(family === 'built-in'
+          ? []
+          : [
+              {
+                value: 123,
+                variableType: 'number',
+                property: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                expected: '123',
+              },
+              {
+                value: [1],
+                variableType: 'array',
+                property: { allOf: [{ type: 'string' }, { pattern: '^\\[' }] },
+                expected: '[1]',
+              },
+              {
+                value: false,
+                variableType: 'boolean',
+                property: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                expected: 'false',
+              },
+              {
+                value: 123,
+                variableType: 'number',
+                property: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+              },
+              {
+                value: [1],
+                variableType: 'array',
+                property: { anyOf: [{ type: 'string' }, { type: 'array' }] },
+              },
+              {
+                value: null,
+                property: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              },
+              {
+                value: 123,
+                variableType: 'number',
+                property: { allOf: [{ type: 'string' }, { pattern: '^valid$' }] },
+                valid: false,
+              },
+            ].flatMap((test) => [
+              test,
+              ...['', 'https://example.test/tool'].map((rootId) => ({ ...test, rootId })),
+            ])),
+      ].map((test) => ({
+        type: ['string', 'null'] as ['string', 'null'],
+        property: undefined as Record<string, any> | undefined,
+        rootId: undefined as string | undefined,
+        valid: true,
+        variableType: 'plain',
+        stream: false,
+        owned: true,
+        saved: '<variable.owned>',
+        ...test,
+        expected: 'expected' in test ? test.expected : test.value,
+      }))
     )(
-      '$label keeps saved ownership (stream=$stream)',
-      async ({ saved, value, expected, owned, stream }) => {
+      'preserves ownership and destination values: %j',
+      async ({
+        saved,
+        value,
+        expected,
+        owned,
+        stream,
+        type,
+        property,
+        rootId,
+        valid,
+        variableType,
+      }) => {
         const inputSchema = {
           type: 'object' as const,
-          properties: { value: { type: ['string', 'null'] } },
+          ...(rootId === undefined ? {} : { $defs: { input: property } }),
+          ...(rootId ? { $id: rootId } : {}),
+          properties: {
+            value: rootId === undefined ? (property ?? { type }) : { $ref: '#/$defs/input' },
+          },
           required: [],
         }
         const definition: ToolConfig = {
           ...customDefinition,
-          params: { value: { type: ['string', 'null'], visibility: 'user-or-llm' } },
+          params: {
+            value: {
+              type: type as ToolConfig['params'][string]['type'],
+              visibility: 'user-or-llm',
+            },
+          },
           inputSchema,
         }
         vi.mocked(getToolAsync).mockResolvedValue(definition)
-        vi.mocked(getBlock).mockImplementation((type) =>
-          type === 'agent' ? AgentBlock : ({ tools: { access: [definition.id] } } as any)
+        vi.mocked(getBlock).mockImplementation((id) =>
+          id === 'agent' ? AgentBlock : ({ tools: { access: [definition.id] } } as any)
         )
         vi.mocked(mcpService.discoverServerTools).mockResolvedValue([
           {
@@ -313,35 +391,23 @@ describe('Agent input ownership', () => {
           ...block,
           config: { tool: 'agent', params: { model: 'openai/gpt-5', tools: [selected] } },
         }
-        const variables = { owned: { name: 'owned', type: 'plain', value } }
-        const workflow = { ...createMinimalWorkflow(), blocks: [agentBlock] }
+        const variables = { owned: { name: 'owned', type: variableType, value } }
         const scope = context({ stream, workflowVariables: variables })
-        const inputs = new InputResolver(workflow, {}, variables, new Map()).resolveInputs(
-          agentBlock,
-          scope
-        )
-
-        for (const generated of [{}, { value: 'model replacement' }]) {
+        const inputs = new InputResolver(
+          { ...createMinimalWorkflow(), blocks: [agentBlock] },
+          {},
+          variables,
+          new Map()
+        ).resolveInputs(agentBlock, scope)
+        for (const generated of [
+          {},
+          { value: 'model replacement' },
+          { value: '' },
+          { value: null },
+        ]) {
           if (family === 'built-in') vi.mocked(getTool).mockReturnValueOnce(definition)
           vi.mocked(executeTool).mockClear()
-          state.model = new MastraLanguageModelV2Mock({
-            doGenerate: async (options) => ({
-              content:
-                options.toolChoice?.type === 'tool'
-                  ? [
-                      {
-                        type: 'tool-call',
-                        toolCallId: 'owned-call',
-                        toolName: options.toolChoice.toolName,
-                        input: JSON.stringify(generated),
-                      },
-                    ]
-                  : [{ type: 'text', text: 'Done' }],
-              finishReason: options.toolChoice?.type === 'tool' ? 'tool-calls' : 'stop',
-              usage,
-              warnings: [],
-            }),
-          })
+          state.model = fixture('Done', undefined, generated)
           const result = await new AgentBlockHandler().execute(agentBlock, inputs, scope)
           if (stream)
             expect(await new Response((result as StreamingExecution).stream).text()).toBe('Done')
@@ -350,12 +416,16 @@ describe('Agent input ownership', () => {
           const [id, call] = vi.mocked(executeTool).mock.calls[0]
           const params = family === 'mcp' ? call.arguments : call
           expect(Object.hasOwn(params, 'value')).toBe(owned || Object.hasOwn(generated, 'value'))
-          expect(params.value).toBe(
-            owned ? expected : 'value' in generated ? generated.value : undefined
-          )
-          const modelSchema = state.model.doGenerateCalls[0].tools[0].inputSchema
-          expect(Object.hasOwn(modelSchema.properties, 'value')).toBe(!owned)
-          expect(modelSchema.required ?? []).not.toContain('value')
+          expect(params.value).toEqual(owned ? expected : generated.value)
+          if (property) {
+            const result = await toStandardSchema(definition.inputSchema!)['~standard'].validate({
+              value: params.value,
+            })
+            expect(Boolean(result.issues)).toBe(!valid)
+          }
+          expect(
+            Object.hasOwn(state.model.doGenerateCalls[0].tools[0].inputSchema.properties, 'value')
+          ).toBe(!owned)
           expect(call._context).toMatchObject({ userId: 'user-1', workspaceId: 'workspace-1' })
           if (family === 'mcp') {
             expect(id).toBe('mcp')
@@ -366,53 +436,6 @@ describe('Agent input ownership', () => {
         }
       }
     )
-  })
-
-  describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved values', (family) => {
-    it.each([
-      { label: 'absent params', saved: undefined },
-      { label: 'absent field', saved: {} },
-      ...[undefined, null, '', 'fixed', ' ', false, 0, [], {}, ['item'], { nested: null }].map(
-        (value) => ({ label: JSON.stringify(value), saved: { value } })
-      ),
-    ])('$label preserves generated values or configured precedence', async ({ saved }) => {
-      const original = {
-        type: 'object' as const,
-        properties: {
-          value: {
-            type: ['string', 'number', 'boolean', 'array', 'object', 'null'],
-            description: '',
-          },
-        },
-      }
-      const parameters = filterSchemaForLLM(original, saved ?? {})
-      const tool = {
-        id: 'ownership',
-        description: '',
-        params: saved,
-        configuredParamIds: getConfiguredToolParamIds(saved),
-        parameters,
-        ...(family === 'custom' ? { definition: customDefinition } : {}),
-        ...(family === 'mcp' ? { mcp: { serverId: 'server', toolName: 'ownership' } } : {}),
-      }
-      for (const generated of [{}, { value: 'generated' }, { value: '' }, { value: null }]) {
-        vi.mocked(executeTool).mockClear()
-        await invokeGenerated(tool, generated)
-        expect(executeTool).toHaveBeenCalledOnce()
-        const call = vi.mocked(executeTool).mock.calls[0]
-        const params = family === 'mcp' ? call[1].arguments : call[1]
-        const value = saved && 'value' in saved ? saved.value : undefined
-        const configured = value !== undefined && value !== null && value !== ''
-        const expected = configured ? value : generated.value
-        expect(Object.hasOwn(params, 'value')).toBe(configured || Object.hasOwn(generated, 'value'))
-        expect(params.value).toEqual(expected)
-        if (family === 'mcp') {
-          expect(call[1]).toMatchObject({ serverId: 'server', toolName: 'ownership' })
-          expect(params).not.toHaveProperty('serverId')
-        }
-        expect(call[1]._context).toMatchObject({ userId: 'user-1', workspaceId: 'workspace-1' })
-      }
-    })
   })
 
   it.each([false, true])(
@@ -541,106 +564,6 @@ describe('Agent input ownership', () => {
     )
     expect(executeTool).not.toHaveBeenCalled()
   })
-})
-
-describe('PostHog generated updates through native Agent tools', () => {
-  const nullable = [
-    ['startDate', 'start_date', '2026-12-07T00:00:00Z'],
-    ['endDate', 'end_date', '2026-12-08T00:00:00Z'],
-    ['linkedFlagId', 'linked_flag_id', '123'],
-    ['responsesLimit', 'responses_limit', 0],
-  ] as const
-  const savedIds = {
-    apiKey: 'owned',
-    projectId: '1',
-    surveyId: 'survey',
-    eventDefinitionId: 'event',
-    propertyDefinitionId: 'property',
-  }
-
-  async function update(
-    tool: ToolConfig,
-    saved: Record<string, unknown>,
-    generated: Record<string, unknown>,
-    expected: Record<string, unknown>
-  ) {
-    const params = { ...savedIds, ...saved }
-    await invokeGenerated(
-      {
-        id: tool.id,
-        description: tool.description,
-        params,
-        parameters: createLLMToolSchema(tool, params),
-        configuredParamIds: getConfiguredToolParamIds(params),
-      },
-      generated
-    )
-    expect(executeTool).toHaveBeenCalledOnce()
-    const dispatched = vi.mocked(executeTool).mock.calls[0][1]
-    expect(dispatched).toMatchObject({ ...savedIds, ...generated })
-    for (const key of Object.keys(saved)) {
-      if (!(key in generated)) expect(dispatched).not.toHaveProperty(key)
-    }
-    expect(tool.request.method).toBe('PATCH')
-    expect(tool.request.body!(dispatched)).toEqual(expected)
-    vi.mocked(executeTool).mockClear()
-  }
-
-  it.each(nullable)(
-    'preserves exact %s omission, null and base-type values',
-    async (key, bodyKey, value) => {
-      for (const saved of [{}, { [key]: null }]) {
-        for (const generated of [{}, { [key]: value }, { [key]: null }]) {
-          await update(
-            updateSurveyTool,
-            saved,
-            generated,
-            key in generated ? { [bodyKey]: generated[key] } : {}
-          )
-        }
-      }
-      expect(updateSurveyTool.request.body!({ ...savedIds, [key]: null })).toHaveProperty(
-        bodyKey,
-        null
-      )
-    }
-  )
-
-  it('preserves simultaneous clears, numeric zero and false, and omits an empty linked flag', async () => {
-    const clears = Object.fromEntries(nullable.map(([key]) => [key, null]))
-    await update(
-      updateSurveyTool,
-      {},
-      { ...clears, archived: false },
-      {
-        start_date: null,
-        end_date: null,
-        linked_flag_id: null,
-        responses_limit: null,
-        archived: false,
-      }
-    )
-    await update(
-      updateSurveyTool,
-      { linkedFlagId: null },
-      { linkedFlagId: '', responsesLimit: 0 },
-      { responses_limit: 0 }
-    )
-  })
-
-  it.each([updateEventDefinitionTool, updatePropertyDefinitionTool, updateSurveyTool])(
-    'keeps model-generated description clears in $id',
-    async (tool) => {
-      for (const saved of [{}, { description: '' }]) {
-        for (const generated of [{}, { description: 'generated' }, { description: '' }]) {
-          await update(tool, saved, generated, generated)
-        }
-      }
-      expect(tool.request.body!({ ...savedIds, description: '' } as never)).toEqual({
-        description: '',
-      })
-    }
-  )
 })
 
 beforeEach(() => {

@@ -123,9 +123,8 @@ export function createParamSchema(customTool: any): Record<string, any> {
         type: config.type || 'string',
         required: isRequired,
         description: config.description || '',
+        visibility: 'user-or-llm',
       }
-
-      paramConfig.visibility = 'user-or-llm'
 
       params[key] = paramConfig
     })

@@ -62,7 +62,7 @@ export interface ToolWithParameters {
   optionalParameters: ToolParameterConfig[] // Nice to have, shown to user
 }
 
-const createSchemaProperty = (
+export const createSchemaProperty = (
   type: ToolConfig['params'][string]['type'],
   description: string
 ): SchemaProperty => {
@@ -320,11 +320,10 @@ export function getRenderableToolParameters(
   })
 }
 
-export const isConfiguredToolValue = (value: unknown): boolean =>
-  value !== undefined && value !== null && value !== ''
-
 export const getConfiguredToolParamIds = (params: Record<string, unknown> = {}): string[] =>
-  Object.keys(params).filter((key) => isConfiguredToolValue(params[key]))
+  Object.keys(params).filter(
+    (key) => params[key] !== undefined && params[key] !== null && params[key] !== ''
+  )
 
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded
@@ -340,31 +339,17 @@ export function createLLMToolSchema(
     required: [],
   }
 
-  // Only include parameters that the LLM should/can provide
   Object.entries(toolConfig.params).forEach(([paramId, param]) => {
-    const isUserProvided = configuredParamIds.includes(paramId)
-
-    // Skip parameters that user has already provided
-    if (isUserProvided) {
+    if (
+      configuredParamIds.includes(paramId) ||
+      param.visibility === 'user-only' ||
+      param.visibility === 'hidden'
+    )
       return
-    }
-
-    // Skip parameters that are user-only (never shown to LLM)
-    if (param.visibility === 'user-only') {
-      return
-    }
-
-    // Skip hidden parameters
-    if (param.visibility === 'hidden') {
-      return
-    }
 
     schema.properties[paramId] = createSchemaProperty(param.type, param.description || '')
 
-    // Add to required if LLM must provide it and it's originally required
-    if (param.required) {
-      schema.required.push(paramId)
-    }
+    if (param.required) schema.required.push(paramId)
   })
 
   return schema
@@ -380,26 +365,13 @@ export function filterSchemaForLLM<
   userProvidedParams: Record<string, unknown>,
   configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
 ): T {
-  if (!originalSchema || !originalSchema.properties) {
-    return originalSchema
-  }
-
-  const filteredProperties = { ...originalSchema.properties }
-  const filteredRequired = [...(originalSchema.required || [])]
-
-  // Remove user-provided parameters from the schema
-  configuredParamIds.forEach((paramKey) => {
-    delete filteredProperties[paramKey]
-    const reqIndex = filteredRequired.indexOf(paramKey)
-    if (reqIndex > -1) {
-      filteredRequired.splice(reqIndex, 1)
-    }
-  })
-
+  if (!originalSchema?.properties) return originalSchema
   return {
     ...originalSchema,
-    properties: filteredProperties,
-    required: filteredRequired,
+    properties: Object.fromEntries(
+      Object.entries(originalSchema.properties).filter(([id]) => !configuredParamIds.includes(id))
+    ),
+    required: (originalSchema.required ?? []).filter((id) => !configuredParamIds.includes(id)),
   }
 }
 

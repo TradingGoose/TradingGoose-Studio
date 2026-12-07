@@ -18,9 +18,12 @@ import { DiscordBlock } from '@/blocks/blocks/discord'
 import { HistoricalDataBlock } from '@/blocks/blocks/historical_data'
 import { MistralParseBlock } from '@/blocks/blocks/mistral_parse'
 import { PostHogBlock } from '@/blocks/blocks/posthog'
+import { WealthboxBlock } from '@/blocks/blocks/wealthbox'
+import type { BlockConfig } from '@/blocks/types'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import { AgentBlockHandler, createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
 import { buildLoadSkillTool } from '@/executor/handlers/agent/skill-loader'
+import type { ToolInput } from '@/executor/handlers/agent/types'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
 import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
@@ -212,6 +215,51 @@ describe('Tools Registry', () => {
 describe('executeTool Function', () => {
   let cleanupEnvVars: () => void
 
+  const posthogRegionTools: ToolConfig[] = [
+    posthogTools.posthogCreateExperimentTool,
+    posthogTools.posthogCreateFeatureFlagTool,
+    posthogTools.posthogDeleteFeatureFlagTool,
+    posthogTools.posthogEvaluateFlagsTool,
+    posthogTools.posthogGetEventDefinitionTool,
+    posthogTools.posthogGetExperimentTool,
+    posthogTools.posthogGetFeatureFlagTool,
+    posthogTools.posthogGetPropertyDefinitionTool,
+    posthogTools.posthogListEventDefinitionsTool,
+    posthogTools.posthogListExperimentsTool,
+    posthogTools.posthogListFeatureFlagsTool,
+    posthogTools.posthogListPropertyDefinitionsTool,
+    posthogTools.posthogUpdateEventDefinitionTool,
+    posthogTools.posthogUpdateFeatureFlagTool,
+    posthogTools.posthogUpdatePropertyDefinitionTool,
+  ]
+
+  async function prepareAgentTool(
+    selected: ToolInput,
+    context: ExecutionContext,
+    definition?: BlockConfig
+  ) {
+    const workflow = createMinimalWorkflow()
+    const block = {
+      ...workflow.blocks[1],
+      metadata: { id: 'agent' },
+      config: { tool: 'agent', params: { tools: [selected] } },
+    }
+    vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+    const inputs = new InputResolver(
+      workflow,
+      {},
+      context.workflowVariables ?? {},
+      new Map()
+    ).resolveInputs(block, context)
+    if (definition) vi.mocked(getBlock).mockReturnValueOnce(definition)
+    // biome-ignore lint/complexity/useLiteralKeys: Exercise the production factory after real resolution.
+    const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
+    return {
+      configured,
+      tools: createAgentToolSet(configured, block, context, new AbortController()).tools,
+    }
+  }
+
   beforeEach(() => {
     vi.mocked(generateInternalToken).mockResolvedValue('mock-internal-token')
     dbMocks.setRows([])
@@ -261,29 +309,57 @@ describe('executeTool Function', () => {
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
   })
 
-  it.each(Object.values(gitlabTools))(
-    'rejects missing user-owned credentials for $id before building or sending requests',
-    async (tool) => {
+  it.each([
+    ...Object.values(gitlabTools).map((tool) => [tool, 'accessToken', 'Access Token'] as const),
+    ...posthogRegionTools
+      .filter((tool) => tool !== posthogTools.posthogEvaluateFlagsTool)
+      .map((tool) => [tool, 'apiKey', 'Api Key'] as const),
+    [posthogTools.posthogEvaluateFlagsTool, 'projectApiKey', 'Project Api Key'],
+    [vaultTools.downloadExportFileTool, 'bucketName', 'Bucket Name'],
+    [vaultTools.downloadExportFileTool, 'objectName', 'Object Name'],
+    ...[
+      vaultTools.createMattersExportTool,
+      vaultTools.listMattersExportTool,
+      vaultTools.createMattersHoldsTool,
+      vaultTools.listMattersHoldsTool,
+    ].map((tool) => [tool, 'matterId', 'Matter Id'] as const),
+    [jiraRetrieveTool, 'issueKey', 'Issue Key'],
+    [jiraBulkRetrieveTool, 'projectId', 'Project Id'],
+    [jiraUpdateTool, 'domain', 'Domain'],
+    [jiraUpdateTool, 'issueKey', 'Issue Key'],
+    [jiraWriteTool, 'domain', 'Domain'],
+    [jiraWriteTool, 'projectId', 'Project Id'],
+    [jiraWriteTool, 'summary', 'Summary'],
+    [discordSendMessageTool, 'botToken', 'Bot Token'],
+    [discordSendMessageTool, 'channelId', 'Channel Id'],
+    [discordGetServerTool, 'serverId', 'Server Id'],
+    [mistralParserTool, 'apiKey', 'Api Key'],
+  ] as const)(
+    'rejects missing %s %s before building or sending requests',
+    async (tool, key, label) => {
+      const configured = Object.fromEntries(
+        Object.keys(tool.params).map((id) => [id, 'configured'])
+      )
+      const omitted = { ...configured }
+      delete omitted[key]
       const headers = vi.spyOn(tool.request, 'headers')
-      const originalWindow = global.window
-      Object.defineProperty(global, 'window', { value: undefined, configurable: true })
+      const body = tool.request.body && vi.spyOn(tool.request, 'body')
       try {
         for (const params of [
-          {},
-          { accessToken: undefined },
-          { accessToken: null },
-          { accessToken: '' },
+          omitted,
+          ...[undefined, null, ''].map((value) => ({ ...configured, [key]: value })),
         ]) {
           expect(await executeTool(tool, params)).toMatchObject({
             success: false,
-            error: `"Access Token" is required for ${tool.name}`,
+            error: `"${label}" is required for ${tool.name}`,
           })
         }
         expect(headers).not.toHaveBeenCalled()
+        if (body) expect(body).not.toHaveBeenCalled()
         expect(fetch).not.toHaveBeenCalled()
       } finally {
         headers.mockRestore()
-        Object.defineProperty(global, 'window', { value: originalWindow, configurable: true })
+        body?.mockRestore()
       }
     }
   )
@@ -421,55 +497,11 @@ describe('executeTool Function', () => {
       }
     )
 
-    it.each([
-      ['bucketName', 'Bucket Name'],
-      ['objectName', 'Object Name'],
-    ])('rejects missing Vault %s before OAuth or requests', async (key, label) => {
-      const configured = { ...downloadParams, credential: 'vault-credential' }
-      const omitted = { ...configured }
-      Reflect.deleteProperty(omitted, key)
-      for (const params of [
-        omitted,
-        { ...configured, [key]: undefined },
-        { ...configured, [key]: null },
-        { ...configured, [key]: '' },
-      ]) {
-        expect(await executeTool(tool.id, params)).toMatchObject({
-          success: false,
-          error: `"${label}" is required for ${tool.name}`,
-        })
-      }
-      expect(fetch).not.toHaveBeenCalled()
-    })
-
     it('preserves required token checks in the Vault download transform', async () => {
       for (const accessToken of [undefined, null, '']) {
         await expect(
           tool.transformResponse!(Response.json({}), { ...downloadParams, accessToken } as never)
         ).rejects.toThrow('Missing required parameters for download')
-      }
-      expect(fetch).not.toHaveBeenCalled()
-    })
-
-    it.each([
-      vaultTools.createMattersExportTool,
-      vaultTools.listMattersExportTool,
-      vaultTools.createMattersHoldsTool,
-      vaultTools.listMattersHoldsTool,
-    ])('still requires matterId for Vault $id', async (matterTool) => {
-      for (const matter of [{}, { matterId: undefined }, { matterId: null }, { matterId: '' }]) {
-        expect(
-          await executeTool(`google_vault_${matterTool.id}`, {
-            credential: 'vault-credential',
-            exportName: 'Export',
-            holdName: 'Hold',
-            corpus: 'MAIL',
-            ...matter,
-          })
-        ).toMatchObject({
-          success: false,
-          error: `"Matter Id" is required for ${matterTool.name}`,
-        })
       }
       expect(fetch).not.toHaveBeenCalled()
     })
@@ -557,48 +589,6 @@ describe('executeTool Function', () => {
         expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer jira-oauth-token')
       }
     })
-
-    it.each([
-      { tool: jiraRetrieveTool, key: 'issueKey', label: 'Issue Key' },
-      { tool: jiraBulkRetrieveTool, key: 'projectId', label: 'Project Id' },
-      { tool: jiraUpdateTool, key: 'domain', label: 'Domain' },
-      { tool: jiraUpdateTool, key: 'issueKey', label: 'Issue Key' },
-      { tool: jiraWriteTool, key: 'domain', label: 'Domain' },
-      { tool: jiraWriteTool, key: 'projectId', label: 'Project Id' },
-      { tool: jiraWriteTool, key: 'summary', label: 'Summary' },
-    ])(
-      'still requires $key for $tool.id before OAuth or requests',
-      async ({ tool, key, label }) => {
-        const configured = {
-          credential: 'jira-credential',
-          cloudId: 'cloud-123',
-          domain: 'example.atlassian.net',
-          issueKey: 'PROJ-1',
-          projectId: 'PROJ',
-          summary: 'Issue summary',
-        }
-        const omitted = { ...configured }
-        Reflect.deleteProperty(omitted, key)
-        const headers = vi.spyOn(tool.request, 'headers')
-        try {
-          for (const params of [
-            omitted,
-            { ...configured, [key]: undefined },
-            { ...configured, [key]: null },
-            { ...configured, [key]: '' },
-          ]) {
-            expect(await executeTool(tool.id, params)).toMatchObject({
-              success: false,
-              error: `"${label}" is required for ${tool.name}`,
-            })
-          }
-          expect(headers).not.toHaveBeenCalled()
-          expect(fetch).not.toHaveBeenCalled()
-        } finally {
-          headers.mockRestore()
-        }
-      }
-    )
   })
 
   describe('Discord input requirements', () => {
@@ -629,46 +619,7 @@ describe('executeTool Function', () => {
       }
     )
 
-    it.each([
-      ['botToken', 'Bot Token'],
-      ['channelId', 'Channel Id'],
-    ])('rejects missing Discord %s before building a request', async (key, label) => {
-      const body = vi.spyOn(discordSendMessageTool.request, 'body')
-      const omitted = { ...channelParams }
-      Reflect.deleteProperty(omitted, key)
-      try {
-        for (const params of [
-          omitted,
-          { ...channelParams, [key]: undefined },
-          { ...channelParams, [key]: null },
-          { ...channelParams, [key]: '' },
-        ]) {
-          expect(await executeTool(discordSendMessageTool.id, params)).toMatchObject({
-            success: false,
-            error: `"${label}" is required for Discord Send Message`,
-          })
-        }
-        expect(body).not.toHaveBeenCalled()
-        expect(fetch).not.toHaveBeenCalled()
-      } finally {
-        body.mockRestore()
-      }
-    })
-
-    it('still requires a server ID for Discord server lookups', async () => {
-      for (const server of [{}, { serverId: undefined }, { serverId: null }, { serverId: '' }]) {
-        expect(
-          await executeTool(discordGetServerTool.id, {
-            botToken: channelParams.botToken,
-            ...server,
-          })
-        ).toMatchObject({
-          success: false,
-          error: '"Server Id" is required for Discord Get Server',
-        })
-      }
-      expect(fetch).not.toHaveBeenCalled()
-
+    it('preserves the configured Discord server lookup', async () => {
       expect(
         (
           await executeTool(discordGetServerTool.id, {
@@ -719,23 +670,6 @@ describe('executeTool Function', () => {
   })
 
   describe('PostHog region defaults', () => {
-    const affectedTools: ToolConfig[] = [
-      posthogTools.posthogCreateExperimentTool,
-      posthogTools.posthogCreateFeatureFlagTool,
-      posthogTools.posthogDeleteFeatureFlagTool,
-      posthogTools.posthogEvaluateFlagsTool,
-      posthogTools.posthogGetEventDefinitionTool,
-      posthogTools.posthogGetExperimentTool,
-      posthogTools.posthogGetFeatureFlagTool,
-      posthogTools.posthogGetPropertyDefinitionTool,
-      posthogTools.posthogListEventDefinitionsTool,
-      posthogTools.posthogListExperimentsTool,
-      posthogTools.posthogListFeatureFlagsTool,
-      posthogTools.posthogListPropertyDefinitionsTool,
-      posthogTools.posthogUpdateEventDefinitionTool,
-      posthogTools.posthogUpdateFeatureFlagTool,
-      posthogTools.posthogUpdatePropertyDefinitionTool,
-    ]
     const configuredParams = (tool: ToolConfig) =>
       Object.fromEntries(
         Object.entries(tool.params)
@@ -743,7 +677,7 @@ describe('executeTool Function', () => {
           .map(([id]) => [id, 'configured'])
       )
 
-    it.each(affectedTools)(
+    it.each(posthogRegionTools)(
       'preserves default US and configured region URLs for $id',
       async (tool) => {
         expect(tool.params.region).toMatchObject({
@@ -777,34 +711,6 @@ describe('executeTool Function', () => {
           expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
             'Bearer configured'
           )
-        }
-      }
-    )
-
-    it.each(affectedTools)(
-      'still rejects missing credentials before requests for $id',
-      async (tool) => {
-        const credential = tool.params.projectApiKey ? 'projectApiKey' : 'apiKey'
-        const label = credential === 'projectApiKey' ? 'Project Api Key' : 'Api Key'
-        const headers = vi.spyOn(tool.request, 'headers')
-        const params = configuredParams(tool)
-        Reflect.deleteProperty(params, credential)
-        try {
-          for (const missing of [
-            {},
-            { [credential]: undefined },
-            { [credential]: null },
-            { [credential]: '' },
-          ]) {
-            expect(await executeTool(tool.id, { ...params, ...missing })).toMatchObject({
-              success: false,
-              error: `"${label}" is required for ${tool.name}`,
-            })
-          }
-          expect(headers).not.toHaveBeenCalled()
-          expect(fetch).not.toHaveBeenCalled()
-        } finally {
-          headers.mockRestore()
         }
       }
     )
@@ -952,25 +858,6 @@ describe('executeTool Function', () => {
       expect(result.error).toContain(error)
       expect(fetch).not.toHaveBeenCalled()
     })
-
-    it.each([{}, { apiKey: undefined }, { apiKey: null }, { apiKey: '' }])(
-      'rejects missing credentials before building an upload request: %j',
-      async (credentials) => {
-        const body = vi.spyOn(mistralParserTool.request, 'body')
-        try {
-          expect(
-            await executeTool(mistralParserTool.id, {
-              fileUpload: { url: 'https://files.example/document.pdf' },
-              ...credentials,
-            })
-          ).toMatchObject({ success: false, error: '"Api Key" is required for Mistral PDF Parser' })
-          expect(body).not.toHaveBeenCalled()
-          expect(fetch).not.toHaveBeenCalled()
-        } finally {
-          body.mockRestore()
-        }
-      }
-    )
   })
 
   it.each(
@@ -1009,38 +896,13 @@ describe('executeTool Function', () => {
           isDeployedContext: false,
           workflowVariables: variables,
         })
-        const workflow = createMinimalWorkflow()
-        const agentBlock = {
-          ...workflow.blocks[1],
-          metadata: { id: 'agent' },
-          config: {
-            tool: 'agent',
-            params: {
-              tools: [{ type: 'custom-tool', toolId: 'custom_required', params: { value: saved } }],
-            },
-          },
-        }
-        vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
-        const inputs = new InputResolver(workflow, {}, variables, new Map()).resolveInputs(
-          agentBlock,
+        const { configured, tools } = await prepareAgentTool(
+          { type: 'custom-tool', toolId: 'custom_required', params: { value: saved } },
           context
         )
-        // biome-ignore lint/complexity/useLiteralKeys: Exercise the existing production factory.
-        const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
         const definition = configured[0].definition!
         const builder = vi.spyOn(definition.request, 'body')
         const error = '"Value" is required for Required value'
-        // The real dispatcher and late validator must still reject native-schema-valid clears.
-        expect(await executeTool(definition, { value }, false, context)).toMatchObject({
-          success: false,
-          error,
-        })
-        const { tools } = createAgentToolSet(
-          configured,
-          createMinimalWorkflow().blocks[1],
-          context,
-          new AbortController()
-        )
         let step = 0
         const model = new MastraLanguageModelV2Mock({
           doGenerate: async () => ({
@@ -1094,127 +956,162 @@ describe('executeTool Function', () => {
     }
   )
 
-  describe('PostHog saved references through the dispatcher', () => {
-    it.each([
-      {
-        tool: posthogTools.posthogUpdateEventDefinitionTool,
-        key: 'description',
-        bodyKey: 'description',
-        value: '',
-        replacement: 'generated',
-        generatedBody: 'generated',
-      },
-      {
-        tool: posthogTools.posthogUpdatePropertyDefinitionTool,
-        key: 'description',
-        bodyKey: 'description',
-        value: '',
-        replacement: 'generated',
-        generatedBody: 'generated',
-      },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        key: 'description',
-        bodyKey: 'description',
-        value: '',
-        replacement: 'generated',
-        generatedBody: 'generated',
-      },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        key: 'startDate',
-        bodyKey: 'start_date',
-        value: null,
-        replacement: '2026-12-07',
-        generatedBody: '2026-12-07',
-      },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        key: 'endDate',
-        bodyKey: 'end_date',
-        value: null,
-        replacement: '2026-12-08',
-        generatedBody: '2026-12-08',
-      },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        key: 'linkedFlagId',
-        bodyKey: 'linked_flag_id',
-        value: null,
-        replacement: '123',
-        generatedBody: '123',
-      },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        key: 'responsesLimit',
-        bodyKey: 'responses_limit',
-        value: null,
-        replacement: 0,
-        generatedBody: 0,
-      },
-    ])(
-      'preserves $tool.id $key ownership and exact PATCH values',
-      async ({ tool, key, bodyKey, value, replacement, generatedBody }) => {
-        for (const reference of [false, true]) {
-          const variables = { clear: { name: 'clear', type: 'plain', value } }
-          const context = createMockExecutionContext({ workflowVariables: variables })
-          const workflow = createMinimalWorkflow()
-          const agentBlock = {
-            ...workflow.blocks[1],
-            metadata: { id: 'agent' },
-            config: {
-              tool: 'agent',
-              params: {
-                tools: [
-                  {
-                    type: 'posthog',
-                    operation: tool.id,
-                    params: {
-                      apiKey: 'owned',
-                      projectId: '1',
-                      surveyId: 'survey',
-                      eventDefinitionId: 'event',
-                      propertyDefinitionId: 'property',
-                      [key]: reference ? '<variable.clear>' : value,
-                    },
-                  },
-                ],
-              },
+  it.each([
+    [posthogTools.posthogUpdateEventDefinitionTool, 'description', 'description', '', 'generated'],
+    [
+      posthogTools.posthogUpdatePropertyDefinitionTool,
+      'description',
+      'description',
+      '',
+      'generated',
+    ],
+    [posthogTools.posthogUpdateSurveyTool, 'description', 'description', '', 'generated'],
+    [posthogTools.posthogUpdateSurveyTool, 'startDate', 'start_date', null, '2026-12-07'],
+    [posthogTools.posthogUpdateSurveyTool, 'endDate', 'end_date', null, '2026-12-08'],
+    [posthogTools.posthogUpdateSurveyTool, 'linkedFlagId', 'linked_flag_id', null, '123'],
+    [posthogTools.posthogUpdateSurveyTool, 'responsesLimit', 'responses_limit', null, 0],
+  ] as const)(
+    'preserves PostHog %s %s ownership and exact PATCH values',
+    async (tool, key, bodyKey, value, replacement) => {
+      for (const reference of [false, true]) {
+        const context = createMockExecutionContext({
+          workflowVariables: { clear: { name: 'clear', type: 'plain', value } },
+        })
+        const { configured, tools } = await prepareAgentTool(
+          {
+            type: 'posthog',
+            operation: tool.id,
+            params: {
+              apiKey: 'owned',
+              projectId: '1',
+              surveyId: 'survey',
+              eventDefinitionId: 'event',
+              propertyDefinitionId: 'property',
+              [key]: reference ? '<variable.clear>' : value,
             },
-          }
-          vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
-          const inputs = new InputResolver(workflow, {}, variables, new Map()).resolveInputs(
-            agentBlock,
-            context
+          },
+          context,
+          PostHogBlock
+        )
+        expect(Object.hasOwn(configured[0].parameters.properties, key)).toBe(!reference)
+        for (const generated of [{}, { [key]: replacement }, { [key]: value }]) {
+          vi.mocked(fetch).mockClear()
+          await Object.values(tools)[0].execute!(generated, {})
+          expect(fetch).toHaveBeenCalledOnce()
+          const request = vi.mocked(fetch).mock.calls[0][1]
+          expect(request?.method).toBe('PATCH')
+          expect(JSON.parse(String(request?.body))).toEqual(
+            reference
+              ? { [bodyKey]: value }
+              : Object.hasOwn(generated, key)
+                ? { [bodyKey]: generated[key] }
+                : {}
           )
-          vi.mocked(getBlock).mockReturnValueOnce(PostHogBlock)
-          // biome-ignore lint/complexity/useLiteralKeys: Use the production Agent factory after real resolution.
-          const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
-          expect(Object.hasOwn(configured[0].parameters.properties, key)).toBe(!reference)
-          const { tools: native } = createAgentToolSet(
-            configured,
-            agentBlock,
-            context,
-            new AbortController()
-          )
-
-          for (const generated of [{}, { [key]: replacement }]) {
-            vi.mocked(fetch).mockClear()
-            await Object.values(native)[0].execute!(generated, {})
-            expect(fetch).toHaveBeenCalledOnce()
-            const request = vi.mocked(fetch).mock.calls[0][1]
-            expect(request?.method).toBe('PATCH')
-            expect(JSON.parse(String(request?.body))).toEqual(
-              reference
-                ? { [bodyKey]: value }
-                : Object.hasOwn(generated, key)
-                  ? { [bodyKey]: generatedBody }
-                  : {}
-            )
-          }
         }
       }
+    }
+  )
+
+  it.each([
+    {
+      generated: { startDate: null, endDate: null, linkedFlagId: null, responsesLimit: null },
+      body: { start_date: null, end_date: null, linked_flag_id: null, responses_limit: null },
+    },
+    { generated: { linkedFlagId: '' }, body: {} },
+  ])(
+    'preserves the exact generated survey clear PATCH: $generated',
+    async ({ generated, body }) => {
+      const { configured, tools } = await prepareAgentTool(
+        {
+          type: 'posthog',
+          operation: 'posthog_update_survey',
+          params: { apiKey: 'owned', projectId: '1', surveyId: 'survey' },
+        },
+        createMockExecutionContext(),
+        PostHogBlock
+      )
+      for (const key of Object.keys(generated))
+        expect(configured[0].parameters.properties).toHaveProperty(key)
+      await Object.values(tools)[0].execute!(generated, {})
+      expect(fetch).toHaveBeenCalledOnce()
+      const [url, request] = vi.mocked(fetch).mock.calls[0]
+      expect(url).toBe('https://us.posthog.com/api/projects/1/surveys/survey/')
+      expect(request?.method).toBe('PATCH')
+      expect(JSON.parse(String(request?.body))).toEqual(body)
+    }
+  )
+
+  it.each([posthogTools.posthogCreateSurveyTool, posthogTools.posthogUpdateSurveyTool])(
+    'preserves array references for %s questions string builders',
+    async (tool) => {
+      const questions = [{ type: 'open', question: 'How was it?' }]
+      const context = createMockExecutionContext({
+        workflowVariables: { questions: { name: 'questions', type: 'array', value: questions } },
+      })
+      const { configured, tools } = await prepareAgentTool(
+        {
+          type: 'posthog',
+          operation: tool.id,
+          params: {
+            apiKey: 'owned',
+            projectId: '1',
+            surveyId: 'survey',
+            name: 'Survey',
+            questions: '<variable.questions>',
+          },
+        },
+        context,
+        PostHogBlock
+      )
+      expect(configured[0].parameters.properties).not.toHaveProperty('questions')
+      for (const generated of [{}, { questions: '[]' }]) {
+        vi.mocked(fetch).mockClear()
+        await Object.values(tools)[0].execute!(generated, {})
+        expect(fetch).toHaveBeenCalledOnce()
+        const [url, request] = vi.mocked(fetch).mock.calls[0]
+        expect(url).toBe(
+          `https://us.posthog.com/api/projects/1/surveys/${tool.request.method === 'PATCH' ? 'survey/' : ''}`
+        )
+        expect(request?.method).toBe(tool.request.method)
+        expect(JSON.parse(String(request?.body))).toEqual({
+          name: 'Survey',
+          ...(tool.request.method === 'POST' ? { type: 'popover' } : {}),
+          questions,
+        })
+      }
+    }
+  )
+
+  it('preserves numeric references for the Wealthbox contactId string builder', async () => {
+    const context = createMockExecutionContext({
+      workflowVariables: { contact: { name: 'contact', type: 'number', value: 123 } },
+    })
+    const { configured, tools } = await prepareAgentTool(
+      {
+        type: 'wealthbox',
+        operation: 'read_contact',
+        params: { credential: 'owned-credential', contactId: '<variable.contact>' },
+      },
+      context,
+      WealthboxBlock
     )
+    expect(configured[0].parameters.properties).not.toHaveProperty('contactId')
+    for (const generated of [{}, { contactId: '999' }]) {
+      vi.mocked(fetch).mockClear()
+      vi.mocked(fetch).mockImplementation(async (url) =>
+        Response.json(
+          String(url).endsWith('/api/auth/oauth/token')
+            ? { accessToken: 'owned-token' }
+            : { id: 123, first_name: 'Jane' }
+        )
+      )
+      await Object.values(tools)[0].execute!(generated, {})
+      expect(fetch).toHaveBeenCalledTimes(2)
+      const [url, request] = vi.mocked(fetch).mock.calls[1]
+      expect(url).toBe('https://api.crmworkspace.com/v1/contacts/123')
+      expect(request?.method).toBe('GET')
+      expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer owned-token')
+    }
   })
 
   it.each([{ price: 123 }, false, 0])(
