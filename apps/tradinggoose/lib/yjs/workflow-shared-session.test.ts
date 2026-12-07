@@ -486,6 +486,94 @@ describe('workflow shared session lifecycle', () => {
     peer.destroy()
   })
 
+  it('resets undo/redo for remote connections without losing edits or later undo', async () => {
+    const doc = new Y.Doc()
+    const peer = new Y.Doc()
+    let currentDoc = doc
+    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+      useWorkflowSession: () => {
+        const doc = currentDoc
+        return {
+          doc,
+          transactWorkflow: (fn: (doc: Y.Doc) => void, origin?: string) =>
+            doc.transact(() => fn(doc), origin),
+        }
+      },
+    }))
+    const { useWorkflowMutations } = await import('./use-workflow-doc')
+    let mutations!: ReturnType<typeof useWorkflowMutations>
+    function Harness() {
+      mutations = useWorkflowMutations()
+      return null
+    }
+    mockBootstrapYjsProvider.mockResolvedValue(createBootstrapResult(doc, createMockProvider()))
+    const {
+      acquireSharedWorkflowSession,
+      getSharedWorkflowSessionState,
+      undoSharedWorkflowSession,
+      redoSharedWorkflowSession,
+    } = await import('./workflow-shared-session')
+    const release = acquireSharedWorkflowSession({
+      workflowId: 'workflow-1',
+      workspaceId: 'workspace-1',
+    })
+    await waitForCondition(() => expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(doc))
+    renderToStaticMarkup(React.createElement(Harness))
+    mutations.addBlock('x', 'function', 'X', { x: 0, y: 0 })
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc), 'remote')
+    currentDoc = peer
+    renderToStaticMarkup(React.createElement(Harness))
+    const peerMutations = mutations
+    mutations.setSubBlockValue('x', 'code', 'peer text')
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
+    mutations.addBlock('y', 'function', 'Y', { x: 100, y: 0 }, undefined, undefined, undefined, {
+      initialSubBlockValues: { code: 'return "peer work"' },
+      autoConnectEdge: { id: 'xy', source: 'x', target: 'y' },
+    })
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    const updates = vi.fn((update: Uint8Array) => {
+      Y.applyUpdate(peer, update, 'remote')
+      validateWorkflowToolLists(getToolInputFields, peer)
+    })
+    doc.on('update', updates)
+    const beforeUndo = readWorkflowSnapshot(doc)
+    expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(false)
+    undoSharedWorkflowSession('workflow-1')
+    expect(updates).not.toHaveBeenCalled()
+    expect(readWorkflowSnapshot(doc)).toEqual(beforeUndo)
+
+    currentDoc = doc
+    renderToStaticMarkup(React.createElement(Harness))
+    mutations.setSubBlockValue('y', 'code', 'local text')
+    for (const [action, code] of [
+      [undoSharedWorkflowSession, 'return "peer work"'],
+      [redoSharedWorkflowSession, 'local text'],
+      [undoSharedWorkflowSession, 'return "peer work"'],
+    ] as const) {
+      action('workflow-1')
+      expect(readWorkflowSnapshot(doc).blocks.y.subBlocks.code.value).toBe(code)
+    }
+    expect(getSharedWorkflowSessionState('workflow-1').canRedo).toBe(true)
+    peerMutations.removeEdge('xy')
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    expect(getSharedWorkflowSessionState('workflow-1').canRedo).toBe(false)
+    updates.mockClear()
+    redoSharedWorkflowSession('workflow-1')
+    expect(updates).not.toHaveBeenCalled()
+    for (const candidate of [doc, peer]) {
+      validateWorkflowToolLists(getToolInputFields, candidate)
+      expect(readWorkflowSnapshot(candidate).blocks.x.subBlocks.code.value).toBe('peer text')
+      expect(readWorkflowSnapshot(candidate).blocks.y.subBlocks.code.value).toBe(
+        'return "peer work"'
+      )
+    }
+    expect(readWorkflowSnapshot(doc)).toEqual(readWorkflowSnapshot(peer))
+    release()
+    await vi.advanceTimersByTimeAsync(2_500)
+    peer.destroy()
+  })
+
   it('tracks undo/redo for explicit workflow edit origins', async () => {
     const doc = new Y.Doc()
     const provider = createMockProvider()

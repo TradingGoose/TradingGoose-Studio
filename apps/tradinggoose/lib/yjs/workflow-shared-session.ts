@@ -19,6 +19,7 @@ import {
   getVariablesMap,
   readWorkflowMap,
   readWorkflowSubBlockFieldsMap,
+  YJS_KEYS,
 } from '@/lib/yjs/workflow-session'
 import {
   type RegisteredWorkflowSession,
@@ -229,6 +230,14 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       {
         trackedOrigins: createYjsUndoTrackedOrigins(),
         captureTransaction: (transaction) => {
+          // Remote connections can make earlier block undo/redo leave dangling edges.
+          if (
+            !transaction.local &&
+            transaction.changed.get(result.doc.share.get(YJS_KEYS.WORKFLOW)!)?.has(YJS_KEYS.EDGES)
+          ) {
+            undoManager.clear()
+            return false
+          }
           // Keep deleting a block separate from preceding edits in undo history.
           if (
             [...transaction.changed].some(
