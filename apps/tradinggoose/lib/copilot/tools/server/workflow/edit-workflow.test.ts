@@ -248,6 +248,64 @@ describe('editWorkflowServerTool', () => {
     )
   })
 
+  it.each([
+    ['', false, ['Function 1', 'Function 2']],
+    ['Function1', true, ['Function 2', 'Function 3']],
+    ['Function 1', false, ['Function 2', 'Function 3']],
+  ] as const)(
+    'names unnamed blocks around reserved name %j (existing=%s)',
+    async (name, existing, names) => {
+      mockLoadWorkflowState.mockResolvedValueOnce({
+        ...BASE_WORKFLOW_STATE,
+        blocks: existing
+          ? { reserved: { ...BASE_WORKFLOW_STATE.blocks.fn1, id: 'reserved', name } }
+          : {},
+      })
+      const result = await editWorkflowServerTool.execute(
+        {
+          entityId: 'wf-1',
+          entityDocument: graph([
+            'flowchart TD',
+            'a["id: fn1<br/>type: function"]',
+            'b["id: fn2<br/>type: function"]',
+            ...(name ? [`c["${name}<br/>id: reserved<br/>type: function"]`] : []),
+            'a --> b',
+          ]),
+        },
+        { userId: 'user-1', accessLevel: 'limited' }
+      )
+      expect(Object.values(result.workflowState.blocks).map((block: any) => block.name)).toEqual([
+        ...names,
+        ...(name ? [name] : []),
+      ])
+      expect(result.workflowState.edges).toMatchObject([{ source: 'fn1', target: 'fn2' }])
+
+      mockLoadWorkflowState.mockResolvedValueOnce(result.workflowState)
+      const roundtrip = await editWorkflowServerTool.execute(
+        { entityId: 'wf-1', entityDocument: result.entityDocument },
+        { userId: 'user-1', accessLevel: 'limited' }
+      )
+      expect(roundtrip.workflowState.blocks).toEqual(result.workflowState.blocks)
+    }
+  )
+
+  it('rejects duplicate explicit names instead of renaming them', async () => {
+    mockLoadWorkflowState.mockResolvedValueOnce({ ...BASE_WORKFLOW_STATE, blocks: {} })
+    await expect(
+      editWorkflowServerTool.execute(
+        {
+          entityId: 'wf-1',
+          entityDocument: graph([
+            'flowchart TD',
+            'a["Function<br/>id: fn1<br/>type: function"]',
+            'b["F u n c t i o n<br/>id: fn2<br/>type: function"]',
+          ]),
+        },
+        { userId: 'user-1', accessLevel: 'limited' }
+      )
+    ).rejects.toThrow('Duplicate block name F u n c t i o n')
+  })
+
   it('adds new blocks with canonical block defaults from metadata-only labels', async () => {
     mockLoadWorkflowState.mockResolvedValueOnce({
       ...BASE_WORKFLOW_STATE,
@@ -270,7 +328,7 @@ describe('editWorkflowServerTool', () => {
     expect(result.workflowState.blocks.fn2).toMatchObject({
       id: 'fn2',
       type: 'function',
-      name: 'Function',
+      name: 'Function 1',
       enabled: true,
     })
     expect(result.workflowState.blocks.fn2.subBlocks.code).toMatchObject({
