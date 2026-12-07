@@ -20,6 +20,38 @@ const createWorkflowState = () => ({
 })
 
 describe('workflow json importer', () => {
+  it.each([
+    ['', ['Missing block name wait_1']],
+    [' \t ', ['Missing block name wait_1']],
+    [undefined, ['Missing block name wait_1']],
+    ['Wait 1', []],
+  ])('validates imported block name %j', (name, expectedErrors) => {
+    const state = createWorkflowState()
+    const blocks = Object.fromEntries(
+      [name, 'Wait 2'].map((blockName, index) => {
+        const id = `wait_${index + 1}`
+        return [id, { ...state.blocks.block_1, id, type: 'wait', name: blockName }]
+      })
+    )
+    const payload = {
+      version: '1',
+      fileType: 'tradingGooseExport',
+      exportedAt: '2026-04-08T15:30:00.000Z',
+      exportedFrom: 'workflowEditor',
+      resourceTypes: ['workflows'],
+      workflows: [{ name: 'Wait Workflow', state: { ...state, blocks } }],
+    }
+
+    const { data, errors } = parseWorkflowJson(JSON.stringify(payload), false)
+
+    expect(errors).toEqual(expectedErrors)
+    if (expectedErrors.length > 0) {
+      expect(data).toBeNull()
+    } else {
+      expect(data?.state.blocks).toEqual(blocks)
+    }
+  })
+
   it('parses the unified workflow export format', () => {
     const payload = {
       version: '1',

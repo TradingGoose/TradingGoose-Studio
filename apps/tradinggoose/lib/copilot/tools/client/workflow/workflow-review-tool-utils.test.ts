@@ -46,8 +46,8 @@ describe('workflow-review-tool-utils', () => {
       workspaceId: 'workspace-live',
       doc: workflowDoc(
         {
-          trigger: { type: 'manual_trigger', subBlocks: {}, outputs: {} },
-          output: { type: 'response', subBlocks: {}, outputs: {} },
+          trigger: { type: 'manual_trigger', name: 'Manual', subBlocks: {}, outputs: {} },
+          output: { type: 'response', name: 'Response', subBlocks: {}, outputs: {} },
         },
         {},
         [{ id: 'trigger-output', source: 'trigger', target: 'output' }]

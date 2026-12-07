@@ -41,7 +41,7 @@ describe('workflow session fields', () => {
     const doc = new Y.Doc()
     const fields = new Y.Map()
     readWorkflowSubBlockFieldsMap(doc).set('agent', fields)
-    fields.set(WORKFLOW_BLOCK_STATE, { type: 'agent' })
+    fields.set(WORKFLOW_BLOCK_STATE, { type: 'agent', name: 'Agent' })
     const script = new Y.Text()
     const tools = new Y.Map([[TOOL_LIST_ID, 'list-1']])
     fields.set('script', script)
@@ -49,7 +49,7 @@ describe('workflow session fields', () => {
     const readList = vi.spyOn(tools, 'get')
     doc.transact((transaction) => {
       script.insert(0, 'a')
-      fields.set(WORKFLOW_BLOCK_STATE, { type: 'agent', position: { x: 20, y: 5 } })
+      fields.set(WORKFLOW_BLOCK_STATE, { type: 'agent', name: 'Agent', position: { x: 20, y: 5 } })
       validateWorkflowToolLists(getToolInputFields, doc, transaction)
     })
     expect(readList).not.toHaveBeenCalled()
@@ -78,7 +78,7 @@ describe('workflow session fields', () => {
     const addBlock = (id: string) => {
       const tools = new Y.Map<unknown>([[TOOL_LIST_ID, id]])
       const fields = new Y.Map<unknown>([
-        [WORKFLOW_BLOCK_STATE, { type: 'agent' }],
+        [WORKFLOW_BLOCK_STATE, { type: 'agent', name: id }],
         ['tools', tools],
       ])
       blocks.set(id, fields)

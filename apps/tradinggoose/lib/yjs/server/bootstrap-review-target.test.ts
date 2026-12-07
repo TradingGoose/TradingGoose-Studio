@@ -123,7 +123,9 @@ describe('reseedEntityListSessionFromDb', () => {
     const storedTools = { ...tools, toolDefaults: { 'tool-1': ['isExpanded'] } }
     loadWorkflowBootstrapStateFromDb.mockResolvedValue({
       workspaceId: 'workspace-db',
-      blocks: { agent: { id: 'agent', type: 'agent', subBlocks: { tools: storedTools } } },
+      blocks: {
+        agent: { id: 'agent', type: 'agent', name: 'Agent', subBlocks: { tools: storedTools } },
+      },
       edges: [],
       loops: {},
       parallels: {},

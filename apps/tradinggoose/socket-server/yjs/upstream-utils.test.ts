@@ -1004,7 +1004,7 @@ describe('document mutation queue', () => {
         doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set(
           'agent',
           new Y.Map<unknown>([
-            [WORKFLOW_BLOCK_STATE, { type: 'agent' }],
+            [WORKFLOW_BLOCK_STATE, { type: 'agent', name: 'Agent' }],
             ['tools', entries],
           ])
         )

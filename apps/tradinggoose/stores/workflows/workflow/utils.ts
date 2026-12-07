@@ -9,11 +9,10 @@ export function getWorkflowGraphIssue(
   const types = new Set<string>()
   const checked = new Set<string>()
   for (const [id, block] of Object.entries(blocks)) {
-    if (typeof block.name === 'string' && block.name.trim()) {
-      const name = normalizeBlockName(block.name)
-      if (names.has(name)) return `Duplicate block name ${block.name}`
-      names.add(name)
-    }
+    if (typeof block.name !== 'string' || !block.name.trim()) return `Missing block name ${id}`
+    const name = normalizeBlockName(block.name)
+    if (names.has(name)) return `Duplicate block name ${block.name}`
+    names.add(name)
     if (types.has(block.type) && isSingleInstanceTrigger(block.type)) {
       return `Duplicate single-instance trigger ${block.type}`
     }

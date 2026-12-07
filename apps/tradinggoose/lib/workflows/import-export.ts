@@ -14,6 +14,7 @@ import { type ExportWorkflowState, sanitizeForExport } from '@/lib/workflows/jso
 import { normalizeVariables } from '@/lib/workflows/variable-utils'
 import type { Variable } from '@/stores/variables/types'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
+import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 
 export const WORKFLOW_EXPORT_SOURCE = 'workflowEditor'
 export const IMPORTED_WORKFLOW_MARKER = '(imported)'
@@ -196,6 +197,9 @@ function validateWorkflowState(input: unknown): {
   if (stateValidationFailures.length > 0) {
     return { data: null, errors: stateValidationFailures }
   }
+
+  const graphIssue = getWorkflowGraphIssue(workflowState.blocks)
+  if (graphIssue) return { data: null, errors: [graphIssue] }
 
   return {
     data: {
