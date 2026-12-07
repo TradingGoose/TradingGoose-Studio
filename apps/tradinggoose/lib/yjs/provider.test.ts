@@ -412,8 +412,11 @@ describe('bootstrapYjsProvider', () => {
     return { blocks, edges }
   }
 
-  it('retains rejected local work for export without resuming writes', async () => {
+  it.each([false, true])('retains rejected local work for export (replay: %s)', async (replay) => {
     const server = createSerperWorkflow()
+    addConnectedBlock(server)
+    const rebuilt = new Y.Doc()
+    const errorMessage = replay ? 'Duplicate block name Shared' : 'Yjs session was rejected'
     const {
       acquireWritableWorkflowSessionLease,
       getSharedWorkflowSessionState,
@@ -450,7 +453,39 @@ describe('bootstrapYjsProvider', () => {
           .getMap('variables')
           .set('inflight', { id: 'inflight', name: 'inflight', type: 'string', value: 'keep' })
       }, YJS_ORIGINS.USER)
-      provider.emit('connection-close', { code: YJS_CLOSE_CODE_DOCUMENT_REJECTED }, provider)
+      if (replay) {
+        const saved = readWorkflowSnapshot(server)
+        const local = readWorkflowSnapshot(doc)
+        setWorkflowState(
+          doc,
+          {
+            ...local,
+            blocks: { ...local.blocks, agent: { ...local.blocks.agent, name: 'Shared' } },
+          },
+          YJS_ORIGINS.USER
+        )
+        setWorkflowState(rebuilt, {
+          ...saved,
+          blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+        })
+        provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(rebuilt)))
+        await vi.waitFor(() => expect(providerInstances).toHaveLength(2))
+        undoSharedWorkflowSession('workflow-1')
+        expect(readWorkflowSnapshot(doc).blocks.agent.name).toBe('Shared')
+        populateTriggerFieldsFromConfig(
+          'agent',
+          { searchQuery: 'during recovery' },
+          'gmail_poller',
+          'workflow-1'
+        )
+        expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'searchQuery')).toBe('')
+        const replacement = providerInstances[1]
+        replacement.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(rebuilt)))
+        replacement.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(rebuilt)))
+        replacement.emit('sync', true)
+      } else {
+        provider.emit('connection-close', { code: YJS_CLOSE_CODE_DOCUMENT_REJECTED }, provider)
+      }
       await vi.waitFor(() =>
         expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
           doc,
@@ -458,7 +493,7 @@ describe('bootstrapYjsProvider', () => {
           canUndo: false,
           canRedo: false,
           isSynced: false,
-          error: 'Yjs session was rejected',
+          error: errorMessage,
         })
       )
       undoSharedWorkflowSession('workflow-1')
@@ -487,14 +522,15 @@ describe('bootstrapYjsProvider', () => {
           workflowId: 'workflow-1',
           workspaceId: 'workspace-1',
         })
-      ).rejects.toThrow('Yjs session was rejected')
-      expect(providerInstances).toHaveLength(1)
+      ).rejects.toThrow(errorMessage)
+      expect(providerInstances).toHaveLength(replay ? 2 : 1)
     } finally {
       vi.useFakeTimers()
       release()
       await vi.advanceTimersByTimeAsync(3_000)
       expect(provider.destroy).toHaveBeenCalledOnce()
       server.destroy()
+      rebuilt.destroy()
     }
   })
 
@@ -541,7 +577,7 @@ describe('bootstrapYjsProvider', () => {
         if (!valid) {
           expect(result).toBeInstanceOf(Error)
           expect((result as Error).message).toMatch(/Duplicate block name/)
-          expect(result).toMatchObject({ retryable: false })
+          expect(result).toMatchObject({ retryable: false, code: YJS_CLOSE_CODE_DOCUMENT_REJECTED })
           expect(published).toHaveLength(0)
           expect(readWorkflowSnapshot(provider.doc)).toEqual(readWorkflowSnapshot(server))
           expect(provider.doc.getMap('variables').has('pending')).toBe(false)

@@ -483,7 +483,8 @@ export function setWorkflowState(
   doc.transact(() => {
     const wMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
-    if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
+    if (state.direction !== undefined && wMap.get(YJS_KEYS.DIRECTION) !== state.direction)
+      wMap.set(YJS_KEYS.DIRECTION, state.direction)
     for (const [blockId, fields] of subBlockFields) {
       // Keep field identities so delayed peer edits survive deletion undo.
       if (!Object.hasOwn(state.blocks, blockId) && !fields.get(WORKFLOW_BLOCK_DELETED))
@@ -510,7 +511,7 @@ export function setWorkflowState(
       setWorkflowBlock(doc, blockId, structure)
       setWorkflowSubBlockValues(doc, updates)
     }
-    wMap.set(YJS_KEYS.EDGES, state.edges)
+    if (!isEqual(wMap.get(YJS_KEYS.EDGES), state.edges)) wMap.set(YJS_KEYS.EDGES, state.edges)
     if (state.lastSaved !== undefined) wMap.set(YJS_KEYS.LAST_SAVED, state.lastSaved)
   }, origin ?? YJS_ORIGINS.SYSTEM)
 }

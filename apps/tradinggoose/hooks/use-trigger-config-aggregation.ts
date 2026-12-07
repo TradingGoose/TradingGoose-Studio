@@ -90,7 +90,8 @@ export function populateTriggerFieldsFromConfig(
   }
 
   const session = getRegisteredWorkflowSession(workflowId)
-  if (!session?.doc || getSharedWorkflowSessionState(workflowId).error) return
+  const state = getSharedWorkflowSessionState(workflowId)
+  if (!session?.doc || state.doc !== session.doc || state.error) return
 
   // Collect all writes first, then apply in a single transaction
   const writes: Array<{ blockId: string; subBlockId: string; value: any }> = []

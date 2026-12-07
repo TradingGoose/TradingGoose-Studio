@@ -2,9 +2,17 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
+import {
+  YJS_CLOSE_CODE_AUTHORIZATION_REVOKED,
+  YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+} from '@/lib/copilot/review-sessions/types'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { validateWorkflowToolLists, WORKFLOW_BLOCK_DELETED } from '@/lib/yjs/workflow-serializers'
-import { getToolInputFields, readWorkflowSnapshot } from '@/lib/yjs/workflow-session'
+import {
+  getToolInputFields,
+  readWorkflowSnapshot,
+  setWorkflowState,
+} from '@/lib/yjs/workflow-session'
 
 vi.unmock('@/blocks/registry')
 
@@ -225,7 +233,7 @@ describe('workflow shared session lifecycle', () => {
     releaseChat()
   })
 
-  it('retries transient recovery failures but stops on conflicts', async () => {
+  it.each([true, false])('retains recovery state: %s', async (retainLocal) => {
     const stale = createBootstrapResult(new Y.Doc(), createMockProvider())
     const fresh = createBootstrapResult(new Y.Doc(), createMockProvider())
     mockBootstrapYjsProvider
@@ -233,9 +241,11 @@ describe('workflow shared session lifecycle', () => {
       .mockRejectedValueOnce(new Error('realtime unavailable'))
       .mockResolvedValueOnce(fresh)
 
-    const { acquireSharedWorkflowSession, getSharedWorkflowSessionState } = await import(
-      './workflow-shared-session'
-    )
+    const {
+      acquireSharedWorkflowSession,
+      acquireWritableWorkflowSessionLease,
+      getSharedWorkflowSessionState,
+    } = await import('./workflow-shared-session')
     const release = acquireSharedWorkflowSession({
       workflowId: 'workflow-1',
       workspaceId: 'workspace-1',
@@ -252,6 +262,8 @@ describe('workflow shared session lifecycle', () => {
     await waitForCondition(() => {
       expect(getSharedWorkflowSessionState('workflow-1').error).toBe('realtime unavailable')
     })
+    expect(stale.dispose).not.toHaveBeenCalled()
+    expect(mockUnregisterWorkflowSession).not.toHaveBeenCalledWith('workflow-1', stale.doc)
     await vi.advanceTimersByTimeAsync(1_000)
     await waitForCondition(() => {
       expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(fresh.doc)
@@ -273,19 +285,36 @@ describe('workflow shared session lifecycle', () => {
       ],
     ])
 
-    const conflict = Object.assign(new Error('Duplicate block name Shared'), { retryable: false })
+    const conflict = Object.assign(
+      new Error(retainLocal ? 'Duplicate block name Shared' : 'Authorization revoked'),
+      {
+        retryable: false,
+        code: retainLocal ? YJS_CLOSE_CODE_DOCUMENT_REJECTED : YJS_CLOSE_CODE_AUTHORIZATION_REVOKED,
+      }
+    )
     mockBootstrapYjsProvider.mockRejectedValue(conflict)
     fresh.emitLineageReplaced(pendingLocalEdits)
     await waitForCondition(() => {
       expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
-        doc: null,
+        doc: retainLocal ? fresh.doc : null,
         isLoading: false,
         error: conflict.message,
       })
     })
+    expect(fresh.dispose).toHaveBeenCalledTimes(retainLocal ? 0 : 1)
+    if (retainLocal)
+      expect(mockUnregisterWorkflowSession).not.toHaveBeenCalledWith('workflow-1', fresh.doc)
+    await expect(
+      acquireWritableWorkflowSessionLease({
+        workflowId: 'workflow-1',
+        workspaceId: 'workspace-1',
+      })
+    ).rejects.toThrow(conflict.message)
     await vi.advanceTimersByTimeAsync(5_000)
     expect(mockBootstrapYjsProvider).toHaveBeenCalledTimes(4)
     release()
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(fresh.dispose).toHaveBeenCalledOnce()
   })
 
   it('keeps the shared session alive when a new consumer reacquires during the destroy grace window', async () => {
@@ -423,6 +452,8 @@ describe('workflow shared session lifecycle', () => {
     setWorkflowSubBlockValues(delayed, [
       { blockId: 'loop', subBlockId: 'whileCondition', value: 'false' },
     ])
+    setWorkflowState(peer, structuredClone(readWorkflowSnapshot(peer)), YJS_ORIGINS.SYSTEM)
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
     undoSharedWorkflowSession('workflow-1')
     expect(readWorkflowSnapshot(doc).blocks.loop).toBeUndefined()
     expect(readWorkflowSnapshot(doc).edges).toEqual([])
@@ -434,6 +465,17 @@ describe('workflow shared session lifecycle', () => {
       expect(readWorkflowSnapshot(candidate).blocks.loop.subBlocks.whileCondition.value).toBe(
         'false'
       )
+      expect(readWorkflowSnapshot(candidate).edges).toEqual([
+        { id: 'edge', source: 'other', target: 'loop' },
+      ])
+    }
+    mutations.removeBlock('loop')
+    setWorkflowState(peer, structuredClone(readWorkflowSnapshot(peer)), YJS_ORIGINS.SYSTEM)
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    undoSharedWorkflowSession('workflow-1')
+    for (const candidate of [doc, peer]) {
+      validateWorkflowToolLists(getToolInputFields, candidate)
+      expect(readWorkflowSnapshot(candidate).blocks.loop).toBeDefined()
       expect(readWorkflowSnapshot(candidate).edges).toEqual([
         { id: 'edge', source: 'other', target: 'loop' },
       ])
@@ -483,6 +525,7 @@ describe('workflow shared session lifecycle', () => {
     })
     provider.emit('sync', true)
 
+    setWorkflowState(doc, readWorkflowSnapshot(doc), YJS_ORIGINS.SYSTEM)
     undoSharedWorkflowSession('workflow-1')
 
     await waitForCondition(() => {

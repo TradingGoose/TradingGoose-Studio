@@ -56,7 +56,11 @@ vi.mock('@/lib/yjs/workflow-shared-session', () => ({
 
 function SessionProbe() {
   const session = useOptionalWorkflowSession()
-  mocks.observations({ workflowId: session?.workflowId ?? null, doc: session?.doc ?? null })
+  mocks.observations({
+    workflowId: session?.workflowId ?? null,
+    doc: session?.doc ?? null,
+    canEdit: session?.canEdit,
+  })
   return null
 }
 
@@ -131,16 +135,24 @@ describe('WorkflowSessionProvider', () => {
       expect(mocks.observations).toHaveBeenLastCalledWith({
         workflowId: 'workflow-a',
         doc: workflowADoc,
+        canEdit: true,
       })
 
       await renderSession('workflow-b')
       expect(mocks.observations).not.toHaveBeenCalledWith({
         workflowId: 'workflow-b',
         doc: workflowADoc,
+        canEdit: true,
+      })
+      expect(mocks.observations).toHaveBeenCalledWith({
+        workflowId: 'workflow-b',
+        doc: null,
+        canEdit: false,
       })
       expect(mocks.observations).toHaveBeenLastCalledWith({
         workflowId: 'workflow-b',
         doc: workflowBDoc,
+        canEdit: true,
       })
     } finally {
       act(() => root.unmount())

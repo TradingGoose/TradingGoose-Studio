@@ -723,7 +723,11 @@ export async function bootstrapYjsProvider(
     ready = true
   } catch (error) {
     dispose()
-    throw error instanceof WorkflowGraphConflictError ? terminalProviderError(error.message) : error
+    throw error instanceof WorkflowGraphConflictError
+      ? Object.assign(terminalProviderError(error.message), {
+          code: YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+        })
+      : error
   }
 
   return Object.freeze<YjsProviderBootstrapResult>({

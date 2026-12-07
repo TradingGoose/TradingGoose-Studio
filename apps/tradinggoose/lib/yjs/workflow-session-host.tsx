@@ -105,7 +105,7 @@ export function WorkflowSessionProvider({
   )
   const readOnly = !isPermissionsLoading && !canEdit
   const doc = isPermissionsLoading ? null : readOnly ? readSession.doc : writeState.doc
-  const canWrite = canEdit && !writeState.error
+  const canWrite = canEdit && !!writeState.doc && !writeState.error
   const writableDocRef = useRef<Y.Doc | null>(null)
   writableDocRef.current = canWrite ? writeState.doc : null
   const awareness = isPermissionsLoading

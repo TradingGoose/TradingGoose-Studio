@@ -192,13 +192,13 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       return
     }
 
+    if (entry.result) disposeWorkflowSessionEntry(entry)
     entry.pendingLocalEdits = undefined
     entry.result = result
     void result.lifecycle.then((event) => {
       if (entry.result !== result) return
       if (event.type === 'lineage-replaced') {
         entry.pendingLocalEdits = event.pendingLocalEdits
-        disposeWorkflowSessionEntry(entry)
         setEntryState(entry, { ...EMPTY_SHARED_WORKFLOW_SESSION_STATE })
         if (entry.refCount > 0) entry.initPromise = initializeSharedSession(entry)
         return
@@ -291,7 +291,13 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
     }
 
     entry.isTerminal = (error as { retryable?: unknown } | null)?.retryable === false
+    if (
+      entry.isTerminal &&
+      (error as { code?: unknown } | null)?.code !== YJS_CLOSE_CODE_DOCUMENT_REJECTED
+    )
+      disposeWorkflowSessionEntry(entry)
     setEntryState(entry, {
+      doc: entry.isTerminal ? (entry.result?.doc ?? null) : null,
       isLoading: false,
       error: error instanceof Error ? error.message : 'Failed to initialize workflow session',
     })
@@ -310,7 +316,7 @@ function scheduleWorkflowSessionReopen(entry: SharedWorkflowSessionEntry): void 
 }
 
 function ensureSharedSessionInitialized(entry: SharedWorkflowSessionEntry): void {
-  if (entry.isTerminal || entry.initPromise || entry.result) {
+  if (entry.isTerminal || entry.initPromise || entry.state.provider) {
     return
   }
 
@@ -387,14 +393,14 @@ export async function acquireWritableWorkflowSessionLease(args: {
   }
 
   const result = entry.result
-  if (!result || entry.isTerminal) {
+  if (!result || entry.isTerminal || entry.state.provider !== result.provider) {
     release()
     throw new Error(entry.state.error || 'Failed to initialize workflow Yjs session')
   }
 
   try {
     await waitForYjsSync(result.provider)
-    if (entry.result !== result || entry.isTerminal) {
+    if (entry.result !== result || entry.isTerminal || entry.state.provider !== result.provider) {
       throw new Error(entry.state.error || 'Workflow Yjs session ended during sync')
     }
   } catch (error) {
@@ -481,7 +487,7 @@ export function undoSharedWorkflowSession(workflowId: string | null | undefined)
 
   const entry = getSharedSessionEntries().get(workflowId)
   const undoManager = entry?.undoManager
-  if (!entry || entry.isTerminal || !undoManager) {
+  if (!entry || entry.isTerminal || !entry.state.provider || !undoManager) {
     return
   }
 
@@ -496,7 +502,7 @@ export function redoSharedWorkflowSession(workflowId: string | null | undefined)
 
   const entry = getSharedSessionEntries().get(workflowId)
   const undoManager = entry?.undoManager
-  if (!entry || entry.isTerminal || !undoManager) {
+  if (!entry || entry.isTerminal || !entry.state.provider || !undoManager) {
     return
   }
 
