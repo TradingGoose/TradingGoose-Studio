@@ -25,6 +25,7 @@ import {
   type ToolFields,
   validateWorkflowToolLists,
   WORKFLOW_SUB_BLOCK_FIELDS,
+  WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
 
 interface PendingUpdate {
@@ -706,7 +707,7 @@ export async function bootstrapYjsProvider(
     ready = true
   } catch (error) {
     dispose()
-    throw error
+    throw error instanceof WorkflowGraphConflictError ? terminalProviderError(error.message) : error
   }
 
   return Object.freeze<YjsProviderBootstrapResult>({

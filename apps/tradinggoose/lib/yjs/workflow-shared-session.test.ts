@@ -223,7 +223,7 @@ describe('workflow shared session lifecycle', () => {
     releaseChat()
   })
 
-  it('retries a failed workflow replacement with the retained local edits', async () => {
+  it('retries transient recovery failures but stops on conflicts', async () => {
     const stale = createBootstrapResult(new Y.Doc(), createMockProvider())
     const fresh = createBootstrapResult(new Y.Doc(), createMockProvider())
     mockBootstrapYjsProvider
@@ -270,6 +270,19 @@ describe('workflow shared session lifecycle', () => {
         pendingLocalEdits,
       ],
     ])
+
+    const conflict = Object.assign(new Error('Duplicate block name Shared'), { retryable: false })
+    mockBootstrapYjsProvider.mockRejectedValue(conflict)
+    fresh.emitLineageReplaced(pendingLocalEdits)
+    await waitForCondition(() => {
+      expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
+        doc: null,
+        isLoading: false,
+        error: conflict.message,
+      })
+    })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(mockBootstrapYjsProvider).toHaveBeenCalledTimes(4)
     release()
   })
 

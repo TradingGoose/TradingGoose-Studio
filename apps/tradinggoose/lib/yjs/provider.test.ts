@@ -452,6 +452,7 @@ describe('bootstrapYjsProvider', () => {
         if (!valid) {
           expect(result).toBeInstanceOf(Error)
           expect((result as Error).message).toMatch(/Duplicate block name/)
+          expect(result).toMatchObject({ retryable: false })
           expect(published).toHaveLength(0)
           expect(readWorkflowSnapshot(provider.doc)).toEqual(readWorkflowSnapshot(server))
           expect(provider.doc.getMap('variables').has('pending')).toBe(false)
