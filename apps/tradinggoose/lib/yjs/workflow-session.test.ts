@@ -252,6 +252,60 @@ describe('workflow session fields', () => {
     expect(readWorkflowSnapshot(doc).blocks['block-1']?.subBlocks?.code?.value).toBe('fresh')
   })
 
+  it.each(['undo', 'replace'] as const)(
+    'isolates replacements but retains original field identities on %s',
+    (restoration) => {
+      for (const beforeRestoration of [true, false]) {
+        const doc = new Y.Doc()
+        const peer = new Y.Doc()
+        const state = createWorkflowSnapshot({
+          blocks: {
+            block: {
+              id: 'block',
+              type: 'function',
+              name: 'Function',
+              position: { x: 0, y: 0 },
+              enabled: true,
+              outputs: {},
+              subBlocks: { code: { id: 'code', type: 'code', value: 'original' } },
+            },
+          },
+        })
+        setWorkflowState(doc, state)
+        Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+        const originalFields = readWorkflowSubBlockFieldsMap(doc).get('block')
+        const undo = new Y.UndoManager(readWorkflowSubBlockFieldsMap(doc), {
+          trackedOrigins: new Set(['user']),
+        })
+        const beforeEdit = Y.encodeStateVector(peer)
+        readWorkflowTextField(peer, 'block', 'code')!.insert(8, ' delayed')
+        const delayed = Y.encodeStateAsUpdate(peer, beforeEdit)
+        setWorkflowState(doc, createWorkflowSnapshot(), 'user')
+        if (beforeRestoration) Y.applyUpdate(doc, delayed)
+        if (restoration === 'undo') undo.undo()
+        else {
+          const replacement = structuredClone(state)
+          replacement.blocks.block.subBlocks.code.value = 'replacement'
+          setWorkflowState(doc, replacement)
+        }
+        expect(readWorkflowSubBlockFieldsMap(doc).get('block') === originalFields).toBe(
+          restoration === 'undo'
+        )
+        if (!beforeRestoration) Y.applyUpdate(doc, delayed)
+        Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+        for (const candidate of [doc, peer]) {
+          validateWorkflowToolLists(getToolInputFields, candidate)
+          expect(readWorkflowSubBlockFieldValue(candidate, 'block', 'code')).toBe(
+            restoration === 'undo' ? 'original delayed' : 'replacement'
+          )
+        }
+        undo.destroy()
+        doc.destroy()
+        peer.destroy()
+      }
+    }
+  )
+
   it.each([
     [LoopBlock, 'iterations', '8', {}, false, false],
     [ParallelContainerBlock, 'count', '9', {}, false, false],

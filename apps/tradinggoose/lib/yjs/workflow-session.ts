@@ -91,11 +91,10 @@ export function getToolInputFields(blockType: string) {
 export function setWorkflowBlock(doc: Y.Doc, blockId: string, block: BlockState): Y.Map<any> {
   const fields = readWorkflowSubBlockFieldsMap(doc)
   let blockFields = fields.get(blockId)
-  if (!blockFields) {
+  if (!blockFields || blockFields.get(WORKFLOW_BLOCK_DELETED)) {
     blockFields = new Y.Map<any>()
     fields.set(blockId, blockFields)
   }
-  blockFields.delete(WORKFLOW_BLOCK_DELETED)
   if (!isEqual(blockFields.get(WORKFLOW_BLOCK_STATE), block))
     blockFields.set(WORKFLOW_BLOCK_STATE, block)
   for (const id of blockFields.keys()) {
@@ -486,7 +485,7 @@ export function setWorkflowState(
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
     if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
     for (const [blockId, fields] of subBlockFields) {
-      // Keep field identities so delayed peer edits survive deletion undo or rejection.
+      // Keep field identities so delayed peer edits survive deletion undo.
       if (!Object.hasOwn(state.blocks, blockId) && !fields.get(WORKFLOW_BLOCK_DELETED))
         fields.set(WORKFLOW_BLOCK_DELETED, true)
     }

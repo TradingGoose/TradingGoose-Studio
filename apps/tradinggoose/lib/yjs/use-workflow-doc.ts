@@ -476,12 +476,15 @@ export function useWorkflowMutations() {
       }
       // Initial fields stay outside undo; activation alone owns the block's lifetime.
       transactWorkflow((d) => {
-        if (readWorkflowSubBlockFieldsMap(d).has(id)) return
+        const fields = readWorkflowSubBlockFieldsMap(d).get(id)
+        if (fields && !fields.get(WORKFLOW_BLOCK_DELETED)) return
         writeBlock(d)
         readWorkflowSubBlockFieldsMap(d).get(id)!.set(WORKFLOW_BLOCK_DELETED, true)
       }, YJS_ORIGINS.SYSTEM)
       transactWorkflow((d) => {
-        writeBlock(d)
+        const fields = readWorkflowSubBlockFieldsMap(d).get(id)
+        if (fields?.get(WORKFLOW_BLOCK_DELETED)) fields.delete(WORKFLOW_BLOCK_DELETED)
+        else writeBlock(d)
         if (blockProperties?.autoConnectEdge) addEdge(blockProperties.autoConnectEdge)
       }, YJS_ORIGINS.USER)
     },

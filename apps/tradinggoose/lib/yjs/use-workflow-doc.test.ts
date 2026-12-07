@@ -1154,6 +1154,7 @@ describe('useWorkflowField', () => {
     await act(async () => mutations.removeBlock('block-1'))
     expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     await act(async () => mutations.addBlock('block-1', 'function', 'Script', { x: 0, y: 0 }))
+    expect(field.yText).not.toBe(sharedText)
     expect(field.value).toBe('return 1')
     await act(async () =>
       fields.setWorkflowState(doc, fields.createWorkflowSnapshot(), YJS_ORIGINS.SYSTEM)
