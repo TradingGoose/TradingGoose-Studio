@@ -2,13 +2,13 @@
 
 import { useMessages } from 'next-intl'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { useEntityList, useSavedEntityYjsSession } from '@/lib/yjs/use-entity-fields'
 import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
 import type { PairColor } from '@/widgets/pair-colors'
 import type { WidgetComponentProps } from '@/widgets/types'
 import { resolveEntityIdFromList } from '@/widgets/widget-contracts'
 import { IndicatorCodePanel } from '@/widgets/widgets/editor_indicator/components/pine-indicator-code-panel'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 import { getIndicatorIdFromParams } from '@/widgets/widgets/editor_indicator/utils'
 
 type EditorIndicatorWidgetBodyProps = WidgetComponentProps

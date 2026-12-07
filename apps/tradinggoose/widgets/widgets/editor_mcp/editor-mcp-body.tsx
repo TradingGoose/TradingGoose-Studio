@@ -13,6 +13,7 @@ import { isEqual } from 'lodash'
 import { useMessages } from 'next-intl'
 import type * as Y from 'yjs'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import { sanitizeRecord } from '@/lib/utils'
 import { getFieldsMap, setEntityField } from '@/lib/yjs/entity-session'
@@ -34,7 +35,6 @@ import {
   type McpServerFormData,
   resolveMcpServerId,
 } from '@/widgets/widgets/_shared/mcp/utils'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 
 type EditorMcpWidgetBodyProps = WidgetComponentProps
 type McpConnectionStatus = 'connected' | 'disconnected' | 'error'

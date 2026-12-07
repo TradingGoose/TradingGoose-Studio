@@ -3,8 +3,8 @@
 import React, { useMemo } from 'react'
 import { ReactFlowProvider } from '@xyflow/react'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { useWorkflowSession } from '@/lib/yjs/workflow-session-host'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 import { ErrorBoundary } from '@/widgets/widgets/editor_workflow/components/error'
 import WorkflowCanvas, {
   type WorkflowCanvasUIConfig,

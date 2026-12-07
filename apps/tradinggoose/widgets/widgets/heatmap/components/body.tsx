@@ -3,6 +3,7 @@
 import { useCallback, useMemo } from 'react'
 import { useLocale, useMessages } from 'next-intl'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { getListingIdentityKey, type ListingIdentity } from '@/lib/listing/identity'
 import type { MarketQuoteSnapshot } from '@/lib/market/quote-snapshot-contract'
 import { useResolvedListings } from '@/hooks/queries/listing-resolution'
@@ -14,7 +15,6 @@ import { getPortfolioListingExposures } from '@/providers/trading/portfolio-sele
 import type { WidgetComponentProps } from '@/widgets/types'
 import { useWorkspaceWatchlistYjsDocuments } from '@/widgets/utils/watchlist-yjs'
 import { usePortfolioIdentitySelection } from '@/widgets/widgets/components/use-portfolio-identity-selection'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 import { HeatmapTreemapChart } from '@/widgets/widgets/heatmap/components/heatmap-treemap-chart'
 import {
   getHeatmapTradingProviderAvailabilityIds,
