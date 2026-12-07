@@ -498,6 +498,10 @@ describe('bootstrapYjsProvider', () => {
       )
       undoSharedWorkflowSession('workflow-1')
       expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'userPrompt')).toBe('unsaved work')
+      const { getReadableWorkflowState } = await import(
+        '@/lib/copilot/tools/client/workflow/workflow-review-tool-utils'
+      )
+      await expect(getReadableWorkflowState('workflow-1')).rejects.toThrow(errorMessage)
       populateTriggerFieldsFromConfig(
         'agent',
         { searchQuery: 'late response' },

@@ -6,7 +6,6 @@ import { createWorkflowSnapshot, replaceWorkflowDocumentState } from '@/lib/yjs/
 import { executeWorkflowWithFullLogging } from './workflow-execution-utils'
 import { getReadableWorkflowState, resolveWorkflowTarget } from './workflow-review-tool-utils'
 
-const mockGetRegisteredWorkflowSession = vi.hoisted(() => vi.fn())
 const mockAcquireWritableWorkflowSessionLease = vi.hoisted(() => vi.fn())
 const mockQueueWorkflowExecution = vi.hoisted(() => vi.fn())
 
@@ -14,10 +13,6 @@ vi.unmock('@/blocks/registry')
 vi.mock('@/lib/workflows/queued-execution-client', () => ({
   queueWorkflowExecution: mockQueueWorkflowExecution,
   observeQueuedWorkflowExecution: vi.fn(),
-}))
-
-vi.mock('@/lib/yjs/workflow-session-registry', () => ({
-  getRegisteredWorkflowSession: (...args: unknown[]) => mockGetRegisteredWorkflowSession(...args),
 }))
 
 vi.mock('@/lib/yjs/workflow-shared-session', () => ({
@@ -42,16 +37,19 @@ describe('workflow-review-tool-utils', () => {
   })
 
   it('queues distinct native runs independently while preserving repeated target identity', async () => {
-    mockGetRegisteredWorkflowSession.mockReturnValue({
-      workspaceId: 'workspace-live',
-      doc: workflowDoc(
-        {
-          trigger: { type: 'manual_trigger', name: 'Manual', subBlocks: {}, outputs: {} },
-          output: { type: 'response', name: 'Response', subBlocks: {}, outputs: {} },
-        },
-        {},
-        [{ id: 'trigger-output', source: 'trigger', target: 'output' }]
-      ),
+    mockAcquireWritableWorkflowSessionLease.mockResolvedValue({
+      session: {
+        workspaceId: 'workspace-live',
+        doc: workflowDoc(
+          {
+            trigger: { type: 'manual_trigger', name: 'Manual', subBlocks: {}, outputs: {} },
+            output: { type: 'response', name: 'Response', subBlocks: {}, outputs: {} },
+          },
+          {},
+          [{ id: 'trigger-output', source: 'trigger', target: 'output' }]
+        ),
+      },
+      release: vi.fn(),
     })
     const targets = ['run-a', 'run-b', 'run-a'].map((runId) => ({
       threadId: 'thread',
@@ -73,15 +71,15 @@ describe('workflow-review-tool-utils', () => {
     expect(requests.map((request) => request.native.target)).toEqual(targets)
   })
 
-  it('uses the live Yjs session snapshot when one is registered', async () => {
+  it('reads the active Yjs session through its lease', async () => {
     const doc = workflowDoc({
       'block-1': { type: 'agent', name: 'Agent', subBlocks: {}, outputs: {} },
     })
 
-    mockGetRegisteredWorkflowSession.mockReturnValue({
-      workflowId: 'workflow-live',
-      workspaceId: 'workspace-live',
-      doc,
+    const release = vi.fn()
+    mockAcquireWritableWorkflowSessionLease.mockResolvedValue({
+      session: { workflowId: 'workflow-live', workspaceId: 'workspace-live', doc },
+      release,
     })
 
     const result = await getReadableWorkflowState('workflow-live')
@@ -91,11 +89,11 @@ describe('workflow-review-tool-utils', () => {
       name: 'Agent',
     })
     expect(result.variables).toEqual({})
+    expect(release).toHaveBeenCalledOnce()
     expect(global.fetch).not.toHaveBeenCalled()
   })
 
   it('bootstraps the workflow Yjs session when no live session is registered', async () => {
-    mockGetRegisteredWorkflowSession.mockReturnValue(null)
     const doc = workflowDoc(
       { 'block-1': { type: 'agent', name: 'Agent', subBlocks: {}, outputs: {} } },
       {
