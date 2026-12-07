@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createWorkflowExportFile,
   resolveImportedWorkflowName,
+  type WorkflowTransferRecord,
 } from '@/lib/workflows/import-export'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
@@ -28,9 +29,9 @@ const createWorkflowState = () => ({
 })
 
 describe('workflow json importer', () => {
-  it('round-trips nested references and settings while regenerating IDs', () => {
+  it.each(['source(1)', 'loop', 'parallel'])('round-trips references to %s', (sourceId) => {
     const base = createWorkflowState()
-    const source = { ...base.blocks.block_1, id: 'source(1)', name: 'Source' }
+    const source = { ...base.blocks.block_1, id: sourceId, name: 'Source' }
     const consumer = { ...base.blocks.block_1, id: 'consumer', name: 'Consumer' }
     consumer.subBlocks = {
       tools: {
@@ -39,10 +40,11 @@ describe('workflow json importer', () => {
         value: [
           {
             params: {
-              query: '<source(1).result>',
-              all: '<source(1)>',
+              query: `<${sourceId}.result>`,
+              index: `<${sourceId}.index>`,
+              all: `<${sourceId}>`,
               untouched: '<source111.result>',
-              ['__proto__']: { query: '<source(1).result>' },
+              ['__proto__']: { query: `<${sourceId}.result>` },
             },
           },
         ],
@@ -75,6 +77,7 @@ describe('workflow json importer', () => {
       {
         params: {
           query: `<${importedSource.id}.result>`,
+          index: `<${importedSource.id}.index>`,
           all: `<${importedSource.id}>`,
           untouched: '<source111.result>',
           ['__proto__']: { query: `<${importedSource.id}.result>` },
@@ -109,7 +112,7 @@ describe('workflow json importer', () => {
     ).toBe('answer')
   })
 
-  it.each(['start', 'loop', 'parallel', 'variable', 'START'])(
+  it.each(['start', 'variable', 'START'])(
     'preserves system references when a block ID is %s',
     (id) => {
       const base = createWorkflowState()
@@ -129,6 +132,64 @@ describe('workflow json importer', () => {
       expect(importedBlock.subBlocks.prompt.value).toEqual(value)
     }
   )
+
+  it.each([
+    ['loop', true],
+    ['loop', false],
+    ['parallel', true],
+    ['parallel', false],
+  ] as const)('preserves %s context references (collection=%s)', (prefix, collection) => {
+    const base = createWorkflowState()
+    const block = {
+      ...base.blocks.block_1,
+      id: prefix,
+      data: { parentId: 'container' },
+      subBlocks: {
+        systemPrompt: {
+          id: 'systemPrompt',
+          type: 'long-input' as const,
+          value: `<${prefix}.index> <${prefix}.currentItem.key> <${prefix}.items> <${prefix}.result>`,
+        },
+      },
+    }
+    const container = { ...base.blocks.block_1, id: 'container', type: prefix, name: 'Container' }
+    const state: WorkflowTransferRecord['state'] = {
+      ...base,
+      variables: {},
+      blocks: { [prefix]: block, container },
+      loops:
+        prefix === 'loop'
+          ? {
+              container: {
+                id: 'container',
+                nodes: [prefix],
+                iterations: 1,
+                loopType: collection ? 'forEach' : 'for',
+              },
+            }
+          : {},
+      parallels:
+        prefix === 'parallel'
+          ? {
+              container: {
+                id: 'container',
+                nodes: [prefix],
+                count: 1,
+                parallelType: collection ? 'collection' : 'count',
+              },
+            }
+          : {},
+    }
+    const exported = createWorkflowExportFile({ workflow: { name: 'Context references', state } })
+    const { data, errors } = parseWorkflowJson(JSON.stringify(exported))
+    expect(errors).toEqual([])
+    const importedBlock = Object.values(data!.state.blocks).find(
+      (candidate) => candidate.type === 'agent'
+    )!
+    expect(importedBlock.subBlocks.systemPrompt.value).toBe(
+      `<${prefix}.index> <${prefix}.currentItem.key> <${collection ? prefix : importedBlock.id}.items> <${importedBlock.id}.result>`
+    )
+  })
 
   it.each([
     ['', ['Missing block name wait_1']],

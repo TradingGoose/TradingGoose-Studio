@@ -5,7 +5,11 @@ import {
   parseImportedWorkflowFile,
   type WorkflowTransferRecord,
 } from '@/lib/workflows/import-export'
-import { SYSTEM_REFERENCE_PREFIXES } from '@/lib/workflows/references'
+import {
+  getLoopContextId,
+  getSubflowInsidePaths,
+  SYSTEM_REFERENCE_PREFIXES,
+} from '@/lib/workflows/references'
 import { rewriteWorkflowReferenceValue } from '@/lib/yjs/workflow-reference-rewrite'
 
 const logger = createLogger('WorkflowJsonImporter')
@@ -72,10 +76,27 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
       Object.entries(block.subBlocks).forEach(([subBlockId, subBlock]) => {
         let updatedValue = subBlock.value
         blockIdMap.forEach((newId, oldId) => {
-          if (SYSTEM_REFERENCE_PREFIXES.has(oldId.trim().toLowerCase())) return
+          const prefix = oldId.trim().toLowerCase()
+          let systemPathExclusion = ''
+          if (SYSTEM_REFERENCE_PREFIXES.has(prefix)) {
+            if (prefix !== 'loop' && prefix !== 'parallel') return
+            const parent = Object.values(prefix === 'loop' ? newLoops : newParallels).find(
+              ({ nodes }) => nodes.includes(blockId)
+            )
+            const contextId =
+              prefix === 'loop' ? getLoopContextId(blockId, newLoops, parent?.id) : parent?.id
+            if (contextId) {
+              // Execution reserves currentItem even outside collection modes.
+              const paths = new Set([
+                'currentItem',
+                ...getSubflowInsidePaths(prefix, contextId, newLoops, newParallels),
+              ])
+              systemPathExclusion = `(?!\\.(?:${[...paths].join('|')})(?=[.>]))`
+            }
+          }
           updatedValue = rewriteWorkflowReferenceValue(
             updatedValue,
-            new RegExp(`<${escapeRegExp(oldId)}(?=[.>])`, 'g'),
+            new RegExp(`<${escapeRegExp(oldId)}${systemPathExclusion}(?=[.>])`, 'g'),
             `<${newId}`
           )
         })
