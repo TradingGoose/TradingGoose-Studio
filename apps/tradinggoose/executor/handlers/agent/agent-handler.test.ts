@@ -82,6 +82,10 @@ import type { ExecutionContext, StreamingExecution } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
 import { exaGetContentsTool, exaSearchTool } from '@/tools/exa'
+import { createLLMToolSchema, filterSchemaForLLM } from '@/tools/params'
+import { updateEventDefinitionTool } from '@/tools/posthog/update_event_definition'
+import { updatePropertyDefinitionTool } from '@/tools/posthog/update_property_definition'
+import { updateSurveyTool } from '@/tools/posthog/update_survey'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
 
@@ -212,6 +216,278 @@ function createOwnedTestToolSet(
 ) {
   return createAgentToolSet(configured, block, scope, new AbortController()).tools
 }
+
+async function invokeGenerated(
+  tool: Parameters<typeof createAgentToolSet>[0][number],
+  input: Record<string, unknown>
+) {
+  let step = 0
+  const model = new MastraLanguageModelV2Mock({
+    doGenerate: async (options) => ({
+      content:
+        step++ === 0
+          ? [
+              {
+                type: 'tool-call',
+                toolCallId: 'input-call',
+                toolName: options.tools![0].name,
+                input: JSON.stringify(input),
+              },
+            ]
+          : [{ type: 'text', text: 'Done' }],
+      finishReason: step === 1 ? 'tool-calls' : 'stop',
+      usage,
+      warnings: [],
+    }),
+  })
+  await new Agent({
+    id: 'input',
+    name: 'Input',
+    instructions: '',
+    model,
+    tools: createOwnedTestToolSet([tool], context()),
+  }).generate('Call the tool', { maxSteps: 2 })
+  return model
+}
+
+describe('Agent input ownership', () => {
+  describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved values', (family) => {
+    it.each([
+      { label: 'absent params', saved: undefined },
+      { label: 'absent field', saved: {} },
+      ...[undefined, null, '', 'fixed', ' ', false, 0, [], {}, ['item'], { nested: null }].map(
+        (value) => ({ label: JSON.stringify(value), saved: { value } })
+      ),
+    ])('$label preserves generated values or configured precedence', async ({ saved }) => {
+      const original = {
+        type: 'object' as const,
+        properties: {
+          value: {
+            type: ['string', 'number', 'boolean', 'array', 'object', 'null'],
+            description: '',
+          },
+        },
+      }
+      const parameters = filterSchemaForLLM(original, saved ?? {})
+      const tool = {
+        id: 'ownership',
+        description: '',
+        params: saved,
+        parameters,
+        ...(family === 'custom' ? { definition: customDefinition } : {}),
+        ...(family === 'mcp' ? { mcp: { serverId: 'server', toolName: 'ownership' } } : {}),
+      }
+      for (const generated of [{}, { value: 'generated' }, { value: '' }, { value: null }]) {
+        vi.mocked(executeTool).mockClear()
+        await invokeGenerated(tool, generated)
+        expect(executeTool).toHaveBeenCalledOnce()
+        const call = vi.mocked(executeTool).mock.calls[0]
+        const params = family === 'mcp' ? call[1].arguments : call[1]
+        const value = saved && 'value' in saved ? saved.value : undefined
+        const configured = value !== undefined && value !== null && value !== ''
+        const expected = configured ? value : generated.value
+        expect(Object.hasOwn(params, 'value')).toBe(configured || Object.hasOwn(generated, 'value'))
+        expect(params.value).toEqual(expected)
+        if (family === 'mcp') {
+          expect(call[1]).toMatchObject({ serverId: 'server', toolName: 'ownership' })
+          expect(params).not.toHaveProperty('serverId')
+        }
+        expect(call[1]._context).toMatchObject({ userId: 'user-1', workspaceId: 'workspace-1' })
+      }
+    })
+  })
+
+  it.each([false, true])(
+    'drops built-in user-only, hidden and unknown generated keys (configured=%s)',
+    async (configured) => {
+      const definition: ToolConfig = {
+        ...customDefinition,
+        params: {
+          portfolioIdentity: { type: 'object', visibility: 'user-only' },
+          apiKey: { type: 'string', visibility: 'user-only' },
+          hidden: { type: 'string', visibility: 'hidden' },
+          payload: { type: 'object' },
+        },
+      }
+      const params = configured
+        ? { portfolioIdentity: { id: 'owned' }, apiKey: 'owned', hidden: 'owned' }
+        : { portfolioIdentity: null, apiKey: '', hidden: undefined }
+      const payload = { apiKey: 'nested application data', empty: '', clear: null }
+      await invokeGenerated(
+        {
+          id: 'built_in',
+          description: '',
+          params,
+          parameters: createLLMToolSchema(definition, params),
+        },
+        {
+          portfolioIdentity: { id: 'model' },
+          apiKey: 'model',
+          hidden: 'model',
+          toString: 'extra',
+          payload,
+        }
+      )
+      const dispatched = vi.mocked(executeTool).mock.calls[0][1]
+      expect(dispatched.payload).toEqual(payload)
+      for (const key of ['portfolioIdentity', 'apiKey', 'hidden']) {
+        expect(Object.hasOwn(dispatched, key)).toBe(configured)
+        if (configured) expect(dispatched[key]).toEqual(params[key as keyof typeof params])
+      }
+      expect(Object.hasOwn(dispatched, 'toString')).toBe(false)
+    }
+  )
+
+  it('drops all built-in model extras with no visible property map', async () => {
+    await invokeGenerated(
+      { id: 'empty', description: '', parameters: { type: 'object' } },
+      { apiKey: 'model' }
+    )
+    expect(vi.mocked(executeTool).mock.calls[0][1]).not.toHaveProperty('apiKey')
+  })
+
+  it.each(['custom', 'mcp'] as const)(
+    'preserves native closed %s schemas for valid precedence and rejects extra keys',
+    async (family) => {
+      const original = {
+        type: 'object' as const,
+        properties: {
+          fixed: { type: 'string', description: '' },
+          value: { type: ['string', 'null'], description: '' },
+        },
+        additionalProperties: false,
+      }
+      const tool = {
+        id: 'closed',
+        description: '',
+        params: { fixed: 'saved' },
+        parameters: filterSchemaForLLM(original, { fixed: 'saved' }),
+        ...(family === 'custom'
+          ? { definition: customDefinition }
+          : { mcp: { serverId: 'server', toolName: 'closed' } }),
+      }
+      await invokeGenerated(tool, { value: null })
+      const call = vi.mocked(executeTool).mock.calls[0][1]
+      expect(family === 'mcp' ? call.arguments : call).toMatchObject({
+        fixed: 'saved',
+        value: null,
+      })
+      vi.mocked(executeTool).mockClear()
+      const model = await invokeGenerated(tool, { fixed: 'forbidden', value: 'generated' })
+      expect(executeTool).not.toHaveBeenCalled()
+      expect(JSON.stringify(model.doGenerateCalls[1].prompt)).toContain(
+        'Tool input validation failed for closed'
+      )
+    }
+  )
+
+  it('rejects generated null for a nonnullable built-in input before dispatch', async () => {
+    await invokeGenerated(
+      { id: 'nonnullable', description: '', parameters: schema },
+      { query: null }
+    )
+    expect(executeTool).not.toHaveBeenCalled()
+  })
+})
+
+describe('PostHog generated updates through native Agent tools', () => {
+  const nullable = [
+    ['startDate', 'start_date', '2026-12-07T00:00:00Z'],
+    ['endDate', 'end_date', '2026-12-08T00:00:00Z'],
+    ['linkedFlagId', 'linked_flag_id', '123'],
+    ['responsesLimit', 'responses_limit', 0],
+  ] as const
+  const savedIds = {
+    apiKey: 'owned',
+    projectId: '1',
+    surveyId: 'survey',
+    eventDefinitionId: 'event',
+    propertyDefinitionId: 'property',
+  }
+
+  async function update(
+    tool: ToolConfig,
+    saved: Record<string, unknown>,
+    generated: Record<string, unknown>,
+    expected: Record<string, unknown>
+  ) {
+    const params = { ...savedIds, ...saved }
+    await invokeGenerated(
+      {
+        id: tool.id,
+        description: tool.description,
+        params,
+        parameters: createLLMToolSchema(tool, params),
+      },
+      generated
+    )
+    expect(executeTool).toHaveBeenCalledOnce()
+    const dispatched = vi.mocked(executeTool).mock.calls[0][1]
+    expect(dispatched).toMatchObject({ ...savedIds, ...generated })
+    for (const key of Object.keys(saved)) {
+      if (!(key in generated)) expect(dispatched).not.toHaveProperty(key)
+    }
+    expect(tool.request.method).toBe('PATCH')
+    expect(tool.request.body!(dispatched)).toEqual(expected)
+    vi.mocked(executeTool).mockClear()
+  }
+
+  it.each(nullable)(
+    'preserves exact %s omission, null and base-type values',
+    async (key, bodyKey, value) => {
+      for (const saved of [{}, { [key]: null }]) {
+        for (const generated of [{}, { [key]: value }, { [key]: null }]) {
+          await update(
+            updateSurveyTool,
+            saved,
+            generated,
+            key in generated ? { [bodyKey]: generated[key] } : {}
+          )
+        }
+      }
+      expect(updateSurveyTool.request.body!({ ...savedIds, [key]: null })).toHaveProperty(
+        bodyKey,
+        null
+      )
+    }
+  )
+
+  it('preserves simultaneous clears, numeric zero and false, and omits an empty linked flag', async () => {
+    const clears = Object.fromEntries(nullable.map(([key]) => [key, null]))
+    await update(
+      updateSurveyTool,
+      {},
+      { ...clears, archived: false },
+      {
+        start_date: null,
+        end_date: null,
+        linked_flag_id: null,
+        responses_limit: null,
+        archived: false,
+      }
+    )
+    await update(
+      updateSurveyTool,
+      { linkedFlagId: null },
+      { linkedFlagId: '', responsesLimit: 0 },
+      { responses_limit: 0 }
+    )
+  })
+
+  it.each([updateEventDefinitionTool, updatePropertyDefinitionTool, updateSurveyTool])(
+    'keeps model-generated description clears in $id',
+    async (tool) => {
+      for (const saved of [{}, { description: '' }]) {
+        for (const generated of [{}, { description: 'generated' }, { description: '' }]) {
+          await update(tool, saved, generated, generated)
+        }
+      }
+      expect(tool.request.body!({ ...savedIds, description: '' } as never)).toEqual({
+        description: '',
+      })
+    }
+  )
+})
 
 beforeEach(() => {
   managedServices.credentials.openai = { defaultApiKey: 'fixture-key' }

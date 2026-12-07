@@ -20,13 +20,13 @@ interface PostHogUpdateSurveyParams {
   description?: string
   type?: 'popover' | 'api'
   questions?: string // JSON string of questions array
-  startDate?: string
-  endDate?: string
+  startDate?: string | null
+  endDate?: string | null
   appearance?: string // JSON string of appearance config
   conditions?: string // JSON string of conditions
   targetingFlagFilters?: string // JSON string of targeting filters
-  linkedFlagId?: string
-  responsesLimit?: number
+  linkedFlagId?: string | null
+  responsesLimit?: number | null
   archived?: boolean
 }
 
@@ -115,13 +115,13 @@ export const updateSurveyTool: ToolConfig<PostHogUpdateSurveyParams, PostHogUpda
           'JSON string of survey questions array. Each question must have type (open/link/rating/multiple_choice) and question text.',
       },
       startDate: {
-        type: 'string',
+        type: ['string', 'null'],
         required: false,
         visibility: 'user-or-llm',
         description: 'Survey start date in ISO 8601 format',
       },
       endDate: {
-        type: 'string',
+        type: ['string', 'null'],
         required: false,
         visibility: 'user-or-llm',
         description: 'Survey end date in ISO 8601 format',
@@ -145,13 +145,13 @@ export const updateSurveyTool: ToolConfig<PostHogUpdateSurveyParams, PostHogUpda
         description: 'JSON string of feature flag filters for targeting',
       },
       linkedFlagId: {
-        type: 'string',
+        type: ['string', 'null'],
         required: false,
         visibility: 'user-or-llm',
         description: 'Feature flag ID to link to this survey',
       },
       responsesLimit: {
-        type: 'number',
+        type: ['number', 'null'],
         required: false,
         visibility: 'user-or-llm',
         description: 'Maximum number of responses to collect',

@@ -162,7 +162,7 @@ export const QdrantBlock: BlockConfig<QdrantResponse> = {
       layout: 'full',
       placeholder: 'Your Qdrant API key (optional)',
       password: true,
-      required: true,
+      required: false,
     },
   ],
 

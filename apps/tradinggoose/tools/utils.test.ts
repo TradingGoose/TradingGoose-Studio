@@ -463,7 +463,7 @@ describe('createParamSchema', () => {
       optional1: {
         type: 'number',
         required: false,
-        visibility: 'user-only',
+        visibility: 'user-or-llm',
         description: 'Optional param',
       },
     })

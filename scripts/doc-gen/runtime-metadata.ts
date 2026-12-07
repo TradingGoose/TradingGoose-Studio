@@ -288,7 +288,7 @@ function toToolInfo(tool: ToolConfig): ToolInfo {
         }
         return {
           name,
-          type: param.type,
+          type: Array.isArray(param.type) ? param.type.join(' or ') : param.type,
           required: param.required === true,
           description: param.description,
         }

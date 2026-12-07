@@ -439,6 +439,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     fields: ToolParameterConfig[]
   ) => {
     const uiComponent = param.uiComponent
+    const password = uiComponent?.password || isPasswordParameter(param.id)
     const parents = getToolParameterParents(param, currentToolParams)
     const subBlock = {
       ...uiComponent,
@@ -447,8 +448,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       title: uiComponent?.title ?? getLocalizedToolParameterLabel(locale, param.id),
       canonicalParamId: param.id,
       placeholder: uiComponent?.placeholder || param.description,
-      required: param.required,
-      password: uiComponent?.password || isPasswordParameter(param.id),
+      required:
+        param.visibility === 'user-only' && (password ? (uiComponent?.required ?? true) : true),
+      password,
       acceptedTypes: Array.isArray(uiComponent?.acceptedTypes)
         ? uiComponent.acceptedTypes.join(',')
         : uiComponent?.acceptedTypes,
@@ -518,7 +520,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
             const displayParams: ToolParameterConfig[] = schema?.properties
               ? Object.entries(schema.properties).map(([id, param]: [string, any]) => ({
                   id,
-                  type: param.type || 'string',
+                  type: Array.isArray(param.type)
+                    ? param.type.find((type: string) => type !== 'null') || 'string'
+                    : param.type || 'string',
                   description: param.description,
                   required: Array.isArray(schema.required) && schema.required.includes(id),
                 }))

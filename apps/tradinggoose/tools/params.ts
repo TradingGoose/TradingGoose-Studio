@@ -27,7 +27,7 @@ export type UIComponentConfig = Omit<
 }
 
 export interface SchemaProperty {
-  type: string
+  type: string | string[]
   description: string
   properties?: Record<string, SchemaProperty>
   items?: SchemaProperty
@@ -62,7 +62,12 @@ export interface ToolWithParameters {
   optionalParameters: ToolParameterConfig[] // Nice to have, shown to user
 }
 
-const createSchemaProperty = (type: ToolParameterType, description: string): SchemaProperty => {
+const createSchemaProperty = (
+  type: ToolConfig['params'][string]['type'],
+  description: string
+): SchemaProperty => {
+  if (Array.isArray(type)) return { type, description }
+
   switch (type) {
     case 'string':
     case 'number':
@@ -208,9 +213,9 @@ export function getToolParametersConfig(
     const allParameters: ToolParameterConfig[] = baseParamEntries.map(([paramId, param]) => {
       const toolParam: ToolParameterConfig = {
         id: paramId,
-        type: param.type,
+        type: Array.isArray(param.type) ? param.type[0] : param.type,
         required: param.required ?? false,
-        visibility: param.visibility ?? (param.required ? 'user-or-llm' : 'user-only'),
+        visibility: param.visibility ?? 'user-or-llm',
         description: param.description,
         default: param.default,
       }
@@ -315,6 +320,9 @@ export function getRenderableToolParameters(
   })
 }
 
+export const isConfiguredToolValue = (value: unknown): boolean =>
+  value !== undefined && value !== null && value !== ''
+
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded
  */
@@ -330,10 +338,7 @@ export function createLLMToolSchema(
 
   // Only include parameters that the LLM should/can provide
   Object.entries(toolConfig.params).forEach(([paramId, param]) => {
-    const isUserProvided =
-      userProvidedParams[paramId] !== undefined &&
-      userProvidedParams[paramId] !== null &&
-      userProvidedParams[paramId] !== ''
+    const isUserProvided = isConfiguredToolValue(userProvidedParams[paramId])
 
     // Skip parameters that user has already provided
     if (isUserProvided) {
@@ -353,7 +358,7 @@ export function createLLMToolSchema(
     schema.properties[paramId] = createSchemaProperty(param.type, param.description || '')
 
     // Add to required if LLM must provide it and it's originally required
-    if ((param.visibility === 'user-or-llm' || param.visibility === 'llm-only') && param.required) {
+    if (param.required) {
       schema.required.push(paramId)
     }
   })
@@ -376,11 +381,7 @@ export function filterSchemaForLLM<
 
   // Remove user-provided parameters from the schema
   Object.keys(userProvidedParams).forEach((paramKey) => {
-    if (
-      userProvidedParams[paramKey] !== undefined &&
-      userProvidedParams[paramKey] !== null &&
-      userProvidedParams[paramKey] !== ''
-    ) {
+    if (isConfiguredToolValue(userProvidedParams[paramKey])) {
       delete filteredProperties[paramKey]
       const reqIndex = filteredRequired.indexOf(paramKey)
       if (reqIndex > -1) {
