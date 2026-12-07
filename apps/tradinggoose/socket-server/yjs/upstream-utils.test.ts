@@ -719,8 +719,8 @@ describe('document mutation queue', () => {
   })
 
   it.each(
-    ['rename', 'aggregated'].flatMap((scenario) =>
-      [false, true].map((reverse) => ({ scenario, reverse }))
+    ['rename', 'aggregated', 'loop-add', 'loop-move', 'parallel-add', 'parallel-move'].flatMap(
+      (scenario) => [false, true].map((reverse) => ({ scenario, reverse }))
     )
   )(
     'compensates conflicting workflow $scenario updates without disconnecting (reverse=$reverse)',
@@ -742,6 +742,9 @@ describe('document mutation queue', () => {
         blocks.a = block('a', 'function', 'Alpha')
         blocks.b = block('b', 'function', 'Beta')
         blocks.consumer = block('consumer', 'agent', 'Consumer')
+      } else if (scenario !== 'aggregated') {
+        blocks.container = block('container', scenario.split('-')[0], 'Container')
+        if (scenario.endsWith('-move')) blocks.child = block('child', 'function', 'Child')
       }
       setWorkflowState(clients[0], createWorkflowSnapshot({ blocks }))
       setWorkflowSubBlockValues(clients[0], [
@@ -816,9 +819,16 @@ describe('document mutation queue', () => {
                 new RegExp(`<${normalizeBlockName(current[id].name)}(?=(?:>|\\.))`, 'gi'),
                 '<samename'
               )
-            } else {
+            } else if (scenario === 'aggregated') {
               const name = getUniqueBlockName('Function', current)
               setWorkflowBlock(client, id, block(id, 'function', name))
+            } else if (index === 0) {
+              client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('container')
+            } else {
+              setWorkflowBlock(client, 'child', {
+                ...(current.child ?? block('child', 'function', 'Child')),
+                data: { parentId: 'container', extent: 'parent' },
+              })
             }
           })
           // Two local transactions share one transport update, so compensation rolls back both.
@@ -830,6 +840,10 @@ describe('document mutation queue', () => {
         })
         await transmit(first, updates[first])
         const accepted = readWorkflowSnapshotCloned(doc)
+        if (scenario.includes('-')) {
+          expect(Boolean(accepted.blocks.container)).toBe(first === 1)
+          expect(accepted.blocks.child?.data?.parentId).toBe(first === 1 ? 'container' : undefined)
+        }
         await transmit(second, updates[second])
         for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
         for (const client of [doc, ...clients])

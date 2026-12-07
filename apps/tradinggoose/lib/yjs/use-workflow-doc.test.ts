@@ -916,62 +916,27 @@ describe('useWorkflowMutations', () => {
   })
 
   it('clears parent-specific data when detaching a block from a container', async () => {
-    const doc = new Y.Doc()
-    setWorkflowState(
-      doc,
-      createWorkflowSnapshot({
-        blocks: {
-          'block-1': {
-            id: 'block-1',
-            type: 'script',
-            name: 'Script 1',
-            enabled: true,
-            position: { x: 10, y: 20 },
-            subBlocks: {},
-            outputs: {},
-            locked: true,
-            data: {
-              parentId: 'loop-1',
-              extent: 'parent',
-              width: 350,
-              height: 180,
-            },
-          },
-        },
-      })
-    )
-
-    const session = {
-      doc,
-      transactWorkflow: (fn: (d: Y.Doc) => void, origin?: string) => {
-        doc.transact(() => fn(doc), origin ?? YJS_ORIGINS.USER)
-      },
-    }
-
-    vi.resetModules()
-    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
-      useOptionalWorkflowSession: () => session,
-      useWorkflowSession: () => session,
-    }))
-
-    const { useWorkflowMutations } = await import('./use-workflow-doc')
-
-    let mutations: ReturnType<typeof useWorkflowMutations> | null = null
-    function Harness() {
-      mutations = useWorkflowMutations()
-      return null
-    }
-
-    container = document.createElement('div')
-    document.body.appendChild(container)
-    root = createRoot(container)
-
+    const { doc, mutations } = await mountContainerEditor('loop')
     await act(async () => {
-      root?.render(React.createElement(Harness))
+      mutations.addBlock(
+        'block-1',
+        'function',
+        'Function 1',
+        { x: 10, y: 20 },
+        { width: 350, height: 180 },
+        'container-1',
+        'parent',
+        { locked: true }
+      )
     })
-
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].data).toEqual({
+      parentId: 'container-1',
+      extent: 'parent',
+      width: 350,
+      height: 180,
+    })
     await act(async () => {
-      mutations?.updateParentId('block-1', '', 'parent')
+      mutations.updateParentId('block-1', '', 'parent')
     })
 
     expect(readWorkflowSnapshot(doc).blocks['block-1']).toMatchObject({ data: {}, locked: true })

@@ -8,6 +8,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import {
   readWorkflowBlocks,
   readWorkflowSnapshot,
@@ -15,8 +16,9 @@ import {
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
 import { AgentBlock } from '@/blocks/blocks/agent'
+import { LoopBlock } from '@/blocks/blocks/loop'
 import { getBlock } from '@/blocks/registry'
-import type { WorkflowState } from '@/stores/workflows/workflow/types'
+import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
 
 const mockDb = {
   select: vi.fn(),
@@ -268,6 +270,15 @@ const mockWorkflowState: WorkflowState = {
       isWide: true,
       height: 200,
       data: { parentId: 'loop-1', extent: 'parent' },
+    },
+    'loop-1': {
+      id: 'loop-1',
+      type: 'loop',
+      name: 'Loop',
+      position: { x: 0, y: 0 },
+      subBlocks: buildInitialSubBlockStates(LoopBlock.subBlocks) as BlockState['subBlocks'],
+      outputs: {},
+      enabled: true,
     },
   },
   edges: [
@@ -797,7 +808,7 @@ describe('Database Helpers', () => {
 
       await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, mockWorkflowState)
 
-      expect(capturedBlockInserts).toHaveLength(2)
+      expect(capturedBlockInserts).toHaveLength(3)
       expect(capturedBlockInserts[0]).toMatchObject({
         id: 'block-1',
         workflowId: mockWorkflowId,
