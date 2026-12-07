@@ -425,16 +425,18 @@ describe('workflow shared session lifecycle', () => {
     mutations.updateBlockPosition('other', { x: 50, y: 60 })
     peer.getMap<Y.Map<any>>('subBlockFields').get('agent')!.set(WORKFLOW_BLOCK_DELETED, true)
     Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
+      canUndo: false,
+      canRedo: false,
+    })
     undoSharedWorkflowSession('workflow-1')
     expect(() => undoSharedWorkflowSession('workflow-1')).not.toThrow()
     for (const candidate of [doc, peer]) {
       validateWorkflowToolLists(getToolInputFields, candidate)
       const blocks = readWorkflowSnapshot(candidate).blocks
       expect(blocks.agent).toBeUndefined()
-      expect(blocks.other.position).toEqual({ x: 0, y: 0 })
+      expect(blocks.other.position).toEqual({ x: 50, y: 60 })
     }
-    // The retained, hidden block still has its own native undo/redo entry.
-    redoSharedWorkflowSession('workflow-1')
     redoSharedWorkflowSession('workflow-1')
     expect(readWorkflowSnapshot(doc)).toEqual(readWorkflowSnapshot(peer))
     expect(readWorkflowSnapshot(doc).blocks.agent).toBeUndefined()
@@ -524,6 +526,10 @@ describe('workflow shared session lifecycle', () => {
     currentDoc = peer
     renderToStaticMarkup(React.createElement(Harness))
     const peerMutations = mutations
+    mutations.updateBlockPosition('x', { x: 10, y: 20 })
+    mutations.updateNodeDimensions('x', { width: 400, height: 200 })
+    mutations.toggleBlockEnabled('x')
+    mutations.updateBlockName('x', 'x')
     mutations.setSubBlockValue('x', 'code', 'peer text')
     Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
     expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
@@ -569,6 +575,88 @@ describe('workflow shared session lifecycle', () => {
       )
     }
     expect(readWorkflowSnapshot(doc)).toEqual(readWorkflowSnapshot(peer))
+    release()
+    await vi.advanceTimersByTimeAsync(2_500)
+    peer.destroy()
+  })
+
+  it.each(
+    [
+      ['parent', 'loop'],
+      ['name', 'function'],
+      ['trigger', 'manual_trigger'],
+    ].flatMap(([conflict, type]) => ['add', 'edit'].map((change) => ({ conflict, type, change })))
+  )('resets $conflict undo after a remote block $change', async ({ conflict, type, change }) => {
+    const doc = new Y.Doc()
+    const peer = new Y.Doc()
+    let currentDoc = doc
+    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+      useWorkflowSession: () => {
+        const doc = currentDoc
+        return {
+          doc,
+          transactWorkflow: (fn: (doc: Y.Doc) => void, origin?: string) =>
+            doc.transact(() => fn(doc), origin),
+        }
+      },
+    }))
+    const { useWorkflowMutations } = await import('./use-workflow-doc')
+    let mutations!: ReturnType<typeof useWorkflowMutations>
+    function Harness() {
+      mutations = useWorkflowMutations()
+      return null
+    }
+    renderToStaticMarkup(React.createElement(Harness))
+    if (conflict !== 'parent') mutations.addBlock('original', type, 'Original', { x: 0, y: 0 })
+    if (change === 'edit') mutations.addBlock('remote', 'function', 'Replacement', { x: 10, y: 20 })
+    setWorkflowState(doc, readWorkflowSnapshot(doc))
+    mockBootstrapYjsProvider.mockResolvedValue(createBootstrapResult(doc, createMockProvider()))
+    const {
+      acquireSharedWorkflowSession,
+      getSharedWorkflowSessionState,
+      undoSharedWorkflowSession,
+    } = await import('./workflow-shared-session')
+    const release = acquireSharedWorkflowSession({
+      workflowId: 'workflow-1',
+      workspaceId: 'workspace-1',
+    })
+    await waitForCondition(() => expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(doc))
+    if (conflict === 'parent') mutations.addBlock('original', type, 'Original', { x: 0, y: 0 })
+    else if (conflict === 'name') mutations.updateBlockName('original', 'Renamed')
+    else mutations.removeBlock('original')
+    expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc), 'remote')
+    currentDoc = peer
+    renderToStaticMarkup(React.createElement(Harness))
+    if (change === 'add') {
+      mutations.addBlock(
+        'remote',
+        conflict === 'parent' ? 'function' : type,
+        conflict === 'name' ? 'Original' : 'Replacement',
+        { x: 10, y: 20 },
+        undefined,
+        conflict === 'parent' ? 'original' : undefined
+      )
+    } else if (conflict === 'parent') mutations.updateParentId('remote', 'original', 'parent')
+    else if (conflict === 'name') mutations.updateBlockName('remote', 'Original')
+    else {
+      const state = structuredClone(readWorkflowSnapshot(peer))
+      state.blocks.remote.type = type
+      setWorkflowState(peer, state, YJS_ORIGINS.USER)
+    }
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    const updates = vi.fn((update: Uint8Array) => {
+      Y.applyUpdate(peer, update, 'remote')
+      validateWorkflowToolLists(getToolInputFields, peer)
+    })
+    doc.on('update', updates)
+    const beforeUndo = readWorkflowSnapshot(doc)
+    undoSharedWorkflowSession('workflow-1')
+    expect(updates).not.toHaveBeenCalled()
+    expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(false)
+    expect(readWorkflowSnapshot(doc)).toEqual(beforeUndo)
+    expect(readWorkflowSnapshot(peer)).toEqual(beforeUndo)
+    validateWorkflowToolLists(getToolInputFields, doc)
     release()
     await vi.advanceTimersByTimeAsync(2_500)
     peer.destroy()

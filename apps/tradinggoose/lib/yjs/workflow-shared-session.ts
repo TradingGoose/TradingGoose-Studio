@@ -14,7 +14,11 @@ import {
   type YjsProviderBootstrapResult,
 } from '@/lib/yjs/provider'
 import { createYjsUndoTrackedOrigins } from '@/lib/yjs/transaction-origins'
-import { WORKFLOW_BLOCK_DELETED, WORKFLOW_SUB_BLOCK_FIELDS } from '@/lib/yjs/workflow-serializers'
+import {
+  WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
 import {
   getVariablesMap,
   readWorkflowMap,
@@ -26,6 +30,7 @@ import {
   registerWorkflowSession,
   unregisterWorkflowSession,
 } from '@/lib/yjs/workflow-session-registry'
+import { normalizeBlockName } from '@/stores/workflows/utils'
 
 export interface SharedWorkflowSessionState {
   doc: Y.Doc | null
@@ -230,10 +235,28 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       {
         trackedOrigins: createYjsUndoTrackedOrigins(),
         captureTransaction: (transaction) => {
-          // Remote connections can make earlier block undo/redo leave dangling edges.
+          const fields = result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)!
+          // Remote graph changes can invalidate earlier local undo/redo.
           if (
             !transaction.local &&
-            transaction.changed.get(result.doc.share.get(YJS_KEYS.WORKFLOW)!)?.has(YJS_KEYS.EDGES)
+            (transaction.changed
+              .get(result.doc.share.get(YJS_KEYS.WORKFLOW)!)
+              ?.has(YJS_KEYS.EDGES) ||
+              transaction.changedParentTypes.get(fields)?.some((event) => {
+                if (event.target === fields) return true
+                if (!(event.target instanceof Y.Map) || event.target.parent !== fields) return false
+                if (event.changes.keys.has(WORKFLOW_BLOCK_DELETED)) return true
+                const change = event.changes.keys.get(WORKFLOW_BLOCK_STATE)
+                if (!change) return false
+                const previous = change.oldValue
+                const current = event.target.get(WORKFLOW_BLOCK_STATE)
+                return (
+                  normalizeBlockName(previous?.name ?? '') !==
+                    normalizeBlockName(current?.name ?? '') ||
+                  previous?.type !== current?.type ||
+                  previous?.data?.parentId !== current?.data?.parentId
+                )
+              }))
           ) {
             undoManager.clear()
             return false
@@ -241,9 +264,7 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
           // Keep deleting a block separate from preceding edits in undo history.
           if (
             [...transaction.changed].some(
-              ([type, keys]) =>
-                type === result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS) ||
-                keys.has(WORKFLOW_BLOCK_DELETED)
+              ([type, keys]) => type === fields || keys.has(WORKFLOW_BLOCK_DELETED)
             )
           )
             undoManager.stopCapturing()
