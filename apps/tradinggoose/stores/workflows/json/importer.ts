@@ -5,6 +5,7 @@ import {
   parseImportedWorkflowFile,
   type WorkflowTransferRecord,
 } from '@/lib/workflows/import-export'
+import { SYSTEM_REFERENCE_PREFIXES } from '@/lib/workflows/references'
 import { rewriteWorkflowReferenceValue } from '@/lib/yjs/workflow-reference-rewrite'
 
 const logger = createLogger('WorkflowJsonImporter')
@@ -71,6 +72,7 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
       Object.entries(block.subBlocks).forEach(([subBlockId, subBlock]) => {
         let updatedValue = subBlock.value
         blockIdMap.forEach((newId, oldId) => {
+          if (SYSTEM_REFERENCE_PREFIXES.has(oldId.trim().toLowerCase())) return
           updatedValue = rewriteWorkflowReferenceValue(
             updatedValue,
             new RegExp(`<${escapeRegExp(oldId)}(?=[.>])`, 'g'),

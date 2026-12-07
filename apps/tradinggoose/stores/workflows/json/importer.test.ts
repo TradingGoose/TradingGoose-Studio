@@ -42,6 +42,7 @@ describe('workflow json importer', () => {
               query: '<source(1).result>',
               all: '<source(1)>',
               untouched: '<source111.result>',
+              ['__proto__']: { query: '<source(1).result>' },
             },
           },
         ],
@@ -76,9 +77,13 @@ describe('workflow json importer', () => {
           query: `<${importedSource.id}.result>`,
           all: `<${importedSource.id}>`,
           untouched: '<source111.result>',
+          ['__proto__']: { query: `<${importedSource.id}.result>` },
         },
       },
     ])
+    const params = (importedConsumer.subBlocks.tools.value as any[])[0].params
+    expect(Object.hasOwn(params, '__proto__')).toBe(true)
+    expect(Object.getPrototypeOf(params)).toBe(Object.prototype)
     const serialized = new Serializer().serializeWorkflow(
       imported.blocks,
       imported.edges,
@@ -103,6 +108,27 @@ describe('workflow json importer', () => {
       )[0].params.query
     ).toBe('answer')
   })
+
+  it.each(['start', 'loop', 'parallel', 'variable', 'START'])(
+    'preserves system references when a block ID is %s',
+    (id) => {
+      const base = createWorkflowState()
+      const value = `<${id}.input> <${id}>`
+      const block = {
+        ...base.blocks.block_1,
+        id,
+        subBlocks: { prompt: { id: 'prompt', type: 'long-input' as const, value } },
+      }
+      const exported = createWorkflowExportFile({
+        workflow: { name: 'System references', state: { ...base, blocks: { [id]: block } } },
+      })
+      const { data, errors } = parseWorkflowJson(JSON.stringify(exported))
+      expect(errors).toEqual([])
+      const importedBlock = Object.values(data!.state.blocks)[0]
+      expect(importedBlock.id).not.toBe(id)
+      expect(importedBlock.subBlocks.prompt.value).toEqual(value)
+    }
+  )
 
   it.each([
     ['', ['Missing block name wait_1']],
