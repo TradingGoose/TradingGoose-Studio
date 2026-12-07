@@ -1,6 +1,10 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { validateWorkflowToolLists } from '@/lib/yjs/workflow-serializers'
+import { getToolInputFields, readWorkflowSnapshot } from '@/lib/yjs/workflow-session'
 
 const mockBootstrapYjsProvider = vi.fn()
 const mockWaitForYjsSync = vi.fn()
@@ -99,6 +103,7 @@ describe('workflow shared session lifecycle', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.doUnmock('@/lib/yjs/workflow-session-host')
     globalThis.__workflowYjsSessionEntries = undefined
   })
 
@@ -311,6 +316,68 @@ describe('workflow shared session lifecycle', () => {
     expect(provider.disconnect).toHaveBeenCalledTimes(1)
     expect(provider.destroy).toHaveBeenCalledTimes(1)
     expect(destroyDoc).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps quick block moves and deletions separate during synchronized undo/redo', async () => {
+    const doc = new Y.Doc()
+    const peer = new Y.Doc()
+    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+      useWorkflowSession: () => ({
+        doc,
+        transactWorkflow: (fn: (doc: Y.Doc) => void, origin?: string) =>
+          doc.transact(() => fn(doc), origin),
+      }),
+    }))
+    const { useWorkflowMutations } = await import('./use-workflow-doc')
+    let mutations!: ReturnType<typeof useWorkflowMutations>
+    function Harness() {
+      mutations = useWorkflowMutations()
+      return null
+    }
+    renderToStaticMarkup(React.createElement(Harness))
+    mutations.addBlock('agent', 'agent', 'Agent', { x: 0, y: 0 })
+    mutations.setSubBlockValue('agent', 'systemPrompt', 'keep')
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+    doc.on('update', (update: Uint8Array) => Y.applyUpdate(peer, update, 'remote'))
+    mockBootstrapYjsProvider.mockResolvedValue(createBootstrapResult(doc, createMockProvider()))
+    const {
+      acquireSharedWorkflowSession,
+      getSharedWorkflowSessionState,
+      undoSharedWorkflowSession,
+      redoSharedWorkflowSession,
+    } = await import('./workflow-shared-session')
+    const release = acquireSharedWorkflowSession({
+      workflowId: 'workflow-1',
+      workspaceId: 'workspace-1',
+    })
+    await waitForCondition(() => expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(doc))
+
+    mutations.updateBlockPosition('agent', { x: 10, y: 20 })
+    mutations.removeBlock('agent')
+    for (const [action, position] of [
+      [undoSharedWorkflowSession, { x: 10, y: 20 }],
+      [undoSharedWorkflowSession, { x: 0, y: 0 }],
+      [redoSharedWorkflowSession, { x: 10, y: 20 }],
+      [redoSharedWorkflowSession, undefined],
+      [undoSharedWorkflowSession, { x: 10, y: 20 }],
+    ] as const) {
+      action('workflow-1')
+      for (const candidate of [peer, doc]) {
+        validateWorkflowToolLists(getToolInputFields, candidate)
+        const block = readWorkflowSnapshot(candidate).blocks.agent
+        expect(block?.position).toEqual(position)
+        if (block) expect(block.subBlocks.systemPrompt.value).toBe('keep')
+      }
+      expect(readWorkflowSnapshot(peer)).toEqual(readWorkflowSnapshot(doc))
+    }
+    mutations.setSubBlockValue('agent', 'systemPrompt', 'one')
+    mutations.setSubBlockValue('agent', 'systemPrompt', 'two')
+    undoSharedWorkflowSession('workflow-1')
+    for (const candidate of [doc, peer])
+      expect(readWorkflowSnapshot(candidate).blocks.agent.subBlocks.systemPrompt.value).toBe('keep')
+    release()
+    await vi.advanceTimersByTimeAsync(2_500)
+    peer.destroy()
   })
 
   it('tracks undo/redo for explicit workflow edit origins', async () => {

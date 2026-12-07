@@ -11,6 +11,7 @@ import {
   type YjsProviderBootstrapResult,
 } from '@/lib/yjs/provider'
 import { createYjsUndoTrackedOrigins } from '@/lib/yjs/transaction-origins'
+import { WORKFLOW_SUB_BLOCK_FIELDS } from '@/lib/yjs/workflow-serializers'
 import {
   getVariablesMap,
   readWorkflowMap,
@@ -221,6 +222,12 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       ],
       {
         trackedOrigins: createYjsUndoTrackedOrigins(),
+        captureTransaction: (transaction) => {
+          // Separate block removal from nested edits (yjs/yjs#642).
+          if (transaction.changed.has(result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)!))
+            undoManager.stopCapturing()
+          return true
+        },
       }
     )
     undoManager.clear()
