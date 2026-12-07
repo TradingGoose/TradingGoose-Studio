@@ -47,7 +47,7 @@ export interface DiscordUser {
 
 export interface DiscordAuthParams {
   botToken: string
-  serverId: string
+  serverId?: string
 }
 
 export interface DiscordSendMessageParams extends DiscordAuthParams {

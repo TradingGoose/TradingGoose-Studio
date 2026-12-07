@@ -2,7 +2,7 @@ import type { ToolConfig } from '@/tools/types'
 
 interface PostHogListEventDefinitionsParams {
   projectId: string
-  region: 'us' | 'eu'
+  region?: 'us' | 'eu'
   apiKey: string
   limit?: number
   offset?: number
@@ -54,9 +54,10 @@ export const listEventDefinitionsTool: ToolConfig<
     },
     region: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
+      default: 'us',
     },
     apiKey: {
       type: 'string',

@@ -2,7 +2,7 @@ import type { ToolConfig } from '@/tools/types'
 
 interface ListFeatureFlagsParams {
   projectId: string
-  region: 'us' | 'eu'
+  region?: 'us' | 'eu'
   apiKey: string
   limit?: number
   offset?: number
@@ -44,9 +44,10 @@ export const listFeatureFlagsTool: ToolConfig<ListFeatureFlagsParams, ListFeatur
     },
     region: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
+      default: 'us',
     },
     apiKey: {
       type: 'string',

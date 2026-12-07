@@ -3,7 +3,7 @@ import type { ToolConfig } from '@/tools/types'
 interface UpdateFeatureFlagParams {
   projectId: string
   flagId: string
-  region: 'us' | 'eu'
+  region?: 'us' | 'eu'
   apiKey: string
   name?: string
   key?: string
@@ -53,9 +53,10 @@ export const updateFeatureFlagTool: ToolConfig<UpdateFeatureFlagParams, UpdateFe
       },
       region: {
         type: 'string',
-        required: true,
+        required: false,
         visibility: 'user-only',
         description: 'PostHog cloud region: us or eu',
+        default: 'us',
       },
       apiKey: {
         type: 'string',

@@ -2,7 +2,7 @@ import type { ToolConfig } from '@/tools/types'
 
 interface CreateExperimentParams {
   projectId: string
-  region: 'us' | 'eu'
+  region?: 'us' | 'eu'
   apiKey: string
   name: string
   description?: string
@@ -49,9 +49,10 @@ export const createExperimentTool: ToolConfig<CreateExperimentParams, CreateExpe
     },
     region: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
+      default: 'us',
     },
     apiKey: {
       type: 'string',

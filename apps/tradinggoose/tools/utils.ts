@@ -77,11 +77,7 @@ function formatParameterNameForError(paramName: string): string {
     .join(' ')
 }
 
-/**
- * Validates required parameters after LLM and user params have been merged
- * This is the final validation before tool execution - ensures all required
- * user-or-llm parameters are present after the merge process
- */
+/** Validates required user-owned and shared values before tool execution. */
 export function validateRequiredParametersAfterMerge(
   toolId: string,
   tool: ToolConfig | undefined,
@@ -91,11 +87,10 @@ export function validateRequiredParametersAfterMerge(
     throw new Error(`Tool not found: ${toolId}`)
   }
 
-  // Validate all required user-or-llm parameters after merge
-  // user-only parameters should have been validated earlier during serialization
+  // Hidden values such as OAuth tokens are injected after this check.
   for (const [paramName, paramConfig] of Object.entries(tool.params)) {
     if (
-      paramConfig.visibility === 'user-or-llm' &&
+      (paramConfig.visibility === 'user-or-llm' || paramConfig.visibility === 'user-only') &&
       paramConfig.required &&
       (!(paramName in params) ||
         params[paramName] === null ||

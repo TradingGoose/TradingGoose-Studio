@@ -155,6 +155,24 @@ describe('Tool Parameters Utils', () => {
     }
   })
 
+  it.each(Object.values(elasticsearchTools))(
+    'keeps $id destinations user-owned even when unset',
+    (tool) => {
+      vi.mocked(getTool).mockReturnValueOnce(tool)
+      const config = getToolParametersConfig(tool.id)!
+      for (const key of ['host', 'cloudId']) {
+        expect(tool.params[key]).toMatchObject({ visibility: 'user-only', required: false })
+        expect(config.userInputParameters.find((param) => param.id === key)).toMatchObject({
+          visibility: 'user-only',
+          required: false,
+        })
+        for (const value of [undefined, null, '', 'configured']) {
+          expect(createLLMToolSchema(tool, { [key]: value }).properties).not.toHaveProperty(key)
+        }
+      }
+    }
+  )
+
   it.each(Object.values(qdrantTools))(
     'keeps $id API-key setup optional and headers unchanged',
     (tool) => {

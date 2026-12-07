@@ -13,13 +13,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateInternalToken } from '@/lib/auth/internal-token'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getBlock } from '@/blocks'
+import { DiscordBlock } from '@/blocks/blocks/discord'
+import { HistoricalDataBlock } from '@/blocks/blocks/historical_data'
+import { MistralParseBlock } from '@/blocks/blocks/mistral_parse'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import { AgentBlockHandler, createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
 import { buildLoadSkillTool } from '@/executor/handlers/agent/skill-loader'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
 import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
+import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
+import type { DiscordSendMessageParams } from '@/tools/discord/types'
+import * as gitlabTools from '@/tools/gitlab'
 import { executeTool } from '@/tools/index'
+import { jiraBulkRetrieveTool, jiraRetrieveTool, jiraUpdateTool, jiraWriteTool } from '@/tools/jira'
+import type { JiraRetrieveBulkParams, JiraRetrieveParams } from '@/tools/jira/types'
+import { historicalDataTool } from '@/tools/market_data/series'
+import { mistralParserTool } from '@/tools/mistral'
+import * as posthogTools from '@/tools/posthog'
 import { tools } from '@/tools/registry'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
@@ -244,6 +255,611 @@ describe('executeTool Function', () => {
     expect(result.timing?.startTime).toBeDefined()
     expect(result.timing?.endTime).toBeDefined()
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
+  })
+
+  it.each(Object.values(gitlabTools))(
+    'rejects missing user-owned credentials for $id before building or sending requests',
+    async (tool) => {
+      const headers = vi.spyOn(tool.request, 'headers')
+      const originalWindow = global.window
+      Object.defineProperty(global, 'window', { value: undefined, configurable: true })
+      try {
+        for (const params of [
+          {},
+          { accessToken: undefined },
+          { accessToken: null },
+          { accessToken: '' },
+        ]) {
+          expect(await executeTool(tool, params)).toMatchObject({
+            success: false,
+            error: `"Access Token" is required for ${tool.name}`,
+          })
+        }
+        expect(headers).not.toHaveBeenCalled()
+        expect(fetch).not.toHaveBeenCalled()
+      } finally {
+        headers.mockRestore()
+        Object.defineProperty(global, 'window', { value: originalWindow, configurable: true })
+      }
+    }
+  )
+
+  it('sends a configured GitLab token unchanged', async () => {
+    const originalWindow = global.window
+    Object.defineProperty(global, 'window', { value: undefined, configurable: true })
+    try {
+      const result = await executeTool(gitlabTools.gitlabGetProjectTool, {
+        projectId: 'group/project',
+        accessToken: 'owned-token',
+      })
+      expect(result.success).toBe(true)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledWith(
+        'https://gitlab.com/api/v4/projects/group%2Fproject',
+        expect.objectContaining({ method: 'GET' })
+      )
+      const headers = new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers)
+      expect(headers.get('PRIVATE-TOKEN')).toBe('owned-token')
+    } finally {
+      Object.defineProperty(global, 'window', { value: originalWindow, configurable: true })
+    }
+  })
+
+  it.each([
+    {
+      provider: 'yahoo-finance',
+      credentials: {},
+      auth: undefined,
+      providerParams: undefined,
+    },
+    {
+      provider: 'alpaca',
+      credentials: { apiKey: 'owned-key', apiSecret: 'owned-secret', feed: 'iex' },
+      auth: { apiKey: 'owned-key', apiSecret: 'owned-secret' },
+      providerParams: { feed: 'iex' },
+    },
+    {
+      provider: 'robinhood',
+      credentials: { credentialId: 'owned-connection' },
+      auth: undefined,
+      providerParams: { credentialId: 'owned-connection' },
+    },
+  ])(
+    'dispatches Historical Data for $provider without unrelated provider credentials',
+    async ({ provider, credentials, auth, providerParams }) => {
+      const listing = {
+        listing_id: 'us-aapl',
+        base_id: '',
+        quote_id: '',
+        listing_type: 'default',
+      }
+      const params = HistoricalDataBlock.tools.config!.params!({
+        provider,
+        listing,
+        interval: '1h',
+        rangeMode: 'latest',
+        rangePresetId: '1d',
+        ...credentials,
+      })
+      const bars = [{ timeStamp: '2026-12-01T12:00:00Z', close: 150 }]
+      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ listing, bars }))
+
+      const result = await executeTool(historicalDataTool.id, params)
+
+      expect(result).toMatchObject({ success: true, output: { listing, bars } })
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledWith(
+        'http://localhost:3000/api/providers',
+        expect.objectContaining({ method: 'POST' })
+      )
+      const body = JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))
+      expect(body).toMatchObject({
+        providerNamespace: 'market',
+        provider,
+        listing,
+        windows: [params.window],
+      })
+      expect(body.auth).toEqual(auth)
+      expect(body.providerParams).toEqual(providerParams)
+    }
+  )
+
+  describe('Jira retrieval destinations', () => {
+    const tokenUrl = 'http://localhost:3000/api/auth/oauth/token'
+    const resourcesUrl = 'https://api.atlassian.com/oauth/token/accessible-resources'
+    const resources = [
+      { id: 'other-cloud', url: 'https://other.atlassian.net' },
+      { id: 'cloud-123', url: 'https://example.atlassian.net' },
+    ]
+    const issue = { key: 'PROJ-1', fields: { summary: 'Issue summary' } }
+    const readers = [
+      {
+        tool: jiraRetrieveTool,
+        params: { issueKey: 'PROJ-1', cloudId: 'cloud-123' } satisfies Omit<
+          JiraRetrieveParams,
+          'accessToken'
+        >,
+        response: issue,
+        output: { issueKey: 'PROJ-1', summary: 'Issue summary' },
+        url: 'https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/PROJ-1?expand=renderedFields,names,schema,transitions,operations,editmeta,changelog',
+        cloudRequests: 0,
+        domainRequests: 2,
+      },
+      {
+        tool: jiraBulkRetrieveTool,
+        params: { projectId: 'PROJ', cloudId: 'cloud-123' } satisfies Omit<
+          JiraRetrieveBulkParams,
+          'accessToken'
+        >,
+        response: { issues: [issue], isLast: true },
+        output: { issues: [{ summary: 'Issue summary', description: '' }] },
+        url: `https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/search/jql?${new URLSearchParams(
+          {
+            jql: 'project = "PROJ" ORDER BY updated DESC',
+            fields: 'summary,description,created,updated',
+            maxResults: '100',
+          }
+        )}`,
+        cloudRequests: 1,
+        domainRequests: 1,
+      },
+    ]
+
+    it.each(
+      readers.flatMap((reader) => ['cloudId', 'domain'].map((source) => ({ ...reader, source })))
+    )('reads $tool.id using $source with an injected OAuth token', async (reader) => {
+      vi.mocked(fetch).mockImplementation(async (input) =>
+        Response.json(
+          String(input) === tokenUrl
+            ? { accessToken: 'jira-oauth-token' }
+            : String(input) === resourcesUrl
+              ? resources
+              : reader.response
+        )
+      )
+      const params = {
+        ...reader.params,
+        credential: 'jira-credential',
+        ...(reader.source === 'domain'
+          ? { cloudId: undefined, domain: 'EXAMPLE.atlassian.net' }
+          : {}),
+      }
+
+      const result = await executeTool(reader.tool.id, params, false, createMockExecutionContext())
+
+      expect(result).toMatchObject({ success: true, output: reader.output })
+      expect(reader.tool.params.accessToken).toMatchObject({ required: true, visibility: 'hidden' })
+      const calls = vi.mocked(fetch).mock.calls
+      expect(calls.map(([url]) => url)).toEqual([
+        tokenUrl,
+        ...Array(reader.source === 'domain' ? reader.domainRequests : reader.cloudRequests).fill(
+          resourcesUrl
+        ),
+        reader.url,
+      ])
+      expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
+        credentialId: 'jira-credential',
+        workflowId: 'test-workflow',
+        workspaceId: 'workspace-456',
+      })
+      for (const [, request] of calls.slice(1)) {
+        expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer jira-oauth-token')
+      }
+    })
+
+    it.each([
+      { tool: jiraRetrieveTool, key: 'issueKey', label: 'Issue Key' },
+      { tool: jiraBulkRetrieveTool, key: 'projectId', label: 'Project Id' },
+      { tool: jiraUpdateTool, key: 'domain', label: 'Domain' },
+      { tool: jiraUpdateTool, key: 'issueKey', label: 'Issue Key' },
+      { tool: jiraWriteTool, key: 'domain', label: 'Domain' },
+      { tool: jiraWriteTool, key: 'projectId', label: 'Project Id' },
+      { tool: jiraWriteTool, key: 'summary', label: 'Summary' },
+    ])(
+      'still requires $key for $tool.id before OAuth or requests',
+      async ({ tool, key, label }) => {
+        const configured = {
+          credential: 'jira-credential',
+          cloudId: 'cloud-123',
+          domain: 'example.atlassian.net',
+          issueKey: 'PROJ-1',
+          projectId: 'PROJ',
+          summary: 'Issue summary',
+        }
+        const omitted = { ...configured }
+        Reflect.deleteProperty(omitted, key)
+        const headers = vi.spyOn(tool.request, 'headers')
+        try {
+          for (const params of [
+            omitted,
+            { ...configured, [key]: undefined },
+            { ...configured, [key]: null },
+            { ...configured, [key]: '' },
+          ]) {
+            expect(await executeTool(tool.id, params)).toMatchObject({
+              success: false,
+              error: `"${label}" is required for ${tool.name}`,
+            })
+          }
+          expect(headers).not.toHaveBeenCalled()
+          expect(fetch).not.toHaveBeenCalled()
+        } finally {
+          headers.mockRestore()
+        }
+      }
+    )
+  })
+
+  describe('Discord input requirements', () => {
+    const channelParams: DiscordSendMessageParams = {
+      botToken: 'owned-bot-token',
+      channelId: '123456789012345678',
+    }
+
+    it.each([{}, { serverId: '234567890123456789' }])(
+      'sends channel messages with optional server configuration: %j',
+      async (server) => {
+        const result = await executeTool(discordSendMessageTool.id, {
+          ...channelParams,
+          ...server,
+        })
+
+        expect(result.success).toBe(true)
+        expect(fetch).toHaveBeenCalledOnce()
+        expect(fetch).toHaveBeenCalledWith(
+          'http://localhost:3000/api/tools/discord/send-message',
+          expect.objectContaining({ method: 'POST' })
+        )
+        expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
+          ...channelParams,
+          content: 'Message sent from TradingGoose',
+          files: null,
+        })
+      }
+    )
+
+    it.each([
+      ['botToken', 'Bot Token'],
+      ['channelId', 'Channel Id'],
+    ])('rejects missing Discord %s before building a request', async (key, label) => {
+      const body = vi.spyOn(discordSendMessageTool.request, 'body')
+      const omitted = { ...channelParams }
+      Reflect.deleteProperty(omitted, key)
+      try {
+        for (const params of [
+          omitted,
+          { ...channelParams, [key]: undefined },
+          { ...channelParams, [key]: null },
+          { ...channelParams, [key]: '' },
+        ]) {
+          expect(await executeTool(discordSendMessageTool.id, params)).toMatchObject({
+            success: false,
+            error: `"${label}" is required for Discord Send Message`,
+          })
+        }
+        expect(body).not.toHaveBeenCalled()
+        expect(fetch).not.toHaveBeenCalled()
+      } finally {
+        body.mockRestore()
+      }
+    })
+
+    it('still requires a server ID for Discord server lookups', async () => {
+      for (const server of [{}, { serverId: undefined }, { serverId: null }, { serverId: '' }]) {
+        expect(
+          await executeTool(discordGetServerTool.id, {
+            botToken: channelParams.botToken,
+            ...server,
+          })
+        ).toMatchObject({
+          success: false,
+          error: '"Server Id" is required for Discord Get Server',
+        })
+      }
+      expect(fetch).not.toHaveBeenCalled()
+
+      expect(
+        (
+          await executeTool(discordGetServerTool.id, {
+            botToken: channelParams.botToken,
+            serverId: '234567890123456789',
+          })
+        ).success
+      ).toBe(true)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledWith(
+        'https://discord.com/api/v10/guilds/234567890123456789',
+        expect.objectContaining({ method: 'GET' })
+      )
+      expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
+        'Bot owned-bot-token'
+      )
+    })
+
+    it('preserves Discord block setup requirements and configured message inputs', async () => {
+      const prepare = DiscordBlock.tools.config!.params!
+      expect(DiscordBlock.subBlocks.find(({ id }) => id === 'serverId')).toMatchObject({
+        required: true,
+      })
+      for (const operation of [
+        'discord_send_message',
+        'discord_get_messages',
+        'discord_get_server',
+      ]) {
+        expect(() => prepare({ ...channelParams, operation })).toThrow('Server ID is required.')
+      }
+      const files = [{ name: 'report.txt', path: '/uploads/report.txt' }]
+      const params = prepare({
+        ...channelParams,
+        operation: 'discord_send_message',
+        serverId: ' 234567890123456789 ',
+        content: 'Configured message',
+        attachmentFiles: files,
+      })
+      expect(params.serverId).toBe('234567890123456789')
+      expect((await executeTool(discordSendMessageTool.id, params)).success).toBe(true)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
+        ...channelParams,
+        content: 'Configured message',
+        files,
+      })
+    })
+  })
+
+  describe('PostHog region defaults', () => {
+    const affectedTools: ToolConfig[] = [
+      posthogTools.posthogCreateExperimentTool,
+      posthogTools.posthogCreateFeatureFlagTool,
+      posthogTools.posthogDeleteFeatureFlagTool,
+      posthogTools.posthogEvaluateFlagsTool,
+      posthogTools.posthogGetEventDefinitionTool,
+      posthogTools.posthogGetExperimentTool,
+      posthogTools.posthogGetFeatureFlagTool,
+      posthogTools.posthogGetPropertyDefinitionTool,
+      posthogTools.posthogListEventDefinitionsTool,
+      posthogTools.posthogListExperimentsTool,
+      posthogTools.posthogListFeatureFlagsTool,
+      posthogTools.posthogListPropertyDefinitionsTool,
+      posthogTools.posthogUpdateEventDefinitionTool,
+      posthogTools.posthogUpdateFeatureFlagTool,
+      posthogTools.posthogUpdatePropertyDefinitionTool,
+    ]
+    const configuredParams = (tool: ToolConfig) =>
+      Object.fromEntries(
+        Object.entries(tool.params)
+          .filter(([id, param]) => id !== 'region' && param.required)
+          .map(([id]) => [id, 'configured'])
+      )
+
+    it.each(affectedTools)(
+      'preserves default US and configured region URLs for $id',
+      async (tool) => {
+        expect(tool.params.region).toMatchObject({
+          required: false,
+          visibility: 'user-only',
+          default: 'us',
+        })
+        if (typeof tool.request.url !== 'function') throw new Error('Expected a URL builder')
+        const params = configuredParams(tool)
+        const usUrl = tool.request.url(params)
+        expect(new URL(usUrl).hostname).toBe(
+          tool.id === 'posthog_evaluate_flags' ? 'us.i.posthog.com' : 'us.posthog.com'
+        )
+        for (const region of [
+          {},
+          { region: undefined },
+          { region: null },
+          { region: '' },
+          { region: 'us' },
+          { region: 'eu' },
+        ]) {
+          vi.mocked(fetch).mockClear()
+          vi.mocked(fetch).mockResolvedValueOnce(Response.json({ results: [] }))
+          const result = await executeTool(tool.id, { ...params, ...region })
+          expect(result.error).toBeUndefined()
+          expect(fetch).toHaveBeenCalledOnce()
+          expect(fetch).toHaveBeenCalledWith(
+            region.region === 'eu' ? usUrl.replace('https://us.', 'https://eu.') : usUrl,
+            expect.objectContaining({ method: tool.request.method })
+          )
+          expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
+            'Bearer configured'
+          )
+        }
+      }
+    )
+
+    it.each(affectedTools)(
+      'still rejects missing credentials before requests for $id',
+      async (tool) => {
+        const credential = tool.params.projectApiKey ? 'projectApiKey' : 'apiKey'
+        const label = credential === 'projectApiKey' ? 'Project Api Key' : 'Api Key'
+        const headers = vi.spyOn(tool.request, 'headers')
+        const params = configuredParams(tool)
+        Reflect.deleteProperty(params, credential)
+        try {
+          for (const missing of [
+            {},
+            { [credential]: undefined },
+            { [credential]: null },
+            { [credential]: '' },
+          ]) {
+            expect(await executeTool(tool.id, { ...params, ...missing })).toMatchObject({
+              success: false,
+              error: `"${label}" is required for ${tool.name}`,
+            })
+          }
+          expect(headers).not.toHaveBeenCalled()
+          expect(fetch).not.toHaveBeenCalled()
+        } finally {
+          headers.mockRestore()
+        }
+      }
+    )
+
+    it.each([
+      {
+        tool: posthogTools.posthogUpdateEventDefinitionTool,
+        patch: { description: '', tags: '', verified: false },
+        expected: { description: '', verified: false },
+      },
+      {
+        tool: posthogTools.posthogUpdatePropertyDefinitionTool,
+        patch: { description: '', tags: '', verified: false, property_type: '' },
+        expected: { description: '', verified: false, property_type: '' },
+      },
+      {
+        tool: posthogTools.posthogUpdateFeatureFlagTool,
+        patch: {
+          name: '',
+          key: '',
+          active: false,
+          ensureExperienceContinuity: false,
+          rolloutPercentage: 0,
+        },
+        expected: {
+          name: '',
+          active: false,
+          ensure_experience_continuity: false,
+          rollout_percentage: 0,
+        },
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        patch: {
+          description: '',
+          archived: false,
+          startDate: null,
+          endDate: null,
+          linkedFlagId: null,
+          responsesLimit: 0,
+        },
+        expected: {
+          description: '',
+          archived: false,
+          start_date: null,
+          end_date: null,
+          linked_flag_id: null,
+          responses_limit: 0,
+        },
+      },
+    ])(
+      'preserves exact PATCH values for $tool.id in either region',
+      async ({ tool, patch, expected }) => {
+        for (const region of [undefined, 'us', 'eu']) {
+          vi.mocked(fetch).mockClear()
+          expect(
+            (await executeTool(tool.id, { ...configuredParams(tool), region, ...patch })).error
+          ).toBeUndefined()
+          expect(fetch).toHaveBeenCalledOnce()
+          const [url, request] = vi.mocked(fetch).mock.calls[0]
+          expect(new URL(String(url)).hostname).toBe(
+            region === 'eu' ? 'eu.posthog.com' : 'us.posthog.com'
+          )
+          expect(request?.method).toBe('PATCH')
+          expect(JSON.parse(String(request?.body))).toEqual(expected)
+        }
+      }
+    )
+  })
+
+  describe('Mistral PDF inputs', () => {
+    it.each([
+      {
+        label: 'document URL',
+        input: { inputMethod: 'url', filePath: ' https://files.example/document.pdf ' },
+        expected: 'https://files.example/document.pdf',
+      },
+      {
+        label: 'uploaded URL',
+        input: {
+          inputMethod: 'upload',
+          fileUpload: { url: 'https://files.example/document.pdf', path: '/uploads/ignored.pdf' },
+        },
+        expected: 'https://files.example/document.pdf',
+      },
+      {
+        label: 'uploaded relative path',
+        input: { inputMethod: 'upload', fileUpload: { path: '/uploads/document.pdf' } },
+        expected: 'http://localhost:3000/uploads/document.pdf',
+      },
+      {
+        label: 'workspace upload',
+        input: {
+          inputMethod: 'upload',
+          fileUpload: {
+            url: 'https://files.example/document.pdf',
+            path: '/api/files/serve/workspace/document.pdf',
+          },
+        },
+        expected: '/api/files/serve/workspace/document.pdf',
+      },
+    ])('dispatches $label through the existing builder', async ({ input, expected }) => {
+      const params = MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })
+      if (input.inputMethod === 'upload') expect(params).not.toHaveProperty('filePath')
+
+      const result = await executeTool(mistralParserTool.id, params)
+
+      expect(result.success).toBe(true)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(fetch).toHaveBeenCalledWith(
+        'http://localhost:3000/api/tools/mistral/parse',
+        expect.objectContaining({ method: 'POST' })
+      )
+      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({
+        apiKey: 'owned',
+        filePath: expected,
+      })
+    })
+
+    it.each([
+      { input: { inputMethod: 'url', filePath: ' ' }, error: 'PDF Document URL is required' },
+      { input: { inputMethod: 'upload' }, error: 'Please upload a PDF document' },
+    ])('retains block input validation: $error', ({ input, error }) => {
+      expect(() => MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })).toThrow(
+        error
+      )
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { input: {}, error: 'Missing or invalid file path' },
+      { input: { fileUpload: {} }, error: 'Invalid file upload' },
+      { input: { filePath: 'not a URL' }, error: 'Invalid URL format' },
+      {
+        input: { fileUpload: { url: 'ftp://files.example/document.pdf' } },
+        error: 'Invalid protocol',
+      },
+      {
+        input: { filePath: 'https://drive.google.com/document.pdf' },
+        error: 'Google Drive links are not supported',
+      },
+    ])('rejects invalid document inputs before fetch: $error', async ({ input, error }) => {
+      const result = await executeTool(mistralParserTool.id, { apiKey: 'owned', ...input })
+      expect(result.success).toBe(false)
+      expect(result.error).toContain(error)
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it.each([{}, { apiKey: undefined }, { apiKey: null }, { apiKey: '' }])(
+      'rejects missing credentials before building an upload request: %j',
+      async (credentials) => {
+        const body = vi.spyOn(mistralParserTool.request, 'body')
+        try {
+          expect(
+            await executeTool(mistralParserTool.id, {
+              fileUpload: { url: 'https://files.example/document.pdf' },
+              ...credentials,
+            })
+          ).toMatchObject({ success: false, error: '"Api Key" is required for Mistral PDF Parser' })
+          expect(body).not.toHaveBeenCalled()
+          expect(fetch).not.toHaveBeenCalled()
+        } finally {
+          body.mockRestore()
+        }
+      }
+    )
   })
 
   it.each([null, ''])(
@@ -724,20 +1340,22 @@ describe('executeTool Function', () => {
     }
   })
 
-  it('uses workflow-scoped internal auth for credential token lookup without user context', async () => {
+  it('injects a required hidden OAuth token using workflow-scoped auth without user context', async () => {
     const mockContext = createMockExecutionContext({ userId: undefined })
     const originalWindow = global.window
     const originalTool = (tools as any).test_credential_tool
+    const headers = vi.fn(() => ({ 'Content-Type': 'application/json' }))
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ accessToken: 'oauth-token' }))
     ;(tools as any).test_credential_tool = {
       id: 'test_credential_tool',
       name: 'Test Credential Tool',
       description: 'A test tool that needs an OAuth credential token',
       version: '1.0.0',
-      params: {},
+      params: { accessToken: { type: 'string', required: true, visibility: 'hidden' } },
       request: {
         url: '/api/tools/gmail/send',
         method: 'GET',
-        headers: () => ({ 'Content-Type': 'application/json' }),
+        headers,
       },
     }
 
@@ -756,6 +1374,7 @@ describe('executeTool Function', () => {
       )
 
       expect(result.success).toBe(true)
+      expect(headers).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'oauth-token' }))
       const workflowExecution = {
         source: 'workflow_block',
         parentWorkflowId: 'test-workflow',

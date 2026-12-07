@@ -1,4 +1,7 @@
-export async function getJiraCloudId(domain: string, accessToken: string): Promise<string> {
+export async function getJiraCloudId(
+  domain: string | undefined,
+  accessToken: string
+): Promise<string> {
   const response = await fetch('https://api.atlassian.com/oauth/token/accessible-resources', {
     method: 'GET',
     headers: {

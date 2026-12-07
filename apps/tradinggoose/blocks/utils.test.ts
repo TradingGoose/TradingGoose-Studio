@@ -5,13 +5,15 @@ it('maps nullable inputs to scalar controls without deriving ownership from requ
   expect(
     buildInputsFromToolParams({
       date: { type: ['string', 'null'] },
-      limit: { type: ['number', 'null'], required: true },
+      limit: { type: ['number', 'null'], required: false },
+      count: { type: 'number', required: true },
       secret: { type: 'string', visibility: 'user-only' },
       hidden: { type: 'string', visibility: 'hidden' },
     })
   ).toEqual({
     date: { type: 'string', required: false, visibility: 'user-or-llm' },
-    limit: { type: 'number', required: true, visibility: 'user-or-llm' },
+    limit: { type: 'number', required: false, visibility: 'user-or-llm' },
+    count: { type: 'number', required: true, visibility: 'user-or-llm' },
     secret: { type: 'string', required: false, visibility: 'user-only' },
   })
 })

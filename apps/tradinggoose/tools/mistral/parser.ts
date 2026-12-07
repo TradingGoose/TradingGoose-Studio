@@ -14,7 +14,7 @@ export const mistralParserTool: ToolConfig<MistralParserInput, MistralParserOutp
   params: {
     filePath: {
       type: 'string',
-      required: true,
+      required: false, // The body validates filePath or derives it from fileUpload.
       visibility: 'user-only',
       description: 'URL to a PDF document to be processed',
     },

@@ -61,7 +61,7 @@ const buildToolParams = (): ToolConfig['params'] => {
 
     params[paramId] = {
       type: definition.type,
-      required: definition.required,
+      required: false, // The selected provider's route/adapter enforces its requirements.
       visibility: definition.visibility ?? 'user-only',
       description: definition.description,
       default: definition.defaultValue,

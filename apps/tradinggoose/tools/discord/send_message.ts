@@ -31,7 +31,7 @@ export const discordSendMessageTool: ToolConfig<
     },
     serverId: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'The Discord server ID (guild ID)',
     },

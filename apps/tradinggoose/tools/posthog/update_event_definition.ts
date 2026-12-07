@@ -3,7 +3,7 @@ import type { ToolConfig } from '@/tools/types'
 interface PostHogUpdateEventDefinitionParams {
   projectId: string
   eventDefinitionId: string
-  region: 'us' | 'eu'
+  region?: 'us' | 'eu'
   apiKey: string
   description?: string
   tags?: string
@@ -57,9 +57,10 @@ export const updateEventDefinitionTool: ToolConfig<
     },
     region: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
+      default: 'us',
     },
     apiKey: {
       type: 'string',
