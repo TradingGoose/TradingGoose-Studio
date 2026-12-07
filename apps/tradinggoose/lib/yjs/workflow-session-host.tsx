@@ -163,14 +163,15 @@ export function WorkflowSessionProvider({
   const transactWorkflow = useCallback(
     <T,>(fn: (d: Y.Doc) => T, origin?: string): T | undefined => {
       const writableDoc = writableDocRef.current
-      if (!writableDoc) return undefined
+      const current = getSharedWorkflowSessionState(workflowId)
+      if (!writableDoc || current.error || current.doc !== writableDoc) return undefined
       let result: T | undefined
       writableDoc.transact(() => {
         result = fn(writableDoc)
       }, origin ?? YJS_ORIGINS.USER)
       return result
     },
-    []
+    [workflowId]
   )
 
   const undo = useCallback(() => {

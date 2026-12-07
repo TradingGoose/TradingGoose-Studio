@@ -68,7 +68,7 @@ const stateWithDoc = (doc: Y.Doc): SharedWorkflowSessionState => ({
 })
 
 describe('WorkflowSessionProvider', () => {
-  it('keeps a rejected document readable while blocking edits and undo', async () => {
+  it.each([false, true])('blocks rejected writes before rerender: %s', async (beforeRerender) => {
     const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
     const root = createRoot(document.createElement('div'))
     const doc = new Y.Doc()
@@ -78,12 +78,13 @@ describe('WorkflowSessionProvider', () => {
       return null
     }
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
-    mocks.states.set('rejected', {
+    const rejectedState = {
       ...stateWithDoc(doc),
       canUndo: true,
       canRedo: true,
       error: 'Yjs session was rejected',
-    })
+    }
+    mocks.states.set('rejected', beforeRerender ? stateWithDoc(doc) : rejectedState)
     try {
       await act(async () =>
         root.render(
@@ -92,7 +93,8 @@ describe('WorkflowSessionProvider', () => {
           </WorkflowSessionProvider>
         )
       )
-      expect(session!).toMatchObject({ doc, canEdit: false, canUndo: false, canRedo: false })
+      if (beforeRerender) mocks.states.set('rejected', rejectedState)
+      else expect(session!).toMatchObject({ doc, canEdit: false, canUndo: false, canRedo: false })
       const write = vi.fn()
       session!.transactWorkflow(write)
       expect(write).not.toHaveBeenCalled()
