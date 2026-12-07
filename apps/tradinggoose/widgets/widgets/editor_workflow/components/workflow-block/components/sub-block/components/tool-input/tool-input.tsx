@@ -428,7 +428,8 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       canonicalParamId: param.id,
       placeholder: uiComponent?.placeholder || param.description,
       required:
-        param.visibility === 'user-only' && (password ? (uiComponent?.required ?? true) : true),
+        param.visibility === 'user-only' &&
+        (password ? (uiComponent?.required ?? param.required ?? false) : true),
       password,
       acceptedTypes: Array.isArray(uiComponent?.acceptedTypes)
         ? uiComponent.acceptedTypes.join(',')

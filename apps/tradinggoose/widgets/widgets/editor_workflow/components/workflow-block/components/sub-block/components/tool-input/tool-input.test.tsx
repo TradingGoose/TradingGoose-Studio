@@ -16,10 +16,12 @@ import {
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
 import type { WorkflowSessionContextValue } from '@/lib/yjs/workflow-session-host'
+import { S3Block } from '@/blocks/blocks/s3'
 import { SerperBlock } from '@/blocks/blocks/serper'
 import type { SubBlockConfig } from '@/blocks/types'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
+import { getLocalizedToolParametersConfig } from '@/i18n/block-editor'
 import { getPublicCopy } from '@/i18n/public-copy'
 import { Serializer } from '@/serializer'
 import { WorkflowRouteProvider } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
@@ -95,6 +97,14 @@ it.each(['en', 'es', 'zh'] as const)(
         params: { apiKey: 'secret' },
       })),
       {
+        type: 's3',
+        toolId: 's3_list_objects',
+        operation: 'list_objects',
+        instanceId: 's3-list',
+        isExpanded: true,
+        params: {},
+      },
+      {
         type: 'mcp',
         toolId: 'mcp-public',
         instanceId: 'public',
@@ -164,6 +174,23 @@ it.each(['en', 'es', 'zh'] as const)(
       ).toHaveLength(4)
       const query = container.querySelector<HTMLInputElement>('input[value="active"]')!
       expect(marker(labelFor(query))).toBeNull()
+      const s3Params = getLocalizedToolParametersConfig(locale, 's3_list_objects', S3Block, {
+        operation: 'list_objects',
+      })!
+      for (const id of ['continuationToken', 'accessKeyId', 'secretAccessKey']) {
+        const param = s3Params.userInputParameters.find((param) => param.id === id)!
+        const required = id !== 'continuationToken'
+        expect(param.required).toBe(required)
+        expect(param.uiComponent?.required).toBe(required ? true : undefined)
+        const input = container.querySelector(
+          `input[placeholder="${param.uiComponent!.placeholder}"]`
+        )!
+        expect(input).toBeTruthy()
+        const label = labelFor(input)
+        expect(Boolean(marker(label))).toBe(required)
+        if (required) expect(label.textContent).toContain(copy.requiredField)
+        else expect(label.textContent).not.toContain(copy.requiredField)
+      }
       for (const placeholder of ['Public token identifier', 'Public keyword']) {
         const input = container.querySelector(`input[placeholder="${placeholder}"]`)!
         expect(input).toBeTruthy()
@@ -187,6 +214,7 @@ it.each(['en', 'es', 'zh'] as const)(
       expect(standaloneLabel().textContent).toContain('Separate field information')
 
       for (const required of [
+        undefined,
         false,
         { field: 'query', value: 'inactive' },
         () => ({ field: 'query', value: 'active' }),
@@ -195,7 +223,9 @@ it.each(['en', 'es', 'zh'] as const)(
           field.id === 'apiKey' ? { ...field, required } : field
         )
         mount()
-        expect(Boolean(marker(labelFor(keyInput())))).toBe(typeof required === 'function')
+        expect(Boolean(marker(labelFor(keyInput())))).toBe(
+          required === undefined || typeof required === 'function'
+        )
       }
     } finally {
       fixture.showTooltips = false
