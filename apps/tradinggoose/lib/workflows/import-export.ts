@@ -11,6 +11,7 @@ import {
 } from '@/lib/skills/import-export'
 import type { SkillDefinition } from '@/lib/skills/types'
 import { normalizeVariables } from '@/lib/workflows/variable-utils'
+import { getBlock } from '@/blocks/registry'
 import type { Variable } from '@/stores/variables/types'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
 import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
@@ -314,7 +315,15 @@ export function collectWorkflowSkillIds(state: WorkflowState): string[] {
   return orderedSkillIds
 }
 
-function rewriteWorkflowSkillValues(
+function getCredentialFields(blockType: string) {
+  return (
+    getBlock(blockType)?.subBlocks.filter(
+      (field) => field.password || field.type === 'oauth-input'
+    ) ?? []
+  )
+}
+
+function prepareWorkflowExportState(
   state: WorkflowTransferRecord['state'],
   namesBySkillId: Map<string, string>
 ): WorkflowTransferRecord['state'] {
@@ -322,6 +331,20 @@ function rewriteWorkflowSkillValues(
 
   Object.entries(clonedState.blocks).forEach(([blockId, block]) => {
     const workflowBlock = block as any
+    for (const { id } of getCredentialFields(block.type)) {
+      if (workflowBlock.subBlocks[id]) workflowBlock.subBlocks[id].value = ''
+      if (workflowBlock.data && Object.hasOwn(workflowBlock.data, id)) workflowBlock.data[id] = ''
+    }
+    for (const field of getBlock(block.type)?.subBlocks ?? []) {
+      if (field.type !== 'tool-input') continue
+      const tools = workflowBlock.subBlocks[field.id]?.value
+      if (!Array.isArray(tools)) continue
+      for (const tool of tools) {
+        for (const { id } of getCredentialFields(tool.type)) {
+          if (tool.params && Object.hasOwn(tool.params, id)) tool.params[id] = ''
+        }
+      }
+    }
     const skillValues = readWorkflowSkillValues(blockId, workflowBlock)
     if (skillValues.length === 0) {
       return
@@ -390,7 +413,7 @@ function buildWorkflowExportSkillData({
   )
 
   return {
-    state: rewriteWorkflowSkillValues(exportedState, namesBySkillId),
+    state: prepareWorkflowExportState(exportedState, namesBySkillId),
     skills: exportedSkills,
   }
 }
