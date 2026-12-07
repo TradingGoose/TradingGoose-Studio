@@ -344,11 +344,7 @@ function blockUndoBaselines(
   ])
 }
 
-function replayYjsPendingLocalEdits(
-  target: Y.Doc,
-  pending: YjsPendingLocalEdits | undefined
-): void {
-  if (!pending) return
+function replayYjsPendingLocalEdits(target: Y.Doc, pending: YjsPendingLocalEdits): void {
   const base = new Y.Doc()
   const current = new Y.Doc()
   let archives: Y.Doc | undefined
@@ -486,14 +482,14 @@ export async function bootstrapYjsProvider(
 
   function handleBeforeTransaction(transaction: Y.Transaction): void {
     if (active && transaction.origin !== provider && !localEdits) {
-      localEdits = { base: Y.encodeStateAsUpdate(doc), replay: [] }
+      localEdits = { base: Y.encodeStateAsUpdate(transaction.doc), replay: [] }
     }
   }
 
   function handleDocumentUpdate(
     update: Uint8Array,
     origin: unknown,
-    _doc: Y.Doc,
+    doc: Y.Doc,
     transaction: Y.Transaction
   ): void {
     if (!active || !localEdits) return
@@ -687,7 +683,26 @@ export async function bootstrapYjsProvider(
     provider.connect()
     await Promise.all([initialSync, lineage])
     if (toolFields) validateWorkflowToolLists(toolFields, doc)
-    replayYjsPendingLocalEdits(doc, pendingLocalEdits)
+    if (pendingLocalEdits) {
+      const staged = new Y.Doc()
+      try {
+        Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
+        staged.on('beforeTransaction', handleBeforeTransaction)
+        staged.on('update', handleDocumentUpdate)
+        replayYjsPendingLocalEdits(staged, pendingLocalEdits)
+        if (toolFields) validateWorkflowToolLists(toolFields, staged)
+        // Retain individual replay baselines for later rebuilds, but publish only the validated result.
+        doc.off('update', handleDocumentUpdate)
+        Y.applyUpdate(
+          doc,
+          Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc)),
+          YJS_ORIGINS.SYSTEM
+        )
+        doc.on('update', handleDocumentUpdate)
+      } finally {
+        staged.destroy()
+      }
+    }
     ready = true
   } catch (error) {
     dispose()

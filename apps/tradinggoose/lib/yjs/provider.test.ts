@@ -15,10 +15,12 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
+import { validateWorkflowToolLists } from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
   extractPersistedStateFromDoc,
+  getToolInputFields,
   readWorkflowMap,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldsMap,
@@ -406,6 +408,69 @@ describe('bootstrapYjsProvider', () => {
     setWorkflowState(doc, createWorkflowSnapshot({ blocks, edges }))
     return { blocks, edges }
   }
+
+  it.each([false, true])(
+    'publishes pending replay only when its final graph is valid (%s)',
+    async (valid) => {
+      const local = createSerperWorkflow()
+      addConnectedBlock(local)
+      const saved = readWorkflowSnapshot(local)
+      const server = new Y.Doc()
+      setWorkflowState(server, {
+        ...saved,
+        blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+      })
+      const pending: YjsPendingLocalEdits = { base: Y.encodeStateAsUpdate(local), replay: [] }
+      local.on('update', (update) => pending.replay.push({ pending: true, update }))
+      const rename = (name: string) =>
+        setWorkflowState(local, {
+          ...saved,
+          blocks: { ...saved.blocks, agent: { ...saved.blocks.agent, name } },
+        })
+      rename('Shared')
+      local.getMap('variables').set('pending', 'local edit')
+      if (valid) rename('Recovered')
+
+      const { bootstrapYjsProvider } = await import('./provider')
+      const recovery = bootstrapYjsProvider(
+        descriptor,
+        'ws://localhost:3002',
+        'write',
+        pending
+      ).catch((error: Error) => error)
+      await vi.waitFor(() => expect(providerInstances).toHaveLength(1))
+      const provider = providerInstances[0]
+      const published: Uint8Array[] = []
+      provider.doc.on('update', (update, origin) => {
+        if (origin !== provider) published.push(update)
+      })
+      provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(server)))
+      provider.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(server)))
+      provider.emit('sync', true)
+      const result = await recovery
+      try {
+        if (!valid) {
+          expect(result).toBeInstanceOf(Error)
+          expect((result as Error).message).toMatch(/Duplicate block name/)
+          expect(published).toHaveLength(0)
+          expect(readWorkflowSnapshot(provider.doc)).toEqual(readWorkflowSnapshot(server))
+          expect(provider.doc.getMap('variables').has('pending')).toBe(false)
+        } else {
+          if (result instanceof Error) throw result
+          expect(published).toHaveLength(1)
+          Y.applyUpdate(server, published[0])
+          expect(() => validateWorkflowToolLists(getToolInputFields, server)).not.toThrow()
+          expect(readWorkflowSnapshot(server).blocks.agent.name).toBe('Recovered')
+          expect(readWorkflowSnapshot(server).blocks.other.name).toBe('Shared')
+          expect(server.getMap('variables').get('pending')).toBe('local edit')
+        }
+      } finally {
+        if (!(result instanceof Error)) result.dispose()
+        local.destroy()
+        server.destroy()
+      }
+    }
+  )
 
   it.each(['empty', 'configured'])(
     'rejects a staging workflow with a %s tool list before replaying offline edits',
