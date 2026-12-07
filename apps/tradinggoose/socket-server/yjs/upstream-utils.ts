@@ -156,7 +156,7 @@ class WSSharedDoc extends Y.Doc {
         this.discardValidationDoc()
       }
     })
-    this.on('update', (update: Uint8Array, origin: unknown) => {
+    this.on('update', (update, origin, _doc, transaction) => {
       // Socket writes have already been applied to the validation copy. Server edits supersede it.
       if (!this.conns.has(origin as WebSocket)) this.discardValidationDoc()
       if (origin !== YJS_ORIGINS.SYSTEM) {
@@ -164,11 +164,19 @@ class WSSharedDoc extends Y.Doc {
         this.hasUnsavedChanges = true
         scheduleDocumentPersistence(this)
       }
-      const encoder = encoding.createEncoder()
-      encoding.writeVarUint(encoder, messageSync)
-      syncProtocol.writeUpdate(encoder, update)
-      const message = encoding.toUint8Array(encoder)
-      this.conns.forEach((_ids, conn) => conn !== origin && send(this, conn, message))
+      // Rollback recreates shared content, invalidating undo history on every peer.
+      const rejection: Uint8Array | undefined = transaction.meta.get('update-rejected')
+      let message: Uint8Array
+      if (rejection) message = rejection
+      else {
+        const encoder = encoding.createEncoder()
+        encoding.writeVarUint(encoder, messageSync)
+        syncProtocol.writeUpdate(encoder, update)
+        message = encoding.toUint8Array(encoder)
+      }
+      this.conns.forEach(
+        (_ids, conn) => (rejection || conn !== origin) && send(this, conn, message)
+      )
     })
   }
 
@@ -424,8 +432,10 @@ function applySyncMessage(
         acceptedUpdate = Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc))
         rejection = encodeYjsUpdateRejection(acceptedUpdate, Y.snapshot(doc), rejected)
       }
-      Y.applyUpdate(doc, acceptedUpdate, conn)
-      if (rejection) send(doc, conn, rejection)
+      doc.transact((transaction) => {
+        if (rejection) transaction.meta.set('update-rejected', rejection)
+        Y.applyUpdate(doc, acceptedUpdate, conn)
+      }, conn)
     } catch {
       doc.discardValidationDoc()
       closeConn(doc, conn, YJS_CLOSE_CODE_DOCUMENT_REJECTED, 'Canonical document rejected')
