@@ -13,13 +13,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateInternalToken } from '@/lib/auth/internal-token'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getBlock } from '@/blocks'
+import { AgentBlock } from '@/blocks/blocks/agent'
 import { DiscordBlock } from '@/blocks/blocks/discord'
 import { HistoricalDataBlock } from '@/blocks/blocks/historical_data'
 import { MistralParseBlock } from '@/blocks/blocks/mistral_parse'
+import { PostHogBlock } from '@/blocks/blocks/posthog'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import { AgentBlockHandler, createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
 import { buildLoadSkillTool } from '@/executor/handlers/agent/skill-loader'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
+import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
 import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
@@ -970,9 +973,14 @@ describe('executeTool Function', () => {
     )
   })
 
-  it.each([null, ''])(
-    'preserves required custom rejection after native schema accepts %j',
-    async (value) => {
+  it.each(
+    [null, ''].flatMap((value) => [
+      { value, saved: null },
+      { value, saved: '<variable.clear>' },
+    ])
+  )(
+    'preserves required custom rejection for $value with saved $saved',
+    async ({ value, saved }) => {
       const originalWindow = global.window
       const schema = {
         type: 'function',
@@ -996,12 +1004,29 @@ describe('executeTool Function', () => {
           writable: true,
           configurable: true,
         })
-        const context = createMockExecutionContext({ isDeployedContext: false })
-        // biome-ignore lint/complexity/useLiteralKeys: Exercise the existing production factory.
-        const configured = await new AgentBlockHandler()['formatTools'](
-          [{ type: 'custom-tool', toolId: 'custom_required', params: { value: null } }],
+        const variables = { clear: { name: 'clear', type: 'plain', value } }
+        const context = createMockExecutionContext({
+          isDeployedContext: false,
+          workflowVariables: variables,
+        })
+        const workflow = createMinimalWorkflow()
+        const agentBlock = {
+          ...workflow.blocks[1],
+          metadata: { id: 'agent' },
+          config: {
+            tool: 'agent',
+            params: {
+              tools: [{ type: 'custom-tool', toolId: 'custom_required', params: { value: saved } }],
+            },
+          },
+        }
+        vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+        const inputs = new InputResolver(workflow, {}, variables, new Map()).resolveInputs(
+          agentBlock,
           context
         )
+        // biome-ignore lint/complexity/useLiteralKeys: Exercise the existing production factory.
+        const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
         const definition = configured[0].definition!
         const builder = vi.spyOn(definition.request, 'body')
         const error = '"Value" is required for Required value'
@@ -1026,7 +1051,7 @@ describe('executeTool Function', () => {
                       type: 'tool-call',
                       toolCallId: 'required-call',
                       toolName: 'custom_required',
-                      input: JSON.stringify({ value }),
+                      input: JSON.stringify({ value: saved ? 'model replacement' : value }),
                     },
                   ]
                 : [{ type: 'text', text: 'Tool rejected' }],
@@ -1043,7 +1068,9 @@ describe('executeTool Function', () => {
           tools,
         }).generate('Call', { maxSteps: 2 })
         expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
-          inputSchema: { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
+          inputSchema: saved
+            ? { properties: {}, required: [] }
+            : { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
         })
         expect(model.doGenerateCalls[1].prompt).toContainEqual(
           expect.objectContaining({
@@ -1066,6 +1093,129 @@ describe('executeTool Function', () => {
       }
     }
   )
+
+  describe('PostHog saved references through the dispatcher', () => {
+    it.each([
+      {
+        tool: posthogTools.posthogUpdateEventDefinitionTool,
+        key: 'description',
+        bodyKey: 'description',
+        value: '',
+        replacement: 'generated',
+        generatedBody: 'generated',
+      },
+      {
+        tool: posthogTools.posthogUpdatePropertyDefinitionTool,
+        key: 'description',
+        bodyKey: 'description',
+        value: '',
+        replacement: 'generated',
+        generatedBody: 'generated',
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        key: 'description',
+        bodyKey: 'description',
+        value: '',
+        replacement: 'generated',
+        generatedBody: 'generated',
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        key: 'startDate',
+        bodyKey: 'start_date',
+        value: null,
+        replacement: '2026-12-07',
+        generatedBody: '2026-12-07',
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        key: 'endDate',
+        bodyKey: 'end_date',
+        value: null,
+        replacement: '2026-12-08',
+        generatedBody: '2026-12-08',
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        key: 'linkedFlagId',
+        bodyKey: 'linked_flag_id',
+        value: null,
+        replacement: '123',
+        generatedBody: '123',
+      },
+      {
+        tool: posthogTools.posthogUpdateSurveyTool,
+        key: 'responsesLimit',
+        bodyKey: 'responses_limit',
+        value: null,
+        replacement: 0,
+        generatedBody: 0,
+      },
+    ])(
+      'preserves $tool.id $key ownership and exact PATCH values',
+      async ({ tool, key, bodyKey, value, replacement, generatedBody }) => {
+        for (const reference of [false, true]) {
+          const variables = { clear: { name: 'clear', type: 'plain', value } }
+          const context = createMockExecutionContext({ workflowVariables: variables })
+          const workflow = createMinimalWorkflow()
+          const agentBlock = {
+            ...workflow.blocks[1],
+            metadata: { id: 'agent' },
+            config: {
+              tool: 'agent',
+              params: {
+                tools: [
+                  {
+                    type: 'posthog',
+                    operation: tool.id,
+                    params: {
+                      apiKey: 'owned',
+                      projectId: '1',
+                      surveyId: 'survey',
+                      eventDefinitionId: 'event',
+                      propertyDefinitionId: 'property',
+                      [key]: reference ? '<variable.clear>' : value,
+                    },
+                  },
+                ],
+              },
+            },
+          }
+          vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+          const inputs = new InputResolver(workflow, {}, variables, new Map()).resolveInputs(
+            agentBlock,
+            context
+          )
+          vi.mocked(getBlock).mockReturnValueOnce(PostHogBlock)
+          // biome-ignore lint/complexity/useLiteralKeys: Use the production Agent factory after real resolution.
+          const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
+          expect(Object.hasOwn(configured[0].parameters.properties, key)).toBe(!reference)
+          const { tools: native } = createAgentToolSet(
+            configured,
+            agentBlock,
+            context,
+            new AbortController()
+          )
+
+          for (const generated of [{}, { [key]: replacement }]) {
+            vi.mocked(fetch).mockClear()
+            await Object.values(native)[0].execute!(generated, {})
+            expect(fetch).toHaveBeenCalledOnce()
+            const request = vi.mocked(fetch).mock.calls[0][1]
+            expect(request?.method).toBe('PATCH')
+            expect(JSON.parse(String(request?.body))).toEqual(
+              reference
+                ? { [bodyKey]: value }
+                : Object.hasOwn(generated, key)
+                  ? { [bodyKey]: generatedBody }
+                  : {}
+            )
+          }
+        }
+      }
+    )
+  })
 
   it.each([{ price: 123 }, false, 0])(
     'uses one current custom-tool definition for native arguments and execution: %j',
@@ -1994,6 +2144,7 @@ describe('MCP Tool Execution', () => {
         {
           id,
           mcp: target,
+          configuredParamIds: [],
           description: 'Search',
           parameters: {
             type: 'object',

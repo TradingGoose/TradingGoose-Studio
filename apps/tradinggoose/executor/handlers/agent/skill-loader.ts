@@ -78,6 +78,7 @@ export function buildLoadSkillTool(skillLoaderToolId: string, skills: SkillMetad
     params: {
       [SKILL_LOADER_MARKER]: true,
     },
+    configuredParamIds: [SKILL_LOADER_MARKER],
     parameters: {
       type: 'object',
       properties: {

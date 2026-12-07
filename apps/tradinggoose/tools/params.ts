@@ -323,12 +323,16 @@ export function getRenderableToolParameters(
 export const isConfiguredToolValue = (value: unknown): boolean =>
   value !== undefined && value !== null && value !== ''
 
+export const getConfiguredToolParamIds = (params: Record<string, unknown> = {}): string[] =>
+  Object.keys(params).filter((key) => isConfiguredToolValue(params[key]))
+
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded
  */
 export function createLLMToolSchema(
   toolConfig: ToolConfig,
-  userProvidedParams: Record<string, unknown>
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
 ): ToolSchema {
   const schema: ToolSchema = {
     type: 'object',
@@ -338,7 +342,7 @@ export function createLLMToolSchema(
 
   // Only include parameters that the LLM should/can provide
   Object.entries(toolConfig.params).forEach(([paramId, param]) => {
-    const isUserProvided = isConfiguredToolValue(userProvidedParams[paramId])
+    const isUserProvided = configuredParamIds.includes(paramId)
 
     // Skip parameters that user has already provided
     if (isUserProvided) {
@@ -371,7 +375,11 @@ export function createLLMToolSchema(
  */
 export function filterSchemaForLLM<
   T extends { type: 'object'; properties?: ToolSchema['properties']; required?: string[] },
->(originalSchema: T, userProvidedParams: Record<string, unknown>): T {
+>(
+  originalSchema: T,
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
+): T {
   if (!originalSchema || !originalSchema.properties) {
     return originalSchema
   }
@@ -380,13 +388,11 @@ export function filterSchemaForLLM<
   const filteredRequired = [...(originalSchema.required || [])]
 
   // Remove user-provided parameters from the schema
-  Object.keys(userProvidedParams).forEach((paramKey) => {
-    if (isConfiguredToolValue(userProvidedParams[paramKey])) {
-      delete filteredProperties[paramKey]
-      const reqIndex = filteredRequired.indexOf(paramKey)
-      if (reqIndex > -1) {
-        filteredRequired.splice(reqIndex, 1)
-      }
+  configuredParamIds.forEach((paramKey) => {
+    delete filteredProperties[paramKey]
+    const reqIndex = filteredRequired.indexOf(paramKey)
+    if (reqIndex > -1) {
+      filteredRequired.splice(reqIndex, 1)
     }
   })
 

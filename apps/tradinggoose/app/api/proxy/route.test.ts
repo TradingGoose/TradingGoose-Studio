@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
 import { gitlabGetProjectTool } from '@/tools/gitlab'
+import { downloadExportFileTool } from '@/tools/google_vault'
 import { jiraBulkRetrieveTool, jiraRetrieveTool, jiraUpdateTool, jiraWriteTool } from '@/tools/jira'
 import { POST } from './route'
 
@@ -115,6 +116,63 @@ describe('POST /api/proxy tool execution', () => {
       expect(proxyMocks.executeTool).not.toHaveBeenCalled()
     }
   )
+
+  describe('Vault export downloads', () => {
+    beforeEach(async () => {
+      const { validateRequiredParametersAfterMerge } =
+        await vi.importActual<typeof import('@/tools/utils')>('@/tools/utils')
+      proxyMocks.validateRequiredParametersAfterMerge.mockImplementation(
+        validateRequiredParametersAfterMerge
+      )
+      proxyMocks.getTool.mockReturnValue(downloadExportFileTool)
+    })
+
+    afterEach(() => proxyMocks.validateRequiredParametersAfterMerge.mockReset())
+
+    it('dispatches a Vault download with credentials, bucket and object but no matter', async () => {
+      const params = {
+        credential: 'vault-credential',
+        bucketName: 'vault-bucket',
+        objectName: 'exports/report.zip',
+      }
+      const response = await POST(request({ toolId: downloadExportFileTool.id, params }))
+
+      expect(response.status).toBe(200)
+      expect(proxyMocks.executeTool).toHaveBeenCalledExactlyOnceWith(
+        downloadExportFileTool.id,
+        expect.objectContaining(params),
+        false,
+        expect.objectContaining({ userId: 'user-1' })
+      )
+    })
+
+    it.each([
+      ['bucketName', 'Bucket Name'],
+      ['objectName', 'Object Name'],
+    ])('rejects missing Vault %s before dispatch', async (key, label) => {
+      const configured = {
+        credential: 'vault-credential',
+        bucketName: 'vault-bucket',
+        objectName: 'exports/report.zip',
+      }
+      const omitted = { ...configured }
+      Reflect.deleteProperty(omitted, key)
+      for (const params of [
+        omitted,
+        { ...configured, [key]: null },
+        { ...configured, [key]: '' },
+      ]) {
+        const response = await POST(request({ toolId: downloadExportFileTool.id, params }))
+
+        expect(response.status).toBe(400)
+        expect(await response.json()).toMatchObject({
+          success: false,
+          error: `"${label}" is required for ${downloadExportFileTool.name}`,
+        })
+      }
+      expect(proxyMocks.executeTool).not.toHaveBeenCalled()
+    })
+  })
 
   describe('Jira retrieval destinations', () => {
     beforeEach(async () => {

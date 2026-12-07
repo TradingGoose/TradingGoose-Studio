@@ -22,6 +22,8 @@ export interface ToolInput {
   type?: string
   toolId?: string
   params?: Record<string, any>
+  /** Captured at execution time before resolving saved references. */
+  configuredParamIds?: string[]
   usageControl?: 'auto' | 'force' | 'none'
   operation?: string
 }
@@ -33,6 +35,7 @@ export interface AgentToolConfig {
   name?: string
   description: string
   params?: Record<string, any>
+  configuredParamIds: string[]
   parameters: Record<string, any>
   usageControl?: 'auto' | 'force' | 'none'
 }

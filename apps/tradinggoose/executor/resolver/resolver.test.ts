@@ -200,6 +200,92 @@ describe('InputResolver', () => {
   })
 
   describe('Variable Value Resolution', () => {
+    it.each([
+      { value: null, type: 'plain', text: '' },
+      { value: undefined, type: 'plain', text: '' },
+      { value: '', type: 'plain', text: '' },
+      { value: 0, type: 'number', text: '0' },
+      { value: false, type: 'boolean', text: 'false' },
+    ])(
+      'preserves Agent text templates and native references for $value',
+      ({ value, type, text }) => {
+        vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+        Object.assign(mockWorkflowVars.plainVar, { value, type })
+        const params = {
+          whole: '<variable.plainVar>',
+          spaced: '  <variable.plainVar> \n',
+          prefix: 'prefix <variable.plainVar>',
+          suffix: '<variable.plainVar> suffix',
+          repeated: '<variable.plainVar>/<variable.plainVar>',
+          mixed: 'value <variable.plainVar> / <variable.numberVar> / {{API_KEY}}',
+          literal: 'null',
+        }
+        const block: SerializedBlock = {
+          ...sampleWorkflow.blocks[1],
+          metadata: { id: 'agent' },
+          config: { tool: 'agent', params: { tools: [{ type: 'custom-tool', params }] } },
+        }
+
+        expect(resolver.resolveInputs(block, mockContext).tools[0]).toMatchObject({
+          configuredParamIds: Object.keys(params),
+          params: {
+            whole: value,
+            spaced: value,
+            prefix: `prefix ${text}`,
+            suffix: `${text} suffix`,
+            repeated: `${text}/${text}`,
+            mixed: `value ${text} / 42 / test-api-key`,
+            literal: 'null',
+          },
+        })
+      }
+    )
+
+    it('retains Agent saved reference ownership and native resolved values', () => {
+      vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+      mockWorkflowVars.stringVar.value = ''
+      mockWorkflowVars.plainVar.value = null
+      mockContext.blockStates.get('trigger-block').output.nullValue = null
+      const params = {
+        empty: '<variable.stringVar>',
+        nullable: '<variable.plainVar>',
+        blockNull: '<start.nullValue>',
+        textNumber: '42',
+        textNull: 'null',
+        literalBlank: '',
+        literalNull: null,
+        absent: undefined,
+        zero: 0,
+        disabled: false,
+        list: [],
+        object: {},
+      }
+      const block: SerializedBlock = {
+        ...sampleWorkflow.blocks[1],
+        metadata: { id: 'agent' },
+        config: { tool: 'agent', params: { tools: [{ type: 'custom-tool', params }] } },
+      }
+
+      const result = resolver.resolveInputs(block, mockContext)
+
+      expect(result.tools[0]).toMatchObject({
+        configuredParamIds: [
+          'empty',
+          'nullable',
+          'blockNull',
+          'textNumber',
+          'textNull',
+          'zero',
+          'disabled',
+          'list',
+          'object',
+        ],
+        params: { ...params, empty: '', nullable: null, blockNull: null },
+      })
+      expect(block.config.params.tools[0]).toEqual({ type: 'custom-tool', params })
+      expect(params.empty).toBe('<variable.stringVar>')
+    })
+
     it('should resolve string variables correctly', () => {
       const block: SerializedBlock = {
         id: 'test-block',

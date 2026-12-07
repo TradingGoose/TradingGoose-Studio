@@ -35,7 +35,7 @@ import type {
 } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
-import { createLLMToolSchema, filterSchemaForLLM, isConfiguredToolValue } from '@/tools/params'
+import { createLLMToolSchema, filterSchemaForLLM, getConfiguredToolParamIds } from '@/tools/params'
 import { getTool } from '@/tools/utils'
 import { watchExecutionCancellation } from './cancellation'
 import {
@@ -254,6 +254,8 @@ export class AgentBlockHandler implements BlockHandler {
     context: ExecutionContext
   ): Promise<AgentToolConfig> {
     const userProvidedParams = tool.params || {}
+    const configuredParamIds =
+      tool.configuredParamIds ?? getConfiguredToolParamIds(userProvidedParams)
     const toolId = tool.toolId
     getCustomToolEntityIdFromRuntimeId(toolId)
     const definition = await getToolAsync(
@@ -272,7 +274,12 @@ export class AgentBlockHandler implements BlockHandler {
         description: definition.description,
       }),
       params: userProvidedParams,
-      parameters: filterSchemaForLLM(definition.inputSchema, userProvidedParams),
+      configuredParamIds,
+      parameters: filterSchemaForLLM(
+        definition.inputSchema,
+        userProvidedParams,
+        configuredParamIds
+      ),
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -282,6 +289,9 @@ export class AgentBlockHandler implements BlockHandler {
     context: ExecutionContext
   ): Promise<AgentToolConfig> {
     const { serverId, toolName, ...userProvidedParams } = tool.params || {}
+    const configuredParamIds = (
+      tool.configuredParamIds ?? getConfiguredToolParamIds(userProvidedParams)
+    ).filter((key) => Object.hasOwn(userProvidedParams, key))
     if (!serverId || !toolName)
       throw new Error('MCP tool selection is missing serverId or toolName')
     if (!context.userId || !context.workspaceId)
@@ -309,9 +319,11 @@ export class AgentBlockHandler implements BlockHandler {
       description: mcpTool.description || `MCP tool ${toolName} from ${mcpTool.serverName}`,
       parameters: filterSchemaForLLM(
         { ...mcpTool.inputSchema, type: 'object' },
-        userProvidedParams
+        userProvidedParams,
+        configuredParamIds
       ),
       params: userProvidedParams,
+      configuredParamIds,
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -326,12 +338,14 @@ export class AgentBlockHandler implements BlockHandler {
     if (!toolId) throw new Error(`No tool configured for agent tool: ${tool.type}`)
     const toolConfig = getTool(toolId)
     if (!toolConfig) throw new Error(`Agent tool ${toolId} could not be resolved`)
+    const configuredParamIds = tool.configuredParamIds ?? getConfiguredToolParamIds(tool.params)
     return {
       id: toolConfig.id,
       name: toolConfig.name,
       description: toolConfig.description,
       params: tool.params || {},
-      parameters: createLLMToolSchema(toolConfig, tool.params || {}),
+      configuredParamIds,
+      parameters: createLLMToolSchema(toolConfig, tool.params || {}, configuredParamIds),
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -457,7 +471,7 @@ export function createAgentToolSet(
                   )
                 )
           const configured = Object.fromEntries(
-            Object.entries(tool.params ?? {}).filter(([, value]) => isConfiguredToolValue(value))
+            tool.configuredParamIds.map((key) => [key, tool.params?.[key]])
           )
           const params = { ...generated, ...configured }
           const result = await executeTool(
