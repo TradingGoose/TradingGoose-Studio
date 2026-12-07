@@ -302,6 +302,67 @@ describe('useBlock', () => {
 })
 
 describe('useWorkflowMutations', () => {
+  it.each(['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'])(
+    'blocks duplicate %s additions without writing or affecting later edits',
+    async (type) => {
+      const doc = new Y.Doc()
+      const peer = new Y.Doc()
+      vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+        useWorkflowSession: () => ({
+          doc,
+          readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
+          transactWorkflow: (fn: (d: Y.Doc) => void, origin = YJS_ORIGINS.USER) =>
+            doc.transact(() => fn(doc), origin),
+        }),
+      }))
+      const { useWorkflowEditorActions } = await import(
+        '@/hooks/workflow/use-workflow-editor-actions'
+      )
+      let actions!: ReturnType<typeof useWorkflowEditorActions>
+      function Harness() {
+        actions = useWorkflowEditorActions()
+        return null
+      }
+      renderToStaticMarkup(React.createElement(Harness))
+      actions.collaborativeAddBlock('loop', 'loop', 'Loop', { x: 0, y: 0 })
+      actions.collaborativeAddBlock('trigger', type, 'Original', { x: 0, y: 0 })
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+      const updates = vi.fn((update: Uint8Array) => {
+        Y.applyUpdate(peer, update)
+        validateWorkflowToolLists(getToolInputFields, peer)
+      })
+      doc.on('update', updates)
+      const before = readWorkflowSnapshot(doc)
+      actions.collaborativeDuplicateBlock('trigger')
+      actions.collaborativeAddBlock(
+        'duplicate',
+        type,
+        'Duplicate',
+        { x: 0, y: 0 },
+        undefined,
+        'loop',
+        'parent',
+        { id: 'auto', source: 'loop', target: 'duplicate' }
+      )
+      expect(updates).not.toHaveBeenCalled()
+      expect(readWorkflowSnapshot(doc)).toEqual(before)
+      expect(readWorkflowSubBlockFieldsMap(doc).has('duplicate')).toBe(false)
+
+      actions.collaborativeRemoveBlock('trigger')
+      actions.collaborativeAddBlock('replacement', type, 'Replacement', { x: 0, y: 0 })
+      actions.collaborativeAddBlock('webhook', 'generic_webhook', 'Webhook', { x: 0, y: 0 })
+      actions.collaborativeDuplicateBlock('webhook')
+      expect(readWorkflowSnapshot(peer).blocks.replacement.type).toBe(type)
+      expect(
+        Object.values(readWorkflowSnapshot(peer).blocks).filter(
+          (block) => block.type === 'generic_webhook'
+        )
+      ).toHaveLength(2)
+      doc.destroy()
+      peer.destroy()
+    }
+  )
+
   it('activates a block and its automatic connection in one editor update', async () => {
     const doc = new Y.Doc()
     const peer = new Y.Doc()

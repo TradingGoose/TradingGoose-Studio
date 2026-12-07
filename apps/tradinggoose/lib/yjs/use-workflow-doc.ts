@@ -18,6 +18,7 @@ import { shallow } from 'zustand/shallow'
 import { escapeRegExp } from '@/lib/utils'
 import { readBlockOutputs } from '@/lib/workflows/block-outputs'
 import { buildInitialSubBlockStates, stringifySubBlockValue } from '@/lib/workflows/subblock-values'
+import { TriggerUtils } from '@/lib/workflows/triggers'
 import { YJS_ORIGINS, type YjsOrigin } from '@/lib/yjs/transaction-origins'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
 import { rewriteWorkflowContentReferences } from '@/lib/yjs/workflow-reference-rewrite'
@@ -474,13 +475,17 @@ export function useWorkflowMutations() {
           }))
         )
       }
+      let canAdd = false
       // Initial fields stay outside undo; activation alone owns the block's lifetime.
       transactWorkflow((d) => {
+        if (TriggerUtils.wouldViolateSingleInstance(omit(readWorkflowBlocks(d), id), type)) return
+        canAdd = true
         const fields = readWorkflowSubBlockFieldsMap(d).get(id)
         if (fields && !fields.get(WORKFLOW_BLOCK_DELETED)) return
         writeBlock(d)
         readWorkflowSubBlockFieldsMap(d).get(id)!.set(WORKFLOW_BLOCK_DELETED, true)
       }, YJS_ORIGINS.SYSTEM)
+      if (!canAdd) return
       transactWorkflow((d) => {
         const fields = readWorkflowSubBlockFieldsMap(d).get(id)
         if (fields?.get(WORKFLOW_BLOCK_DELETED)) fields.delete(WORKFLOW_BLOCK_DELETED)
