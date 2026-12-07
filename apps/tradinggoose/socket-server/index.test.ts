@@ -678,6 +678,7 @@ describe('Socket Server Index Integration', () => {
       // A failed write must never leave connected clients ahead of the database:
       // the live session still holds the pre-command block.
       expect(response.statusCode).toBe(500)
+      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledOnce()
       const liveBlocks = extractPersistedStateFromDoc(peekDocument('workflow-connected')!).blocks
       expect(liveBlocks).toHaveProperty('keep')
       expect(liveBlocks).not.toHaveProperty('replaced')
