@@ -3,8 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
-import { validateWorkflowToolLists } from '@/lib/yjs/workflow-serializers'
+import { validateWorkflowToolLists, WORKFLOW_BLOCK_DELETED } from '@/lib/yjs/workflow-serializers'
 import { getToolInputFields, readWorkflowSnapshot } from '@/lib/yjs/workflow-session'
+
+vi.unmock('@/blocks/registry')
 
 const mockBootstrapYjsProvider = vi.fn()
 const mockWaitForYjsSync = vi.fn()
@@ -392,7 +394,7 @@ describe('workflow shared session lifecycle', () => {
     mutations.updateBlockPosition('agent', { x: 30, y: 40 })
     undoSharedWorkflowSession('workflow-1')
     mutations.updateBlockPosition('other', { x: 50, y: 60 })
-    peer.getMap('subBlockFields').delete('agent')
+    peer.getMap<Y.Map<any>>('subBlockFields').get('agent')!.set(WORKFLOW_BLOCK_DELETED, true)
     Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
     undoSharedWorkflowSession('workflow-1')
     expect(() => undoSharedWorkflowSession('workflow-1')).not.toThrow()
@@ -402,10 +404,41 @@ describe('workflow shared session lifecycle', () => {
       expect(blocks.agent).toBeUndefined()
       expect(blocks.other.position).toEqual({ x: 0, y: 0 })
     }
+    // The retained, hidden block still has its own native undo/redo entry.
+    redoSharedWorkflowSession('workflow-1')
     redoSharedWorkflowSession('workflow-1')
     expect(readWorkflowSnapshot(doc)).toEqual(readWorkflowSnapshot(peer))
     expect(readWorkflowSnapshot(doc).blocks.agent).toBeUndefined()
     expect(readWorkflowSnapshot(doc).blocks.other.position).toEqual({ x: 50, y: 60 })
+
+    mutations.addBlock('loop', 'loop', 'Loop', { x: 0, y: 0 }, undefined, undefined, undefined, {
+      initialSubBlockValues: { whileCondition: 'true' },
+      autoConnectEdge: { id: 'edge', source: 'other', target: 'loop' },
+    })
+    const fields = doc.getMap<Y.Map<any>>('subBlockFields').get('loop')!
+    const delayed = new Y.Doc()
+    Y.applyUpdate(delayed, Y.encodeStateAsUpdate(doc))
+    const beforeEdit = Y.encodeStateVector(delayed)
+    const { setWorkflowSubBlockValues } = await import('./workflow-session')
+    setWorkflowSubBlockValues(delayed, [
+      { blockId: 'loop', subBlockId: 'whileCondition', value: 'false' },
+    ])
+    undoSharedWorkflowSession('workflow-1')
+    expect(readWorkflowSnapshot(doc).blocks.loop).toBeUndefined()
+    expect(readWorkflowSnapshot(doc).edges).toEqual([])
+    redoSharedWorkflowSession('workflow-1')
+    expect(doc.getMap('subBlockFields').get('loop')).toBe(fields)
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(delayed, beforeEdit), 'remote')
+    for (const candidate of [doc, peer]) {
+      validateWorkflowToolLists(getToolInputFields, candidate)
+      expect(readWorkflowSnapshot(candidate).blocks.loop.subBlocks.whileCondition.value).toBe(
+        'false'
+      )
+      expect(readWorkflowSnapshot(candidate).edges).toEqual([
+        { id: 'edge', source: 'other', target: 'loop' },
+      ])
+    }
+    delayed.destroy()
     release()
     await vi.advanceTimersByTimeAsync(2_500)
     peer.destroy()

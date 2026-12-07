@@ -302,7 +302,7 @@ describe('useBlock', () => {
 })
 
 describe('useWorkflowMutations', () => {
-  it('sends a block and its automatic connection in one editor update', async () => {
+  it('activates a block and its automatic connection in one editor update', async () => {
     const doc = new Y.Doc()
     const peer = new Y.Doc()
     vi.doMock('@/lib/yjs/workflow-session-host', () => ({
@@ -323,7 +323,13 @@ describe('useWorkflowMutations', () => {
     renderToStaticMarkup(React.createElement(Harness))
     actions.collaborativeAddBlock('source', 'function', 'Source', { x: 0, y: 0 })
     Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
-    const updates = vi.fn((update: Uint8Array, _origin: unknown) => Y.applyUpdate(peer, update))
+    const updates = vi.fn((update: Uint8Array, origin: unknown) => {
+      Y.applyUpdate(peer, update)
+      if (origin === YJS_ORIGINS.SYSTEM) {
+        expect(readWorkflowSnapshot(peer).blocks.added).toBeUndefined()
+        expect(readWorkflowSnapshot(peer).edges).toEqual([])
+      }
+    })
     doc.on('update', updates)
     const edge = { id: 'auto', source: 'source', target: 'added' }
     actions.collaborativeAddBlock(
@@ -336,8 +342,11 @@ describe('useWorkflowMutations', () => {
       undefined,
       edge
     )
-    expect(updates).toHaveBeenCalledTimes(1)
-    expect(updates.mock.calls[0][1]).toBe(YJS_ORIGINS.USER)
+    expect(updates).toHaveBeenCalledTimes(2)
+    expect(updates.mock.calls.map(([, origin]) => origin)).toEqual([
+      YJS_ORIGINS.SYSTEM,
+      YJS_ORIGINS.USER,
+    ])
     expect(readWorkflowSnapshot(peer).blocks.added.name).toBe('Function 1')
     expect(readWorkflowSnapshot(peer).edges).toEqual([edge])
     doc.destroy()
@@ -1143,13 +1152,12 @@ describe('useWorkflowField', () => {
     expect(field.yText).toBe(sharedText)
 
     await act(async () => mutations.removeBlock('block-1'))
-    expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
+    expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     await act(async () => mutations.addBlock('block-1', 'function', 'Script', { x: 0, y: 0 }))
     expect(field.value).toBe('return 1')
     await act(async () =>
       fields.setWorkflowState(doc, fields.createWorkflowSnapshot(), YJS_ORIGINS.SYSTEM)
     )
-    expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
     expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     undo.destroy()
   })

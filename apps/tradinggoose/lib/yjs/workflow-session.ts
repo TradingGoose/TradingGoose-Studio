@@ -25,6 +25,7 @@ import {
   setToolRows,
   TOOL_LIST_ID,
   type ToolFields,
+  WORKFLOW_BLOCK_DELETED,
   WORKFLOW_BLOCK_STATE,
   WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
@@ -77,10 +78,9 @@ export function getVariablesMap(doc: Y.Doc): Y.Map<any> {
 
 export function readWorkflowBlocks(doc: Y.Doc): Record<string, BlockState> {
   return Object.fromEntries(
-    Array.from(readWorkflowSubBlockFieldsMap(doc), ([id, fields]) => [
-      id,
-      fields.get(WORKFLOW_BLOCK_STATE),
-    ])
+    Array.from(readWorkflowSubBlockFieldsMap(doc))
+      .filter(([, fields]) => !fields.get(WORKFLOW_BLOCK_DELETED))
+      .map(([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
   )
 }
 
@@ -95,8 +95,13 @@ export function setWorkflowBlock(doc: Y.Doc, blockId: string, block: BlockState)
     blockFields = new Y.Map<any>()
     fields.set(blockId, blockFields)
   }
+  blockFields.delete(WORKFLOW_BLOCK_DELETED)
   if (!isEqual(blockFields.get(WORKFLOW_BLOCK_STATE), block))
     blockFields.set(WORKFLOW_BLOCK_STATE, block)
+  for (const id of blockFields.keys()) {
+    if (id !== WORKFLOW_BLOCK_STATE && !Object.hasOwn(block.subBlocks ?? {}, id))
+      blockFields.delete(id)
+  }
   for (const { id } of getToolInputFields(block.type)) {
     if (!(blockFields.get(id) instanceof Y.Map)) {
       blockFields.set(id, new Y.Map([[TOOL_LIST_ID, crypto.randomUUID()]]))
@@ -282,8 +287,9 @@ export function readWorkflowSubBlockFieldValue(
   blockId: string,
   subBlockId: string
 ): any {
-  if (subBlockId === WORKFLOW_BLOCK_STATE) return undefined
-  return readFieldValue(readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId))
+  if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED) return undefined
+  const fields = readWorkflowSubBlockFieldsMap(doc).get(blockId)
+  return fields?.get(WORKFLOW_BLOCK_DELETED) ? undefined : readFieldValue(fields?.get(subBlockId))
 }
 
 export function readWorkflowTextField(
@@ -291,7 +297,8 @@ export function readWorkflowTextField(
   blockId: string,
   subBlockId: string
 ): Y.Text | null {
-  const value = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId)
+  const fields = readWorkflowSubBlockFieldsMap(doc).get(blockId)
+  const value = fields?.get(WORKFLOW_BLOCK_DELETED) ? undefined : fields?.get(subBlockId)
   return value instanceof Y.Text ? value : null
 }
 
@@ -307,9 +314,10 @@ export function setWorkflowSubBlockValues(
 ): void {
   const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
   for (const { blockId, subBlockId, value, collaborative, toolDefaults } of updates) {
-    if (subBlockId === WORKFLOW_BLOCK_STATE) throw new Error('Reserved workflow field ID')
+    if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED)
+      throw new Error('Reserved workflow field ID')
     const fields = fieldsByBlock.get(blockId)
-    if (!fields) continue
+    if (!fields || fields.get(WORKFLOW_BLOCK_DELETED)) continue
     const block = fields.get(WORKFLOW_BLOCK_STATE) as BlockState
     const existing = fields.get(subBlockId)
     let next = value
@@ -349,12 +357,12 @@ export function materializeWorkflowBlockFields(
   fields: Y.Map<any> | undefined,
   format: WorkflowFormat = 'runtime'
 ): BlockState | null {
-  if (!fields) return null
+  if (!fields || fields.get(WORKFLOW_BLOCK_DELETED)) return null
   const block = fields.get(WORKFLOW_BLOCK_STATE) as BlockState
   let nextBlock = block
   let valuesChanged = false
   for (const [subBlockId, field] of fields) {
-    if (subBlockId === WORKFLOW_BLOCK_STATE) continue
+    if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED) continue
     const defaults: StoredToolDefaults | undefined =
       format === 'storage' && field instanceof Y.Map ? Object.create(null) : undefined
     const value = readFieldValue(field, defaults)
@@ -387,7 +395,8 @@ export function materializeWorkflowFields(
   const blocks = new Map<string, BlockState>()
   function addBlock(id: string) {
     if (!remaining.delete(id)) return
-    const block = materializeWorkflowBlockFields(subBlockFields.get(id), format)!
+    const block = materializeWorkflowBlockFields(subBlockFields.get(id), format)
+    if (!block) return
     if (block.data?.parentId) addBlock(block.data.parentId)
     blocks.set(id, block)
   }
@@ -476,8 +485,10 @@ export function setWorkflowState(
     const wMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
     if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
-    for (const blockId of subBlockFields.keys()) {
-      if (!Object.hasOwn(state.blocks, blockId)) subBlockFields.delete(blockId)
+    for (const [blockId, fields] of subBlockFields) {
+      // Keep field identities so delayed peer edits survive deletion undo or rejection.
+      if (!Object.hasOwn(state.blocks, blockId) && !fields.get(WORKFLOW_BLOCK_DELETED))
+        fields.set(WORKFLOW_BLOCK_DELETED, true)
     }
     for (const [blockId, block] of Object.entries(state.blocks)) {
       let subBlocks = block.subBlocks
@@ -497,10 +508,7 @@ export function setWorkflowState(
         }
       })
       const structure = subBlocks === block.subBlocks ? block : { ...block, subBlocks }
-      const fields = setWorkflowBlock(doc, blockId, structure)
-      for (const id of fields.keys()) {
-        if (id !== WORKFLOW_BLOCK_STATE && !Object.hasOwn(subBlocks, id)) fields.delete(id)
-      }
+      setWorkflowBlock(doc, blockId, structure)
       setWorkflowSubBlockValues(doc, updates)
     }
     wMap.set(YJS_KEYS.EDGES, state.edges)

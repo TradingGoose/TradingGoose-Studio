@@ -17,7 +17,7 @@ import {
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
 import { rewriteWorkflowContentReferences } from './workflow-reference-rewrite'
-import { validateWorkflowToolLists } from './workflow-serializers'
+import { validateWorkflowToolLists, WORKFLOW_BLOCK_DELETED } from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
@@ -851,12 +851,23 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it.each(['preserved', 'rebuilt'])(
-    'restores a checkpointed block deletion with a pending undo (%s room)',
-    async (room) => {
+  it.each([
+    { room: 'preserved', removal: 'block' },
+    { room: 'rebuilt', removal: 'block' },
+    { room: 'preserved', removal: 'tool and block' },
+    { room: 'rebuilt', removal: 'tool and block' },
+    { room: 'preserved', removal: 'undo addition' },
+    { room: 'rebuilt', removal: 'undo addition' },
+  ])(
+    'restores a checkpointed deletion with a pending inverse ($room room, remove $removal)',
+    async ({ room, removal }) => {
       const server = createSerperWorkflow()
       edit(server, { query: 'saved search' })
       const { blocks, edges } = addConnectedBlock(server)
+      if (removal === 'undo addition') {
+        readWorkflowSubBlockFieldsMap(server).delete('agent')
+        readWorkflowMap(server).set('edges', [])
+      }
       const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
       const provider = providerInstances.at(-1)!
       const undo = new Y.UndoManager(
@@ -864,9 +875,17 @@ describe('bootstrapYjsProvider', () => {
         { trackedOrigins: createYjsUndoTrackedOrigins() }
       )
       const withoutAgent = createWorkflowSnapshot({ blocks: { other: blocks.other } })
-      setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      if (removal === 'undo addition') {
+        setWorkflowState(client.doc, createWorkflowSnapshot({ blocks, edges }), YJS_ORIGINS.USER)
+        undo.undo()
+      } else {
+        if (removal === 'tool and block') write(client.doc, [])
+        setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      }
+      expect(readWorkflowSnapshot(client.doc).blocks.agent).toBeUndefined()
       Y.applyUpdate(server, Y.encodeStateAsUpdate(client.doc, Y.encodeStateVector(server)))
-      undo.undo()
+      if (removal === 'undo addition') undo.redo()
+      else undo.undo()
       provider.receive(encodeYjsDurableCheckpoint('lineage-1', Y.snapshot(server)))
 
       const target = new Y.Doc()
@@ -875,9 +894,14 @@ describe('bootstrapYjsProvider', () => {
         const saved = extractPersistedStateFromDoc(server, 'storage')
         setWorkflowState(target, saved, undefined, 'storage')
       }
+      const retainedId = readWorkflowSubBlockFieldsMap(target).get('agent')?._item?.id
       const recovered = await recoverInRoom(client, target)
       expect(readWorkflowSnapshot(recovered.doc)).toMatchObject({ blocks, edges })
       expect(tools(recovered.doc)).toEqual(blocks.agent.subBlocks.tools.value)
+      if (retainedId)
+        expect(readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?._item?.id).toEqual(
+          retainedId
+        )
       recovered.dispose()
       undo.destroy()
       client.dispose()
@@ -920,7 +944,9 @@ describe('bootstrapYjsProvider', () => {
       const recovered = await recoverInRoom(client, original)
       if (block === 'removed') {
         expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual({})
-        expect(readWorkflowSubBlockFieldsMap(recovered.doc).has('agent')).toBe(false)
+        expect(
+          readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?.get(WORKFLOW_BLOCK_DELETED)
+        ).toBe(true)
       } else expect(tools(recovered.doc)).toEqual([])
       recovered.dispose()
       original.destroy()

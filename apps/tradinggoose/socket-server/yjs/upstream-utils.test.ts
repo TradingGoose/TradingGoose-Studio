@@ -34,6 +34,7 @@ import {
   TOOL_LIST_ID,
   type ToolFields,
   validateWorkflowToolLists,
+  WORKFLOW_BLOCK_DELETED,
   WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from '@/lib/yjs/workflow-serializers'
@@ -735,6 +736,10 @@ describe('document mutation queue', () => {
       const clients = [new Y.Doc(), new Y.Doc()]
       const sockets = [new TestSocket(), new TestSocket()]
       const [first, second] = reverse ? [1, 0] : [0, 1]
+      const containerField =
+        scenario === 'parallel-add'
+          ? { id: 'distribution', before: '[1]', after: '[2]' }
+          : { id: 'whileCondition', before: 'true', after: 'false' }
       const block = (id: string, type: string, name: string): BlockState => ({
         id,
         type,
@@ -767,6 +772,9 @@ describe('document mutation queue', () => {
               { blockId: 'consumer', subBlockId: 'userPrompt', value: '<beta.result>' },
             ]
           : []),
+        ...(['loop-add', 'parallel-add'].includes(scenario)
+          ? [{ blockId: 'container', subBlockId: containerField.id, value: containerField.before }]
+          : []),
       ])
       const seed = Y.encodeStateAsUpdate(clients[0])
       Y.applyUpdate(clients[1], seed)
@@ -787,6 +795,7 @@ describe('document mutation queue', () => {
         return manager
       })
       const pendingUndo = undoManagers[second]
+      let delayedFieldEdit: Uint8Array | undefined
       for (const [index, socket] of sockets.entries()) {
         socket.send.mockImplementation((message, _options, callback) => {
           const decoder = decoding.createDecoder(message)
@@ -800,11 +809,28 @@ describe('document mutation queue', () => {
             )
           else if (type === YJS_MESSAGE_LIFECYCLE) {
             const event = decodeYjsLifecycleMessage(decoder)
-            if (event.type === 'update-rejected')
+            if (event.type === 'update-rejected') {
+              const container = clients[index].getMap(WORKFLOW_SUB_BLOCK_FIELDS).get('container')
+              // The peer edits the original container before receiving its deletion's rollback.
+              if (['loop-add', 'parallel-add'].includes(scenario) && reverse && index === first) {
+                const beforeFieldEdit = Y.encodeStateVector(clients[index])
+                setWorkflowSubBlockValues(clients[index], [
+                  {
+                    blockId: 'container',
+                    subBlockId: containerField.id,
+                    value: containerField.after,
+                  },
+                ])
+                delayedFieldEdit = Y.encodeStateAsUpdate(clients[index], beforeFieldEdit)
+              }
               clients[index].transact((transaction) => {
                 transaction.meta.set('update-rejected', true)
                 Y.applyUpdate(clients[index], event.correction, 'server')
               }, 'server')
+              expect(clients[index].getMap(WORKFLOW_SUB_BLOCK_FIELDS).get('container')).toBe(
+                container
+              )
+            }
           }
           callback?.()
         })
@@ -879,7 +905,10 @@ describe('document mutation queue', () => {
                 .getMap('workflow')
                 .set('edges', [{ id: `edge-${id}`, source: 'notes', target: id }])
             } else if (index === 0) {
-              client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('container')
+              client
+                .getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
+                .get('container')!
+                .set(WORKFLOW_BLOCK_DELETED, true)
             } else if (scenario.startsWith('edge-')) {
               if (scenario === 'edge-add')
                 setWorkflowBlock(client, 'child', block('child', 'function', 'Child'))
@@ -904,7 +933,10 @@ describe('document mutation queue', () => {
             ])
           if (scenario === 'rename' && index === second) {
             setWorkflowBlock(client, 'notes', { ...current.notes, position: { x: 10, y: 20 } })
-            client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('notes')
+            client
+              .getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
+              .get('notes')!
+              .set(WORKFLOW_BLOCK_DELETED, true)
           }
           return Y.encodeStateAsUpdate(client, before)
         })
@@ -941,6 +973,10 @@ describe('document mutation queue', () => {
         expect(Y.snapshotContainsUpdate(rejection.before, updates[first])).toBe(true)
         expect(Y.snapshotContainsUpdate(rejection.before, updates[second])).toBe(false)
         expect(Y.snapshotContainsUpdate(rejection.rejected, updates[second])).toBe(true)
+        if (delayedFieldEdit) {
+          await transmit(first, delayedFieldEdit)
+          accepted.blocks.container.subBlocks[containerField.id].value = containerField.after
+        }
         for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
         for (const client of [doc, ...clients]) {
           validateWorkflowToolLists(getToolInputFields, client)

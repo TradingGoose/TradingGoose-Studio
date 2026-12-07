@@ -4,6 +4,7 @@ import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 
 export const WORKFLOW_SUB_BLOCK_FIELDS = 'subBlockFields'
 export const WORKFLOW_BLOCK_STATE = '$block'
+export const WORKFLOW_BLOCK_DELETED = '$deleted'
 export const TOOL_LIST_ID = '[]'
 
 export class WorkflowGraphConflictError extends Error {}
@@ -76,7 +77,11 @@ export function validateWorkflowToolLists(
         const fields = parent === fieldsByBlock ? type : parent
         if (fields instanceof Y.Map && fields.parent === fieldsByBlock && fields._item?.parentSub) {
           const id = fields._item.parentSub
-          if (type === fields && keys.has(WORKFLOW_BLOCK_STATE)) topologyChanged = true
+          if (
+            type === fields &&
+            (keys.has(WORKFLOW_BLOCK_STATE) || keys.has(WORKFLOW_BLOCK_DELETED))
+          )
+            topologyChanged = true
           const structureOnly = type === fields && keys.size === 1 && keys.has(WORKFLOW_BLOCK_STATE)
           if (!changed.get(id)) changed.set(id, !structureOnly)
         }
@@ -89,6 +94,10 @@ export function validateWorkflowToolLists(
     const block = fields.get(WORKFLOW_BLOCK_STATE)
     if (!block || typeof block.type !== 'string' || !block.type)
       throw new Error('Missing workflow block structure')
+    if (fields.has(WORKFLOW_BLOCK_DELETED)) {
+      if (fields.get(WORKFLOW_BLOCK_DELETED) !== true) throw new Error('Invalid block deletion')
+      continue
+    }
     for (const field of toolFields(block.type)) {
       if (!(fields.get(field.id) instanceof Y.Map)) throw new Error('Missing workflow tool list')
     }
@@ -98,7 +107,9 @@ export function validateWorkflowToolLists(
   }
   if (topologyChanged) {
     const blocks = Object.fromEntries(
-      Array.from(fieldsByBlock, ([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
+      Array.from(fieldsByBlock)
+        .filter(([, fields]) => !fields.get(WORKFLOW_BLOCK_DELETED))
+        .map(([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
     )
     const issue = getWorkflowGraphIssue(blocks, doc.getMap<any>('workflow').get('edges') ?? [])
     if (issue) throw new WorkflowGraphConflictError(issue)

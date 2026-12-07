@@ -18,7 +18,7 @@ export function useWorkflowEditorActions() {
   const workflowRoute = useOptionalWorkflowRoute()
   const routeWorkflowId = workflowRoute?.workflowId ?? null
 
-  const { doc, readWorkflowSnapshot, transactWorkflow } = useWorkflowSession()
+  const { doc, readWorkflowSnapshot } = useWorkflowSession()
   const mutations = useWorkflowMutations()
 
   const getBlocksSnapshot = useCallback(() => {
@@ -50,15 +50,13 @@ export function useWorkflowEditorActions() {
         return
       }
 
-      transactWorkflow(() => {
-        mutations.addBlock(id, type, name, position, data, parentId, extent, {
-          locked: false,
-          triggerMode: triggerMode || false,
-        })
-        if (autoConnectEdge) mutations.addEdge(autoConnectEdge)
+      mutations.addBlock(id, type, name, position, data, parentId, extent, {
+        locked: false,
+        triggerMode: triggerMode || false,
+        autoConnectEdge,
       })
     },
-    [mutations, transactWorkflow]
+    [mutations]
   )
 
   const collaborativeRemoveBlock = useCallback(

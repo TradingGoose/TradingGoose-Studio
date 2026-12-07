@@ -11,7 +11,7 @@ import {
   type YjsProviderBootstrapResult,
 } from '@/lib/yjs/provider'
 import { createYjsUndoTrackedOrigins } from '@/lib/yjs/transaction-origins'
-import { WORKFLOW_SUB_BLOCK_FIELDS } from '@/lib/yjs/workflow-serializers'
+import { WORKFLOW_BLOCK_DELETED, WORKFLOW_SUB_BLOCK_FIELDS } from '@/lib/yjs/workflow-serializers'
 import {
   getVariablesMap,
   readWorkflowMap,
@@ -227,8 +227,14 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
         captureTransaction: (transaction) => {
           // Server compensation recreates text; older undo entries can restore it a second time.
           if (transaction.meta.has('update-rejected')) undoManager.clear()
-          // Separate block removal from nested edits (yjs/yjs#642).
-          if (transaction.changed.has(result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)!))
+          // Keep deleting a block separate from preceding edits in undo history.
+          if (
+            [...transaction.changed].some(
+              ([type, keys]) =>
+                type === result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS) ||
+                keys.has(WORKFLOW_BLOCK_DELETED)
+            )
+          )
             undoManager.stopCapturing()
           return true
         },

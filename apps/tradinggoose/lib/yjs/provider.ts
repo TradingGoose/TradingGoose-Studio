@@ -24,6 +24,7 @@ import {
   setToolRows,
   type ToolFields,
   validateWorkflowToolLists,
+  WORKFLOW_BLOCK_DELETED,
   WORKFLOW_SUB_BLOCK_FIELDS,
   WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
@@ -283,18 +284,27 @@ function mergeYMapEntries(
   remote: Y.Map<unknown>,
   pending: ToolEdits
 ): void {
+  const root = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+  const blockEntries = root instanceof Y.Map && remote === root
+  const read = (entries: MapEntries, key: string): unknown => {
+    const value = entries.has(key) ? entries.get(key) : MISSING_Y_MAP_VALUE
+    return blockEntries && value instanceof Y.Map && value.get(WORKFLOW_BLOCK_DELETED) === true
+      ? MISSING_Y_MAP_VALUE
+      : value
+  }
   for (const key of new Set([...base.keys(), ...local.keys()])) {
-    const remoteValue = remote.has(key) ? remote.get(key) : MISSING_Y_MAP_VALUE
-    const merged = mergeYMapValue(
-      base.has(key) ? base.get(key) : MISSING_Y_MAP_VALUE,
-      local.has(key) ? local.get(key) : MISSING_Y_MAP_VALUE,
-      remoteValue,
-      pending,
-      true
-    )
+    const remoteValue = read(remote, key)
+    const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)
+    if (yValuesEqual(remoteValue, merged)) continue
+    const stored = remote.get(key)
     if (merged === MISSING_Y_MAP_VALUE) {
-      remote.delete(key)
-    } else if (!yValuesEqual(remoteValue, merged)) {
+      if (blockEntries && stored instanceof Y.Map) stored.set(WORKFLOW_BLOCK_DELETED, true)
+      else remote.delete(key)
+    } else if (blockEntries && stored instanceof Y.Map && merged instanceof Y.Map) {
+      const baseline = base.get(key)
+      mergeYMapEntries(baseline instanceof Y.Map ? baseline : new Map(), merged, stored, pending)
+      stored.delete(WORKFLOW_BLOCK_DELETED)
+    } else {
       remote.set(
         key,
         merged instanceof Y.Map || merged instanceof Y.Text
@@ -499,13 +509,19 @@ export async function bootstrapYjsProvider(
     localEdits.replay.push(entry)
     if (descriptor.entityKind !== 'workflow') return
     const fields = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
-    const keys = fields && transaction.changed.get(fields)
-    if (!keys || !(fields instanceof Y.Map)) return
-    for (const id of keys) {
-      if (id === null) continue
+    if (!fields) return
+    const changed = new Set(transaction.changed.get(fields))
+    if (!(fields instanceof Y.Map)) return
+    for (const [type, keys] of transaction.changed) {
+      if (!(type instanceof Y.Map) || type.parent !== fields || !keys.has(WORKFLOW_BLOCK_DELETED))
+        continue
+      if (type._item?.parentSub) changed.add(type._item.parentSub)
+    }
+    for (const id of changed) {
+      if (!id) continue
       const removal = removedBlockFrames.get(id)
       removedBlockFrames.delete(id)
-      if (!fields.has(id)) {
+      if (!fields.has(id) || fields.get(id)?.get(WORKFLOW_BLOCK_DELETED) === true) {
         if (entry.pending) removedBlockFrames.set(id, index)
       } else if (origin instanceof Y.UndoManager && removal !== undefined) {
         const previous = localEdits.replay[removal]

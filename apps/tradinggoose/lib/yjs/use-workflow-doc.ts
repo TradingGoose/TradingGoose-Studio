@@ -21,7 +21,7 @@ import { buildInitialSubBlockStates, stringifySubBlockValue } from '@/lib/workfl
 import { YJS_ORIGINS, type YjsOrigin } from '@/lib/yjs/transaction-origins'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
 import { rewriteWorkflowContentReferences } from '@/lib/yjs/workflow-reference-rewrite'
-import { WORKFLOW_BLOCK_STATE } from '@/lib/yjs/workflow-serializers'
+import { WORKFLOW_BLOCK_DELETED, WORKFLOW_BLOCK_STATE } from '@/lib/yjs/workflow-serializers'
 import {
   getVariablesMap,
   getVariablesSnapshot,
@@ -188,6 +188,7 @@ export function useBlockProtection(blockId: string): boolean {
         for (const event of events) {
           if (event.path.length === 0) return cb()
           if (event.path.length !== 1) continue
+          if (event.changes.keys.has(WORKFLOW_BLOCK_DELETED)) return cb()
           const change = event.changes.keys.get(WORKFLOW_BLOCK_STATE)
           if (!change) continue
           const block = event.target.get(WORKFLOW_BLOCK_STATE)
@@ -206,7 +207,10 @@ export function useBlockProtection(blockId: string): boolean {
   const extract = useCallback(() => {
     if (!doc || !blockId) return false
     const blocks = readWorkflowSubBlockFieldsMap(doc)
-    return isBlockProtected(blockId, (id) => blocks.get(id)?.get(WORKFLOW_BLOCK_STATE))
+    return isBlockProtected(blockId, (id) => {
+      const fields = blocks.get(id)
+      return fields?.get(WORKFLOW_BLOCK_DELETED) ? undefined : fields?.get(WORKFLOW_BLOCK_STATE)
+    })
   }, [blockId, doc])
 
   return useYjsSubscription(subscribe, extract, false)
@@ -242,7 +246,8 @@ function useWorkflowFieldState(blockId: string, subBlockId: string, enabled = tr
             (event.path[0] === blockId &&
               (event.path[1] === subBlockId ||
                 (event.path.length === 1 &&
-                  (event as Y.YMapEvent<any>).keysChanged.has(subBlockId))))
+                  ((event as Y.YMapEvent<any>).keysChanged.has(subBlockId) ||
+                    (event as Y.YMapEvent<any>).keysChanged.has(WORKFLOW_BLOCK_DELETED)))))
           ) {
             cb()
             return
@@ -369,105 +374,10 @@ export function useWorkflowMutations() {
       transactWorkflow((d) => {
         const fields = readWorkflowSubBlockFieldsMap(d).get(id)
         const block = fields?.get(WORKFLOW_BLOCK_STATE)
-        if (!fields || !block) return
+        if (!fields || !block || fields.get(WORKFLOW_BLOCK_DELETED)) return
         const updated = updater(block)
         if (updated !== block) fields.set(WORKFLOW_BLOCK_STATE, updated)
       }, options?.origin ?? YJS_ORIGINS.USER)
-    },
-    [transactWorkflow]
-  )
-
-  const addBlock = useCallback(
-    (
-      id: string,
-      type: string,
-      name: string,
-      position: Position,
-      data?: Record<string, any>,
-      parentId?: string,
-      extent?: 'parent',
-      blockProperties?: {
-        enabled?: boolean
-        locked?: boolean
-        horizontalHandles?: boolean
-        isWide?: boolean
-        advancedMode?: boolean
-        triggerMode?: boolean
-        height?: number
-        /** Pre-populate subblock values during creation (single transaction). */
-        initialSubBlockValues?: Record<string, any>
-      }
-    ) => {
-      transactWorkflow((d) => {
-        const blockConfig = getBlock(type)
-        let subBlocks: Record<string, SubBlockState> = {}
-        const outputs: Record<string, any> = {}
-
-        if (blockConfig) {
-          const initValues = blockProperties?.initialSubBlockValues
-          subBlocks = buildInitialSubBlockStates(blockConfig.subBlocks, initValues) as Record<
-            string,
-            SubBlockState
-          >
-
-          Object.assign(
-            outputs,
-            resolveOutputType(readBlockOutputs(type, subBlocks, blockProperties?.triggerMode))
-          )
-        }
-
-        const block: BlockState = {
-          id,
-          type,
-          name,
-          position,
-          subBlocks,
-          outputs,
-          enabled: blockProperties?.enabled ?? true,
-          locked: blockProperties?.locked ?? false,
-          horizontalHandles: blockProperties?.horizontalHandles ?? true,
-          isWide: blockProperties?.isWide ?? false,
-          advancedMode: blockProperties?.advancedMode ?? false,
-          triggerMode: blockProperties?.triggerMode ?? false,
-          height: blockProperties?.height ?? 0,
-          data: {
-            ...data,
-            ...(parentId ? { parentId, extent: extent ?? 'parent' } : {}),
-          },
-        }
-
-        setWorkflowBlock(d, id, block)
-        setWorkflowSubBlockValues(
-          d,
-          Object.entries(subBlocks).map(([subBlockId, field]) => ({
-            blockId: id,
-            subBlockId,
-            value: field.value,
-          }))
-        )
-      }, YJS_ORIGINS.USER)
-    },
-    [transactWorkflow]
-  )
-
-  const removeBlock = useCallback(
-    (id: string) => {
-      transactWorkflow((d) => {
-        const wMap = readWorkflowMap(d)
-        const subBlockFields = readWorkflowSubBlockFieldsMap(d)
-        const edges: Edge[] = wMap.get(YJS_KEYS.EDGES) ?? []
-        const descendants = findAllDescendantNodes(id, readWorkflowBlocks(d))
-        const allIdsToRemove = new Set([id, ...descendants])
-
-        for (const blockId of allIdsToRemove) subBlockFields.delete(blockId)
-
-        // Remove connected edges
-        const filteredEdges = edges.filter(
-          (e) => !allIdsToRemove.has(e.source) && !allIdsToRemove.has(e.target)
-        )
-
-        if (filteredEdges.length !== edges.length) wMap.set(YJS_KEYS.EDGES, filteredEdges)
-      }, YJS_ORIGINS.USER)
     },
     [transactWorkflow]
   )
@@ -489,6 +399,116 @@ export function useWorkflowMutations() {
         if (exists) return
 
         wMap.set(YJS_KEYS.EDGES, [...edges, edge])
+      }, YJS_ORIGINS.USER)
+    },
+    [transactWorkflow]
+  )
+
+  const addBlock = useCallback(
+    (
+      id: string,
+      type: string,
+      name: string,
+      position: Position,
+      data?: Record<string, any>,
+      parentId?: string,
+      extent?: 'parent',
+      blockProperties?: {
+        enabled?: boolean
+        locked?: boolean
+        horizontalHandles?: boolean
+        isWide?: boolean
+        advancedMode?: boolean
+        triggerMode?: boolean
+        height?: number
+        /** Pre-populate subblock values before activation. */
+        initialSubBlockValues?: Record<string, any>
+        autoConnectEdge?: Edge
+      }
+    ) => {
+      const blockConfig = getBlock(type)
+      let subBlocks: Record<string, SubBlockState> = {}
+      const outputs: Record<string, any> = {}
+
+      if (blockConfig) {
+        const initValues = blockProperties?.initialSubBlockValues
+        subBlocks = buildInitialSubBlockStates(blockConfig.subBlocks, initValues) as Record<
+          string,
+          SubBlockState
+        >
+
+        Object.assign(
+          outputs,
+          resolveOutputType(readBlockOutputs(type, subBlocks, blockProperties?.triggerMode))
+        )
+      }
+
+      const block: BlockState = {
+        id,
+        type,
+        name,
+        position,
+        subBlocks,
+        outputs,
+        enabled: blockProperties?.enabled ?? true,
+        locked: blockProperties?.locked ?? false,
+        horizontalHandles: blockProperties?.horizontalHandles ?? true,
+        isWide: blockProperties?.isWide ?? false,
+        advancedMode: blockProperties?.advancedMode ?? false,
+        triggerMode: blockProperties?.triggerMode ?? false,
+        height: blockProperties?.height ?? 0,
+        data: {
+          ...data,
+          ...(parentId ? { parentId, extent: extent ?? 'parent' } : {}),
+        },
+      }
+
+      const writeBlock = (d: Y.Doc) => {
+        setWorkflowBlock(d, id, block)
+        setWorkflowSubBlockValues(
+          d,
+          Object.entries(subBlocks).map(([subBlockId, field]) => ({
+            blockId: id,
+            subBlockId,
+            value: field.value,
+          }))
+        )
+      }
+      // Initial fields stay outside undo; activation alone owns the block's lifetime.
+      transactWorkflow((d) => {
+        if (readWorkflowSubBlockFieldsMap(d).has(id)) return
+        writeBlock(d)
+        readWorkflowSubBlockFieldsMap(d).get(id)!.set(WORKFLOW_BLOCK_DELETED, true)
+      }, YJS_ORIGINS.SYSTEM)
+      transactWorkflow((d) => {
+        writeBlock(d)
+        if (blockProperties?.autoConnectEdge) addEdge(blockProperties.autoConnectEdge)
+      }, YJS_ORIGINS.USER)
+    },
+    [transactWorkflow, addEdge]
+  )
+
+  const removeBlock = useCallback(
+    (id: string) => {
+      transactWorkflow((d) => {
+        const wMap = readWorkflowMap(d)
+        const subBlockFields = readWorkflowSubBlockFieldsMap(d)
+        const edges: Edge[] = wMap.get(YJS_KEYS.EDGES) ?? []
+        const descendants = findAllDescendantNodes(id, readWorkflowBlocks(d))
+        const allIdsToRemove = new Set([id, ...descendants])
+
+        for (const blockId of allIdsToRemove) {
+          const fields = subBlockFields.get(blockId)
+          if (fields && !fields.get(WORKFLOW_BLOCK_DELETED))
+            fields.set(WORKFLOW_BLOCK_DELETED, true)
+        }
+
+        // Remove connected edges
+        const filteredEdges = edges.filter(
+          (e) => !allIdsToRemove.has(e.source) && !allIdsToRemove.has(e.target)
+        )
+
+        if (filteredEdges.length !== edges.length) wMap.set(YJS_KEYS.EDGES, filteredEdges)
       }, YJS_ORIGINS.USER)
     },
     [transactWorkflow]
@@ -530,10 +550,11 @@ export function useWorkflowMutations() {
         const blocks = readWorkflowSubBlockFieldsMap(d)
         const fields = blocks.get(id)
         const block = fields?.get(WORKFLOW_BLOCK_STATE)
-        if (!fields || !block) return
+        if (!fields || !block || fields.get(WORKFLOW_BLOCK_DELETED)) return
 
         const normalizedRequestedName = normalizeBlockName(trimmedName)
         for (const [blockId, otherFields] of blocks) {
+          if (otherFields.get(WORKFLOW_BLOCK_DELETED)) continue
           const name = otherFields.get(WORKFLOW_BLOCK_STATE)?.name
           if (
             blockId !== id &&

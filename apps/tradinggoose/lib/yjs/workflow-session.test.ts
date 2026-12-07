@@ -14,6 +14,7 @@ import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/w
 import {
   TOOL_LIST_ID,
   validateWorkflowToolLists,
+  WORKFLOW_BLOCK_DELETED,
   WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
 } from './workflow-serializers'
@@ -75,6 +76,15 @@ describe('workflow session fields', () => {
         validateWorkflowToolLists(getToolInputFields, doc, transaction)
       })
     ).toThrow('Missing workflow tool list')
+    fields.set(WORKFLOW_BLOCK_DELETED, true)
+    fields.set('tools', new Y.Map())
+    validateWorkflowToolLists(getToolInputFields, doc)
+    expect(() =>
+      doc.transact((transaction) => {
+        fields.delete(WORKFLOW_BLOCK_DELETED)
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
+      })
+    ).toThrow('Workflow tool list is missing its shared identity')
     doc.destroy()
   })
 
@@ -101,7 +111,7 @@ describe('workflow session fields', () => {
       toolEdit.tools.set(JSON.stringify(['builtin:serper', 1]), true)
       fieldEdit.fields.set('enabled', true)
       const replacement = addBlock('replaced')
-      blocks.delete('removed')
+      removed.fields.set(WORKFLOW_BLOCK_DELETED, true)
       validateWorkflowToolLists(getToolInputFields, doc, transaction)
       expect(replacement.read).toHaveBeenCalledWith(TOOL_LIST_ID)
     })
