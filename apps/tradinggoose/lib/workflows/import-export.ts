@@ -53,17 +53,13 @@ export function remapVariableIds(
   sourceVariables: Record<string, Variable>,
   newWorkflowId: string
 ): Record<string, Variable> {
-  const remapped: Record<string, Variable> = {}
-
   // Variable IDs are scoped to a workflow; assignments reference them directly.
-  for (const [id, variable] of Object.entries(sourceVariables)) {
-    remapped[id] = {
-      ...variable,
-      workflowId: newWorkflowId,
-    }
-  }
-
-  return remapped
+  return Object.fromEntries(
+    Object.entries(sourceVariables).map(([id, variable]) => [
+      id,
+      { ...variable, workflowId: newWorkflowId },
+    ])
+  )
 }
 
 const WorkflowTransferSchema = z.object({

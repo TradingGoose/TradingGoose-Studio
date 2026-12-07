@@ -68,13 +68,13 @@ const createWorkflowStateWithSkills = (): WorkflowState => ({
 })
 
 describe('workflow import/export helpers', () => {
-  it('exports a unified workflow file with one workflow entry and complete state', () => {
+  it.each(['threshold', '__proto__'])('round-trips complete state with variable ID %s', (id) => {
     const state = {
       ...createWorkflowState(),
       direction: 'LR' as const,
       variables: {
-        threshold: {
-          id: 'threshold',
+        [id]: {
+          id,
           workflowId: 'source',
           name: 'threshold',
           type: 'number' as const,
@@ -130,8 +130,11 @@ describe('workflow import/export helpers', () => {
     })
     expect(payload.workflows[0].state).toEqual(original)
     expect(parseImportedWorkflowFile(payload).data?.state).toEqual(original)
-    expect(remapVariableIds(original.variables, 'imported')).toEqual({
-      threshold: { ...original.variables.threshold, workflowId: 'imported' },
+    const remapped = remapVariableIds(original.variables, 'imported')
+    expect(Object.hasOwn(remapped, id)).toBe(true)
+    expect(Object.getPrototypeOf(remapped)).toBe(Object.prototype)
+    expect(JSON.parse(JSON.stringify(remapped))).toEqual({
+      [id]: { ...original.variables[id], workflowId: 'imported' },
     })
     expect(state).toEqual(original)
   })
