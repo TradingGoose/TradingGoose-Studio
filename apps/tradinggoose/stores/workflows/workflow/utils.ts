@@ -20,7 +20,8 @@ export function getWorkflowGraphIssue(
     types.add(block.type)
     const path = new Set<string>()
     let parent: string | undefined = id
-    while (parent && blocks[parent] && !checked.has(parent)) {
+    while (parent && !checked.has(parent)) {
+      if (!Object.hasOwn(blocks, parent)) return `Missing parent block ${parent}`
       if (path.has(parent)) return `Circular block parenting at ${parent}`
       path.add(parent)
       parent = blocks[parent].data?.parentId

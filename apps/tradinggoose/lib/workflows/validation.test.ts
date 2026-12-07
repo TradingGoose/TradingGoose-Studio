@@ -188,7 +188,7 @@ describe('canonical sub-block validation', () => {
     })
   })
 
-  it('rejects ambiguous names and circular parents through workflow validation', () => {
+  it('rejects ambiguous names, circular parents and missing parents through workflow validation', () => {
     validationMocks.getBlock.mockReturnValue(WaitBlock)
     const state = workflowWithValues('wait', {})
     state.blocks.other = { ...state.blocks.sample, id: 'other', name: 's a m p l e' }
@@ -197,6 +197,8 @@ describe('canonical sub-block validation', () => {
     state.blocks.sample.data = { parentId: 'other' }
     state.blocks.other.data = { parentId: 'sample' }
     expect(validateWorkflowState(state).errors).toContain('Circular block parenting at sample')
+    state.blocks.sample.data = { parentId: 'missing' }
+    expect(validateWorkflowState(state).errors).toContain('Missing parent block missing')
   })
 
   it('allows repeated ordinary blocks and distinct singleton trigger types', () => {
