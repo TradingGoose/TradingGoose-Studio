@@ -337,7 +337,12 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
         isEqual(tool.schema, rendered.schema)
       const config =
         !sameOperation || paramId === 'credential' ? getOperationParameters(tool) : null
-      const currentFields = sameOperation ? fields : (config?.userInputParameters ?? [])
+      const currentFields = sameOperation
+        ? fields
+        : (config?.userInputParameters ??
+          fields.filter(
+            ({ id }) => tool.type === 'mcp' && Object.hasOwn(tool.schema?.properties ?? {}, id)
+          ))
       if (
         !currentFields.some(({ id }) => id === paramId) &&
         !(paramId === 'credential' && config?.toolConfig.oauth?.required)
@@ -367,7 +372,12 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       const preservedParams = Object.fromEntries(
         Object.entries(tool.params).filter(([id]) => newParamIds.has(id))
       )
-      return { ...tool, toolId: toolParams.toolConfig.id, operation, params: preservedParams }
+      return {
+        ...tool,
+        toolId: getToolIdForOperation(tool.type, operation) || tool.toolId,
+        operation,
+        params: preservedParams,
+      }
     })
   }
 
