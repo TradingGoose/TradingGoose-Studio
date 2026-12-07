@@ -42,12 +42,13 @@ export function getUniqueBlockName(baseName: string, existingBlocks: Record<stri
     })
 
   const maxNumber = existingNumbers.length > 0 ? Math.max(...existingNumbers) : 0
-
-  if (maxNumber === 0 && existingNumbers.length === 0) {
-    return `${namePrefix} 1`
-  }
-
-  return `${namePrefix} ${maxNumber + 1}`
+  const names = new Set(
+    Object.values(existingBlocks).map((block) => normalizeBlockName(block.name ?? ''))
+  )
+  let nextNumber = maxNumber + 1
+  while (names.has(normalizeBlockName(`${namePrefix} ${nextNumber}`)))
+    nextNumber = Number.isSafeInteger(nextNumber + 1) ? nextNumber + 1 : 1
+  return `${namePrefix} ${nextNumber}`
 }
 
 /**
