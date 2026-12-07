@@ -881,27 +881,82 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it('recovers a new block that explicitly reuses a deleted block ID', async () => {
-    const original = createSerperWorkflow()
-    const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
-    const replacement = createSerperWorkflow()
-    edit(replacement, { query: 'replacement search' })
-    expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
-    const expected = readWorkflowSnapshot(replacement)
-    const empty = createWorkflowSnapshot()
-    setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
-    setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+  it.each([
+    { room: 'preserved', saved: 'edit' },
+    { room: 'rebuilt', saved: 'edit' },
+    { room: 'preserved', saved: 'replacement' },
+    { room: 'rebuilt', saved: 'replacement' },
+  ])(
+    'deletes only the proven original block ($room room, saved $saved)',
+    async ({ room, saved }) => {
+      const original = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
+      if (saved === 'replacement') {
+        const replacement = readWorkflowSnapshot(original)
+        setWorkflowState(original, createWorkflowSnapshot())
+        setWorkflowState(original, replacement)
+      }
+      setWorkflowSubBlockValues(original, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'saved edit' },
+      ])
+      const target = new Y.Doc()
+      if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(original))
+      else
+        setWorkflowState(
+          target,
+          extractPersistedStateFromDoc(original, 'storage'),
+          undefined,
+          'storage'
+        )
+      const recovered = await recoverInRoom(client, target)
+      if (saved === 'replacement' || room === 'rebuilt')
+        expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(
+          readWorkflowSnapshot(original).blocks
+        )
+      else expect(readWorkflowSnapshot(recovered.doc).blocks.agent).toBeUndefined()
+      expect(
+        readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?.get('userPrompt')?.toString()
+      ).toBe('saved edit')
+      recovered.dispose()
+      client.dispose()
+      target.destroy()
+      original.destroy()
+    }
+  )
 
-    const rebuilt = new Y.Doc()
-    setWorkflowState(rebuilt, empty, undefined, 'storage')
-    const recovered = await recoverInRoom(client, rebuilt)
-    expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(expected.blocks)
-    recovered.dispose()
-    client.dispose()
-    rebuilt.destroy()
-    replacement.destroy()
-    original.destroy()
-  })
+  it.each(['preserved', 'rebuilt'])(
+    'recovers a new block that explicitly reuses a deleted block ID (%s)',
+    async (room) => {
+      const original = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      const replacement = createSerperWorkflow()
+      edit(replacement, { query: 'replacement search' })
+      expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
+      const expected = readWorkflowSnapshot(replacement)
+      const empty = createWorkflowSnapshot()
+      setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
+      setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+
+      const rebuilt = new Y.Doc()
+      if (room === 'preserved') {
+        Y.applyUpdate(rebuilt, Y.encodeStateAsUpdate(original))
+        setWorkflowState(rebuilt, empty)
+      } else setWorkflowState(rebuilt, empty, undefined, 'storage')
+      const previousId = readWorkflowSubBlockFieldsMap(rebuilt).get('agent')?._item?.id
+      const recovered = await recoverInRoom(client, rebuilt)
+      expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(expected.blocks)
+      if (previousId)
+        expect(readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?._item?.id).not.toEqual(
+          previousId
+        )
+      recovered.dispose()
+      client.dispose()
+      rebuilt.destroy()
+      replacement.destroy()
+      original.destroy()
+    }
+  )
 
   it.each(['kept', 'removed'] as const)(
     'replays an offline tool removal when its block was %s',

@@ -293,17 +293,29 @@ function mergeYMapEntries(
       : value
   }
   for (const key of new Set([...base.keys(), ...local.keys()])) {
+    const baseline = base.get(key)
+    const edited = local.get(key)
+    const stored = remote.get(key)
+    if (blockEntries && baseline instanceof Y.Map && edited instanceof Y.Map) {
+      const editedId = edited._item?.id
+      // Synthetic undo baselines hold field values; real replay maps also identify replacements.
+      if (base instanceof Y.Map && !isEqual(baseline._item?.id, editedId)) {
+        if (stored instanceof Y.Map) applyToolEdits(pending, stored)
+        remote.set(key, edited.clone())
+        continue
+      }
+      if (stored instanceof Y.Map && isEqual(editedId, stored._item?.id)) {
+        // Merge the deletion marker separately only for the proven same block instance.
+        mergeYMapEntries(baseline, edited, stored, pending)
+        continue
+      }
+    }
     const remoteValue = read(remote, key)
     const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)
     if (yValuesEqual(remoteValue, merged)) continue
-    const stored = remote.get(key)
     if (merged === MISSING_Y_MAP_VALUE) {
       if (blockEntries && stored instanceof Y.Map) stored.set(WORKFLOW_BLOCK_DELETED, true)
       else remote.delete(key)
-    } else if (blockEntries && stored instanceof Y.Map && merged instanceof Y.Map) {
-      const baseline = base.get(key)
-      mergeYMapEntries(baseline instanceof Y.Map ? baseline : new Map(), merged, stored, pending)
-      stored.delete(WORKFLOW_BLOCK_DELETED)
     } else {
       remote.set(
         key,
