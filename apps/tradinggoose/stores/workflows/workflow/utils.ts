@@ -3,7 +3,8 @@ import { isSingleInstanceTrigger, normalizeBlockName } from '@/stores/workflows/
 import type { BlockState, Loop, Parallel } from '@/stores/workflows/workflow/types'
 
 export function getWorkflowGraphIssue(
-  blocks: Record<string, Pick<BlockState, 'type' | 'name' | 'data'>>
+  blocks: Record<string, Pick<BlockState, 'type' | 'name' | 'data'>>,
+  edges: Edge[] = []
 ): string | null {
   const names = new Set<string>()
   const types = new Set<string>()
@@ -27,7 +28,24 @@ export function getWorkflowGraphIssue(
     }
     for (const ancestor of path) checked.add(ancestor)
   }
-  return null
+  return getWorkflowEdgeIssues(blocks, edges)[0] ?? null
+}
+
+export function getWorkflowEdgeIssues(blocks: Record<string, unknown>, edges: Edge[]): string[] {
+  const issues: string[] = []
+  if (!Array.isArray(edges) || edges.length === 0) return issues
+  const blockIds = new Set(Object.keys(blocks))
+  for (const edge of edges) {
+    if (!edge || typeof edge !== 'object') {
+      issues.push('Invalid edge structure')
+      continue
+    }
+    if (!blockIds.has(edge.source))
+      issues.push(`Edge references non-existent source block '${edge.source}'`)
+    if (!blockIds.has(edge.target))
+      issues.push(`Edge references non-existent target block '${edge.target}'`)
+  }
+  return issues
 }
 
 export function convertLoopBlockToLoop(

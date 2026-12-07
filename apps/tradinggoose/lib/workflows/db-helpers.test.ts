@@ -1103,6 +1103,7 @@ describe('Database Helpers', () => {
             outputs: {},
             enabled: true,
           },
+          'block-2': { ...mockWorkflowState.blocks['block-2'], data: {} },
         },
         edges: [{ id: 'edge-1', source: 'block-1', target: 'block-2' }],
         loops: {},

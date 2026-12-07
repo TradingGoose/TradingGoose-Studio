@@ -60,6 +60,7 @@ export function validateWorkflowToolLists(
 ): void {
   // A first remote update can record the root before getMap materializes it as a Y.Map.
   const root = doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+  const workflow = doc.share.get('workflow')
   const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
   const changed = new Map<string, boolean>()
   let topologyChanged = !transaction
@@ -68,6 +69,8 @@ export function validateWorkflowToolLists(
       if (type === root) {
         topologyChanged = true
         for (const id of keys) if (id !== null) changed.set(id, true)
+      } else if (type === workflow && keys.has('edges')) {
+        topologyChanged = true
       } else if (type instanceof Y.Map) {
         const parent = type.parent
         const fields = parent === fieldsByBlock ? type : parent
@@ -97,7 +100,7 @@ export function validateWorkflowToolLists(
     const blocks = Object.fromEntries(
       Array.from(fieldsByBlock, ([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
     )
-    const issue = getWorkflowGraphIssue(blocks)
+    const issue = getWorkflowGraphIssue(blocks, doc.getMap<any>('workflow').get('edges') ?? [])
     if (issue) throw new WorkflowGraphConflictError(issue)
   }
 }

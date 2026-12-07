@@ -209,7 +209,7 @@ describe('bootstrapYjsProvider', () => {
       blockA: { id: 'blockA', name: blockA },
       blockB: { id: 'blockB', name: blockB },
     })
-    const edge = (id: string) => ({ id, source: `${id}-source`, target: `${id}-target` })
+    const item = (id: string) => ({ id })
     const layout = (ids: string[]) => ({
       id: 'group',
       children: ids.map((id) => ({ id })),
@@ -219,7 +219,7 @@ describe('bootstrapYjsProvider', () => {
       text: new Y.Text('a'),
       same: new Y.Text('ab'),
       records: records('Base A', 'Base B'),
-      edges: [edge('B')],
+      items: [item('B')],
       layout: layout(['B']),
       positional: ['base'],
       deleted: 'base',
@@ -246,7 +246,7 @@ describe('bootstrapYjsProvider', () => {
       createSyncUpdateMessage(Y.encodeStateAsUpdate(remote, Y.encodeStateVector(result.doc)))
     )
     remote.destroy()
-    fields.set('edges', [edge('B'), edge('L')])
+    fields.set('items', [item('B'), item('L')])
     fields.set('layout', layout(['B', 'L']))
     fields.set('positional', ['local'])
     ;(fields.get('retyped') as Y.Text).insert(4, '!')
@@ -266,7 +266,7 @@ describe('bootstrapYjsProvider', () => {
       text: 'abc',
       same: 'ab',
       records: records('Local A', 'Base B'),
-      edges: [edge('B'), edge('L')],
+      items: [item('B'), item('L')],
       layout: layout(['B', 'L']),
       positional: ['local'],
       retyped: 'base!',
@@ -283,7 +283,7 @@ describe('bootstrapYjsProvider', () => {
       text: new Y.Text('aX'),
       same: new Y.Text('aXb'),
       records: records('Local A', 'Remote B'),
-      edges: [edge('B'), edge('R')],
+      items: [item('B'), item('R')],
       layout: layout(['B', 'R']),
       positional: ['remote'],
       deleted: 'intermediate',
@@ -299,7 +299,7 @@ describe('bootstrapYjsProvider', () => {
       foreign: 'server',
     })
     expect(mergedFields.get('records')).toEqual(records('Local A', 'Remote B'))
-    expect(mergedFields.get('edges')).toEqual([edge('B'), edge('R'), edge('L')])
+    expect(mergedFields.get('items')).toEqual([item('B'), item('R'), item('L')])
     expect(mergedFields.get('layout')).toEqual(layout(['B', 'R']))
     expect(mergedFields.get('positional')).toEqual(['remote'])
     merged.dispose()

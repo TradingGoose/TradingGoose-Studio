@@ -719,9 +719,16 @@ describe('document mutation queue', () => {
   })
 
   it.each(
-    ['rename', 'aggregated', 'loop-add', 'loop-move', 'parallel-add', 'parallel-move'].flatMap(
-      (scenario) => [false, true].map((reverse) => ({ scenario, reverse }))
-    )
+    [
+      'rename',
+      'aggregated',
+      'loop-add',
+      'loop-move',
+      'parallel-add',
+      'parallel-move',
+      'edge-add',
+      'edge-connect',
+    ].flatMap((scenario) => [false, true].map((reverse) => ({ scenario, reverse })))
   )(
     'compensates conflicting workflow $scenario updates without disconnecting (reverse=$reverse)',
     async ({ scenario, reverse }) => {
@@ -743,8 +750,13 @@ describe('document mutation queue', () => {
         blocks.b = block('b', 'function', 'Beta')
         blocks.consumer = block('consumer', 'agent', 'Consumer')
       } else if (scenario !== 'aggregated') {
-        blocks.container = block('container', scenario.split('-')[0], 'Container')
-        if (scenario.endsWith('-move')) blocks.child = block('child', 'function', 'Child')
+        blocks.container = block(
+          'container',
+          scenario.startsWith('edge-') ? 'function' : scenario.split('-')[0],
+          'Container'
+        )
+        if (scenario.endsWith('-move') || scenario === 'edge-connect')
+          blocks.child = block('child', 'function', 'Child')
       }
       setWorkflowState(clients[0], createWorkflowSnapshot({ blocks }))
       setWorkflowSubBlockValues(clients[0], [
@@ -828,6 +840,16 @@ describe('document mutation queue', () => {
                 .set('edges', [{ id: `edge-${id}`, source: 'notes', target: id }])
             } else if (index === 0) {
               client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('container')
+            } else if (scenario.startsWith('edge-')) {
+              if (scenario === 'edge-add')
+                setWorkflowBlock(client, 'child', block('child', 'function', 'Child'))
+              client
+                .getMap('workflow')
+                .set('edges', [
+                  scenario === 'edge-add'
+                    ? { id: 'edge', source: 'container', target: 'child' }
+                    : { id: 'edge', source: 'child', target: 'container' },
+                ])
             } else {
               setWorkflowBlock(client, 'child', {
                 ...(current.child ?? block('child', 'function', 'Child')),
@@ -858,7 +880,13 @@ describe('document mutation queue', () => {
           ])
         if (scenario.includes('-')) {
           expect(Boolean(accepted.blocks.container)).toBe(first === 1)
-          expect(accepted.blocks.child?.data?.parentId).toBe(first === 1 ? 'container' : undefined)
+          if (scenario.startsWith('edge-')) {
+            expect(accepted.edges).toHaveLength(first === 1 ? 1 : 0)
+          } else {
+            expect(accepted.blocks.child?.data?.parentId).toBe(
+              first === 1 ? 'container' : undefined
+            )
+          }
         }
         await transmit(second, updates[second])
         for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()

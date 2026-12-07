@@ -470,7 +470,7 @@ export function setWorkflowState(
   origin?: string,
   format: WorkflowFormat = 'runtime'
 ): void {
-  const issue = getWorkflowGraphIssue(state.blocks)
+  const issue = getWorkflowGraphIssue(state.blocks, state.edges)
   if (issue) throw new WorkflowGraphConflictError(issue)
   doc.transact(() => {
     const wMap = readWorkflowMap(doc)

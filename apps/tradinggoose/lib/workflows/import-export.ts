@@ -198,7 +198,7 @@ function validateWorkflowState(input: unknown): {
     return { data: null, errors: stateValidationFailures }
   }
 
-  const graphIssue = getWorkflowGraphIssue(workflowState.blocks)
+  const graphIssue = getWorkflowGraphIssue(workflowState.blocks, workflowState.edges)
   if (graphIssue) return { data: null, errors: [graphIssue] }
 
   return {

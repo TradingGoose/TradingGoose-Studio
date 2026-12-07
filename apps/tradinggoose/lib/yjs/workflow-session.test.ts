@@ -47,6 +47,12 @@ describe('workflow session fields', () => {
     fields.set('script', script)
     fields.set('tools', tools)
     const readList = vi.spyOn(tools, 'get')
+    const readWorkflow = vi.spyOn(doc.getMap('workflow'), 'get')
+    doc.transact((transaction) => {
+      script.insert(0, 'text')
+      validateWorkflowToolLists(getToolInputFields, doc, transaction)
+    })
+    expect(readWorkflow).not.toHaveBeenCalled()
     doc.transact((transaction) => {
       script.insert(0, 'a')
       fields.set(WORKFLOW_BLOCK_STATE, { type: 'agent', name: 'Agent', position: { x: 20, y: 5 } })
