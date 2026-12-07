@@ -48,7 +48,7 @@ export interface YjsProviderBootstrapResult {
   readonly dispose: () => void
 }
 
-type YjsProviderError = Error & { retryable: false }
+type YjsProviderError = Error & { retryable: false; code?: number }
 type YjsProviderLifecycleEvent =
   | { type: 'lineage-replaced'; pendingLocalEdits?: YjsPendingLocalEdits }
   | { type: 'terminal-failure'; error: YjsProviderError }
@@ -68,7 +68,7 @@ function connectionCloseError(event: unknown): YjsProviderError | null {
     return terminalProviderError('Yjs update exceeds the realtime transport payload limit')
   }
   return code === YJS_CLOSE_CODE_AUTHORIZATION_REVOKED || code === YJS_CLOSE_CODE_DOCUMENT_REJECTED
-    ? terminalProviderError('Yjs session was rejected')
+    ? Object.assign(terminalProviderError('Yjs session was rejected'), { code })
     : null
 }
 
@@ -536,22 +536,6 @@ export async function bootstrapYjsProvider(
     const message = decodeYjsLifecycleMessage(decoder)
     if (message.type === 'persist-error') {
       persistRequests.get(message.requestId)?.(new Error(message.error))
-      return
-    }
-    if (message.type === 'update-rejected') {
-      doc.transact((transaction) => {
-        transaction.meta.set(message.type, true)
-        Y.applyUpdate(doc, message.correction, provider)
-      }, provider)
-      // Retire rejected frames, keeping earlier unsaved edits and all replay baselines.
-      for (const entry of localEdits?.replay ?? []) {
-        if (
-          entry.pending &&
-          Y.snapshotContainsUpdate(message.rejected, entry.update) &&
-          !Y.snapshotContainsUpdate(message.before, entry.update)
-        )
-          entry.pending = false
-      }
       return
     }
     if (message.type !== 'checkpoint') return

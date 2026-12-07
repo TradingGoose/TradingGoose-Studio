@@ -731,7 +731,7 @@ describe('document mutation queue', () => {
       'edge-connect',
     ].flatMap((scenario) => [false, true].map((reverse) => ({ scenario, reverse })))
   )(
-    'compensates conflicting workflow $scenario updates without disconnecting (reverse=$reverse)',
+    'rejects conflicting workflow $scenario updates without modifying accepted edits (reverse=$reverse)',
     async ({ scenario, reverse }) => {
       const clients = [new Y.Doc(), new Y.Doc()]
       const sockets = [new TestSocket(), new TestSocket()]
@@ -778,60 +778,24 @@ describe('document mutation queue', () => {
       ])
       const seed = Y.encodeStateAsUpdate(clients[0])
       Y.applyUpdate(clients[1], seed)
-      const undoManagers = clients.map((client) => {
-        const manager = new Y.UndoManager(
-          [
+      const undoManagers = clients.map(
+        (client) =>
+          new Y.UndoManager([
             client.getMap('workflow'),
             client.getMap(WORKFLOW_SUB_BLOCK_FIELDS),
             client.getMap('variables'),
-          ],
-          {
-            captureTransaction: (transaction) => {
-              if (transaction.meta.has('update-rejected')) manager.clear()
-              return true
-            },
-          }
-        )
-        return manager
-      })
-      const pendingUndo = undoManagers[second]
-      let delayedFieldEdit: Uint8Array | undefined
+          ])
+      )
       for (const [index, socket] of sockets.entries()) {
         socket.send.mockImplementation((message, _options, callback) => {
           const decoder = decoding.createDecoder(message)
-          const type = decoding.readVarUint(decoder)
-          if (type === 0)
+          if (decoding.readVarUint(decoder) === 0)
             syncProtocol.readSyncMessage(
               decoder,
               encoding.createEncoder(),
               clients[index],
               'server'
             )
-          else if (type === YJS_MESSAGE_LIFECYCLE) {
-            const event = decodeYjsLifecycleMessage(decoder)
-            if (event.type === 'update-rejected') {
-              const container = clients[index].getMap(WORKFLOW_SUB_BLOCK_FIELDS).get('container')
-              // The peer edits the original container before receiving its deletion's rollback.
-              if (['loop-add', 'parallel-add'].includes(scenario) && reverse && index === first) {
-                const beforeFieldEdit = Y.encodeStateVector(clients[index])
-                setWorkflowSubBlockValues(clients[index], [
-                  {
-                    blockId: 'container',
-                    subBlockId: containerField.id,
-                    value: containerField.after,
-                  },
-                ])
-                delayedFieldEdit = Y.encodeStateAsUpdate(clients[index], beforeFieldEdit)
-              }
-              clients[index].transact((transaction) => {
-                transaction.meta.set('update-rejected', true)
-                Y.applyUpdate(clients[index], event.correction, 'server')
-              }, 'server')
-              expect(clients[index].getMap(WORKFLOW_SUB_BLOCK_FIELDS).get('container')).toBe(
-                container
-              )
-            }
-          }
           callback?.()
         })
       }
@@ -941,7 +905,7 @@ describe('document mutation queue', () => {
           return Y.encodeStateAsUpdate(client, before)
         })
         await transmit(first, updates[first])
-        const accepted = readWorkflowSnapshotCloned(doc)
+        let accepted = readWorkflowSnapshotCloned(doc)
         if (scenario === 'aggregated')
           expect(accepted.edges).toEqual([
             {
@@ -960,41 +924,41 @@ describe('document mutation queue', () => {
             )
           }
         }
+        let delayedFieldEdit: Uint8Array | undefined
+        if (scenario === 'rename' || (['loop-add', 'parallel-add'].includes(scenario) && reverse)) {
+          undoManagers[first].stopCapturing()
+          const beforeFieldEdit = Y.encodeStateVector(clients[first])
+          setWorkflowSubBlockValues(clients[first], [
+            scenario === 'rename'
+              ? { blockId: 'consumer', subBlockId: peerPrompt, value: '' }
+              : {
+                  blockId: 'container',
+                  subBlockId: containerField.id,
+                  value: containerField.after,
+                },
+          ])
+          delayedFieldEdit = Y.encodeStateAsUpdate(clients[first], beforeFieldEdit)
+        }
         for (const socket of sockets) socket.send.mockClear()
         await transmit(second, updates[second])
-        const broadcasts = sockets.map((socket) =>
-          socket.send.mock.calls.map(([message]) => message)
+        expect(sockets[second].close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
         )
-        const rejectionMessage = sockets[second].send.mock.lastCall![0]
-        const decoder = decoding.createDecoder(rejectionMessage)
-        expect(decoding.readVarUint(decoder)).toBe(YJS_MESSAGE_LIFECYCLE)
-        const rejection = decodeYjsLifecycleMessage(decoder)
-        if (rejection.type !== 'update-rejected') throw new Error('Expected rejection')
-        expect(Y.snapshotContainsUpdate(rejection.before, updates[first])).toBe(true)
-        expect(Y.snapshotContainsUpdate(rejection.before, updates[second])).toBe(false)
-        expect(Y.snapshotContainsUpdate(rejection.rejected, updates[second])).toBe(true)
+        expect(sockets[first].close).not.toHaveBeenCalled()
+        expect(readWorkflowSnapshot(doc)).toEqual(accepted)
+        for (const socket of sockets) expect(socket.send).not.toHaveBeenCalled()
         if (delayedFieldEdit) {
           await transmit(first, delayedFieldEdit)
-          accepted.blocks.container.subBlocks[containerField.id].value = containerField.after
+          if (scenario === 'rename') accepted.blocks.consumer.subBlocks[peerPrompt].value = ''
+          else accepted.blocks.container.subBlocks[containerField.id].value = containerField.after
         }
-        for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
-        for (const client of [doc, ...clients]) {
+        for (const client of [doc, clients[first]]) {
           validateWorkflowToolLists(getToolInputFields, client)
           expect(readWorkflowSnapshot(client)).toEqual(accepted)
         }
         expect(accepted.blocks.notes.subBlocks.code.value).toBe('kept')
-        expect(pendingUndo.undo()).toBeNull()
-        expect(pendingUndo.canRedo()).toBe(false)
-        expect(readWorkflowSnapshot(clients[second])).toEqual(accepted)
         if (scenario === 'rename') {
-          const beforePeerUndo = Y.encodeStateVector(clients[first])
-          undoManagers[first].undo()
-          undoManagers[first].undo()
-          await transmit(first, Y.encodeStateAsUpdate(clients[first], beforePeerUndo))
-          for (const client of [doc, ...clients])
-            expect(readWorkflowSnapshot(client).blocks.consumer.subBlocks[peerPrompt].value).toBe(
-              accepted.blocks.consumer.subBlocks[peerPrompt].value
-            )
           const serialized = new Serializer().serializeWorkflow(
             accepted.blocks,
             accepted.edges,
@@ -1023,28 +987,47 @@ describe('document mutation queue', () => {
                 { native: true }
               )
             )
-          ).toEqual(first === 0 ? ['A', 'Hello B'] : ['Hello A', 'B'])
+          ).toEqual(first === 0 ? ['A', ''] : ['', 'B'])
         }
-        expect(undoManagers[first].canUndo()).toBe(false)
-        expect(broadcasts).toEqual([[rejectionMessage], [rejectionMessage]])
+        if (scenario === 'rename') {
+          for (const expected of [
+            first === 0 ? 'Hello <beta.result>' : 'Hello <alpha.result>',
+            first === 0 ? 'Hello <beta.result>' : 'Hello <alpha.result>',
+            first === 0 ? '<beta.result>' : '<alpha.result>',
+          ]) {
+            const beforeUndo = Y.encodeStateVector(clients[first])
+            expect(undoManagers[first].undo()).not.toBeNull()
+            await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeUndo))
+            for (const client of [doc, clients[first]]) {
+              validateWorkflowToolLists(getToolInputFields, client)
+              expect(readWorkflowSnapshot(client).blocks.consumer.subBlocks[peerPrompt].value).toBe(
+                expected
+              )
+            }
+          }
+          expect(readWorkflowSnapshot(doc).blocks.a.name).toBe('Alpha')
+          expect(readWorkflowSnapshot(doc).blocks.b.name).toBe('Beta')
+          accepted = readWorkflowSnapshotCloned(doc)
+        }
         const fresh = new Y.Doc()
         Y.applyUpdate(fresh, Y.encodeStateAsUpdate(doc))
         validateWorkflowToolLists(getToolInputFields, fresh)
         expect(readWorkflowSnapshot(fresh)).toEqual(accepted)
         fresh.destroy()
-        const beforeRetry = Y.encodeStateVector(clients[second])
-        setWorkflowSubBlockValues(clients[second], [
+        undoManagers[first].stopCapturing()
+        const beforeRetry = Y.encodeStateVector(clients[first])
+        setWorkflowSubBlockValues(clients[first], [
           { blockId: 'notes', subBlockId: 'code', value: 'after-conflict' },
         ])
-        await transmit(second, Y.encodeStateAsUpdate(clients[second], beforeRetry))
-        for (const client of [doc, ...clients])
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeRetry))
+        for (const client of [doc, clients[first]])
           expect(readWorkflowSnapshot(client).blocks.notes.subBlocks.code.value).toBe(
             'after-conflict'
           )
-        const beforeUndo = Y.encodeStateVector(clients[second])
-        pendingUndo.undo()
-        await transmit(second, Y.encodeStateAsUpdate(clients[second], beforeUndo))
-        for (const client of [doc, ...clients])
+        const beforeUndo = Y.encodeStateVector(clients[first])
+        undoManagers[first].undo()
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeUndo))
+        for (const client of [doc, clients[first]])
           expect(readWorkflowSnapshot(client)).toEqual(accepted)
       } finally {
         for (const manager of undoManagers) manager.destroy()

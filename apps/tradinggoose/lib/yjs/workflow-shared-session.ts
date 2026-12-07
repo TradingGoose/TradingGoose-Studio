@@ -2,7 +2,10 @@
 
 import type { WebsocketProvider } from 'y-websocket'
 import * as Y from 'yjs'
-import type { ReviewTargetDescriptor } from '@/lib/copilot/review-sessions/types'
+import {
+  type ReviewTargetDescriptor,
+  YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+} from '@/lib/copilot/review-sessions/types'
 import { deriveUserColor } from '@/lib/utils'
 import {
   bootstrapYjsProvider,
@@ -201,9 +204,10 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
         return
       }
       entry.isTerminal = true
-      disposeWorkflowSessionEntry(entry)
+      const retainLocal = event.error.code === YJS_CLOSE_CODE_DOCUMENT_REJECTED
+      if (!retainLocal) disposeWorkflowSessionEntry(entry)
       setEntryState(entry, {
-        doc: null,
+        doc: retainLocal ? result.doc : null,
         provider: null,
         awareness: null,
         canUndo: false,
@@ -225,8 +229,6 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       {
         trackedOrigins: createYjsUndoTrackedOrigins(),
         captureTransaction: (transaction) => {
-          // Server compensation recreates text; older undo entries can restore it a second time.
-          if (transaction.meta.has('update-rejected')) undoManager.clear()
           // Keep deleting a block separate from preceding edits in undo history.
           if (
             [...transaction.changed].some(
@@ -385,14 +387,14 @@ export async function acquireWritableWorkflowSessionLease(args: {
   }
 
   const result = entry.result
-  if (!result) {
+  if (!result || entry.isTerminal) {
     release()
     throw new Error(entry.state.error || 'Failed to initialize workflow Yjs session')
   }
 
   try {
     await waitForYjsSync(result.provider)
-    if (entry.result !== result) {
+    if (entry.result !== result || entry.isTerminal) {
       throw new Error(entry.state.error || 'Workflow Yjs session ended during sync')
     }
   } catch (error) {
@@ -479,7 +481,7 @@ export function undoSharedWorkflowSession(workflowId: string | null | undefined)
 
   const entry = getSharedSessionEntries().get(workflowId)
   const undoManager = entry?.undoManager
-  if (!entry || !undoManager) {
+  if (!entry || entry.isTerminal || !undoManager) {
     return
   }
 
@@ -494,7 +496,7 @@ export function redoSharedWorkflowSession(workflowId: string | null | undefined)
 
   const entry = getSharedSessionEntries().get(workflowId)
   const undoManager = entry?.undoManager
-  if (!entry || !undoManager) {
+  if (!entry || entry.isTerminal || !undoManager) {
     return
   }
 

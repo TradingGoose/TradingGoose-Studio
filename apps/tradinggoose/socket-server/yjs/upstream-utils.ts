@@ -24,7 +24,6 @@ import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
   encodeYjsPersistError,
-  encodeYjsUpdateRejection,
   YJS_MESSAGE_LIFECYCLE,
 } from '@/lib/yjs/lifecycle-protocol'
 import {
@@ -35,7 +34,6 @@ import {
   YjsSessionAdmissionError,
 } from '@/lib/yjs/server/revocation-fence'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
-import { WorkflowGraphConflictError } from '@/lib/yjs/workflow-serializers'
 import { YjsAuthError } from './auth'
 
 const messageSync = 0
@@ -95,7 +93,6 @@ class WSSharedDoc extends Y.Doc {
   onDocumentReconcile?: DocumentReconciler
   validateDocument?: DocumentValidator
   validationDoc?: Y.Doc
-  validationUndoManager?: Y.UndoManager
   onDocumentUpdateDebounceMs = 0
   hasUnsavedChanges = false
   changeGeneration = 0
@@ -156,7 +153,7 @@ class WSSharedDoc extends Y.Doc {
         this.discardValidationDoc()
       }
     })
-    this.on('update', (update, origin, _doc, transaction) => {
+    this.on('update', (update, origin) => {
       // Socket writes have already been applied to the validation copy. Server edits supersede it.
       if (!this.conns.has(origin as WebSocket)) this.discardValidationDoc()
       if (origin !== YJS_ORIGINS.SYSTEM) {
@@ -164,27 +161,17 @@ class WSSharedDoc extends Y.Doc {
         this.hasUnsavedChanges = true
         scheduleDocumentPersistence(this)
       }
-      // Rollback recreates shared content, invalidating undo history on every peer.
-      const rejection: Uint8Array | undefined = transaction.meta.get('update-rejected')
-      let message: Uint8Array
-      if (rejection) message = rejection
-      else {
-        const encoder = encoding.createEncoder()
-        encoding.writeVarUint(encoder, messageSync)
-        syncProtocol.writeUpdate(encoder, update)
-        message = encoding.toUint8Array(encoder)
-      }
-      this.conns.forEach(
-        (_ids, conn) => (rejection || conn !== origin) && send(this, conn, message)
-      )
+      const encoder = encoding.createEncoder()
+      encoding.writeVarUint(encoder, messageSync)
+      syncProtocol.writeUpdate(encoder, update)
+      const message = encoding.toUint8Array(encoder)
+      this.conns.forEach((_ids, conn) => conn !== origin && send(this, conn, message))
     })
   }
 
   discardValidationDoc(): void {
-    this.validationUndoManager?.clear()
     this.validationDoc?.destroy()
     this.validationDoc = undefined
-    this.validationUndoManager = undefined
   }
 }
 
@@ -410,39 +397,15 @@ function applySyncMessage(
       const cached = doc.validationDoc
       const staged = (doc.validationDoc ??= new Y.Doc({ gc: doc.gc }))
       if (!cached) Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
-      const undoManager = (doc.validationUndoManager ??= new Y.UndoManager(staged, {
-        trackedOrigins: new Set(),
-        // No edits interleave with compensation; this avoids Yjs #642 when restoring nested maps.
-        ignoreRemoteMapChanges: true,
-      }))
-      undoManager.addTrackedOrigin(conn)
-      let acceptedUpdate = update
-      let rejection: Uint8Array | undefined
-      try {
-        staged.transact((transaction) => {
-          Y.applyUpdate(staged, update, conn)
-          validateDocument(staged, cached ? transaction : undefined)
-        }, conn)
-      } catch (error) {
-        if (!(error instanceof WorkflowGraphConflictError)) throw error
-        const rejected = Y.snapshot(staged)
-        undoManager.undo()
-        validateDocument(staged)
-        // Include the incoming structs and their inverse so the author's subsequent edits can sync.
-        acceptedUpdate = Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc))
-        rejection = encodeYjsUpdateRejection(acceptedUpdate, Y.snapshot(doc), rejected)
-      }
-      doc.transact((transaction) => {
-        if (rejection) transaction.meta.set('update-rejected', rejection)
-        Y.applyUpdate(doc, acceptedUpdate, conn)
+      staged.transact((transaction) => {
+        Y.applyUpdate(staged, update, conn)
+        validateDocument(staged, cached ? transaction : undefined)
       }, conn)
+      Y.applyUpdate(doc, update, conn)
     } catch {
       doc.discardValidationDoc()
       closeConn(doc, conn, YJS_CLOSE_CODE_DOCUMENT_REJECTED, 'Canonical document rejected')
       return
-    } finally {
-      doc.validationUndoManager?.clear()
-      doc.validationUndoManager?.removeTrackedOrigin(conn)
     }
   }
   if (encoding.length(encoder) > 1) {

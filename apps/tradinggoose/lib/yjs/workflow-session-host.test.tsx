@@ -68,6 +68,43 @@ const stateWithDoc = (doc: Y.Doc): SharedWorkflowSessionState => ({
 })
 
 describe('WorkflowSessionProvider', () => {
+  it('keeps a rejected document readable while blocking edits and undo', async () => {
+    const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    const root = createRoot(document.createElement('div'))
+    const doc = new Y.Doc()
+    let session: ReturnType<typeof useOptionalWorkflowSession>
+    function Probe() {
+      session = useOptionalWorkflowSession()
+      return null
+    }
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    mocks.states.set('rejected', {
+      ...stateWithDoc(doc),
+      canUndo: true,
+      canRedo: true,
+      error: 'Yjs session was rejected',
+    })
+    try {
+      await act(async () =>
+        root.render(
+          <WorkflowSessionProvider workspaceId='workspace-1' workflowId='rejected'>
+            <Probe />
+          </WorkflowSessionProvider>
+        )
+      )
+      expect(session!).toMatchObject({ doc, canEdit: false, canUndo: false, canRedo: false })
+      const write = vi.fn()
+      session!.transactWorkflow(write)
+      expect(write).not.toHaveBeenCalled()
+      expect(session!.readWorkflowSnapshot()).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      doc.destroy()
+      mocks.states.clear()
+      reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    }
+  })
+
   it('never exposes the departed workflow document under a new workflow identity', async () => {
     const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
     const container = document.createElement('div')

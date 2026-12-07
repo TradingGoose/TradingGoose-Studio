@@ -5,6 +5,7 @@ import {
   getRegisteredWorkflowSession,
   readSubBlockValue,
 } from '@/lib/yjs/workflow-session-registry'
+import { getSharedWorkflowSessionState } from '@/lib/yjs/workflow-shared-session'
 import { getTrigger, isTriggerValid } from '@/triggers'
 import { SYSTEM_SUBBLOCK_IDS } from '@/triggers/constants'
 
@@ -89,7 +90,7 @@ export function populateTriggerFieldsFromConfig(
   }
 
   const session = getRegisteredWorkflowSession(workflowId)
-  if (!session?.doc) return
+  if (!session?.doc || getSharedWorkflowSessionState(workflowId).error) return
 
   // Collect all writes first, then apply in a single transaction
   const writes: Array<{ blockId: string; subBlockId: string; value: any }> = []
