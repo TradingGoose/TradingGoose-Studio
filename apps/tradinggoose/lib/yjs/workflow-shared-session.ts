@@ -214,6 +214,8 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       })
     })
 
+    // shortcut: retain deleted content until session disposal, remove when Yjs #809 is fixed.
+    result.doc.gc = false
     const undoManager = new Y.UndoManager(
       [
         readWorkflowMap(result.doc),

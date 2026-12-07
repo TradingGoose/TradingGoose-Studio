@@ -336,6 +336,7 @@ describe('workflow shared session lifecycle', () => {
     }
     renderToStaticMarkup(React.createElement(Harness))
     mutations.addBlock('agent', 'agent', 'Agent', { x: 0, y: 0 })
+    mutations.addBlock('other', 'function', 'Other', { x: 0, y: 0 })
     mutations.setSubBlockValue('agent', 'systemPrompt', 'keep')
     Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
     doc.on('update', (update: Uint8Array) => Y.applyUpdate(peer, update, 'remote'))
@@ -375,6 +376,23 @@ describe('workflow shared session lifecycle', () => {
     undoSharedWorkflowSession('workflow-1')
     for (const candidate of [doc, peer])
       expect(readWorkflowSnapshot(candidate).blocks.agent.subBlocks.systemPrompt.value).toBe('keep')
+    mutations.updateBlockPosition('agent', { x: 30, y: 40 })
+    undoSharedWorkflowSession('workflow-1')
+    mutations.updateBlockPosition('other', { x: 50, y: 60 })
+    peer.getMap('subBlockFields').delete('agent')
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer), 'remote')
+    undoSharedWorkflowSession('workflow-1')
+    expect(() => undoSharedWorkflowSession('workflow-1')).not.toThrow()
+    for (const candidate of [doc, peer]) {
+      validateWorkflowToolLists(getToolInputFields, candidate)
+      const blocks = readWorkflowSnapshot(candidate).blocks
+      expect(blocks.agent).toBeUndefined()
+      expect(blocks.other.position).toEqual({ x: 0, y: 0 })
+    }
+    redoSharedWorkflowSession('workflow-1')
+    expect(readWorkflowSnapshot(doc)).toEqual(readWorkflowSnapshot(peer))
+    expect(readWorkflowSnapshot(doc).blocks.agent).toBeUndefined()
+    expect(readWorkflowSnapshot(doc).blocks.other.position).toEqual({ x: 50, y: 60 })
     release()
     await vi.advanceTimersByTimeAsync(2_500)
     peer.destroy()
