@@ -5,6 +5,8 @@ import { beforeAll, describe, expect, it } from 'bun:test'
 const rootDir = path.resolve(import.meta.dir, '../..')
 
 interface MetadataSnapshot {
+  surveyTypes: Array<{ name: string; type: string }>
+  surveyPage: string
   toolTypes: string[]
   builtInTypes: string[]
   tradingSubBlocks: string[]
@@ -95,6 +97,8 @@ beforeAll(() => {
     const portfolio = byTriggerId.get('portfolio_state_trigger')
     const portfolioPage = renderTriggerPage('portfolio', [portfolio])
     console.log(JSON.stringify({
+      surveyTypes: byType.get('posthog').toolInfo.get('posthog_update_survey').params,
+      surveyPage: renderToolPage(byType.get('posthog').config, byType.get('posthog').toolInfo),
       toolTypes: getToolDocConfigs().map((config) => config.type),
       builtInTypes: getBlockDocConfigs().map((config) => config.type),
       tradingSubBlocks: trading.config.subBlocks.map((field) => field.id),
@@ -255,4 +259,13 @@ describe('runtime documentation metadata', () => {
     })
     expect(metadata.portfolioPageMatchesSource).toBe(true)
   })
+})
+
+it('renders nullable survey types within one documentation table cell', () => {
+  for (const name of ['startDate', 'endDate', 'linkedFlagId', 'responsesLimit']) {
+    const type = name === 'responsesLimit' ? 'number or null' : 'string or null'
+    expect(metadata.surveyTypes.find((param) => param.name === name)?.type).toBe(type)
+    expect(metadata.surveyPage).toContain(type)
+  }
+  expect(metadata.surveyPage).not.toContain('string,null')
 })

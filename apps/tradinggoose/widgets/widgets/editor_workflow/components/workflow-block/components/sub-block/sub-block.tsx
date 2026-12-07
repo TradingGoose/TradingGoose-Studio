@@ -79,6 +79,7 @@ interface SubBlockProps {
   isConnecting: boolean
   disabled?: boolean
   contextValues?: Record<string, any>
+  markerTooltip?: string
 }
 
 function SubBlockSwitchField({
@@ -487,6 +488,7 @@ export const SubBlock = memo(
     isConnecting,
     disabled = false,
     contextValues,
+    markerTooltip,
   }: SubBlockProps) {
     const inputId = useId()
     const [isValidJson, setIsValidJson] = useState(true)
@@ -922,7 +924,7 @@ export const SubBlock = memo(
               <Tooltip>
                 <TooltipTrigger render={<span className='cursor-help text-red-500'>*</span>} />
                 <TooltipContent side='top'>
-                  <p>{editorCopy.requiredField}</p>
+                  <p>{markerTooltip ?? editorCopy.requiredField}</p>
                 </TooltipContent>
               </Tooltip>
             )}
@@ -976,7 +978,8 @@ export const SubBlock = memo(
       prevProps.config === nextProps.config &&
       prevProps.isConnecting === nextProps.isConnecting &&
       prevProps.disabled === nextProps.disabled &&
-      prevProps.contextValues === nextProps.contextValues
+      prevProps.contextValues === nextProps.contextValues &&
+      prevProps.markerTooltip === nextProps.markerTooltip
     )
   }
 )

@@ -11,6 +11,7 @@ export const gitlabCreateIssueTool: ToolConfig<GitLabCreateIssueParams, GitLabCr
     params: {
       accessToken: {
         type: 'string',
+        visibility: 'user-only',
         required: true,
         description: 'GitLab Personal Access Token',
       },

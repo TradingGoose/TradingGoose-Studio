@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 
-import { act, StrictMode } from 'react'
+import { act, type ReactNode, StrictMode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ReactFlowProvider } from '@xyflow/react'
+import { NextIntlClientProvider } from 'next-intl'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
@@ -15,13 +16,18 @@ import {
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
 import type { WorkflowSessionContextValue } from '@/lib/yjs/workflow-session-host'
+import { SerperBlock } from '@/blocks/blocks/serper'
+import type { SubBlockConfig } from '@/blocks/types'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
+import { getPublicCopy } from '@/i18n/public-copy'
 import { Serializer } from '@/serializer'
 import { WorkflowRouteProvider } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
+import { SubBlock } from '../../sub-block'
 import { ToolInput } from './tool-input'
 
 const fixture = vi.hoisted(() => ({
+  showTooltips: false,
   session: null as Pick<
     WorkflowSessionContextValue,
     'canEdit' | 'doc' | 'transactWorkflow' | 'readWorkflowSnapshot'
@@ -39,6 +45,169 @@ vi.mock('@/hooks/queries/environment', () => ({
   useWorkspaceEnvironment: () => ({ data: {} }),
 }))
 vi.mock('@/hooks/use-webhook-management', () => ({ useWebhookManagement: () => ({}) }))
+vi.mock('@/components/ui/tooltip', () => ({
+  TooltipProvider: ({ children }: { children: ReactNode }) => children,
+  Tooltip: ({ children }: { children: ReactNode }) => children,
+  TooltipTrigger: ({ render }: { render: ReactNode }) => render,
+  TooltipContent: ({ children }: { children: ReactNode }) =>
+    fixture.showTooltips ? <span data-tooltip-content>{children}</span> : null,
+}))
+
+it.each(['en', 'es', 'zh'] as const)(
+  'renders ownership and actual-required tooltips through real controls in %s',
+  (locale) => {
+    fixture.showTooltips = true
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('fetch', async () => Response.json({}))
+    const doc = new Y.Doc()
+    const client = new QueryClient()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    fixture.session = {
+      canEdit: true,
+      doc,
+      transactWorkflow: (fn, origin) => doc.transact(() => fn(doc), origin),
+      readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
+    }
+    const nativeSchema = {
+      type: 'object',
+      properties: {
+        tokenId: { type: ['null', 'string'], description: 'Public token identifier' },
+        keyword: { type: 'string', description: 'Public keyword' },
+      },
+      required: ['keyword'],
+      additionalProperties: false,
+    }
+    const selected = [
+      {
+        type: 'serper',
+        toolId: 'serper_search',
+        instanceId: 'search',
+        isExpanded: true,
+        params: { query: 'active', gl: 'US', apiKey: 'secret' },
+      },
+      ...['upsert', 'search', 'fetch'].map((operation) => ({
+        type: 'qdrant',
+        operation,
+        instanceId: operation,
+        isExpanded: true,
+        params: { apiKey: 'secret' },
+      })),
+      {
+        type: 'mcp',
+        toolId: 'mcp-public',
+        instanceId: 'public',
+        isExpanded: true,
+        schema: nativeSchema,
+        params: {},
+      },
+    ]
+    setWorkflowState(doc, {
+      blocks: {
+        agent: {
+          id: 'agent',
+          type: 'agent',
+          name: 'Agent',
+          position: { x: 0, y: 0 },
+          enabled: true,
+          outputs: {},
+          subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+        },
+      },
+      edges: [],
+      loops: {},
+      parallels: {},
+    })
+    setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value: selected }])
+    const standalone: SubBlockConfig = {
+      id: 'standalone',
+      title: 'Standalone',
+      type: 'short-input',
+      required: true,
+      tooltip: 'Separate field information',
+    }
+    const copy = getPublicCopy(locale).workspace.widgets.workflowEditor
+    const mount = (markerTooltip?: string) =>
+      act(() =>
+        root.render(
+          <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+            <QueryClientProvider client={client}>
+              <ReactFlowProvider>
+                <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
+                  <ToolInput blockId='agent' subBlockId='tools' isConnecting={false} />
+                  <SubBlock
+                    blockId='agent'
+                    config={standalone}
+                    isConnecting={false}
+                    markerTooltip={markerTooltip}
+                  />
+                </WorkflowRouteProvider>
+              </ReactFlowProvider>
+            </QueryClientProvider>
+          </NextIntlClientProvider>
+        )
+      )
+    // Labels use the real control's generated id; this also works with translated placeholders.
+    const labelFor = (input: Element) => container.querySelector(`label[for="${input.id}"]`)!
+    const marker = (label: Element) => label.querySelector('.text-red-500')
+    const keyInput = () => container.querySelector<HTMLInputElement>('input[value="••••••"]')!
+    const sourceSubBlocks = SerperBlock.subBlocks
+    try {
+      mount()
+      const password = keyInput()
+      expect(password).toBeTruthy()
+      expect(labelFor(password).textContent).toContain(copy.requiredField)
+      const labels = Array.from(password.closest('.bg-card')!.querySelectorAll('label'))
+      expect(
+        labels.filter((label) => label.textContent?.includes(copy.suppliedByYou))
+      ).toHaveLength(4)
+      const query = container.querySelector<HTMLInputElement>('input[value="active"]')!
+      expect(marker(labelFor(query))).toBeNull()
+      for (const placeholder of ['Public token identifier', 'Public keyword']) {
+        const input = container.querySelector(`input[placeholder="${placeholder}"]`)!
+        expect(input).toBeTruthy()
+        expect(marker(labelFor(input))).toBeNull()
+      }
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'tools').at(-1).schema).toEqual(
+        nativeSchema
+      )
+      const keys = Array.from(container.querySelectorAll<HTMLInputElement>('input[value="••••••"]'))
+      expect(keys).toHaveLength(4)
+      for (const input of keys.slice(1)) expect(marker(labelFor(input))).toBeNull()
+      const standaloneLabel = () =>
+        Array.from(container.querySelectorAll('label')).find((label) =>
+          label.textContent?.startsWith('Standalone')
+        )!
+      expect(standaloneLabel().textContent).toContain(copy.requiredField)
+      expect(standaloneLabel().textContent).toContain('Separate field information')
+      mount('Tooltip-only change')
+      expect(standaloneLabel().textContent).toContain('Tooltip-only change')
+      expect(standaloneLabel().textContent).not.toContain(copy.requiredField)
+      expect(standaloneLabel().textContent).toContain('Separate field information')
+
+      for (const required of [
+        false,
+        { field: 'query', value: 'inactive' },
+        () => ({ field: 'query', value: 'active' }),
+      ] as const) {
+        SerperBlock.subBlocks = sourceSubBlocks.map((field) =>
+          field.id === 'apiKey' ? { ...field, required } : field
+        )
+        mount()
+        expect(Boolean(marker(labelFor(keyInput())))).toBe(typeof required === 'function')
+      }
+    } finally {
+      fixture.showTooltips = false
+      SerperBlock.subBlocks = sourceSubBlocks
+      act(() => root.unmount())
+      client.clear()
+      container.remove()
+      doc.destroy()
+      vi.unstubAllGlobals()
+    }
+  }
+)
 
 it('preserves sibling tool parameters through editing, save, reload and execution serialization', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

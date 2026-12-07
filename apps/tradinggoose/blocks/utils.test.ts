@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { resolveOutputType } from './utils'
+import { buildInputsFromToolParams, resolveOutputType } from './utils'
+
+it('maps nullable inputs to scalar controls without deriving ownership from requiredness', () => {
+  expect(
+    buildInputsFromToolParams({
+      date: { type: ['string', 'null'] },
+      limit: { type: ['number', 'null'], required: true },
+      secret: { type: 'string', visibility: 'user-only' },
+      hidden: { type: 'string', visibility: 'hidden' },
+    })
+  ).toEqual({
+    date: { type: 'string', required: false, visibility: 'user-or-llm' },
+    limit: { type: 'number', required: true, visibility: 'user-or-llm' },
+    secret: { type: 'string', required: false, visibility: 'user-only' },
+  })
+})
 
 describe('resolveOutputType', () => {
   it('preserves nested object fields in the runtime output type map', () => {

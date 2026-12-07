@@ -246,6 +246,103 @@ describe('executeTool Function', () => {
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
   })
 
+  it.each([null, ''])(
+    'preserves required custom rejection after native schema accepts %j',
+    async (value) => {
+      const originalWindow = global.window
+      const schema = {
+        type: 'function',
+        function: {
+          description: 'Required nullable value',
+          parameters: {
+            type: 'object',
+            properties: { value: { type: ['string', 'null'] } },
+            required: ['value'],
+          },
+        },
+      }
+      yjsMocks.readSavedEntityFieldsForExecution.mockResolvedValue({
+        codeText: 'return params.value',
+        schemaText: JSON.stringify(schema),
+      })
+      dbMocks.orderBy.mockResolvedValue([{ id: 'required', name: 'Required value' }])
+      try {
+        Object.defineProperty(global, 'window', {
+          value: undefined,
+          writable: true,
+          configurable: true,
+        })
+        const context = createMockExecutionContext({ isDeployedContext: false })
+        // biome-ignore lint/complexity/useLiteralKeys: Exercise the existing production factory.
+        const configured = await new AgentBlockHandler()['formatTools'](
+          [{ type: 'custom-tool', toolId: 'custom_required', params: { value: null } }],
+          context
+        )
+        const definition = configured[0].definition!
+        const builder = vi.spyOn(definition.request, 'body')
+        const error = '"Value" is required for Required value'
+        // The real dispatcher and late validator must still reject native-schema-valid clears.
+        expect(await executeTool(definition, { value }, false, context)).toMatchObject({
+          success: false,
+          error,
+        })
+        const { tools } = createAgentToolSet(
+          configured,
+          createMinimalWorkflow().blocks[1],
+          context,
+          new AbortController()
+        )
+        let step = 0
+        const model = new MastraLanguageModelV2Mock({
+          doGenerate: async () => ({
+            content:
+              step++ === 0
+                ? [
+                    {
+                      type: 'tool-call',
+                      toolCallId: 'required-call',
+                      toolName: 'custom_required',
+                      input: JSON.stringify({ value }),
+                    },
+                  ]
+                : [{ type: 'text', text: 'Tool rejected' }],
+            finishReason: step === 1 ? 'tool-calls' : 'stop',
+            usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+            warnings: [],
+          }),
+        })
+        await new Agent({
+          id: 'required',
+          name: 'Required',
+          instructions: '',
+          model,
+          tools,
+        }).generate('Call', { maxSteps: 2 })
+        expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
+          inputSchema: { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
+        })
+        expect(model.doGenerateCalls[1].prompt).toContainEqual(
+          expect.objectContaining({
+            role: 'tool',
+            content: expect.arrayContaining([
+              expect.objectContaining({
+                output: { type: 'error-text', value: error },
+              }),
+            ]),
+          })
+        )
+        expect(builder).not.toHaveBeenCalled()
+        expect(fetch).not.toHaveBeenCalled()
+      } finally {
+        Object.defineProperty(global, 'window', {
+          value: originalWindow,
+          writable: true,
+          configurable: true,
+        })
+      }
+    }
+  )
+
   it.each([{ price: 123 }, false, 0])(
     'uses one current custom-tool definition for native arguments and execution: %j',
     async (value) => {

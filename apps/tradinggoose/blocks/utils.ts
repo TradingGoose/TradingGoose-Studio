@@ -57,10 +57,10 @@ export const buildInputsFromToolParams = (
       .map(([key, config]) => [
         key,
         {
-          type: toParamType(config.type),
+          type: toParamType(Array.isArray(config.type) ? config.type[0] : config.type),
           description: config.description,
           required: config.required ?? false,
-          visibility: config.visibility ?? (config.required ? 'user-or-llm' : 'user-only'),
+          visibility: config.visibility ?? 'user-or-llm',
         } satisfies ParamConfig,
       ])
   )

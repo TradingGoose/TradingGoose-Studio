@@ -60,7 +60,7 @@ export interface ToolConfig<P = any, R = any> {
   params: Record<
     string,
     {
-      type: ToolParameterType
+      type: ToolParameterType | ['string' | 'number' | 'boolean' | 'object' | 'array', 'null']
       required?: boolean
       visibility?: ParameterVisibility
       default?: any

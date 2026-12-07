@@ -21264,6 +21264,7 @@
         "additionalFields": "附加字段",
         "triggerNoEditableFields": "此触发器在面板中没有可编辑字段。",
         "blockNoEditableFields": "此块没有可编辑字段。",
+        "suppliedByYou": "由你提供",
         "requiredField": "此字段为必填项",
         "invalidJson": "JSON 无效",
         "unknownInputType": "未知输入类型：{type}",

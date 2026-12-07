@@ -35,7 +35,7 @@ import type {
 } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
-import { createLLMToolSchema, filterSchemaForLLM } from '@/tools/params'
+import { createLLMToolSchema, filterSchemaForLLM, isConfiguredToolValue } from '@/tools/params'
 import { getTool } from '@/tools/utils'
 import { watchExecutionCancellation } from './cancellation'
 import {
@@ -448,7 +448,18 @@ export function createAgentToolSet(
         inputSchema: toStandardSchema<Record<string, unknown>>(tool.parameters),
         toModelOutput: (output) => ({ type: 'json', value: output }),
         execute: async (inputData, nativeContext) => {
-          const params = { ...inputData, ...tool.params }
+          const generated =
+            tool.definition || tool.mcp
+              ? inputData
+              : Object.fromEntries(
+                  Object.entries(inputData).filter(([key]) =>
+                    Object.hasOwn(tool.parameters.properties ?? {}, key)
+                  )
+                )
+          const configured = Object.fromEntries(
+            Object.entries(tool.params ?? {}).filter(([, value]) => isConfiguredToolValue(value))
+          )
+          const params = { ...generated, ...configured }
           const result = await executeTool(
             tool.mcp ? 'mcp' : (tool.definition ?? tool.id),
             {

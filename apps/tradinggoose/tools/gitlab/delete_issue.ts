@@ -11,6 +11,7 @@ export const gitlabDeleteIssueTool: ToolConfig<GitLabDeleteIssueParams, GitLabDe
     params: {
       accessToken: {
         type: 'string',
+        visibility: 'user-only',
         required: true,
         description: 'GitLab Personal Access Token',
       },

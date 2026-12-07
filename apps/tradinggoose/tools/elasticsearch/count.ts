@@ -69,6 +69,7 @@ export const countTool: ToolConfig<ElasticsearchCountParams, ElasticsearchCountR
     },
     authMethod: {
       type: 'string',
+      visibility: 'user-only',
       required: true,
       description: 'Authentication method: api_key or basic_auth',
     },
@@ -80,6 +81,7 @@ export const countTool: ToolConfig<ElasticsearchCountParams, ElasticsearchCountR
     },
     username: {
       type: 'string',
+      visibility: 'user-only',
       required: false,
       description: 'Username for basic auth',
     },
