@@ -403,6 +403,8 @@ function applySyncMessage(
       if (!cached) Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
       const undoManager = (doc.validationUndoManager ??= new Y.UndoManager(staged, {
         trackedOrigins: new Set(),
+        // No edits interleave with compensation; this avoids Yjs #642 when restoring nested maps.
+        ignoreRemoteMapChanges: true,
       }))
       undoManager.addTrackedOrigin(conn)
       let acceptedUpdate = update

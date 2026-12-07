@@ -758,6 +758,7 @@ describe('document mutation queue', () => {
       ])
       const seed = Y.encodeStateAsUpdate(clients[0])
       Y.applyUpdate(clients[1], seed)
+      const pendingUndo = new Y.UndoManager(clients[second])
       for (const [index, socket] of sockets.entries()) {
         socket.send.mockImplementation((message, _options, callback) => {
           const decoder = decoding.createDecoder(message)
@@ -839,6 +840,10 @@ describe('document mutation queue', () => {
             setWorkflowSubBlockValues(client, [
               { blockId: 'notes', subBlockId: 'code', value: 'bundled' },
             ])
+          if (scenario === 'rename' && index === second) {
+            setWorkflowBlock(client, 'notes', { ...current.notes, position: { x: 10, y: 20 } })
+            client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('notes')
+          }
           return Y.encodeStateAsUpdate(client, before)
         })
         await transmit(first, updates[first])
@@ -857,8 +862,10 @@ describe('document mutation queue', () => {
         }
         await transmit(second, updates[second])
         for (const socket of sockets) expect(socket.close).not.toHaveBeenCalled()
-        for (const client of [doc, ...clients])
+        for (const client of [doc, ...clients]) {
+          validateWorkflowToolLists(getToolInputFields, client)
           expect(readWorkflowSnapshot(client)).toEqual(accepted)
+        }
         expect(accepted.blocks.notes.subBlocks.code.value).toBe('kept')
         if (scenario === 'rename') {
           const serialized = new Serializer().serializeWorkflow(
@@ -906,6 +913,7 @@ describe('document mutation queue', () => {
             'after-conflict'
           )
       } finally {
+        pendingUndo.destroy()
         for (const socket of sockets) socket.emit('close')
         for (const client of clients) client.destroy()
       }
