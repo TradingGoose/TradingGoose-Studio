@@ -146,6 +146,7 @@ describe('workflow import/export helpers', () => {
   it.each([
     ['qdrant', 'apiKey'],
     ['ssh', 'password'],
+    ['zoom', 'password'],
     ['gmail', 'credential'],
   ])('omits %s %s from blocks and Agent tools', (type, id) => {
     const state = createWorkflowState()
