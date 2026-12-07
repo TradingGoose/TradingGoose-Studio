@@ -5,7 +5,7 @@ const logger = createLogger('GoogleVaultDownloadExportFileTool')
 
 interface DownloadParams {
   accessToken: string
-  matterId: string
+  matterId?: string
   bucketName: string
   objectName: string
   fileName?: string
@@ -36,7 +36,7 @@ export const downloadExportFileTool: ToolConfig<DownloadParams> = {
     },
     matterId: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'ID of the Vault matter associated with the export',
     },

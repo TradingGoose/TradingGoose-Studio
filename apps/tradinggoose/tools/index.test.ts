@@ -25,6 +25,7 @@ import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils_
 import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
 import type { DiscordSendMessageParams } from '@/tools/discord/types'
 import * as gitlabTools from '@/tools/gitlab'
+import * as vaultTools from '@/tools/google_vault'
 import { executeTool } from '@/tools/index'
 import { jiraBulkRetrieveTool, jiraRetrieveTool, jiraUpdateTool, jiraWriteTool } from '@/tools/jira'
 import type { JiraRetrieveBulkParams, JiraRetrieveParams } from '@/tools/jira/types'
@@ -363,6 +364,113 @@ describe('executeTool Function', () => {
       expect(body.providerParams).toEqual(providerParams)
     }
   )
+
+  describe('Vault export downloads', () => {
+    const tool = vaultTools.downloadExportFileTool
+    const tokenUrl = 'http://localhost:3000/api/auth/oauth/token'
+    const downloadUrl =
+      'https://storage.googleapis.com/storage/v1/b/vault-bucket/o/exports%2Freport%20%231.zip?alt=media'
+    const downloadParams = {
+      accessToken: 'vault-token',
+      bucketName: 'vault-bucket',
+      objectName: 'exports/report #1.zip',
+    } satisfies Parameters<typeof tool.request.headers>[0]
+
+    it.each([{}, { matterId: 'matter-1' }])(
+      'downloads a Vault export with optional matter configuration: %j',
+      async (matter) => {
+        vi.mocked(fetch).mockImplementation(async (url) =>
+          String(url) === tokenUrl
+            ? Response.json({ accessToken: downloadParams.accessToken })
+            : new Response('export bytes', { headers: { 'Content-Type': 'application/zip' } })
+        )
+
+        const result = await executeTool(
+          tool.id,
+          { ...downloadParams, accessToken: undefined, credential: 'vault-credential', ...matter },
+          false,
+          createMockExecutionContext()
+        )
+
+        expect(result).toMatchObject({
+          success: true,
+          output: {
+            file: {
+              name: 'report #1.zip',
+              mimeType: 'application/zip',
+              data: Buffer.from('export bytes'),
+              size: 12,
+            },
+          },
+        })
+        expect(tool.params.accessToken).toMatchObject({ required: true, visibility: 'hidden' })
+        const calls = vi.mocked(fetch).mock.calls
+        expect(calls.map(([url]) => url)).toEqual([tokenUrl, downloadUrl, downloadUrl])
+        expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
+          credentialId: 'vault-credential',
+          workflowId: 'test-workflow',
+          workspaceId: 'workspace-456',
+        })
+        for (const [, request] of calls.slice(1)) {
+          expect(request?.method).toBe('GET')
+          expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer vault-token')
+        }
+      }
+    )
+
+    it.each([
+      ['bucketName', 'Bucket Name'],
+      ['objectName', 'Object Name'],
+    ])('rejects missing Vault %s before OAuth or requests', async (key, label) => {
+      const configured = { ...downloadParams, credential: 'vault-credential' }
+      const omitted = { ...configured }
+      Reflect.deleteProperty(omitted, key)
+      for (const params of [
+        omitted,
+        { ...configured, [key]: undefined },
+        { ...configured, [key]: null },
+        { ...configured, [key]: '' },
+      ]) {
+        expect(await executeTool(tool.id, params)).toMatchObject({
+          success: false,
+          error: `"${label}" is required for ${tool.name}`,
+        })
+      }
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('preserves required token checks in the Vault download transform', async () => {
+      for (const accessToken of [undefined, null, '']) {
+        await expect(
+          tool.transformResponse!(Response.json({}), { ...downloadParams, accessToken } as never)
+        ).rejects.toThrow('Missing required parameters for download')
+      }
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      vaultTools.createMattersExportTool,
+      vaultTools.listMattersExportTool,
+      vaultTools.createMattersHoldsTool,
+      vaultTools.listMattersHoldsTool,
+    ])('still requires matterId for Vault $id', async (matterTool) => {
+      for (const matter of [{}, { matterId: undefined }, { matterId: null }, { matterId: '' }]) {
+        expect(
+          await executeTool(`google_vault_${matterTool.id}`, {
+            credential: 'vault-credential',
+            exportName: 'Export',
+            holdName: 'Hold',
+            corpus: 'MAIL',
+            ...matter,
+          })
+        ).toMatchObject({
+          success: false,
+          error: `"Matter Id" is required for ${matterTool.name}`,
+        })
+      }
+      expect(fetch).not.toHaveBeenCalled()
+    })
+  })
 
   describe('Jira retrieval destinations', () => {
     const tokenUrl = 'http://localhost:3000/api/auth/oauth/token'
