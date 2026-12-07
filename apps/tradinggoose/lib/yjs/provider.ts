@@ -522,6 +522,13 @@ export async function bootstrapYjsProvider(
       persistRequests.get(message.requestId)?.(new Error(message.error))
       return
     }
+    if (message.type === 'update-rejected') {
+      doc.transact((transaction) => {
+        transaction.meta.set(message.type, true)
+        Y.applyUpdate(doc, message.correction, provider)
+      }, provider)
+      return
+    }
     if (message.type !== 'checkpoint') return
     if (lineageId && lineageId !== message.lineageId) {
       provider.messageHandlers[messageSync] = () => undefined

@@ -12,6 +12,7 @@ import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
   encodeYjsPersistError,
+  encodeYjsUpdateRejection,
 } from '@/lib/yjs/lifecycle-protocol'
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
@@ -408,6 +409,69 @@ describe('bootstrapYjsProvider', () => {
     setWorkflowState(doc, createWorkflowSnapshot({ blocks, edges }))
     return { blocks, edges }
   }
+
+  it('clears rejected undo history without disabling ordinary collaborative undo', async () => {
+    const server = createSerperWorkflow()
+    const prompt = (doc: Y.Doc, value: string) =>
+      doc.transact(
+        () =>
+          setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'userPrompt', value }]),
+        YJS_ORIGINS.USER
+      )
+    prompt(server, '<beta.result>')
+    const {
+      acquireWritableWorkflowSessionLease,
+      getSharedWorkflowSessionState,
+      undoSharedWorkflowSession,
+    } = await import('./workflow-shared-session')
+    const opening = acquireWritableWorkflowSessionLease({
+      workflowId: 'workflow-1',
+      workspaceId: 'workspace-1',
+    })
+    await vi.waitFor(() => expect(providerInstances).toHaveLength(1))
+    const provider = providerInstances[0]
+    provider.receive(encodeYjsDurableCheckpoint('lineage-1', Y.snapshot(server)))
+    provider.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(server)))
+    provider.emit('sync', true)
+    const { release } = await opening
+    const { doc } = provider
+    const undo = new Y.UndoManager(server, { trackedOrigins: new Set([provider]) })
+    try {
+      prompt(doc, '<shared.result>')
+      server.getMap('variables').set('remote', 'saved')
+      provider.receive(
+        createSyncUpdateMessage(Y.encodeStateAsUpdate(server, Y.encodeStateVector(doc)))
+      )
+      expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
+
+      Y.applyUpdate(server, Y.encodeStateAsUpdate(doc, Y.encodeStateVector(server)), provider)
+      undo.undo()
+      const received: unknown[] = []
+      doc.on('update', (_update, origin, _doc, transaction) => {
+        received.push({ origin, rejected: transaction.meta.get('update-rejected') })
+      })
+      provider.receive(
+        encodeYjsUpdateRejection(Y.encodeStateAsUpdate(server, Y.encodeStateVector(doc)))
+      )
+      expect(received).toEqual([{ origin: provider, rejected: true }])
+      expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
+        canUndo: false,
+        canRedo: false,
+      })
+      undoSharedWorkflowSession('workflow-1')
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'userPrompt')).toBe('<beta.result>')
+      prompt(doc, 'later edit')
+      undoSharedWorkflowSession('workflow-1')
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'userPrompt')).toBe('<beta.result>')
+      expect(doc.getMap('variables').get('remote')).toBe('saved')
+    } finally {
+      vi.useFakeTimers()
+      release()
+      await vi.advanceTimersByTimeAsync(3_000)
+      undo.destroy()
+      server.destroy()
+    }
+  })
 
   it.each([false, true])(
     'publishes pending replay only when its final graph is valid (%s)',

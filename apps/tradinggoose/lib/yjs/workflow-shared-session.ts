@@ -225,6 +225,8 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
       {
         trackedOrigins: createYjsUndoTrackedOrigins(),
         captureTransaction: (transaction) => {
+          // Server compensation recreates text; older undo entries can restore it a second time.
+          if (transaction.meta.has('update-rejected')) undoManager.clear()
           // Separate block removal from nested edits (yjs/yjs#642).
           if (transaction.changed.has(result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)!))
             undoManager.stopCapturing()

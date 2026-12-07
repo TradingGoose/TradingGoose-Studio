@@ -770,17 +770,42 @@ describe('document mutation queue', () => {
       ])
       const seed = Y.encodeStateAsUpdate(clients[0])
       Y.applyUpdate(clients[1], seed)
-      const pendingUndo = new Y.UndoManager(clients[second])
+      const undoManagers = clients.map((client) => {
+        const manager = new Y.UndoManager(
+          [
+            client.getMap('workflow'),
+            client.getMap(WORKFLOW_SUB_BLOCK_FIELDS),
+            client.getMap('variables'),
+          ],
+          {
+            captureTransaction: (transaction) => {
+              if (transaction.meta.has('update-rejected')) manager.clear()
+              return true
+            },
+          }
+        )
+        return manager
+      })
+      const pendingUndo = undoManagers[second]
       for (const [index, socket] of sockets.entries()) {
         socket.send.mockImplementation((message, _options, callback) => {
           const decoder = decoding.createDecoder(message)
-          if (decoding.readVarUint(decoder) === 0)
+          const type = decoding.readVarUint(decoder)
+          if (type === 0)
             syncProtocol.readSyncMessage(
               decoder,
               encoding.createEncoder(),
               clients[index],
               'server'
             )
+          else if (type === YJS_MESSAGE_LIFECYCLE) {
+            const event = decodeYjsLifecycleMessage(decoder)
+            if (event.type === 'update-rejected')
+              clients[index].transact((transaction) => {
+                transaction.meta.set('update-rejected', true)
+                Y.applyUpdate(clients[index], event.correction, 'server')
+              }, 'server')
+          }
           callback?.()
         })
       }
@@ -895,6 +920,10 @@ describe('document mutation queue', () => {
           expect(readWorkflowSnapshot(client)).toEqual(accepted)
         }
         expect(accepted.blocks.notes.subBlocks.code.value).toBe('kept')
+        expect(pendingUndo.undo()).toBeNull()
+        expect(pendingUndo.canRedo()).toBe(false)
+        expect(undoManagers[first].canUndo()).toBe(true)
+        expect(readWorkflowSnapshot(clients[second])).toEqual(accepted)
         if (scenario === 'rename') {
           const serialized = new Serializer().serializeWorkflow(
             accepted.blocks,
@@ -940,8 +969,13 @@ describe('document mutation queue', () => {
           expect(readWorkflowSnapshot(client).blocks.notes.subBlocks.code.value).toBe(
             'after-conflict'
           )
+        const beforeUndo = Y.encodeStateVector(clients[second])
+        pendingUndo.undo()
+        await transmit(second, Y.encodeStateAsUpdate(clients[second], beforeUndo))
+        for (const client of [doc, ...clients])
+          expect(readWorkflowSnapshot(client)).toEqual(accepted)
       } finally {
-        pendingUndo.destroy()
+        for (const manager of undoManagers) manager.destroy()
         for (const socket of sockets) socket.emit('close')
         for (const client of clients) client.destroy()
       }

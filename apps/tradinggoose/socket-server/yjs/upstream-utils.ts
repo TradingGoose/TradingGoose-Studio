@@ -24,6 +24,7 @@ import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
   encodeYjsPersistError,
+  encodeYjsUpdateRejection,
   YJS_MESSAGE_LIFECYCLE,
 } from '@/lib/yjs/lifecycle-protocol'
 import {
@@ -408,6 +409,7 @@ function applySyncMessage(
       }))
       undoManager.addTrackedOrigin(conn)
       let acceptedUpdate = update
+      let rejection: Uint8Array | undefined
       try {
         staged.transact((transaction) => {
           Y.applyUpdate(staged, update, conn)
@@ -419,9 +421,10 @@ function applySyncMessage(
         validateDocument(staged)
         // Include the incoming structs and their inverse so the author's subsequent edits can sync.
         acceptedUpdate = Y.encodeStateAsUpdate(staged, Y.encodeStateVector(doc))
-        syncProtocol.writeUpdate(encoder, acceptedUpdate)
+        rejection = encodeYjsUpdateRejection(acceptedUpdate)
       }
       Y.applyUpdate(doc, acceptedUpdate, conn)
+      if (rejection) send(doc, conn, rejection)
     } catch {
       doc.discardValidationDoc()
       closeConn(doc, conn, YJS_CLOSE_CODE_DOCUMENT_REJECTED, 'Canonical document rejected')
