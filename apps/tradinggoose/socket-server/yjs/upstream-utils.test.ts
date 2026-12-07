@@ -822,6 +822,9 @@ describe('document mutation queue', () => {
             } else if (scenario === 'aggregated') {
               const name = getUniqueBlockName('Function', current)
               setWorkflowBlock(client, id, block(id, 'function', name))
+              client
+                .getMap('workflow')
+                .set('edges', [{ id: `edge-${id}`, source: 'notes', target: id }])
             } else if (index === 0) {
               client.getMap(WORKFLOW_SUB_BLOCK_FIELDS).delete('container')
             } else {
@@ -840,6 +843,14 @@ describe('document mutation queue', () => {
         })
         await transmit(first, updates[first])
         const accepted = readWorkflowSnapshotCloned(doc)
+        if (scenario === 'aggregated')
+          expect(accepted.edges).toEqual([
+            {
+              id: `edge-${first === 0 ? 'a' : 'b'}`,
+              source: 'notes',
+              target: first === 0 ? 'a' : 'b',
+            },
+          ])
         if (scenario.includes('-')) {
           expect(Boolean(accepted.blocks.container)).toBe(first === 1)
           expect(accepted.blocks.child?.data?.parentId).toBe(first === 1 ? 'container' : undefined)

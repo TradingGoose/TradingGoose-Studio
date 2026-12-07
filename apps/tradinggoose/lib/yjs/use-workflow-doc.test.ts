@@ -302,6 +302,48 @@ describe('useBlock', () => {
 })
 
 describe('useWorkflowMutations', () => {
+  it('sends a block and its automatic connection in one editor update', async () => {
+    const doc = new Y.Doc()
+    const peer = new Y.Doc()
+    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+      useWorkflowSession: () => ({
+        doc,
+        transactWorkflow: (fn: (d: Y.Doc) => void, origin = YJS_ORIGINS.USER) =>
+          doc.transact(() => fn(doc), origin),
+      }),
+    }))
+    const { useWorkflowEditorActions } = await import(
+      '@/hooks/workflow/use-workflow-editor-actions'
+    )
+    let actions!: ReturnType<typeof useWorkflowEditorActions>
+    function Harness() {
+      actions = useWorkflowEditorActions()
+      return null
+    }
+    renderToStaticMarkup(React.createElement(Harness))
+    actions.collaborativeAddBlock('source', 'function', 'Source', { x: 0, y: 0 })
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+    const updates = vi.fn((update: Uint8Array, _origin: unknown) => Y.applyUpdate(peer, update))
+    doc.on('update', updates)
+    const edge = { id: 'auto', source: 'source', target: 'added' }
+    actions.collaborativeAddBlock(
+      'added',
+      'function',
+      'Function 1',
+      { x: 100, y: 0 },
+      undefined,
+      undefined,
+      undefined,
+      edge
+    )
+    expect(updates).toHaveBeenCalledTimes(1)
+    expect(updates.mock.calls[0][1]).toBe(YJS_ORIGINS.USER)
+    expect(readWorkflowSnapshot(peer).blocks.added.name).toBe('Function 1')
+    expect(readWorkflowSnapshot(peer).edges).toEqual([edge])
+    doc.destroy()
+    peer.destroy()
+  })
+
   it.each([
     [1, false],
     [1, true],

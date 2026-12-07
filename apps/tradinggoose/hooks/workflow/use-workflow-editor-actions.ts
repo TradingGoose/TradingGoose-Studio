@@ -18,7 +18,7 @@ export function useWorkflowEditorActions() {
   const workflowRoute = useOptionalWorkflowRoute()
   const routeWorkflowId = workflowRoute?.workflowId ?? null
 
-  const { doc, readWorkflowSnapshot } = useWorkflowSession()
+  const { doc, readWorkflowSnapshot, transactWorkflow } = useWorkflowSession()
   const mutations = useWorkflowMutations()
 
   const getBlocksSnapshot = useCallback(() => {
@@ -50,16 +50,15 @@ export function useWorkflowEditorActions() {
         return
       }
 
-      // Apply locally - Yjs handles sync
-      mutations.addBlock(id, type, name, position, data, parentId, extent, {
-        locked: false,
-        triggerMode: triggerMode || false,
+      transactWorkflow(() => {
+        mutations.addBlock(id, type, name, position, data, parentId, extent, {
+          locked: false,
+          triggerMode: triggerMode || false,
+        })
+        if (autoConnectEdge) mutations.addEdge(autoConnectEdge)
       })
-      if (autoConnectEdge) {
-        mutations.addEdge(autoConnectEdge)
-      }
     },
-    [mutations]
+    [mutations, transactWorkflow]
   )
 
   const collaborativeRemoveBlock = useCallback(
