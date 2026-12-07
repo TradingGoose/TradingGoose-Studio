@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   createWorkflowExportFile,
   parseImportedWorkflowFile,
+  remapVariableIds,
   resolveImportedWorkflowName,
 } from '@/lib/workflows/import-export'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
@@ -67,13 +68,35 @@ const createWorkflowStateWithSkills = (): WorkflowState => ({
 })
 
 describe('workflow import/export helpers', () => {
-  it('exports a unified workflow file with one workflow entry and sanitized state', () => {
+  it('exports a unified workflow file with one workflow entry and complete state', () => {
+    const state = {
+      ...createWorkflowState(),
+      direction: 'LR' as const,
+      variables: {
+        threshold: {
+          id: 'threshold',
+          workflowId: 'source',
+          name: 'threshold',
+          type: 'number' as const,
+          value: 12,
+        },
+      },
+    }
+    for (const [id, value] of Object.entries({
+      maxTokens: 4096,
+      authType: 'bearer',
+      credential: 'credential-id',
+      tagFilters: '["tag-a"]',
+      documentTags: '["tag-b"]',
+    }))
+      state.blocks.block_1.subBlocks[id] = { id, type: 'short-input', value }
+    const original = structuredClone(state)
     const payload = createWorkflowExportFile({
       exportedFrom: 'workflowEditor',
       workflow: {
         name: '  Primary Workflow  ',
         description: '  Workflow used for trading  ',
-        state: createWorkflowState(),
+        state,
       },
     })
 
@@ -93,7 +116,7 @@ describe('workflow import/export helpers', () => {
               block_1: {
                 subBlocks: {
                   apiKey: {
-                    value: '',
+                    value: 'secret-value',
                   },
                 },
               },
@@ -105,6 +128,12 @@ describe('workflow import/export helpers', () => {
       watchlists: [],
       indicators: [],
     })
+    expect(payload.workflows[0].state).toEqual(original)
+    expect(parseImportedWorkflowFile(payload).data?.state).toEqual(original)
+    expect(remapVariableIds(original.variables, 'imported')).toEqual({
+      threshold: { ...original.variables.threshold, workflowId: 'imported' },
+    })
+    expect(state).toEqual(original)
   })
 
   it('exports workflow skills into the mixed unified format and resolves duplicate names', () => {

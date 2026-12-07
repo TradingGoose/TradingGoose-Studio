@@ -39,7 +39,7 @@ describe('Workflow API Route', () => {
     applyWorkflowStateMock.mockResolvedValue(undefined)
     refreshWorkflowListForWorkflowMock.mockResolvedValue(undefined)
     randomUUIDMock.mockReset()
-    randomUUIDMock.mockReturnValueOnce('workflow-123').mockReturnValueOnce('variable-123')
+    randomUUIDMock.mockReturnValueOnce('workflow-123')
     vi.stubGlobal('crypto', {
       randomUUID: randomUUIDMock,
     })
@@ -176,7 +176,7 @@ describe('Workflow API Route', () => {
     const insertedVariableValues = Object.values(persistedVariables as Record<string, any>)
     expect(insertedVariableValues).toHaveLength(1)
     expect(insertedVariableValues[0]).toEqual({
-      id: 'variable-123',
+      id: 'var-1',
       workflowId: insertedWorkflow.id,
       name: 'apiKey',
       type: 'plain',

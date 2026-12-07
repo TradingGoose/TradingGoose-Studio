@@ -22,7 +22,7 @@ export function rewriteWorkflowContentReferences(
   setWorkflowSubBlockValues(doc, updates)
 }
 
-function rewriteWorkflowReferenceValue(value: any, regex: RegExp, replacement: string): any {
+export function rewriteWorkflowReferenceValue(value: any, regex: RegExp, replacement: string): any {
   if (typeof value === 'string') {
     regex.lastIndex = 0
     if (regex.test(value)) {

@@ -2,7 +2,8 @@ import { devtools } from 'zustand/middleware'
 import { createWithEqualityFn as create } from 'zustand/traditional'
 import { createLogger } from '@/lib/logs/console/logger'
 import { createWorkflowExportFile } from '@/lib/workflows/import-export'
-import { getSnapshotForWorkflow } from '@/lib/yjs/workflow-session-registry'
+import { extractPersistedStateFromDoc } from '@/lib/yjs/workflow-session'
+import { getRegisteredWorkflowSession } from '@/lib/yjs/workflow-session-registry'
 import { fetchSkills } from '@/hooks/queries/skills'
 
 const logger = createLogger('WorkflowJsonStore')
@@ -38,13 +39,14 @@ export const useWorkflowJsonStore = create<WorkflowJsonStore>()(
         }
 
         try {
-          const workflowSnapshot = getSnapshotForWorkflow(workflowId)
+          const session = getRegisteredWorkflowSession(workflowId)
 
-          if (!workflowSnapshot) {
+          if (!session) {
             logger.warn('No workflow state found for ID:', workflowId)
             clearJson()
             return
           }
+          const workflowSnapshot = extractPersistedStateFromDoc(session.doc)
 
           const exportFile = createWorkflowExportFile({
             workflow: {

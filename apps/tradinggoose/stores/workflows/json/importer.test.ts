@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest'
-import { resolveImportedWorkflowName } from '@/lib/workflows/import-export'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  createWorkflowExportFile,
+  resolveImportedWorkflowName,
+} from '@/lib/workflows/import-export'
+import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
+import { InputResolver } from '@/executor/resolver/resolver'
+import { Serializer } from '@/serializer'
 import { parseWorkflowJson } from './importer'
+
+vi.unmock('@/blocks/registry')
 
 const createWorkflowState = () => ({
   blocks: {
@@ -20,6 +28,82 @@ const createWorkflowState = () => ({
 })
 
 describe('workflow json importer', () => {
+  it('round-trips nested references and settings while regenerating IDs', () => {
+    const base = createWorkflowState()
+    const source = { ...base.blocks.block_1, id: 'source(1)', name: 'Source' }
+    const consumer = { ...base.blocks.block_1, id: 'consumer', name: 'Consumer' }
+    consumer.subBlocks = {
+      tools: {
+        id: 'tools',
+        type: 'tool-input',
+        value: [
+          {
+            params: {
+              query: '<source(1).result>',
+              all: '<source(1)>',
+              untouched: '<source111.result>',
+            },
+          },
+        ],
+      },
+    }
+    const state = {
+      ...base,
+      direction: 'LR' as const,
+      blocks: { [source.id]: source, consumer },
+      edges: [{ id: 'edge', source: source.id, target: consumer.id }],
+      variables: {
+        size: {
+          id: 'size',
+          name: 'size',
+          type: 'number' as const,
+          value: 3,
+          workflowId: 'original',
+        },
+      },
+    }
+    const exported = createWorkflowExportFile({ workflow: { name: 'Round trip', state } })
+    const { data, errors } = parseWorkflowJson(JSON.stringify(exported))
+    expect(errors).toEqual([])
+    const imported = data!.state
+    const [importedSource, importedConsumer] = Object.values(imported.blocks)
+    expect(imported.direction).toBe('LR')
+    expect(imported.variables).toEqual(state.variables)
+    expect(importedSource.id).not.toBe(source.id)
+    expect(importedConsumer.subBlocks.tools.value).toEqual([
+      {
+        params: {
+          query: `<${importedSource.id}.result>`,
+          all: `<${importedSource.id}>`,
+          untouched: '<source111.result>',
+        },
+      },
+    ])
+    const serialized = new Serializer().serializeWorkflow(
+      imported.blocks,
+      imported.edges,
+      imported.loops
+    )
+    const resolver = new InputResolver(
+      serialized,
+      {},
+      imported.variables,
+      new Map([[importedConsumer.id, new Set([importedSource.id])]])
+    )
+    const context = createMockContext({
+      workflow: serialized,
+      blockStates: new Map([[importedSource.id, { output: { result: 'answer' } }]]),
+    })
+    expect(
+      resolver.resolveInputValue(
+        'tools',
+        importedConsumer.subBlocks.tools.value,
+        serialized.blocks[1],
+        context
+      )[0].params.query
+    ).toBe('answer')
+  })
+
   it.each([
     ['', ['Missing block name wait_1']],
     [' \t ', ['Missing block name wait_1']],

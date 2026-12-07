@@ -1,9 +1,11 @@
+import { escapeRegExp } from 'lodash'
 import { v4 as uuidv4 } from 'uuid'
 import { createLogger } from '@/lib/logs/console/logger'
 import {
   parseImportedWorkflowFile,
   type WorkflowTransferRecord,
 } from '@/lib/workflows/import-export'
+import { rewriteWorkflowReferenceValue } from '@/lib/yjs/workflow-reference-rewrite'
 
 const logger = createLogger('WorkflowJsonImporter')
 type ImportedWorkflowState = WorkflowTransferRecord['state']
@@ -67,14 +69,15 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
   Object.entries(newBlocks).forEach(([blockId, block]) => {
     if (block.subBlocks) {
       Object.entries(block.subBlocks).forEach(([subBlockId, subBlock]) => {
-        if (subBlock.value && typeof subBlock.value === 'string') {
-          // Replace any block references in the value
-          let updatedValue = subBlock.value
-          blockIdMap.forEach((newId, oldId) => {
-            // Replace references like <blockId.output> with new IDs
-            const regex = new RegExp(`<${oldId}\\.`, 'g')
-            updatedValue = updatedValue.replace(regex, `<${newId}.`)
-          })
+        let updatedValue = subBlock.value
+        blockIdMap.forEach((newId, oldId) => {
+          updatedValue = rewriteWorkflowReferenceValue(
+            updatedValue,
+            new RegExp(`<${escapeRegExp(oldId)}(?=[.>])`, 'g'),
+            `<${newId}`
+          )
+        })
+        if (updatedValue !== subBlock.value) {
           block.subBlocks[subBlockId] = {
             ...subBlock,
             value: updatedValue,
@@ -99,11 +102,11 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
   })
 
   return {
+    ...workflowState,
     blocks: newBlocks,
     edges: newEdges,
     loops: newLoops,
     parallels: newParallels,
-    variables: workflowState.variables,
   }
 }
 
