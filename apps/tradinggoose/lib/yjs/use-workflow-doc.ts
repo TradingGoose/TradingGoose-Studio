@@ -479,9 +479,9 @@ export function useWorkflowMutations() {
       // Initial fields stay outside undo; activation alone owns the block's lifetime.
       transactWorkflow((d) => {
         if (TriggerUtils.wouldViolateSingleInstance(omit(readWorkflowBlocks(d), id), type)) return
-        canAdd = true
         const fields = readWorkflowSubBlockFieldsMap(d).get(id)
         if (fields && !fields.get(WORKFLOW_BLOCK_DELETED)) return
+        canAdd = true
         writeBlock(d)
         readWorkflowSubBlockFieldsMap(d).get(id)!.set(WORKFLOW_BLOCK_DELETED, true)
       }, YJS_ORIGINS.SYSTEM)
