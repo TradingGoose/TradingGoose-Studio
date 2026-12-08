@@ -113,7 +113,7 @@ export async function applyAutoLayoutToActiveWorkflow({
   error?: string
 }> {
   try {
-    const { getRegisteredWorkflowSession } = await import('@/lib/yjs/workflow-session-registry')
+    const { getSharedWorkflowSessionState } = await import('@/lib/yjs/workflow-shared-session')
     const { readWorkflowSnapshot } = await import('@/lib/yjs/workflow-session')
 
     if (!workflowId) {
@@ -121,8 +121,8 @@ export async function applyAutoLayoutToActiveWorkflow({
       return { success: false, error: 'No workflow selected' }
     }
 
-    const session = getRegisteredWorkflowSession(workflowId)
-    if (!session?.doc) {
+    const session = getSharedWorkflowSessionState(workflowId)
+    if (!session.doc || !session.provider || session.error) {
       logger.error('Auto layout aborted: no Yjs session for workflow', {
         workflowId,
       })

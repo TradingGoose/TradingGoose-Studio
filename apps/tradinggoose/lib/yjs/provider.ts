@@ -28,6 +28,7 @@ import {
   WORKFLOW_SUB_BLOCK_FIELDS,
   WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
+import { materializeWorkflowBlockFields } from '@/lib/yjs/workflow-session'
 
 interface PendingUpdate {
   pending: boolean
@@ -297,18 +298,42 @@ function mergeYMapEntries(
     const edited = local.get(key)
     const stored = remote.get(key)
     if (blockEntries && baseline instanceof Y.Map && edited instanceof Y.Map) {
+      const baselineId = baseline._item?.id
       const editedId = edited._item?.id
+      const rebuiltOriginal =
+        base instanceof Y.Map &&
+        stored instanceof Y.Map &&
+        baselineId &&
+        !isEqual(editedId, stored._item?.id) &&
+        Y.getState(remote.doc!.store, baselineId.client) <= baselineId.clock &&
+        isEqual(
+          materializeWorkflowBlockFields(baseline, 'storage'),
+          materializeWorkflowBlockFields(stored, 'storage')
+        )
       // Synthetic undo baselines hold field values; real replay maps also identify replacements.
-      if (base instanceof Y.Map && !isEqual(baseline._item?.id, editedId)) {
+      if (base instanceof Y.Map && !isEqual(baselineId, editedId)) {
+        if (
+          stored instanceof Y.Map &&
+          !stored.get(WORKFLOW_BLOCK_DELETED) &&
+          !isEqual(baselineId, stored._item?.id) &&
+          !rebuiltOriginal
+        ) {
+          if (!isEqual(editedId, stored._item?.id))
+            throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
+          mergeYMapEntries(new Map(), edited, stored, pending)
+          continue
+        }
         if (stored instanceof Y.Map) applyToolEdits(pending, stored)
         remote.set(key, edited.clone())
         continue
       }
-      if (stored instanceof Y.Map && isEqual(editedId, stored._item?.id)) {
-        // Merge the deletion marker separately only for the proven same block instance.
+      if (stored instanceof Y.Map && (isEqual(editedId, stored._item?.id) || rebuiltOriginal)) {
+        // Merge a surviving block's deletion marker separately from its fields.
         mergeYMapEntries(baseline, edited, stored, pending)
         continue
       }
+      // Retained history proves this instance was replaced; rebuilt rooms lack that history.
+      if (editedId && Y.getState(remote.doc!.store, editedId.client) > editedId.clock) continue
     }
     const remoteValue = read(remote, key)
     const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)

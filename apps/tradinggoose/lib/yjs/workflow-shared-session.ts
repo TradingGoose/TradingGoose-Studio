@@ -226,6 +226,8 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
 
     // shortcut: retain deleted content until session disposal, remove when Yjs #809 is fixed.
     result.doc.gc = false
+    let changesGraph = false
+    let separateCapture = false
     const undoManager = new Y.UndoManager(
       [
         readWorkflowMap(result.doc),
@@ -236,45 +238,67 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
         trackedOrigins: createYjsUndoTrackedOrigins(),
         captureTransaction: (transaction) => {
           const fields = result.doc.share.get(WORKFLOW_SUB_BLOCK_FIELDS)!
-          // Remote graph changes can invalidate earlier local undo/redo.
-          if (
+          const graphHistory =
             !transaction.local &&
-            (transaction.changed
+            [...undoManager.undoStack, ...undoManager.redoStack].some((item) =>
+              item.meta.get('workflowGraph')
+            )
+          // Remote graph changes can invalidate earlier local undo/redo.
+          changesGraph = !!(
+            transaction.changed
               .get(result.doc.share.get(YJS_KEYS.WORKFLOW)!)
               ?.has(YJS_KEYS.EDGES) ||
-              transaction.changedParentTypes.get(fields)?.some((event) => {
-                if (event.target === fields) return true
-                if (!(event.target instanceof Y.Map) || event.target.parent !== fields) return false
-                if (event.changes.keys.has(WORKFLOW_BLOCK_DELETED)) return true
-                const change = event.changes.keys.get(WORKFLOW_BLOCK_STATE)
-                if (!change) return false
-                const previous = change.oldValue
-                const current = event.target.get(WORKFLOW_BLOCK_STATE)
+            transaction.changedParentTypes.get(fields)?.some((event) => {
+              if (event.target === fields)
                 return (
-                  normalizeBlockName(previous?.name ?? '') !==
-                    normalizeBlockName(current?.name ?? '') ||
-                  previous?.type !== current?.type ||
-                  previous?.data?.parentId !== current?.data?.parentId
+                  transaction.local ||
+                  graphHistory ||
+                  [...event.changes.keys.values()].some(({ action }) => action !== 'add')
                 )
-              }))
-          ) {
+              if (!(event.target instanceof Y.Map) || event.target.parent !== fields) return false
+              if (
+                event.changes.keys.has(WORKFLOW_BLOCK_DELETED) &&
+                (transaction.local ||
+                  graphHistory ||
+                  event.target.get(WORKFLOW_BLOCK_DELETED) === true)
+              )
+                return true
+              const change = event.changes.keys.get(WORKFLOW_BLOCK_STATE)
+              if (!change) return false
+              const previous = change.oldValue
+              const current = event.target.get(WORKFLOW_BLOCK_STATE)
+              return (
+                normalizeBlockName(previous?.name ?? '') !==
+                  normalizeBlockName(current?.name ?? '') ||
+                previous?.type !== current?.type ||
+                previous?.data?.parentId !== current?.data?.parentId
+              )
+            })
+          )
+          if (!transaction.local && changesGraph) {
             undoManager.clear()
             return false
           }
-          // Keep deleting a block separate from preceding edits in undo history.
-          if (
-            [...transaction.changed].some(
-              ([type, keys]) => type === fields || keys.has(WORKFLOW_BLOCK_DELETED)
-            )
+          // Keep deleting a block separate from preceding and following edits.
+          separateCapture = [...transaction.changed].some(
+            ([type, keys]) => type === fields || keys.has(WORKFLOW_BLOCK_DELETED)
           )
-            undoManager.stopCapturing()
+          if (separateCapture) undoManager.stopCapturing()
           return true
         },
       }
     )
     undoManager.clear()
 
-    const syncUndoState = () => {
+    const syncUndoState = (
+      event?:
+        | { stackItem: Y.UndoManager['undoStack'][number] }
+        | { undoStackCleared: boolean; redoStackCleared: boolean }
+    ) => {
+      if (event && 'stackItem' in event) {
+        if (changesGraph) event.stackItem.meta.set('workflowGraph', true)
+        if (separateCapture) undoManager.stopCapturing()
+      }
       setEntryState(entry, {
         canUndo: undoManager.canUndo(),
         canRedo: undoManager.canRedo(),
@@ -286,6 +310,7 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
     }
 
     undoManager.on('stack-item-added', syncUndoState)
+    undoManager.on('stack-item-updated', syncUndoState)
     undoManager.on('stack-item-popped', syncUndoState)
     undoManager.on('stack-cleared', syncUndoState)
     result.provider.on('sync', syncStatus)
@@ -294,6 +319,7 @@ async function initializeSharedSession(entry: SharedWorkflowSessionEntry): Promi
     entry.syncUndoState = syncUndoState
     entry.cleanup = () => {
       undoManager.off('stack-item-added', syncUndoState)
+      undoManager.off('stack-item-updated', syncUndoState)
       undoManager.off('stack-item-popped', syncUndoState)
       undoManager.off('stack-cleared', syncUndoState)
       result.provider.off('sync', syncStatus)

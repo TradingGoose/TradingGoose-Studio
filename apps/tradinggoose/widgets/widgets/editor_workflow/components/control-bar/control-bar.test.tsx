@@ -4,7 +4,14 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
+import * as Y from 'yjs'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { createWorkflowSnapshot, setWorkflowState } from '@/lib/yjs/workflow-session'
+import {
+  getRegisteredWorkflowSession,
+  registerWorkflowSession,
+  unregisterWorkflowSession,
+} from '@/lib/yjs/workflow-session-registry'
 import type { useWorkflowExecution } from '@/hooks/workflow/use-workflow-execution'
 import { WorkflowWidgetControlBar } from '../workflow-controlbar'
 import { ControlBar } from './control-bar'
@@ -21,6 +28,11 @@ const mocks = vi.hoisted(() => ({
   logError: vi.fn(),
   run: vi.fn(),
   shortcut: null as { handler: () => void; disabled: boolean } | null,
+  layoutSession: {
+    doc: null as Y.Doc | null,
+    provider: null as object | null,
+    error: null as string | null,
+  },
 }))
 
 vi.mock('@/lib/auth-client', () => ({ useSession: () => ({ data: null }) }))
@@ -36,6 +48,9 @@ vi.mock('@/lib/yjs/use-workflow-doc', () => ({
 }))
 vi.mock('@/lib/yjs/workflow-session-host', () => ({
   useWorkflowSession: () => ({ canEdit: mocks.canEdit }),
+}))
+vi.mock('@/lib/yjs/workflow-shared-session', () => ({
+  getSharedWorkflowSessionState: () => mocks.layoutSession,
 }))
 vi.mock('@/app/workspace/[workspaceId]/components/use-keyboard-shortcuts', () => ({
   getKeyboardShortcutText: () => 'shortcut',
@@ -77,6 +92,45 @@ it('renders no controls when there is no selected workflow', () => {
     renderToStaticMarkup(<WorkflowWidgetControlBar workspaceId='ws' channelId='channel-1' />)
   ).toBe('')
 })
+
+it.each([false, true])(
+  'checks the session after loading auto-layout (rejected=%s)',
+  async (rejected) => {
+    const { applyAutoLayoutToActiveWorkflow } =
+      await vi.importActual<typeof import('./auto-layout')>('./auto-layout')
+    const doc = new Y.Doc()
+    setWorkflowState(doc, {
+      ...createWorkflowSnapshot(),
+      blocks: {
+        a: {
+          id: 'a',
+          type: 'function',
+          name: 'Function',
+          position: { x: 0, y: 0 },
+          subBlocks: {},
+          outputs: {},
+          enabled: true,
+        },
+      },
+    })
+    registerWorkflowSession({ workflowId: 'layout', doc })
+    mocks.layoutSession = { doc, provider: {}, error: null }
+    const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ success: true }) }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      const pending = applyAutoLayoutToActiveWorkflow({ workflowId: 'layout' })
+      if (rejected) mocks.layoutSession = { doc, provider: null, error: 'Yjs session was rejected' }
+      expect((await pending).success).toBe(!rejected)
+      expect(fetch).toHaveBeenCalledTimes(rejected ? 0 : 1)
+      expect(getRegisteredWorkflowSession('layout')?.doc).toBe(doc)
+    } finally {
+      unregisterWorkflowSession('layout', doc)
+      doc.destroy()
+      mocks.layoutSession = { doc: null, provider: null, error: null }
+      vi.unstubAllGlobals()
+    }
+  }
+)
 
 it('shows only icon controls through execution and layout failures and keeps cancellation available', async () => {
   const container = document.body.appendChild(document.createElement('div'))

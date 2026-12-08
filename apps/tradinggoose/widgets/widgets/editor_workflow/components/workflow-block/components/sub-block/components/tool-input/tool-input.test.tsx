@@ -104,6 +104,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
       params,
       schema: {
         type: 'object',
+        required: ['query'],
         properties: {
           query: { type: 'string', description: 'Search term' },
           language: { type: 'string', description: 'Language filter' },
@@ -194,6 +195,18 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     )
     expect(tools(peer)).toMatchObject([imported])
     act(() => root.render(null))
+    for (const required of [true, {}, 'query']) {
+      setWorkflowSubBlockValues(docs[0], [
+        {
+          blockId: 'agent',
+          subBlockId: 'tools',
+          value: [{ ...tool, schema: { ...tool.schema, required } }],
+        },
+      ])
+      mount(docs[0])
+      expect(input('Search term').labels?.[0].textContent).not.toContain('*')
+      act(() => root.render(null))
+    }
     setWorkflowSubBlockValues(docs[0], [
       { blockId: 'agent', subBlockId: 'tools', value: [tool, serper] },
     ])
@@ -210,6 +223,8 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     mount(docs[0])
     const query = input('Search term')
     const language = input('Language filter')
+    expect(query.labels?.[0].textContent).toContain('*')
+    expect(language.labels?.[0].textContent).not.toContain('*')
     act(() => {
       query.focus()
       type(query, 'earnings report')

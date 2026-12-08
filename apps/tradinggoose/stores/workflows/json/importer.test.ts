@@ -31,7 +31,7 @@ const createWorkflowState = () => ({
 })
 
 describe('workflow json importer', () => {
-  it.each(['source(1)', 'loop', 'parallel'])('round-trips references to %s', (sourceId) => {
+  it.each(['source(1)', 'source', 'loop', 'parallel'])('remaps %s references', (sourceId) => {
     const base = createWorkflowState()
     const source = { ...base.blocks.block_1, id: sourceId, name: 'Source' }
     const consumer = { ...base.blocks.block_1, id: 'consumer', name: 'Consumer' }
@@ -43,6 +43,7 @@ describe('workflow json importer', () => {
           {
             params: {
               query: `<${sourceId}.result>`,
+              byName: '<source.nested.result>',
               index: `<${sourceId}.index>`,
               all: `<${sourceId}>`,
               untouched: '<source111.result>',
@@ -55,7 +56,11 @@ describe('workflow json importer', () => {
     const state = {
       ...base,
       direction: 'LR' as const,
-      blocks: { [source.id]: source, consumer },
+      blocks: {
+        'source.nested': { ...base.blocks.block_1, id: 'source.nested', name: 'Other' },
+        [source.id]: source,
+        consumer,
+      },
       edges: [{ id: 'edge', source: source.id, target: consumer.id }],
       variables: {
         size: {
@@ -71,7 +76,10 @@ describe('workflow json importer', () => {
     const { data, errors } = parseWorkflowJson(JSON.stringify(exported))
     expect(errors).toEqual([])
     const imported = data!.state
-    const [importedSource, importedConsumer] = Object.values(imported.blocks)
+    const importedSource = Object.values(imported.blocks).find((block) => block.name === 'Source')!
+    const importedConsumer = Object.values(imported.blocks).find(
+      (block) => block.name === 'Consumer'
+    )!
     expect(imported.direction).toBe('LR')
     expect(imported.variables).toEqual(state.variables)
     expect(importedSource.id).not.toBe(source.id)
@@ -79,6 +87,7 @@ describe('workflow json importer', () => {
       {
         params: {
           query: `<${importedSource.id}.result>`,
+          byName: `<${sourceId === 'source' ? importedSource.id : 'source'}.nested.result>`,
           index: `<${importedSource.id}.index>`,
           all: `<${importedSource.id}>`,
           untouched: '<source111.result>',
@@ -102,16 +111,18 @@ describe('workflow json importer', () => {
     )
     const context = createMockContext({
       workflow: serialized,
-      blockStates: new Map([[importedSource.id, { output: { result: 'answer' } }]]),
+      blockStates: new Map([
+        [importedSource.id, { output: { result: 'answer', nested: { result: 'nested answer' } } }],
+      ]),
     })
-    expect(
-      resolver.resolveInputValue(
-        'tools',
-        importedConsumer.subBlocks.tools.value,
-        serialized.blocks[1],
-        context
-      )[0].params.query
-    ).toBe('answer')
+    const resolved = resolver.resolveInputValue(
+      'tools',
+      importedConsumer.subBlocks.tools.value,
+      serialized.blocks.find((block) => block.id === importedConsumer.id)!,
+      context
+    )[0].params
+    expect(resolved.query).toBe('answer')
+    expect(resolved.byName).toBe('nested answer')
   })
 
   it.each(['start', 'variable', 'START'])(
