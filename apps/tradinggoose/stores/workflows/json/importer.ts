@@ -11,6 +11,7 @@ import {
   SYSTEM_REFERENCE_PREFIXES,
 } from '@/lib/workflows/references'
 import { rewriteWorkflowReferenceValue } from '@/lib/yjs/workflow-reference-rewrite'
+import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
 
 const logger = createLogger('WorkflowJsonImporter')
 type ImportedWorkflowState = WorkflowTransferRecord['state']
@@ -43,23 +44,21 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
   // Third pass: update loops with new block IDs
   // CRITICAL: Loop IDs must match their block IDs (loops are keyed by their block ID)
   const newLoops: ImportedWorkflowState['loops'] = {}
-  if (workflowState.loops) {
-    Object.entries(workflowState.loops).forEach(([oldLoopId, loop]) => {
-      // Map the loop ID using the block ID mapping (loop ID = block ID)
-      const newLoopId = blockIdMap.get(oldLoopId) || oldLoopId
-      newLoops[newLoopId] = {
-        ...loop,
-        id: newLoopId,
-        nodes: loop.nodes.map((nodeId) => blockIdMap.get(nodeId) || nodeId),
-      }
-    })
-  }
+  Object.entries(generateLoopBlocks(workflowState.blocks)).forEach(([oldLoopId, loop]) => {
+    // Map the loop ID using the block ID mapping (loop ID = block ID)
+    const newLoopId = blockIdMap.get(oldLoopId) || oldLoopId
+    newLoops[newLoopId] = {
+      ...loop,
+      id: newLoopId,
+      nodes: loop.nodes.map((nodeId) => blockIdMap.get(nodeId) || nodeId),
+    }
+  })
 
   // Fourth pass: update parallels with new block IDs
   // CRITICAL: Parallel IDs must match their block IDs (parallels are keyed by their block ID)
   const newParallels: ImportedWorkflowState['parallels'] = {}
-  if (workflowState.parallels) {
-    Object.entries(workflowState.parallels).forEach(([oldParallelId, parallel]) => {
+  Object.entries(generateParallelBlocks(workflowState.blocks)).forEach(
+    ([oldParallelId, parallel]) => {
       // Map the parallel ID using the block ID mapping (parallel ID = block ID)
       const newParallelId = blockIdMap.get(oldParallelId) || oldParallelId
       newParallels[newParallelId] = {
@@ -67,8 +66,8 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
         id: newParallelId,
         nodes: parallel.nodes.map((nodeId) => blockIdMap.get(nodeId) || nodeId),
       }
-    })
-  }
+    }
+  )
 
   // Fifth pass: update any block references in subblock values
   Object.entries(newBlocks).forEach(([blockId, block]) => {

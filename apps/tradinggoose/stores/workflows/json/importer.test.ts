@@ -4,6 +4,8 @@ import {
   resolveImportedWorkflowName,
   type WorkflowTransferRecord,
 } from '@/lib/workflows/import-export'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
+import { getBlock } from '@/blocks/registry'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
 import { Serializer } from '@/serializer'
@@ -134,62 +136,83 @@ describe('workflow json importer', () => {
   )
 
   it.each([
-    ['loop', true],
-    ['loop', false],
-    ['parallel', true],
-    ['parallel', false],
-  ] as const)('preserves %s context references (collection=%s)', (prefix, collection) => {
-    const base = createWorkflowState()
-    const block = {
-      ...base.blocks.block_1,
-      id: prefix,
-      data: { parentId: 'container' },
-      subBlocks: {
-        systemPrompt: {
-          id: 'systemPrompt',
-          type: 'long-input' as const,
-          value: `<${prefix}.index> <${prefix}.currentItem.key> <${prefix}.items> <${prefix}.result>`,
+    ['loop', true, true],
+    ['loop', false, true],
+    ['parallel', true, true],
+    ['parallel', false, true],
+    ['loop', true, false],
+    ['loop', false, false],
+    ['parallel', true, false],
+    ['parallel', false, false],
+  ] as const)(
+    'preserves %s context references (collection=%s, metadata=%s)',
+    (prefix, collection, metadata) => {
+      const base = createWorkflowState()
+      const block = {
+        ...base.blocks.block_1,
+        id: prefix,
+        data: { parentId: 'container' },
+        subBlocks: {
+          systemPrompt: {
+            id: 'systemPrompt',
+            type: 'long-input' as const,
+            value: `<${prefix}.index> <${prefix}.currentItem.key> <${prefix}.items> <${prefix}.result>`,
+          },
         },
-      },
+      }
+      const container = {
+        ...base.blocks.block_1,
+        id: 'container',
+        type: prefix,
+        name: 'Container',
+        subBlocks: buildInitialSubBlockStates(getBlock(prefix)!.subBlocks, {
+          loopType: collection ? 'forEach' : 'for',
+          parallelType: collection ? 'collection' : 'count',
+          iterations: 1,
+          count: 1,
+        }) as WorkflowTransferRecord['state']['blocks'][string]['subBlocks'],
+      }
+      const state: WorkflowTransferRecord['state'] = {
+        ...base,
+        variables: {},
+        blocks: { [prefix]: block, container },
+        loops:
+          prefix === 'loop'
+            ? {
+                container: {
+                  id: 'container',
+                  nodes: [prefix],
+                  iterations: 1,
+                  loopType: collection ? 'forEach' : 'for',
+                },
+              }
+            : {},
+        parallels:
+          prefix === 'parallel'
+            ? {
+                container: {
+                  id: 'container',
+                  nodes: [prefix],
+                  count: 1,
+                  parallelType: collection ? 'collection' : 'count',
+                },
+              }
+            : {},
+      }
+      const exported = createWorkflowExportFile({ workflow: { name: 'Context references', state } })
+      const json = JSON.stringify(exported, (key, value) =>
+        !metadata && (key === 'loops' || key === 'parallels') ? undefined : value
+      )
+      const { data, errors } = parseWorkflowJson(json)
+      expect(errors).toEqual([])
+      const importedBlock = Object.values(data!.state.blocks).find(
+        (candidate) => candidate.type === 'agent'
+      )!
+      expect(importedBlock.subBlocks.systemPrompt.value).toBe(
+        `<${prefix}.index> <${prefix}.currentItem.key> <${collection ? prefix : importedBlock.id}.items> <${importedBlock.id}.result>`
+      )
     }
-    const container = { ...base.blocks.block_1, id: 'container', type: prefix, name: 'Container' }
-    const state: WorkflowTransferRecord['state'] = {
-      ...base,
-      variables: {},
-      blocks: { [prefix]: block, container },
-      loops:
-        prefix === 'loop'
-          ? {
-              container: {
-                id: 'container',
-                nodes: [prefix],
-                iterations: 1,
-                loopType: collection ? 'forEach' : 'for',
-              },
-            }
-          : {},
-      parallels:
-        prefix === 'parallel'
-          ? {
-              container: {
-                id: 'container',
-                nodes: [prefix],
-                count: 1,
-                parallelType: collection ? 'collection' : 'count',
-              },
-            }
-          : {},
-    }
-    const exported = createWorkflowExportFile({ workflow: { name: 'Context references', state } })
-    const { data, errors } = parseWorkflowJson(JSON.stringify(exported))
-    expect(errors).toEqual([])
-    const importedBlock = Object.values(data!.state.blocks).find(
-      (candidate) => candidate.type === 'agent'
-    )!
-    expect(importedBlock.subBlocks.systemPrompt.value).toBe(
-      `<${prefix}.index> <${prefix}.currentItem.key> <${collection ? prefix : importedBlock.id}.items> <${importedBlock.id}.result>`
-    )
-  })
+  )
 
   it.each([
     ['', ['Missing block name wait_1']],
