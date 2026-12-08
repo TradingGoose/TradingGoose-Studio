@@ -24,8 +24,12 @@ import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler
 import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
+import { gitlabCreateMergeRequestNoteTool } from '@/tools/gitlab/create_merge_request_note'
 import { executeTool } from '@/tools/index'
+import { mistralParserTool } from '@/tools/mistral/parser'
+import { embeddingsTool } from '@/tools/openai/embeddings'
 import { tools } from '@/tools/registry'
+import { searchTool } from '@/tools/serper/search'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
 
@@ -313,6 +317,46 @@ describe('executeTool Function', () => {
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
   })
 
+  it.each([
+    {
+      tool: gitlabCreateMergeRequestNoteTool,
+      params: { projectId: 'project-1', mergeRequestIid: 1, body: 'Comment' },
+      credential: 'accessToken',
+      label: 'Access Token',
+    },
+    { tool: searchTool, params: { query: 'query' }, credential: 'apiKey', label: 'Api Key' },
+    { tool: embeddingsTool, params: { input: 'text' }, credential: 'apiKey', label: 'Api Key' },
+  ])(
+    'rejects missing user-only credentials before requesting $tool.id',
+    async ({ tool, params, credential, label }) => {
+      for (const value of [undefined, null, '', ' \t\n ']) {
+        const result = await executeTool(tool, { ...params, [credential]: value })
+        expect(result).toMatchObject({
+          success: false,
+          error: `"${label}" is required for ${tool.name}`,
+        })
+        expect(fetch).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it('sends a configured GitLab token through the existing request path', async () => {
+    const result = await executeTool(gitlabCreateMergeRequestNoteTool, {
+      accessToken: 'test-token',
+      projectId: 'project-1',
+      mergeRequestIid: 1,
+      body: 'Comment',
+    })
+    expect(result.success).toBe(true)
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://gitlab.com/api/v4/projects/project-1/merge_requests/1/notes',
+      expect.objectContaining({ method: 'POST' })
+    )
+    expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('PRIVATE-TOKEN')).toBe(
+      'test-token'
+    )
+  })
+
   it('dispatches Mem0 memory-ID GET without a user filter', async () => {
     const memory = { id: 'memory-1', memory: 'Saved memory' }
     vi.mocked(fetch).mockResolvedValueOnce(Response.json(memory))
@@ -331,6 +375,30 @@ describe('executeTool Function', () => {
     expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
       'Token owned-key'
     )
+  })
+
+  it.each([
+    { filePath: 'https://example.com/document.pdf' },
+    { fileUpload: { url: 'https://example.com/document.pdf' } },
+  ])('accepts the configured Mistral document source: %j', async (source) => {
+    const result = await executeTool(
+      mistralParserTool,
+      { apiKey: 'owned-key', ...source },
+      false,
+      createMockExecutionContext()
+    )
+    expect(result.success).toBe(true)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({
+      filePath: 'https://example.com/document.pdf',
+    })
+  })
+
+  it('rejects Mistral requests without a URL or upload before fetching', async () => {
+    const result = await executeTool(mistralParserTool, { apiKey: 'owned-key' })
+    expect(result).toMatchObject({ success: false })
+    expect(result.error).toContain('file path')
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it.each(
@@ -403,6 +471,7 @@ describe('executeTool Function', () => {
           params: {
             apiKey: 'owned',
             projectId: '1',
+            region: 'us',
             eventDefinitionId: 'event',
             description: saved,
           },
