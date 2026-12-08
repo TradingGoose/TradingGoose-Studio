@@ -302,53 +302,26 @@ describe('validateRequiredParametersAfterMerge', () => {
     }).toThrow('"Required1" is required for Test Tool')
   })
 
-  it.concurrent('should reject missing required user-only parameters at execution', () => {
-    const toolWithUserOnlyParam = {
-      ...mockTool,
-      params: {
-        ...mockTool.params,
-        apiKey: {
-          type: 'string' as const,
-          required: true,
-          visibility: 'user-only' as const,
-        },
-      },
-    }
-
-    expect(() => {
-      validateRequiredParametersAfterMerge('test-tool', toolWithUserOnlyParam, {
-        required1: 'value',
-        required2: 42,
-      })
-    }).toThrow('"Api Key" is required for Test Tool')
-  })
-
-  it('allows optional null values and leaves hidden credentials for OAuth injection', () => {
+  it('accepts optional null and required false/zero while leaving hidden credentials for OAuth', () => {
     const tool: ToolConfig = {
       ...mockTool,
       params: {
         accessToken: { type: 'string', required: true, visibility: 'hidden' },
         optionalKey: { type: 'string', required: false, visibility: 'user-only' },
         limit: { type: ['number', 'null'], required: false, visibility: 'user-or-llm' },
-      },
-    }
-    expect(() => validateRequiredParametersAfterMerge(tool.id, tool, { limit: null })).not.toThrow()
-  })
-
-  it('accepts false and zero as configured required user-owned values', () => {
-    const tool: ToolConfig = {
-      ...mockTool,
-      params: {
         enabled: { type: 'boolean', required: true, visibility: 'user-only' },
         count: { type: 'number', required: true, visibility: 'user-only' },
       },
     }
     expect(() =>
-      validateRequiredParametersAfterMerge(tool.id, tool, { enabled: false, count: 0 })
+      validateRequiredParametersAfterMerge(tool.id, tool, { limit: null, enabled: false, count: 0 })
     ).not.toThrow()
   })
 
-  it.concurrent('should validate mixed user-or-llm and user-only parameters correctly', () => {
+  it.each([
+    ['userOrLlmParam', 'User Or Llm Param'],
+    ['userOnlyParam', 'User Only Param'],
+  ])('rejects missing required %s', (key, label) => {
     const toolWithMixedParams = {
       ...mockTool,
       params: {
@@ -370,13 +343,13 @@ describe('validateRequiredParametersAfterMerge', () => {
       },
     }
 
-    // Report the first missing required value in declaration order.
     expect(() => {
       validateRequiredParametersAfterMerge('test-tool', toolWithMixedParams, {
-        // userOrLlmParam missing - should cause error
-        // userOnlyParam is also missing
+        userOrLlmParam: 'configured',
+        userOnlyParam: 'configured',
+        [key]: undefined,
       })
-    }).toThrow('"User Or Llm Param" is required for')
+    }).toThrow(`"${label}" is required for`)
   })
 
   it.concurrent('should use parameter description in error messages when available', () => {

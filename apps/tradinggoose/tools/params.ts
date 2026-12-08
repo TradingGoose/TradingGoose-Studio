@@ -320,10 +320,10 @@ export function getRenderableToolParameters(
   })
 }
 
-export const getConfiguredToolParamIds = (params: Record<string, unknown> = {}): string[] =>
-  Object.keys(params).filter(
-    (key) => params[key] !== undefined && params[key] !== null && params[key] !== ''
-  )
+export const getConfiguredToolParamIds = (params?: Record<string, unknown> | null): string[] =>
+  Object.entries(params ?? {})
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key]) => key)
 
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded

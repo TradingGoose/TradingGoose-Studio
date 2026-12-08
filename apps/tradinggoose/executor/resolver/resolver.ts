@@ -142,7 +142,8 @@ export class InputResolver {
     if (value === null || value === undefined) return value
 
     if (block.metadata?.id === 'agent' && key === 'tools' && Array.isArray(value)) {
-      return value.map(({ params = {}, ...tool }: ToolInput) => {
+      return value.map(({ params: savedParams, ...tool }: ToolInput) => {
+        const params = savedParams ?? {}
         const referenceParamIds = Object.keys(params).filter(
           (id) =>
             typeof params[id] === 'string' &&
@@ -552,8 +553,7 @@ export class InputResolver {
         referenceContext
       )
 
-      const references = referenceContext?.native ? extractReferencePrefixes(value) : []
-      if (references.length === 1 && references[0].raw === value.trim()) return resolvedReferences
+      if (typeof resolvedReferences !== 'string') return resolvedReferences
 
       // Then resolve environment variables
       return this.resolveEnvVariables(resolvedReferences, referenceContext?.json)

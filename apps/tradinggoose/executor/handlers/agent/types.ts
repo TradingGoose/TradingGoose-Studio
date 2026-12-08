@@ -21,7 +21,7 @@ export interface AgentInputs {
 export interface ToolInput {
   type?: string
   toolId?: string
-  params?: Record<string, any>
+  params?: Record<string, any> | null
   /** Captured at execution time before resolving saved references. */
   configuredParamIds?: string[]
   referenceParamIds?: string[]

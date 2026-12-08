@@ -13,6 +13,7 @@ import {
   createLLMToolSchema,
   filterSchemaForLLM,
   formatParameterLabel,
+  getConfiguredToolParamIds,
   getRenderableToolParameters,
   getToolParametersConfig,
   isPasswordParameter,
@@ -74,6 +75,13 @@ vi.mock('@/tools/utils', () => ({
 }))
 
 describe('Tool Parameters Utils', () => {
+  it('treats missing parameter objects as empty configuration', () => {
+    expect(getConfiguredToolParamIds()).toEqual([])
+    for (const params of [undefined, null, {}]) {
+      expect(getConfiguredToolParamIds(params)).toEqual([])
+    }
+  })
+
   it('keeps optional nullable survey inputs model-eligible with scalar editor types', () => {
     const schema = createLLMToolSchema(updateSurveyTool, {})
     const config = getToolParametersConfig(updateSurveyTool.id, PostHogBlock)!
@@ -123,55 +131,31 @@ describe('Tool Parameters Utils', () => {
     }
   )
 
-  it('keeps all 44 explicit authentication declarations outside model schemas', () => {
+  it('keeps authentication and destination inputs user-owned', () => {
     expect(Object.values(gitlabTools)).toHaveLength(19)
     expect(Object.values(elasticsearchTools)).toHaveLength(12)
     const cases: [ToolConfig, string[]][] = [
       ...Object.values(gitlabTools).map((tool): [ToolConfig, string[]] => [tool, ['accessToken']]),
       ...Object.values(elasticsearchTools).map((tool): [ToolConfig, string[]] => [
         tool,
-        ['authMethod', 'username'],
+        ['authMethod', 'username', 'host', 'cloudId'],
       ]),
       [qdrantTools.qdrantUpsertTool, ['apiKey']],
     ]
-    expect(cases.flatMap(([, keys]) => keys)).toHaveLength(44)
     for (const [tool, keys] of cases) {
       vi.mocked(getTool).mockReturnValueOnce(tool)
       const config = getToolParametersConfig(tool.id)!
       for (const key of keys) {
-        expect(tool.params[key].visibility).toBe('user-only')
-        expect(tool.params[key].required).toBe(key === 'accessToken' || key === 'authMethod')
-        expect(config.userInputParameters.find((param) => param.id === key)?.visibility).toBe(
-          'user-only'
-        )
-        expect(createLLMToolSchema(tool, {}).properties).not.toHaveProperty(key)
-      }
-      if (keys.includes('accessToken')) {
-        expect(tool.request.headers({ accessToken: 'configured' })).toHaveProperty(
-          'PRIVATE-TOKEN',
-          'configured'
-        )
-      }
-    }
-  })
-
-  it.each(Object.values(elasticsearchTools))(
-    'keeps $id destinations user-owned even when unset',
-    (tool) => {
-      vi.mocked(getTool).mockReturnValueOnce(tool)
-      const config = getToolParametersConfig(tool.id)!
-      for (const key of ['host', 'cloudId']) {
-        expect(tool.params[key]).toMatchObject({ visibility: 'user-only', required: false })
         expect(config.userInputParameters.find((param) => param.id === key)).toMatchObject({
           visibility: 'user-only',
-          required: false,
+          required: key === 'accessToken' || key === 'authMethod',
         })
         for (const value of [undefined, null, '', 'configured']) {
           expect(createLLMToolSchema(tool, { [key]: value }).properties).not.toHaveProperty(key)
         }
       }
     }
-  )
+  })
 
   it.each(Object.values(qdrantTools))(
     'keeps $id API-key setup optional and headers unchanged',

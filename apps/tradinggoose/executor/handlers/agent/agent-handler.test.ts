@@ -261,18 +261,22 @@ describe('Agent input ownership', () => {
         ...['', null, undefined].map((value) => ({ saved: '<variable.owned>', value })),
         ...['', null].map((value) => ({ saved: '<variable.owned>', value, stream: true })),
         { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
+        { value: '{{TOOL_VALUE}}', expected: 'resolved value' },
+        { value: '{{EMPTY_VALUE}}', expected: '' },
         ...[undefined, null, ''].map((value) => ({ saved: value, value, owned: false })),
-        ...['fixed', ' ', false, 0, [], {}, ['item'], { nested: null }].map((value) => ({
-          saved: value,
-          value,
-        })),
+        ...['fixed', ' ', '42', 'null', false, 0, [], {}, ['item'], { nested: null }].map(
+          (value) => ({
+            saved: value,
+            value,
+          })
+        ),
         { value: [{ id: 1 }], variableType: 'array', type: 'string', expected: '[{"id":1}]' },
         { value: { id: 1 }, variableType: 'object', type: 'string', expected: '{"id":1}' },
         { value: 123, variableType: 'number', type: 'string', expected: '123' },
         { value: false, variableType: 'boolean', type: 'string', expected: 'false' },
         { value: 0, variableType: 'number', expected: '0' },
-        { value: [1], variableType: 'array', type: 'array' },
-        { value: { id: 1 }, variableType: 'object', type: 'object' },
+        { value: [1, '{{UPSTREAM_DATA}}'], variableType: 'array', type: 'array' },
+        { value: { id: 1, text: '{{UPSTREAM_DATA}}' }, variableType: 'object', type: 'object' },
         { value: 0, variableType: 'number', type: 'number' },
         { value: false, variableType: 'boolean', type: 'boolean' },
         ...(family === 'built-in'
@@ -398,10 +402,11 @@ describe('Agent input ownership', () => {
         const scope = context({ stream, workflowVariables: variables })
         const inputs = new InputResolver(
           { ...createMinimalWorkflow(), blocks: [agentBlock] },
-          {},
+          { TOOL_VALUE: 'resolved value', EMPTY_VALUE: '' },
           variables,
           new Map()
         ).resolveInputs(agentBlock, scope)
+        expect(selected.params.value).toBe(saved)
         for (const generated of [
           {},
           { value: 'model replacement' },

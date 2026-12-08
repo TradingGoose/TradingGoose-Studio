@@ -200,20 +200,37 @@ describe('InputResolver', () => {
   })
 
   describe('Variable Value Resolution', () => {
+    it.each([{}, { params: undefined }, { params: null }])(
+      'resolves missing Agent parameter objects as empty configuration: %j',
+      (tool) => {
+        const block = { ...sampleWorkflow.blocks[2], metadata: { id: 'agent' } }
+        expect(resolver.resolveInputValue('tools', [tool], block, mockContext)).toEqual([
+          { params: {}, configuredParamIds: [], referenceParamIds: [] },
+        ])
+      }
+    )
+
     it.each([
-      { value: null, type: 'plain', text: '' },
-      { value: undefined, type: 'plain', text: '' },
-      { value: '', type: 'plain', text: '' },
-      { value: 0, type: 'number', text: '0' },
-      { value: false, type: 'boolean', text: 'false' },
-    ])(
-      'preserves Agent text templates and native references for $value',
-      ({ value, type, text }) => {
+      [null, 'plain', '', null],
+      [undefined, 'plain', '', undefined],
+      ['', 'plain', '', ''],
+      [0, 'number', '0', 0],
+      [false, 'boolean', 'false', false],
+      ['{{API_KEY}}', 'plain', 'test-api-key', 'test-api-key'],
+      ['{{EMPTY_VALUE}}', 'plain', '', ''],
+    ] as const)(
+      'preserves templates and native Agent/Builder references for %j',
+      (value, type, text, native) => {
         vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
         Object.assign(mockWorkflowVars.plainVar, { value, type })
+        mockContext.blockStates.get('trigger-block').output.input = value
+        mockContext.blockStates.get('function-block').output.result = value
+        mockEnvironmentVars.EMPTY_VALUE = ''
         const params = {
           whole: '<variable.plainVar>',
           spaced: '  <variable.plainVar> \n',
+          start: '<start.input>',
+          named: '<function.result>',
           prefix: 'prefix <variable.plainVar>',
           suffix: '<variable.plainVar> suffix',
           repeated: '<variable.plainVar>/<variable.plainVar>',
@@ -221,7 +238,7 @@ describe('InputResolver', () => {
           literal: 'null',
         }
         const block: SerializedBlock = {
-          ...sampleWorkflow.blocks[1],
+          ...sampleWorkflow.blocks[2],
           metadata: { id: 'agent' },
           config: { tool: 'agent', params: { tools: [{ type: 'custom-tool', params }] } },
         }
@@ -229,8 +246,10 @@ describe('InputResolver', () => {
         expect(resolver.resolveInputs(block, mockContext).tools[0]).toMatchObject({
           configuredParamIds: Object.keys(params),
           params: {
-            whole: value,
-            spaced: value,
+            whole: native,
+            spaced: native,
+            start: native,
+            named: native,
             prefix: `prefix ${text}`,
             suffix: `${text} suffix`,
             repeated: `${text}/${text}`,
@@ -238,53 +257,18 @@ describe('InputResolver', () => {
             literal: 'null',
           },
         })
+        for (const reference of [params.whole, params.start, params.named]) {
+          expect(
+            resolver.resolveInputValue(
+              'builderData',
+              [{ type: 'string', value: reference }],
+              { ...block, metadata: { id: 'response' } },
+              mockContext
+            )[0].value
+          ).toBe(native)
+        }
       }
     )
-
-    it('retains Agent saved reference ownership and native resolved values', () => {
-      vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
-      mockWorkflowVars.stringVar.value = ''
-      mockWorkflowVars.plainVar.value = null
-      mockContext.blockStates.get('trigger-block').output.nullValue = null
-      const params = {
-        empty: '<variable.stringVar>',
-        nullable: '<variable.plainVar>',
-        blockNull: '<start.nullValue>',
-        textNumber: '42',
-        textNull: 'null',
-        literalBlank: '',
-        literalNull: null,
-        absent: undefined,
-        zero: 0,
-        disabled: false,
-        list: [],
-        object: {},
-      }
-      const block: SerializedBlock = {
-        ...sampleWorkflow.blocks[1],
-        metadata: { id: 'agent' },
-        config: { tool: 'agent', params: { tools: [{ type: 'custom-tool', params }] } },
-      }
-
-      const result = resolver.resolveInputs(block, mockContext)
-
-      expect(result.tools[0]).toMatchObject({
-        configuredParamIds: [
-          'empty',
-          'nullable',
-          'blockNull',
-          'textNumber',
-          'textNull',
-          'zero',
-          'disabled',
-          'list',
-          'object',
-        ],
-        params: { ...params, empty: '', nullable: null, blockNull: null },
-      })
-      expect(block.config.params.tools[0]).toEqual({ type: 'custom-tool', params })
-      expect(params.empty).toBe('<variable.stringVar>')
-    })
 
     it('should resolve string variables correctly', () => {
       const block: SerializedBlock = {
@@ -666,6 +650,24 @@ describe('InputResolver', () => {
   })
 
   describe('Environment Variable Resolution', () => {
+    it.each(['variable.plainVar', 'start.input', 'function.result'])(
+      'rejects missing environment variables in native strings from %s',
+      (source) => {
+        mockWorkflowVars.plainVar.value = '{{TOOL_VALUE}}'
+        mockContext.blockStates.get('trigger-block').output.input = '{{TOOL_VALUE}}'
+        mockContext.blockStates.get('function-block').output.result = '{{TOOL_VALUE}}'
+        for (const [key, input, blockId] of [
+          ['tools', [{ params: { value: `<${source}>` } }], 'agent'],
+          ['builderData', [{ type: 'string', value: `<${source}>` }], 'response'],
+        ] as const) {
+          const block = { ...sampleWorkflow.blocks[2], metadata: { id: blockId } }
+          expect(() => resolver.resolveInputValue(key, input, block, mockContext)).toThrow(
+            'Environment variable "TOOL_VALUE" was not found.'
+          )
+        }
+      }
+    )
+
     it('should resolve environment variables in API key contexts', () => {
       const block: SerializedBlock = {
         id: 'test-block',

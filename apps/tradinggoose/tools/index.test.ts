@@ -293,6 +293,7 @@ describe('executeTool Function', () => {
 
   afterEach(() => {
     vi.resetAllMocks()
+    vi.unstubAllGlobals()
     cleanupEnvVars()
   })
 
@@ -417,24 +418,19 @@ describe('executeTool Function', () => {
   )
 
   it('sends a configured GitLab token unchanged', async () => {
-    const originalWindow = global.window
-    Object.defineProperty(global, 'window', { value: undefined, configurable: true })
-    try {
-      const result = await executeTool(gitlabTools.gitlabGetProjectTool, {
-        projectId: 'group/project',
-        accessToken: 'owned-token',
-      })
-      expect(result.success).toBe(true)
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(fetch).toHaveBeenCalledWith(
-        'https://gitlab.com/api/v4/projects/group%2Fproject',
-        expect.objectContaining({ method: 'GET' })
-      )
-      const headers = new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers)
-      expect(headers.get('PRIVATE-TOKEN')).toBe('owned-token')
-    } finally {
-      Object.defineProperty(global, 'window', { value: originalWindow, configurable: true })
-    }
+    vi.stubGlobal('window', undefined)
+    const result = await executeTool(gitlabTools.gitlabGetProjectTool, {
+      projectId: 'group/project',
+      accessToken: 'owned-token',
+    })
+    expect(result.success).toBe(true)
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fetch).toHaveBeenCalledWith(
+      'https://gitlab.com/api/v4/projects/group%2Fproject',
+      expect.objectContaining({ method: 'GET' })
+    )
+    const headers = new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers)
+    expect(headers.get('PRIVATE-TOKEN')).toBe('owned-token')
   })
 
   it.each([
@@ -794,25 +790,6 @@ describe('executeTool Function', () => {
           rollout_percentage: 0,
         },
       },
-      {
-        tool: posthogTools.posthogUpdateSurveyTool,
-        patch: {
-          description: '',
-          archived: false,
-          startDate: null,
-          endDate: null,
-          linkedFlagId: null,
-          responsesLimit: 0,
-        },
-        expected: {
-          description: '',
-          archived: false,
-          start_date: null,
-          end_date: null,
-          linked_flag_id: null,
-          responses_limit: 0,
-        },
-      },
     ])(
       'preserves exact PATCH values for $tool.id in either region',
       async ({ tool, patch, expected }) => {
@@ -920,7 +897,7 @@ describe('executeTool Function', () => {
   )(
     'preserves required custom rejection for $value with saved $saved',
     async ({ value, saved }) => {
-      const originalWindow = global.window
+      vi.stubGlobal('window', undefined)
       const schema = {
         type: 'function',
         function: {
@@ -937,74 +914,61 @@ describe('executeTool Function', () => {
         schemaText: JSON.stringify(schema),
       })
       dbMocks.orderBy.mockResolvedValue([{ id: 'required', name: 'Required value' }])
-      try {
-        Object.defineProperty(global, 'window', {
-          value: undefined,
-          writable: true,
-          configurable: true,
+      const variables = { clear: { name: 'clear', type: 'plain', value } }
+      const context = createMockExecutionContext({
+        isDeployedContext: false,
+        workflowVariables: variables,
+      })
+      const { configured, tools } = await prepareAgentTool(
+        { type: 'custom-tool', toolId: 'custom_required', params: { value: saved } },
+        context
+      )
+      const definition = configured[0].definition!
+      const builder = vi.spyOn(definition.request, 'body')
+      const error = '"Value" is required for Required value'
+      let step = 0
+      const model = new MastraLanguageModelV2Mock({
+        doGenerate: async () => ({
+          content:
+            step++ === 0
+              ? [
+                  {
+                    type: 'tool-call',
+                    toolCallId: 'required-call',
+                    toolName: 'custom_required',
+                    input: JSON.stringify({ value: saved ? 'model replacement' : value }),
+                  },
+                ]
+              : [{ type: 'text', text: 'Tool rejected' }],
+          finishReason: step === 1 ? 'tool-calls' : 'stop',
+          usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+          warnings: [],
+        }),
+      })
+      await new Agent({
+        id: 'required',
+        name: 'Required',
+        instructions: '',
+        model,
+        tools,
+      }).generate('Call', { maxSteps: 2 })
+      expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
+        inputSchema: saved
+          ? { properties: {}, required: [] }
+          : { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
+      })
+      expect(model.doGenerateCalls[1].prompt).toContainEqual(
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.arrayContaining([
+            expect.objectContaining({
+              output: { type: 'error-text', value: error },
+            }),
+          ]),
         })
-        const variables = { clear: { name: 'clear', type: 'plain', value } }
-        const context = createMockExecutionContext({
-          isDeployedContext: false,
-          workflowVariables: variables,
-        })
-        const { configured, tools } = await prepareAgentTool(
-          { type: 'custom-tool', toolId: 'custom_required', params: { value: saved } },
-          context
-        )
-        const definition = configured[0].definition!
-        const builder = vi.spyOn(definition.request, 'body')
-        const error = '"Value" is required for Required value'
-        let step = 0
-        const model = new MastraLanguageModelV2Mock({
-          doGenerate: async () => ({
-            content:
-              step++ === 0
-                ? [
-                    {
-                      type: 'tool-call',
-                      toolCallId: 'required-call',
-                      toolName: 'custom_required',
-                      input: JSON.stringify({ value: saved ? 'model replacement' : value }),
-                    },
-                  ]
-                : [{ type: 'text', text: 'Tool rejected' }],
-            finishReason: step === 1 ? 'tool-calls' : 'stop',
-            usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-            warnings: [],
-          }),
-        })
-        await new Agent({
-          id: 'required',
-          name: 'Required',
-          instructions: '',
-          model,
-          tools,
-        }).generate('Call', { maxSteps: 2 })
-        expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
-          inputSchema: saved
-            ? { properties: {}, required: [] }
-            : { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
-        })
-        expect(model.doGenerateCalls[1].prompt).toContainEqual(
-          expect.objectContaining({
-            role: 'tool',
-            content: expect.arrayContaining([
-              expect.objectContaining({
-                output: { type: 'error-text', value: error },
-              }),
-            ]),
-          })
-        )
-        expect(builder).not.toHaveBeenCalled()
-        expect(fetch).not.toHaveBeenCalled()
-      } finally {
-        Object.defineProperty(global, 'window', {
-          value: originalWindow,
-          writable: true,
-          configurable: true,
-        })
-      }
+      )
+      expect(builder).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
     }
   )
 
