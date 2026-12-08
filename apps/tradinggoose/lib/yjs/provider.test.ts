@@ -11,6 +11,7 @@ import {
   type ReviewTargetDescriptor,
   YJS_CLOSE_CODE_DOCUMENT_REJECTED,
 } from '@/lib/copilot/review-sessions/types'
+import { parseImportedWorkflowFile } from '@/lib/workflows/import-export'
 import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
@@ -1024,6 +1025,58 @@ describe('bootstrapYjsProvider', () => {
       client.dispose()
       target.destroy()
       server.destroy()
+    }
+  )
+
+  it.each(['', 0, 7, 'saved-instance'])(
+    'recovers an imported block with instance ID %j',
+    async (instanceId) => {
+      const source = createSerperWorkflow()
+      const state = readWorkflowSnapshot(source)
+      const imported = parseImportedWorkflowFile({
+        version: '1',
+        fileType: 'tradingGooseExport',
+        exportedAt: '2026-12-08T00:00:00.000Z',
+        exportedFrom: 'workflowEditor',
+        resourceTypes: ['workflows'],
+        workflows: [
+          {
+            name: 'Imported',
+            state: {
+              ...state,
+              blocks: { agent: { ...state.blocks.agent, data: { instanceId } } },
+            },
+          },
+        ],
+      })
+      expect(imported.errors).toEqual([])
+      const server = new Y.Doc()
+      setWorkflowState(server, createWorkflowSnapshot(imported.data!.state))
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      setWorkflowSubBlockValues(client.doc, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'offline edit' },
+      ])
+      const target = new Y.Doc()
+      setWorkflowState(
+        target,
+        extractPersistedStateFromDoc(server, 'storage'),
+        undefined,
+        'storage'
+      )
+      const recovered = await recoverInRoom(client, target)
+      expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
+        'offline edit'
+      )
+      const savedId = readWorkflowSnapshot(server).blocks.agent.data?.instanceId
+      expect(savedId).toEqual(expect.any(String))
+      expect(savedId).not.toBe('')
+      if (instanceId === 'saved-instance') expect(savedId).toBe(instanceId)
+      expect(readWorkflowSnapshot(recovered.doc).blocks.agent.data?.instanceId).toBe(savedId)
+      recovered.dispose()
+      client.dispose()
+      target.destroy()
+      server.destroy()
+      source.destroy()
     }
   )
 
