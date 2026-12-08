@@ -6,6 +6,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -107,7 +108,9 @@ export function WorkflowSessionProvider({
   const doc = isPermissionsLoading ? null : readOnly ? readSession.doc : writeState.doc
   const canWrite = canEdit && !!writeState.doc && !writeState.error
   const writableDocRef = useRef<Y.Doc | null>(null)
-  writableDocRef.current = canWrite ? writeState.doc : null
+  useLayoutEffect(() => {
+    writableDocRef.current = canWrite ? writeState.doc : null
+  }, [canWrite, writeState.doc])
   const awareness = isPermissionsLoading
     ? null
     : readOnly

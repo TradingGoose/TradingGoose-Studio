@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 
-import { act } from 'react'
+import { act, Suspense, startTransition } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
@@ -72,6 +72,42 @@ const stateWithDoc = (doc: Y.Doc): SharedWorkflowSessionState => ({
 })
 
 describe('WorkflowSessionProvider', () => {
+  it('keeps the committed write target during a suspended workflow change', async () => {
+    const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    const root = createRoot(document.createElement('div'))
+    const doc = new Y.Doc()
+    let session: ReturnType<typeof useOptionalWorkflowSession>
+    const pending = new Promise<never>(() => {})
+    function Probe({ suspend }: { suspend: boolean }) {
+      session = useOptionalWorkflowSession()
+      if (suspend) throw pending
+      return null
+    }
+    const render = (workflowId: string, suspend: boolean) =>
+      root.render(
+        <Suspense fallback={null}>
+          <WorkflowSessionProvider workspaceId='workspace-1' workflowId={workflowId}>
+            <Probe suspend={suspend} />
+          </WorkflowSessionProvider>
+        </Suspense>
+      )
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    mocks.states.set('workflow-a', stateWithDoc(doc))
+    try {
+      await act(async () => render('workflow-a', false))
+      const committed = session!
+      await act(async () => startTransition(() => render('workflow-b', true)))
+      const write = vi.fn()
+      committed.transactWorkflow(write)
+      expect(write).toHaveBeenCalledExactlyOnceWith(doc)
+    } finally {
+      act(() => root.unmount())
+      doc.destroy()
+      mocks.states.clear()
+      reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    }
+  })
+
   it.each([false, true])('blocks rejected writes before rerender: %s', async (beforeRerender) => {
     const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
     const root = createRoot(document.createElement('div'))
