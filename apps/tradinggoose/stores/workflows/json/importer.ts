@@ -75,6 +75,8 @@ function regenerateIds(workflowState: ImportedWorkflowState): ImportedWorkflowSt
       Object.entries(block.subBlocks).forEach(([subBlockId, subBlock]) => {
         let updatedValue = subBlock.value
         blockIdMap.forEach((newId, oldId) => {
+          // The resolver ends the block token at the first dot.
+          if (oldId.includes('.')) return
           const prefix = oldId.trim().toLowerCase()
           let systemPathExclusion = ''
           if (SYSTEM_REFERENCE_PREFIXES.has(prefix)) {
