@@ -555,8 +555,12 @@ export class InputResolver {
 
       if (typeof resolvedReferences !== 'string') return resolvedReferences
 
-      // Then resolve environment variables
-      return this.resolveEnvVariables(resolvedReferences, referenceContext?.json)
+      // Validate environment references without substituting values into native data.
+      const resolvedEnv = this.resolveEnvVariables(resolvedReferences, referenceContext?.json)
+      return referenceContext?.native &&
+        extractReferencePrefixes(value).some(({ raw }) => raw === value.trim())
+        ? resolvedReferences
+        : resolvedEnv
     }
 
     // Handle arrays

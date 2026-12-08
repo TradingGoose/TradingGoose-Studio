@@ -216,8 +216,8 @@ describe('InputResolver', () => {
       ['', 'plain', '', ''],
       [0, 'number', '0', 0],
       [false, 'boolean', 'false', false],
-      ['{{API_KEY}}', 'plain', 'test-api-key', 'test-api-key'],
-      ['{{EMPTY_VALUE}}', 'plain', '', ''],
+      ['{{API_KEY}}', 'plain', 'test-api-key', '{{API_KEY}}'],
+      ['{{EMPTY_VALUE}}', 'plain', '', '{{EMPTY_VALUE}}'],
     ] as const)(
       'preserves templates and native Agent/Builder references for %j',
       (value, type, text, native) => {
@@ -257,7 +257,12 @@ describe('InputResolver', () => {
             literal: 'null',
           },
         })
-        for (const reference of [params.whole, params.start, params.named]) {
+        for (const [reference, expected] of [
+          [params.whole, native],
+          [params.start, native],
+          [params.named, native],
+          ['{{API_KEY}}', 'test-api-key'],
+        ] as const) {
           expect(
             resolver.resolveInputValue(
               'builderData',
@@ -265,7 +270,7 @@ describe('InputResolver', () => {
               { ...block, metadata: { id: 'response' } },
               mockContext
             )[0].value
-          ).toBe(native)
+          ).toBe(expected)
         }
       }
     )
@@ -1950,8 +1955,15 @@ describe('InputResolver', () => {
       }
     )
 
-    it('keeps exact Builder reference payloads opaque to environment interpolation', async () => {
-      const payload = { text: '{{UPSTREAM_DATA}}', records: [{ type: 'number', value: '123' }] }
+    it.each([
+      { text: '{{UPSTREAM_DATA}}', records: [{ type: 'number', value: '123' }] },
+      '{{SECRET}}',
+      'prefix {{SECRET}} / {{SECRET}} / {{EMPTY_VALUE}}',
+    ])('preserves native Builder data: %j', async (payload) => {
+      connectionResolver = createInputResolver(workflowWithConnections, {
+        SECRET: 'must-stay-private',
+        EMPTY_VALUE: '',
+      })
       contextWithConnections.blockStates.get('trigger-1')!.output = { payload }
       const block: SerializedBlock = {
         ...workflowWithConnections.blocks[2],

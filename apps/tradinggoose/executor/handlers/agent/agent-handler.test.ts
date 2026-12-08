@@ -261,8 +261,9 @@ describe('Agent input ownership', () => {
         ...['', null, undefined].map((value) => ({ saved: '<variable.owned>', value })),
         ...['', null].map((value) => ({ saved: '<variable.owned>', value, stream: true })),
         { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
-        { value: '{{TOOL_VALUE}}', expected: 'resolved value' },
-        { value: '{{EMPTY_VALUE}}', expected: '' },
+        { value: '{{TOOL_VALUE}}' },
+        { value: '{{EMPTY_VALUE}}' },
+        { saved: '{{TOOL_VALUE}}', value: undefined, expected: 'resolved value' },
         ...[undefined, null, ''].map((value) => ({ saved: value, value, owned: false })),
         ...['fixed', ' ', '42', 'null', false, 0, [], {}, ['item'], { nested: null }].map(
           (value) => ({
