@@ -91,6 +91,12 @@ export function getToolInputFields(blockType: string) {
 export function setWorkflowBlock(doc: Y.Doc, blockId: string, block: BlockState): Y.Map<any> {
   const fields = readWorkflowSubBlockFieldsMap(doc)
   let blockFields = fields.get(blockId)
+  const instanceId = blockFields
+    ? blockFields.get(WORKFLOW_BLOCK_DELETED)
+      ? crypto.randomUUID()
+      : (blockFields.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId ?? crypto.randomUUID())
+    : (block.data?.instanceId ?? crypto.randomUUID())
+  block = { ...block, data: { ...block.data, instanceId } }
   if (!blockFields || blockFields.get(WORKFLOW_BLOCK_DELETED)) {
     blockFields = new Y.Map<any>()
     fields.set(blockId, blockFields)

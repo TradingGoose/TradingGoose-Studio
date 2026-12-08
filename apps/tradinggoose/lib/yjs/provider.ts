@@ -25,10 +25,10 @@ import {
   type ToolFields,
   validateWorkflowToolLists,
   WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
   WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
-import { materializeWorkflowBlockFields } from '@/lib/yjs/workflow-session'
 
 interface PendingUpdate {
   pending: boolean
@@ -298,27 +298,25 @@ function mergeYMapEntries(
     const edited = local.get(key)
     const stored = remote.get(key)
     if (blockEntries && baseline instanceof Y.Map && edited instanceof Y.Map) {
-      const baselineId = baseline._item?.id
-      const editedId = edited._item?.id
-      const rebuiltOriginal =
-        base instanceof Y.Map &&
-        stored instanceof Y.Map &&
-        baselineId &&
-        !isEqual(editedId, stored._item?.id) &&
-        Y.getState(remote.doc!.store, baselineId.client) <= baselineId.clock &&
-        isEqual(
-          materializeWorkflowBlockFields(baseline, 'storage'),
-          materializeWorkflowBlockFields(stored, 'storage')
-        )
-      // Synthetic undo baselines hold field values; real replay maps also identify replacements.
-      if (base instanceof Y.Map && !isEqual(baselineId, editedId)) {
+      if (yValuesEqual(baseline, edited)) continue
+      const baselineId = baseline.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      const editedId = edited.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      const storedId = stored instanceof Y.Map && stored.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      if (
+        typeof baselineId !== 'string' ||
+        !baselineId ||
+        typeof editedId !== 'string' ||
+        !editedId ||
+        (stored instanceof Y.Map && (typeof storedId !== 'string' || !storedId))
+      )
+        throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
+      if (baselineId !== editedId) {
         if (
           stored instanceof Y.Map &&
           !stored.get(WORKFLOW_BLOCK_DELETED) &&
-          !isEqual(baselineId, stored._item?.id) &&
-          !rebuiltOriginal
+          baselineId !== storedId
         ) {
-          if (!isEqual(editedId, stored._item?.id))
+          if (editedId !== storedId)
             throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
           mergeYMapEntries(new Map(), edited, stored, pending)
           continue
@@ -327,13 +325,12 @@ function mergeYMapEntries(
         remote.set(key, edited.clone())
         continue
       }
-      if (stored instanceof Y.Map && (isEqual(editedId, stored._item?.id) || rebuiltOriginal)) {
+      if (stored instanceof Y.Map && editedId === storedId) {
         // Merge a surviving block's deletion marker separately from its fields.
         mergeYMapEntries(baseline, edited, stored, pending)
         continue
       }
-      // Retained history proves this instance was replaced; rebuilt rooms lack that history.
-      if (editedId && Y.getState(remote.doc!.store, editedId.client) > editedId.clock) continue
+      if (stored instanceof Y.Map) continue
     }
     const remoteValue = read(remote, key)
     const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)

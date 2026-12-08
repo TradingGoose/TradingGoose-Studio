@@ -15,6 +15,7 @@ export interface Position {
 }
 
 export interface BlockData {
+  instanceId?: string
   // Parent-child relationships for container nodes
   parentId?: string
   extent?: 'parent'
