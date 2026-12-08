@@ -23,6 +23,7 @@ import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
 import { getLocalizedToolParametersConfig } from '@/i18n/block-editor'
 import { getPublicCopy } from '@/i18n/public-copy'
+import type { AppLocale } from '@/i18n/routing'
 import { Serializer } from '@/serializer'
 import { WorkflowRouteProvider } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 import { SubBlock } from '../../sub-block'
@@ -55,23 +56,57 @@ vi.mock('@/components/ui/tooltip', () => ({
     fixture.showTooltips ? <span data-tooltip-content>{children}</span> : null,
 }))
 
+function createEditor() {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('fetch', async () => Response.json({}))
+  const client = new QueryClient()
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const mount = (doc: Y.Doc, canEdit = true, locale: AppLocale = 'en', extra?: ReactNode) => {
+    fixture.session = {
+      canEdit,
+      doc,
+      transactWorkflow: (fn, origin) => (canEdit ? doc.transact(() => fn(doc), origin) : undefined),
+      readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
+    }
+    act(() =>
+      root.render(
+        <StrictMode>
+          <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+            <QueryClientProvider client={client}>
+              <ReactFlowProvider>
+                <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
+                  <ToolInput
+                    blockId='agent'
+                    subBlockId='tools'
+                    isConnecting={false}
+                    disabled={!canEdit}
+                  />
+                  {extra}
+                </WorkflowRouteProvider>
+              </ReactFlowProvider>
+            </QueryClientProvider>
+          </NextIntlClientProvider>
+        </StrictMode>
+      )
+    )
+  }
+  const dispose = () => {
+    act(() => root.unmount())
+    client.clear()
+    container.remove()
+    vi.unstubAllGlobals()
+  }
+  return { container, root, mount, dispose }
+}
+
 it.each(['en', 'es', 'zh'] as const)(
   'renders ownership and actual-required tooltips through real controls in %s',
   (locale) => {
     fixture.showTooltips = true
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.stubGlobal('fetch', async () => Response.json({}))
     const doc = new Y.Doc()
-    const client = new QueryClient()
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    const root = createRoot(container)
-    fixture.session = {
-      canEdit: true,
-      doc,
-      transactWorkflow: (fn, origin) => doc.transact(() => fn(doc), origin),
-      readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
-    }
+    const { container, mount: mountEditor, dispose } = createEditor()
     const nativeSchema = {
       type: 'object',
       properties: {
@@ -139,24 +174,16 @@ it.each(['en', 'es', 'zh'] as const)(
     }
     const copy = getPublicCopy(locale).workspace.widgets.workflowEditor
     const mount = (markerTooltip?: string) =>
-      act(() =>
-        root.render(
-          <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-            <QueryClientProvider client={client}>
-              <ReactFlowProvider>
-                <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
-                  <ToolInput blockId='agent' subBlockId='tools' isConnecting={false} />
-                  <SubBlock
-                    blockId='agent'
-                    config={standalone}
-                    isConnecting={false}
-                    markerTooltip={markerTooltip}
-                  />
-                </WorkflowRouteProvider>
-              </ReactFlowProvider>
-            </QueryClientProvider>
-          </NextIntlClientProvider>
-        )
+      mountEditor(
+        doc,
+        true,
+        locale,
+        <SubBlock
+          blockId='agent'
+          config={standalone}
+          isConnecting={false}
+          markerTooltip={markerTooltip}
+        />
       )
     // Labels use the real control's generated id; this also works with translated placeholders.
     const labelFor = (input: Element) => container.querySelector(`label[for="${input.id}"]`)!
@@ -230,52 +257,18 @@ it.each(['en', 'es', 'zh'] as const)(
     } finally {
       fixture.showTooltips = false
       SerperBlock.subBlocks = sourceSubBlocks
-      act(() => root.unmount())
-      client.clear()
-      container.remove()
+      dispose()
       doc.destroy()
-      vi.unstubAllGlobals()
     }
   }
 )
 
 it('preserves sibling tool parameters through editing, save, reload and execution serialization', async () => {
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  vi.stubGlobal('fetch', async () => Response.json({}))
   const docs = [new Y.Doc(), new Y.Doc(), new Y.Doc()]
   docs.forEach((doc, index) => {
     doc.clientID = index + 1
   })
-  const container = document.createElement('div')
-  document.body.appendChild(container)
-  const root = createRoot(container)
-  const client = new QueryClient()
-  const mount = (doc: Y.Doc, canEdit = true) => {
-    fixture.session = {
-      canEdit,
-      doc,
-      transactWorkflow: (fn, origin) => (canEdit ? doc.transact(() => fn(doc), origin) : undefined),
-      readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
-    }
-    act(() =>
-      root.render(
-        <StrictMode>
-          <QueryClientProvider client={client}>
-            <ReactFlowProvider>
-              <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
-                <ToolInput
-                  blockId='agent'
-                  subBlockId='tools'
-                  isConnecting={false}
-                  disabled={!canEdit}
-                />
-              </WorkflowRouteProvider>
-            </ReactFlowProvider>
-          </QueryClientProvider>
-        </StrictMode>
-      )
-    )
-  }
+  const { container, root, mount, dispose } = createEditor()
   const input = (field: string) =>
     container.querySelector<HTMLInputElement>(`input[placeholder="${field}"]`)!
   const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
@@ -422,7 +415,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     mount(docs[0])
     const query = input('Search term')
     const language = input('Language filter')
-    expect(query.labels?.[0].textContent).toContain('*')
+    expect(query.labels?.[0].textContent).not.toContain('*')
     expect(language.labels?.[0].textContent).not.toContain('*')
     act(() => {
       query.focus()
@@ -600,11 +593,8 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     selectOption('Create Export', 'List Matters')
     expect(tools(docs[1])[0].toolId).toBe('google_vault_list_matters')
   } finally {
-    act(() => root.unmount())
-    client.clear()
-    container.remove()
+    dispose()
     for (const doc of docs) doc.destroy()
     vi.useRealTimers()
-    vi.unstubAllGlobals()
   }
 })

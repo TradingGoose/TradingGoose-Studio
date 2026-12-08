@@ -116,6 +116,40 @@ const createMockExecutionContext = (overrides?: Partial<ExecutionContext>): Exec
   ...overrides,
 })
 
+async function invokeAgentTool(
+  tools: ReturnType<typeof createAgentToolSet>['tools'],
+  input: Record<string, unknown>
+) {
+  let step = 0
+  const model = new MastraLanguageModelV2Mock({
+    doGenerate: async (options) => ({
+      content:
+        step++ === 0
+          ? [
+              {
+                type: 'tool-call',
+                toolCallId: 'call',
+                toolName: options.tools![0].name,
+                input: JSON.stringify(input),
+              },
+            ]
+          : [{ type: 'text', text: 'Done' }],
+      finishReason: step === 1 ? 'tool-calls' : 'stop',
+      usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+      warnings: [],
+    }),
+  })
+  const result = await new Agent({
+    id: 'test',
+    name: 'Test',
+    instructions: '',
+    model,
+    tools,
+  }).generate('Call', { maxSteps: 2 })
+  expect(result.text).toBe('Done')
+  return model
+}
+
 describe('Tools Registry', () => {
   it('should include all expected built-in tools', () => {
     expect(Object.keys(tools).length).toBeGreaterThan(10)
@@ -437,27 +471,22 @@ describe('executeTool Function', () => {
   })
 
   it.each([
-    {
-      provider: 'yahoo-finance',
-      credentials: {},
-      auth: undefined,
-      providerParams: undefined,
-    },
-    {
-      provider: 'alpaca',
-      credentials: { apiKey: 'owned-key', apiSecret: 'owned-secret', feed: 'iex' },
-      auth: { apiKey: 'owned-key', apiSecret: 'owned-secret' },
-      providerParams: { feed: 'iex' },
-    },
-    {
-      provider: 'robinhood',
-      credentials: { credentialId: 'owned-connection' },
-      auth: undefined,
-      providerParams: { credentialId: 'owned-connection' },
-    },
-  ])(
-    'dispatches Historical Data for $provider without unrelated provider credentials',
-    async ({ provider, credentials, auth, providerParams }) => {
+    ['yahoo-finance', {}, undefined, undefined],
+    [
+      'alpaca',
+      { apiKey: 'owned-key', apiSecret: 'owned-secret', feed: 'iex' },
+      { apiKey: 'owned-key', apiSecret: 'owned-secret' },
+      { feed: 'iex' },
+    ],
+    [
+      'robinhood',
+      { credentialId: 'owned-connection' },
+      undefined,
+      { credentialId: 'owned-connection' },
+    ],
+  ] as const)(
+    'dispatches Historical Data for %s without unrelated provider credentials',
+    async (provider, credentials, auth, providerParams) => {
       const listing = {
         listing_id: 'us-aapl',
         base_id: '',
@@ -815,36 +844,32 @@ describe('executeTool Function', () => {
 
   describe('Mistral PDF inputs', () => {
     it.each([
-      {
-        label: 'document URL',
-        input: { inputMethod: 'url', filePath: ' https://files.example/document.pdf ' },
-        expected: 'https://files.example/document.pdf',
-      },
-      {
-        label: 'uploaded URL',
-        input: {
+      [
+        { inputMethod: 'url', filePath: ' https://files.example/document.pdf ' },
+        'https://files.example/document.pdf',
+      ],
+      [
+        {
           inputMethod: 'upload',
           fileUpload: { url: 'https://files.example/document.pdf', path: '/uploads/ignored.pdf' },
         },
-        expected: 'https://files.example/document.pdf',
-      },
-      {
-        label: 'uploaded relative path',
-        input: { inputMethod: 'upload', fileUpload: { path: '/uploads/document.pdf' } },
-        expected: 'http://localhost:3000/uploads/document.pdf',
-      },
-      {
-        label: 'workspace upload',
-        input: {
+        'https://files.example/document.pdf',
+      ],
+      [
+        { inputMethod: 'upload', fileUpload: { path: '/uploads/document.pdf' } },
+        'http://localhost:3000/uploads/document.pdf',
+      ],
+      [
+        {
           inputMethod: 'upload',
           fileUpload: {
             url: 'https://files.example/document.pdf',
             path: '/api/files/serve/workspace/document.pdf',
           },
         },
-        expected: '/api/files/serve/workspace/document.pdf',
-      },
-    ])('dispatches $label through the existing builder', async ({ input, expected }) => {
+        '/api/files/serve/workspace/document.pdf',
+      ],
+    ] as const)('dispatches PDF input %j through the existing builder', async (input, expected) => {
       const params = MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })
       if (input.inputMethod === 'upload') expect(params).not.toHaveProperty('filePath')
 
@@ -863,9 +888,9 @@ describe('executeTool Function', () => {
     })
 
     it.each([
-      { input: { inputMethod: 'url', filePath: ' ' }, error: 'PDF Document URL is required' },
-      { input: { inputMethod: 'upload' }, error: 'Please upload a PDF document' },
-    ])('retains block input validation: $error', ({ input, error }) => {
+      [{ inputMethod: 'url', filePath: ' ' }, 'PDF Document URL is required'],
+      [{ inputMethod: 'upload' }, 'Please upload a PDF document'],
+    ] as const)('retains block input validation for %j', (input, error) => {
       expect(() => MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })).toThrow(
         error
       )
@@ -873,18 +898,15 @@ describe('executeTool Function', () => {
     })
 
     it.each([
-      { input: {}, error: 'Missing or invalid file path' },
-      { input: { fileUpload: {} }, error: 'Invalid file upload' },
-      { input: { filePath: 'not a URL' }, error: 'Invalid URL format' },
-      {
-        input: { fileUpload: { url: 'ftp://files.example/document.pdf' } },
-        error: 'Invalid protocol',
-      },
-      {
-        input: { filePath: 'https://drive.google.com/document.pdf' },
-        error: 'Google Drive links are not supported',
-      },
-    ])('rejects invalid document inputs before fetch: $error', async ({ input, error }) => {
+      [{}, 'Missing or invalid file path'],
+      [{ fileUpload: {} }, 'Invalid file upload'],
+      [{ filePath: 'not a URL' }, 'Invalid URL format'],
+      [{ fileUpload: { url: 'ftp://files.example/document.pdf' } }, 'Invalid protocol'],
+      [
+        { filePath: 'https://drive.google.com/document.pdf' },
+        'Google Drive links are not supported',
+      ],
+    ] as const)('rejects invalid document inputs before fetch: %j', async (input, error) => {
       const result = await executeTool(mistralParserTool.id, { apiKey: 'owned', ...input })
       expect(result.success).toBe(false)
       expect(result.error).toContain(error)
@@ -929,32 +951,7 @@ describe('executeTool Function', () => {
       const definition = configured[0].definition!
       const builder = vi.spyOn(definition.request, 'body')
       const error = '"Value" is required for Required value'
-      let step = 0
-      const model = new MastraLanguageModelV2Mock({
-        doGenerate: async () => ({
-          content:
-            step++ === 0
-              ? [
-                  {
-                    type: 'tool-call',
-                    toolCallId: 'required-call',
-                    toolName: 'custom_required',
-                    input: JSON.stringify({ value: saved ? 'model replacement' : value }),
-                  },
-                ]
-              : [{ type: 'text', text: 'Tool rejected' }],
-          finishReason: step === 1 ? 'tool-calls' : 'stop',
-          usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-          warnings: [],
-        }),
-      })
-      await new Agent({
-        id: 'required',
-        name: 'Required',
-        instructions: '',
-        model,
-        tools,
-      }).generate('Call', { maxSteps: 2 })
+      const model = await invokeAgentTool(tools, { value: saved ? 'model replacement' : value })
       expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
         inputSchema: saved
           ? { properties: {}, required: [] }
@@ -1205,34 +1202,11 @@ describe('executeTool Function', () => {
           context,
           new AbortController()
         )
-        let step = 0
-        const model = new MastraLanguageModelV2Mock({
-          doGenerate: async (options) => ({
-            content:
-              step++ === 0
-                ? [
-                    {
-                      type: 'tool-call',
-                      toolCallId: 'quote-call',
-                      toolName: 'custom_quote',
-                      input: JSON.stringify({
-                        [(options.tools?.[0] as { inputSchema: { required: string[] } }).inputSchema
-                          .required[0]]: 'AAPL',
-                        code: 'business input',
-                        method: 'DELETE',
-                      }),
-                    },
-                  ]
-                : [{ type: 'text', text: 'Quote received' }],
-            finishReason: step === 1 ? 'tool-calls' : 'stop',
-            usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-            warnings: [],
-          }),
+        const model = await invokeAgentTool(tools, {
+          symbol: 'AAPL',
+          code: 'business input',
+          method: 'DELETE',
         })
-        await new Agent({ id: 'quote', name: 'Quote', instructions: '', model, tools }).generate(
-          'Quote',
-          { maxSteps: 2 }
-        )
         expect(configured[0].name).toBe('Quote')
         expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
           inputSchema: {
@@ -2077,33 +2051,7 @@ describe('MCP Tool Execution', () => {
       context,
       new AbortController()
     )
-    let step = 0
-    const model = new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content:
-          step++ === 0
-            ? [
-                {
-                  type: 'tool-call',
-                  toolCallId: 'search-call',
-                  toolName: id,
-                  input: JSON.stringify(args),
-                },
-              ]
-            : [{ type: 'text', text: 'Found it' }],
-        finishReason: step === 1 ? 'tool-calls' : 'stop',
-        usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-        warnings: [],
-      }),
-    })
-    const result = await new Agent({
-      id: 'uuid-mcp',
-      name: 'UUID MCP',
-      instructions: '',
-      model,
-      tools,
-    }).generate('Search', { maxSteps: 2 })
-    expect(result.text).toBe('Found it')
+    await invokeAgentTool(tools, args)
     expect(fetch).toHaveBeenCalledOnce()
     expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toMatchObject({
       ...target,

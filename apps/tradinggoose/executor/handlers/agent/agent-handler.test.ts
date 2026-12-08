@@ -449,25 +449,35 @@ describe('Agent input ownership', () => {
   })
 
   it.each([false, true])(
-    'drops built-in user-only, hidden and unknown generated keys (configured=%s)',
+    'preserves built-in ownership, Elasticsearch destinations and opaque payloads (configured=%s)',
     async (configured) => {
       const definition: ToolConfig = {
-        ...customDefinition,
+        ...elasticsearchSearchTool,
         params: {
+          ...elasticsearchSearchTool.params,
           portfolioIdentity: { type: 'object', visibility: 'user-only' },
-          apiKey: { type: 'string', visibility: 'user-only' },
           hidden: { type: 'string', visibility: 'hidden' },
           payload: { type: 'object' },
         },
       }
-      const params = configured
-        ? { portfolioIdentity: { id: 'owned' }, apiKey: 'owned', hidden: 'owned' }
-        : { portfolioIdentity: null, apiKey: '', hidden: undefined }
+      const params = {
+        deploymentType: 'self_hosted',
+        authMethod: 'api_key',
+        ...(configured
+          ? {
+              portfolioIdentity: { id: 'owned' },
+              apiKey: 'owned',
+              hidden: 'owned',
+              host: 'https://owned.example',
+              cloudId: 'owned:cloud',
+            }
+          : { portfolioIdentity: null, apiKey: '', hidden: undefined, host: '', cloudId: null }),
+      }
       const payload = { apiKey: 'nested application data', empty: '', clear: null }
-      await invokeGenerated(
+      const model = await invokeGenerated(
         {
-          id: 'built_in',
-          description: '',
+          id: definition.id,
+          description: definition.description,
           params,
           parameters: createLLMToolSchema(definition, params),
           configuredParamIds: getConfiguredToolParamIds(params),
@@ -476,50 +486,24 @@ describe('Agent input ownership', () => {
           portfolioIdentity: { id: 'model' },
           apiKey: 'model',
           hidden: 'model',
+          host: 'https://model.example',
+          cloudId: 'model:cloud',
+          index: 'documents',
           toString: 'extra',
           payload,
         }
       )
-      const dispatched = vi.mocked(executeTool).mock.calls[0][1]
-      expect(dispatched.payload).toEqual(payload)
-      for (const key of ['portfolioIdentity', 'apiKey', 'hidden']) {
-        expect(Object.hasOwn(dispatched, key)).toBe(configured)
-        if (configured) expect(dispatched[key]).toEqual(params[key as keyof typeof params])
-      }
-      expect(Object.hasOwn(dispatched, 'toString')).toBe(false)
-    }
-  )
-
-  it.each([false, true])(
-    'drops generated Elasticsearch destinations and preserves user configuration (configured=%s)',
-    async (configured) => {
-      const params = {
-        deploymentType: 'self_hosted',
-        authMethod: 'api_key',
-        apiKey: 'owned',
-        host: configured ? 'https://owned.example' : '',
-        cloudId: configured ? 'owned:cloud' : null,
-      }
-      const model = await invokeGenerated(
-        {
-          id: elasticsearchSearchTool.id,
-          description: elasticsearchSearchTool.description,
-          params,
-          parameters: createLLMToolSchema(elasticsearchSearchTool, params),
-          configuredParamIds: getConfiguredToolParamIds(params),
-        },
-        { index: 'documents', host: 'https://model.example', cloudId: 'model:cloud' }
-      )
       expect(executeTool).toHaveBeenCalledOnce()
       const dispatched = vi.mocked(executeTool).mock.calls[0][1]
-      expect(dispatched).toMatchObject({ index: 'documents', apiKey: 'owned' })
-      for (const key of ['host', 'cloudId'] as const) {
+      expect(dispatched).toMatchObject({ payload, index: 'documents' })
+      for (const key of ['portfolioIdentity', 'apiKey', 'hidden', 'host', 'cloudId'] as const) {
         expect(model.doGenerateCalls[0].tools?.[0]).not.toHaveProperty(
           `inputSchema.properties.${key}`
         )
         expect(Object.hasOwn(dispatched, key)).toBe(configured)
-        if (configured) expect(dispatched[key]).toBe(params[key])
+        if (configured) expect(dispatched[key]).toEqual(params[key])
       }
+      expect(Object.hasOwn(dispatched, 'toString')).toBe(false)
     }
   )
 
