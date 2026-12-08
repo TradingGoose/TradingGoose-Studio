@@ -987,18 +987,18 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it.each(['edge only', 'edge then block', 'both blocks'])(
+  it.each(['edge only', 'edge then block', 'both blocks', 'blocks separately'])(
     'keeps intentional connection removals when a block was replaced (%s)',
     async (removal) => {
       const original = createSerperWorkflow()
       const saved = addConnectedBlock(original)
       const withoutAgent = createWorkflowSnapshot({ blocks: { other: saved.blocks.other } })
       const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
-      if (removal !== 'both blocks')
+      if (removal === 'edge only' || removal === 'edge then block')
         client.doc.transact(() => readWorkflowMap(client.doc).set('edges', []), YJS_ORIGINS.USER)
-      if (removal === 'edge then block')
+      if (removal === 'edge then block' || removal === 'blocks separately')
         setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
-      if (removal === 'both blocks')
+      if (removal === 'both blocks' || removal === 'blocks separately')
         setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
       setWorkflowState(original, withoutAgent)
       setWorkflowState(original, saved)
@@ -1013,7 +1013,9 @@ describe('bootstrapYjsProvider', () => {
       const snapshot = readWorkflowSnapshot(recovered.doc)
       expect(snapshot.blocks.agent).toEqual(readWorkflowSnapshot(original).blocks.agent)
       expect(snapshot.edges).toEqual([])
-      expect(Boolean(snapshot.blocks.other)).toBe(removal !== 'both blocks')
+      expect(Boolean(snapshot.blocks.other)).toBe(
+        removal === 'edge only' || removal === 'edge then block'
+      )
       recovered.dispose()
       client.dispose()
       rebuilt.destroy()

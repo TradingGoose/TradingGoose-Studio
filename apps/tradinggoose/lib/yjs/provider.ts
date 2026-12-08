@@ -339,34 +339,35 @@ function mergeYMapEntries(
       }
     }
     let baseValue = read(base, key)
-    if (
-      ignoredBlockDeletions?.size &&
-      workflow instanceof Y.Map &&
-      remote === workflow &&
-      key === 'edges'
-    ) {
+    let remoteValue = read(remote, key)
+    if (workflow instanceof Y.Map && remote === workflow && key === 'edges') {
+      const savedEdges = indexStableIdArray(remoteValue)
+      if (savedEdges && root instanceof Y.Map) {
+        // Accepted block deletions also remove edges retained by an earlier replay entry.
+        remoteValue = [...savedEdges.values()].filter((edge) =>
+          [edge.source, edge.target].every((id) => {
+            const fields = typeof id === 'string' && root.get(id)
+            return fields instanceof Y.Map && !fields.get(WORKFLOW_BLOCK_DELETED)
+          })
+        )
+      }
       const baseEdges = indexStableIdArray(baseValue)
       const localEdges = indexStableIdArray(edited)
-      if (baseEdges && localEdges && root instanceof Y.Map) {
+      if (ignoredBlockDeletions?.size && baseEdges && localEdges) {
         // Ignore incident-edge removals only when the corresponding block deletion was ignored.
         for (const [id, edge] of baseEdges) {
           const endpoints = [edge.source, edge.target]
           if (
             !localEdges.has(id) &&
-            endpoints.some((id) => typeof id === 'string' && ignoredBlockDeletions.has(id)) &&
-            endpoints.every((id) => {
-              const fields = typeof id === 'string' && root.get(id)
-              return fields instanceof Y.Map && !fields.get(WORKFLOW_BLOCK_DELETED)
-            })
+            endpoints.some((id) => typeof id === 'string' && ignoredBlockDeletions.has(id))
           )
             baseEdges.delete(id)
         }
         baseValue = [...baseEdges.values()]
       }
     }
-    const remoteValue = read(remote, key)
     const merged = mergeYMapValue(baseValue, read(local, key), remoteValue, pending, true)
-    if (yValuesEqual(remoteValue, merged)) continue
+    if (yValuesEqual(read(remote, key), merged)) continue
     if (merged === MISSING_Y_MAP_VALUE) {
       if (blockEntries && stored instanceof Y.Map) stored.set(WORKFLOW_BLOCK_DELETED, true)
       else remote.delete(key)
