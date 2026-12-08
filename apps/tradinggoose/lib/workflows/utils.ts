@@ -360,11 +360,13 @@ export function hasWorkflowChanged(
 
     normalizedCurrentBlocks[blockId] = {
       ...currentRest,
+      data: { ...currentBlock.data, instanceId: undefined },
       subBlocks: undefined,
     }
 
     normalizedDeployedBlocks[blockId] = {
       ...deployedRest,
+      data: { ...deployedBlock.data, instanceId: undefined },
       subBlocks: undefined,
     }
 

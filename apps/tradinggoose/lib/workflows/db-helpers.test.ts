@@ -1588,7 +1588,7 @@ describe('Database Helpers', () => {
       expect(loadedState?.blocks['agent-advanced'].isWide).toBe(true)
     })
 
-    it('should preserve advancedMode during workflow state round-trip', async () => {
+    it('preserves advancedMode and block instance identity during workflow state round-trip', async () => {
       // Test the complete round-trip: save to DB → load from DB
       const testWorkflowState = {
         blocks: {
@@ -1607,7 +1607,7 @@ describe('Database Helpers', () => {
             isWide: true,
             advancedMode: true,
             height: 200,
-            data: {},
+            data: { instanceId: 'saved-block-instance' },
           },
         },
         edges: [],
@@ -1617,8 +1617,16 @@ describe('Database Helpers', () => {
       }
 
       // Mock successful save
+      let savedBlocks: Record<string, unknown>[] = []
       const mockTransaction = vi.fn().mockImplementation(async (callback) => {
-        const mockTx = createMockTx()
+        const mockTx = createMockTx({
+          insert: vi.fn((table) => ({
+            values: vi.fn(async (rows) => {
+              if (table === mockWorkflowBlocks) savedBlocks = rows
+              return []
+            }),
+          })),
+        })
         return await callback(mockTx)
       })
 
@@ -1640,29 +1648,7 @@ describe('Database Helpers', () => {
           where: vi.fn().mockImplementation(() => {
             callCount++
             if (callCount === 1) {
-              return Promise.resolve([
-                {
-                  id: 'block-1',
-                  workflowId: mockWorkflowId,
-                  type: 'agent',
-                  name: 'Test Agent',
-                  positionX: 100,
-                  positionY: 100,
-                  enabled: true,
-                  horizontalHandles: true,
-                  isWide: true,
-                  advancedMode: true, // This should be preserved
-                  height: 200,
-                  subBlocks: {
-                    systemPrompt: { id: 'systemPrompt', type: 'textarea', value: 'System' },
-                    model: { id: 'model', type: 'select', value: 'gpt-4o' },
-                  },
-                  outputs: {},
-                  data: {},
-                  parentId: null,
-                  extent: null,
-                },
-              ])
+              return Promise.resolve(savedBlocks)
             }
             return Promise.resolve([])
           }),
@@ -1674,6 +1660,7 @@ describe('Database Helpers', () => {
       expect(loadedState).toBeDefined()
       expect(loadedState?.blocks['block-1'].advancedMode).toBe(true)
       expect(loadedState?.blocks['block-1'].isWide).toBe(true)
+      expect(loadedState?.blocks['block-1'].data?.instanceId).toBe('saved-block-instance')
     })
   })
 })

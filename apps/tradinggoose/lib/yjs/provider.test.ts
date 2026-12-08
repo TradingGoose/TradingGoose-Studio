@@ -11,6 +11,7 @@ import {
   type ReviewTargetDescriptor,
   YJS_CLOSE_CODE_DOCUMENT_REJECTED,
 } from '@/lib/copilot/review-sessions/types'
+import { parseImportedWorkflowFile } from '@/lib/workflows/import-export'
 import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
@@ -18,7 +19,11 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
-import { validateWorkflowToolLists, WORKFLOW_BLOCK_DELETED } from './workflow-serializers'
+import {
+  validateWorkflowToolLists,
+  WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
+} from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
@@ -28,6 +33,7 @@ import {
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldsMap,
   readWorkflowSubBlockFieldValue,
+  replaceWorkflowDocumentState,
   setWorkflowState,
   setWorkflowSubBlockValues,
 } from './workflow-session'
@@ -409,7 +415,7 @@ describe('bootstrapYjsProvider', () => {
     const blocks = { agent, other }
     const edges = [{ id: 'agent-to-other', source: 'agent', target: 'other' }]
     setWorkflowState(doc, createWorkflowSnapshot({ blocks, edges }))
-    return { blocks, edges }
+    return readWorkflowSnapshot(doc)
   }
 
   it.each([false, true])('retains rejected local work for export (replay: %s)', async (replay) => {
@@ -454,7 +460,7 @@ describe('bootstrapYjsProvider', () => {
           .set('inflight', { id: 'inflight', name: 'inflight', type: 'string', value: 'keep' })
       }, YJS_ORIGINS.USER)
       if (replay) {
-        const saved = readWorkflowSnapshot(server)
+        const saved = readWorkflowSnapshot(server, 'storage')
         const local = readWorkflowSnapshot(doc)
         setWorkflowState(
           doc,
@@ -464,10 +470,15 @@ describe('bootstrapYjsProvider', () => {
           },
           YJS_ORIGINS.USER
         )
-        setWorkflowState(rebuilt, {
-          ...saved,
-          blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
-        })
+        setWorkflowState(
+          rebuilt,
+          {
+            ...saved,
+            blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+          },
+          undefined,
+          'storage'
+        )
         provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(rebuilt)))
         await vi.waitFor(() => expect(providerInstances).toHaveLength(2))
         undoSharedWorkflowSession('workflow-1')
@@ -543,12 +554,17 @@ describe('bootstrapYjsProvider', () => {
     async (valid) => {
       const local = createSerperWorkflow()
       addConnectedBlock(local)
-      const saved = readWorkflowSnapshot(local)
+      const saved = readWorkflowSnapshot(local, 'storage')
       const server = new Y.Doc()
-      setWorkflowState(server, {
-        ...saved,
-        blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
-      })
+      setWorkflowState(
+        server,
+        {
+          ...saved,
+          blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+        },
+        undefined,
+        'storage'
+      )
       const pending: YjsPendingLocalEdits = { base: Y.encodeStateAsUpdate(local), replay: [] }
       local.on('update', (update) => pending.replay.push({ pending: true, update }))
       const rename = (name: string) =>
@@ -660,7 +676,7 @@ describe('bootstrapYjsProvider', () => {
 
       if (toolState !== 'kept') write(original, [])
       if (toolState === 'replaced before rebuild') add(original)
-      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      setWorkflowState(rebuilt, readWorkflowSnapshot(original, 'storage'), undefined, 'storage')
       if (toolState === 're-added to empty rebuilt room') add(rebuilt)
       edit(rebuilt, { query: 'saved', type: 'news' })
 
@@ -848,6 +864,7 @@ describe('bootstrapYjsProvider', () => {
       const withoutAgent = createWorkflowSnapshot({ blocks: { other: blocks.other } })
       if (removal === 'undo addition') {
         setWorkflowState(client.doc, createWorkflowSnapshot({ blocks, edges }), YJS_ORIGINS.USER)
+        blocks.agent = readWorkflowSnapshot(client.doc).blocks.agent
         undo.undo()
       } else {
         if (removal === 'tool and block') write(client.doc, [])
@@ -886,20 +903,24 @@ describe('bootstrapYjsProvider', () => {
     { room: 'rebuilt', saved: 'edit' },
     { room: 'preserved', saved: 'replacement' },
     { room: 'rebuilt', saved: 'replacement' },
+    { room: 'rebuilt', saved: 'identical replacement' },
   ])(
     'deletes only the proven original block ($room room, saved $saved)',
     async ({ room, saved }) => {
       const original = createSerperWorkflow()
+      const { blocks } = addConnectedBlock(original)
+      const withoutAgent = createWorkflowSnapshot({ blocks: { other: blocks.other } })
       const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
-      setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
-      if (saved === 'replacement') {
+      setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      if (saved !== 'edit') {
         const replacement = readWorkflowSnapshot(original)
-        setWorkflowState(original, createWorkflowSnapshot())
+        setWorkflowState(original, withoutAgent)
         setWorkflowState(original, replacement)
       }
-      setWorkflowSubBlockValues(original, [
-        { blockId: 'agent', subBlockId: 'userPrompt', value: 'saved edit' },
-      ])
+      if (saved !== 'identical replacement')
+        setWorkflowSubBlockValues(original, [
+          { blockId: 'agent', subBlockId: 'userPrompt', value: 'saved edit' },
+        ])
       const target = new Y.Doc()
       if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(original))
       else
@@ -910,17 +931,94 @@ describe('bootstrapYjsProvider', () => {
           'storage'
         )
       const recovered = await recoverInRoom(client, target)
-      if (saved === 'replacement' || room === 'rebuilt')
+      if (saved !== 'edit')
         expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(
           readWorkflowSnapshot(original).blocks
         )
       else expect(readWorkflowSnapshot(recovered.doc).blocks.agent).toBeUndefined()
+      expect(readWorkflowSnapshot(recovered.doc).edges).toEqual(
+        saved === 'edit' ? [] : readWorkflowSnapshot(original).edges
+      )
       expect(
         readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?.get('userPrompt')?.toString()
-      ).toBe('saved edit')
+      ).toBe(saved === 'identical replacement' ? undefined : 'saved edit')
       recovered.dispose()
       client.dispose()
       target.destroy()
+      original.destroy()
+    }
+  )
+
+  it.each(['deletion', 'edit'])(
+    'keeps a deployment restored after rebuild safe from an offline %s',
+    async (pending) => {
+      const original = createSerperWorkflow()
+      const deployed = addConnectedBlock(original)
+      const withoutAgent = createWorkflowSnapshot({ blocks: { other: deployed.blocks.other } })
+      setWorkflowSubBlockValues(original, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'saved draft' },
+      ])
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      if (pending === 'deletion') setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      else
+        setWorkflowSubBlockValues(client.doc, [
+          { blockId: 'agent', subBlockId: 'systemPrompt', value: 'offline edit' },
+        ])
+      setWorkflowState(original, withoutAgent)
+      const rebuilt = new Y.Doc()
+      setWorkflowState(
+        rebuilt,
+        extractPersistedStateFromDoc(original, 'storage'),
+        undefined,
+        'storage'
+      )
+      replaceWorkflowDocumentState(rebuilt, deployed)
+      const restored = readWorkflowSnapshot(rebuilt)
+      const recovered = await recoverInRoom(client, rebuilt)
+      expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(restored.blocks)
+      expect(readWorkflowSnapshot(recovered.doc).edges).toEqual(restored.edges)
+      expect(restored.blocks.agent.data?.instanceId).not.toBe(
+        deployed.blocks.agent.data?.instanceId
+      )
+      recovered.dispose()
+      client.dispose()
+      rebuilt.destroy()
+      original.destroy()
+    }
+  )
+
+  it.each(['edge only', 'edge then block', 'both blocks', 'blocks separately'])(
+    'keeps intentional connection removals when a block was replaced (%s)',
+    async (removal) => {
+      const original = createSerperWorkflow()
+      const saved = addConnectedBlock(original)
+      const withoutAgent = createWorkflowSnapshot({ blocks: { other: saved.blocks.other } })
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      if (removal === 'edge only' || removal === 'edge then block')
+        client.doc.transact(() => readWorkflowMap(client.doc).set('edges', []), YJS_ORIGINS.USER)
+      if (removal === 'edge then block' || removal === 'blocks separately')
+        setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      if (removal === 'both blocks' || removal === 'blocks separately')
+        setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
+      setWorkflowState(original, withoutAgent)
+      setWorkflowState(original, saved)
+      const rebuilt = new Y.Doc()
+      setWorkflowState(
+        rebuilt,
+        extractPersistedStateFromDoc(original, 'storage'),
+        undefined,
+        'storage'
+      )
+      const recovered = await recoverInRoom(client, rebuilt)
+      const snapshot = readWorkflowSnapshot(recovered.doc)
+      expect(snapshot.blocks.agent).toEqual(readWorkflowSnapshot(original).blocks.agent)
+      expect(snapshot.edges).toEqual([])
+      expect(Boolean(snapshot.blocks.other)).toBe(
+        removal === 'edge only' || removal === 'edge then block'
+      )
+      recovered.dispose()
+      client.dispose()
+      rebuilt.destroy()
       original.destroy()
     }
   )
@@ -937,14 +1035,15 @@ describe('bootstrapYjsProvider', () => {
     const replacement = createSerperWorkflow()
     edit(replacement, { query: 'replacement search' })
     expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
-    const expected = readWorkflowSnapshot(replacement)
+    const replacementState = readWorkflowSnapshot(replacement)
     const empty = createWorkflowSnapshot()
     const replace = () => {
       setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
-      setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+      setWorkflowState(client.doc, replacementState, YJS_ORIGINS.USER)
     }
     if (room === 'rebuilt original separate') replace()
     else client.doc.transact(replace, YJS_ORIGINS.USER)
+    const expected = readWorkflowSnapshot(client.doc)
 
     const rebuilt = new Y.Doc()
     if (room.startsWith('rebuilt original')) {
@@ -973,7 +1072,13 @@ describe('bootstrapYjsProvider', () => {
     original.destroy()
   })
 
-  it.each(['preserved', 'rebuilt', 'preserved identical'])(
+  it.each([
+    'preserved',
+    'rebuilt',
+    'preserved identical',
+    'rebuilt identical',
+    'rebuilt missing identity',
+  ])(
     'rejects an offline replacement that conflicts with an active saved replacement (%s)',
     async (room) => {
       const server = createSerperWorkflow()
@@ -986,21 +1091,25 @@ describe('bootstrapYjsProvider', () => {
         { blockId: 'agent', subBlockId: 'userPrompt', value: 'replacement-only edit' },
       ])
       const savedReplacement = readWorkflowSnapshot(server)
-      if (room !== 'preserved identical') savedReplacement.blocks.agent.name = 'Saved replacement'
+      if (!room.endsWith('identical')) savedReplacement.blocks.agent.name = 'Saved replacement'
       setWorkflowState(server, createWorkflowSnapshot())
       setWorkflowState(server, savedReplacement)
       const target = new Y.Doc()
-      if (room !== 'rebuilt') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
-      else setWorkflowState(target, readWorkflowSnapshot(server))
+      if (!room.startsWith('rebuilt')) Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
+      else setWorkflowState(target, readWorkflowSnapshot(server, 'storage'), undefined, 'storage')
+      if (room === 'rebuilt missing identity') {
+        const fields = readWorkflowSubBlockFieldsMap(target).get('agent')!
+        const block = fields.get(WORKFLOW_BLOCK_STATE)
+        fields.set(WORKFLOW_BLOCK_STATE, { ...block, data: {} })
+      }
+      const savedBlocks = readWorkflowSnapshot(target).blocks
 
       await expect(recoverInRoom(client, target)).rejects.toMatchObject({
         message: 'Conflicting block replacement agent',
         retryable: false,
         code: YJS_CLOSE_CODE_DOCUMENT_REJECTED,
       })
-      expect(readWorkflowSnapshot(providerInstances.at(-1)!.doc).blocks).toEqual(
-        savedReplacement.blocks
-      )
+      expect(readWorkflowSnapshot(providerInstances.at(-1)!.doc).blocks).toEqual(savedBlocks)
       expect(readWorkflowSubBlockFieldValue(client.doc, 'agent', 'userPrompt')).toBe(
         'replacement-only edit'
       )
@@ -1010,10 +1119,63 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
+  it.each(['', 0, 7, 'saved-instance'])(
+    'recovers an imported block with instance ID %j',
+    async (instanceId) => {
+      const source = createSerperWorkflow()
+      const state = readWorkflowSnapshot(source)
+      const imported = parseImportedWorkflowFile({
+        version: '1',
+        fileType: 'tradingGooseExport',
+        exportedAt: '2026-12-08T00:00:00.000Z',
+        exportedFrom: 'workflowEditor',
+        resourceTypes: ['workflows'],
+        workflows: [
+          {
+            name: 'Imported',
+            state: {
+              ...state,
+              blocks: { agent: { ...state.blocks.agent, data: { instanceId } } },
+            },
+          },
+        ],
+      })
+      expect(imported.errors).toEqual([])
+      const server = new Y.Doc()
+      setWorkflowState(server, createWorkflowSnapshot(imported.data!.state), undefined, 'storage')
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      setWorkflowSubBlockValues(client.doc, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'offline edit' },
+      ])
+      const target = new Y.Doc()
+      setWorkflowState(
+        target,
+        extractPersistedStateFromDoc(server, 'storage'),
+        undefined,
+        'storage'
+      )
+      const recovered = await recoverInRoom(client, target)
+      expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
+        'offline edit'
+      )
+      const savedId = readWorkflowSnapshot(server).blocks.agent.data?.instanceId
+      expect(savedId).toEqual(expect.any(String))
+      expect(savedId).not.toBe('')
+      if (instanceId === 'saved-instance') expect(savedId).toBe(instanceId)
+      expect(readWorkflowSnapshot(recovered.doc).blocks.agent.data?.instanceId).toBe(savedId)
+      recovered.dispose()
+      client.dispose()
+      target.destroy()
+      server.destroy()
+      source.destroy()
+    }
+  )
+
   it.each([
     { room: 'preserved', replacement: false },
     { room: 'rebuilt', replacement: false },
     { room: 'preserved', replacement: true },
+    { room: 'rebuilt', replacement: true },
   ])(
     'replays field edits only into the surviving instance ($room, replacement=$replacement)',
     async ({ room, replacement }) => {
@@ -1032,7 +1194,7 @@ describe('bootstrapYjsProvider', () => {
       ])
       const target = new Y.Doc()
       if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
-      else setWorkflowState(target, readWorkflowSnapshot(server))
+      else setWorkflowState(target, readWorkflowSnapshot(server, 'storage'), undefined, 'storage')
 
       const recovered = await recoverInRoom(client, target)
       expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
@@ -1048,7 +1210,7 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it('keeps saved fields when recovering later edits to the same replacement', async () => {
+  it.each(['preserved', 'rebuilt'])('merges edits to the same replacement (%s)', async (room) => {
     const server = createSerperWorkflow()
     const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
     const replacement = readWorkflowSnapshot(server)
@@ -1069,7 +1231,16 @@ describe('bootstrapYjsProvider', () => {
       { blockId: 'agent', subBlockId: 'temperature', value: 0.9 },
     ])
 
-    const recovered = await recoverInRoom(client, server)
+    const target = new Y.Doc()
+    if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
+    else
+      setWorkflowState(
+        target,
+        extractPersistedStateFromDoc(server, 'storage'),
+        undefined,
+        'storage'
+      )
+    const recovered = await recoverInRoom(client, target)
     expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
       'offline edit'
     )
@@ -1079,6 +1250,7 @@ describe('bootstrapYjsProvider', () => {
     expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'temperature')).toBe(0.7)
     recovered.dispose()
     client.dispose()
+    target.destroy()
     server.destroy()
   })
 
@@ -1122,7 +1294,7 @@ describe('bootstrapYjsProvider', () => {
 
       edit(original, { apiKey: 'old-test-key' })
       const rebuilt = new Y.Doc()
-      setWorkflowState(rebuilt, readWorkflowSnapshot(original))
+      setWorkflowState(rebuilt, readWorkflowSnapshot(original, 'storage'), undefined, 'storage')
       const recovered = await recoverInRoom(client, rebuilt)
       expect(tools(recovered.doc)).toEqual(replacement)
       recovered.dispose()

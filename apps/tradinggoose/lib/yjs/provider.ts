@@ -25,10 +25,10 @@ import {
   type ToolFields,
   validateWorkflowToolLists,
   WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
   WORKFLOW_SUB_BLOCK_FIELDS,
   WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
-import { materializeWorkflowBlockFields } from '@/lib/yjs/workflow-session'
 
 interface PendingUpdate {
   pending: boolean
@@ -283,9 +283,11 @@ function mergeYMapEntries(
   base: MapEntries,
   local: Y.Map<unknown>,
   remote: Y.Map<unknown>,
-  pending: ToolEdits
+  pending: ToolEdits,
+  ignoredBlockDeletions?: Set<string>
 ): void {
   const root = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+  const workflow = remote.doc?.share.get('workflow')
   const blockEntries = root instanceof Y.Map && remote === root
   const read = (entries: MapEntries, key: string): unknown => {
     const value = entries.has(key) ? entries.get(key) : MISSING_Y_MAP_VALUE
@@ -298,27 +300,25 @@ function mergeYMapEntries(
     const edited = local.get(key)
     const stored = remote.get(key)
     if (blockEntries && baseline instanceof Y.Map && edited instanceof Y.Map) {
-      const baselineId = baseline._item?.id
-      const editedId = edited._item?.id
-      const rebuiltOriginal =
-        base instanceof Y.Map &&
-        stored instanceof Y.Map &&
-        baselineId &&
-        !isEqual(editedId, stored._item?.id) &&
-        Y.getState(remote.doc!.store, baselineId.client) <= baselineId.clock &&
-        isEqual(
-          materializeWorkflowBlockFields(baseline, 'storage'),
-          materializeWorkflowBlockFields(stored, 'storage')
-        )
-      // Synthetic undo baselines hold field values; real replay maps also identify replacements.
-      if (base instanceof Y.Map && !isEqual(baselineId, editedId)) {
+      if (yValuesEqual(baseline, edited)) continue
+      const baselineId = baseline.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      const editedId = edited.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      const storedId = stored instanceof Y.Map && stored.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+      if (
+        typeof baselineId !== 'string' ||
+        !baselineId ||
+        typeof editedId !== 'string' ||
+        !editedId ||
+        (stored instanceof Y.Map && (typeof storedId !== 'string' || !storedId))
+      )
+        throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
+      if (baselineId !== editedId) {
         if (
           stored instanceof Y.Map &&
           !stored.get(WORKFLOW_BLOCK_DELETED) &&
-          !isEqual(baselineId, stored._item?.id) &&
-          !rebuiltOriginal
+          baselineId !== storedId
         ) {
-          if (!isEqual(editedId, stored._item?.id))
+          if (editedId !== storedId)
             throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
           mergeYMapEntries(new Map(), edited, stored, pending)
           continue
@@ -327,17 +327,47 @@ function mergeYMapEntries(
         remote.set(key, edited.clone())
         continue
       }
-      if (stored instanceof Y.Map && (isEqual(editedId, stored._item?.id) || rebuiltOriginal)) {
+      if (stored instanceof Y.Map && editedId === storedId) {
         // Merge a surviving block's deletion marker separately from its fields.
         mergeYMapEntries(baseline, edited, stored, pending)
         continue
       }
-      // Retained history proves this instance was replaced; rebuilt rooms lack that history.
-      if (editedId && Y.getState(remote.doc!.store, editedId.client) > editedId.clock) continue
+      if (stored instanceof Y.Map) {
+        if (!baseline.get(WORKFLOW_BLOCK_DELETED) && edited.get(WORKFLOW_BLOCK_DELETED) === true)
+          ignoredBlockDeletions?.add(key)
+        continue
+      }
     }
-    const remoteValue = read(remote, key)
-    const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)
-    if (yValuesEqual(remoteValue, merged)) continue
+    let baseValue = read(base, key)
+    let remoteValue = read(remote, key)
+    if (workflow instanceof Y.Map && remote === workflow && key === 'edges') {
+      const savedEdges = indexStableIdArray(remoteValue)
+      if (savedEdges && root instanceof Y.Map) {
+        // Accepted block deletions also remove edges retained by an earlier replay entry.
+        remoteValue = [...savedEdges.values()].filter((edge) =>
+          [edge.source, edge.target].every((id) => {
+            const fields = typeof id === 'string' && root.get(id)
+            return fields instanceof Y.Map && !fields.get(WORKFLOW_BLOCK_DELETED)
+          })
+        )
+      }
+      const baseEdges = indexStableIdArray(baseValue)
+      const localEdges = indexStableIdArray(edited)
+      if (ignoredBlockDeletions?.size && baseEdges && localEdges) {
+        // Ignore incident-edge removals only when the corresponding block deletion was ignored.
+        for (const [id, edge] of baseEdges) {
+          const endpoints = [edge.source, edge.target]
+          if (
+            !localEdges.has(id) &&
+            endpoints.some((id) => typeof id === 'string' && ignoredBlockDeletions.has(id))
+          )
+            baseEdges.delete(id)
+        }
+        baseValue = [...baseEdges.values()]
+      }
+    }
+    const merged = mergeYMapValue(baseValue, read(local, key), remoteValue, pending, true)
+    if (yValuesEqual(read(remote, key), merged)) continue
     if (merged === MISSING_Y_MAP_VALUE) {
       if (blockEntries && stored instanceof Y.Map) stored.set(WORKFLOW_BLOCK_DELETED, true)
       else remote.delete(key)
@@ -420,13 +450,15 @@ function replayYjsPendingLocalEdits(target: Y.Doc, pending: YjsPendingLocalEdits
                 removedEdges
               )
             : undefined
-          for (const name of current.share.keys()) {
-            if (name === 'metadata') continue
+          const ignoredBlockDeletions = new Set<string>()
+          for (const name of new Set([WORKFLOW_SUB_BLOCK_FIELDS, ...current.share.keys()])) {
+            if (name === 'metadata' || !current.share.has(name)) continue
             mergeYMapEntries(
               baselines?.get(name) ?? base.getMap(name),
               current.getMap(name),
               target.getMap(name),
-              toolEdits
+              toolEdits,
+              ignoredBlockDeletions
             )
           }
         }, YJS_ORIGINS.SYSTEM)

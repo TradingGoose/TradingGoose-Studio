@@ -701,6 +701,7 @@ describe('useWorkflowMutations', () => {
     'updates $type counts and derived execution state in one undoable transaction',
     async ({ type, fieldId, mapKey }) => {
       const editor = await mountContainerEditor(type)
+      const instanceId = readWorkflowSnapshot(editor.doc).blocks['container-1'].data?.instanceId
       const undoManager = new Y.UndoManager(
         [editor.workflowMap, readWorkflowSubBlockFieldsMap(editor.doc)],
         {
@@ -718,6 +719,7 @@ describe('useWorkflowMutations', () => {
 
       expect(changes).toHaveBeenCalledTimes(1)
       expect(readWorkflowSnapshot(editor.doc).blocks['container-1'].data).toEqual({
+        instanceId,
         width: 400,
         height: 300,
       })
@@ -1046,7 +1048,9 @@ describe('useWorkflowMutations', () => {
         { locked: true }
       )
     })
+    const instanceId = readWorkflowSnapshot(doc).blocks['block-1'].data?.instanceId
     expect(readWorkflowSnapshot(doc).blocks['block-1'].data).toEqual({
+      instanceId,
       parentId: 'container-1',
       extent: 'parent',
       width: 350,
@@ -1056,7 +1060,8 @@ describe('useWorkflowMutations', () => {
       mutations.updateParentId('block-1', '', 'parent')
     })
 
-    expect(readWorkflowSnapshot(doc).blocks['block-1']).toMatchObject({ data: {}, locked: true })
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].data).toEqual({ instanceId })
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].locked).toBe(true)
   })
 })
 

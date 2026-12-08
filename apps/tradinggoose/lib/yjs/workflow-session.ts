@@ -88,9 +88,23 @@ export function getToolInputFields(blockType: string) {
   return getBlock(blockType)?.subBlocks.filter(({ type }) => type === 'tool-input') ?? []
 }
 
-export function setWorkflowBlock(doc: Y.Doc, blockId: string, block: BlockState): Y.Map<any> {
+export function setWorkflowBlock(
+  doc: Y.Doc,
+  blockId: string,
+  block: BlockState,
+  format: WorkflowFormat = 'runtime'
+): Y.Map<any> {
   const fields = readWorkflowSubBlockFieldsMap(doc)
   let blockFields = fields.get(blockId)
+  let instanceId = blockFields
+    ? blockFields.get(WORKFLOW_BLOCK_DELETED)
+      ? undefined
+      : blockFields.get(WORKFLOW_BLOCK_STATE)?.data?.instanceId
+    : format === 'storage'
+      ? block.data?.instanceId
+      : undefined
+  if (typeof instanceId !== 'string' || !instanceId) instanceId = crypto.randomUUID()
+  block = { ...block, data: { ...block.data, instanceId } }
   if (!blockFields || blockFields.get(WORKFLOW_BLOCK_DELETED)) {
     blockFields = new Y.Map<any>()
     fields.set(blockId, blockFields)
@@ -508,7 +522,7 @@ export function setWorkflowState(
         }
       })
       const structure = subBlocks === block.subBlocks ? block : { ...block, subBlocks }
-      setWorkflowBlock(doc, blockId, structure)
+      setWorkflowBlock(doc, blockId, structure, format)
       setWorkflowSubBlockValues(doc, updates)
     }
     if (!isEqual(wMap.get(YJS_KEYS.EDGES), state.edges)) wMap.set(YJS_KEYS.EDGES, state.edges)

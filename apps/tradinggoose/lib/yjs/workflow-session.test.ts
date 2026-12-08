@@ -272,6 +272,11 @@ describe('workflow session fields', () => {
           },
         })
         setWorkflowState(doc, state)
+        const originalId = readWorkflowSnapshot(doc).blocks.block.data?.instanceId
+        expect(originalId).toEqual(expect.any(String))
+        // Full saves without instance metadata must keep the active identity.
+        setWorkflowState(doc, state)
+        expect(readWorkflowSnapshot(doc).blocks.block.data?.instanceId).toBe(originalId)
         Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
         const originalFields = readWorkflowSubBlockFieldsMap(doc).get('block')
         const undo = new Y.UndoManager(readWorkflowSubBlockFieldsMap(doc), {
@@ -284,7 +289,7 @@ describe('workflow session fields', () => {
         if (beforeRestoration) Y.applyUpdate(doc, delayed)
         if (restoration === 'undo') undo.undo()
         else {
-          const replacement = structuredClone(state)
+          const replacement = readWorkflowSnapshotCloned(peer)
           replacement.blocks.block.subBlocks.code.value = 'replacement'
           setWorkflowState(doc, replacement)
         }
@@ -295,10 +300,24 @@ describe('workflow session fields', () => {
         Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
         for (const candidate of [doc, peer]) {
           validateWorkflowToolLists(getToolInputFields, candidate)
+          expect(readWorkflowSnapshot(candidate).blocks.block.data?.instanceId === originalId).toBe(
+            restoration === 'undo'
+          )
           expect(readWorkflowSubBlockFieldValue(candidate, 'block', 'code')).toBe(
             restoration === 'undo' ? 'original delayed' : 'replacement'
           )
         }
+        const rebuilt = new Y.Doc()
+        setWorkflowState(
+          rebuilt,
+          extractPersistedStateFromDoc(doc, 'storage'),
+          undefined,
+          'storage'
+        )
+        expect(readWorkflowSnapshot(rebuilt).blocks.block.data?.instanceId).toBe(
+          readWorkflowSnapshot(doc).blocks.block.data?.instanceId
+        )
+        rebuilt.destroy()
         undo.destroy()
         doc.destroy()
         peer.destroy()
