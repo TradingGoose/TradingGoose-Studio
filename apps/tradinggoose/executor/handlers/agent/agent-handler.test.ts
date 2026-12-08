@@ -318,7 +318,10 @@ describe('Agent input ownership', () => {
               },
             ].flatMap((test) => [
               test,
-              ...['', 'https://example.test/tool'].map((rootId) => ({ ...test, rootId })),
+              ...['', 'https://example.test/tool', 'https://example.test/tool#'].map((rootId) => ({
+                ...test,
+                rootId,
+              })),
             ])),
       ].map((test) => ({
         type: ['string', 'null'] as ['string', 'null'],

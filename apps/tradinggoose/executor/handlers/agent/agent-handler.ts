@@ -59,11 +59,12 @@ function formatReferenceParams(tool: ToolInput, inputSchema: Record<string, any>
   const schema = toStandardSchema(inputSchema) as ReturnType<typeof toStandardSchema> & {
     getAjv(): { getSchema(ref: string): ((value: unknown) => boolean) | undefined }
   }
+  const schemaId = (inputSchema.$id ?? '').replace(/#$/, '')
   for (const id of tool.referenceParamIds ?? []) {
     const value = params[id]
     if (value == null || !Object.hasOwn(inputSchema.properties ?? {}, id)) continue
     const path = encodeURIComponent(id.replaceAll('~', '~0').replaceAll('/', '~1'))
-    const validate = schema.getAjv().getSchema(`${inputSchema.$id ?? ''}#/properties/${path}`)
+    const validate = schema.getAjv().getSchema(`${schemaId}#/properties/${path}`)
     if (!validate || validate(value)) continue
     const text = stringifySubBlockValue(value)
     if (validate(text)) params[id] = text
