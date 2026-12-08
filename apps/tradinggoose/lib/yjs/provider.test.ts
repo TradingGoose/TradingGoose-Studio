@@ -925,7 +925,7 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it.each(['preserved', 'rebuilt'])(
+  it.each(['preserved', 'rebuilt', 'preserved original'])(
     'recovers a new block that explicitly reuses a deleted block ID (%s)',
     async (room) => {
       const original = createSerperWorkflow()
@@ -935,13 +935,16 @@ describe('bootstrapYjsProvider', () => {
       expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
       const expected = readWorkflowSnapshot(replacement)
       const empty = createWorkflowSnapshot()
-      setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
-      setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+      client.doc.transact(() => {
+        setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
+        setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+      }, YJS_ORIGINS.USER)
 
       const rebuilt = new Y.Doc()
-      if (room === 'preserved') {
+      if (room !== 'rebuilt') {
         Y.applyUpdate(rebuilt, Y.encodeStateAsUpdate(original))
-        setWorkflowState(rebuilt, empty)
+        if (room === 'preserved') setWorkflowState(rebuilt, empty)
+        else edit(rebuilt, { apiKey: 'saved-original-test-key' })
       } else setWorkflowState(rebuilt, empty, undefined, 'storage')
       const previousId = readWorkflowSubBlockFieldsMap(rebuilt).get('agent')?._item?.id
       const recovered = await recoverInRoom(client, rebuilt)

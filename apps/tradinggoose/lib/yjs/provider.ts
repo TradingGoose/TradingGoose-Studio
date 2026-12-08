@@ -300,7 +300,11 @@ function mergeYMapEntries(
       const editedId = edited._item?.id
       // Synthetic undo baselines hold field values; real replay maps also identify replacements.
       if (base instanceof Y.Map && !isEqual(baseline._item?.id, editedId)) {
-        if (stored instanceof Y.Map && !stored.get(WORKFLOW_BLOCK_DELETED)) {
+        if (
+          stored instanceof Y.Map &&
+          !stored.get(WORKFLOW_BLOCK_DELETED) &&
+          !isEqual(baseline._item?.id, stored._item?.id)
+        ) {
           if (!isEqual(editedId, stored._item?.id))
             throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
           mergeYMapEntries(new Map(), edited, stored, pending)
