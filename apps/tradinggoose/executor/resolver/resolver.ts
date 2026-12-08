@@ -141,15 +141,18 @@ export class InputResolver {
     if (block.metadata?.id === 'condition' && key === 'conditions') return value
     if (value === null || value === undefined) return value
 
-    if (block.metadata?.id === 'agent' && key === 'tools' && Array.isArray(value)) {
-      return value.map(({ params: savedParams, ...tool }: ToolInput) => {
-        const params = savedParams ?? {}
-        return {
-          ...this.resolveNestedStructure(tool, context, block),
-          configuredParamIds: getConfiguredToolParamIds(params),
-          params: this.resolveNestedStructure(params, context, block),
-        }
-      })
+    if (block.metadata?.id === 'agent' && key === 'tools') {
+      const tools = this.tryParseJSON(value)
+      if (Array.isArray(tools)) {
+        return tools.map(({ params: savedParams, ...tool }: ToolInput) => {
+          const params = savedParams ?? {}
+          return {
+            ...this.resolveNestedStructure(tool, context, block),
+            configuredParamIds: getConfiguredToolParamIds(params),
+            params: this.resolveNestedStructure(params, context, block),
+          }
+        })
+      }
     }
 
     if (typeof value === 'string') {

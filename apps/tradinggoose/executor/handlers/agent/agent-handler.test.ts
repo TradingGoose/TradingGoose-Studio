@@ -258,6 +258,7 @@ describe('Agent input ownership', () => {
     it.each(
       [
         ...['', null, undefined].map((value) => ({ value, expected: '' })),
+        { value: '', expected: '', json: true },
         { value: null, expected: '', stream: true },
         { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
         { saved: '{{TOOL_VALUE}}', value: undefined, expected: 'resolved value' },
@@ -283,6 +284,7 @@ describe('Agent input ownership', () => {
         property: undefined as Record<string, any> | undefined,
         variableType: 'plain',
         stream: false,
+        json: false,
         owned: true,
         absent: false,
         saved: '<variable.owned>',
@@ -291,7 +293,7 @@ describe('Agent input ownership', () => {
       }))
     )(
       'preserves ownership and destination values: %j',
-      async ({ saved, value, expected, owned, absent, stream, property, variableType }) => {
+      async ({ saved, value, expected, owned, absent, stream, json, property, variableType }) => {
         const inputSchema = {
           type: 'object' as const,
           properties: {
@@ -334,7 +336,13 @@ describe('Agent input ownership', () => {
         const agentBlock = {
           ...createMinimalWorkflow().blocks[1],
           ...block,
-          config: { tool: 'agent', params: { model: 'openai/gpt-5', tools: [selected] } },
+          config: {
+            tool: 'agent',
+            params: {
+              model: 'openai/gpt-5',
+              tools: json ? JSON.stringify([selected]) : [selected],
+            },
+          },
         }
         const variables = { owned: { name: 'owned', type: variableType, value } }
         const scope = context({ stream, workflowVariables: variables })
