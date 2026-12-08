@@ -439,6 +439,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     fields: ToolParameterConfig[]
   ) => {
     const uiComponent = param.uiComponent
+    const password = uiComponent?.password || isPasswordParameter(param.id)
     const parents = getToolParameterParents(param, currentToolParams)
     const subBlock = {
       ...uiComponent,
@@ -447,8 +448,10 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       title: uiComponent?.title ?? getLocalizedToolParameterLabel(locale, param.id),
       canonicalParamId: param.id,
       placeholder: uiComponent?.placeholder || param.description,
-      required: param.required,
-      password: uiComponent?.password || isPasswordParameter(param.id),
+      required:
+        param.visibility === 'user-only' &&
+        (password ? (uiComponent?.required ?? param.required ?? false) : true),
+      password,
       acceptedTypes: Array.isArray(uiComponent?.acceptedTypes)
         ? uiComponent.acceptedTypes.join(',')
         : uiComponent?.acceptedTypes,

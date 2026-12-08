@@ -13,6 +13,7 @@ export const gitlabRetryPipelineTool: ToolConfig<
   params: {
     accessToken: {
       type: 'string',
+      visibility: 'user-only',
       required: true,
       description: 'GitLab Personal Access Token',
     },

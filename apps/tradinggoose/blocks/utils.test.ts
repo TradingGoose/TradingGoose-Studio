@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { resolveOutputType } from './utils'
+import { buildInputsFromToolParams, resolveOutputType } from './utils'
+
+it('defaults ownership independently of requiredness', () => {
+  expect(
+    buildInputsFromToolParams({
+      limit: { type: 'number', required: false },
+      count: { type: 'number', required: true },
+      secret: { type: 'string', visibility: 'user-only' },
+      hidden: { type: 'string', visibility: 'hidden' },
+    })
+  ).toEqual({
+    limit: { type: 'number', required: false, visibility: 'user-or-llm' },
+    count: { type: 'number', required: true, visibility: 'user-or-llm' },
+    secret: { type: 'string', required: false, visibility: 'user-only' },
+  })
+})
 
 describe('resolveOutputType', () => {
   it('preserves nested object fields in the runtime output type map', () => {

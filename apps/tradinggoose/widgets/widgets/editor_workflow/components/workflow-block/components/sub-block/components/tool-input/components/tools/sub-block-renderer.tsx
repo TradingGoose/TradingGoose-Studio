@@ -6,6 +6,7 @@ import type { SubBlockConfig } from '@/blocks/types'
 import { toToolInputValue, toToolParamValue } from '@/tools/params'
 import { CheckboxList } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/components/checkbox-list'
 import { SubBlock } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/sub-block'
+import { useWorkflowInspectorCopy } from '@/widgets/widgets/editor_workflow/copy'
 
 interface ToolSubBlockRendererProps {
   blockId: string
@@ -31,6 +32,7 @@ export function ToolSubBlockRenderer({
   isConnecting,
   disabled,
 }: ToolSubBlockRendererProps) {
+  const editorCopy = useWorkflowInspectorCopy().workflowEditor
   const { id: fieldId, canonicalParamId: paramId } = subBlock
   const onParamChangeRef = useRef(onParamChange)
   onParamChangeRef.current = onParamChange
@@ -61,6 +63,7 @@ export function ToolSubBlockRenderer({
       <SubBlock
         blockId={blockId}
         config={subBlock}
+        markerTooltip={subBlock.password ? undefined : editorCopy.suppliedByYou}
         isConnecting={isConnecting}
         disabled={disabled}
         contextValues={contextValues}

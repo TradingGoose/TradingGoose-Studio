@@ -21277,6 +21277,7 @@
         "additionalFields": "Additional fields",
         "triggerNoEditableFields": "This trigger has no editable fields in the panel.",
         "blockNoEditableFields": "No editable fields for this block.",
+        "suppliedByYou": "Supplied by you",
         "requiredField": "This field is required",
         "invalidJson": "Invalid JSON",
         "unknownInputType": "Unknown input type: {type}",

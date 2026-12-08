@@ -16,6 +16,7 @@ export const upsertPointsTool: ToolConfig<QdrantUpsertParams, QdrantResponse> = 
     },
     apiKey: {
       type: 'string',
+      visibility: 'user-only',
       required: false,
       description: 'Qdrant API key (optional)',
     },

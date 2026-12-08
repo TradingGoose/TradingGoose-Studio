@@ -62,16 +62,19 @@ export const clusterHealthTool: ToolConfig<
     },
     host: {
       type: 'string',
+      visibility: 'user-only',
       required: false,
       description: 'Elasticsearch host URL (for self-hosted)',
     },
     cloudId: {
       type: 'string',
+      visibility: 'user-only',
       required: false,
       description: 'Elastic Cloud ID (for cloud deployments)',
     },
     authMethod: {
       type: 'string',
+      visibility: 'user-only',
       required: true,
       description: 'Authentication method: api_key or basic_auth',
     },
@@ -83,6 +86,7 @@ export const clusterHealthTool: ToolConfig<
     },
     username: {
       type: 'string',
+      visibility: 'user-only',
       required: false,
       description: 'Username for basic auth',
     },

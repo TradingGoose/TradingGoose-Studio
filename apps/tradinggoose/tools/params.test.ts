@@ -4,19 +4,25 @@ import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-condi
 import { GoogleDriveBlock } from '@/blocks/blocks/google_drive'
 import { ImageGeneratorBlock } from '@/blocks/blocks/image_generator'
 import { OneDriveBlock } from '@/blocks/blocks/onedrive'
+import { QdrantBlock } from '@/blocks/blocks/qdrant'
 import type { BlockConfig } from '@/blocks/types'
+import * as elasticsearchTools from '@/tools/elasticsearch'
+import * as gitlabTools from '@/tools/gitlab'
 import {
   createLLMToolSchema,
   filterSchemaForLLM,
   formatParameterLabel,
+  getConfiguredToolParamIds,
   getRenderableToolParameters,
   getToolParametersConfig,
   isPasswordParameter,
   type ToolParameterConfig,
   type ToolSchema,
 } from '@/tools/params'
+import * as qdrantTools from '@/tools/qdrant'
 import { tools } from '@/tools/registry'
 import type { HttpMethod, ParameterVisibility, ToolConfig } from '@/tools/types'
+import { getTool } from '@/tools/utils'
 
 const mockToolConfig: ToolConfig = {
   id: 'test_tool',
@@ -67,6 +73,93 @@ vi.mock('@/tools/utils', () => ({
 }))
 
 describe('Tool Parameters Utils', () => {
+  it('treats missing parameter objects as empty configuration', () => {
+    expect(getConfiguredToolParamIds()).toEqual([])
+    for (const params of [undefined, null, {}]) {
+      expect(getConfiguredToolParamIds(params)).toEqual([])
+    }
+  })
+
+  it('defaults omitted ownership independently of requiredness and password-like names', () => {
+    const tool: ToolConfig = {
+      ...mockToolConfig,
+      params: {
+        tokenId: { type: 'string' },
+        keyword: { type: 'string', required: true },
+        hidden: { type: 'string', visibility: 'hidden', required: true },
+      },
+    }
+    vi.mocked(getTool).mockReturnValueOnce(tool)
+    expect(getToolParametersConfig(tool.id)?.userInputParameters).toMatchObject([
+      { id: 'tokenId', visibility: 'user-or-llm', required: false },
+      { id: 'keyword', visibility: 'user-or-llm', required: true },
+    ])
+    expect(createLLMToolSchema(tool, {})).toMatchObject({
+      properties: { tokenId: { type: 'string' }, keyword: { type: 'string' } },
+      required: ['keyword'],
+    })
+    expect(createLLMToolSchema(tool, {}).properties).not.toHaveProperty('hidden')
+  })
+
+  it.each([undefined, null, '', ' ', 'fixed', false, 0, [], {}])(
+    'uses the same saved-value semantics in both schema helpers: %j',
+    (value) => {
+      const configured = value !== undefined && value !== null && value !== ''
+      const built = createLLMToolSchema(mockToolConfig, { message: value })
+      const native = filterSchemaForLLM(createLLMToolSchema(mockToolConfig, {}), { message: value })
+      expect(built).toEqual(native)
+      expect(Object.hasOwn(built.properties, 'message')).toBe(!configured)
+      expect(built.required.includes('message')).toBe(!configured)
+    }
+  )
+
+  it('keeps authentication and destination inputs user-owned', () => {
+    expect(Object.values(gitlabTools)).toHaveLength(19)
+    expect(Object.values(elasticsearchTools)).toHaveLength(12)
+    const cases: [ToolConfig, string[]][] = [
+      ...Object.values(gitlabTools).map((tool): [ToolConfig, string[]] => [tool, ['accessToken']]),
+      ...Object.values(elasticsearchTools).map((tool): [ToolConfig, string[]] => [
+        tool,
+        ['authMethod', 'username', 'host', 'cloudId'],
+      ]),
+      [qdrantTools.qdrantUpsertTool, ['apiKey']],
+    ]
+    for (const [tool, keys] of cases) {
+      vi.mocked(getTool).mockReturnValueOnce(tool)
+      const config = getToolParametersConfig(tool.id)!
+      for (const key of keys) {
+        expect(config.userInputParameters.find((param) => param.id === key)).toMatchObject({
+          visibility: 'user-only',
+          required: key === 'accessToken' || key === 'authMethod',
+        })
+        for (const value of [undefined, null, '', 'configured']) {
+          expect(createLLMToolSchema(tool, { [key]: value }).properties).not.toHaveProperty(key)
+        }
+      }
+    }
+  })
+
+  it.each(Object.values(qdrantTools))(
+    'keeps $id API-key setup optional and headers unchanged',
+    (tool) => {
+      const key = getToolParametersConfig(tool.id, QdrantBlock)!.allParameters.find(
+        (param) => param.id === 'apiKey'
+      )!
+      expect(key).toMatchObject({
+        required: false,
+        visibility: 'user-only',
+        uiComponent: { password: true, required: false },
+      })
+      for (const params of [{}, { apiKey: undefined }, { apiKey: null }, { apiKey: '' }]) {
+        expect(tool.request.headers(params as never)).not.toHaveProperty('api-key')
+      }
+      expect(tool.request.headers({ apiKey: 'configured' } as never)).toHaveProperty(
+        'api-key',
+        'configured'
+      )
+    }
+  )
+
   describe('getToolParametersConfig', () => {
     it.concurrent('should return tool parameters configuration', () => {
       const result = getToolParametersConfig('test_tool')

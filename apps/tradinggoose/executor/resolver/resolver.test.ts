@@ -200,6 +200,74 @@ describe('InputResolver', () => {
   })
 
   describe('Variable Value Resolution', () => {
+    it.each([{}, { params: undefined }, { params: null }])(
+      'resolves missing Agent parameter objects as empty configuration: %j',
+      (tool) => {
+        const block = { ...sampleWorkflow.blocks[2], metadata: { id: 'agent' } }
+        for (const tools of [[tool], JSON.stringify([tool])]) {
+          expect(resolver.resolveInputValue('tools', tools, block, mockContext)).toEqual([
+            { params: {}, configuredParamIds: [] },
+          ])
+        }
+      }
+    )
+
+    it('captures ownership before ordinary variable, output and environment resolution', () => {
+      const block = { ...sampleWorkflow.blocks[2], metadata: { id: 'agent' } }
+      mockWorkflowVars.plainVar.value = null
+      mockContext.blockStates.get('function-block').output.result = ''
+      const params = {
+        variable: '<variable.plainVar>',
+        output: '<function.result>',
+        template: 'prefix <variable.plainVar>',
+        apiKey: '{{API_KEY}}',
+        blank: '',
+        clear: null,
+        enabled: false,
+        count: 0,
+      }
+      for (const tools of [[{ params }], JSON.stringify([{ params }])]) {
+        expect(resolver.resolveInputValue('tools', tools, block, mockContext)).toEqual([
+          {
+            configuredParamIds: ['variable', 'output', 'template', 'apiKey', 'enabled', 'count'],
+            params: {
+              ...params,
+              variable: '',
+              output: '',
+              template: 'prefix ',
+              apiKey: 'test-api-key',
+            },
+          },
+        ])
+      }
+      const missing = [{ params: { key: '{{MISSING}}' } }]
+      for (const tools of [missing, JSON.stringify(missing)]) {
+        expect(() => resolver.resolveInputValue('tools', tools, block, mockContext)).toThrow(
+          'Environment variable "MISSING" was not found.'
+        )
+      }
+    })
+
+    it.each([
+      ['agent', 'tools', '["<variable.stringVar>"', '["Hello"'],
+      ['agent', 'tools', '{"value":"<variable.stringVar>"}', { value: 'Hello' }],
+      [
+        'generic',
+        'tools',
+        '[{"params":{"value":"<variable.stringVar>"}}]',
+        [{ params: { value: 'Hello' } }],
+      ],
+      [
+        'agent',
+        'other',
+        '[{"params":{"value":"<variable.stringVar>"}}]',
+        [{ params: { value: 'Hello' } }],
+      ],
+    ] as const)('preserves ordinary fallback for %s.%s: %s', (id, key, value, expected) => {
+      const block = { ...sampleWorkflow.blocks[2], metadata: { id } }
+      expect(resolver.resolveInputValue(key, value, block, mockContext)).toEqual(expected)
+    })
+
     it('should resolve string variables correctly', () => {
       const block: SerializedBlock = {
         id: 'test-block',
@@ -1862,8 +1930,16 @@ describe('InputResolver', () => {
       }
     )
 
-    it('keeps exact Builder reference payloads opaque to environment interpolation', async () => {
-      const payload = { text: '{{UPSTREAM_DATA}}', records: [{ type: 'number', value: '123' }] }
+    it.each([
+      { text: '{{UPSTREAM_DATA}}', records: [{ type: 'number', value: '123' }] },
+      '{{SECRET}}',
+      '{{UPSTREAM_DATA}}',
+      'prefix {{SECRET}} / {{SECRET}} / {{EMPTY_VALUE}} / {{UPSTREAM_DATA}}',
+    ])('preserves native Builder data: %j', async (payload) => {
+      connectionResolver = createInputResolver(workflowWithConnections, {
+        SECRET: 'must-stay-private',
+        EMPTY_VALUE: '',
+      })
       contextWithConnections.blockStates.get('trigger-1')!.output = { payload }
       const block: SerializedBlock = {
         ...workflowWithConnections.blocks[2],

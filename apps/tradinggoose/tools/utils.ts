@@ -128,13 +128,7 @@ export function createParamSchema(customTool: any): Record<string, any> {
         type: config.type || 'string',
         required: isRequired,
         description: config.description || '',
-      }
-
-      // Set visibility based on whether it's required
-      if (isRequired) {
-        paramConfig.visibility = 'user-or-llm'
-      } else {
-        paramConfig.visibility = 'user-only'
+        visibility: 'user-or-llm',
       }
 
       params[key] = paramConfig

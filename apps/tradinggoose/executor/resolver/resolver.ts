@@ -11,11 +11,13 @@ import {
 } from '@/lib/workflows/references'
 import { evaluateSubBlockCondition } from '@/lib/workflows/sub-block-conditions'
 import { getBlock } from '@/blocks/index'
+import type { ToolInput } from '@/executor/handlers/agent/types'
 import type { ExecutionContext } from '@/executor/types'
 import type { SerializedBlock, SerializedWorkflow } from '@/serializer/types'
 import { getRegistryModel } from '@/stores/model-registry'
 import type { VariableType } from '@/stores/variables/types'
 import { normalizeBlockName } from '@/stores/workflows/utils'
+import { getConfiguredToolParamIds } from '@/tools/params'
 
 const logger = createLogger('InputResolver')
 const UNRESOLVED_REFERENCE = Symbol('unresolvedReference')
@@ -138,6 +140,20 @@ export class InputResolver {
     if (block.metadata?.id === 'human_in_the_loop' && key === 'notification') return value
     if (block.metadata?.id === 'condition' && key === 'conditions') return value
     if (value === null || value === undefined) return value
+
+    if (block.metadata?.id === 'agent' && key === 'tools') {
+      const tools = this.tryParseJSON(value)
+      if (Array.isArray(tools)) {
+        return tools.map(({ params: savedParams, ...tool }: ToolInput) => {
+          const params = savedParams ?? {}
+          return {
+            ...this.resolveNestedStructure(tool, context, block),
+            configuredParamIds: getConfiguredToolParamIds(params),
+            params: this.resolveNestedStructure(params, context, block),
+          }
+        })
+      }
+    }
 
     if (typeof value === 'string') {
       const trimmedValue = value.trim()

@@ -13,10 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateInternalToken } from '@/lib/auth/internal-token'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getBlock } from '@/blocks'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import { PostHogBlock } from '@/blocks/blocks/posthog'
+import type { BlockConfig } from '@/blocks/types'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import { AgentBlockHandler, createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
 import { buildLoadSkillTool } from '@/executor/handlers/agent/skill-loader'
+import type { ToolInput } from '@/executor/handlers/agent/types'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
+import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
 import { executeTool } from '@/tools/index'
@@ -96,6 +101,40 @@ const createMockExecutionContext = (overrides?: Partial<ExecutionContext>): Exec
   activeExecutionPath: new Set(),
   ...overrides,
 })
+
+async function invokeAgentTool(
+  tools: ReturnType<typeof createAgentToolSet>['tools'],
+  input: Record<string, unknown>
+) {
+  let step = 0
+  const model = new MastraLanguageModelV2Mock({
+    doGenerate: async (options) => ({
+      content:
+        step++ === 0
+          ? [
+              {
+                type: 'tool-call',
+                toolCallId: 'call',
+                toolName: options.tools![0].name,
+                input: JSON.stringify(input),
+              },
+            ]
+          : [{ type: 'text', text: 'Done' }],
+      finishReason: step === 1 ? 'tool-calls' : 'stop',
+      usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+      warnings: [],
+    }),
+  })
+  const result = await new Agent({
+    id: 'test',
+    name: 'Test',
+    instructions: '',
+    model,
+    tools,
+  }).generate('Call', { maxSteps: 2 })
+  expect(result.text).toBe('Done')
+  return model
+}
 
 describe('Tools Registry', () => {
   it('should include all expected built-in tools', () => {
@@ -197,6 +236,33 @@ describe('Tools Registry', () => {
 describe('executeTool Function', () => {
   let cleanupEnvVars: () => void
 
+  async function prepareAgentTool(
+    selected: ToolInput,
+    context: ExecutionContext,
+    definition?: BlockConfig
+  ) {
+    const workflow = createMinimalWorkflow()
+    const block = {
+      ...workflow.blocks[1],
+      metadata: { id: 'agent' },
+      config: { tool: 'agent', params: { tools: [selected] } },
+    }
+    vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
+    const inputs = new InputResolver(
+      workflow,
+      {},
+      context.workflowVariables ?? {},
+      new Map()
+    ).resolveInputs(block, context)
+    if (definition) vi.mocked(getBlock).mockReturnValueOnce(definition)
+    // biome-ignore lint/complexity/useLiteralKeys: Exercise the production factory after real resolution.
+    const configured = await new AgentBlockHandler()['formatTools'](inputs.tools, context)
+    return {
+      configured,
+      tools: createAgentToolSet(configured, block, context, new AbortController()).tools,
+    }
+  }
+
   beforeEach(() => {
     vi.mocked(generateInternalToken).mockResolvedValue('mock-internal-token')
     dbMocks.setRows([])
@@ -229,6 +295,7 @@ describe('executeTool Function', () => {
 
   afterEach(() => {
     vi.resetAllMocks()
+    vi.unstubAllGlobals()
     cleanupEnvVars()
   })
 
@@ -244,6 +311,115 @@ describe('executeTool Function', () => {
     expect(result.timing?.startTime).toBeDefined()
     expect(result.timing?.endTime).toBeDefined()
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
+  })
+
+  it('dispatches Mem0 memory-ID GET without a user filter', async () => {
+    const memory = { id: 'memory-1', memory: 'Saved memory' }
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(memory))
+    const result = await executeTool('mem0_get_memories', {
+      apiKey: 'owned-key',
+      memoryId: memory.id,
+    })
+    expect(result).toMatchObject({
+      success: true,
+      output: { memories: [memory], ids: [memory.id] },
+    })
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://api.mem0.ai/v1/memories/memory-1/',
+      expect.objectContaining({ method: 'GET', body: undefined })
+    )
+    expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
+      'Token owned-key'
+    )
+  })
+
+  it.each(
+    [null, ''].flatMap((value) => [
+      { value, saved: null },
+      { value, saved: '<variable.clear>' },
+    ])
+  )(
+    'preserves required custom rejection for $value with saved $saved',
+    async ({ value, saved }) => {
+      vi.stubGlobal('window', undefined)
+      const schema = {
+        type: 'function',
+        function: {
+          description: 'Required nullable value',
+          parameters: {
+            type: 'object',
+            properties: { value: { type: ['string', 'null'] } },
+            required: ['value'],
+          },
+        },
+      }
+      yjsMocks.readSavedEntityFieldsForExecution.mockResolvedValue({
+        codeText: 'return params.value',
+        schemaText: JSON.stringify(schema),
+      })
+      dbMocks.orderBy.mockResolvedValue([{ id: 'required', name: 'Required value' }])
+      const variables = { clear: { name: 'clear', type: 'plain', value } }
+      const context = createMockExecutionContext({
+        isDeployedContext: false,
+        workflowVariables: variables,
+      })
+      const { configured, tools } = await prepareAgentTool(
+        { type: 'custom-tool', toolId: 'custom_required', params: { value: saved } },
+        context
+      )
+      const definition = configured[0].definition!
+      const builder = vi.spyOn(definition.request, 'body')
+      const error = '"Value" is required for Required value'
+      const model = await invokeAgentTool(tools, { value: saved ? 'model replacement' : value })
+      expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
+        inputSchema: saved
+          ? { properties: {}, required: [] }
+          : { properties: { value: { type: ['string', 'null'] } }, required: ['value'] },
+      })
+      expect(model.doGenerateCalls[1].prompt).toContainEqual(
+        expect.objectContaining({
+          role: 'tool',
+          content: expect.arrayContaining([
+            expect.objectContaining({
+              output: { type: 'error-text', value: error },
+            }),
+          ]),
+        })
+      )
+      expect(builder).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+    }
+  )
+
+  it('preserves generated optional text unless a saved binding owns it', async () => {
+    for (const saved of ['', '<variable.description>']) {
+      const context = createMockExecutionContext({
+        workflowVariables: { description: { name: 'description', type: 'plain', value: '' } },
+      })
+      const { configured, tools } = await prepareAgentTool(
+        {
+          type: 'posthog',
+          operation: 'posthog_update_event_definition',
+          params: {
+            apiKey: 'owned',
+            projectId: '1',
+            eventDefinitionId: 'event',
+            description: saved,
+          },
+        },
+        context,
+        PostHogBlock
+      )
+      expect(Object.hasOwn(configured[0].parameters.properties, 'description')).toBe(!saved)
+      for (const generated of [{}, { description: 'generated' }, { description: '' }]) {
+        vi.mocked(fetch).mockClear()
+        await Object.values(tools)[0].execute!(generated, {})
+        expect(fetch).toHaveBeenCalledOnce()
+        const request = vi.mocked(fetch).mock.calls[0][1]
+        expect(request?.method).toBe('PATCH')
+        expect(JSON.parse(String(request?.body))).toEqual(saved ? { description: '' } : generated)
+      }
+    }
   })
 
   it.each([{ price: 123 }, false, 0])(
@@ -318,34 +494,11 @@ describe('executeTool Function', () => {
           context,
           new AbortController()
         )
-        let step = 0
-        const model = new MastraLanguageModelV2Mock({
-          doGenerate: async (options) => ({
-            content:
-              step++ === 0
-                ? [
-                    {
-                      type: 'tool-call',
-                      toolCallId: 'quote-call',
-                      toolName: 'custom_quote',
-                      input: JSON.stringify({
-                        [(options.tools?.[0] as { inputSchema: { required: string[] } }).inputSchema
-                          .required[0]]: 'AAPL',
-                        code: 'business input',
-                        method: 'DELETE',
-                      }),
-                    },
-                  ]
-                : [{ type: 'text', text: 'Quote received' }],
-            finishReason: step === 1 ? 'tool-calls' : 'stop',
-            usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-            warnings: [],
-          }),
+        const model = await invokeAgentTool(tools, {
+          symbol: 'AAPL',
+          code: 'business input',
+          method: 'DELETE',
         })
-        await new Agent({ id: 'quote', name: 'Quote', instructions: '', model, tools }).generate(
-          'Quote',
-          { maxSteps: 2 }
-        )
         expect(configured[0].name).toBe('Quote')
         expect(model.doGenerateCalls[0].tools?.[0]).toMatchObject({
           inputSchema: {
@@ -627,20 +780,22 @@ describe('executeTool Function', () => {
     }
   })
 
-  it('uses workflow-scoped internal auth for credential token lookup without user context', async () => {
+  it('injects a required hidden OAuth token using workflow-scoped auth without user context', async () => {
     const mockContext = createMockExecutionContext({ userId: undefined })
     const originalWindow = global.window
     const originalTool = (tools as any).test_credential_tool
+    const headers = vi.fn(() => ({ 'Content-Type': 'application/json' }))
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ accessToken: 'oauth-token' }))
     ;(tools as any).test_credential_tool = {
       id: 'test_credential_tool',
       name: 'Test Credential Tool',
       description: 'A test tool that needs an OAuth credential token',
       version: '1.0.0',
-      params: {},
+      params: { accessToken: { type: 'string', required: true, visibility: 'hidden' } },
       request: {
         url: '/api/tools/gmail/send',
         method: 'GET',
-        headers: () => ({ 'Content-Type': 'application/json' }),
+        headers,
       },
     }
 
@@ -659,6 +814,7 @@ describe('executeTool Function', () => {
       )
 
       expect(result.success).toBe(true)
+      expect(headers).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'oauth-token' }))
       const workflowExecution = {
         source: 'workflow_block',
         parentWorkflowId: 'test-workflow',
@@ -1170,6 +1326,7 @@ describe('MCP Tool Execution', () => {
         {
           id,
           mcp: target,
+          configuredParamIds: [],
           description: 'Search',
           parameters: {
             type: 'object',
@@ -1186,33 +1343,7 @@ describe('MCP Tool Execution', () => {
       context,
       new AbortController()
     )
-    let step = 0
-    const model = new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content:
-          step++ === 0
-            ? [
-                {
-                  type: 'tool-call',
-                  toolCallId: 'search-call',
-                  toolName: id,
-                  input: JSON.stringify(args),
-                },
-              ]
-            : [{ type: 'text', text: 'Found it' }],
-        finishReason: step === 1 ? 'tool-calls' : 'stop',
-        usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
-        warnings: [],
-      }),
-    })
-    const result = await new Agent({
-      id: 'uuid-mcp',
-      name: 'UUID MCP',
-      instructions: '',
-      model,
-      tools,
-    }).generate('Search', { maxSteps: 2 })
-    expect(result.text).toBe('Found it')
+    await invokeAgentTool(tools, args)
     expect(fetch).toHaveBeenCalledOnce()
     expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toMatchObject({
       ...target,

@@ -16,6 +16,7 @@ export const gitlabCreateMergeRequestTool: ToolConfig<
   params: {
     accessToken: {
       type: 'string',
+      visibility: 'user-only',
       required: true,
       description: 'GitLab Personal Access Token',
     },

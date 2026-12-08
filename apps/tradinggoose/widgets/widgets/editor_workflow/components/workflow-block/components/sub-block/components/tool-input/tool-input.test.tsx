@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 
-import { act, StrictMode } from 'react'
+import { act, type ReactNode, StrictMode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ReactFlowProvider } from '@xyflow/react'
+import { NextIntlClientProvider } from 'next-intl'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
@@ -15,13 +16,21 @@ import {
   setWorkflowSubBlockValues,
 } from '@/lib/yjs/workflow-session'
 import type { WorkflowSessionContextValue } from '@/lib/yjs/workflow-session-host'
+import { S3Block } from '@/blocks/blocks/s3'
+import { SerperBlock } from '@/blocks/blocks/serper'
+import type { SubBlockConfig } from '@/blocks/types'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { InputResolver } from '@/executor/resolver/resolver'
+import { getLocalizedToolParametersConfig } from '@/i18n/block-editor'
+import { getPublicCopy } from '@/i18n/public-copy'
+import type { AppLocale } from '@/i18n/routing'
 import { Serializer } from '@/serializer'
 import { WorkflowRouteProvider } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
+import { SubBlock } from '../../sub-block'
 import { ToolInput } from './tool-input'
 
 const fixture = vi.hoisted(() => ({
+  showTooltips: false,
   session: null as Pick<
     WorkflowSessionContextValue,
     'canEdit' | 'doc' | 'transactWorkflow' | 'readWorkflowSnapshot'
@@ -39,19 +48,22 @@ vi.mock('@/hooks/queries/environment', () => ({
   useWorkspaceEnvironment: () => ({ data: {} }),
 }))
 vi.mock('@/hooks/use-webhook-management', () => ({ useWebhookManagement: () => ({}) }))
+vi.mock('@/components/ui/tooltip', () => ({
+  TooltipProvider: ({ children }: { children: ReactNode }) => children,
+  Tooltip: ({ children }: { children: ReactNode }) => children,
+  TooltipTrigger: ({ render }: { render: ReactNode }) => render,
+  TooltipContent: ({ children }: { children: ReactNode }) =>
+    fixture.showTooltips ? <span data-tooltip-content>{children}</span> : null,
+}))
 
-it('preserves sibling tool parameters through editing, save, reload and execution serialization', async () => {
+function createEditor() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('fetch', async () => Response.json({}))
-  const docs = [new Y.Doc(), new Y.Doc(), new Y.Doc()]
-  docs.forEach((doc, index) => {
-    doc.clientID = index + 1
-  })
+  const client = new QueryClient()
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
-  const client = new QueryClient()
-  const mount = (doc: Y.Doc, canEdit = true) => {
+  const mount = (doc: Y.Doc, canEdit = true, locale: AppLocale = 'en', extra?: ReactNode) => {
     fixture.session = {
       canEdit,
       doc,
@@ -61,22 +73,202 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     act(() =>
       root.render(
         <StrictMode>
-          <QueryClientProvider client={client}>
-            <ReactFlowProvider>
-              <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
-                <ToolInput
-                  blockId='agent'
-                  subBlockId='tools'
-                  isConnecting={false}
-                  disabled={!canEdit}
-                />
-              </WorkflowRouteProvider>
-            </ReactFlowProvider>
-          </QueryClientProvider>
+          <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+            <QueryClientProvider client={client}>
+              <ReactFlowProvider>
+                <WorkflowRouteProvider workflowId='workflow' workspaceId='workspace'>
+                  <ToolInput
+                    blockId='agent'
+                    subBlockId='tools'
+                    isConnecting={false}
+                    disabled={!canEdit}
+                  />
+                  {extra}
+                </WorkflowRouteProvider>
+              </ReactFlowProvider>
+            </QueryClientProvider>
+          </NextIntlClientProvider>
         </StrictMode>
       )
     )
   }
+  const dispose = () => {
+    act(() => root.unmount())
+    client.clear()
+    container.remove()
+    vi.unstubAllGlobals()
+  }
+  return { container, root, mount, dispose }
+}
+
+it.each(['en', 'es', 'zh'] as const)(
+  'renders ownership and actual-required tooltips through real controls in %s',
+  (locale) => {
+    fixture.showTooltips = true
+    const doc = new Y.Doc()
+    const { container, mount: mountEditor, dispose } = createEditor()
+    const nativeSchema = {
+      type: 'object',
+      properties: {
+        tokenId: { type: 'string', description: 'Public token identifier' },
+        keyword: { type: 'string', description: 'Public keyword' },
+      },
+      required: ['keyword'],
+      additionalProperties: false,
+    }
+    const selected = [
+      {
+        type: 'serper',
+        toolId: 'serper_search',
+        instanceId: 'search',
+        isExpanded: true,
+        params: { query: 'active', gl: 'US', apiKey: 'secret' },
+      },
+      ...['upsert', 'search', 'fetch'].map((operation) => ({
+        type: 'qdrant',
+        operation,
+        instanceId: operation,
+        isExpanded: true,
+        params: { apiKey: 'secret' },
+      })),
+      {
+        type: 's3',
+        toolId: 's3_list_objects',
+        operation: 'list_objects',
+        instanceId: 's3-list',
+        isExpanded: true,
+        params: {},
+      },
+      {
+        type: 'mcp',
+        toolId: 'mcp-public',
+        instanceId: 'public',
+        isExpanded: true,
+        schema: nativeSchema,
+        params: {},
+      },
+    ]
+    setWorkflowState(doc, {
+      blocks: {
+        agent: {
+          id: 'agent',
+          type: 'agent',
+          name: 'Agent',
+          position: { x: 0, y: 0 },
+          enabled: true,
+          outputs: {},
+          subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [] } },
+        },
+      },
+      edges: [],
+      loops: {},
+      parallels: {},
+    })
+    setWorkflowSubBlockValues(doc, [{ blockId: 'agent', subBlockId: 'tools', value: selected }])
+    const standalone: SubBlockConfig = {
+      id: 'standalone',
+      title: 'Standalone',
+      type: 'short-input',
+      required: true,
+      tooltip: 'Separate field information',
+    }
+    const copy = getPublicCopy(locale).workspace.widgets.workflowEditor
+    const mount = (markerTooltip?: string) =>
+      mountEditor(
+        doc,
+        true,
+        locale,
+        <SubBlock
+          blockId='agent'
+          config={standalone}
+          isConnecting={false}
+          markerTooltip={markerTooltip}
+        />
+      )
+    // Labels use the real control's generated id; this also works with translated placeholders.
+    const labelFor = (input: Element) => container.querySelector(`label[for="${input.id}"]`)!
+    const marker = (label: Element) => label.querySelector('.text-red-500')
+    const keyInput = () => container.querySelector<HTMLInputElement>('input[value="••••••"]')!
+    const sourceSubBlocks = SerperBlock.subBlocks
+    try {
+      mount()
+      const password = keyInput()
+      expect(password).toBeTruthy()
+      expect(labelFor(password).textContent).toContain(copy.requiredField)
+      const labels = Array.from(password.closest('.bg-card')!.querySelectorAll('label'))
+      expect(
+        labels.filter((label) => label.textContent?.includes(copy.suppliedByYou))
+      ).toHaveLength(4)
+      const query = container.querySelector<HTMLInputElement>('input[value="active"]')!
+      expect(marker(labelFor(query))).toBeNull()
+      const s3Params = getLocalizedToolParametersConfig(locale, 's3_list_objects', S3Block, {
+        operation: 'list_objects',
+      })!
+      for (const id of ['continuationToken', 'accessKeyId', 'secretAccessKey']) {
+        const param = s3Params.userInputParameters.find((param) => param.id === id)!
+        const required = id !== 'continuationToken'
+        expect(param.required).toBe(required)
+        expect(param.uiComponent?.required).toBe(required ? true : undefined)
+        const input = container.querySelector(
+          `input[placeholder="${param.uiComponent!.placeholder}"]`
+        )!
+        expect(input).toBeTruthy()
+        const label = labelFor(input)
+        expect(Boolean(marker(label))).toBe(required)
+        if (required) expect(label.textContent).toContain(copy.requiredField)
+        else expect(label.textContent).not.toContain(copy.requiredField)
+      }
+      for (const placeholder of ['Public token identifier', 'Public keyword']) {
+        const input = container.querySelector(`input[placeholder="${placeholder}"]`)!
+        expect(input).toBeTruthy()
+        expect(marker(labelFor(input))).toBeNull()
+      }
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'tools').at(-1).schema).toEqual(
+        nativeSchema
+      )
+      const keys = Array.from(container.querySelectorAll<HTMLInputElement>('input[value="••••••"]'))
+      expect(keys).toHaveLength(4)
+      for (const input of keys.slice(1)) expect(marker(labelFor(input))).toBeNull()
+      const standaloneLabel = () =>
+        Array.from(container.querySelectorAll('label')).find((label) =>
+          label.textContent?.startsWith('Standalone')
+        )!
+      expect(standaloneLabel().textContent).toContain(copy.requiredField)
+      expect(standaloneLabel().textContent).toContain('Separate field information')
+      mount('Tooltip-only change')
+      expect(standaloneLabel().textContent).toContain('Tooltip-only change')
+      expect(standaloneLabel().textContent).not.toContain(copy.requiredField)
+      expect(standaloneLabel().textContent).toContain('Separate field information')
+
+      for (const required of [
+        undefined,
+        false,
+        { field: 'query', value: 'inactive' },
+        () => ({ field: 'query', value: 'active' }),
+      ] as const) {
+        SerperBlock.subBlocks = sourceSubBlocks.map((field) =>
+          field.id === 'apiKey' ? { ...field, required } : field
+        )
+        mount()
+        expect(Boolean(marker(labelFor(keyInput())))).toBe(
+          required === undefined || typeof required === 'function'
+        )
+      }
+    } finally {
+      fixture.showTooltips = false
+      SerperBlock.subBlocks = sourceSubBlocks
+      dispose()
+      doc.destroy()
+    }
+  }
+)
+
+it('preserves sibling tool parameters through editing, save, reload and execution serialization', async () => {
+  const docs = [new Y.Doc(), new Y.Doc(), new Y.Doc()]
+  docs.forEach((doc, index) => {
+    doc.clientID = index + 1
+  })
+  const { container, root, mount, dispose } = createEditor()
   const input = (field: string) =>
     container.querySelector<HTMLInputElement>(`input[placeholder="${field}"]`)!
   const tools = (doc: Y.Doc) => readWorkflowSubBlockFieldValue(doc, 'agent', 'tools')
@@ -223,7 +415,7 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     mount(docs[0])
     const query = input('Search term')
     const language = input('Language filter')
-    expect(query.labels?.[0].textContent).toContain('*')
+    expect(query.labels?.[0].textContent).not.toContain('*')
     expect(language.labels?.[0].textContent).not.toContain('*')
     act(() => {
       query.focus()
@@ -401,11 +593,8 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     selectOption('Create Export', 'List Matters')
     expect(tools(docs[1])[0].toolId).toBe('google_vault_list_matters')
   } finally {
-    act(() => root.unmount())
-    client.clear()
-    container.remove()
+    dispose()
     for (const doc of docs) doc.destroy()
     vi.useRealTimers()
-    vi.unstubAllGlobals()
   }
 })

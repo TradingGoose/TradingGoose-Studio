@@ -38,6 +38,15 @@ const toolbarVisibleBlockTypes = [
 ].sort()
 
 describe('public copy', () => {
+  it.each([
+    ['en', 'Supplied by you'],
+    ['es', 'Proporcionado por ti'],
+    ['zh', '由你提供'],
+  ] as const)('provides distinct ownership copy in %s', (locale, phrase) => {
+    const copy = getPublicCopy(locale).workspace.widgets.workflowEditor
+    expect(copy.suppliedByYou).toBe(phrase)
+    expect(copy.requiredField).not.toBe(phrase)
+  })
   it('loads translated locale files directly', () => {
     expect(getPublicCopy('en').meta.landing.title).toContain('TradingGoose')
     expect(getPublicCopy('es').blog.readTimeSuffix).toBe('min de lectura')

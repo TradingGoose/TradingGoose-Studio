@@ -210,7 +210,7 @@ export function getToolParametersConfig(
         id: paramId,
         type: param.type,
         required: param.required ?? false,
-        visibility: param.visibility ?? (param.required ? 'user-or-llm' : 'user-only'),
+        visibility: param.visibility ?? 'user-or-llm',
         description: param.description,
         default: param.default,
       }
@@ -315,12 +315,18 @@ export function getRenderableToolParameters(
   })
 }
 
+export const getConfiguredToolParamIds = (params?: Record<string, unknown> | null): string[] =>
+  Object.entries(params ?? {})
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key]) => key)
+
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded
  */
 export function createLLMToolSchema(
   toolConfig: ToolConfig,
-  userProvidedParams: Record<string, unknown>
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
 ): ToolSchema {
   const schema: ToolSchema = {
     type: 'object',
@@ -328,34 +334,17 @@ export function createLLMToolSchema(
     required: [],
   }
 
-  // Only include parameters that the LLM should/can provide
   Object.entries(toolConfig.params).forEach(([paramId, param]) => {
-    const isUserProvided =
-      userProvidedParams[paramId] !== undefined &&
-      userProvidedParams[paramId] !== null &&
-      userProvidedParams[paramId] !== ''
-
-    // Skip parameters that user has already provided
-    if (isUserProvided) {
+    if (
+      configuredParamIds.includes(paramId) ||
+      param.visibility === 'user-only' ||
+      param.visibility === 'hidden'
+    )
       return
-    }
-
-    // Skip parameters that are user-only (never shown to LLM)
-    if (param.visibility === 'user-only') {
-      return
-    }
-
-    // Skip hidden parameters
-    if (param.visibility === 'hidden') {
-      return
-    }
 
     schema.properties[paramId] = createSchemaProperty(param.type, param.description || '')
 
-    // Add to required if LLM must provide it and it's originally required
-    if ((param.visibility === 'user-or-llm' || param.visibility === 'llm-only') && param.required) {
-      schema.required.push(paramId)
-    }
+    if (param.required) schema.required.push(paramId)
   })
 
   return schema
@@ -366,33 +355,18 @@ export function createLLMToolSchema(
  */
 export function filterSchemaForLLM<
   T extends { type: 'object'; properties?: ToolSchema['properties']; required?: string[] },
->(originalSchema: T, userProvidedParams: Record<string, unknown>): T {
-  if (!originalSchema || !originalSchema.properties) {
-    return originalSchema
-  }
-
-  const filteredProperties = { ...originalSchema.properties }
-  const filteredRequired = [...(originalSchema.required || [])]
-
-  // Remove user-provided parameters from the schema
-  Object.keys(userProvidedParams).forEach((paramKey) => {
-    if (
-      userProvidedParams[paramKey] !== undefined &&
-      userProvidedParams[paramKey] !== null &&
-      userProvidedParams[paramKey] !== ''
-    ) {
-      delete filteredProperties[paramKey]
-      const reqIndex = filteredRequired.indexOf(paramKey)
-      if (reqIndex > -1) {
-        filteredRequired.splice(reqIndex, 1)
-      }
-    }
-  })
-
+>(
+  originalSchema: T,
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
+): T {
+  if (!originalSchema?.properties) return originalSchema
   return {
     ...originalSchema,
-    properties: filteredProperties,
-    required: filteredRequired,
+    properties: Object.fromEntries(
+      Object.entries(originalSchema.properties).filter(([id]) => !configuredParamIds.includes(id))
+    ),
+    required: (originalSchema.required ?? []).filter((id) => !configuredParamIds.includes(id)),
   }
 }
 
