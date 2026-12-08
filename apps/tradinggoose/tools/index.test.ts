@@ -14,11 +14,7 @@ import { generateInternalToken } from '@/lib/auth/internal-token'
 import { createMcpToolId } from '@/lib/mcp/utils'
 import { getBlock } from '@/blocks'
 import { AgentBlock } from '@/blocks/blocks/agent'
-import { DiscordBlock } from '@/blocks/blocks/discord'
-import { HistoricalDataBlock } from '@/blocks/blocks/historical_data'
-import { MistralParseBlock } from '@/blocks/blocks/mistral_parse'
 import { PostHogBlock } from '@/blocks/blocks/posthog'
-import { WealthboxBlock } from '@/blocks/blocks/wealthbox'
 import type { BlockConfig } from '@/blocks/types'
 import { createMinimalWorkflow } from '@/executor/__test-utils__/executor-mocks'
 import { AgentBlockHandler, createAgentToolSet } from '@/executor/handlers/agent/agent-handler'
@@ -28,17 +24,7 @@ import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler
 import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
-import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
-import type { DiscordSendMessageParams } from '@/tools/discord/types'
-import * as elasticsearchTools from '@/tools/elasticsearch'
-import * as gitlabTools from '@/tools/gitlab'
-import * as vaultTools from '@/tools/google_vault'
 import { executeTool } from '@/tools/index'
-import { jiraBulkRetrieveTool, jiraRetrieveTool, jiraUpdateTool, jiraWriteTool } from '@/tools/jira'
-import type { JiraRetrieveBulkParams, JiraRetrieveParams } from '@/tools/jira/types'
-import { historicalDataTool } from '@/tools/market_data/series'
-import { mistralParserTool } from '@/tools/mistral'
-import * as posthogTools from '@/tools/posthog'
 import { tools } from '@/tools/registry'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
@@ -250,24 +236,6 @@ describe('Tools Registry', () => {
 describe('executeTool Function', () => {
   let cleanupEnvVars: () => void
 
-  const posthogRegionTools: ToolConfig[] = [
-    posthogTools.posthogCreateExperimentTool,
-    posthogTools.posthogCreateFeatureFlagTool,
-    posthogTools.posthogDeleteFeatureFlagTool,
-    posthogTools.posthogEvaluateFlagsTool,
-    posthogTools.posthogGetEventDefinitionTool,
-    posthogTools.posthogGetExperimentTool,
-    posthogTools.posthogGetFeatureFlagTool,
-    posthogTools.posthogGetPropertyDefinitionTool,
-    posthogTools.posthogListEventDefinitionsTool,
-    posthogTools.posthogListExperimentsTool,
-    posthogTools.posthogListFeatureFlagsTool,
-    posthogTools.posthogListPropertyDefinitionsTool,
-    posthogTools.posthogUpdateEventDefinitionTool,
-    posthogTools.posthogUpdateFeatureFlagTool,
-    posthogTools.posthogUpdatePropertyDefinitionTool,
-  ]
-
   async function prepareAgentTool(
     selected: ToolInput,
     context: ExecutionContext,
@@ -345,573 +313,24 @@ describe('executeTool Function', () => {
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
   })
 
-  it.each(Object.values(elasticsearchTools))(
-    'requires the selected $id destination without changing URLs or authentication',
-    async (tool: ToolConfig) => {
-      const params = {
-        deploymentType: 'cloud',
-        host: 'https://retained.example/',
-        authMethod: 'api_key',
-        apiKey: 'owned-key',
-        index: 'test index',
-        documentId: 'doc/1',
-        document: '{}',
-        operations: '{}\n',
-      }
-      for (const cloud of [{}, { cloudId: undefined }, { cloudId: null }, { cloudId: '' }]) {
-        expect(await executeTool(tool, { ...params, ...cloud })).toMatchObject({
-          success: false,
-          error: 'Cloud ID is required for cloud deployments',
-        })
-      }
-      expect(await executeTool(tool, { ...params, cloudId: 'invalid' })).toMatchObject({
-        success: false,
-        error: 'Invalid Cloud ID format',
-      })
-      expect(fetch).not.toHaveBeenCalled()
-
-      const url = tool.request.url as (params: Record<string, unknown>) => string
-      const cloudId = `owned:${Buffer.from('cloud.example$kibana').toString('base64')}`
-      const selfHosted = { ...params, deploymentType: 'self_hosted', cloudId }
-      const selfHostedUrl = url(selfHosted)
-      expect(selfHostedUrl).toMatch(/^https:\/\/retained\.example\//)
-      expect(url({ ...params, cloudId })).toBe(
-        selfHostedUrl.replace('https://retained.example', 'https://owned.cloud.example')
-      )
-      expect(() => url({ ...selfHosted, host: undefined })).toThrow(
-        'Host is required for self-hosted deployments'
-      )
-      expect(tool.request.headers(params).Authorization).toBe('ApiKey owned-key')
-      expect(tool.request.headers(params)['Content-Type']).toBe(
-        tool.id === 'elasticsearch_bulk' ? 'application/x-ndjson' : 'application/json'
-      )
-      expect(
-        tool.request.headers({
-          ...selfHosted,
-          authMethod: 'basic_auth',
-          username: 'user',
-          password: 'password',
-        }).Authorization
-      ).toBe(`Basic ${Buffer.from('user:password').toString('base64')}`)
-      expect(() => tool.request.headers({ ...params, apiKey: '' })).toThrow(
-        'Invalid authentication configuration'
-      )
-    }
-  )
-
-  it.each([
-    ...Object.values(gitlabTools).map((tool) => [tool, 'accessToken', 'Access Token'] as const),
-    ...posthogRegionTools
-      .filter((tool) => tool !== posthogTools.posthogEvaluateFlagsTool)
-      .map((tool) => [tool, 'apiKey', 'Api Key'] as const),
-    [posthogTools.posthogEvaluateFlagsTool, 'projectApiKey', 'Project Api Key'],
-    [vaultTools.downloadExportFileTool, 'bucketName', 'Bucket Name'],
-    [vaultTools.downloadExportFileTool, 'objectName', 'Object Name'],
-    ...[
-      vaultTools.createMattersExportTool,
-      vaultTools.listMattersExportTool,
-      vaultTools.createMattersHoldsTool,
-      vaultTools.listMattersHoldsTool,
-    ].map((tool) => [tool, 'matterId', 'Matter Id'] as const),
-    [jiraRetrieveTool, 'issueKey', 'Issue Key'],
-    [jiraBulkRetrieveTool, 'projectId', 'Project Id'],
-    [jiraUpdateTool, 'domain', 'Domain'],
-    [jiraUpdateTool, 'issueKey', 'Issue Key'],
-    [jiraWriteTool, 'domain', 'Domain'],
-    [jiraWriteTool, 'projectId', 'Project Id'],
-    [jiraWriteTool, 'summary', 'Summary'],
-    [discordSendMessageTool, 'botToken', 'Bot Token'],
-    [discordSendMessageTool, 'channelId', 'Channel Id'],
-    [discordGetServerTool, 'serverId', 'Server Id'],
-    [mistralParserTool, 'apiKey', 'Api Key'],
-  ] as const)(
-    'rejects missing %s %s before building or sending requests',
-    async (tool, key, label) => {
-      const configured = Object.fromEntries(
-        Object.keys(tool.params).map((id) => [id, 'configured'])
-      )
-      const omitted = { ...configured }
-      delete omitted[key]
-      const headers = vi.spyOn(tool.request, 'headers')
-      const body = tool.request.body && vi.spyOn(tool.request, 'body')
-      try {
-        for (const params of [
-          omitted,
-          ...[undefined, null, ''].map((value) => ({ ...configured, [key]: value })),
-        ]) {
-          expect(await executeTool(tool, params)).toMatchObject({
-            success: false,
-            error: `"${label}" is required for ${tool.name}`,
-          })
-        }
-        expect(headers).not.toHaveBeenCalled()
-        if (body) expect(body).not.toHaveBeenCalled()
-        expect(fetch).not.toHaveBeenCalled()
-      } finally {
-        headers.mockRestore()
-        body?.mockRestore()
-      }
-    }
-  )
-
-  it('sends a configured GitLab token unchanged', async () => {
-    vi.stubGlobal('window', undefined)
-    const result = await executeTool(gitlabTools.gitlabGetProjectTool, {
-      projectId: 'group/project',
-      accessToken: 'owned-token',
+  it('dispatches Mem0 memory-ID GET without a user filter', async () => {
+    const memory = { id: 'memory-1', memory: 'Saved memory' }
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(memory))
+    const result = await executeTool('mem0_get_memories', {
+      apiKey: 'owned-key',
+      memoryId: memory.id,
     })
-    expect(result.success).toBe(true)
-    expect(fetch).toHaveBeenCalledOnce()
-    expect(fetch).toHaveBeenCalledWith(
-      'https://gitlab.com/api/v4/projects/group%2Fproject',
-      expect.objectContaining({ method: 'GET' })
+    expect(result).toMatchObject({
+      success: true,
+      output: { memories: [memory], ids: [memory.id] },
+    })
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://api.mem0.ai/v1/memories/memory-1/',
+      expect.objectContaining({ method: 'GET', body: undefined })
     )
-    const headers = new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers)
-    expect(headers.get('PRIVATE-TOKEN')).toBe('owned-token')
-  })
-
-  it.each([
-    ['yahoo-finance', {}, undefined, undefined],
-    [
-      'alpaca',
-      { apiKey: 'owned-key', apiSecret: 'owned-secret', feed: 'iex' },
-      { apiKey: 'owned-key', apiSecret: 'owned-secret' },
-      { feed: 'iex' },
-    ],
-    [
-      'robinhood',
-      { credentialId: 'owned-connection' },
-      undefined,
-      { credentialId: 'owned-connection' },
-    ],
-  ] as const)(
-    'dispatches Historical Data for %s without unrelated provider credentials',
-    async (provider, credentials, auth, providerParams) => {
-      const listing = {
-        listing_id: 'us-aapl',
-        base_id: '',
-        quote_id: '',
-        listing_type: 'default',
-      }
-      const params = HistoricalDataBlock.tools.config!.params!({
-        provider,
-        listing,
-        interval: '1h',
-        rangeMode: 'latest',
-        rangePresetId: '1d',
-        ...credentials,
-      })
-      const bars = [{ timeStamp: '2026-12-01T12:00:00Z', close: 150 }]
-      vi.mocked(fetch).mockResolvedValueOnce(Response.json({ listing, bars }))
-
-      const result = await executeTool(historicalDataTool.id, params)
-
-      expect(result).toMatchObject({ success: true, output: { listing, bars } })
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(fetch).toHaveBeenCalledWith(
-        'http://localhost:3000/api/providers',
-        expect.objectContaining({ method: 'POST' })
-      )
-      const body = JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))
-      expect(body).toMatchObject({
-        providerNamespace: 'market',
-        provider,
-        listing,
-        windows: [params.window],
-      })
-      expect(body.auth).toEqual(auth)
-      expect(body.providerParams).toEqual(providerParams)
-    }
-  )
-
-  describe('Vault export downloads', () => {
-    const tool = vaultTools.downloadExportFileTool
-    const tokenUrl = 'http://localhost:3000/api/auth/oauth/token'
-    const downloadUrl =
-      'https://storage.googleapis.com/storage/v1/b/vault-bucket/o/exports%2Freport%20%231.zip?alt=media'
-    const downloadParams = {
-      accessToken: 'vault-token',
-      bucketName: 'vault-bucket',
-      objectName: 'exports/report #1.zip',
-    } satisfies Parameters<typeof tool.request.headers>[0]
-
-    it.each([{}, { matterId: 'matter-1' }])(
-      'downloads a Vault export with optional matter configuration: %j',
-      async (matter) => {
-        vi.mocked(fetch).mockImplementation(async (url) =>
-          String(url) === tokenUrl
-            ? Response.json({ accessToken: downloadParams.accessToken })
-            : new Response('export bytes', { headers: { 'Content-Type': 'application/zip' } })
-        )
-
-        const result = await executeTool(
-          tool.id,
-          { ...downloadParams, accessToken: undefined, credential: 'vault-credential', ...matter },
-          false,
-          createMockExecutionContext()
-        )
-
-        expect(result).toMatchObject({
-          success: true,
-          output: {
-            file: {
-              name: 'report #1.zip',
-              mimeType: 'application/zip',
-              data: Buffer.from('export bytes'),
-              size: 12,
-            },
-          },
-        })
-        expect(tool.params.accessToken).toMatchObject({ required: true, visibility: 'hidden' })
-        const calls = vi.mocked(fetch).mock.calls
-        expect(calls.map(([url]) => url)).toEqual([tokenUrl, downloadUrl, downloadUrl])
-        expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
-          credentialId: 'vault-credential',
-          workflowId: 'test-workflow',
-          workspaceId: 'workspace-456',
-        })
-        for (const [, request] of calls.slice(1)) {
-          expect(request?.method).toBe('GET')
-          expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer vault-token')
-        }
-      }
+    expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
+      'Token owned-key'
     )
-
-    it('preserves required token checks in the Vault download transform', async () => {
-      for (const accessToken of [undefined, null, '']) {
-        await expect(
-          tool.transformResponse!(Response.json({}), { ...downloadParams, accessToken } as never)
-        ).rejects.toThrow('Missing required parameters for download')
-      }
-      expect(fetch).not.toHaveBeenCalled()
-    })
-  })
-
-  describe('Jira retrieval destinations', () => {
-    const tokenUrl = 'http://localhost:3000/api/auth/oauth/token'
-    const resourcesUrl = 'https://api.atlassian.com/oauth/token/accessible-resources'
-    const resources = [
-      { id: 'other-cloud', url: 'https://other.atlassian.net' },
-      { id: 'cloud-123', url: 'https://example.atlassian.net' },
-    ]
-    const issue = { key: 'PROJ-1', fields: { summary: 'Issue summary' } }
-    const readers = [
-      {
-        tool: jiraRetrieveTool,
-        params: { issueKey: 'PROJ-1', cloudId: 'cloud-123' } satisfies Omit<
-          JiraRetrieveParams,
-          'accessToken'
-        >,
-        response: issue,
-        output: { issueKey: 'PROJ-1', summary: 'Issue summary' },
-        url: 'https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/issue/PROJ-1?expand=renderedFields,names,schema,transitions,operations,editmeta,changelog',
-        cloudRequests: 0,
-        domainRequests: 2,
-      },
-      {
-        tool: jiraBulkRetrieveTool,
-        params: { projectId: 'PROJ', cloudId: 'cloud-123' } satisfies Omit<
-          JiraRetrieveBulkParams,
-          'accessToken'
-        >,
-        response: { issues: [issue], isLast: true },
-        output: { issues: [{ summary: 'Issue summary', description: '' }] },
-        url: `https://api.atlassian.com/ex/jira/cloud-123/rest/api/3/search/jql?${new URLSearchParams(
-          {
-            jql: 'project = "PROJ" ORDER BY updated DESC',
-            fields: 'summary,description,created,updated',
-            maxResults: '100',
-          }
-        )}`,
-        cloudRequests: 1,
-        domainRequests: 1,
-      },
-    ]
-
-    it.each(
-      readers.flatMap((reader) => ['cloudId', 'domain'].map((source) => ({ ...reader, source })))
-    )('reads $tool.id using $source with an injected OAuth token', async (reader) => {
-      vi.mocked(fetch).mockImplementation(async (input) =>
-        Response.json(
-          String(input) === tokenUrl
-            ? { accessToken: 'jira-oauth-token' }
-            : String(input) === resourcesUrl
-              ? resources
-              : reader.response
-        )
-      )
-      const params = {
-        ...reader.params,
-        credential: 'jira-credential',
-        ...(reader.source === 'domain'
-          ? { cloudId: undefined, domain: 'EXAMPLE.atlassian.net' }
-          : {}),
-      }
-
-      const result = await executeTool(reader.tool.id, params, false, createMockExecutionContext())
-
-      expect(result).toMatchObject({ success: true, output: reader.output })
-      expect(reader.tool.params.accessToken).toMatchObject({ required: true, visibility: 'hidden' })
-      const calls = vi.mocked(fetch).mock.calls
-      expect(calls.map(([url]) => url)).toEqual([
-        tokenUrl,
-        ...Array(reader.source === 'domain' ? reader.domainRequests : reader.cloudRequests).fill(
-          resourcesUrl
-        ),
-        reader.url,
-      ])
-      expect(JSON.parse(String(calls[0][1]?.body))).toEqual({
-        credentialId: 'jira-credential',
-        workflowId: 'test-workflow',
-        workspaceId: 'workspace-456',
-      })
-      for (const [, request] of calls.slice(1)) {
-        expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer jira-oauth-token')
-      }
-    })
-  })
-
-  describe('Discord input requirements', () => {
-    const channelParams: DiscordSendMessageParams = {
-      botToken: 'owned-bot-token',
-      channelId: '123456789012345678',
-    }
-
-    it.each([{}, { serverId: '234567890123456789' }])(
-      'sends channel messages with optional server configuration: %j',
-      async (server) => {
-        const result = await executeTool(discordSendMessageTool.id, {
-          ...channelParams,
-          ...server,
-        })
-
-        expect(result.success).toBe(true)
-        expect(fetch).toHaveBeenCalledOnce()
-        expect(fetch).toHaveBeenCalledWith(
-          'http://localhost:3000/api/tools/discord/send-message',
-          expect.objectContaining({ method: 'POST' })
-        )
-        expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
-          ...channelParams,
-          content: 'Message sent from TradingGoose',
-          files: null,
-        })
-      }
-    )
-
-    it('preserves the configured Discord server lookup', async () => {
-      expect(
-        (
-          await executeTool(discordGetServerTool.id, {
-            botToken: channelParams.botToken,
-            serverId: '234567890123456789',
-          })
-        ).success
-      ).toBe(true)
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(fetch).toHaveBeenCalledWith(
-        'https://discord.com/api/v10/guilds/234567890123456789',
-        expect.objectContaining({ method: 'GET' })
-      )
-      expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
-        'Bot owned-bot-token'
-      )
-    })
-
-    it('preserves Discord block setup requirements and configured message inputs', async () => {
-      const prepare = DiscordBlock.tools.config!.params!
-      expect(DiscordBlock.subBlocks.find(({ id }) => id === 'serverId')).toMatchObject({
-        required: true,
-      })
-      for (const operation of [
-        'discord_send_message',
-        'discord_get_messages',
-        'discord_get_server',
-      ]) {
-        expect(() => prepare({ ...channelParams, operation })).toThrow('Server ID is required.')
-      }
-      const files = [{ name: 'report.txt', path: '/uploads/report.txt' }]
-      const params = prepare({
-        ...channelParams,
-        operation: 'discord_send_message',
-        serverId: ' 234567890123456789 ',
-        content: 'Configured message',
-        attachmentFiles: files,
-      })
-      expect(params.serverId).toBe('234567890123456789')
-      expect((await executeTool(discordSendMessageTool.id, params)).success).toBe(true)
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
-        ...channelParams,
-        content: 'Configured message',
-        files,
-      })
-    })
-  })
-
-  describe('PostHog region defaults', () => {
-    const configuredParams = (tool: ToolConfig) =>
-      Object.fromEntries(
-        Object.entries(tool.params)
-          .filter(([id, param]) => id !== 'region' && param.required)
-          .map(([id]) => [id, 'configured'])
-      )
-
-    it.each(posthogRegionTools)(
-      'preserves default US and configured region URLs for $id',
-      async (tool) => {
-        expect(tool.params.region).toMatchObject({
-          required: false,
-          visibility: 'user-only',
-          default: 'us',
-        })
-        if (typeof tool.request.url !== 'function') throw new Error('Expected a URL builder')
-        const params = configuredParams(tool)
-        const usUrl = tool.request.url(params)
-        expect(new URL(usUrl).hostname).toBe(
-          tool.id === 'posthog_evaluate_flags' ? 'us.i.posthog.com' : 'us.posthog.com'
-        )
-        for (const region of [
-          {},
-          { region: undefined },
-          { region: null },
-          { region: '' },
-          { region: 'us' },
-          { region: 'eu' },
-        ]) {
-          vi.mocked(fetch).mockClear()
-          vi.mocked(fetch).mockResolvedValueOnce(Response.json({ results: [] }))
-          const result = await executeTool(tool.id, { ...params, ...region })
-          expect(result.error).toBeUndefined()
-          expect(fetch).toHaveBeenCalledOnce()
-          expect(fetch).toHaveBeenCalledWith(
-            region.region === 'eu' ? usUrl.replace('https://us.', 'https://eu.') : usUrl,
-            expect.objectContaining({ method: tool.request.method })
-          )
-          expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).get('Authorization')).toBe(
-            'Bearer configured'
-          )
-        }
-      }
-    )
-
-    it.each([
-      {
-        tool: posthogTools.posthogUpdateEventDefinitionTool,
-        patch: { description: '', tags: '', verified: false },
-        expected: { description: '', verified: false },
-      },
-      {
-        tool: posthogTools.posthogUpdatePropertyDefinitionTool,
-        patch: { description: '', tags: '', verified: false, property_type: '' },
-        expected: { description: '', verified: false, property_type: '' },
-      },
-      {
-        tool: posthogTools.posthogUpdateFeatureFlagTool,
-        patch: {
-          name: '',
-          key: '',
-          active: false,
-          ensureExperienceContinuity: false,
-          rolloutPercentage: 0,
-        },
-        expected: {
-          name: '',
-          active: false,
-          ensure_experience_continuity: false,
-          rollout_percentage: 0,
-        },
-      },
-    ])(
-      'preserves exact PATCH values for $tool.id in either region',
-      async ({ tool, patch, expected }) => {
-        for (const region of [undefined, 'us', 'eu']) {
-          vi.mocked(fetch).mockClear()
-          expect(
-            (await executeTool(tool.id, { ...configuredParams(tool), region, ...patch })).error
-          ).toBeUndefined()
-          expect(fetch).toHaveBeenCalledOnce()
-          const [url, request] = vi.mocked(fetch).mock.calls[0]
-          expect(new URL(String(url)).hostname).toBe(
-            region === 'eu' ? 'eu.posthog.com' : 'us.posthog.com'
-          )
-          expect(request?.method).toBe('PATCH')
-          expect(JSON.parse(String(request?.body))).toEqual(expected)
-        }
-      }
-    )
-  })
-
-  describe('Mistral PDF inputs', () => {
-    it.each([
-      [
-        { inputMethod: 'url', filePath: ' https://files.example/document.pdf ' },
-        'https://files.example/document.pdf',
-      ],
-      [
-        {
-          inputMethod: 'upload',
-          fileUpload: { url: 'https://files.example/document.pdf', path: '/uploads/ignored.pdf' },
-        },
-        'https://files.example/document.pdf',
-      ],
-      [
-        { inputMethod: 'upload', fileUpload: { path: '/uploads/document.pdf' } },
-        'http://localhost:3000/uploads/document.pdf',
-      ],
-      [
-        {
-          inputMethod: 'upload',
-          fileUpload: {
-            url: 'https://files.example/document.pdf',
-            path: '/api/files/serve/workspace/document.pdf',
-          },
-        },
-        '/api/files/serve/workspace/document.pdf',
-      ],
-    ] as const)('dispatches PDF input %j through the existing builder', async (input, expected) => {
-      const params = MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })
-      if (input.inputMethod === 'upload') expect(params).not.toHaveProperty('filePath')
-
-      const result = await executeTool(mistralParserTool.id, params)
-
-      expect(result.success).toBe(true)
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(fetch).toHaveBeenCalledWith(
-        'http://localhost:3000/api/tools/mistral/parse',
-        expect.objectContaining({ method: 'POST' })
-      )
-      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toMatchObject({
-        apiKey: 'owned',
-        filePath: expected,
-      })
-    })
-
-    it.each([
-      [{ inputMethod: 'url', filePath: ' ' }, 'PDF Document URL is required'],
-      [{ inputMethod: 'upload' }, 'Please upload a PDF document'],
-    ] as const)('retains block input validation for %j', (input, error) => {
-      expect(() => MistralParseBlock.tools.config!.params!({ apiKey: 'owned', ...input })).toThrow(
-        error
-      )
-      expect(fetch).not.toHaveBeenCalled()
-    })
-
-    it.each([
-      [{}, 'Missing or invalid file path'],
-      [{ fileUpload: {} }, 'Invalid file upload'],
-      [{ filePath: 'not a URL' }, 'Invalid URL format'],
-      [{ fileUpload: { url: 'ftp://files.example/document.pdf' } }, 'Invalid protocol'],
-      [
-        { filePath: 'https://drive.google.com/document.pdf' },
-        'Google Drive links are not supported',
-      ],
-    ] as const)('rejects invalid document inputs before fetch: %j', async (input, error) => {
-      const result = await executeTool(mistralParserTool.id, { apiKey: 'owned', ...input })
-      expect(result.success).toBe(false)
-      expect(result.error).toContain(error)
-      expect(fetch).not.toHaveBeenCalled()
-    })
   })
 
   it.each(
@@ -972,161 +391,34 @@ describe('executeTool Function', () => {
     }
   )
 
-  it.each([
-    [posthogTools.posthogUpdateEventDefinitionTool, 'description', 'description', '', 'generated'],
-    [
-      posthogTools.posthogUpdatePropertyDefinitionTool,
-      'description',
-      'description',
-      '',
-      'generated',
-    ],
-    [posthogTools.posthogUpdateSurveyTool, 'description', 'description', '', 'generated'],
-    [posthogTools.posthogUpdateSurveyTool, 'startDate', 'start_date', null, '2026-12-07'],
-    [posthogTools.posthogUpdateSurveyTool, 'endDate', 'end_date', null, '2026-12-08'],
-    [posthogTools.posthogUpdateSurveyTool, 'linkedFlagId', 'linked_flag_id', null, '123'],
-    [posthogTools.posthogUpdateSurveyTool, 'responsesLimit', 'responses_limit', null, 0],
-  ] as const)(
-    'preserves PostHog %s %s ownership and exact PATCH values',
-    async (tool, key, bodyKey, value, replacement) => {
-      for (const reference of [false, true]) {
-        const context = createMockExecutionContext({
-          workflowVariables: { clear: { name: 'clear', type: 'plain', value } },
-        })
-        const { configured, tools } = await prepareAgentTool(
-          {
-            type: 'posthog',
-            operation: tool.id,
-            params: {
-              apiKey: 'owned',
-              projectId: '1',
-              surveyId: 'survey',
-              eventDefinitionId: 'event',
-              propertyDefinitionId: 'property',
-              [key]: reference ? '<variable.clear>' : value,
-            },
-          },
-          context,
-          PostHogBlock
-        )
-        expect(Object.hasOwn(configured[0].parameters.properties, key)).toBe(!reference)
-        for (const generated of [{}, { [key]: replacement }, { [key]: value }]) {
-          vi.mocked(fetch).mockClear()
-          await Object.values(tools)[0].execute!(generated, {})
-          expect(fetch).toHaveBeenCalledOnce()
-          const request = vi.mocked(fetch).mock.calls[0][1]
-          expect(request?.method).toBe('PATCH')
-          expect(JSON.parse(String(request?.body))).toEqual(
-            reference
-              ? { [bodyKey]: value }
-              : Object.hasOwn(generated, key)
-                ? { [bodyKey]: generated[key] }
-                : {}
-          )
-        }
-      }
-    }
-  )
-
-  it.each([
-    {
-      generated: { startDate: null, endDate: null, linkedFlagId: null, responsesLimit: null },
-      body: { start_date: null, end_date: null, linked_flag_id: null, responses_limit: null },
-    },
-    { generated: { linkedFlagId: '' }, body: {} },
-  ])(
-    'preserves the exact generated survey clear PATCH: $generated',
-    async ({ generated, body }) => {
-      const { configured, tools } = await prepareAgentTool(
-        {
-          type: 'posthog',
-          operation: 'posthog_update_survey',
-          params: { apiKey: 'owned', projectId: '1', surveyId: 'survey' },
-        },
-        createMockExecutionContext(),
-        PostHogBlock
-      )
-      for (const key of Object.keys(generated))
-        expect(configured[0].parameters.properties).toHaveProperty(key)
-      await Object.values(tools)[0].execute!(generated, {})
-      expect(fetch).toHaveBeenCalledOnce()
-      const [url, request] = vi.mocked(fetch).mock.calls[0]
-      expect(url).toBe('https://us.posthog.com/api/projects/1/surveys/survey/')
-      expect(request?.method).toBe('PATCH')
-      expect(JSON.parse(String(request?.body))).toEqual(body)
-    }
-  )
-
-  it.each([posthogTools.posthogCreateSurveyTool, posthogTools.posthogUpdateSurveyTool])(
-    'preserves array references for %s questions string builders',
-    async (tool) => {
-      const questions = [{ type: 'open', question: 'How was it?' }]
+  it('preserves generated optional text unless a saved binding owns it', async () => {
+    for (const saved of ['', '<variable.description>']) {
       const context = createMockExecutionContext({
-        workflowVariables: { questions: { name: 'questions', type: 'array', value: questions } },
+        workflowVariables: { description: { name: 'description', type: 'plain', value: '' } },
       })
       const { configured, tools } = await prepareAgentTool(
         {
           type: 'posthog',
-          operation: tool.id,
+          operation: 'posthog_update_event_definition',
           params: {
             apiKey: 'owned',
             projectId: '1',
-            surveyId: 'survey',
-            name: 'Survey',
-            questions: '<variable.questions>',
+            eventDefinitionId: 'event',
+            description: saved,
           },
         },
         context,
         PostHogBlock
       )
-      expect(configured[0].parameters.properties).not.toHaveProperty('questions')
-      for (const generated of [{}, { questions: '[]' }]) {
+      expect(Object.hasOwn(configured[0].parameters.properties, 'description')).toBe(!saved)
+      for (const generated of [{}, { description: 'generated' }, { description: '' }]) {
         vi.mocked(fetch).mockClear()
         await Object.values(tools)[0].execute!(generated, {})
         expect(fetch).toHaveBeenCalledOnce()
-        const [url, request] = vi.mocked(fetch).mock.calls[0]
-        expect(url).toBe(
-          `https://us.posthog.com/api/projects/1/surveys/${tool.request.method === 'PATCH' ? 'survey/' : ''}`
-        )
-        expect(request?.method).toBe(tool.request.method)
-        expect(JSON.parse(String(request?.body))).toEqual({
-          name: 'Survey',
-          ...(tool.request.method === 'POST' ? { type: 'popover' } : {}),
-          questions,
-        })
+        const request = vi.mocked(fetch).mock.calls[0][1]
+        expect(request?.method).toBe('PATCH')
+        expect(JSON.parse(String(request?.body))).toEqual(saved ? { description: '' } : generated)
       }
-    }
-  )
-
-  it('preserves numeric references for the Wealthbox contactId string builder', async () => {
-    const context = createMockExecutionContext({
-      workflowVariables: { contact: { name: 'contact', type: 'number', value: 123 } },
-    })
-    const { configured, tools } = await prepareAgentTool(
-      {
-        type: 'wealthbox',
-        operation: 'read_contact',
-        params: { credential: 'owned-credential', contactId: '<variable.contact>' },
-      },
-      context,
-      WealthboxBlock
-    )
-    expect(configured[0].parameters.properties).not.toHaveProperty('contactId')
-    for (const generated of [{}, { contactId: '999' }]) {
-      vi.mocked(fetch).mockClear()
-      vi.mocked(fetch).mockImplementation(async (url) =>
-        Response.json(
-          String(url).endsWith('/api/auth/oauth/token')
-            ? { accessToken: 'owned-token' }
-            : { id: 123, first_name: 'Jane' }
-        )
-      )
-      await Object.values(tools)[0].execute!(generated, {})
-      expect(fetch).toHaveBeenCalledTimes(2)
-      const [url, request] = vi.mocked(fetch).mock.calls[1]
-      expect(url).toBe('https://api.crmworkspace.com/v1/contacts/123')
-      expect(request?.method).toBe('GET')
-      expect(new Headers(request?.headers).get('Authorization')).toBe('Bearer owned-token')
     }
   })
 

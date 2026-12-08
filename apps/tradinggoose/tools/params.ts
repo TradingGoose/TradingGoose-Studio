@@ -27,7 +27,7 @@ export type UIComponentConfig = Omit<
 }
 
 export interface SchemaProperty {
-  type: string | string[]
+  type: string
   description: string
   properties?: Record<string, SchemaProperty>
   items?: SchemaProperty
@@ -62,12 +62,7 @@ export interface ToolWithParameters {
   optionalParameters: ToolParameterConfig[] // Nice to have, shown to user
 }
 
-export const createSchemaProperty = (
-  type: ToolConfig['params'][string]['type'],
-  description: string
-): SchemaProperty => {
-  if (Array.isArray(type)) return { type, description }
-
+const createSchemaProperty = (type: ToolParameterType, description: string): SchemaProperty => {
   switch (type) {
     case 'string':
     case 'number':
@@ -213,7 +208,7 @@ export function getToolParametersConfig(
     const allParameters: ToolParameterConfig[] = baseParamEntries.map(([paramId, param]) => {
       const toolParam: ToolParameterConfig = {
         id: paramId,
-        type: Array.isArray(param.type) ? param.type[0] : param.type,
+        type: param.type,
         required: param.required ?? false,
         visibility: param.visibility ?? 'user-or-llm',
         description: param.description,

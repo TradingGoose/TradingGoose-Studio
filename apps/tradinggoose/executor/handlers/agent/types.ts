@@ -24,7 +24,6 @@ export interface ToolInput {
   params?: Record<string, any> | null
   /** Captured at execution time before resolving saved references. */
   configuredParamIds?: string[]
-  referenceParamIds?: string[]
   usageControl?: 'auto' | 'force' | 'none'
   operation?: string
 }

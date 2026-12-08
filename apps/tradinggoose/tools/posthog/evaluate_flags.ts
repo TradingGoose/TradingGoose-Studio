@@ -1,7 +1,7 @@
 import type { ToolConfig } from '@/tools/types'
 
 interface EvaluateFlagsParams {
-  region?: 'us' | 'eu'
+  region: 'us' | 'eu'
   projectApiKey: string
   distinctId: string
   groups?: string
@@ -29,10 +29,9 @@ export const evaluateFlagsTool: ToolConfig<EvaluateFlagsParams, EvaluateFlagsRes
   params: {
     region: {
       type: 'string',
-      required: false,
+      required: true,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
-      default: 'us',
     },
     projectApiKey: {
       type: 'string',

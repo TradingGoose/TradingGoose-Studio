@@ -521,9 +521,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
             const displayParams: ToolParameterConfig[] = schema?.properties
               ? Object.entries(schema.properties).map(([id, param]: [string, any]) => ({
                   id,
-                  type: Array.isArray(param.type)
-                    ? param.type.find((type: string) => type !== 'null') || 'string'
-                    : param.type || 'string',
+                  type: param.type || 'string',
                   description: param.description,
                   required: Array.isArray(schema.required) && schema.required.includes(id),
                 }))

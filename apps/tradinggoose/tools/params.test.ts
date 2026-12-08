@@ -4,7 +4,6 @@ import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-condi
 import { GoogleDriveBlock } from '@/blocks/blocks/google_drive'
 import { ImageGeneratorBlock } from '@/blocks/blocks/image_generator'
 import { OneDriveBlock } from '@/blocks/blocks/onedrive'
-import { PostHogBlock } from '@/blocks/blocks/posthog'
 import { QdrantBlock } from '@/blocks/blocks/qdrant'
 import type { BlockConfig } from '@/blocks/types'
 import * as elasticsearchTools from '@/tools/elasticsearch'
@@ -20,7 +19,6 @@ import {
   type ToolParameterConfig,
   type ToolSchema,
 } from '@/tools/params'
-import { updateSurveyTool } from '@/tools/posthog/update_survey'
 import * as qdrantTools from '@/tools/qdrant'
 import { tools } from '@/tools/registry'
 import type { HttpMethod, ParameterVisibility, ToolConfig } from '@/tools/types'
@@ -80,22 +78,6 @@ describe('Tool Parameters Utils', () => {
     for (const params of [undefined, null, {}]) {
       expect(getConfiguredToolParamIds(params)).toEqual([])
     }
-  })
-
-  it('keeps optional nullable survey inputs model-eligible with scalar editor types', () => {
-    const schema = createLLMToolSchema(updateSurveyTool, {})
-    const config = getToolParametersConfig(updateSurveyTool.id, PostHogBlock)!
-    for (const key of ['startDate', 'endDate', 'linkedFlagId', 'responsesLimit']) {
-      const type = key === 'responsesLimit' ? 'number' : 'string'
-      expect(schema.properties[key].type).toEqual([type, 'null'])
-      expect(schema.required).not.toContain(key)
-      expect(config.allParameters.find((param) => param.id === key)).toMatchObject({
-        type,
-        required: false,
-        visibility: 'user-or-llm',
-      })
-    }
-    expect(schema.properties.description.type).toBe('string')
   })
 
   it('defaults omitted ownership independently of requiredness and password-like names', () => {

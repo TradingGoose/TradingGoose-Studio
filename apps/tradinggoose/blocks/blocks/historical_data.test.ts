@@ -4,7 +4,7 @@ import { HistoricalDataBlock } from '@/blocks/blocks/historical_data'
 import { planMarketSeriesRequest } from '@/providers/market/series-planner'
 import type { MarketSeriesRequest } from '@/providers/market/types'
 import { historicalDataTool, type MarketSeriesParams } from '@/tools/market_data/series'
-import { createLLMToolSchema, getToolParametersConfig } from '@/tools/params'
+import { getToolParametersConfig } from '@/tools/params'
 
 const listing = {
   listing_id: 'us-aapl',
@@ -26,27 +26,6 @@ const requestBody = (params: Record<string, unknown>) =>
   buildRequestBody(buildParams(params) as MarketSeriesParams) as Record<string, unknown>
 
 describe('historical data range selection', () => {
-  it.each([
-    ['apiKey', 'alpaca', 'yahoo-finance'],
-    ['apiSecret', 'alpaca', 'robinhood'],
-    ['credentialId', 'robinhood', 'alpaca'],
-    ['feed', 'alpaca', 'yahoo-finance'],
-  ])('keeps %s requirements scoped to the selected provider', (id, active, inactive) => {
-    const param = getToolParametersConfig(
-      historicalDataTool.id,
-      HistoricalDataBlock
-    )!.userInputParameters.find((param) => param.id === id)!
-    expect(param).toMatchObject({ required: false, visibility: 'user-only' })
-    expect(param.uiComponent?.required).toBe(true)
-    expect(
-      evaluateSubBlockConditionValues(param.uiComponent?.condition, { provider: active })
-    ).toBe(true)
-    expect(
-      evaluateSubBlockConditionValues(param.uiComponent?.condition, { provider: inactive })
-    ).toBe(false)
-    expect(createLLMToolSchema(historicalDataTool, {}).properties).not.toHaveProperty(id)
-  })
-
   it('separates date mode from provider and interval dependent latest ranges', () => {
     expect(HistoricalDataBlock.subBlocks.find((field) => field.id === 'rangeMode')).toMatchObject({
       type: 'dropdown',

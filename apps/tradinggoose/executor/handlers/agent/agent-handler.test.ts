@@ -1,5 +1,4 @@
 import * as mastraLlm from '@mastra/core/llm'
-import { toStandardSchema } from '@mastra/core/schema'
 import { InMemoryStore } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
@@ -258,117 +257,54 @@ describe('Agent input ownership', () => {
   describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved inputs', (family) => {
     it.each(
       [
-        ...['', null, undefined].map((value) => ({ saved: '<variable.owned>', value })),
-        ...['', null].map((value) => ({ saved: '<variable.owned>', value, stream: true })),
+        ...['', null, undefined].map((value) => ({ value, expected: '' })),
+        { value: null, expected: '', stream: true },
         { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
-        { value: '{{TOOL_VALUE}}' },
-        { value: '{{EMPTY_VALUE}}' },
-        { value: '{{UPSTREAM_DATA}}' },
         { saved: '{{TOOL_VALUE}}', value: undefined, expected: 'resolved value' },
         ...[undefined, null, ''].map((value) => ({ saved: value, value, owned: false })),
+        { saved: undefined, value: undefined, owned: false, absent: true },
         ...['fixed', ' ', '42', 'null', false, 0, [], {}, ['item'], { nested: null }].map(
-          (value) => ({
-            saved: value,
-            value,
-          })
+          (value) => ({ saved: value, value })
         ),
-        { value: [{ id: 1 }], variableType: 'array', type: 'string', expected: '[{"id":1}]' },
-        { value: { id: 1 }, variableType: 'object', type: 'string', expected: '{"id":1}' },
-        { value: 123, variableType: 'number', type: 'string', expected: '123' },
-        { value: false, variableType: 'boolean', type: 'string', expected: 'false' },
-        { value: 0, variableType: 'number', expected: '0' },
-        { value: [1, '{{UPSTREAM_DATA}}'], variableType: 'array', type: 'array' },
-        { value: { id: 1, text: '{{UPSTREAM_DATA}}' }, variableType: 'object', type: 'object' },
-        { value: 0, variableType: 'number', type: 'number' },
-        { value: false, variableType: 'boolean', type: 'boolean' },
+        { value: [{ id: 1 }], variableType: 'array', expected: '[{"id":1}]' },
+        { value: 123, variableType: 'number', expected: '123' },
         ...(family === 'built-in'
           ? []
-          : [
-              {
-                value: 123,
-                variableType: 'number',
-                property: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-                expected: '123',
+          : ['<variable.owned>', 'schema value'].map((saved) => ({
+              saved,
+              value: 'schema value',
+              property: {
+                $id: 'https://example.test/value',
+                $defs: { text: { type: 'string' } },
+                $ref: '#/$defs/text',
               },
-              {
-                value: [1],
-                variableType: 'array',
-                property: { allOf: [{ type: 'string' }, { pattern: '^\\[' }] },
-                expected: '[1]',
-              },
-              {
-                value: false,
-                variableType: 'boolean',
-                property: { oneOf: [{ type: 'string' }, { type: 'null' }] },
-                expected: 'false',
-              },
-              {
-                value: 123,
-                variableType: 'number',
-                property: { anyOf: [{ type: 'string' }, { type: 'number' }] },
-              },
-              {
-                value: [1],
-                variableType: 'array',
-                property: { anyOf: [{ type: 'string' }, { type: 'array' }] },
-              },
-              {
-                value: null,
-                property: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-              },
-              {
-                value: 123,
-                variableType: 'number',
-                property: { allOf: [{ type: 'string' }, { pattern: '^valid$' }] },
-                valid: false,
-              },
-            ].flatMap((test) => [
-              test,
-              ...['', 'https://example.test/tool', 'https://example.test/tool#'].map((rootId) => ({
-                ...test,
-                rootId,
-              })),
-            ])),
+            }))),
       ].map((test) => ({
-        type: ['string', 'null'] as ['string', 'null'],
         property: undefined as Record<string, any> | undefined,
-        rootId: undefined as string | undefined,
-        valid: true,
         variableType: 'plain',
         stream: false,
         owned: true,
+        absent: false,
         saved: '<variable.owned>',
         ...test,
         expected: 'expected' in test ? test.expected : test.value,
       }))
     )(
       'preserves ownership and destination values: %j',
-      async ({
-        saved,
-        value,
-        expected,
-        owned,
-        stream,
-        type,
-        property,
-        rootId,
-        valid,
-        variableType,
-      }) => {
+      async ({ saved, value, expected, owned, absent, stream, property, variableType }) => {
         const inputSchema = {
           type: 'object' as const,
-          ...(rootId === undefined ? {} : { $defs: { input: property } }),
-          ...(rootId ? { $id: rootId } : {}),
           properties: {
-            value: rootId === undefined ? (property ?? { type }) : { $ref: '#/$defs/input' },
+            value: property ?? { type: ['string', 'null'] },
           },
           required: [],
         }
+        const originalSchema = structuredClone(inputSchema)
         const definition: ToolConfig = {
           ...customDefinition,
           params: {
             value: {
-              type: type as ToolConfig['params'][string]['type'],
+              type: 'string',
               visibility: 'user-or-llm',
             },
           },
@@ -392,7 +328,7 @@ describe('Agent input ownership', () => {
           usageControl: 'force' as const,
           params: {
             ...(family === 'mcp' ? { serverId: mcpTool.params.serverId, toolName: 'lookup' } : {}),
-            value: saved,
+            ...(absent ? {} : { value: saved }),
           },
         }
         const agentBlock = {
@@ -404,7 +340,7 @@ describe('Agent input ownership', () => {
         const scope = context({ stream, workflowVariables: variables })
         const inputs = new InputResolver(
           { ...createMinimalWorkflow(), blocks: [agentBlock] },
-          { TOOL_VALUE: 'resolved value', EMPTY_VALUE: '' },
+          { TOOL_VALUE: 'resolved value' },
           variables,
           new Map()
         ).resolveInputs(agentBlock, scope)
@@ -413,7 +349,7 @@ describe('Agent input ownership', () => {
           {},
           { value: 'model replacement' },
           { value: '' },
-          { value: null },
+          ...(family === 'built-in' ? [] : [{ value: null }]),
         ]) {
           if (family === 'built-in') vi.mocked(getTool).mockReturnValueOnce(definition)
           vi.mocked(executeTool).mockClear()
@@ -427,15 +363,10 @@ describe('Agent input ownership', () => {
           const params = family === 'mcp' ? call.arguments : call
           expect(Object.hasOwn(params, 'value')).toBe(owned || Object.hasOwn(generated, 'value'))
           expect(params.value).toEqual(owned ? expected : generated.value)
-          if (property) {
-            const result = await toStandardSchema(definition.inputSchema!)['~standard'].validate({
-              value: params.value,
-            })
-            expect(Boolean(result.issues)).toBe(!valid)
-          }
           expect(
             Object.hasOwn(state.model.doGenerateCalls[0].tools[0].inputSchema.properties, 'value')
           ).toBe(!owned)
+          expect(inputSchema).toEqual(originalSchema)
           expect(call._context).toMatchObject({ userId: 'user-1', workspaceId: 'workspace-1' })
           if (family === 'mcp') {
             expect(id).toBe('mcp')
@@ -449,7 +380,7 @@ describe('Agent input ownership', () => {
   })
 
   it.each([false, true])(
-    'preserves built-in ownership, Elasticsearch destinations and opaque payloads (configured=%s)',
+    'projects built-in arguments while preserving owned fields and opaque payloads (configured=%s)',
     async (configured) => {
       const definition: ToolConfig = {
         ...elasticsearchSearchTool,
@@ -522,7 +453,7 @@ describe('Agent input ownership', () => {
         type: 'object' as const,
         properties: {
           fixed: { type: 'string', description: '' },
-          value: { type: ['string', 'null'], description: '' },
+          value: { type: 'string', description: '' },
         },
         additionalProperties: false,
       }
@@ -536,11 +467,11 @@ describe('Agent input ownership', () => {
           ? { definition: customDefinition }
           : { mcp: { serverId: 'server', toolName: 'closed' } }),
       }
-      await invokeGenerated(tool, { value: null })
+      await invokeGenerated(tool, { value: '' })
       const call = vi.mocked(executeTool).mock.calls[0][1]
       expect(family === 'mcp' ? call.arguments : call).toMatchObject({
         fixed: 'saved',
-        value: null,
+        value: '',
       })
       vi.mocked(executeTool).mockClear()
       const model = await invokeGenerated(tool, { fixed: 'forbidden', value: 'generated' })

@@ -2,7 +2,7 @@ import type { ToolConfig } from '@/tools/types'
 
 interface ListExperimentsParams {
   projectId: string
-  region?: 'us' | 'eu'
+  region: 'us' | 'eu'
   apiKey: string
   limit?: number
   offset?: number
@@ -46,10 +46,9 @@ export const listExperimentsTool: ToolConfig<ListExperimentsParams, ListExperime
     },
     region: {
       type: 'string',
-      required: false,
+      required: true,
       visibility: 'user-only',
       description: 'PostHog cloud region: us or eu',
-      default: 'us',
     },
     apiKey: {
       type: 'string',

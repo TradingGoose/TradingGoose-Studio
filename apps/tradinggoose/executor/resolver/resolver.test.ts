@@ -205,75 +205,46 @@ describe('InputResolver', () => {
       (tool) => {
         const block = { ...sampleWorkflow.blocks[2], metadata: { id: 'agent' } }
         expect(resolver.resolveInputValue('tools', [tool], block, mockContext)).toEqual([
-          { params: {}, configuredParamIds: [], referenceParamIds: [] },
+          { params: {}, configuredParamIds: [] },
         ])
       }
     )
 
-    it.each([
-      [null, 'plain', '', null],
-      [undefined, 'plain', '', undefined],
-      ['', 'plain', '', ''],
-      [0, 'number', '0', 0],
-      [false, 'boolean', 'false', false],
-      ['{{API_KEY}}', 'plain', 'test-api-key', '{{API_KEY}}'],
-      ['{{EMPTY_VALUE}}', 'plain', '', '{{EMPTY_VALUE}}'],
-    ] as const)(
-      'preserves templates and native Agent/Builder references for %j',
-      (value, type, text, native) => {
-        vi.mocked(getBlock).mockReturnValueOnce(AgentBlock)
-        Object.assign(mockWorkflowVars.plainVar, { value, type })
-        mockContext.blockStates.get('trigger-block').output.input = value
-        mockContext.blockStates.get('function-block').output.result = value
-        mockEnvironmentVars.EMPTY_VALUE = ''
-        const params = {
-          whole: '<variable.plainVar>',
-          spaced: '  <variable.plainVar> \n',
-          start: '<start.input>',
-          named: '<function.result>',
-          prefix: 'prefix <variable.plainVar>',
-          suffix: '<variable.plainVar> suffix',
-          repeated: '<variable.plainVar>/<variable.plainVar>',
-          mixed: 'value <variable.plainVar> / <variable.numberVar> / {{API_KEY}}',
-          literal: 'null',
-        }
-        const block: SerializedBlock = {
-          ...sampleWorkflow.blocks[2],
-          metadata: { id: 'agent' },
-          config: { tool: 'agent', params: { tools: [{ type: 'custom-tool', params }] } },
-        }
-
-        expect(resolver.resolveInputs(block, mockContext).tools[0]).toMatchObject({
-          configuredParamIds: Object.keys(params),
-          params: {
-            whole: native,
-            spaced: native,
-            start: native,
-            named: native,
-            prefix: `prefix ${text}`,
-            suffix: `${text} suffix`,
-            repeated: `${text}/${text}`,
-            mixed: `value ${text} / 42 / test-api-key`,
-            literal: 'null',
-          },
-        })
-        for (const [reference, expected] of [
-          [params.whole, native],
-          [params.start, native],
-          [params.named, native],
-          ['{{API_KEY}}', 'test-api-key'],
-        ] as const) {
-          expect(
-            resolver.resolveInputValue(
-              'builderData',
-              [{ type: 'string', value: reference }],
-              { ...block, metadata: { id: 'response' } },
-              mockContext
-            )[0].value
-          ).toBe(expected)
-        }
+    it('captures ownership before ordinary variable, output and environment resolution', () => {
+      const block = { ...sampleWorkflow.blocks[2], metadata: { id: 'agent' } }
+      mockWorkflowVars.plainVar.value = null
+      mockContext.blockStates.get('function-block').output.result = ''
+      const params = {
+        variable: '<variable.plainVar>',
+        output: '<function.result>',
+        template: 'prefix <variable.plainVar>',
+        apiKey: '{{API_KEY}}',
+        blank: '',
+        clear: null,
+        enabled: false,
+        count: 0,
       }
-    )
+      expect(resolver.resolveInputValue('tools', [{ params }], block, mockContext)).toEqual([
+        {
+          configuredParamIds: ['variable', 'output', 'template', 'apiKey', 'enabled', 'count'],
+          params: {
+            ...params,
+            variable: '',
+            output: '',
+            template: 'prefix ',
+            apiKey: 'test-api-key',
+          },
+        },
+      ])
+      expect(() =>
+        resolver.resolveInputValue(
+          'tools',
+          [{ params: { key: '{{MISSING}}' } }],
+          block,
+          mockContext
+        )
+      ).toThrow('Environment variable "MISSING" was not found.')
+    })
 
     it('should resolve string variables correctly', () => {
       const block: SerializedBlock = {
@@ -655,28 +626,6 @@ describe('InputResolver', () => {
   })
 
   describe('Environment Variable Resolution', () => {
-    it.each(['<variable.plainVar>', '<start.input>', '<function.result>', '{{TOOL_VALUE}}'])(
-      'preserves native data and validates authored environment input: %s',
-      (value) => {
-        mockWorkflowVars.plainVar.value = '{{TOOL_VALUE}}'
-        mockContext.blockStates.get('trigger-block').output.input = '{{TOOL_VALUE}}'
-        mockContext.blockStates.get('function-block').output.result = '{{TOOL_VALUE}}'
-        for (const [key, input, blockId] of [
-          ['tools', [{ params: { value } }], 'agent'],
-          ['builderData', [{ type: 'string', value }], 'response'],
-        ] as const) {
-          const block = { ...sampleWorkflow.blocks[2], metadata: { id: blockId } }
-          const resolve = () => resolver.resolveInputValue(key, input, block, mockContext)
-          if (value.startsWith('<')) {
-            const [resolved] = resolve()
-            expect(key === 'tools' ? resolved.params.value : resolved.value).toBe('{{TOOL_VALUE}}')
-          } else {
-            expect(resolve).toThrow('Environment variable "TOOL_VALUE" was not found.')
-          }
-        }
-      }
-    )
-
     it('should resolve environment variables in API key contexts', () => {
       const block: SerializedBlock = {
         id: 'test-block',

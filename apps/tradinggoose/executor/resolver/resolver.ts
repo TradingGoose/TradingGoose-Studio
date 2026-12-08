@@ -144,28 +144,10 @@ export class InputResolver {
     if (block.metadata?.id === 'agent' && key === 'tools' && Array.isArray(value)) {
       return value.map(({ params: savedParams, ...tool }: ToolInput) => {
         const params = savedParams ?? {}
-        const referenceParamIds = Object.keys(params).filter(
-          (id) =>
-            typeof params[id] === 'string' &&
-            extractReferencePrefixes(params[id]).some(
-              (reference) => reference.raw === params[id].trim()
-            )
-        )
         return {
           ...this.resolveNestedStructure(tool, context, block),
           configuredParamIds: getConfiguredToolParamIds(params),
-          referenceParamIds,
-          params: Object.fromEntries(
-            Object.entries(params).map(([id, input]) => [
-              id,
-              this.resolveNestedStructure(
-                input,
-                context,
-                block,
-                referenceParamIds.includes(id) ? { native: true } : undefined
-              ),
-            ])
-          ),
+          params: this.resolveNestedStructure(params, context, block),
         }
       })
     }

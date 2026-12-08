@@ -60,6 +60,8 @@ export interface ToolConfig<P = any, R = any> {
   params: Record<
     string,
     {
+      type: ToolParameterType
+      required?: boolean
       visibility?: ParameterVisibility
       default?: any
       description?: string
@@ -68,13 +70,7 @@ export interface ToolConfig<P = any, R = any> {
         description?: string
         properties?: Record<string, OutputProperty>
       }
-    } & (
-      | { type: ToolParameterType; required?: boolean }
-      | {
-          type: ['string' | 'number' | 'boolean' | 'object' | 'array', 'null']
-          required?: false
-        }
-    )
+    }
   >
 
   inputSchema?: CustomToolTransferRecord['schema']['function']['parameters']

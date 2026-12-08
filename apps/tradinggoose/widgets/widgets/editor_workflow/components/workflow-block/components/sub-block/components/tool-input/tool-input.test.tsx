@@ -110,7 +110,7 @@ it.each(['en', 'es', 'zh'] as const)(
     const nativeSchema = {
       type: 'object',
       properties: {
-        tokenId: { type: ['null', 'string'], description: 'Public token identifier' },
+        tokenId: { type: 'string', description: 'Public token identifier' },
         keyword: { type: 'string', description: 'Public keyword' },
       },
       required: ['keyword'],

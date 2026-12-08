@@ -26,7 +26,7 @@ export const jiraBulkRetrieveTool: ToolConfig<JiraRetrieveBulkParams, JiraRetrie
     },
     domain: {
       type: 'string',
-      required: false,
+      required: true,
       visibility: 'user-only',
       description: 'Your Jira domain (e.g., yourcompany.atlassian.net)',
     },

@@ -3,7 +3,7 @@ import type { ToolConfig } from '@/tools/types'
 interface DeleteFeatureFlagParams {
   projectId: string
   flagId: string
-  region?: 'us' | 'eu'
+  region: 'us' | 'eu'
   apiKey: string
 }
 
@@ -34,10 +34,9 @@ export const deleteFeatureFlagTool: ToolConfig<DeleteFeatureFlagParams, DeleteFe
       },
       region: {
         type: 'string',
-        required: false,
+        required: true,
         visibility: 'user-only',
         description: 'PostHog cloud region: us or eu',
-        default: 'us',
       },
       apiKey: {
         type: 'string',

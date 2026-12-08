@@ -23,7 +23,7 @@ export const jiraRetrieveTool: ToolConfig<JiraRetrieveParams, JiraRetrieveRespon
     },
     domain: {
       type: 'string',
-      required: false,
+      required: true,
       visibility: 'user-only',
       description: 'Your Jira domain (e.g., yourcompany.atlassian.net)',
     },

@@ -3,7 +3,7 @@ import type { ToolResponse } from '@/tools/types'
 export interface JiraRetrieveParams {
   accessToken: string
   issueKey: string
-  domain?: string
+  domain: string
   cloudId?: string
 }
 
@@ -20,7 +20,7 @@ export interface JiraRetrieveResponse extends ToolResponse {
 
 export interface JiraRetrieveBulkParams {
   accessToken: string
-  domain?: string
+  domain: string
   projectId: string
   cloudId?: string
 }

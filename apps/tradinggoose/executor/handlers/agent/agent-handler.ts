@@ -35,12 +35,7 @@ import type {
 } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
-import {
-  createLLMToolSchema,
-  createSchemaProperty,
-  filterSchemaForLLM,
-  getConfiguredToolParamIds,
-} from '@/tools/params'
+import { createLLMToolSchema, filterSchemaForLLM, getConfiguredToolParamIds } from '@/tools/params'
 import { getTool } from '@/tools/utils'
 import { watchExecutionCancellation } from './cancellation'
 import {
@@ -52,25 +47,6 @@ import { resolveSkillMetadata } from './skills-resolver'
 
 const logger = createLogger('AgentBlockHandler')
 const MASTRA_DEFAULT_MAX_STEPS = 5
-
-function formatReferenceParams(tool: ToolInput, inputSchema: Record<string, any>) {
-  const params = { ...tool.params }
-  // Mastra's JSON Schema adapter exposes its compiled root for subschema lookup.
-  const schema = toStandardSchema(inputSchema) as ReturnType<typeof toStandardSchema> & {
-    getAjv(): { getSchema(ref: string): ((value: unknown) => boolean) | undefined }
-  }
-  const schemaId = (inputSchema.$id ?? '').replace(/#$/, '')
-  for (const id of tool.referenceParamIds ?? []) {
-    const value = params[id]
-    if (value == null || !Object.hasOwn(inputSchema.properties ?? {}, id)) continue
-    const path = encodeURIComponent(id.replaceAll('~', '~0').replaceAll('/', '~1'))
-    const validate = schema.getAjv().getSchema(`${schemaId}#/properties/${path}`)
-    if (!validate || validate(value)) continue
-    const text = stringifySubBlockValue(value)
-    if (validate(text)) params[id] = text
-  }
-  return params
-}
 
 /**
  * Handler for Agent blocks that process LLM requests with optional tools.
@@ -277,6 +253,7 @@ export class AgentBlockHandler implements BlockHandler {
     tool: ToolInput,
     context: ExecutionContext
   ): Promise<AgentToolConfig> {
+    const userProvidedParams = tool.params || {}
     const configuredParamIds = tool.configuredParamIds ?? getConfiguredToolParamIds(tool.params)
     const toolId = tool.toolId
     getCustomToolEntityIdFromRuntimeId(toolId)
@@ -287,7 +264,6 @@ export class AgentBlockHandler implements BlockHandler {
       context.isDeployedContext !== false
     )
     if (!definition?.inputSchema) throw new Error(`Custom tool ${toolId} could not be resolved`)
-    const userProvidedParams = formatReferenceParams(tool, definition.inputSchema)
     return {
       id: definition.id,
       definition,
@@ -335,10 +311,6 @@ export class AgentBlockHandler implements BlockHandler {
     const mcpTool = discovered.find((candidate) => candidate.name === toolName)
     if (!mcpTool) throw new Error(`MCP tool ${toolName} not found on server ${serverId}`)
     if (mcpTool.inputSchema.type !== 'object') throw new Error('MCP input schema must be an object')
-    const params = formatReferenceParams(
-      { ...tool, params: userProvidedParams },
-      mcpTool.inputSchema
-    )
     return {
       id: createMcpToolId(serverId, toolName),
       mcp: { serverId, toolName },
@@ -346,10 +318,10 @@ export class AgentBlockHandler implements BlockHandler {
       description: mcpTool.description || `MCP tool ${toolName} from ${mcpTool.serverName}`,
       parameters: filterSchemaForLLM(
         { ...mcpTool.inputSchema, type: 'object' },
-        params,
+        userProvidedParams,
         configuredParamIds
       ),
-      params,
+      params: userProvidedParams,
       configuredParamIds,
       usageControl: tool.usageControl || 'auto',
     }
@@ -366,15 +338,7 @@ export class AgentBlockHandler implements BlockHandler {
     const toolConfig = getTool(toolId)
     if (!toolConfig) throw new Error(`Agent tool ${toolId} could not be resolved`)
     const configuredParamIds = tool.configuredParamIds ?? getConfiguredToolParamIds(tool.params)
-    const params = formatReferenceParams(tool, {
-      type: 'object',
-      properties: Object.fromEntries(
-        Object.entries(toolConfig.params).map(([id, param]) => [
-          id,
-          createSchemaProperty(param.type, param.description || ''),
-        ])
-      ),
-    })
+    const params = tool.params || {}
     return {
       id: toolConfig.id,
       name: toolConfig.name,
