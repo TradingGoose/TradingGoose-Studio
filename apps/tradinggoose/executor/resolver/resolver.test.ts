@@ -655,20 +655,24 @@ describe('InputResolver', () => {
   })
 
   describe('Environment Variable Resolution', () => {
-    it.each(['variable.plainVar', 'start.input', 'function.result'])(
-      'rejects missing environment variables in native strings from %s',
-      (source) => {
+    it.each(['<variable.plainVar>', '<start.input>', '<function.result>', '{{TOOL_VALUE}}'])(
+      'preserves native data and validates authored environment input: %s',
+      (value) => {
         mockWorkflowVars.plainVar.value = '{{TOOL_VALUE}}'
         mockContext.blockStates.get('trigger-block').output.input = '{{TOOL_VALUE}}'
         mockContext.blockStates.get('function-block').output.result = '{{TOOL_VALUE}}'
         for (const [key, input, blockId] of [
-          ['tools', [{ params: { value: `<${source}>` } }], 'agent'],
-          ['builderData', [{ type: 'string', value: `<${source}>` }], 'response'],
+          ['tools', [{ params: { value } }], 'agent'],
+          ['builderData', [{ type: 'string', value }], 'response'],
         ] as const) {
           const block = { ...sampleWorkflow.blocks[2], metadata: { id: blockId } }
-          expect(() => resolver.resolveInputValue(key, input, block, mockContext)).toThrow(
-            'Environment variable "TOOL_VALUE" was not found.'
-          )
+          const resolve = () => resolver.resolveInputValue(key, input, block, mockContext)
+          if (value.startsWith('<')) {
+            const [resolved] = resolve()
+            expect(key === 'tools' ? resolved.params.value : resolved.value).toBe('{{TOOL_VALUE}}')
+          } else {
+            expect(resolve).toThrow('Environment variable "TOOL_VALUE" was not found.')
+          }
         }
       }
     )
@@ -1958,7 +1962,8 @@ describe('InputResolver', () => {
     it.each([
       { text: '{{UPSTREAM_DATA}}', records: [{ type: 'number', value: '123' }] },
       '{{SECRET}}',
-      'prefix {{SECRET}} / {{SECRET}} / {{EMPTY_VALUE}}',
+      '{{UPSTREAM_DATA}}',
+      'prefix {{SECRET}} / {{SECRET}} / {{EMPTY_VALUE}} / {{UPSTREAM_DATA}}',
     ])('preserves native Builder data: %j', async (payload) => {
       connectionResolver = createInputResolver(workflowWithConnections, {
         SECRET: 'must-stay-private',
