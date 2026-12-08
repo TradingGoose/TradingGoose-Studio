@@ -283,9 +283,11 @@ function mergeYMapEntries(
   base: MapEntries,
   local: Y.Map<unknown>,
   remote: Y.Map<unknown>,
-  pending: ToolEdits
+  pending: ToolEdits,
+  ignoredBlockDeletions?: Set<string>
 ): void {
   const root = remote.doc?.share.get(WORKFLOW_SUB_BLOCK_FIELDS)
+  const workflow = remote.doc?.share.get('workflow')
   const blockEntries = root instanceof Y.Map && remote === root
   const read = (entries: MapEntries, key: string): unknown => {
     const value = entries.has(key) ? entries.get(key) : MISSING_Y_MAP_VALUE
@@ -330,10 +332,40 @@ function mergeYMapEntries(
         mergeYMapEntries(baseline, edited, stored, pending)
         continue
       }
-      if (stored instanceof Y.Map) continue
+      if (stored instanceof Y.Map) {
+        if (!baseline.get(WORKFLOW_BLOCK_DELETED) && edited.get(WORKFLOW_BLOCK_DELETED) === true)
+          ignoredBlockDeletions?.add(key)
+        continue
+      }
+    }
+    let baseValue = read(base, key)
+    if (
+      ignoredBlockDeletions?.size &&
+      workflow instanceof Y.Map &&
+      remote === workflow &&
+      key === 'edges'
+    ) {
+      const baseEdges = indexStableIdArray(baseValue)
+      const localEdges = indexStableIdArray(edited)
+      if (baseEdges && localEdges && root instanceof Y.Map) {
+        // Ignore incident-edge removals only when the corresponding block deletion was ignored.
+        for (const [id, edge] of baseEdges) {
+          const endpoints = [edge.source, edge.target]
+          if (
+            !localEdges.has(id) &&
+            endpoints.some((id) => typeof id === 'string' && ignoredBlockDeletions.has(id)) &&
+            endpoints.every((id) => {
+              const fields = typeof id === 'string' && root.get(id)
+              return fields instanceof Y.Map && !fields.get(WORKFLOW_BLOCK_DELETED)
+            })
+          )
+            baseEdges.delete(id)
+        }
+        baseValue = [...baseEdges.values()]
+      }
     }
     const remoteValue = read(remote, key)
-    const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)
+    const merged = mergeYMapValue(baseValue, read(local, key), remoteValue, pending, true)
     if (yValuesEqual(remoteValue, merged)) continue
     if (merged === MISSING_Y_MAP_VALUE) {
       if (blockEntries && stored instanceof Y.Map) stored.set(WORKFLOW_BLOCK_DELETED, true)
@@ -417,13 +449,15 @@ function replayYjsPendingLocalEdits(target: Y.Doc, pending: YjsPendingLocalEdits
                 removedEdges
               )
             : undefined
-          for (const name of current.share.keys()) {
-            if (name === 'metadata') continue
+          const ignoredBlockDeletions = new Set<string>()
+          for (const name of new Set([WORKFLOW_SUB_BLOCK_FIELDS, ...current.share.keys()])) {
+            if (name === 'metadata' || !current.share.has(name)) continue
             mergeYMapEntries(
               baselines?.get(name) ?? base.getMap(name),
               current.getMap(name),
               target.getMap(name),
-              toolEdits
+              toolEdits,
+              ignoredBlockDeletions
             )
           }
         }, YJS_ORIGINS.SYSTEM)
