@@ -958,6 +958,115 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
+  it.each(['preserved', 'rebuilt'])(
+    'rejects an offline replacement that conflicts with an active saved replacement (%s)',
+    async (room) => {
+      const server = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      const localReplacement = readWorkflowSnapshot(server)
+      localReplacement.blocks.agent.name = 'Offline replacement'
+      setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
+      setWorkflowState(client.doc, localReplacement, YJS_ORIGINS.USER)
+      setWorkflowSubBlockValues(client.doc, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'replacement-only edit' },
+      ])
+      const savedReplacement = readWorkflowSnapshot(server)
+      savedReplacement.blocks.agent.name = 'Saved replacement'
+      setWorkflowState(server, createWorkflowSnapshot())
+      setWorkflowState(server, savedReplacement)
+      const target = new Y.Doc()
+      if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
+      else setWorkflowState(target, readWorkflowSnapshot(server))
+
+      await expect(recoverInRoom(client, target)).rejects.toMatchObject({
+        message: 'Conflicting block replacement agent',
+        retryable: false,
+        code: YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+      })
+      expect(readWorkflowSnapshot(providerInstances.at(-1)!.doc).blocks).toEqual(
+        savedReplacement.blocks
+      )
+      expect(readWorkflowSubBlockFieldValue(client.doc, 'agent', 'userPrompt')).toBe(
+        'replacement-only edit'
+      )
+      client.dispose()
+      target.destroy()
+      server.destroy()
+    }
+  )
+
+  it.each([
+    { room: 'preserved', replacement: false },
+    { room: 'rebuilt', replacement: false },
+    { room: 'preserved', replacement: true },
+  ])(
+    'replays field edits only into the surviving instance ($room, replacement=$replacement)',
+    async ({ room, replacement }) => {
+      const server = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+      setWorkflowSubBlockValues(client.doc, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'offline edit' },
+      ])
+      if (replacement) {
+        const saved = readWorkflowSnapshot(server)
+        setWorkflowState(server, createWorkflowSnapshot())
+        setWorkflowState(server, saved)
+      }
+      setWorkflowSubBlockValues(server, [
+        { blockId: 'agent', subBlockId: 'systemPrompt', value: 'saved edit' },
+      ])
+      const target = new Y.Doc()
+      if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(server))
+      else setWorkflowState(target, readWorkflowSnapshot(server))
+
+      const recovered = await recoverInRoom(client, target)
+      expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
+        replacement ? undefined : 'offline edit'
+      )
+      expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'systemPrompt')).toBe(
+        'saved edit'
+      )
+      recovered.dispose()
+      client.dispose()
+      target.destroy()
+      server.destroy()
+    }
+  )
+
+  it('keeps saved fields when recovering later edits to the same replacement', async () => {
+    const server = createSerperWorkflow()
+    const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
+    const replacement = readWorkflowSnapshot(server)
+    replacement.blocks.agent.subBlocks.temperature = {
+      id: 'temperature',
+      type: 'slider',
+      value: 0.2,
+    }
+    setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
+    setWorkflowState(client.doc, replacement, YJS_ORIGINS.USER)
+    Y.applyUpdate(server, Y.encodeStateAsUpdate(client.doc))
+    setWorkflowSubBlockValues(server, [
+      { blockId: 'agent', subBlockId: 'systemPrompt', value: 'saved edit' },
+      { blockId: 'agent', subBlockId: 'temperature', value: 0.7 },
+    ])
+    setWorkflowSubBlockValues(client.doc, [
+      { blockId: 'agent', subBlockId: 'userPrompt', value: 'offline edit' },
+      { blockId: 'agent', subBlockId: 'temperature', value: 0.9 },
+    ])
+
+    const recovered = await recoverInRoom(client, server)
+    expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'userPrompt')).toBe(
+      'offline edit'
+    )
+    expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'systemPrompt')).toBe(
+      'saved edit'
+    )
+    expect(readWorkflowSubBlockFieldValue(recovered.doc, 'agent', 'temperature')).toBe(0.7)
+    recovered.dispose()
+    client.dispose()
+    server.destroy()
+  })
+
   it.each(['kept', 'removed'] as const)(
     'replays an offline tool removal when its block was %s',
     async (block) => {

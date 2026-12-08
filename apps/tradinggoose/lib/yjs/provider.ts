@@ -300,6 +300,12 @@ function mergeYMapEntries(
       const editedId = edited._item?.id
       // Synthetic undo baselines hold field values; real replay maps also identify replacements.
       if (base instanceof Y.Map && !isEqual(baseline._item?.id, editedId)) {
+        if (stored instanceof Y.Map && !stored.get(WORKFLOW_BLOCK_DELETED)) {
+          if (!isEqual(editedId, stored._item?.id))
+            throw new WorkflowGraphConflictError(`Conflicting block replacement ${key}`)
+          mergeYMapEntries(new Map(), edited, stored, pending)
+          continue
+        }
         if (stored instanceof Y.Map) applyToolEdits(pending, stored)
         remote.set(key, edited.clone())
         continue
@@ -309,6 +315,8 @@ function mergeYMapEntries(
         mergeYMapEntries(baseline, edited, stored, pending)
         continue
       }
+      // Retained history proves this instance was replaced; rebuilt rooms lack that history.
+      if (editedId && Y.getState(remote.doc!.store, editedId.client) > editedId.clock) continue
     }
     const remoteValue = read(remote, key)
     const merged = mergeYMapValue(read(base, key), read(local, key), remoteValue, pending, true)
