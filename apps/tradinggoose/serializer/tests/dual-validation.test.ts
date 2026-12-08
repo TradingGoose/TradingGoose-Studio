@@ -5,7 +5,7 @@
  *
  * These tests verify the complete validation flow:
  * 1. Early validation (serialization) - user-only required fields
- * 2. Late validation (tool execution) - user-or-llm required fields
+ * 2. Late validation (tool execution) - user-only and user-or-llm required fields
  */
 import { describe, expect, it, vi } from 'vitest'
 import { Serializer } from '@/serializer/index'
@@ -153,14 +153,12 @@ describe('Validation Integration Tests', () => {
     }
   )
 
-  it.concurrent('late validation should NOT validate user-only fields (validated earlier)', () => {
-    // Simulate parameters after user + LLM merge - missing user-only field
+  it.concurrent('late validation checks resolved user-only fields', () => {
     const mergedParams = {
       url: 'https://example.com', // Present user-or-llm field
-      apiKey: null, // Missing user-only field (but shouldn't be checked here)
+      apiKey: null,
     }
 
-    // Should pass tool validation (late validation doesn't check user-only fields)
     expect(() => {
       validateRequiredParametersAfterMerge(
         'jina_read_url',
@@ -183,7 +181,7 @@ describe('Validation Integration Tests', () => {
         } as any,
         mergedParams
       )
-    }).not.toThrow()
+    }).toThrow('"Api Key" is required for Jina Reader')
   })
 
   it.concurrent('complete validation flow: both layers working together', () => {

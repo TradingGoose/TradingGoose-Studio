@@ -5,7 +5,7 @@ import type { ToolResponse } from '@/tools/types'
  */
 export interface MistralParserInput {
   /** URL to a PDF document to be processed */
-  filePath: string
+  filePath?: string
 
   /** File upload data (from file-upload component) */
   fileUpload?: any

@@ -302,32 +302,6 @@ describe('validateRequiredParametersAfterMerge', () => {
     }).toThrow('"Required1" is required for Test Tool')
   })
 
-  it.concurrent(
-    'should not validate user-only parameters (they should be validated earlier)',
-    () => {
-      const toolWithUserOnlyParam = {
-        ...mockTool,
-        params: {
-          ...mockTool.params,
-          apiKey: {
-            type: 'string' as const,
-            required: true,
-            visibility: 'user-only' as const, // This should NOT be validated here
-          },
-        },
-      }
-
-      // Should NOT throw for missing user-only params - they're validated at serialization
-      expect(() => {
-        validateRequiredParametersAfterMerge('test-tool', toolWithUserOnlyParam, {
-          required1: 'value',
-          required2: 42,
-          // apiKey missing but it's user-only, so not validated here
-        })
-      }).not.toThrow()
-    }
-  )
-
   it.concurrent('should validate mixed user-or-llm and user-only parameters correctly', () => {
     const toolWithMixedParams = {
       ...mockTool,
@@ -335,12 +309,12 @@ describe('validateRequiredParametersAfterMerge', () => {
         userOrLlmParam: {
           type: 'string' as const,
           required: true,
-          visibility: 'user-or-llm' as const, // Should be validated
+          visibility: 'user-or-llm' as const,
         },
         userOnlyParam: {
           type: 'string' as const,
           required: true,
-          visibility: 'user-only' as const, // Should NOT be validated
+          visibility: 'user-only' as const,
         },
         optionalParam: {
           type: 'string' as const,
@@ -350,13 +324,14 @@ describe('validateRequiredParametersAfterMerge', () => {
       },
     }
 
-    // Should throw for missing user-or-llm param, but not user-only param
+    expect(() => {
+      validateRequiredParametersAfterMerge('test-tool', toolWithMixedParams, {})
+    }).toThrow('"User Or Llm Param" is required for')
     expect(() => {
       validateRequiredParametersAfterMerge('test-tool', toolWithMixedParams, {
-        // userOrLlmParam missing - should cause error
-        // userOnlyParam missing - should NOT cause error (validated earlier)
+        userOrLlmParam: 'value',
       })
-    }).toThrow('"User Or Llm Param" is required for')
+    }).toThrow('"User Only Param" is required for')
   })
 
   it.concurrent('should use parameter description in error messages when available', () => {
