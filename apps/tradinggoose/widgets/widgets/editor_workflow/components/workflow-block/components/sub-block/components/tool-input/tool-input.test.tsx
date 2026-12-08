@@ -195,6 +195,18 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     )
     expect(tools(peer)).toMatchObject([imported])
     act(() => root.render(null))
+    for (const required of [true, {}, 'query']) {
+      setWorkflowSubBlockValues(docs[0], [
+        {
+          blockId: 'agent',
+          subBlockId: 'tools',
+          value: [{ ...tool, schema: { ...tool.schema, required } }],
+        },
+      ])
+      mount(docs[0])
+      expect(input('Search term').labels?.[0].textContent).not.toContain('*')
+      act(() => root.render(null))
+    }
     setWorkflowSubBlockValues(docs[0], [
       { blockId: 'agent', subBlockId: 'tools', value: [tool, serper] },
     ])

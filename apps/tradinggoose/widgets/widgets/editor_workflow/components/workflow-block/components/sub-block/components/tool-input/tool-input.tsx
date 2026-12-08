@@ -520,7 +520,7 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                   id,
                   type: param.type || 'string',
                   description: param.description,
-                  required: schema.required?.includes(id) ?? false,
+                  required: Array.isArray(schema.required) && schema.required.includes(id),
                 }))
               : (toolParams?.userInputParameters ?? [])
 
