@@ -905,6 +905,16 @@ const WorkflowCanvas = React.memo(
             return
           }
 
+          const dropIssue = TriggerUtils.getTriggerAdditionIssue(blocks, data.type)
+          if (dropIssue) {
+            setTriggerWarning({
+              open: true,
+              triggerName: getLocalizedDefaultBlockName(data.type),
+              type: TriggerWarningType.DUPLICATE_TRIGGER,
+            })
+            return
+          }
+
           // Generate id and name here so they're available in all code paths
           const id = crypto.randomUUID()
           const name = getCanonicalUniqueBlockName(data.type)
@@ -989,17 +999,6 @@ const WorkflowCanvas = React.memo(
             // Immediate resize without delay
             resizeLoopNodesWrapper()
           } else {
-            // Centralized trigger constraints
-            const dropIssue = TriggerUtils.getTriggerAdditionIssue(blocks, data.type)
-            if (dropIssue) {
-              setTriggerWarning({
-                open: true,
-                triggerName: getLocalizedDefaultBlockName(data.type),
-                type: TriggerWarningType.DUPLICATE_TRIGGER,
-              })
-              return
-            }
-
             // Regular auto-connect logic
             const isAutoConnectEnabled = AUTO_CONNECT_ENABLED
             let autoConnectEdge

@@ -151,6 +151,7 @@ export class SnapshotService {
     for (const [blockId, block] of Object.entries(state.blocks || {})) {
       // Skip position as it doesn't affect functionality
       const { position, ...blockWithoutPosition } = block
+      const { instanceId, ...data } = block.data ?? {}
 
       // Handle subBlocks with detailed comparison (same as hasWorkflowChanged)
       const subBlocks = blockWithoutPosition.subBlocks || {}
@@ -172,6 +173,7 @@ export class SnapshotService {
 
       normalizedBlocks[blockId] = {
         ...blockWithoutPosition,
+        data,
         subBlocks: normalizedSubBlocks,
       }
     }

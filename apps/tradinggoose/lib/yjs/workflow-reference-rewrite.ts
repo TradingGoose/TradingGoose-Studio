@@ -1,7 +1,7 @@
 import type * as Y from 'yjs'
 import {
   readWorkflowSubBlockFieldsMap,
-  readWorkflowSubBlockFieldValueFromMap,
+  readWorkflowSubBlockFieldValue,
   setWorkflowSubBlockValues,
 } from './workflow-session'
 
@@ -14,7 +14,7 @@ export function rewriteWorkflowContentReferences(
   const updates: Array<{ blockId: string; subBlockId: string; value: any }> = []
   for (const [blockId, blockFields] of fields) {
     for (const subBlockId of blockFields.keys()) {
-      const currentValue = readWorkflowSubBlockFieldValueFromMap(fields, blockId, subBlockId)
+      const currentValue = readWorkflowSubBlockFieldValue(doc, blockId, subBlockId)
       const updatedValue = rewriteWorkflowReferenceValue(currentValue, regex, replacement)
       if (updatedValue !== currentValue) updates.push({ blockId, subBlockId, value: updatedValue })
     }
@@ -22,7 +22,7 @@ export function rewriteWorkflowContentReferences(
   setWorkflowSubBlockValues(doc, updates)
 }
 
-function rewriteWorkflowReferenceValue(value: any, regex: RegExp, replacement: string): any {
+export function rewriteWorkflowReferenceValue(value: any, regex: RegExp, replacement: string): any {
   if (typeof value === 'string') {
     regex.lastIndex = 0
     if (regex.test(value)) {
@@ -44,12 +44,13 @@ function rewriteWorkflowReferenceValue(value: any, regex: RegExp, replacement: s
 
   if (value !== null && typeof value === 'object') {
     let changed = false
-    const result: Record<string, any> = {}
-    for (const key in value) {
-      const updated = rewriteWorkflowReferenceValue(value[key], regex, replacement)
-      if (updated !== value[key]) changed = true
-      result[key] = updated
-    }
+    const result = Object.fromEntries(
+      Object.entries(value).map(([key, current]) => {
+        const updated = rewriteWorkflowReferenceValue(current, regex, replacement)
+        if (updated !== current) changed = true
+        return [key, updated]
+      })
+    )
     return changed ? result : value
   }
 

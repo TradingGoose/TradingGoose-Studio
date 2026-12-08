@@ -50,14 +50,11 @@ export function useWorkflowEditorActions() {
         return
       }
 
-      // Apply locally - Yjs handles sync
       mutations.addBlock(id, type, name, position, data, parentId, extent, {
         locked: false,
         triggerMode: triggerMode || false,
+        autoConnectEdge,
       })
-      if (autoConnectEdge) {
-        mutations.addEdge(autoConnectEdge)
-      }
     },
     [mutations]
   )

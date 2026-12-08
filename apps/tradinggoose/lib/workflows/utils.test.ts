@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import * as Y from 'yjs'
 
 vi.mock('@tradinggoose/db/schema', () => ({
   apiKey: {},
@@ -25,6 +26,11 @@ vi.mock('@/lib/urls/utils', () => ({
 }))
 
 import { hasWorkflowChanged, workflowHasResponseBlock } from '@/lib/workflows/utils'
+import {
+  createWorkflowSnapshot,
+  readWorkflowSnapshot,
+  setWorkflowState,
+} from '@/lib/yjs/workflow-session'
 
 const baseState = {
   blocks: {},
@@ -34,6 +40,80 @@ const baseState = {
 }
 
 describe('hasWorkflowChanged', () => {
+  it('ignores block identity after reverting deployed content', () => {
+    const doc = new Y.Doc()
+    setWorkflowState(
+      doc,
+      createWorkflowSnapshot({
+        blocks: {
+          block: {
+            id: 'block',
+            type: 'function',
+            name: 'Function',
+            enabled: true,
+            position: { x: 0, y: 0 },
+            outputs: {},
+            subBlocks: {},
+          },
+        },
+      })
+    )
+    const deployed = readWorkflowSnapshot(doc)
+    setWorkflowState(doc, createWorkflowSnapshot())
+    expect(hasWorkflowChanged(readWorkflowSnapshot(doc), deployed)).toBe(true)
+    setWorkflowState(doc, deployed)
+    const reverted = readWorkflowSnapshot(doc)
+    expect(reverted.blocks.block.data?.instanceId).not.toBe(deployed.blocks.block.data?.instanceId)
+    expect(hasWorkflowChanged(reverted, deployed)).toBe(false)
+    expect(hasWorkflowChanged(deployed, reverted)).toBe(false)
+    const withoutIdentity = structuredClone(deployed)
+    withoutIdentity.blocks.block.data = undefined
+    expect(hasWorkflowChanged(reverted, withoutIdentity)).toBe(false)
+    expect(hasWorkflowChanged(withoutIdentity, reverted)).toBe(false)
+    const reparented = structuredClone(reverted)
+    reparented.blocks.block.data!.parentId = 'container'
+    expect(hasWorkflowChanged(reparented, deployed)).toBe(true)
+    doc.destroy()
+  })
+
+  it.each([
+    ['agent', 'tools'],
+    ['human_in_the_loop', 'notification'],
+  ])('compares executable %s tools independently of their editor fields', (type, fieldId) => {
+    const stateWithTool = (tool: Record<string, unknown>, fields = {}) => ({
+      ...baseState,
+      blocks: {
+        block: {
+          type,
+          subBlocks: { [fieldId]: { type: 'tool-input', value: [tool] }, ...fields },
+        } as any,
+      },
+    })
+    const tool = { toolId: 'serper_search', isExpanded: false, params: { query: 'before' } }
+    const deployed = stateWithTool(tool)
+    const initialized = { ...tool, instanceId: 'editor-row' }
+    const parameterField = `${fieldId}-tool-editor-row-query`
+    const editorFields = { [parameterField]: { value: 'before' } }
+    const inspected = stateWithTool(initialized, editorFields)
+    expect(hasWorkflowChanged(inspected, deployed)).toBe(false)
+    expect(hasWorkflowChanged(deployed, inspected)).toBe(false)
+    expect(
+      hasWorkflowChanged(
+        stateWithTool(initialized, { [parameterField]: { value: 'stale' } }),
+        inspected
+      )
+    ).toBe(false)
+    expect(
+      hasWorkflowChanged(stateWithTool(tool, { 'other-tool-row-query': { value: '' } }), deployed)
+    ).toBe(true)
+    expect(
+      hasWorkflowChanged(
+        stateWithTool({ ...initialized, params: { query: 'after' } }, editorFields),
+        inspected
+      )
+    ).toBe(true)
+  })
+
   it('detects variable-only workflow changes', () => {
     const deployedState = {
       ...baseState,

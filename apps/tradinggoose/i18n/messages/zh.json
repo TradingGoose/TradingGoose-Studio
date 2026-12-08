@@ -3208,6 +3208,7 @@
         "noDocumentsFound": "未找到文档",
         "noKnowledgeBasesFound": "未找到知识库",
         "noMatchingOptionsFound": "未找到匹配的选项。",
+        "modelCatalogLoadFailed": "无法加载模型目录。请重新打开选择器以重试。",
         "noVariablesFound": "未找到变量",
         "searching": "正在搜索…",
         "noOrdersFound": "未找到订单。",
@@ -3348,10 +3349,7 @@
         "pleaseSelectWealthboxCredentialsFirst": "请先选择 Wealthbox 凭据",
         "pleaseSelectGoogleDriveCredentialsFirst": "请先选择 Google Drive 凭据",
         "url": "URL",
-        "value": "值",
-        "loadingModels": "正在加载模型…",
-        "modelRegistryUnavailable": "模型注册表不可用。请重试。",
-        "retryModels": "重试"
+        "value": "值"
       },
       "blockEditor": {
         "blockNames": {
@@ -21266,6 +21264,7 @@
         "additionalFields": "附加字段",
         "triggerNoEditableFields": "此触发器在面板中没有可编辑字段。",
         "blockNoEditableFields": "此块没有可编辑字段。",
+        "suppliedByYou": "由你提供",
         "requiredField": "此字段为必填项",
         "invalidJson": "JSON 无效",
         "unknownInputType": "未知输入类型：{type}",

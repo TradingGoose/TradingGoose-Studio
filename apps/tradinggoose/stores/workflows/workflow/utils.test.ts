@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest'
 import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import { LoopBlock } from '@/blocks/blocks/loop'
 import { ParallelContainerBlock } from '@/blocks/blocks/parallel_container'
+import { getUniqueBlockName } from '@/stores/workflows/utils'
 import type { BlockState } from '@/stores/workflows/workflow/types'
 import {
   buildExecutableWorkflowData,
   convertLoopBlockToLoop,
   convertParallelBlockToParallel,
+  findAllDescendantNodes,
+  getWorkflowGraphIssue,
 } from '@/stores/workflows/workflow/utils'
 
 const block = (id: string, type = 'agent', extra: Partial<BlockState> = {}): BlockState => ({
@@ -24,6 +27,37 @@ const block = (id: string, type = 'agent', extra: Partial<BlockState> = {}): Blo
   outputs: {},
   enabled: true,
   ...extra,
+})
+
+it.each([
+  ['Function', [], 'Function 1'],
+  ['Function', ['Function1'], 'Function 2'],
+  ['Function', ['Function1', 'f U n C t i o n2'], 'Function 3'],
+  ['Function 7', ['Function 1', 'Function 7'], 'Function 8'],
+  ['Mem0', ['Mem0 1'], 'Mem0 2'],
+  ['Function1', ['Function1'], 'Function1 2'],
+  ['Function', ['Function 9007199254740992'], 'Function 1'],
+] as const)('generates %s names accepted by graph validation (%j)', (base, names, expected) => {
+  const blocks = Object.fromEntries(
+    names.map((name, index) => [index, block(`${index}`, 'function', { name })])
+  )
+  const name = getUniqueBlockName(base, blocks)
+  expect(name).toBe(expected)
+  expect(
+    getWorkflowGraphIssue({ ...blocks, added: block('added', 'function', { name }) })
+  ).toBeNull()
+})
+
+it('visits descendants once during a transient parent cycle', () => {
+  const blocks = {
+    a: block('a', 'loop'),
+    b: block('b', 'loop', { data: { parentId: 'a' } }),
+    child: block('child', 'function', { data: { parentId: 'b' } }),
+  }
+  expect(findAllDescendantNodes('a', blocks)).toEqual(['b', 'child'])
+  blocks.a.data = { parentId: 'b' }
+  expect(findAllDescendantNodes('a', blocks)).toEqual(['b', 'child'])
+  expect(findAllDescendantNodes('b', blocks)).toEqual(['a', 'child'])
 })
 
 describe('buildExecutableWorkflowData', () => {

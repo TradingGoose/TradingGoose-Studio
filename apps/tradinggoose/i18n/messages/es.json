@@ -3221,6 +3221,7 @@
         "noDocumentsFound": "No se encontraron documentos",
         "noKnowledgeBasesFound": "No se encontraron bases de conocimiento",
         "noMatchingOptionsFound": "No se encontraron opciones coincidentes.",
+        "modelCatalogLoadFailed": "No se pudo cargar el catálogo de modelos. Vuelve a abrir el selector para reintentar.",
         "noVariablesFound": "No se encontraron variables",
         "searching": "Buscando...",
         "noOrdersFound": "No se encontraron órdenes.",
@@ -3361,10 +3362,7 @@
         "pleaseSelectWealthboxCredentialsFirst": "Selecciona primero las credenciales de Wealthbox",
         "pleaseSelectGoogleDriveCredentialsFirst": "Selecciona primero las credenciales de Google Drive",
         "url": "URL",
-        "value": "Valor",
-        "loadingModels": "Cargando modelos…",
-        "modelRegistryUnavailable": "El registro de modelos no está disponible. Inténtalo de nuevo.",
-        "retryModels": "Intentar de nuevo"
+        "value": "Valor"
       },
       "blockEditor": {
         "blockNames": {
@@ -21279,6 +21277,7 @@
         "additionalFields": "Campos adicionales",
         "triggerNoEditableFields": "Este disparador no tiene campos editables en el panel.",
         "blockNoEditableFields": "Este bloque no tiene campos editables.",
+        "suppliedByYou": "Proporcionado por ti",
         "requiredField": "Este campo es obligatorio",
         "invalidJson": "JSON no válido",
         "unknownInputType": "Tipo de entrada desconocido: {type}",

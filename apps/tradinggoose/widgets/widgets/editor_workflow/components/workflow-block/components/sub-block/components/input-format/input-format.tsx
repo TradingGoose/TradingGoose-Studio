@@ -199,7 +199,7 @@ export function FieldFormat({
     if (input) {
       const currentValue = stringifyFieldValue(fields.find((f) => f.id === fieldId)?.value)
       const dropPosition = (input as any).selectionStart ?? currentValue.length
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
       updateField(fieldId, 'value', newValue)
       setActiveFieldId(fieldId)
       setCursorPosition(dropPosition + 1)

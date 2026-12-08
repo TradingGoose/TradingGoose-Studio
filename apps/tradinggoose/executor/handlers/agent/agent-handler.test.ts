@@ -78,10 +78,13 @@ import {
   createAgentToolSet,
   createForcedToolPolicy,
 } from '@/executor/handlers/agent/agent-handler'
+import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext, StreamingExecution } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
+import { elasticsearchSearchTool } from '@/tools/elasticsearch'
 import { exaGetContentsTool, exaSearchTool } from '@/tools/exa'
+import { createLLMToolSchema, filterSchemaForLLM, getConfiguredToolParamIds } from '@/tools/params'
 import type { ToolConfig } from '@/tools/types'
 import { getTool } from '@/tools/utils'
 
@@ -166,7 +169,11 @@ const customDefinition: ToolConfig = {
   inputSchema: schema,
   request: { url: '/api/function/execute', method: 'POST', headers: () => ({}) },
 }
-function fixture(text = 'Native response', toolText?: string) {
+function fixture(
+  text = 'Native response',
+  toolText?: string,
+  input = { query: 'generated' } as Record<string, unknown>
+) {
   return new MastraLanguageModelV2Mock({
     doGenerate: async (options) => ({
       content:
@@ -177,7 +184,7 @@ function fixture(text = 'Native response', toolText?: string) {
                 type: 'tool-call' as const,
                 toolCallId: crypto.randomUUID(),
                 toolName: options.toolChoice.toolName,
-                input: '{"query":"generated"}',
+                input: JSON.stringify(input),
               },
             ]
           : [{ type: 'text' as const, text }],
@@ -212,6 +219,285 @@ function createOwnedTestToolSet(
 ) {
   return createAgentToolSet(configured, block, scope, new AbortController()).tools
 }
+
+async function invokeGenerated(
+  tool: Parameters<typeof createAgentToolSet>[0][number],
+  input: Record<string, unknown>
+) {
+  let step = 0
+  const model = new MastraLanguageModelV2Mock({
+    doGenerate: async (options) => ({
+      content:
+        step++ === 0
+          ? [
+              {
+                type: 'tool-call',
+                toolCallId: 'input-call',
+                toolName: options.tools![0].name,
+                input: JSON.stringify(input),
+              },
+            ]
+          : [{ type: 'text', text: 'Done' }],
+      finishReason: step === 1 ? 'tool-calls' : 'stop',
+      usage,
+      warnings: [],
+    }),
+  })
+  await new Agent({
+    id: 'input',
+    name: 'Input',
+    instructions: '',
+    model,
+    tools: createOwnedTestToolSet([tool], context()),
+  }).generate('Call the tool', { maxSteps: 2 })
+  return model
+}
+
+describe('Agent input ownership', () => {
+  describe.each(['built-in', 'custom', 'mcp'] as const)('%s saved inputs', (family) => {
+    it.each(
+      [
+        ...['', null, undefined].map((value) => ({ value, expected: '' })),
+        { value: '', expected: '', json: true },
+        { value: null, expected: '', stream: true },
+        { saved: 'prefix <variable.owned>', value: null, expected: 'prefix ' },
+        { saved: '{{TOOL_VALUE}}', value: undefined, expected: 'resolved value' },
+        ...[undefined, null, ''].map((value) => ({ saved: value, value, owned: false })),
+        { saved: undefined, value: undefined, owned: false, absent: true },
+        ...['fixed', ' ', '42', 'null', false, 0, [], {}, ['item'], { nested: null }].map(
+          (value) => ({ saved: value, value })
+        ),
+        { value: [{ id: 1 }], variableType: 'array', expected: '[{"id":1}]' },
+        { value: 123, variableType: 'number', expected: '123' },
+        ...(family === 'built-in'
+          ? []
+          : ['<variable.owned>', 'schema value'].map((saved) => ({
+              saved,
+              value: 'schema value',
+              property: {
+                $id: 'https://example.test/value',
+                $defs: { text: { type: 'string' } },
+                $ref: '#/$defs/text',
+              },
+            }))),
+      ].map((test) => ({
+        property: undefined as Record<string, any> | undefined,
+        variableType: 'plain',
+        stream: false,
+        json: false,
+        owned: true,
+        absent: false,
+        saved: '<variable.owned>',
+        ...test,
+        expected: 'expected' in test ? test.expected : test.value,
+      }))
+    )(
+      'preserves ownership and destination values: %j',
+      async ({ saved, value, expected, owned, absent, stream, json, property, variableType }) => {
+        const inputSchema = {
+          type: 'object' as const,
+          properties: {
+            value: property ?? { type: ['string', 'null'] },
+          },
+          required: [],
+        }
+        const originalSchema = structuredClone(inputSchema)
+        const definition: ToolConfig = {
+          ...customDefinition,
+          params: {
+            value: {
+              type: 'string',
+              visibility: 'user-or-llm',
+            },
+          },
+          inputSchema,
+        }
+        vi.mocked(getToolAsync).mockResolvedValue(definition)
+        vi.mocked(getBlock).mockImplementation((id) =>
+          id === 'agent' ? AgentBlock : ({ tools: { access: [definition.id] } } as any)
+        )
+        vi.mocked(mcpService.discoverServerTools).mockResolvedValue([
+          {
+            name: 'lookup',
+            serverId: mcpTool.params.serverId,
+            serverName: 'Research',
+            inputSchema,
+          },
+        ])
+        const selected = {
+          type: family === 'custom' ? 'custom-tool' : family === 'mcp' ? 'mcp' : 'lookup',
+          toolId: definition.id,
+          usageControl: 'force' as const,
+          params: {
+            ...(family === 'mcp' ? { serverId: mcpTool.params.serverId, toolName: 'lookup' } : {}),
+            ...(absent ? {} : { value: saved }),
+          },
+        }
+        const agentBlock = {
+          ...createMinimalWorkflow().blocks[1],
+          ...block,
+          config: {
+            tool: 'agent',
+            params: {
+              model: 'openai/gpt-5',
+              tools: json ? JSON.stringify([selected]) : [selected],
+            },
+          },
+        }
+        const variables = { owned: { name: 'owned', type: variableType, value } }
+        const scope = context({ stream, workflowVariables: variables })
+        const inputs = new InputResolver(
+          { ...createMinimalWorkflow(), blocks: [agentBlock] },
+          { TOOL_VALUE: 'resolved value' },
+          variables,
+          new Map()
+        ).resolveInputs(agentBlock, scope)
+        expect(selected.params.value).toBe(saved)
+        for (const generated of [
+          {},
+          { value: 'model replacement' },
+          { value: '' },
+          ...(family === 'built-in' ? [] : [{ value: null }]),
+        ]) {
+          if (family === 'built-in') vi.mocked(getTool).mockReturnValueOnce(definition)
+          vi.mocked(executeTool).mockClear()
+          state.model = fixture('Done', undefined, generated)
+          const result = await new AgentBlockHandler().execute(agentBlock, inputs, scope)
+          if (stream)
+            expect(await new Response((result as StreamingExecution).stream).text()).toBe('Done')
+          else expect(result).toMatchObject({ content: 'Done' })
+          expect(executeTool).toHaveBeenCalledOnce()
+          const [id, call] = vi.mocked(executeTool).mock.calls[0]
+          const params = family === 'mcp' ? call.arguments : call
+          expect(Object.hasOwn(params, 'value')).toBe(owned || Object.hasOwn(generated, 'value'))
+          expect(params.value).toEqual(owned ? expected : generated.value)
+          expect(
+            Object.hasOwn(state.model.doGenerateCalls[0].tools[0].inputSchema.properties, 'value')
+          ).toBe(!owned)
+          expect(inputSchema).toEqual(originalSchema)
+          expect(call._context).toMatchObject({ userId: 'user-1', workspaceId: 'workspace-1' })
+          if (family === 'mcp') {
+            expect(id).toBe('mcp')
+            expect(call).toMatchObject({ serverId: mcpTool.params.serverId, toolName: 'lookup' })
+            expect(params).not.toHaveProperty('serverId')
+            expect(params).not.toHaveProperty('toolName')
+          }
+        }
+      }
+    )
+  })
+
+  it.each([false, true])(
+    'projects built-in arguments while preserving owned fields and opaque payloads (configured=%s)',
+    async (configured) => {
+      const definition: ToolConfig = {
+        ...elasticsearchSearchTool,
+        params: {
+          ...elasticsearchSearchTool.params,
+          portfolioIdentity: { type: 'object', visibility: 'user-only' },
+          hidden: { type: 'string', visibility: 'hidden' },
+          payload: { type: 'object' },
+        },
+      }
+      const params = {
+        deploymentType: 'self_hosted',
+        authMethod: 'api_key',
+        ...(configured
+          ? {
+              portfolioIdentity: { id: 'owned' },
+              apiKey: 'owned',
+              hidden: 'owned',
+              host: 'https://owned.example',
+              cloudId: 'owned:cloud',
+            }
+          : { portfolioIdentity: null, apiKey: '', hidden: undefined, host: '', cloudId: null }),
+      }
+      const payload = { apiKey: 'nested application data', empty: '', clear: null }
+      const model = await invokeGenerated(
+        {
+          id: definition.id,
+          description: definition.description,
+          params,
+          parameters: createLLMToolSchema(definition, params),
+          configuredParamIds: getConfiguredToolParamIds(params),
+        },
+        {
+          portfolioIdentity: { id: 'model' },
+          apiKey: 'model',
+          hidden: 'model',
+          host: 'https://model.example',
+          cloudId: 'model:cloud',
+          index: 'documents',
+          toString: 'extra',
+          payload,
+        }
+      )
+      expect(executeTool).toHaveBeenCalledOnce()
+      const dispatched = vi.mocked(executeTool).mock.calls[0][1]
+      expect(dispatched).toMatchObject({ payload, index: 'documents' })
+      for (const key of ['portfolioIdentity', 'apiKey', 'hidden', 'host', 'cloudId'] as const) {
+        expect(model.doGenerateCalls[0].tools?.[0]).not.toHaveProperty(
+          `inputSchema.properties.${key}`
+        )
+        expect(Object.hasOwn(dispatched, key)).toBe(configured)
+        if (configured) expect(dispatched[key]).toEqual(params[key])
+      }
+      expect(Object.hasOwn(dispatched, 'toString')).toBe(false)
+    }
+  )
+
+  it('drops all built-in model extras with no visible property map', async () => {
+    await invokeGenerated(
+      { id: 'empty', description: '', parameters: { type: 'object' }, configuredParamIds: [] },
+      { apiKey: 'model' }
+    )
+    expect(vi.mocked(executeTool).mock.calls[0][1]).not.toHaveProperty('apiKey')
+  })
+
+  it.each(['custom', 'mcp'] as const)(
+    'preserves native closed %s schemas for valid precedence and rejects extra keys',
+    async (family) => {
+      const original = {
+        type: 'object' as const,
+        properties: {
+          fixed: { type: 'string', description: '' },
+          value: { type: 'string', description: '' },
+        },
+        additionalProperties: false,
+      }
+      const tool = {
+        id: 'closed',
+        description: '',
+        params: { fixed: 'saved' },
+        configuredParamIds: ['fixed'],
+        parameters: filterSchemaForLLM(original, { fixed: 'saved' }),
+        ...(family === 'custom'
+          ? { definition: customDefinition }
+          : { mcp: { serverId: 'server', toolName: 'closed' } }),
+      }
+      await invokeGenerated(tool, { value: '' })
+      const call = vi.mocked(executeTool).mock.calls[0][1]
+      expect(family === 'mcp' ? call.arguments : call).toMatchObject({
+        fixed: 'saved',
+        value: '',
+      })
+      vi.mocked(executeTool).mockClear()
+      const model = await invokeGenerated(tool, { fixed: 'forbidden', value: 'generated' })
+      expect(executeTool).not.toHaveBeenCalled()
+      expect(JSON.stringify(model.doGenerateCalls[1].prompt)).toContain(
+        'Tool input validation failed for closed'
+      )
+    }
+  )
+
+  it('rejects generated null for a nonnullable built-in input before dispatch', async () => {
+    await invokeGenerated(
+      { id: 'nonnullable', description: '', parameters: schema, configuredParamIds: [] },
+      { query: null }
+    )
+    expect(executeTool).not.toHaveBeenCalled()
+  })
+})
 
 beforeEach(() => {
   managedServices.credentials.openai = { defaultApiKey: 'fixture-key' }
@@ -949,7 +1235,13 @@ describe('native Agent MCP integration', () => {
 describe('native named Force tools', () => {
   it('uses the native name for invalid characters and a leading digit while dispatching the original ID', async () => {
     const configured = [
-      { id: '9.lookup', description: 'Lookup', parameters: schema, usageControl: 'force' as const },
+      {
+        id: '9.lookup',
+        description: 'Lookup',
+        parameters: schema,
+        usageControl: 'force' as const,
+        configuredParamIds: [],
+      },
     ]
     const tools = createOwnedTestToolSet(configured, context())
     const policy = createForcedToolPolicy(configured)
@@ -979,6 +1271,7 @@ describe('native named Force tools', () => {
       description: 'Lookup',
       parameters: schema,
       params: { query: `fixed-${index}` },
+      configuredParamIds: ['query'],
       usageControl: 'force' as const,
     }))
     const tools = createOwnedTestToolSet(configured, context())
@@ -1010,11 +1303,13 @@ describe('native named Force tools', () => {
         description: 'First lookup',
         parameters: schema,
         params: { query: 'fixed' },
+        configuredParamIds: ['query'],
         usageControl: 'force' as const,
       },
       {
         id: 'second',
         description: 'Second lookup',
+        configuredParamIds: [],
         parameters: schema,
         usageControl: 'force' as const,
       },
@@ -1060,6 +1355,7 @@ describe('native named Force tools', () => {
       description: 'Operation',
       parameters: schema,
       params: { query },
+      configuredParamIds: ['query'],
       usageControl: 'force' as const,
     }))
     const tools = createOwnedTestToolSet(configured, context())
@@ -1129,6 +1425,7 @@ describe('native named Force tools', () => {
       {
         id: 'denied',
         description: 'Denied tool',
+        configuredParamIds: [],
         parameters: schema,
         usageControl: 'force' as const,
       },
@@ -1349,6 +1646,7 @@ describe('native forced sequence failures and completion accounting', () => {
       id,
       description: id,
       parameters: schema,
+      configuredParamIds: [],
       usageControl: 'force' as const,
     }))
     const tools = createOwnedTestToolSet(configured, context())
@@ -1630,6 +1928,7 @@ describe('native structured streams through the workflow executor', () => {
   it.each([
     ['```json\n{"answer":42}\n```', true],
     ['{"answer":"invalid"}', false],
+    [' \n\t ', false],
   ])('finalizes native output %s and retains completed accounting', async (finalText, valid) => {
     state.nativeCost = { total: 0.006 }
     vi.mocked(executeTool).mockResolvedValue({
@@ -1650,7 +1949,7 @@ describe('native structured streams through the workflow executor', () => {
         userPrompt: 'Lookup then answer',
         temperature: '{{RETIRED_AGENT_SETTING}}',
         tools: [customTool],
-        responseFormat: answerFormat,
+        responseFormat: JSON.stringify(answerFormat),
       },
     }
     const onExecutionEvent = vi.fn()
@@ -1696,6 +1995,8 @@ describe('native structured streams through the workflow executor', () => {
       expect(displayedText).toBe('{"answer":42}')
     } else {
       expect(result.error).toBeTruthy()
+      if (!finalText.trim())
+        expect(result.error).toContain('The model did not return a JSON object')
       expect(onExecutionEvent).not.toHaveBeenCalledWith(
         expect.objectContaining({ type: 'stream:done' })
       )
@@ -1904,7 +2205,14 @@ it('propagates a failed inference tool callback to the native loop', async () =>
     ),
   })
   const tools = createOwnedTestToolSet(
-    [{ id: 'vision', description: 'Vision', parameters: { type: 'object', properties: {} } }],
+    [
+      {
+        id: 'vision',
+        description: 'Vision',
+        parameters: { type: 'object', properties: {} },
+        configuredParamIds: [],
+      },
+    ],
     context()
   )
   await expect(
@@ -2137,6 +2445,7 @@ it.each(['owner-cancel', 'native-cancel'])(
         {
           id: 'image_result',
           description: 'Image result',
+          configuredParamIds: [],
           parameters: { type: 'object', properties: {} },
         },
       ],

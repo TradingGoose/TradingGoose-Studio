@@ -1,12 +1,13 @@
-'use client'
+import { Icon } from 'lucide-react'
 
-import { DynamicIcon } from 'lucide-react/dynamic'
-import { isBillingFeatureIcon } from '@/lib/billing/feature-icons'
+const sprite = new URL('lucide-static/sprite.svg', import.meta.url).pathname
 
 export function BillingFeatureIcon({ name, className }: { name: string; className: string }) {
   return (
     <span aria-hidden='true' className={className}>
-      {isBillingFeatureIcon(name) && <DynamicIcon key={name} name={name} className='size-full' />}
+      <Icon iconNode={[]} className='size-full'>
+        <use href={`${sprite}#${encodeURIComponent(name)}`} />
+      </Icon>
     </span>
   )
 }

@@ -1,5 +1,9 @@
 import type { BlockState } from '@/stores/workflows/workflow/types'
 
+export function getToolParameterFieldPrefix(toolInputId: string): string {
+  return `${toolInputId}-tool-`
+}
+
 /**
  * Normalizes a block name for comparison by converting to lowercase and removing spaces
  * @param name - The block name to normalize
@@ -7,6 +11,10 @@ import type { BlockState } from '@/stores/workflows/workflow/types'
  */
 export function normalizeBlockName(name: string): string {
   return name.toLowerCase().replace(/\s+/g, '')
+}
+
+export function isSingleInstanceTrigger(type: string): boolean {
+  return ['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'].includes(type)
 }
 
 /**
@@ -34,12 +42,13 @@ export function getUniqueBlockName(baseName: string, existingBlocks: Record<stri
     })
 
   const maxNumber = existingNumbers.length > 0 ? Math.max(...existingNumbers) : 0
-
-  if (maxNumber === 0 && existingNumbers.length === 0) {
-    return `${namePrefix} 1`
-  }
-
-  return `${namePrefix} ${maxNumber + 1}`
+  const names = new Set(
+    Object.values(existingBlocks).map((block) => normalizeBlockName(block.name ?? ''))
+  )
+  let nextNumber = maxNumber + 1
+  while (names.has(normalizeBlockName(`${namePrefix} ${nextNumber}`)))
+    nextNumber = Number.isSafeInteger(nextNumber + 1) ? nextNumber + 1 : 1
+  return `${namePrefix} ${nextNumber}`
 }
 
 /**

@@ -328,6 +328,29 @@ const length = input.int(14, 'Length', 1, 50, 1)
     ).toMatchObject({ url: '', enabled: false })
   })
 
+  it.each([
+    '{{MCP_ENDPOINT}}',
+    '{{MCP_ENDPOINT}}/tools',
+    'https://{{Mcp-Host}}:8443/{{API_KEY}}?key={{QueryKey}}',
+    'https://[{{IPv6}}]:8{{PortDigit}}0/mcp',
+    'https://[{{IPv6Prefix}}:1]:{{PortPrefix}}80/mcp',
+    'https://[2001:db8::a{{HexDigit}}]:6553{{LastDigit}}/mcp',
+    '{{MCP_ENDPOINT}}:443{{PortSuffix}}/mcp',
+  ])('preserves the MCP URL template %s when saving', (url) => {
+    expect(normalizeEntityFields('mcp_server', { transport: 'http', url })).toMatchObject({ url })
+  })
+
+  it.each([
+    'https://[{{IPv6}}]:22/mcp',
+    'https://[fd00::{{Suffix}}]/mcp',
+    'https://example.com:8x{{Digit}}/mcp',
+    'https://example.com:70000{{Digit}}/mcp',
+  ])('rejects invalid literal hosts or ports in the MCP URL template %s', (url) => {
+    expect(() => normalizeEntityFields('mcp_server', { transport: 'http', url })).toThrow(
+      'Invalid MCP server URL'
+    )
+  })
+
   it('rejects MCP server edit documents without a URL before persisting state', async () => {
     await expect(
       executeUpdateEntityDocumentMutation(

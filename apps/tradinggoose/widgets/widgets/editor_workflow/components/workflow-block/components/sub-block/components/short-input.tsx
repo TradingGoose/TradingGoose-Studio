@@ -351,9 +351,8 @@ export function ShortInput({
       // Get current cursor position or append to end
       const dropPosition = inputRef.current?.selectionStart ?? localContent.length
 
-      // Insert '<' at drop position to trigger the dropdown
       const currentValue = localContent
-      const newValue = `${currentValue.slice(0, dropPosition)}<${currentValue.slice(dropPosition)}`
+      const newValue = `${currentValue.slice(0, dropPosition)}<>${currentValue.slice(dropPosition)}`
 
       // Focus the input first
       inputRef.current?.focus()

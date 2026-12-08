@@ -19,6 +19,7 @@ import { useBlock } from '@/lib/yjs/use-workflow-doc'
 import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
 import { getBlock } from '@/blocks'
 import { useWorkflowEditorActions } from '@/hooks/workflow/use-workflow-editor-actions'
+import { isSingleInstanceTrigger } from '@/stores/workflows/utils'
 import { emitRemoveFromSubflow } from '@/widgets/widgets/editor_workflow/components/workflow-editor/canvas/workflow-editor-event-bus'
 import { useWorkflowI18n } from '@/widgets/widgets/editor_workflow/copy'
 
@@ -233,7 +234,7 @@ export const ActionBar = memo(
                   }
                 }}
                 className={actionButtonClass}
-                disabled={disableMutatingActions}
+                disabled={disableMutatingActions || isSingleInstanceTrigger(blockType)}
               >
                 <Copy className='h-2 w-2' />
               </Button>

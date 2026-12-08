@@ -162,6 +162,7 @@ it('retains a nested native tool callback scope instead of trusting its input id
           required: ['prompt'],
         },
         params: { model: 'openai/gpt-4.1', imageUrl: 'data:image/png;base64,aW1hZ2U=' },
+        configuredParamIds: ['model', 'imageUrl'],
       },
     ],
     createMinimalWorkflow().blocks[1],

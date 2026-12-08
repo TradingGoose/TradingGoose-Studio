@@ -9,7 +9,7 @@ import {
   WATCHLIST_DOCUMENT_FORMAT,
 } from '@/lib/copilot/document-formats'
 import { parseCustomToolSchemaText } from '@/lib/custom-tools/schema'
-import { validateMcpServerUrl } from '@/lib/mcp/url-validator'
+import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import {
   normalizeWatchlistDocumentContent,
   WatchlistContentDocumentSchema,
@@ -227,7 +227,7 @@ export function normalizeEntityFields(
 
       const enabled = typeof source.enabled === 'boolean' ? source.enabled : true
       const rawUrl = typeof source.url === 'string' ? source.url.trim() : ''
-      const validation = rawUrl ? validateMcpServerUrl(rawUrl) : null
+      const validation = rawUrl ? validateMcpServerUrlTemplate(rawUrl) : null
       if (!rawUrl && enabled) {
         throw new Error('Invalid MCP server URL: URL is required and must be a string')
       }

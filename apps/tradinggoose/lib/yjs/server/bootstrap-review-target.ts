@@ -38,12 +38,15 @@ import {
 } from '@/lib/yjs/server/entity-loaders'
 import { getYjsSnapshot, SocketServerBridgeError } from '@/lib/yjs/server/snapshot-bridge'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { validateWorkflowToolLists } from '@/lib/yjs/workflow-serializers'
 import {
   createWorkflowSnapshot,
   getMetadataMap,
+  getToolInputFields,
   setVariables,
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
+import type { DocumentValidator } from '@/socket-server/yjs/upstream-utils'
 import {
   collectDashboardTopologyReferences,
   type DashboardLayoutDocument,
@@ -240,7 +243,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
 ): Promise<{
   descriptor: ReviewTargetDescriptor
   state: Uint8Array
-  validateDocument?: (doc: Y.Doc) => void
+  validateDocument?: DocumentValidator
 }> {
   if (!descriptor.entityId) {
     throw new ReviewTargetBootstrapError(404, 'Saved entity id is required')
@@ -249,7 +252,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
   const doc = new Y.Doc()
   try {
     let resolvedWorkspaceId: string | null = descriptor.workspaceId
-    let validateDocument: ((doc: Y.Doc) => void) | undefined
+    let validateDocument: DocumentValidator | undefined
     if (descriptor.entityKind === 'workflow') {
       const workflowState = await loadWorkflowBootstrapStateFromDb(descriptor.entityId, readStore)
       if (!workflowState) {
@@ -267,9 +270,11 @@ export async function createSavedReviewTargetBootstrapUpdate(
           parallels: workflowState.parallels,
           lastSaved: new Date(workflowState.lastSaved).toISOString(),
         }),
-        YJS_ORIGINS.SYSTEM
+        YJS_ORIGINS.SYSTEM,
+        'storage'
       )
       setVariables(doc, workflowState.variables, YJS_ORIGINS.SYSTEM)
+      validateDocument = validateWorkflowToolLists.bind(null, getToolInputFields)
     } else if (descriptor.entityKind === 'dashboard_widget') {
       const target = parseDashboardWidgetSessionId(descriptor.yjsSessionId)
       if (!target || target.identityId !== descriptor.entityId) {

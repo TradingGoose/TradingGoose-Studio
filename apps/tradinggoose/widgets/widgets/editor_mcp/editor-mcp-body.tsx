@@ -9,11 +9,15 @@ import {
   useRef,
   useState,
 } from 'react'
+import { isEqual } from 'lodash'
 import { useMessages } from 'next-intl'
 import type * as Y from 'yjs'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
+import { validateMcpServerUrlTemplate } from '@/lib/mcp/url-validator'
 import { sanitizeRecord } from '@/lib/utils'
 import { getFieldsMap, setEntityField } from '@/lib/yjs/entity-session'
+import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import { useEntityList, useSavedEntityYjsSession } from '@/lib/yjs/use-entity-fields'
 import { useYjsSubscription } from '@/lib/yjs/use-yjs-subscription'
 import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
@@ -31,7 +35,6 @@ import {
   type McpServerFormData,
   resolveMcpServerId,
 } from '@/widgets/widgets/_shared/mcp/utils'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 
 type EditorMcpWidgetBodyProps = WidgetComponentProps
 type McpConnectionStatus = 'connected' | 'disconnected' | 'error'
@@ -98,14 +101,18 @@ function useMcpServerYjsFormData(
   const setFormData = useCallback(
     (next: SetStateAction<McpServerFormData>) => {
       if (!doc || !canEditRef.current) return
-      const value = typeof next === 'function' ? next(formData) : next
-      setName(value.name)
-      for (const [key, fieldValue] of Object.entries(value)) {
-        if (key === 'name') continue
-        setEntityField(doc, key, fieldValue)
-      }
+      const current = read()
+      const value = typeof next === 'function' ? next(current) : next
+      if (value.name !== current.name) setName(value.name)
+      doc.transact(() => {
+        for (const key of Object.keys(value) as (keyof McpServerFormData)[]) {
+          if (key !== 'name' && !isEqual(current[key], value[key])) {
+            setEntityField(doc, key, value[key])
+          }
+        }
+      }, YJS_ORIGINS.USER)
     },
-    [canEditRef, doc, formData, setName]
+    [canEditRef, doc, read, setName]
   )
 
   return [formData, setFormData]
@@ -281,6 +288,12 @@ export function EditorMcpWidgetBody({
       return
     }
 
+    const urlValidation = validateMcpServerUrlTemplate(formDataState.url)
+    if ((formDataState.enabled || formDataState.url.trim()) && !urlValidation.isValid) {
+      setSaveError(urlValidation.error ?? copy.failedToSaveMcpServer)
+      return
+    }
+
     setSaveError(null)
 
     try {
@@ -453,7 +466,10 @@ export function EditorMcpWidgetBody({
         </div>
 
         {saveError ? (
-          <div className='rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-sm'>
+          <div
+            role='alert'
+            className='rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-sm'
+          >
             {saveError}
           </div>
         ) : null}

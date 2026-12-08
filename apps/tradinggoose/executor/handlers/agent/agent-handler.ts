@@ -35,7 +35,7 @@ import type {
 } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 import { executeTool, getToolAsync } from '@/tools'
-import { createLLMToolSchema, filterSchemaForLLM } from '@/tools/params'
+import { createLLMToolSchema, filterSchemaForLLM, getConfiguredToolParamIds } from '@/tools/params'
 import { getTool } from '@/tools/utils'
 import { watchExecutionCancellation } from './cancellation'
 import {
@@ -133,17 +133,16 @@ export class AgentBlockHandler implements BlockHandler {
         reasoning: reasoningFromChoice(inputs.reasoningEffort, reasoningOptions),
       }
     )
-    const agent = new Agent<string, typeof tools, NormalizedBlockOutput | undefined>({
+    const agent = new Agent({
       id: block.id,
       name: block.metadata?.name || 'Workflow Agent',
       instructions: selectedSystemMessages,
       model: work.model,
-      defaultOptions: schema ? { structuredOutput: { schema } } : undefined,
       tools,
       memory: await getAgentMemory(),
       mastra: work.mastra,
     })
-    const options: AgentExecutionOptions = {
+    const options = {
       ...work.options,
       maxSteps,
       memory: {
@@ -167,18 +166,23 @@ export class AgentBlockHandler implements BlockHandler {
         if (step.stepNumber === maxSteps - 1) return { tools: {}, toolChoice: 'none' }
         return policy.prepareStep(step)
       },
-    }
+    } satisfies AgentExecutionOptions
     const cancellation = watchExecutionCancellation(context.shouldCancelExecution, abortController)
     const generate = async () => {
       try {
-        const result = await agent.generate(modelMessages, options)
+        const result = schema
+          ? await agent.generate<NormalizedBlockOutput>(modelMessages, {
+              ...options,
+              structuredOutput: { schema },
+            })
+          : await agent.generate(modelMessages, options)
         const accounting = await work.complete(result)
         await cancellation.check()
         policy.assertComplete(result.steps)
         const answer = schema ? result.object : getNativeFinalText(result)
         const business = schema ? answer : { content: answer }
         if (!business || typeof business !== 'object' || Array.isArray(business))
-          throw new Error('Agent response format requires a JSON object')
+          throw new Error('The model did not return a JSON object')
         const facts = { model, ...accounting }
         const output = withInferenceFacts(
           { ...facts, ...business },
@@ -250,6 +254,7 @@ export class AgentBlockHandler implements BlockHandler {
     context: ExecutionContext
   ): Promise<AgentToolConfig> {
     const userProvidedParams = tool.params || {}
+    const configuredParamIds = tool.configuredParamIds ?? getConfiguredToolParamIds(tool.params)
     const toolId = tool.toolId
     getCustomToolEntityIdFromRuntimeId(toolId)
     const definition = await getToolAsync(
@@ -268,7 +273,12 @@ export class AgentBlockHandler implements BlockHandler {
         description: definition.description,
       }),
       params: userProvidedParams,
-      parameters: filterSchemaForLLM(definition.inputSchema, userProvidedParams),
+      configuredParamIds,
+      parameters: filterSchemaForLLM(
+        definition.inputSchema,
+        userProvidedParams,
+        configuredParamIds
+      ),
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -278,6 +288,9 @@ export class AgentBlockHandler implements BlockHandler {
     context: ExecutionContext
   ): Promise<AgentToolConfig> {
     const { serverId, toolName, ...userProvidedParams } = tool.params || {}
+    const configuredParamIds = (
+      tool.configuredParamIds ?? getConfiguredToolParamIds(userProvidedParams)
+    ).filter((key) => Object.hasOwn(userProvidedParams, key))
     if (!serverId || !toolName)
       throw new Error('MCP tool selection is missing serverId or toolName')
     if (!context.userId || !context.workspaceId)
@@ -305,9 +318,11 @@ export class AgentBlockHandler implements BlockHandler {
       description: mcpTool.description || `MCP tool ${toolName} from ${mcpTool.serverName}`,
       parameters: filterSchemaForLLM(
         { ...mcpTool.inputSchema, type: 'object' },
-        userProvidedParams
+        userProvidedParams,
+        configuredParamIds
       ),
       params: userProvidedParams,
+      configuredParamIds,
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -322,12 +337,15 @@ export class AgentBlockHandler implements BlockHandler {
     if (!toolId) throw new Error(`No tool configured for agent tool: ${tool.type}`)
     const toolConfig = getTool(toolId)
     if (!toolConfig) throw new Error(`Agent tool ${toolId} could not be resolved`)
+    const configuredParamIds = tool.configuredParamIds ?? getConfiguredToolParamIds(tool.params)
+    const params = tool.params || {}
     return {
       id: toolConfig.id,
       name: toolConfig.name,
       description: toolConfig.description,
-      params: tool.params || {},
-      parameters: createLLMToolSchema(toolConfig, tool.params || {}),
+      params,
+      configuredParamIds,
+      parameters: createLLMToolSchema(toolConfig, params, configuredParamIds),
       usageControl: tool.usageControl || 'auto',
     }
   }
@@ -444,7 +462,18 @@ export function createAgentToolSet(
         inputSchema: toStandardSchema<Record<string, unknown>>(tool.parameters),
         toModelOutput: (output) => ({ type: 'json', value: output }),
         execute: async (inputData, nativeContext) => {
-          const params = { ...inputData, ...tool.params }
+          const generated =
+            tool.definition || tool.mcp
+              ? inputData
+              : Object.fromEntries(
+                  Object.entries(inputData).filter(([key]) =>
+                    Object.hasOwn(tool.parameters.properties ?? {}, key)
+                  )
+                )
+          const configured = Object.fromEntries(
+            tool.configuredParamIds.map((key) => [key, tool.params?.[key]])
+          )
+          const params = { ...generated, ...configured }
           const result = await executeTool(
             tool.mcp ? 'mcp' : (tool.definition ?? tool.id),
             {

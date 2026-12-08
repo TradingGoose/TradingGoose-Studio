@@ -66,7 +66,7 @@ export type DocumentAdmission = {
   descriptor: ReviewTargetDescriptor
 }
 export type DocumentReconciler = (readStore?: DocumentReadStore) => Promise<void> | void
-export type DocumentValidator = (doc: Y.Doc) => void
+export type DocumentValidator = (doc: Y.Doc, transaction?: Y.Transaction) => void
 type ConnectionState = {
   awarenessIds: Set<number>
   userId: string
@@ -92,6 +92,7 @@ class WSSharedDoc extends Y.Doc {
   onDocumentUpdate?: DocumentPersistenceHandler
   onDocumentReconcile?: DocumentReconciler
   validateDocument?: DocumentValidator
+  validationDoc?: Y.Doc
   onDocumentUpdateDebounceMs = 0
   hasUnsavedChanges = false
   changeGeneration = 0
@@ -143,7 +144,18 @@ class WSSharedDoc extends Y.Doc {
       }
     )
 
-    this.on('update', (update: Uint8Array, origin: unknown) => {
+    this.on('afterTransaction', (transaction: Y.Transaction) => {
+      // An out-of-order update can buffer dependencies without emitting an update event.
+      if (
+        (this.store.pendingStructs || this.store.pendingDs) &&
+        !this.conns.has(transaction.origin)
+      ) {
+        this.discardValidationDoc()
+      }
+    })
+    this.on('update', (update, origin) => {
+      // Socket writes have already been applied to the validation copy. Server edits supersede it.
+      if (!this.conns.has(origin as WebSocket)) this.discardValidationDoc()
       if (origin !== YJS_ORIGINS.SYSTEM) {
         this.changeGeneration += 1
         this.hasUnsavedChanges = true
@@ -155,6 +167,11 @@ class WSSharedDoc extends Y.Doc {
       const message = encoding.toUint8Array(encoder)
       this.conns.forEach((_ids, conn) => conn !== origin && send(this, conn, message))
     })
+  }
+
+  discardValidationDoc(): void {
+    this.validationDoc?.destroy()
+    this.validationDoc = undefined
   }
 }
 
@@ -316,6 +333,7 @@ function cleanupDocument(doc: WSSharedDoc): void {
   if (doc.retentionTimer) clearTimeout(doc.retentionTimer)
   doc.retentionTimer = null
   docs.delete(doc.name)
+  doc.discardValidationDoc()
   doc.destroy()
 }
 
@@ -343,6 +361,7 @@ function closeConn(doc: WSSharedDoc, conn: WebSocket, code?: number, reason?: st
     awarenessProtocol.removeAwarenessStates(doc.awareness, Array.from(controlledIds), null)
 
     if (doc.conns.size === 0) {
+      doc.discardValidationDoc()
       doc.retainUntil = Date.now() + DOCUMENT_RETENTION_MS
       releaseDocument(doc)
     }
@@ -365,21 +384,28 @@ function applySyncMessage(
   const decoder = decoding.createDecoder(message)
   decoding.readVarUint(decoder)
   encoding.writeVarUint(encoder, messageSync)
-  if (!validate || !doc.validateDocument) {
+  const validateDocument = doc.validateDocument
+  if (!validate || !validateDocument) {
     syncProtocol.readSyncMessage(decoder, encoder, doc, conn)
   } else {
-    const liveState = Y.encodeStateVector(doc)
-    const staged = new Y.Doc()
     try {
-      Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
-      syncProtocol.readSyncMessage(decoder, encoder, staged, conn)
-      doc.validateDocument(staged)
-      Y.applyUpdate(doc, Y.encodeStateAsUpdate(staged, liveState), conn)
+      const type = decoding.readVarUint(decoder)
+      if (type !== syncProtocol.messageYjsSyncStep2 && type !== syncProtocol.messageYjsUpdate) {
+        throw new Error('Unknown Yjs sync message')
+      }
+      const update = decoding.readVarUint8Array(decoder)
+      const cached = doc.validationDoc
+      const staged = (doc.validationDoc ??= new Y.Doc({ gc: doc.gc }))
+      if (!cached) Y.applyUpdate(staged, Y.encodeStateAsUpdate(doc), YJS_ORIGINS.SYSTEM)
+      staged.transact((transaction) => {
+        Y.applyUpdate(staged, update, conn)
+        validateDocument(staged, cached ? transaction : undefined)
+      }, conn)
+      Y.applyUpdate(doc, update, conn)
     } catch {
+      doc.discardValidationDoc()
       closeConn(doc, conn, YJS_CLOSE_CODE_DOCUMENT_REJECTED, 'Canonical document rejected')
       return
-    } finally {
-      staged.destroy()
     }
   }
   if (encoding.length(encoder) > 1) {

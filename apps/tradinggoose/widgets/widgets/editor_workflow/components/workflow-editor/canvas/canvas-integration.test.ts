@@ -4,6 +4,7 @@ import type { BlockState } from '@/stores/workflows/workflow/types'
 import { resolveCanvasNodeDescriptor } from './block-registry'
 import { createConnectionEdge } from './connection-manager'
 import { deriveCanvasNodes } from './derive-canvas-nodes'
+import { getNodeHierarchy } from './node-position-utils'
 import { updateNodeParentForCanvas } from './parenting-manager'
 
 function createBlock(
@@ -28,6 +29,21 @@ function createBlock(
 }
 
 describe('canvas integration sequence', () => {
+  it('bounds ancestor traversal during a transient parent cycle', () => {
+    const blocks = {
+      a: createBlock({ id: 'a', type: 'loop', name: 'A' }),
+      b: createBlock({ id: 'b', type: 'loop', name: 'B', data: { parentId: 'a' } }),
+    }
+    const getNodes = () => Object.values(blocks).map((block) => ({ ...block, data: {} }))
+    expect(getNodeHierarchy('b', getNodes, blocks)).toEqual(['a', 'b'])
+    blocks.a.data = { parentId: 'b' }
+    expect(getNodeHierarchy('a', getNodes, blocks)).toEqual(['b', 'a'])
+    expect(getNodeHierarchy('b', getNodes, blocks)).toEqual(['a', 'b'])
+    expect(getNodeHierarchy('missing', getNodes, blocks)).toEqual(['missing'])
+    blocks.a.data = { parentId: 'missing' }
+    expect(getNodeHierarchy('b', getNodes, blocks)).toEqual(['missing', 'a', 'b'])
+  })
+
   it('supports load -> render -> drag -> connect flow across extracted managers', () => {
     const blocks: Record<string, BlockState> = {
       loop1: createBlock({

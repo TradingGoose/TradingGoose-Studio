@@ -12,6 +12,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { extractReferencePrefixes, isEnvironmentReference } from '@/lib/workflows/references'
+import { getDropdownDefaultValue, getDropdownOptionValue } from '@/lib/workflows/subblock-values'
 import { useEntityList } from '@/lib/yjs/use-entity-fields'
 import { useWorkflowBlocks } from '@/lib/yjs/use-workflow-doc'
 import type { SubBlockConfig, SubBlockOption } from '@/blocks/types'
@@ -22,28 +23,13 @@ import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/w
 import { useOptionalWorkflowRoute } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 import { useWorkflowBlockEditorCopy } from '@/widgets/widgets/editor_workflow/copy'
 
-type DropdownOptionObject = SubBlockOption
-
-type DropdownOption = {
-  id: string
-  label: string
-  value: unknown
-  searchLabel?: string
-  rightLabel?: string
-  icon?: React.ComponentType<{ className?: string }>
-  group?: string
-  disabled?: boolean
-}
-
-const hasExplicitValue = (option: object): option is { value: unknown } =>
-  Object.hasOwn(option, 'value')
+type DropdownOption = SubBlockOption & { value: unknown }
 
 interface DropdownProps {
-  options: Array<string | DropdownOptionObject> | (() => Array<string | DropdownOptionObject>)
+  options: Array<string | SubBlockOption> | (() => Array<string | SubBlockOption>)
   defaultValue?: any
   blockId: string
   subBlockId: string
-  value?: any
   disabled?: boolean
   placeholder?: string
   config?: SubBlockConfig
@@ -60,7 +46,6 @@ export function Dropdown({
   defaultValue,
   blockId,
   subBlockId,
-  value: propValue,
   disabled,
   placeholder,
   config,
@@ -118,11 +103,10 @@ export function Dropdown({
     contextValues,
   })
 
-  const isControlled = !useStore
-  const value = isControlled ? valueOverride : propValue !== undefined ? propValue : storeValue
+  const value = useStore ? storeValue : valueOverride
 
   const fetchOptions = resolvedConfig.fetchOptions
-  const [fetchedOptions, setFetchedOptions] = useState<DropdownOptionObject[]>([])
+  const [fetchedOptions, setFetchedOptions] = useState<SubBlockOption[]>([])
   const [isLoadingOptions, setIsLoadingOptions] = useState(false)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [hasFetchedOptions, setHasFetchedOptions] = useState(false)
@@ -170,27 +154,7 @@ export function Dropdown({
     return resolved ?? []
   }, [options, config])
 
-  const normalizedFetchedOptions = useMemo<DropdownOptionObject[]>(() => {
-    return fetchedOptions.map((opt) => {
-      const normalized: DropdownOptionObject = {
-        id: opt.id,
-        label: opt.label,
-        icon: opt.icon,
-        group: opt.group,
-        disabled: opt.disabled,
-        dstOn: opt.dstOn,
-        observesDst: opt.observesDst,
-        searchLabel: opt.searchLabel,
-        rightLabel: opt.rightLabel,
-      }
-      if (hasExplicitValue(opt)) {
-        normalized.value = opt.value
-      }
-      return normalized
-    })
-  }, [fetchedOptions])
-
-  const entityListOptions = useMemo<DropdownOptionObject[]>(
+  const entityListOptions = useMemo<SubBlockOption[]>(
     () =>
       entityListMembers
         .filter((member) => !isWorkflowSelector || member.entityId !== resolvedWorkflowId)
@@ -203,30 +167,15 @@ export function Dropdown({
     [entityListKind, entityListMembers, isWorkflowSelector, resolvedWorkflowId]
   )
 
-  const availableOptions = useMemo<Array<string | DropdownOptionObject>>(() => {
+  const availableOptions = useMemo<Array<string | SubBlockOption>>(() => {
     if (entityListKind) {
       return entityListOptions
     }
-    if (fetchOptions && normalizedFetchedOptions.length > 0) {
-      return normalizedFetchedOptions
+    if (fetchOptions && fetchedOptions.length > 0) {
+      return fetchedOptions
     }
-    return evaluatedOptions ?? []
-  }, [entityListKind, entityListOptions, fetchOptions, normalizedFetchedOptions, evaluatedOptions])
-
-  const getOptionValue = (
-    option:
-      | string
-      | {
-          label: string
-          id: string
-          value?: unknown
-          icon?: React.ComponentType<{ className?: string }>
-          group?: string
-          disabled?: boolean
-        }
-  ) => {
-    return typeof option === 'string' ? option : hasExplicitValue(option) ? option.value : option.id
-  }
+    return evaluatedOptions
+  }, [entityListKind, entityListOptions, fetchOptions, fetchedOptions, evaluatedOptions])
 
   const hasEntityListOptions = entityListOptions.length > 0
   const entityListOptionsUnavailable = Boolean(entityListOptionsError && !hasEntityListOptions)
@@ -255,27 +204,17 @@ export function Dropdown({
     }
   }, [useStore, setStoreValue, onChange])
 
-  // Get the default option value (first option or provided defaultValue)
-  const defaultOptionValue = useMemo(() => {
-    if (defaultValue !== undefined) {
-      return defaultValue
-    }
-
-    if (resolvedConfig.autoSelectFirstOption === false) {
-      return undefined
-    }
-
-    if (availableOptions.length > 0) {
-      const firstOption = availableOptions[0]
-      return firstOption === undefined ? undefined : getOptionValue(firstOption)
-    }
-
-    return undefined
-  }, [defaultValue, availableOptions, getOptionValue, resolvedConfig.autoSelectFirstOption])
+  const defaultOptionValue = getDropdownDefaultValue(
+    availableOptions,
+    resolvedConfig.autoSelectFirstOption,
+    defaultValue
+  )
 
   useEffect(() => {
     if (!optionsReady || !hasValue) return
-    const isValid = availableOptions.some((option) => isEqual(getOptionValue(option), value))
+    const isValid = availableOptions.some((option) =>
+      isEqual(getDropdownOptionValue(option), value)
+    )
     if (!isValid) {
       clearSelectedValue()
     }
@@ -431,7 +370,7 @@ export function Dropdown({
     return StatusIcon
   }
 
-  const resolveStatusIcon = (option: DropdownOptionObject) => {
+  const resolveStatusIcon = (option: SubBlockOption) => {
     if (option.icon) return option.icon
     if (typeof option.observesDst !== 'boolean' && typeof option.dstOn !== 'boolean') {
       return undefined
@@ -454,14 +393,9 @@ export function Dropdown({
         return { id: option, label: option, value: option }
       }
       return {
-        id: option.id,
-        label: option.label,
-        value: hasExplicitValue(option) ? option.value : option.id,
-        searchLabel: option.searchLabel,
-        rightLabel: option.rightLabel,
+        ...option,
+        value: getDropdownOptionValue(option),
         icon: resolveStatusIcon(option),
-        group: option.group,
-        disabled: option.disabled,
       }
     })
   }, [availableOptions])
@@ -479,21 +413,14 @@ export function Dropdown({
   }, [dropdownOptions, normalizedSearch, shouldFilter])
 
   const groupedOptions = useMemo(() => {
-    const groupOrder: string[] = []
-    const grouped: Record<string, DropdownOption[]> = {}
-
-    filteredOptions.forEach((option) => {
+    const groups = new Map<string, DropdownOption[]>()
+    for (const option of filteredOptions) {
       const group = option.group || 'Options'
-      if (!groupOrder.includes(group)) {
-        groupOrder.push(group)
-      }
-      if (!grouped[group]) {
-        grouped[group] = []
-      }
-      grouped[group].push(option)
-    })
-
-    return { groupOrder, grouped }
+      const options = groups.get(group)
+      if (options) options.push(option)
+      else groups.set(group, [option])
+    }
+    return Array.from(groups)
   }, [filteredOptions])
 
   const handleDropdownMenuOpenChange = useCallback((nextOpen: boolean) => {
@@ -565,41 +492,38 @@ export function Dropdown({
               {emptyMessage}
             </DropdownMenuItem>
           ) : (
-            groupedOptions.groupOrder.map((group) => {
-              const groupOptions = groupedOptions.grouped[group] || []
-              return (
-                <DropdownMenuGroup key={group}>
-                  {groupedOptions.groupOrder.length > 1 && (
-                    <DropdownMenuLabel className='px-2 pt-2.5 pb-0.5 font-medium text-muted-foreground text-xs'>
-                      {group}
-                    </DropdownMenuLabel>
-                  )}
-                  {groupOptions.map((option) => {
-                    const isSelected = isEqual(option.value, value)
-                    return (
-                      <DropdownMenuItem
-                        key={option.id}
-                        disabled={option.disabled}
-                        className='flex items-center'
-                        onClick={() => {
-                          if (option.disabled) return
-                          handleSelect(option.value)
-                        }}
-                      >
-                        {option.icon ? <option.icon className='mr-2 h-3 w-3' /> : null}
-                        <span className='flex-1 truncate'>{option.label}</span>
-                        {option.rightLabel ? (
-                          <span className='ml-2 flex-shrink-0 text-muted-foreground text-xs tabular-nums'>
-                            ({option.rightLabel})
-                          </span>
-                        ) : null}
-                        {isSelected && <Check className='ml-2 h-4 w-4 flex-shrink-0' />}
-                      </DropdownMenuItem>
-                    )
-                  })}
-                </DropdownMenuGroup>
-              )
-            })
+            groupedOptions.map(([group, groupOptions]) => (
+              <DropdownMenuGroup key={group}>
+                {groupedOptions.length > 1 && (
+                  <DropdownMenuLabel className='px-2 pt-2.5 pb-0.5 font-medium text-muted-foreground text-xs'>
+                    {group}
+                  </DropdownMenuLabel>
+                )}
+                {groupOptions.map((option) => {
+                  const isSelected = isEqual(option.value, value)
+                  return (
+                    <DropdownMenuItem
+                      key={option.id}
+                      disabled={option.disabled}
+                      className='flex items-center'
+                      onClick={() => {
+                        if (option.disabled) return
+                        handleSelect(option.value)
+                      }}
+                    >
+                      {option.icon ? <option.icon className='mr-2 h-3 w-3' /> : null}
+                      <span className='flex-1 truncate'>{option.label}</span>
+                      {option.rightLabel ? (
+                        <span className='ml-2 flex-shrink-0 text-muted-foreground text-xs tabular-nums'>
+                          ({option.rightLabel})
+                        </span>
+                      ) : null}
+                      {isSelected && <Check className='ml-2 h-4 w-4 flex-shrink-0' />}
+                    </DropdownMenuItem>
+                  )
+                })}
+              </DropdownMenuGroup>
+            ))
           )}
         </div>
       </DropdownMenuContent>

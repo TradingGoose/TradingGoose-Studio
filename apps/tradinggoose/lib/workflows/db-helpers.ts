@@ -916,7 +916,7 @@ export async function saveWorkflowYjsDocToDb(
   doc: Y.Doc,
   mutation?: RealtimeMutation
 ): Promise<void> {
-  const state = extractPersistedStateFromDoc(doc)
+  const state = extractPersistedStateFromDoc(doc, 'storage')
   const syncedAt = new Date()
   const workflowState: PersistableWorkflowState = {
     ...(state.direction !== undefined ? { direction: state.direction } : {}),
@@ -938,7 +938,8 @@ export async function saveWorkflowYjsDocToDb(
     setWorkflowState(
       doc,
       { ...saveResult.normalizedState, lastSaved: syncedAt.toISOString() },
-      YJS_ORIGINS.SYSTEM
+      YJS_ORIGINS.SYSTEM,
+      'storage'
     )
   }
 }

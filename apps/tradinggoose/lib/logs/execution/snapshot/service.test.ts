@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
+import * as Y from 'yjs'
 import { SnapshotService } from '@/lib/logs/execution/snapshot/service'
 import type { WorkflowState } from '@/lib/logs/types'
+import {
+  createWorkflowSnapshot,
+  readWorkflowSnapshot,
+  setWorkflowState,
+  setWorkflowSubBlockValues,
+} from '@/lib/yjs/workflow-session'
 
 const { mockDelete, mockDeleteWhere, mockDeleteReturning } = vi.hoisted(() => {
   const mockDeleteReturning = vi.fn()
@@ -58,6 +65,42 @@ describe('SnapshotService', () => {
   })
 
   describe('computeStateHash', () => {
+    test('reuses the hash when identical workflow content is restored', () => {
+      const doc = new Y.Doc()
+      setWorkflowState(
+        doc,
+        createWorkflowSnapshot({
+          blocks: {
+            fn: {
+              id: 'fn',
+              type: 'function',
+              name: 'Function',
+              enabled: true,
+              position: { x: 0, y: 0 },
+              outputs: {},
+              subBlocks: { code: { id: 'code', type: 'code', value: 'return 1' } },
+            },
+          },
+        })
+      )
+      const original = readWorkflowSnapshot(doc)
+      const hash = service.computeStateHash(original)
+      setWorkflowState(doc, createWorkflowSnapshot())
+      setWorkflowState(doc, original)
+      const restored = readWorkflowSnapshot(doc)
+      expect(restored.blocks.fn.data?.instanceId).not.toBe(original.blocks.fn.data?.instanceId)
+      expect(service.computeStateHash(restored)).toBe(hash)
+      const withoutIdentity = structuredClone(original)
+      withoutIdentity.blocks.fn.data = undefined
+      expect(service.computeStateHash(withoutIdentity)).toBe(hash)
+      const reparented = structuredClone(restored)
+      reparented.blocks.fn.data!.parentId = 'container'
+      expect(service.computeStateHash(reparented)).not.toBe(hash)
+      setWorkflowSubBlockValues(doc, [{ blockId: 'fn', subBlockId: 'code', value: 'return 2' }])
+      expect(service.computeStateHash(readWorkflowSnapshot(doc))).not.toBe(hash)
+      doc.destroy()
+    })
+
     test('should generate consistent hashes for identical states', () => {
       const state: WorkflowState = {
         blocks: {

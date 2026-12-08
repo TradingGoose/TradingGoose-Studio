@@ -60,16 +60,19 @@ export const getIndexTool: ToolConfig<ElasticsearchGetIndexParams, Elasticsearch
       },
       host: {
         type: 'string',
+        visibility: 'user-only',
         required: false,
         description: 'Elasticsearch host URL (for self-hosted)',
       },
       cloudId: {
         type: 'string',
+        visibility: 'user-only',
         required: false,
         description: 'Elastic Cloud ID (for cloud deployments)',
       },
       authMethod: {
         type: 'string',
+        visibility: 'user-only',
         required: true,
         description: 'Authentication method: api_key or basic_auth',
       },
@@ -81,6 +84,7 @@ export const getIndexTool: ToolConfig<ElasticsearchGetIndexParams, Elasticsearch
       },
       username: {
         type: 'string',
+        visibility: 'user-only',
         required: false,
         description: 'Username for basic auth',
       },

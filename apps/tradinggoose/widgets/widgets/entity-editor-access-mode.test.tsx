@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
-import { getFieldsMap, seedEntitySession } from '@/lib/yjs/entity-session'
+import { getFieldsMap, seedEntitySession, setEntityField } from '@/lib/yjs/entity-session'
 import type { WidgetComponentProps } from '@/widgets/types'
 import { editorCustomToolWidget } from '@/widgets/widgets/editor_custom_tool'
 import { EditorIndicatorWidgetBody } from '@/widgets/widgets/editor_indicator/editor-indicator-body'
@@ -268,5 +268,97 @@ describe('saved-entity editor access mode', () => {
     await act(async () => root.unmount())
     container.remove()
     doc.destroy()
+  })
+
+  it('writes MCP form updates atomically and validates URLs before saving', async () => {
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    const doc = new Y.Doc()
+    seedEntitySession(doc, {
+      entityKind: 'mcp_server',
+      payload: { transport: 'streamable-http', url: '', enabled: false },
+    })
+    const updates = vi.fn((event: Y.YMapEvent<unknown>) => ({
+      origin: event.transaction.origin,
+      keys: event.keysChanged,
+      fields: event.target.toJSON(),
+    }))
+    getFieldsMap(doc).observe(updates)
+    const peer = new Y.Doc()
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+    setEntityField(peer, 'description', 'From collaborator')
+    const save = vi.fn().mockResolvedValue(undefined)
+    mockUseEntityList.mockReturnValue({
+      members: [{ entityId: entityIds.mcp_server, entityName: 'Entity' }],
+      isLoading: false,
+      error: null,
+    })
+    mockUseSavedEntityYjsSession.mockReturnValue({ doc, save, isLoading: false, error: null })
+
+    try {
+      await act(async () =>
+        root.render(
+          cases[3]!.render({
+            channelId: 'mcp-editor-panel-1',
+            params: { mcpServerId: entityIds.mcp_server },
+            context: { workspaceId: 'workspace-1' },
+          })
+        )
+      )
+      const edit = mockMcpForm.setFormData!
+      await act(async () => {
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer))
+        updates.mockClear()
+        edit((current: Record<string, unknown>) => ({
+          ...current,
+          url: 'https://mcp.example.com',
+          enabled: true,
+        }))
+      })
+      expect(updates).toHaveBeenCalledOnce()
+      expect(updates.mock.results[0]?.value).toMatchObject({
+        origin: 'user',
+        keys: new Set(['url', 'enabled']),
+        fields: { url: 'https://mcp.example.com', enabled: true, description: 'From collaborator' },
+      })
+
+      for (const [url, enabled, message] of [
+        ['', true, 'URL is required and must be a string'],
+        ['not-a-url', false, 'Invalid URL format'],
+        ['ftp://{{MCP_HOST}}/mcp', true, 'Only HTTP and HTTPS protocols are allowed'],
+        ['https://{{MCP_HOST}}:25', true, 'Port 25 is not allowed'],
+      ] as const) {
+        await act(async () =>
+          mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+            ...current,
+            url,
+            enabled,
+          }))
+        )
+        await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
+        expect(save).not.toHaveBeenCalled()
+        expect(container.querySelector('[role="alert"]')).toHaveTextContent(message)
+      }
+
+      for (const [url, enabled] of [
+        ['', false],
+        ['{{MCP_URL}}', true],
+      ] as const) {
+        await act(async () =>
+          mockMcpForm.setFormData?.((current: Record<string, unknown>) => ({
+            ...current,
+            url,
+            enabled,
+          }))
+        )
+        await act(async () => mockMcpEditorActions.mock.calls.at(-1)?.[0].save())
+        expect(container.querySelector('[role="alert"]')).toBeNull()
+      }
+      expect(save).toHaveBeenCalledTimes(2)
+    } finally {
+      await act(async () => root.unmount())
+      peer.destroy()
+      doc.destroy()
+    }
   })
 })

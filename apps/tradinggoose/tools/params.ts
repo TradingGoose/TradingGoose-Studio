@@ -1,6 +1,7 @@
 import { LISTING_IDENTITY_JSON_SCHEMA, LISTING_IDENTITY_VALUE_TYPE } from '@/lib/listing/identity'
 import { createLogger } from '@/lib/logs/console/logger'
 import { evaluateSubBlockConditionValues } from '@/lib/workflows/sub-block-conditions'
+import { getDropdownDefaultValue } from '@/lib/workflows/subblock-values'
 import type {
   BlockConfig,
   SubBlockCondition as ComponentCondition,
@@ -102,6 +103,56 @@ const resolveDependsOn = (dependsOn: SubBlockConfig['dependsOn']): string[] | un
   return dependsOn?.all ?? dependsOn?.any
 }
 
+export function getToolParameterParents(
+  field: ToolParameterConfig | undefined,
+  params: Record<string, unknown>
+): [string, unknown][] {
+  return field?.uiComponent?.dependsOn?.map((id) => [id, params[id] ?? null]) ?? []
+}
+
+export const TOOL_SELECTION_DEFAULTS = { isExpanded: true, usageControl: 'auto' } as const
+
+const JSON_VALUE_TYPES = new Set(['checkbox-list', 'grouped-checkbox-list', 'file-upload', 'table'])
+
+export const toToolParamValue = (type: string, value: unknown): any => {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'object' && !JSON_VALUE_TYPES.has(type)) return value
+  return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
+export function toToolInputValue(type: string, value: any): any {
+  if (value === null || value === undefined || value === '') return ''
+  if (type === 'switch') return value === true || value === 'true' || value === 'True'
+  if (type === 'slider') {
+    const numericValue = Number(value)
+    return Number.isNaN(numericValue) ? '' : numericValue
+  }
+  if (JSON_VALUE_TYPES.has(type) && typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return value
+    }
+  }
+  return value
+}
+
+export function getInitialToolParams(parameters: ToolParameterConfig[]): Record<string, any> {
+  const initialParams: Record<string, any> = {}
+  for (const { id, uiComponent } of parameters) {
+    if (!uiComponent) continue
+    const { type, value, options, autoSelectFirstOption, condition, dependsOn, fetchOptions } =
+      uiComponent
+    const configured = typeof value === 'function' ? value(initialParams) : value
+    if (configured !== undefined) initialParams[id] = configured
+    else if (type === 'dropdown' && !condition && !dependsOn?.length && !fetchOptions) {
+      const option = getDropdownDefaultValue(options, autoSelectFirstOption)
+      if (option !== undefined) initialParams[id] = toToolParamValue(type, option)
+    }
+  }
+  return initialParams
+}
+
 const matchesConditionValue = (condition: ComponentCondition, value?: string): boolean => {
   if (!value) return false
   return evaluateSubBlockConditionValues(
@@ -159,7 +210,7 @@ export function getToolParametersConfig(
         id: paramId,
         type: param.type,
         required: param.required ?? false,
-        visibility: param.visibility ?? (param.required ? 'user-or-llm' : 'user-only'),
+        visibility: param.visibility ?? 'user-or-llm',
         description: param.description,
         default: param.default,
       }
@@ -264,12 +315,18 @@ export function getRenderableToolParameters(
   })
 }
 
+export const getConfiguredToolParamIds = (params?: Record<string, unknown> | null): string[] =>
+  Object.entries(params ?? {})
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key]) => key)
+
 /**
  * Creates a tool schema for LLM with user-provided parameters excluded
  */
 export function createLLMToolSchema(
   toolConfig: ToolConfig,
-  userProvidedParams: Record<string, unknown>
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
 ): ToolSchema {
   const schema: ToolSchema = {
     type: 'object',
@@ -277,34 +334,17 @@ export function createLLMToolSchema(
     required: [],
   }
 
-  // Only include parameters that the LLM should/can provide
   Object.entries(toolConfig.params).forEach(([paramId, param]) => {
-    const isUserProvided =
-      userProvidedParams[paramId] !== undefined &&
-      userProvidedParams[paramId] !== null &&
-      userProvidedParams[paramId] !== ''
-
-    // Skip parameters that user has already provided
-    if (isUserProvided) {
+    if (
+      configuredParamIds.includes(paramId) ||
+      param.visibility === 'user-only' ||
+      param.visibility === 'hidden'
+    )
       return
-    }
-
-    // Skip parameters that are user-only (never shown to LLM)
-    if (param.visibility === 'user-only') {
-      return
-    }
-
-    // Skip hidden parameters
-    if (param.visibility === 'hidden') {
-      return
-    }
 
     schema.properties[paramId] = createSchemaProperty(param.type, param.description || '')
 
-    // Add to required if LLM must provide it and it's originally required
-    if ((param.visibility === 'user-or-llm' || param.visibility === 'llm-only') && param.required) {
-      schema.required.push(paramId)
-    }
+    if (param.required) schema.required.push(paramId)
   })
 
   return schema
@@ -315,33 +355,18 @@ export function createLLMToolSchema(
  */
 export function filterSchemaForLLM<
   T extends { type: 'object'; properties?: ToolSchema['properties']; required?: string[] },
->(originalSchema: T, userProvidedParams: Record<string, unknown>): T {
-  if (!originalSchema || !originalSchema.properties) {
-    return originalSchema
-  }
-
-  const filteredProperties = { ...originalSchema.properties }
-  const filteredRequired = [...(originalSchema.required || [])]
-
-  // Remove user-provided parameters from the schema
-  Object.keys(userProvidedParams).forEach((paramKey) => {
-    if (
-      userProvidedParams[paramKey] !== undefined &&
-      userProvidedParams[paramKey] !== null &&
-      userProvidedParams[paramKey] !== ''
-    ) {
-      delete filteredProperties[paramKey]
-      const reqIndex = filteredRequired.indexOf(paramKey)
-      if (reqIndex > -1) {
-        filteredRequired.splice(reqIndex, 1)
-      }
-    }
-  })
-
+>(
+  originalSchema: T,
+  userProvidedParams: Record<string, unknown>,
+  configuredParamIds = getConfiguredToolParamIds(userProvidedParams)
+): T {
+  if (!originalSchema?.properties) return originalSchema
   return {
     ...originalSchema,
-    properties: filteredProperties,
-    required: filteredRequired,
+    properties: Object.fromEntries(
+      Object.entries(originalSchema.properties).filter(([id]) => !configuredParamIds.includes(id))
+    ),
+    required: (originalSchema.required ?? []).filter((id) => !configuredParamIds.includes(id)),
   }
 }
 

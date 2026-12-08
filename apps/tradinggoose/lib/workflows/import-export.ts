@@ -10,10 +10,11 @@ import {
   SkillTransferSchema,
 } from '@/lib/skills/import-export'
 import type { SkillDefinition } from '@/lib/skills/types'
-import { type ExportWorkflowState, sanitizeForExport } from '@/lib/workflows/json-sanitizer'
 import { normalizeVariables } from '@/lib/workflows/variable-utils'
+import { getBlock } from '@/blocks/registry'
 import type { Variable } from '@/stores/variables/types'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
+import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 
 export const WORKFLOW_EXPORT_SOURCE = 'workflowEditor'
 export const IMPORTED_WORKFLOW_MARKER = '(imported)'
@@ -29,7 +30,9 @@ const formatZodIssue = (issue: z.ZodIssue) => {
 export interface WorkflowTransferRecord {
   name: string
   description: string
-  state: ExportWorkflowState['state']
+  state: Pick<WorkflowState, 'direction' | 'blocks' | 'edges' | 'loops' | 'parallels'> & {
+    variables: Record<string, Variable>
+  }
   skills: SkillTransferRecord[]
 }
 
@@ -51,18 +54,13 @@ export function remapVariableIds(
   sourceVariables: Record<string, Variable>,
   newWorkflowId: string
 ): Record<string, Variable> {
-  const remapped: Record<string, Variable> = {}
-
-  for (const variable of Object.values(sourceVariables)) {
-    const newVarId = crypto.randomUUID()
-    remapped[newVarId] = {
-      ...variable,
-      id: newVarId,
-      workflowId: newWorkflowId,
-    }
-  }
-
-  return remapped
+  // Variable IDs are scoped to a workflow; assignments reference them directly.
+  return Object.fromEntries(
+    Object.entries(sourceVariables).map(([id, variable]) => [
+      id,
+      { ...variable, workflowId: newWorkflowId },
+    ])
+  )
 }
 
 const WorkflowTransferSchema = z.object({
@@ -133,7 +131,7 @@ type WorkflowSkillValue = {
 }
 
 function validateWorkflowState(input: unknown): {
-  data: ExportWorkflowState['state'] | null
+  data: WorkflowTransferRecord['state'] | null
   errors: string[]
 } {
   const stateValidationFailures: string[] = []
@@ -197,8 +195,18 @@ function validateWorkflowState(input: unknown): {
     return { data: null, errors: stateValidationFailures }
   }
 
+  if (
+    workflowState.direction !== undefined &&
+    workflowState.direction !== 'TD' &&
+    workflowState.direction !== 'LR'
+  )
+    return { data: null, errors: ['Invalid workflow direction'] }
+  const graphIssue = getWorkflowGraphIssue(workflowState.blocks, workflowState.edges)
+  if (graphIssue) return { data: null, errors: [graphIssue] }
+
   return {
     data: {
+      ...(workflowState.direction !== undefined && { direction: workflowState.direction }),
       blocks: workflowState.blocks || {},
       edges: workflowState.edges || [],
       loops: workflowState.loops || {},
@@ -307,14 +315,36 @@ export function collectWorkflowSkillIds(state: WorkflowState): string[] {
   return orderedSkillIds
 }
 
-function rewriteWorkflowSkillValues(
-  state: ExportWorkflowState['state'],
+function getCredentialFields(blockType: string) {
+  return (
+    getBlock(blockType)?.subBlocks.filter(
+      (field) => field.password || field.type === 'oauth-input'
+    ) ?? []
+  )
+}
+
+function prepareWorkflowExportState(
+  state: WorkflowTransferRecord['state'],
   namesBySkillId: Map<string, string>
-): ExportWorkflowState['state'] {
-  const clonedState = JSON.parse(JSON.stringify(state)) as ExportWorkflowState['state']
+): WorkflowTransferRecord['state'] {
+  const clonedState = JSON.parse(JSON.stringify(state)) as WorkflowTransferRecord['state']
 
   Object.entries(clonedState.blocks).forEach(([blockId, block]) => {
     const workflowBlock = block as any
+    for (const { id } of getCredentialFields(block.type)) {
+      if (workflowBlock.subBlocks[id]) workflowBlock.subBlocks[id].value = ''
+      if (workflowBlock.data && Object.hasOwn(workflowBlock.data, id)) workflowBlock.data[id] = ''
+    }
+    for (const field of getBlock(block.type)?.subBlocks ?? []) {
+      if (field.type !== 'tool-input') continue
+      const tools = workflowBlock.subBlocks[field.id]?.value
+      if (!Array.isArray(tools)) continue
+      for (const tool of tools) {
+        for (const { id } of getCredentialFields(tool.type)) {
+          if (tool.params && Object.hasOwn(tool.params, id)) tool.params[id] = ''
+        }
+      }
+    }
     const skillValues = readWorkflowSkillValues(blockId, workflowBlock)
     if (skillValues.length === 0) {
       return
@@ -346,12 +376,19 @@ function buildWorkflowExportSkillData({
   state,
   skills,
 }: {
-  state: WorkflowState
+  state: WorkflowState & { variables?: Record<string, Variable> }
   skills: WorkflowSkillSource[]
-}): { state: ExportWorkflowState['state']; skills: SkillTransferRecord[] } {
-  const sanitizedState = sanitizeForExport(state).state
+}): { state: WorkflowTransferRecord['state']; skills: SkillTransferRecord[] } {
+  const exportedState: WorkflowTransferRecord['state'] = {
+    ...(state.direction !== undefined && { direction: state.direction }),
+    blocks: state.blocks,
+    edges: state.edges,
+    loops: state.loops ?? {},
+    parallels: state.parallels ?? {},
+    variables: state.variables ?? {},
+  }
   const skillById = new Map(skills.map((skill) => [skill.id, skill]))
-  const skillIds = collectWorkflowSkillIds(sanitizedState)
+  const skillIds = collectWorkflowSkillIds(exportedState)
   const usedNames = new Set<string>()
   const namesBySkillId = new Map<string, string>()
 
@@ -376,7 +413,7 @@ function buildWorkflowExportSkillData({
   )
 
   return {
-    state: rewriteWorkflowSkillValues(sanitizedState, namesBySkillId),
+    state: prepareWorkflowExportState(exportedState, namesBySkillId),
     skills: exportedSkills,
   }
 }
@@ -429,7 +466,7 @@ export function createWorkflowExportFile({
   workflow: {
     name: string
     description?: string | null
-    state: WorkflowState
+    state: WorkflowState & { variables?: Record<string, Variable> }
   }
   skills?: WorkflowSkillSource[]
   exportedFrom?: string

@@ -10,7 +10,7 @@ export const mem0GetMemoriesTool: ToolConfig = {
   params: {
     userId: {
       type: 'string',
-      required: true,
+      required: false,
       visibility: 'user-only',
       description: 'User ID to retrieve memories for',
     },

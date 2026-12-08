@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { LoadingAgent } from '@/components/ui/loading-agent'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { renameSavedEntityAction } from '@/lib/saved-entities/actions'
 import { SKILL_NAME_MAX_LENGTH } from '@/lib/skills/import-export'
 import type { SkillDefinition } from '@/lib/skills/types'
@@ -24,7 +25,6 @@ import type { WidgetComponentProps } from '@/widgets/types'
 import { resolveEntityIdFromList } from '@/widgets/widget-contracts'
 import { SkillListItem } from '@/widgets/widgets/_shared/skill/components/skill-list-item'
 import { normalizeSkillName, resolveSkillId } from '@/widgets/widgets/_shared/skill/utils'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 
 export const SkillListMessage = WidgetStateMessage
 

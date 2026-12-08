@@ -1,6 +1,7 @@
 'use client'
 
 import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Check, Info, Loader2, Pencil, X } from 'lucide-react'
 import Image from 'next/image'
 import { useTranslations } from 'next-intl'
@@ -19,8 +20,11 @@ import {
   requestEmailChangeLink,
   useSession,
 } from '@/lib/auth-client'
+import { isTelemetryDisabled } from '@/lib/environment'
 import { createLogger } from '@/lib/logs/console/logger'
+import { sendTelemetry } from '@/lib/telemetry/client'
 import { useProfilePictureUpload } from '@/global-navbar/settings-modal/components/hooks/use-profile-picture-upload'
+import { setTelemetryEnabled } from '@/hooks/queries/general-settings'
 import { useGeneralStore } from '@/stores/settings/general/store'
 
 const logger = createLogger('AccountSettings')
@@ -216,33 +220,28 @@ export function AccountSettings() {
   const authRedirectUrls = useAuthRedirectUrls()
   const tAccount = useTranslations('workspace.settingsModal.account')
   const userId = session?.user?.id ?? null
+  const queryClient = useQueryClient()
   const [verification, setVerification] = useState<CurrentEmailVerification | null>(null)
 
-  // Telemetry state from general store
-  const storeIsLoading = useGeneralStore((state) => state.isLoading)
   const telemetryEnabled = useGeneralStore((state) => state.telemetryEnabled)
-  const isTelemetryLoading = useGeneralStore((state) => state.isTelemetryLoading)
-  const setTelemetryEnabled = useGeneralStore((state) => state.setTelemetryEnabled)
-  const isTelemetrySettingsLoading = storeIsLoading
-
-  const handleTelemetryToggle = (checked: boolean) => {
-    if (checked === telemetryEnabled || isTelemetryLoading) {
+  const telemetryDisabled = isTelemetryDisabled()
+  const isTelemetryLoading = useGeneralStore(
+    (state) =>
+      !userId ||
+      state.telemetryUserId !== userId ||
+      state.isLoading ||
+      state.pendingTelemetryUserIds.includes(userId)
+  )
+  const handleTelemetryToggle = async (checked: boolean) => {
+    if (!userId || telemetryDisabled || checked === telemetryEnabled || isTelemetryLoading) {
       return
     }
 
-    void setTelemetryEnabled(checked)
-
-    if (checked && typeof window !== 'undefined') {
-      fetch('/api/telemetry', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          category: 'consent',
-          action: 'enable_from_settings',
-          timestamp: new Date().toISOString(),
-        }),
-      }).catch(() => {
-        // Silently fail - this is just telemetry
+    if ((await setTelemetryEnabled(queryClient, userId, checked)) && checked) {
+      sendTelemetry({
+        category: 'consent',
+        action: 'enable_from_settings',
+        timestamp: new Date().toISOString(),
       })
     }
   }
@@ -556,7 +555,7 @@ export function AccountSettings() {
                             size='sm'
                             className='h-7 p-1 text-gray-500'
                             aria-label={tAccount('telemetry.tooltipLabel')}
-                            disabled={isTelemetrySettingsLoading || isTelemetryLoading}
+                            disabled={isTelemetryLoading}
                           >
                             <Info className='h-5 w-5' />
                           </Button>
@@ -569,9 +568,9 @@ export function AccountSettings() {
                   </div>
                   <Switch
                     id='telemetry'
-                    checked={telemetryEnabled}
+                    checked={!telemetryDisabled && telemetryEnabled}
                     onCheckedChange={handleTelemetryToggle}
-                    disabled={isTelemetrySettingsLoading || isTelemetryLoading}
+                    disabled={telemetryDisabled || isTelemetryLoading}
                   />
                 </div>
                 <p className='text-muted-foreground text-xs'>{tAccount('telemetry.body')}</p>

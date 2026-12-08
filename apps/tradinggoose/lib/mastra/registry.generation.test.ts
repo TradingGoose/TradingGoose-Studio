@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { getAvailableThinkingLevelsForModel } from '@mastra/code-sdk/thinking'
 import { getCatalogThinkingLevels } from '@mastra/code-sdk/thinking-catalog'
 import * as nativeCatalog from '@mastra/core/llm'
@@ -25,6 +26,8 @@ import {
 const originalRegistry = useModelRegistry.getState()
 
 beforeEach(() => {
+  // A regular file cannot serve as the CLI data directory, even on a writable workstation.
+  vi.stubEnv('MASTRA_APP_DATA_DIR', import.meta.filename)
   auth.mockResolvedValue({ success: true })
   managedServices.credentials.openai = { defaultApiKey: 'managed-openai-secret' }
 })
@@ -32,6 +35,7 @@ afterEach(() => {
   useModelRegistry.setState(originalRegistry)
   expect(managedServices.readConfig).not.toHaveBeenCalled()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
 })
 
 it('excludes every exact installed native embedding identity from generation and keeps embedding access', async () => {
@@ -83,9 +87,10 @@ it('retains sufficient native v1 generation identities and capabilities', async 
     expect(generation).toContainEqual(expect.objectContaining({ id, toolCall }))
     if (toolCall) await expect(assertListedModel(id, true)).resolves.toBeUndefined()
     else await expect(assertListedModel(id, true)).rejects.toMatchObject({ status: 400 })
-    expect(
-      generation.find((entry) => entry.id === id)?.reasoningOptions?.[0]?.values ?? []
-    ).toEqual(getCatalogThinkingLevels(id).filter((level) => level !== 'off'))
+    const option = generation.find((entry) => entry.id === id)?.reasoningOptions?.[0]
+    const activeLevels = getCatalogThinkingLevels(id).filter((level) => level !== 'off')
+    expect(option?.values ?? []).toEqual(activeLevels)
+    expect(option?.defaultValue).toBe(activeLevels[0])
   }
 })
 
@@ -159,14 +164,19 @@ it('offers active installed reasoning models to Agent and Copilot editors while 
   expect(getModelOptions().map(({ id }) => id)).toContain('openai/gpt-4o')
 })
 
-it('serves native generation and embedding discovery without exposing credentials', async () => {
+it('serves native generation and embedding discovery when directory creation is denied', async () => {
+  const mkdir = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => {
+    throw Object.assign(new Error('Mastra Code data directory is unavailable'), { code: 'ENOENT' })
+  })
   const response = await GET(new NextRequest('http://localhost/api/models'))
   expect(response.status).toBe(200)
   const body = await response.json()
   expect(body).toEqual(await getModelRegistry())
   expect(JSON.stringify(body)).not.toMatch(/not-contacted|apiKey|headers/)
   const embeddingResponse = await GET(new NextRequest('http://localhost/api/models?type=embedding'))
+  expect(embeddingResponse.status).toBe(200)
   expect(await embeddingResponse.json()).toEqual({ models: await getEmbeddingModelRegistry() })
+  expect(mkdir).not.toHaveBeenCalled()
 })
 
 it.each(['', '?type=embedding'])(

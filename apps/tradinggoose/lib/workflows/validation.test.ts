@@ -14,6 +14,7 @@ import { WaitBlock } from '@/blocks/blocks/wait'
 import { YouTubeBlock } from '@/blocks/blocks/youtube'
 import { ZepBlock } from '@/blocks/blocks/zep'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
+import { getWorkflowGraphIssue } from '@/stores/workflows/workflow/utils'
 import { sanitizeAgentBlocks, validateToolReference, validateWorkflowState } from './validation'
 
 const validationMocks = vi.hoisted(() => ({
@@ -82,7 +83,7 @@ describe('sanitizeAgentBlocks', () => {
   })
 
   it('retains ID-only custom tool selections and removes noncanonical runtime IDs', () => {
-    const { blocks, warnings } = sanitizeAgentBlocks({
+    const input = {
       agent_1: {
         type: 'agent',
         name: 'Agent',
@@ -92,11 +93,60 @@ describe('sanitizeAgentBlocks', () => {
           },
         },
       },
-    })
+    }
+    const { blocks, warnings } = sanitizeAgentBlocks(input)
 
     expect(warnings).toEqual(['Block Agent: removed 2 invalid tool(s)'])
     expect(blocks.agent_1.subBlocks.tools.value).toEqual([tool('custom_tool-1')])
+    expect(input.agent_1.subBlocks.tools.value).toEqual([
+      tool('custom_tool-1'),
+      tool(),
+      tool('tool-2'),
+    ])
   })
+
+  it.each([
+    {
+      name: 'valid tools',
+      value: Object.freeze([Object.freeze(tool('custom_tool-1'))]),
+      expected: [tool('custom_tool-1')],
+      warnings: [],
+    },
+    {
+      name: 'mixed valid and invalid tools',
+      value: Object.freeze([Object.freeze(tool('custom_tool-1')), Object.freeze(tool()), null]),
+      expected: [tool('custom_tool-1')],
+      warnings: ['Block Agent: removed 2 invalid tool(s)'],
+    },
+    { name: 'empty tools', value: Object.freeze([]), expected: [], warnings: [] },
+    {
+      name: 'a non-array value',
+      value: 'invalid',
+      expected: [],
+      warnings: ['Block Agent: tools value is not an array; resetting'],
+    },
+  ])(
+    'sanitizes $name from a frozen workflow without changing it',
+    ({ value, expected, warnings }) => {
+      const tools = Object.freeze({ id: 'tools', type: 'tool-input', value })
+      const input = Object.freeze({
+        agent_1: Object.freeze({
+          type: 'agent',
+          name: 'Agent',
+          subBlocks: Object.freeze({ tools }),
+        }),
+      })
+      const original = structuredClone(input)
+
+      const result = sanitizeAgentBlocks(input)
+
+      expect(result.blocks.agent_1.subBlocks.tools).toEqual({ ...tools, value: expected })
+      expect(result.blocks.agent_1.subBlocks.tools).not.toBe(tools)
+      expect(result.warnings).toEqual(warnings)
+      expect(validationMocks.loggerError).not.toHaveBeenCalled()
+      expect(input).toEqual(original)
+    }
+  )
 
   it('keeps unexpected validation details out of structured client errors', () => {
     const cause = new Error('database password=raw-secret')
@@ -137,6 +187,39 @@ describe('canonical sub-block validation', () => {
       inputs: { attempts: { type: 'number' }, message: { type: 'string' } },
     })
   })
+
+  it('rejects ambiguous names, circular parents and missing parents through workflow validation', () => {
+    validationMocks.getBlock.mockReturnValue(WaitBlock)
+    const state = workflowWithValues('wait', {})
+    state.blocks.other = { ...state.blocks.sample, id: 'other', name: 's a m p l e' }
+    expect(validateWorkflowState(state).errors).toContain('Duplicate block name s a m p l e')
+    state.blocks.other.name = 'Other'
+    state.blocks.sample.data = { parentId: 'other' }
+    state.blocks.other.data = { parentId: 'sample' }
+    expect(validateWorkflowState(state).errors).toContain('Circular block parenting at sample')
+    state.blocks.sample.data = { parentId: 'missing' }
+    expect(validateWorkflowState(state).errors).toContain('Missing parent block missing')
+  })
+
+  it('allows repeated ordinary blocks and distinct singleton trigger types', () => {
+    const state = workflowWithValues('wait', {})
+    state.blocks.other = { ...state.blocks.sample, id: 'other', name: 'Other' }
+    expect(getWorkflowGraphIssue(state.blocks)).toBeNull()
+    state.blocks.sample.type = 'input_trigger'
+    state.blocks.other.type = 'manual_trigger'
+    expect(getWorkflowGraphIssue(state.blocks)).toBeNull()
+  })
+
+  it.each(['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'])(
+    'rejects repeated %s blocks through workflow validation',
+    (type) => {
+      const state = workflowWithValues(type, {})
+      state.blocks.other = { ...state.blocks.sample, id: 'other', name: 'Other' }
+      expect(validateWorkflowState(state).errors).toContain(
+        `Duplicate single-instance trigger ${type}`
+      )
+    }
+  )
 
   it.each([
     ['attempts', 0],

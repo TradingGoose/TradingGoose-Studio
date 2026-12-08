@@ -644,7 +644,7 @@ describe('Socket Server Index Integration', () => {
       setWorkflowState(
         liveDoc,
         {
-          blocks: { keep: { id: 'keep', subBlocks: {} } as any },
+          blocks: { keep: { id: 'keep', type: 'function', name: 'Keep', subBlocks: {} } as any },
           edges: [],
           loops: {},
           parallels: {},
@@ -662,7 +662,9 @@ describe('Socket Server Index Integration', () => {
           headers: INTERNAL_MUTATION_HEADERS,
           body: JSON.stringify({
             workflowState: {
-              blocks: { replaced: { id: 'replaced' } },
+              blocks: {
+                replaced: { id: 'replaced', type: 'function', name: 'Replaced', subBlocks: {} },
+              },
               edges: [],
               loops: {},
               parallels: {},
@@ -676,6 +678,7 @@ describe('Socket Server Index Integration', () => {
       // A failed write must never leave connected clients ahead of the database:
       // the live session still holds the pre-command block.
       expect(response.statusCode).toBe(500)
+      expect(mockSaveWorkflowYjsDocToDb).toHaveBeenCalledOnce()
       const liveBlocks = extractPersistedStateFromDoc(peekDocument('workflow-connected')!).blocks
       expect(liveBlocks).toHaveProperty('keep')
       expect(liveBlocks).not.toHaveProperty('replaced')

@@ -9,6 +9,7 @@ import '@/lib/mastra/__test-utils__/managed-services'
  * resolving inputs and dependencies, and managing errors.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as clientTelemetry from '@/lib/telemetry/client'
 import type { BlockOutput, ParamType } from '@/blocks/types'
 import { Executor } from '@/executor'
 import {
@@ -559,8 +560,7 @@ describe('Executor', () => {
 
     it('records completed stream duration in state, logs, events, and telemetry', async () => {
       const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
-      const track = vi.fn()
-      vi.stubGlobal('window', { __TG_TRACK_EVENT: track })
+      const track = vi.spyOn(clientTelemetry, 'queueTelemetry')
       try {
         const onExecutionEvent = vi.fn()
         const executor = createTestExecutor(createMinimalWorkflow(), {
@@ -603,13 +603,16 @@ describe('Executor', () => {
             data: expect.objectContaining(completedTiming),
           })
         )
-        expect(track).toHaveBeenCalledWith(
-          'block_execution',
-          expect.objectContaining(completedTiming)
-        )
+        expect(track).toHaveBeenCalledWith({
+          category: 'workflow',
+          action: 'block_execution',
+          durationMs: 183,
+          iterationIndex: undefined,
+          success: true,
+        })
       } finally {
         clock.mockRestore()
-        vi.unstubAllGlobals()
+        track.mockRestore()
       }
     })
 

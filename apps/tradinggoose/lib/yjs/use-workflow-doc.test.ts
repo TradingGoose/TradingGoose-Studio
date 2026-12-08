@@ -2,12 +2,15 @@
 
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
+import { validateWorkflowToolLists, WORKFLOW_BLOCK_STATE } from './workflow-serializers'
 import {
   createWorkflowSnapshot,
   extractPersistedStateFromDoc,
+  getToolInputFields,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldsMap,
   setWorkflowState,
@@ -261,11 +264,10 @@ describe('useBlock', () => {
     })
     const targetRenders = renders.target
     await act(async () => {
-      const workflow = doc.getMap('workflow')
-      const blocks = workflow.get('blocks') as Record<string, any>
-      workflow.set('blocks', {
-        ...blocks,
-        neighbor: { ...blocks.neighbor, position: { x: 10, y: 20 } },
+      const neighbor = fields.get('neighbor')!
+      neighbor.set(WORKFLOW_BLOCK_STATE, {
+        ...neighbor.get(WORKFLOW_BLOCK_STATE),
+        position: { x: 10, y: 20 },
       })
     })
     expect(renders.target).toBe(targetRenders)
@@ -300,6 +302,179 @@ describe('useBlock', () => {
 })
 
 describe('useWorkflowMutations', () => {
+  it.each(['api_trigger', 'input_trigger', 'manual_trigger', 'chat_trigger'])(
+    'blocks duplicate %s additions without writing or affecting later edits',
+    async (type) => {
+      const doc = new Y.Doc()
+      const peer = new Y.Doc()
+      vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+        useWorkflowSession: () => ({
+          doc,
+          readWorkflowSnapshot: () => readWorkflowSnapshot(doc),
+          transactWorkflow: (fn: (d: Y.Doc) => void, origin = YJS_ORIGINS.USER) =>
+            doc.transact(() => fn(doc), origin),
+        }),
+      }))
+      const { useWorkflowEditorActions } = await import(
+        '@/hooks/workflow/use-workflow-editor-actions'
+      )
+      let actions!: ReturnType<typeof useWorkflowEditorActions>
+      function Harness() {
+        actions = useWorkflowEditorActions()
+        return null
+      }
+      renderToStaticMarkup(React.createElement(Harness))
+      actions.collaborativeAddBlock('loop', 'loop', 'Loop', { x: 0, y: 0 })
+      actions.collaborativeAddBlock('trigger', type, 'Original', { x: 0, y: 0 })
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+      const updates = vi.fn((update: Uint8Array) => {
+        Y.applyUpdate(peer, update)
+        validateWorkflowToolLists(getToolInputFields, peer)
+      })
+      doc.on('update', updates)
+      const before = readWorkflowSnapshot(doc)
+      actions.collaborativeDuplicateBlock('trigger')
+      actions.collaborativeAddBlock(
+        'duplicate',
+        type,
+        'Duplicate',
+        { x: 0, y: 0 },
+        undefined,
+        'loop',
+        'parent',
+        { id: 'auto', source: 'loop', target: 'duplicate' }
+      )
+      expect(updates).not.toHaveBeenCalled()
+      expect(readWorkflowSnapshot(doc)).toEqual(before)
+      expect(readWorkflowSubBlockFieldsMap(doc).has('duplicate')).toBe(false)
+
+      actions.collaborativeRemoveBlock('trigger')
+      actions.collaborativeAddBlock('replacement', type, 'Replacement', { x: 0, y: 0 })
+      actions.collaborativeAddBlock('webhook', 'generic_webhook', 'Webhook', { x: 0, y: 0 })
+      actions.collaborativeDuplicateBlock('webhook')
+      expect(readWorkflowSnapshot(peer).blocks.replacement.type).toBe(type)
+      expect(
+        Object.values(readWorkflowSnapshot(peer).blocks).filter(
+          (block) => block.type === 'generic_webhook'
+        )
+      ).toHaveLength(2)
+      doc.destroy()
+      peer.destroy()
+    }
+  )
+
+  it('activates a block and its automatic connection in one editor update', async () => {
+    const doc = new Y.Doc()
+    const peer = new Y.Doc()
+    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+      useWorkflowSession: () => ({
+        doc,
+        transactWorkflow: (fn: (d: Y.Doc) => void, origin = YJS_ORIGINS.USER) =>
+          doc.transact(() => fn(doc), origin),
+      }),
+    }))
+    const { useWorkflowEditorActions } = await import(
+      '@/hooks/workflow/use-workflow-editor-actions'
+    )
+    let actions!: ReturnType<typeof useWorkflowEditorActions>
+    function Harness() {
+      actions = useWorkflowEditorActions()
+      return null
+    }
+    renderToStaticMarkup(React.createElement(Harness))
+    actions.collaborativeAddBlock('source', 'function', 'Source', { x: 0, y: 0 })
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+    const updates = vi.fn((update: Uint8Array, origin: unknown) => {
+      Y.applyUpdate(peer, update)
+      if (origin === YJS_ORIGINS.SYSTEM) {
+        expect(readWorkflowSnapshot(peer).blocks.added).toBeUndefined()
+        expect(readWorkflowSnapshot(peer).edges).toEqual([])
+      }
+    })
+    doc.on('update', updates)
+    const edge = { id: 'auto', source: 'source', target: 'added' }
+    actions.collaborativeAddBlock(
+      'added',
+      'function',
+      'Function 1',
+      { x: 100, y: 0 },
+      undefined,
+      undefined,
+      undefined,
+      edge
+    )
+    expect(updates).toHaveBeenCalledTimes(2)
+    expect(updates.mock.calls.map(([, origin]) => origin)).toEqual([
+      YJS_ORIGINS.SYSTEM,
+      YJS_ORIGINS.USER,
+    ])
+    expect(readWorkflowSnapshot(peer).blocks.added.name).toBe('Function 1')
+    expect(readWorkflowSnapshot(peer).edges).toEqual([edge])
+    const beforeDuplicate = readWorkflowSnapshot(doc)
+    updates.mockClear()
+    actions.collaborativeAddBlock('added', 'agent', 'Replacement', { x: 900, y: 0 })
+    expect(updates).not.toHaveBeenCalled()
+    expect(readWorkflowSnapshot(doc)).toEqual(beforeDuplicate)
+    doc.destroy()
+    peer.destroy()
+  })
+
+  it.each([
+    [1, false],
+    [1, true],
+    [3, false],
+    [3, true],
+  ] as const)(
+    'retains a concurrent deletion and move (removing client=%i, move first=%s)',
+    async (removingId, moveFirst) => {
+      const removing = new Y.Doc()
+      const moving = new Y.Doc()
+      removing.clientID = removingId
+      moving.clientID = 2
+      let doc = removing
+      vi.doMock('@/lib/yjs/workflow-session-host', () => ({
+        useWorkflowSession: () => ({
+          doc,
+          transactWorkflow: (fn: (d: Y.Doc) => void) => doc.transact(() => fn(doc)),
+        }),
+      }))
+      const { useWorkflowMutations } = await import('./use-workflow-doc')
+      let mutations!: ReturnType<typeof useWorkflowMutations>
+      function Harness() {
+        mutations = useWorkflowMutations()
+        return null
+      }
+      renderToStaticMarkup(React.createElement(Harness))
+      mutations.addBlock('agent', 'agent', 'Agent', { x: 0, y: 0 })
+      mutations.addBlock('other', 'function', 'Other', { x: 0, y: 0 })
+      const seed = Y.encodeStateAsUpdate(removing)
+      const base = Y.encodeStateVector(removing)
+      Y.applyUpdate(moving, seed)
+      mutations.removeBlock('agent')
+      doc = moving
+      renderToStaticMarkup(React.createElement(Harness))
+      const position = { x: 10, y: 20 }
+      mutations.updateBlockPosition('agent', position)
+      mutations.updateBlockPosition('other', position)
+
+      const room = new Y.Doc()
+      Y.applyUpdate(room, seed)
+      for (const peer of moveFirst ? [moving, removing] : [removing, moving]) {
+        room.transact((transaction) => {
+          Y.applyUpdate(room, Y.encodeStateAsUpdate(peer, base))
+          validateWorkflowToolLists(getToolInputFields, room, transaction)
+        })
+      }
+      const reopened = new Y.Doc()
+      Y.applyUpdate(reopened, Y.encodeStateAsUpdate(room))
+      validateWorkflowToolLists(getToolInputFields, reopened)
+      const { blocks } = readWorkflowSnapshot(reopened)
+      expect(Object.keys(blocks)).toEqual(['other'])
+      expect(blocks.other.position).toEqual(position)
+      for (const peer of [removing, moving, room, reopened]) peer.destroy()
+    }
+  )
+
   async function mountContainerEditor(
     type: 'loop' | 'parallel',
     textFieldId = 'whileCondition',
@@ -431,17 +606,13 @@ describe('useWorkflowMutations', () => {
         )
       )
       expectPersisted(['child'])
-      await act(async () => editor.mutations.setBlockTriggerMode('upstream', true))
+      await act(async () => editor.mutations.toggleBlockEnabled('upstream'))
       expectPersisted(['child'])
 
       await act(async () => editor.mutations.updateParentId('child', 'other-container', 'parent'))
       expect(expectPersisted([])[mapKey]['other-container'].nodes).toEqual(['child'])
 
-      await act(async () => {
-        editor.mutations.updateParentIds([
-          { id: 'child', parentId: 'container-1', extent: 'parent' },
-        ])
-      })
+      await act(async () => editor.mutations.updateParentId('child', 'container-1', 'parent'))
       expect(expectPersisted(['child'])[mapKey]['other-container'].nodes).toEqual([])
 
       await act(async () => {
@@ -530,6 +701,7 @@ describe('useWorkflowMutations', () => {
     'updates $type counts and derived execution state in one undoable transaction',
     async ({ type, fieldId, mapKey }) => {
       const editor = await mountContainerEditor(type)
+      const instanceId = readWorkflowSnapshot(editor.doc).blocks['container-1'].data?.instanceId
       const undoManager = new Y.UndoManager(
         [editor.workflowMap, readWorkflowSubBlockFieldsMap(editor.doc)],
         {
@@ -547,6 +719,7 @@ describe('useWorkflowMutations', () => {
 
       expect(changes).toHaveBeenCalledTimes(1)
       expect(readWorkflowSnapshot(editor.doc).blocks['container-1'].data).toEqual({
+        instanceId,
         width: 400,
         height: 300,
       })
@@ -597,7 +770,6 @@ describe('useWorkflowMutations', () => {
 
   it('supports custom origins when updating block positions', async () => {
     const doc = new Y.Doc()
-    const workflowMap = doc.getMap('workflow')
     setWorkflowState(
       doc,
       createWorkflowSnapshot({
@@ -647,7 +819,7 @@ describe('useWorkflowMutations', () => {
     })
 
     expect(transactWorkflow).toHaveBeenCalledWith(expect.any(Function), YJS_ORIGINS.SYSTEM)
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.position).toEqual({
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].position).toEqual({
       x: 30,
       y: 40,
     })
@@ -657,7 +829,7 @@ describe('useWorkflowMutations', () => {
     })
 
     expect(transactWorkflow).toHaveBeenLastCalledWith(expect.any(Function), YJS_ORIGINS.USER)
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.position).toEqual({
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].position).toEqual({
       x: 50,
       y: 60,
     })
@@ -695,15 +867,12 @@ describe('useWorkflowMutations', () => {
       mutations?.deleteVariable('variable-1'),
       mutations?.duplicateVariable('variable-1'),
     ]).toEqual(['', false, false, null])
-    mutations?.replaceWorkflowState({ blocks: {}, edges: [], loops: {}, parallels: {} })
-
-    expect(transactWorkflow).toHaveBeenCalledTimes(5)
+    expect(transactWorkflow).toHaveBeenCalledTimes(4)
     expect(Y.encodeStateAsUpdate(doc)).toEqual(before)
   })
 
   it('allows typed block names unless another block already uses the normalized name', async () => {
     const doc = new Y.Doc()
-    const workflowMap = doc.getMap('workflow')
     setWorkflowState(
       doc,
       createWorkflowSnapshot({
@@ -763,7 +932,7 @@ describe('useWorkflowMutations', () => {
       mutations?.updateBlockName('block-1', 'Block 1')
     })
 
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.name).toBe('Block 1')
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].name).toBe('Block 1')
 
     const updateSpy = vi.fn()
     doc.on('update', updateSpy)
@@ -777,7 +946,7 @@ describe('useWorkflowMutations', () => {
       mutations?.updateBlockName('block-1', 'Block 2')
     })
 
-    expect((workflowMap.get('blocks') as Record<string, any>)['block-1']?.name).toBe('Block 1')
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].name).toBe('Block 1')
   })
 
   it('rewrites block-name references in subBlocks and text fields when renaming a block', async () => {
@@ -866,65 +1035,33 @@ describe('useWorkflowMutations', () => {
   })
 
   it('clears parent-specific data when detaching a block from a container', async () => {
-    const doc = new Y.Doc()
-    setWorkflowState(
-      doc,
-      createWorkflowSnapshot({
-        blocks: {
-          'block-1': {
-            id: 'block-1',
-            type: 'script',
-            name: 'Script 1',
-            enabled: true,
-            position: { x: 10, y: 20 },
-            subBlocks: {},
-            outputs: {},
-            locked: true,
-            data: {
-              parentId: 'loop-1',
-              extent: 'parent',
-              width: 350,
-              height: 180,
-            },
-          },
-        },
-      })
-    )
-
-    const session = {
-      doc,
-      transactWorkflow: (fn: (d: Y.Doc) => void, origin?: string) => {
-        doc.transact(() => fn(doc), origin ?? YJS_ORIGINS.USER)
-      },
-    }
-
-    vi.resetModules()
-    vi.doMock('@/lib/yjs/workflow-session-host', () => ({
-      useOptionalWorkflowSession: () => session,
-      useWorkflowSession: () => session,
-    }))
-
-    const { useWorkflowMutations } = await import('./use-workflow-doc')
-
-    let mutations: ReturnType<typeof useWorkflowMutations> | null = null
-    function Harness() {
-      mutations = useWorkflowMutations()
-      return null
-    }
-
-    container = document.createElement('div')
-    document.body.appendChild(container)
-    root = createRoot(container)
-
+    const { doc, mutations } = await mountContainerEditor('loop')
     await act(async () => {
-      root?.render(React.createElement(Harness))
+      mutations.addBlock(
+        'block-1',
+        'function',
+        'Function 1',
+        { x: 10, y: 20 },
+        { width: 350, height: 180 },
+        'container-1',
+        'parent',
+        { locked: true }
+      )
+    })
+    const instanceId = readWorkflowSnapshot(doc).blocks['block-1'].data?.instanceId
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].data).toEqual({
+      instanceId,
+      parentId: 'container-1',
+      extent: 'parent',
+      width: 350,
+      height: 180,
+    })
+    await act(async () => {
+      mutations.updateParentId('block-1', '', 'parent')
     })
 
-    await act(async () => {
-      mutations?.updateParentId('block-1', '', 'parent')
-    })
-
-    expect(readWorkflowSnapshot(doc).blocks['block-1']).toMatchObject({ data: {}, locked: true })
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].data).toEqual({ instanceId })
+    expect(readWorkflowSnapshot(doc).blocks['block-1'].locked).toBe(true)
   })
 })
 
@@ -996,7 +1133,7 @@ describe('useWorkflowField', () => {
     for (const client of clients) client.destroy()
   })
 
-  it('keeps provider and synthetic field edits undoable through removal and clear', async () => {
+  it('keeps provider and synthetic field edits undoable through removal and replacement', async () => {
     vi.resetModules()
     const fields = await import('./workflow-session')
     const doc = new Y.Doc()
@@ -1086,11 +1223,13 @@ describe('useWorkflowField', () => {
     expect(field.yText).toBe(sharedText)
 
     await act(async () => mutations.removeBlock('block-1'))
-    expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
+    expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     await act(async () => mutations.addBlock('block-1', 'function', 'Script', { x: 0, y: 0 }))
+    expect(field.yText).not.toBe(sharedText)
     expect(field.value).toBe('return 1')
-    await act(async () => mutations.clear())
-    expect(readWorkflowSubBlockFieldsMap(doc).size).toBe(0)
+    await act(async () =>
+      fields.setWorkflowState(doc, fields.createWorkflowSnapshot(), YJS_ORIGINS.SYSTEM)
+    )
     expect(readWorkflowSnapshot(doc).blocks).toEqual({})
     undo.destroy()
   })

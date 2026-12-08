@@ -382,6 +382,7 @@ it('retains a nested native tool callback scope instead of trusting its input id
           required: ['context'],
         },
         params: { model: 'openai/gpt-4.1' },
+        configuredParamIds: ['model'],
       },
     ],
     { ...createMinimalWorkflow().blocks[1], id: 'agent-block' },

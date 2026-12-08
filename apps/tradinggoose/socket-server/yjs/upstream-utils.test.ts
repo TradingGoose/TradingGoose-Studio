@@ -14,6 +14,7 @@ import {
   type ReviewTargetDescriptor,
   YJS_CLOSE_CODE_DOCUMENT_REJECTED,
 } from '@/lib/copilot/review-sessions/types'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import {
   getDashboardWidgetMap,
   readDashboardWidgetDocument,
@@ -26,6 +27,31 @@ import {
   YJS_MESSAGE_LIFECYCLE,
 } from '@/lib/yjs/lifecycle-protocol'
 import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
+import { rewriteWorkflowContentReferences } from '@/lib/yjs/workflow-reference-rewrite'
+import {
+  readToolRows,
+  setToolRows,
+  TOOL_LIST_ID,
+  type ToolFields,
+  validateWorkflowToolLists,
+  WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
+  WORKFLOW_SUB_BLOCK_FIELDS,
+} from '@/lib/yjs/workflow-serializers'
+import {
+  createWorkflowSnapshot,
+  getToolInputFields,
+  readWorkflowSnapshot,
+  readWorkflowSnapshotCloned,
+  setWorkflowBlock,
+  setWorkflowState,
+  setWorkflowSubBlockValues,
+} from '@/lib/yjs/workflow-session'
+import { getBlock } from '@/blocks/registry'
+import { InputResolver } from '@/executor/resolver/resolver'
+import { Serializer } from '@/serializer'
+import { getUniqueBlockName, normalizeBlockName } from '@/stores/workflows/utils'
+import type { BlockState } from '@/stores/workflows/workflow/types'
 import {
   acquireDocument,
   cleanupAllDocuments,
@@ -40,6 +66,8 @@ import {
   setDocumentReconciler,
   setupWSConnection,
 } from './upstream-utils'
+
+vi.unmock('@/blocks/registry')
 
 const accessMocks = vi.hoisted(() => ({ verifyReviewTargetAccess: vi.fn() }))
 const fenceMocks = vi.hoisted(() => {
@@ -606,14 +634,418 @@ describe('realtime shutdown', () => {
 })
 
 describe('document mutation queue', () => {
+  it('reuses validation state across incremental edits and rejects against current server state', async () => {
+    const sender = new TestSocket()
+    const peer = new TestSocket()
+    const client = new Y.Doc()
+    const validateDocument = vi.fn((candidate: Y.Doc) => {
+      const fields = candidate.getMap('fields')
+      if (fields.get('locked') && fields.get('forbidden')) throw new Error('Field is locked')
+    })
+    try {
+      const sessionId = 'incremental-validation'
+      const doc = await acquireDocument(
+        sessionId,
+        { initialize: () => ({ validateDocument }) },
+        (doc) => {
+          for (const socket of [sender, peer]) {
+            setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+              doc,
+              userId: 'user-1',
+              accessMode: 'write',
+              descriptor: buildSavedEntityDescriptor('workflow', sessionId, 'workspace-1'),
+            })
+          }
+          return doc
+        }
+      )
+
+      const updates: Uint8Array[] = []
+      client.on('update', (update: Uint8Array) => updates.push(update))
+      const title = client.getText('title')
+      title.insert(0, 'A')
+      title.insert(1, 'B')
+      title.insert(2, 'C')
+      // The second character references the first. Deliver its dependency in the next frame.
+      for (const index of [1, 0, 2]) sender.emit('message', createSyncUpdateMessage(updates[index]))
+      await vi.waitFor(() => expect(doc.getText('title').toString()).toBe('ABC'))
+      const candidates = validateDocument.mock.calls.map(([candidate]) => candidate)
+      expect(candidates.length).toBeGreaterThanOrEqual(2)
+      expect(new Set(candidates).size).toBe(1)
+      const subscriptions = vi.spyOn(candidates[0], 'on')
+      for (const character of 'DEF') {
+        title.insert(title.length, character)
+        sender.emit('message', createSyncUpdateMessage(updates.at(-1)!))
+      }
+      await vi.waitFor(() => expect(doc.getText('title').toString()).toBe('ABCDEF'))
+      expect(subscriptions).not.toHaveBeenCalledWith('destroy', expect.any(Function))
+      subscriptions.mockRestore()
+
+      doc.transact(() => doc.getMap('fields').set('locked', true), YJS_ORIGINS.SYSTEM)
+      const sentBeforeRejection = peer.send.mock.calls.length
+      sender.emit('message', createSyncUpdateMessage(createFieldsUpdate(doc, 'forbidden', true)))
+      await vi.waitFor(() =>
+        expect(sender.close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
+        )
+      )
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+      expect(peer.send).toHaveBeenCalledTimes(sentBeforeRejection)
+
+      peer.emit('message', createSyncUpdateMessage(createFieldsUpdate(doc, 'allowed', true)))
+      await vi.waitFor(() => expect(doc.getMap('fields').get('allowed')).toBe(true))
+
+      const fields = client.getMap('fields')
+      fields.set('prerequisite', true)
+      const prerequisite = updates.at(-1)!
+      fields.set('forbidden', true)
+      // The server receives the second write first. The socket frame would make it visible.
+      Y.applyUpdate(doc, updates.at(-1)!, YJS_ORIGINS.SYSTEM)
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+      peer.emit('message', createSyncUpdateMessage(prerequisite))
+      await vi.waitFor(() =>
+        expect(peer.close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
+        )
+      )
+      expect(doc.getMap('fields').has('prerequisite')).toBe(false)
+      expect(doc.getMap('fields').has('forbidden')).toBe(false)
+    } finally {
+      sender.emit('close')
+      peer.emit('close')
+      client.destroy()
+    }
+  })
+
+  it.each(
+    [
+      'rename',
+      'aggregated',
+      'loop-add',
+      'loop-move',
+      'parallel-add',
+      'parallel-move',
+      'edge-add',
+      'edge-connect',
+    ].flatMap((scenario) => [false, true].map((reverse) => ({ scenario, reverse })))
+  )(
+    'rejects conflicting workflow $scenario updates without modifying accepted edits (reverse=$reverse)',
+    async ({ scenario, reverse }) => {
+      const clients = [new Y.Doc(), new Y.Doc()]
+      const sockets = [new TestSocket(), new TestSocket()]
+      const [first, second] = reverse ? [1, 0] : [0, 1]
+      const containerField =
+        scenario === 'parallel-add'
+          ? { id: 'distribution', before: '[1]', after: '[2]' }
+          : { id: 'whileCondition', before: 'true', after: 'false' }
+      const block = (id: string, type: string, name: string): BlockState => ({
+        id,
+        type,
+        name,
+        position: { x: 0, y: 0 },
+        enabled: true,
+        outputs: {},
+        subBlocks: buildInitialSubBlockStates(getBlock(type)!.subBlocks) as BlockState['subBlocks'],
+      })
+      const blocks: Record<string, BlockState> = { notes: block('notes', 'function', 'Notes') }
+      if (scenario === 'rename') {
+        blocks.a = block('a', 'function', 'Alpha')
+        blocks.b = block('b', 'function', 'Beta')
+        blocks.consumer = block('consumer', 'agent', 'Consumer')
+      } else if (scenario !== 'aggregated') {
+        blocks.container = block(
+          'container',
+          scenario.startsWith('edge-') ? 'function' : scenario.split('-')[0],
+          'Container'
+        )
+        if (scenario.endsWith('-move') || scenario === 'edge-connect')
+          blocks.child = block('child', 'function', 'Child')
+      }
+      setWorkflowState(clients[0], createWorkflowSnapshot({ blocks }))
+      setWorkflowSubBlockValues(clients[0], [
+        { blockId: 'notes', subBlockId: 'code', value: 'base' },
+        ...(scenario === 'rename'
+          ? [
+              { blockId: 'consumer', subBlockId: 'systemPrompt', value: '<alpha.result>' },
+              { blockId: 'consumer', subBlockId: 'userPrompt', value: '<beta.result>' },
+            ]
+          : []),
+        ...(['loop-add', 'parallel-add'].includes(scenario)
+          ? [{ blockId: 'container', subBlockId: containerField.id, value: containerField.before }]
+          : []),
+      ])
+      const seed = Y.encodeStateAsUpdate(clients[0])
+      Y.applyUpdate(clients[1], seed)
+      const undoManagers = clients.map(
+        (client) =>
+          new Y.UndoManager([
+            client.getMap('workflow'),
+            client.getMap(WORKFLOW_SUB_BLOCK_FIELDS),
+            client.getMap('variables'),
+          ])
+      )
+      for (const [index, socket] of sockets.entries()) {
+        socket.send.mockImplementation((message, _options, callback) => {
+          const decoder = decoding.createDecoder(message)
+          if (decoding.readVarUint(decoder) === 0)
+            syncProtocol.readSyncMessage(
+              decoder,
+              encoding.createEncoder(),
+              clients[index],
+              'server'
+            )
+          callback?.()
+        })
+      }
+      try {
+        const sessionId = 'workflow-conflict'
+        const doc = await acquireDocument(
+          sessionId,
+          {
+            workspaceId: 'workspace-1',
+            initialize: () => ({
+              state: seed,
+              validateDocument: validateWorkflowToolLists.bind(null, getToolInputFields),
+            }),
+          },
+          (doc) => {
+            for (const socket of sockets)
+              setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+                doc,
+                userId: 'user-1',
+                accessMode: 'write',
+                descriptor: buildSavedEntityDescriptor('workflow', sessionId, 'workspace-1'),
+              })
+            return doc
+          }
+        )
+        const transmit = async (index: number, update: Uint8Array) => {
+          sockets[index].emit('message', createSyncUpdateMessage(update))
+          await runDocumentMutation(doc, () => undefined, false)
+        }
+        const beforeNotes = Y.encodeStateVector(clients[first])
+        setWorkflowSubBlockValues(clients[first], [
+          { blockId: 'notes', subBlockId: 'code', value: 'kept' },
+        ])
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeNotes))
+        expect(readWorkflowSnapshot(doc).blocks.notes.subBlocks.code.value).toBe('kept')
+
+        const peerPrompt = first === 0 ? 'userPrompt' : 'systemPrompt'
+        if (scenario === 'rename') {
+          undoManagers[first].stopCapturing()
+          const beforePrompt = Y.encodeStateVector(clients[first])
+          setWorkflowSubBlockValues(clients[first], [
+            {
+              blockId: 'consumer',
+              subBlockId: peerPrompt,
+              value: first === 0 ? 'Hello <beta.result>' : 'Hello <alpha.result>',
+            },
+          ])
+          await transmit(first, Y.encodeStateAsUpdate(clients[first], beforePrompt))
+          undoManagers[first].stopCapturing()
+        }
+
+        const updates = clients.map((client, index) => {
+          const before = Y.encodeStateVector(client)
+          const id = index === 0 ? 'a' : 'b'
+          const current = readWorkflowSnapshot(client).blocks
+          client.transact(() => {
+            if (scenario === 'rename') {
+              setWorkflowBlock(client, id, {
+                ...current[id],
+                name: index === 0 ? 'Same Name' : 's a m e n a m e',
+              })
+              rewriteWorkflowContentReferences(
+                client,
+                new RegExp(`<${normalizeBlockName(current[id].name)}(?=(?:>|\\.))`, 'gi'),
+                '<samename'
+              )
+            } else if (scenario === 'aggregated') {
+              const name = getUniqueBlockName('Function', current)
+              setWorkflowBlock(client, id, block(id, 'function', name))
+              client
+                .getMap('workflow')
+                .set('edges', [{ id: `edge-${id}`, source: 'notes', target: id }])
+            } else if (index === 0) {
+              client
+                .getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
+                .get('container')!
+                .set(WORKFLOW_BLOCK_DELETED, true)
+            } else if (scenario.startsWith('edge-')) {
+              if (scenario === 'edge-add')
+                setWorkflowBlock(client, 'child', block('child', 'function', 'Child'))
+              client
+                .getMap('workflow')
+                .set('edges', [
+                  scenario === 'edge-add'
+                    ? { id: 'edge', source: 'container', target: 'child' }
+                    : { id: 'edge', source: 'child', target: 'container' },
+                ])
+            } else {
+              setWorkflowBlock(client, 'child', {
+                ...(current.child ?? block('child', 'function', 'Child')),
+                data: { parentId: 'container', extent: 'parent' },
+              })
+            }
+          })
+          // Two local transactions share one transport update, so compensation rolls back both.
+          if (scenario === 'aggregated' && index === second)
+            setWorkflowSubBlockValues(client, [
+              { blockId: 'notes', subBlockId: 'code', value: 'bundled' },
+            ])
+          if (scenario === 'rename' && index === second) {
+            setWorkflowBlock(client, 'notes', { ...current.notes, position: { x: 10, y: 20 } })
+            client
+              .getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS)
+              .get('notes')!
+              .set(WORKFLOW_BLOCK_DELETED, true)
+          }
+          return Y.encodeStateAsUpdate(client, before)
+        })
+        await transmit(first, updates[first])
+        let accepted = readWorkflowSnapshotCloned(doc)
+        if (scenario === 'aggregated')
+          expect(accepted.edges).toEqual([
+            {
+              id: `edge-${first === 0 ? 'a' : 'b'}`,
+              source: 'notes',
+              target: first === 0 ? 'a' : 'b',
+            },
+          ])
+        if (scenario.includes('-')) {
+          expect(Boolean(accepted.blocks.container)).toBe(first === 1)
+          if (scenario.startsWith('edge-')) {
+            expect(accepted.edges).toHaveLength(first === 1 ? 1 : 0)
+          } else {
+            expect(accepted.blocks.child?.data?.parentId).toBe(
+              first === 1 ? 'container' : undefined
+            )
+          }
+        }
+        let delayedFieldEdit: Uint8Array | undefined
+        if (scenario === 'rename' || (['loop-add', 'parallel-add'].includes(scenario) && reverse)) {
+          undoManagers[first].stopCapturing()
+          const beforeFieldEdit = Y.encodeStateVector(clients[first])
+          setWorkflowSubBlockValues(clients[first], [
+            scenario === 'rename'
+              ? { blockId: 'consumer', subBlockId: peerPrompt, value: '' }
+              : {
+                  blockId: 'container',
+                  subBlockId: containerField.id,
+                  value: containerField.after,
+                },
+          ])
+          delayedFieldEdit = Y.encodeStateAsUpdate(clients[first], beforeFieldEdit)
+        }
+        for (const socket of sockets) socket.send.mockClear()
+        await transmit(second, updates[second])
+        expect(sockets[second].close).toHaveBeenCalledWith(
+          YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+          'Canonical document rejected'
+        )
+        expect(sockets[first].close).not.toHaveBeenCalled()
+        expect(readWorkflowSnapshot(doc)).toEqual(accepted)
+        for (const socket of sockets) expect(socket.send).not.toHaveBeenCalled()
+        if (delayedFieldEdit) {
+          await transmit(first, delayedFieldEdit)
+          if (scenario === 'rename') accepted.blocks.consumer.subBlocks[peerPrompt].value = ''
+          else accepted.blocks.container.subBlocks[containerField.id].value = containerField.after
+        }
+        for (const client of [doc, clients[first]]) {
+          validateWorkflowToolLists(getToolInputFields, client)
+          expect(readWorkflowSnapshot(client)).toEqual(accepted)
+        }
+        expect(accepted.blocks.notes.subBlocks.code.value).toBe('kept')
+        if (scenario === 'rename') {
+          const serialized = new Serializer().serializeWorkflow(
+            accepted.blocks,
+            accepted.edges,
+            accepted.loops,
+            accepted.parallels
+          )
+          const resolver = new InputResolver(
+            serialized,
+            {},
+            {},
+            new Map([['consumer', new Set(['a', 'b'])]])
+          )
+          const context = {
+            blockStates: new Map([
+              ['a', { output: { result: 'A' } }],
+              ['b', { output: { result: 'B' } }],
+            ]),
+          }
+          const consumer = serialized.blocks.find((block) => block.id === 'consumer')!
+          expect(
+            ['systemPrompt', 'userPrompt'].map((field) =>
+              resolver.resolveBlockReferences(
+                accepted.blocks.consumer.subBlocks[field].value as string,
+                context as any,
+                consumer,
+                { native: true }
+              )
+            )
+          ).toEqual(first === 0 ? ['A', ''] : ['', 'B'])
+        }
+        if (scenario === 'rename') {
+          for (const expected of [
+            first === 0 ? 'Hello <beta.result>' : 'Hello <alpha.result>',
+            first === 0 ? 'Hello <beta.result>' : 'Hello <alpha.result>',
+            first === 0 ? '<beta.result>' : '<alpha.result>',
+          ]) {
+            const beforeUndo = Y.encodeStateVector(clients[first])
+            expect(undoManagers[first].undo()).not.toBeNull()
+            await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeUndo))
+            for (const client of [doc, clients[first]]) {
+              validateWorkflowToolLists(getToolInputFields, client)
+              expect(readWorkflowSnapshot(client).blocks.consumer.subBlocks[peerPrompt].value).toBe(
+                expected
+              )
+            }
+          }
+          expect(readWorkflowSnapshot(doc).blocks.a.name).toBe('Alpha')
+          expect(readWorkflowSnapshot(doc).blocks.b.name).toBe('Beta')
+          accepted = readWorkflowSnapshotCloned(doc)
+        }
+        const fresh = new Y.Doc()
+        Y.applyUpdate(fresh, Y.encodeStateAsUpdate(doc))
+        validateWorkflowToolLists(getToolInputFields, fresh)
+        expect(readWorkflowSnapshot(fresh)).toEqual(accepted)
+        fresh.destroy()
+        undoManagers[first].stopCapturing()
+        const beforeRetry = Y.encodeStateVector(clients[first])
+        setWorkflowSubBlockValues(clients[first], [
+          { blockId: 'notes', subBlockId: 'code', value: 'after-conflict' },
+        ])
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeRetry))
+        for (const client of [doc, clients[first]])
+          expect(readWorkflowSnapshot(client).blocks.notes.subBlocks.code.value).toBe(
+            'after-conflict'
+          )
+        const beforeUndo = Y.encodeStateVector(clients[first])
+        undoManagers[first].undo()
+        await transmit(first, Y.encodeStateAsUpdate(clients[first], beforeUndo))
+        for (const client of [doc, clients[first]])
+          expect(readWorkflowSnapshot(client)).toEqual(accepted)
+      } finally {
+        for (const manager of undoManagers) manager.destroy()
+        for (const socket of sockets) socket.emit('close')
+        for (const client of clients) client.destroy()
+      }
+    }
+  )
+
   async function expectRejectedUpdate(input: {
     sessionId: string
     descriptor: ReviewTargetDescriptor
     seed: (doc: Y.Doc) => void
     prepareLive?: (doc: Y.Doc) => void
     mutate: (doc: Y.Doc) => void
-    read: (doc: Y.Doc) => unknown
+    read: (doc: Y.Doc, transaction?: Y.Transaction) => unknown
     afterReject?: () => void
+    checkPeer?: (doc: Y.Doc, peer: TestSocket) => Promise<void>
   }) {
     const source = new Y.Doc()
     const sender = new TestSocket()
@@ -631,19 +1063,15 @@ describe('document mutation queue', () => {
           }),
         },
         (doc) => {
-          setupWSConnection(sender as unknown as WebSocket, {} as IncomingMessage, {
-            doc,
-            userId: 'user-1',
-            accessMode: 'write',
-            descriptor: input.descriptor,
-            onDocumentUpdate: persist,
-          })
-          setupWSConnection(peer as unknown as WebSocket, {} as IncomingMessage, {
-            doc,
-            userId: 'user-1',
-            accessMode: 'write',
-            descriptor: input.descriptor,
-          })
+          for (const socket of [sender, peer]) {
+            setupWSConnection(socket as unknown as WebSocket, {} as IncomingMessage, {
+              doc,
+              userId: 'user-1',
+              accessMode: 'write',
+              descriptor: input.descriptor,
+              onDocumentUpdate: persist,
+            })
+          }
           return doc
         }
       )
@@ -667,12 +1095,89 @@ describe('document mutation queue', () => {
       expect(peer.send).toHaveBeenCalledTimes(sentBeforeRejection)
       expect(sender.send).toHaveBeenCalledTimes(senderMessagesBeforeRejection)
       expect(persist).not.toHaveBeenCalled()
+      await input.checkPeer?.(doc, peer)
     } finally {
       sender.emit('close')
       peer.emit('close')
       source.destroy()
     }
   }
+
+  const slot = 'builtin:serper'
+  const tool = { type: 'serper', toolId: 'serper_search', instanceId: `${slot}:list-1:0` }
+  const invalidToolWrites = [
+    ['nested row', 'tool-1', new Y.Map([['order', 0]])],
+    ['array replacement', null, [tool]],
+    ['seed missing config', JSON.stringify([slot, 0, null]), { order: [0] }],
+    [
+      'invalid dependency tuple',
+      JSON.stringify([slot, 0, 'param:query']),
+      ['query', 'bad parents'],
+    ],
+    ['cleared config', JSON.stringify([slot, 0, 'config']), []],
+    ['missing instance ID', JSON.stringify([slot, 0, 'config']), [{ type: 'serper' }]],
+    ['duplicate instance ID', JSON.stringify(['other', 0, null]), { config: [tool], order: [1] }],
+  ] as const
+  it.each(invalidToolWrites)('rejects tool %s before sync', async (_, key, value) => {
+    const tools = (doc: Y.Doc) =>
+      doc.getMap<Y.Map<Y.Map<any>>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.get('tools')!
+    await expectRejectedUpdate({
+      sessionId: 'workflow-tools',
+      descriptor: buildSavedEntityDescriptor('workflow', 'workflow-tools', 'workspace-1'),
+      seed: (doc) => {
+        const entries = new Y.Map<any>([[TOOL_LIST_ID, 'list-1']])
+        doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).set(
+          'agent',
+          new Y.Map<unknown>([
+            [WORKFLOW_BLOCK_STATE, { type: 'agent', name: 'Agent' }],
+            ['tools', entries],
+          ])
+        )
+        setToolRows(entries, { [slot]: { config: [tool], order: [0] } }, {})
+      },
+      mutate: (doc) => {
+        if (key === null) {
+          doc.getMap<Y.Map<unknown>>(WORKFLOW_SUB_BLOCK_FIELDS).get('agent')!.set('tools', value)
+        } else tools(doc).set(key, value)
+      },
+      read: (doc, transaction) => {
+        validateWorkflowToolLists(getToolInputFields, doc, transaction)
+        return doc.getMap(WORKFLOW_SUB_BLOCK_FIELDS).toJSON()
+      },
+      checkPeer: async (doc, peer) => {
+        const client = new Y.Doc()
+        try {
+          Y.applyUpdate(client, Y.encodeStateAsUpdate(doc))
+          const before = Y.encodeStateVector(client)
+          const rows = readToolRows(tools(client))
+          const edited: ToolFields = { ...rows[slot], 'param:query': ['new search'] }
+          setToolRows(tools(client), { [slot]: edited }, rows)
+          peer.emit('message', createSyncUpdateMessage(Y.encodeStateAsUpdate(client, before)))
+          await vi.waitFor(() => expect(readToolRows(tools(doc))[slot]).toEqual(edited))
+        } finally {
+          client.destroy()
+        }
+      },
+    })
+  })
+
+  it('ignores invalid removal markers and preserves explicit clears and valid removals', () => {
+    const doc = new Y.Doc()
+    const entries = doc.getMap('tools')
+    entries.set(TOOL_LIST_ID, 'list-1')
+    const row: ToolFields = { config: [tool], order: [0], 'param:query': ['saved'] }
+    setToolRows(entries, { [slot]: row }, {})
+    for (const generation of ['1', 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      entries.set(JSON.stringify([slot, generation]), true)
+    }
+    entries.set(JSON.stringify([slot, 1]), false)
+    expect(readToolRows(entries)[slot]).toEqual(row)
+    entries.set(JSON.stringify([slot, 0, 'param:query']), [])
+    expect(readToolRows(entries)[slot]).toEqual({ config: [tool], order: [0] })
+    entries.set(JSON.stringify([slot, 1]), true)
+    expect(readToolRows(entries)).toEqual({})
+    doc.destroy()
+  })
 
   it('rejects unsafe widget paths before merging them', async () => {
     await expectRejectedUpdate({

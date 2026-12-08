@@ -80,7 +80,7 @@ function formatParameterNameForError(paramName: string): string {
 /**
  * Validates required parameters after LLM and user params have been merged
  * This is the final validation before tool execution - ensures all required
- * user-or-llm parameters are present after the merge process
+ * user-only and user-or-llm parameters are present after the merge process
  */
 export function validateRequiredParametersAfterMerge(
   toolId: string,
@@ -91,16 +91,17 @@ export function validateRequiredParametersAfterMerge(
     throw new Error(`Tool not found: ${toolId}`)
   }
 
-  // Validate all required user-or-llm parameters after merge
-  // user-only parameters should have been validated earlier during serialization
   for (const [paramName, paramConfig] of Object.entries(tool.params)) {
+    const value = params[paramName]
     if (
-      paramConfig.visibility === 'user-or-llm' &&
+      (paramConfig.visibility === 'user-or-llm' || paramConfig.visibility === 'user-only') &&
       paramConfig.required &&
-      (!(paramName in params) ||
-        params[paramName] === null ||
-        params[paramName] === undefined ||
-        params[paramName] === '')
+      (value === null ||
+        value === undefined ||
+        value === '' ||
+        (paramConfig.visibility === 'user-only' &&
+          typeof value === 'string' &&
+          value.trim() === ''))
     ) {
       // Create a more user-friendly error message
       const toolName = tool.name || toolId
@@ -128,13 +129,7 @@ export function createParamSchema(customTool: any): Record<string, any> {
         type: config.type || 'string',
         required: isRequired,
         description: config.description || '',
-      }
-
-      // Set visibility based on whether it's required
-      if (isRequired) {
-        paramConfig.visibility = 'user-or-llm'
-      } else {
-        paramConfig.visibility = 'user-only'
+        visibility: 'user-or-llm',
       }
 
       params[key] = paramConfig

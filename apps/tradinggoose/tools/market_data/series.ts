@@ -61,7 +61,8 @@ const buildToolParams = (): ToolConfig['params'] => {
 
     params[paramId] = {
       type: definition.type,
-      required: definition.required,
+      // The selected provider validates its own requirements; this schema combines all providers.
+      required: false,
       visibility: definition.visibility ?? 'user-only',
       description: definition.description,
       default: definition.defaultValue,

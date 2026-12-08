@@ -20,19 +20,23 @@ import { useTagSelection } from '@/hooks/use-tag-selection'
 import { useAccessibleReferencePrefixes } from '@/hooks/workflow/use-accessible-reference-prefixes'
 import { translateWorkflowLabel } from '@/i18n/block-editor'
 import type { LocaleCode } from '@/i18n/utils'
-import { rankModelSearchResults, useModelRegistry } from '@/stores/model-registry'
+import {
+  modelCatalogEmptyLabels,
+  rankModelSearchResults,
+  retryFailedModelCatalog,
+  useModelRegistry,
+} from '@/stores/model-registry'
 import { useSubBlockValue } from '@/widgets/widgets/editor_workflow/components/workflow-block/components/sub-block/hooks/use-sub-block-value'
 import { useWorkspaceId } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
 const logger = createLogger('ComboBox')
 
 interface ComboBoxProps {
-  options: Array<string | SubBlockOption> | (() => Array<string | SubBlockOption>)
+  options: Array<string | SubBlockOption>
   defaultValue?: string
   blockId: string
   subBlockId: string
   inputId?: string
-  value?: string
   disabled?: boolean
   placeholder?: string
   isConnecting: boolean
@@ -64,23 +68,23 @@ export function ComboBox({
   blockId,
   subBlockId,
   inputId,
-  value: propValue,
   disabled,
   placeholder,
   isConnecting,
 }: ComboBoxProps) {
   const locale = useLocale() as LocaleCode
-  const registryLoading = useModelRegistry((state) => state.isLoading)
-  const registryError = useModelRegistry((state) => state.error)
-  const loadRegistry = useModelRegistry((state) => state.load)
   const usesSidebarMode = config.dropdownMode === 'sidebar'
   const isModelPicker = subBlockId === 'model' && usesSidebarMode
   const placeholderText = placeholder ?? translateWorkflowLabel(locale, 'typeOrSelectAnOption')
   const workspaceId = useWorkspaceId()
-  const [storeValue, setStoreValue] = useSubBlockValue<string>(blockId, subBlockId, disabled)
+  const [value, setStoreValue] = useSubBlockValue<string>(blockId, subBlockId, disabled)
   const [storeInitialized, setStoreInitialized] = useState(false)
   const [menu, setMenu] = useState<'options' | 'environment' | 'tags' | null>(null)
   const open = menu === 'options'
+  const catalogStatus = useModelRegistry((state) => (isModelPicker && open ? state.status : null))
+  useEffect(() => {
+    if (catalogStatus === 'failed') retryFailedModelCatalog()
+  }, [catalogStatus])
   const [searchTerm, setSearchTerm] = useState('')
   const [cursorPosition, setCursorPosition] = useState(0)
   const [activeSourceBlockId, setActiveSourceBlockId] = useState<string | null>(null)
@@ -97,25 +101,19 @@ export function ComboBox({
   const dropdownRef = useRef<HTMLDivElement>(null)
   const reactFlowInstance = useReactFlow()
 
-  const value = propValue !== undefined ? propValue : storeValue
   const defaultOnEmpty = config.autoSelectFirstOption === false ? undefined : defaultValue
   const displayValue = value?.toString() || defaultOnEmpty || ''
   const showingDefault = !!defaultOnEmpty && displayValue === defaultOnEmpty
 
-  // Evaluate options if it's a function
-  const evaluatedOptions = useMemo(() => {
-    return typeof options === 'function' ? options() : options
-  }, [options])
-
   const selectedOption = useMemo(
-    () => evaluatedOptions.find((opt) => getOptionValue(opt) === displayValue),
-    [evaluatedOptions, displayValue]
+    () => options.find((opt) => getOptionValue(opt) === displayValue),
+    [options, displayValue]
   )
 
   const defaultOptionValue =
     defaultValue ??
-    (config.autoSelectFirstOption !== false && evaluatedOptions.length
-      ? getOptionValue(evaluatedOptions[0])
+    (config.autoSelectFirstOption !== false && options.length
+      ? getOptionValue(options[0])
       : undefined)
 
   // Mark store as initialized on first render
@@ -136,14 +134,14 @@ export function ComboBox({
 
   const search = open && hasTyped ? displayValue.toLowerCase() : ''
   const filteredOptions = useMemo(() => {
-    if (!search) return evaluatedOptions
-    return evaluatedOptions.filter((option) => {
+    if (!search) return options
+    return options.filter((option) => {
       const label = getOptionLabel(option).toLowerCase()
       const optionValue = getOptionValue(option).toLowerCase()
       const searchLabel = getOptionSearchText(option).toLowerCase()
       return label.includes(search) || optionValue.includes(search) || searchLabel.includes(search)
     })
-  }, [evaluatedOptions, search])
+  }, [options, search])
 
   const matchingItems = useMemo<SidebarDropdownItem[]>(
     () =>
@@ -167,10 +165,6 @@ export function ComboBox({
         ? config.optionGroups()
         : (config.optionGroups ?? [])
     const groupIds = Array.from(new Set(matchingItems.map((item) => item.groupId)))
-    if (configuredSidebarGroups.length === 0) {
-      return groupIds.map((groupId) => ({ id: groupId, label: groupId }))
-    }
-
     const configuredGroupIds = new Set(configuredSidebarGroups.map((group) => group.id))
     return [
       ...configuredSidebarGroups.filter((group) => groupIds.includes(group.id)),
@@ -331,7 +325,7 @@ export function ComboBox({
 
       const text = showingDefault ? '' : displayValue
       const dropPosition = showingDefault ? 0 : (inputRef.current?.selectionStart ?? text.length)
-      const newValue = `${text.slice(0, dropPosition)}<${text.slice(dropPosition)}`
+      const newValue = `${text.slice(0, dropPosition)}<>${text.slice(dropPosition)}`
 
       inputRef.current?.focus()
 
@@ -436,6 +430,10 @@ export function ComboBox({
   }, [highlightedIndex])
 
   const SelectedIcon = selectedOption ? getOptionIcon(selectedOption) : null
+  const emptyContent = translateWorkflowLabel(
+    locale,
+    catalogStatus ? modelCatalogEmptyLabels[catalogStatus] : 'noMatchingOptionsFound'
+  )
 
   // Render component
   return (
@@ -503,27 +501,6 @@ export function ComboBox({
         </Button>
       </div>
 
-      {isModelPicker && registryLoading && (
-        <p role='status' className='mt-1 text-muted-foreground text-xs'>
-          {translateWorkflowLabel(locale, 'loadingModels')}
-        </p>
-      )}
-      {isModelPicker && registryError && (
-        <div role='alert' className='mt-1 text-destructive text-xs'>
-          <p>
-            {translateWorkflowLabel(locale, 'modelRegistryUnavailable')} {registryError}
-          </p>
-          <Button
-            variant='ghost'
-            size='sm'
-            disabled={registryLoading}
-            onClick={() => void loadRegistry()}
-          >
-            {translateWorkflowLabel(locale, 'retryModels')}
-          </Button>
-        </div>
-      )}
-
       {/* Dropdown */}
       <Popover
         open={open}
@@ -563,13 +540,10 @@ export function ComboBox({
               }}
               onHighlightItem={(_item, index) => setHighlightedIndex(index)}
               onSelectItem={(item) => handleSelect(item.id)}
-              loadingContent={null}
-              emptyContent={translateWorkflowLabel(locale, 'noMatchingOptionsFound')}
+              emptyContent={emptyContent}
             />
           ) : filteredOptions.length === 0 ? (
-            <div className='py-6 text-center text-muted-foreground text-sm'>
-              {translateWorkflowLabel(locale, 'noMatchingOptionsFound')}
-            </div>
+            <div className='py-6 text-center text-muted-foreground text-sm'>{emptyContent}</div>
           ) : (
             filteredOptions.map((option, index) => {
               const optionValue = getOptionValue(option)

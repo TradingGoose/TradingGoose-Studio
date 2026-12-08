@@ -8,8 +8,17 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
-import { readWorkflowSnapshot, setVariables, setWorkflowState } from '@/lib/yjs/workflow-session'
-import type { WorkflowState } from '@/stores/workflows/workflow/types'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
+import {
+  readWorkflowBlocks,
+  readWorkflowSnapshot,
+  setVariables,
+  setWorkflowState,
+} from '@/lib/yjs/workflow-session'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import { LoopBlock } from '@/blocks/blocks/loop'
+import { getBlock } from '@/blocks/registry'
+import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
 
 const mockDb = {
   select: vi.fn(),
@@ -261,6 +270,15 @@ const mockWorkflowState: WorkflowState = {
       isWide: true,
       height: 200,
       data: { parentId: 'loop-1', extent: 'parent' },
+    },
+    'loop-1': {
+      id: 'loop-1',
+      type: 'loop',
+      name: 'Loop',
+      position: { x: 0, y: 0 },
+      subBlocks: buildInitialSubBlockStates(LoopBlock.subBlocks) as BlockState['subBlocks'],
+      outputs: {},
+      enabled: true,
     },
   },
   edges: [
@@ -790,7 +808,7 @@ describe('Database Helpers', () => {
 
       await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, mockWorkflowState)
 
-      expect(capturedBlockInserts).toHaveLength(2)
+      expect(capturedBlockInserts).toHaveLength(3)
       expect(capturedBlockInserts[0]).toMatchObject({
         id: 'block-1',
         workflowId: mockWorkflowId,
@@ -828,7 +846,8 @@ describe('Database Helpers', () => {
       })
     })
 
-    it('saves declared Agent fields and valid custom tools back to the workflow document', async () => {
+    it('saves sanitized Agent tools from a frozen snapshot without mutating the source', async () => {
+      vi.mocked(getBlock).mockReturnValue(AgentBlock)
       let capturedBlockInserts: any[] = []
       const workflowState = {
         blocks: {
@@ -846,9 +865,11 @@ describe('Database Helpers', () => {
                 type: 'tool-input',
                 value: [
                   {
+                    instanceId: 'tool-1',
                     type: 'custom-tool',
                     title: 'Valid tool',
                     toolId: 'custom_valid-tool',
+                    usageControl: 'auto',
                     schema: {
                       function: {
                         parameters: { type: 'object', properties: {} },
@@ -884,21 +905,28 @@ describe('Database Helpers', () => {
       })
 
       const doc = new Y.Doc()
+      Object.freeze(workflowState.blocks.agent.subBlocks.tools)
       setWorkflowState(doc, workflowState)
       await dbHelpers.saveWorkflowYjsDocToDb(mockWorkflowId, doc)
       const fields = capturedBlockInserts[0].subBlocks
 
+      expect(workflowState.blocks.agent.subBlocks.tools.value).toHaveLength(2)
       expect(Object.keys(fields).sort()).toEqual(['model', 'reasoningEffort', 'tools'])
       expect(fields.reasoningEffort.value).toBe('high')
       expect(fields.tools.value).toEqual([
         {
+          instanceId: 'tool-1',
           type: 'custom-tool',
           title: 'Valid tool',
           toolId: 'custom_valid-tool',
+          usageControl: 'auto',
           schema: { function: { parameters: { type: 'object', properties: {} } } },
         },
       ])
-      expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual(fields)
+      const { toolDefaults, ...tools } = fields.tools
+      expect(toolDefaults).toEqual({ 'tool-1': ['usageControl'] })
+      expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual({ ...fields, tools })
+      expect(readWorkflowBlocks(doc).agent.subBlocks.tools).toEqual(tools)
       doc.destroy()
     })
 
@@ -1075,6 +1103,7 @@ describe('Database Helpers', () => {
             outputs: {},
             enabled: true,
           },
+          'block-2': { ...mockWorkflowState.blocks['block-2'], data: {} },
         },
         edges: [{ id: 'edge-1', source: 'block-1', target: 'block-2' }],
         loops: {},
@@ -1559,7 +1588,7 @@ describe('Database Helpers', () => {
       expect(loadedState?.blocks['agent-advanced'].isWide).toBe(true)
     })
 
-    it('should preserve advancedMode during workflow state round-trip', async () => {
+    it('preserves advancedMode and block instance identity during workflow state round-trip', async () => {
       // Test the complete round-trip: save to DB → load from DB
       const testWorkflowState = {
         blocks: {
@@ -1578,7 +1607,7 @@ describe('Database Helpers', () => {
             isWide: true,
             advancedMode: true,
             height: 200,
-            data: {},
+            data: { instanceId: 'saved-block-instance' },
           },
         },
         edges: [],
@@ -1588,8 +1617,16 @@ describe('Database Helpers', () => {
       }
 
       // Mock successful save
+      let savedBlocks: Record<string, unknown>[] = []
       const mockTransaction = vi.fn().mockImplementation(async (callback) => {
-        const mockTx = createMockTx()
+        const mockTx = createMockTx({
+          insert: vi.fn((table) => ({
+            values: vi.fn(async (rows) => {
+              if (table === mockWorkflowBlocks) savedBlocks = rows
+              return []
+            }),
+          })),
+        })
         return await callback(mockTx)
       })
 
@@ -1611,29 +1648,7 @@ describe('Database Helpers', () => {
           where: vi.fn().mockImplementation(() => {
             callCount++
             if (callCount === 1) {
-              return Promise.resolve([
-                {
-                  id: 'block-1',
-                  workflowId: mockWorkflowId,
-                  type: 'agent',
-                  name: 'Test Agent',
-                  positionX: 100,
-                  positionY: 100,
-                  enabled: true,
-                  horizontalHandles: true,
-                  isWide: true,
-                  advancedMode: true, // This should be preserved
-                  height: 200,
-                  subBlocks: {
-                    systemPrompt: { id: 'systemPrompt', type: 'textarea', value: 'System' },
-                    model: { id: 'model', type: 'select', value: 'gpt-4o' },
-                  },
-                  outputs: {},
-                  data: {},
-                  parentId: null,
-                  extent: null,
-                },
-              ])
+              return Promise.resolve(savedBlocks)
             }
             return Promise.resolve([])
           }),
@@ -1645,6 +1660,7 @@ describe('Database Helpers', () => {
       expect(loadedState).toBeDefined()
       expect(loadedState?.blocks['block-1'].advancedMode).toBe(true)
       expect(loadedState?.blocks['block-1'].isWide).toBe(true)
+      expect(loadedState?.blocks['block-1'].data?.instanceId).toBe('saved-block-instance')
     })
   })
 })

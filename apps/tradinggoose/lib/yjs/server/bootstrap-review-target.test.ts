@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { buildSavedEntityDescriptor } from '@/lib/copilot/review-sessions/identity'
+import { extractPersistedStateFromDoc } from '@/lib/yjs/workflow-session'
+import { AgentBlock } from '@/blocks/blocks/agent'
+import { getBlock } from '@/blocks/registry'
 import {
   createSavedReviewTargetBootstrapUpdate,
   readSavedEntityListFieldsForExecution,
@@ -102,10 +105,27 @@ describe('reseedEntityListSessionFromDb', () => {
     }
   })
 
-  it('resolves workflow workspace ownership from its bootstrap row', async () => {
+  it('restores workflow tools and workspace ownership from saved rows', async () => {
+    vi.mocked(getBlock).mockReturnValue(AgentBlock)
+    const tools = {
+      id: 'tools',
+      type: 'tool-input',
+      value: [
+        {
+          instanceId: 'tool-1',
+          type: 'serper',
+          toolId: 'serper_search',
+          isExpanded: true,
+          usageControl: 'auto',
+        },
+      ],
+    }
+    const storedTools = { ...tools, toolDefaults: { 'tool-1': ['isExpanded'] } }
     loadWorkflowBootstrapStateFromDb.mockResolvedValue({
       workspaceId: 'workspace-db',
-      blocks: {},
+      blocks: {
+        agent: { id: 'agent', type: 'agent', name: 'Agent', subBlocks: { tools: storedTools } },
+      },
       edges: [],
       loops: {},
       parallels: {},
@@ -122,5 +142,19 @@ describe('reseedEntityListSessionFromDb', () => {
 
     expect(resolved.descriptor.workspaceId).toBe('workspace-db')
     expect(explicit.descriptor.workspaceId).toBe('workspace-explicit')
+    const doc = new Y.Doc()
+    try {
+      Y.applyUpdate(doc, resolved.state)
+      expect(resolved.validateDocument).toBeTypeOf('function')
+      resolved.validateDocument!(doc)
+      const agent = extractPersistedStateFromDoc(doc).blocks.agent
+      expect(agent.subBlocks.tools).toEqual(tools)
+      expect(extractPersistedStateFromDoc(doc, 'storage').blocks.agent).toEqual({
+        ...agent,
+        subBlocks: { ...agent.subBlocks, tools: storedTools },
+      })
+    } finally {
+      doc.destroy()
+    }
   })
 })

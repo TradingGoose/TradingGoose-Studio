@@ -1,10 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as Y from 'yjs'
+import { setWorkflowState, setWorkflowSubBlockValues } from '@/lib/yjs/workflow-session'
 
-const mockGetSnapshotForWorkflow = vi.hoisted(() => vi.fn())
+const mockGetRegisteredWorkflowSession = vi.hoisted(() => vi.fn())
 const mockFetchSkills = vi.hoisted(() => vi.fn())
 
 vi.mock('@/lib/yjs/workflow-session-registry', () => ({
-  getSnapshotForWorkflow: mockGetSnapshotForWorkflow,
+  getRegisteredWorkflowSession: mockGetRegisteredWorkflowSession,
 }))
 vi.mock('@/hooks/queries/skills', () => ({
   fetchSkills: mockFetchSkills,
@@ -13,14 +15,18 @@ vi.mock('@/hooks/queries/skills', () => ({
 import { useWorkflowJsonStore } from './store'
 
 describe('workflow json store', () => {
+  let doc: Y.Doc
+  afterEach(() => doc.destroy())
   beforeEach(() => {
-    mockGetSnapshotForWorkflow.mockReset()
+    mockGetRegisteredWorkflowSession.mockReset()
     mockFetchSkills.mockReset()
     useWorkflowJsonStore.setState({
       json: '',
     })
 
-    mockGetSnapshotForWorkflow.mockReturnValue({
+    doc = new Y.Doc()
+    mockGetRegisteredWorkflowSession.mockReturnValue({ doc })
+    setWorkflowState(doc, {
       blocks: {
         block_1: {
           id: 'block_1',
@@ -31,12 +37,7 @@ describe('workflow json store', () => {
             skills: {
               id: 'skills',
               type: 'skill-input',
-              value: [
-                {
-                  skillId: 'skill-1',
-                  name: 'Market Research',
-                },
-              ],
+              value: [],
             },
           },
           outputs: {},
@@ -47,9 +48,14 @@ describe('workflow json store', () => {
       loops: {},
       parallels: {},
       lastSaved: undefined,
-      isDeployed: false,
-      deployedAt: undefined,
     })
+    setWorkflowSubBlockValues(doc, [
+      {
+        blockId: 'block_1',
+        subBlockId: 'skills',
+        value: [{ skillId: 'skill-1', name: 'Market Research' }],
+      },
+    ])
     mockFetchSkills.mockResolvedValue([
       {
         id: 'skill-1',

@@ -1,5 +1,6 @@
+import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server'
 import { NextRequest } from 'next/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('./lib/logs/console/logger', () => ({
   createLogger: () => ({
@@ -28,6 +29,52 @@ vi.mock('next-intl/middleware', async () => {
       return NextResponse.redirect(url)
     },
   }
+})
+
+describe('PostHog proxy', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.stubEnv('NEXT_TELEMETRY_DISABLED', '0')
+    vi.stubEnv('NEXT_PUBLIC_POSTHOG_DISABLED', '0')
+  })
+  afterEach(() => vi.unstubAllEnvs())
+
+  it.each(['NEXT_TELEMETRY_DISABLED', 'NEXT_PUBLIC_POSTHOG_DISABLED'])(
+    'blocks ingestion and assets at runtime when %s=1',
+    async (flag) => {
+      const { config, proxy } = await import('./proxy')
+      vi.stubEnv(flag, '1')
+      for (const path of ['/ingest', '/ingest/e/', '/ingest/static/array.js']) {
+        const url = `https://app.test${path}`
+        expect(unstable_doesMiddlewareMatch({ config, url })).toBe(true)
+        const response = await proxy(new NextRequest(url))
+        expect(response.status).toBe(204)
+        expect(response.headers.get('x-middleware-rewrite')).toBeNull()
+      }
+    }
+  )
+
+  it.each([
+    ['/ingest', 'https://us.i.posthog.com/'],
+    ['/ingest/static', 'https://us-assets.i.posthog.com/static'],
+    ['/ingest/static/array.js?v=1', 'https://us-assets.i.posthog.com/static/array.js?v=1'],
+    ['/ingest/e/?compression=gzip-js', 'https://us.i.posthog.com/e/?compression=gzip-js'],
+    ['/ingest//untrusted.example/path', 'https://us.i.posthog.com//untrusted.example/path'],
+  ])('rewrites %s without forwarding app credentials', async (path, destination) => {
+    const { proxy } = await import('./proxy')
+    const response = await proxy(
+      new NextRequest(`https://app.test${path}`, {
+        headers: {
+          cookie: 'private',
+          authorization: 'private',
+          'x-internal-api-secret': 'private',
+        },
+      })
+    )
+    expect(response.headers.get('x-middleware-rewrite')).toBe(destination)
+    expect(response.headers.get('x-middleware-override-headers')).toBe('host')
+    expect(response.headers.get('x-middleware-request-host')).toBe(new URL(destination).host)
+  })
 })
 
 describe('proxy auth routing', () => {
