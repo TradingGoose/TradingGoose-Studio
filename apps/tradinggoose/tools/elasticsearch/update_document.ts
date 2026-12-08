@@ -2,25 +2,8 @@ import type {
   ElasticsearchDocumentResponse,
   ElasticsearchUpdateDocumentParams,
 } from '@/tools/elasticsearch/types'
-import { buildBaseUrl } from '@/tools/elasticsearch/utils'
+import { buildAuthHeaders, buildBaseUrl } from '@/tools/elasticsearch/utils'
 import type { ToolConfig } from '@/tools/types'
-
-function buildAuthHeaders(params: ElasticsearchUpdateDocumentParams): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  }
-
-  if (params.authMethod === 'api_key' && params.apiKey) {
-    headers.Authorization = `ApiKey ${params.apiKey}`
-  } else if (params.authMethod === 'basic_auth' && params.username && params.password) {
-    const credentials = Buffer.from(`${params.username}:${params.password}`).toString('base64')
-    headers.Authorization = `Basic ${credentials}`
-  } else {
-    throw new Error('Invalid authentication configuration')
-  }
-
-  return headers
-}
 
 export const updateDocumentTool: ToolConfig<
   ElasticsearchUpdateDocumentParams,
@@ -107,7 +90,7 @@ export const updateDocumentTool: ToolConfig<
       return url
     },
     method: 'POST',
-    headers: (params) => buildAuthHeaders(params),
+    headers: buildAuthHeaders,
     body: (params) => {
       try {
         return { doc: JSON.parse(params.document) }

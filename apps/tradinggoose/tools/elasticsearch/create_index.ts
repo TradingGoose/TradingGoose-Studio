@@ -2,25 +2,8 @@ import type {
   ElasticsearchCreateIndexParams,
   ElasticsearchIndexResponse,
 } from '@/tools/elasticsearch/types'
-import { buildBaseUrl } from '@/tools/elasticsearch/utils'
+import { buildAuthHeaders, buildBaseUrl } from '@/tools/elasticsearch/utils'
 import type { ToolConfig } from '@/tools/types'
-
-function buildAuthHeaders(params: ElasticsearchCreateIndexParams): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  }
-
-  if (params.authMethod === 'api_key' && params.apiKey) {
-    headers.Authorization = `ApiKey ${params.apiKey}`
-  } else if (params.authMethod === 'basic_auth' && params.username && params.password) {
-    const credentials = Buffer.from(`${params.username}:${params.password}`).toString('base64')
-    headers.Authorization = `Basic ${credentials}`
-  } else {
-    throw new Error('Invalid authentication configuration')
-  }
-
-  return headers
-}
 
 export const createIndexTool: ToolConfig<
   ElasticsearchCreateIndexParams,
@@ -96,7 +79,7 @@ export const createIndexTool: ToolConfig<
       return `${baseUrl}/${encodeURIComponent(params.index)}`
     },
     method: 'PUT',
-    headers: (params) => buildAuthHeaders(params),
+    headers: buildAuthHeaders,
     body: (params) => {
       const body: Record<string, unknown> = {}
 

@@ -348,6 +348,9 @@ describe('executeTool Function', () => {
         'Host is required for self-hosted deployments'
       )
       expect(tool.request.headers(params).Authorization).toBe('ApiKey owned-key')
+      expect(tool.request.headers(params)['Content-Type']).toBe(
+        tool.id === 'elasticsearch_bulk' ? 'application/x-ndjson' : 'application/json'
+      )
       expect(
         tool.request.headers({
           ...selfHosted,
