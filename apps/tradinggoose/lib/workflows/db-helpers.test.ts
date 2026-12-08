@@ -8,16 +8,17 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
+import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
 import {
-  readWorkflowMap,
+  readWorkflowBlocks,
   readWorkflowSnapshot,
   setVariables,
   setWorkflowState,
-  YJS_KEYS,
 } from '@/lib/yjs/workflow-session'
 import { AgentBlock } from '@/blocks/blocks/agent'
+import { LoopBlock } from '@/blocks/blocks/loop'
 import { getBlock } from '@/blocks/registry'
-import type { WorkflowState } from '@/stores/workflows/workflow/types'
+import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
 
 const mockDb = {
   select: vi.fn(),
@@ -269,6 +270,15 @@ const mockWorkflowState: WorkflowState = {
       isWide: true,
       height: 200,
       data: { parentId: 'loop-1', extent: 'parent' },
+    },
+    'loop-1': {
+      id: 'loop-1',
+      type: 'loop',
+      name: 'Loop',
+      position: { x: 0, y: 0 },
+      subBlocks: buildInitialSubBlockStates(LoopBlock.subBlocks) as BlockState['subBlocks'],
+      outputs: {},
+      enabled: true,
     },
   },
   edges: [
@@ -798,7 +808,7 @@ describe('Database Helpers', () => {
 
       await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, mockWorkflowState)
 
-      expect(capturedBlockInserts).toHaveLength(2)
+      expect(capturedBlockInserts).toHaveLength(3)
       expect(capturedBlockInserts[0]).toMatchObject({
         id: 'block-1',
         workflowId: mockWorkflowId,
@@ -916,7 +926,7 @@ describe('Database Helpers', () => {
       const { toolDefaults, ...tools } = fields.tools
       expect(toolDefaults).toEqual({ 'tool-1': ['usageControl'] })
       expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks).toEqual({ ...fields, tools })
-      expect(readWorkflowMap(doc).get(YJS_KEYS.BLOCKS).agent.subBlocks.tools).toEqual(tools)
+      expect(readWorkflowBlocks(doc).agent.subBlocks.tools).toEqual(tools)
       doc.destroy()
     })
 
@@ -1093,6 +1103,7 @@ describe('Database Helpers', () => {
             outputs: {},
             enabled: true,
           },
+          'block-2': { ...mockWorkflowState.blocks['block-2'], data: {} },
         },
         edges: [{ id: 'edge-1', source: 'block-1', target: 'block-2' }],
         loops: {},

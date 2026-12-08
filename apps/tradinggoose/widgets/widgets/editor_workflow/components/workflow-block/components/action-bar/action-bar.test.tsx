@@ -128,6 +128,31 @@ describe('ActionBar', () => {
   })
 
   it.each([
+    ['api_trigger', true],
+    ['input_trigger', true],
+    ['manual_trigger', true],
+    ['chat_trigger', true],
+    ['function', false],
+    ['slack', false],
+  ] as const)('gates duplication of %s (disabled=%s)', (blockType, disabled) => {
+    act(() => {
+      root.render(
+        <ActionBar
+          blockId='block_1'
+          blockType={blockType}
+          workflowId='workflow_1'
+          channelId='channel_1'
+        />
+      )
+    })
+
+    const duplicateButton = container.querySelectorAll('button')[2]
+    expect(duplicateButton.disabled).toBe(disabled)
+    act(() => duplicateButton.click())
+    expect(mockActions.collaborativeDuplicateBlock).toHaveBeenCalledTimes(disabled ? 0 : 1)
+  })
+
+  it.each([
     [true, true],
     [false, false],
   ])('keeps child actions gated by parent lock %s and enabled %s', (locked, enabled) => {

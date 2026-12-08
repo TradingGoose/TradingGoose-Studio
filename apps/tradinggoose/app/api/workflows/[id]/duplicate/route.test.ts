@@ -205,7 +205,7 @@ describe('Workflow Duplicate API Route', () => {
         workflowId: persistedWorkflowId,
       }),
     ])
-    expect((Object.values(persistedVariables)[0] as { id: string }).id).not.toBe('live-var')
+    expect(persistedVariables['live-var'].id).toBe('live-var')
   })
 
   it('rolls back the duplicate when Yjs state materialization fails', async () => {

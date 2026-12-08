@@ -42,6 +42,7 @@ import { validateWorkflowToolLists } from '@/lib/yjs/workflow-serializers'
 import {
   createWorkflowSnapshot,
   getMetadataMap,
+  getToolInputFields,
   setVariables,
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
@@ -273,7 +274,7 @@ export async function createSavedReviewTargetBootstrapUpdate(
         'storage'
       )
       setVariables(doc, workflowState.variables, YJS_ORIGINS.SYSTEM)
-      validateDocument = validateWorkflowToolLists
+      validateDocument = validateWorkflowToolLists.bind(null, getToolInputFields)
     } else if (descriptor.entityKind === 'dashboard_widget') {
       const target = parseDashboardWidgetSessionId(descriptor.yjsSessionId)
       if (!target || target.identityId !== descriptor.entityId) {

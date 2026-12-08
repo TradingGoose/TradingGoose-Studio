@@ -18,6 +18,7 @@ import { getAbsoluteBlockPosition } from '@/lib/workflows/workflow-direction'
 import { createWorkflowSnapshot, type WorkflowSnapshot } from '@/lib/yjs/workflow-session'
 import { getBlock } from '@/blocks'
 import { resolveOutputType } from '@/blocks/utils'
+import { getUniqueBlockName } from '@/stores/workflows/utils'
 import type { BlockState, Position } from '@/stores/workflows/workflow/types'
 import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
 import {
@@ -229,6 +230,11 @@ function applyGraphMermaidToWorkflow(
       graphBlock.parentId,
       graphBlock.name
     )
+  }
+
+  for (const { blockId, name } of graph.blocks) {
+    if (baseWorkflowState.blocks?.[blockId] || name?.trim()) continue
+    blocks[blockId].name = getUniqueBlockName(blocks[blockId].name, blocks)
   }
 
   const edges = graph.edges.map((edge) => ({

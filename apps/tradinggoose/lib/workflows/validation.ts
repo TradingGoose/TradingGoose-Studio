@@ -12,7 +12,12 @@ import { AgentBlock } from '@/blocks/blocks/agent'
 import { getBlock } from '@/blocks/registry'
 import type { BlockConfig } from '@/blocks/types'
 import type { BlockState, WorkflowState } from '@/stores/workflows/workflow/types'
-import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import {
+  generateLoopBlocks,
+  generateParallelBlocks,
+  getWorkflowEdgeIssues,
+  getWorkflowGraphIssue,
+} from '@/stores/workflows/workflow/utils'
 import { getTool } from '@/tools/utils'
 
 const logger = createLogger('WorkflowValidation')
@@ -255,24 +260,10 @@ export function validateWorkflowState(
       }
     }
 
-    // Validate edges reference existing blocks
-    if (workflowState.edges && Array.isArray(workflowState.edges)) {
-      const blockIds = new Set(Object.keys(sanitizedBlocks))
+    const graphIssue = getWorkflowGraphIssue(sanitizedBlocks)
+    if (graphIssue) workflowIssues.push(graphIssue)
 
-      for (const edge of workflowState.edges) {
-        if (!edge || typeof edge !== 'object') {
-          workflowIssues.push('Invalid edge structure')
-          continue
-        }
-
-        if (!blockIds.has(edge.source)) {
-          workflowIssues.push(`Edge references non-existent source block '${edge.source}'`)
-        }
-        if (!blockIds.has(edge.target)) {
-          workflowIssues.push(`Edge references non-existent target block '${edge.target}'`)
-        }
-      }
-    }
+    workflowIssues.push(...getWorkflowEdgeIssues(sanitizedBlocks, workflowState.edges))
 
     // If we made changes during sanitization, create a new state object
     if (hasChanges && options.sanitize) {

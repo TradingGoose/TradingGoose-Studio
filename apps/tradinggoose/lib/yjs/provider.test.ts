@@ -7,7 +7,10 @@ import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
-import type { ReviewTargetDescriptor } from '@/lib/copilot/review-sessions/types'
+import {
+  type ReviewTargetDescriptor,
+  YJS_CLOSE_CODE_DOCUMENT_REJECTED,
+} from '@/lib/copilot/review-sessions/types'
 import {
   decodeYjsLifecycleMessage,
   encodeYjsDurableCheckpoint,
@@ -15,10 +18,12 @@ import {
 } from '@/lib/yjs/lifecycle-protocol'
 import type { YjsPendingLocalEdits, YjsProviderBootstrapResult } from './provider'
 import { createYjsUndoTrackedOrigins, YJS_ORIGINS } from './transaction-origins'
+import { validateWorkflowToolLists, WORKFLOW_BLOCK_DELETED } from './workflow-serializers'
 import {
   createBuiltinToolInstanceId,
   createWorkflowSnapshot,
   extractPersistedStateFromDoc,
+  getToolInputFields,
   readWorkflowMap,
   readWorkflowSnapshot,
   readWorkflowSubBlockFieldsMap,
@@ -205,11 +210,11 @@ describe('bootstrapYjsProvider', () => {
       return update
     }
     const nested = (owned: string, foreign: string) => new Y.Map(Object.entries({ owned, foreign }))
-    const blocks = (blockA: string, blockB: string) => ({
+    const records = (blockA: string, blockB: string) => ({
       blockA: { id: 'blockA', name: blockA },
       blockB: { id: 'blockB', name: blockB },
     })
-    const edge = (id: string) => ({ id, source: `${id}-source`, target: `${id}-target` })
+    const item = (id: string) => ({ id })
     const layout = (ids: string[]) => ({
       id: 'group',
       children: ids.map((id) => ({ id })),
@@ -218,8 +223,8 @@ describe('bootstrapYjsProvider', () => {
     const initial = snapshot({
       text: new Y.Text('a'),
       same: new Y.Text('ab'),
-      blocks: blocks('Base A', 'Base B'),
-      edges: [edge('B')],
+      records: records('Base A', 'Base B'),
+      items: [item('B')],
       layout: layout(['B']),
       positional: ['base'],
       deleted: 'base',
@@ -235,7 +240,7 @@ describe('bootstrapYjsProvider', () => {
     })
     ;(fields.get('text') as Y.Text).insert(1, 'b')
     provider.receive(createSyncUpdateMessage(acknowledgedUpdate))
-    fields.set('blocks', blocks('Local A', 'Base B'))
+    fields.set('records', records('Local A', 'Base B'))
     fields.set('deleted', 'intermediate')
     ;(fields.get('nested') as Y.Map<unknown>).set('owned', 'b')
     const remote = new Y.Doc()
@@ -246,7 +251,7 @@ describe('bootstrapYjsProvider', () => {
       createSyncUpdateMessage(Y.encodeStateAsUpdate(remote, Y.encodeStateVector(result.doc)))
     )
     remote.destroy()
-    fields.set('edges', [edge('B'), edge('L')])
+    fields.set('items', [item('B'), item('L')])
     fields.set('layout', layout(['B', 'L']))
     fields.set('positional', ['local'])
     ;(fields.get('retyped') as Y.Text).insert(4, '!')
@@ -265,8 +270,8 @@ describe('bootstrapYjsProvider', () => {
     expect(restarted.doc.getMap('workflow').toJSON()).toEqual({
       text: 'abc',
       same: 'ab',
-      blocks: blocks('Local A', 'Base B'),
-      edges: [edge('B'), edge('L')],
+      records: records('Local A', 'Base B'),
+      items: [item('B'), item('L')],
       layout: layout(['B', 'L']),
       positional: ['local'],
       retyped: 'base!',
@@ -282,8 +287,8 @@ describe('bootstrapYjsProvider', () => {
     const concurrent = snapshot({
       text: new Y.Text('aX'),
       same: new Y.Text('aXb'),
-      blocks: blocks('Local A', 'Remote B'),
-      edges: [edge('B'), edge('R')],
+      records: records('Local A', 'Remote B'),
+      items: [item('B'), item('R')],
       layout: layout(['B', 'R']),
       positional: ['remote'],
       deleted: 'intermediate',
@@ -298,8 +303,8 @@ describe('bootstrapYjsProvider', () => {
       owned: 'c',
       foreign: 'server',
     })
-    expect(mergedFields.get('blocks')).toEqual(blocks('Local A', 'Remote B'))
-    expect(mergedFields.get('edges')).toEqual([edge('B'), edge('R'), edge('L')])
+    expect(mergedFields.get('records')).toEqual(records('Local A', 'Remote B'))
+    expect(mergedFields.get('items')).toEqual([item('B'), item('R'), item('L')])
     expect(mergedFields.get('layout')).toEqual(layout(['B', 'R']))
     expect(mergedFields.get('positional')).toEqual(['remote'])
     merged.dispose()
@@ -406,6 +411,196 @@ describe('bootstrapYjsProvider', () => {
     setWorkflowState(doc, createWorkflowSnapshot({ blocks, edges }))
     return { blocks, edges }
   }
+
+  it.each([false, true])('retains rejected local work for export (replay: %s)', async (replay) => {
+    const server = createSerperWorkflow()
+    addConnectedBlock(server)
+    const rebuilt = new Y.Doc()
+    const errorMessage = replay ? 'Duplicate block name Shared' : 'Yjs session was rejected'
+    const {
+      acquireWritableWorkflowSessionLease,
+      getSharedWorkflowSessionState,
+      undoSharedWorkflowSession,
+    } = await import('./workflow-shared-session')
+    const opening = acquireWritableWorkflowSessionLease({
+      workflowId: 'workflow-1',
+      workspaceId: 'workspace-1',
+    })
+    await vi.waitFor(() => expect(providerInstances).toHaveLength(1))
+    const provider = providerInstances[0]
+    provider.receive(encodeYjsDurableCheckpoint('lineage-1', Y.snapshot(server)))
+    provider.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(server)))
+    provider.emit('sync', true)
+    const { release } = await opening
+    const { doc } = provider
+    try {
+      const { populateTriggerFieldsFromConfig } = await import(
+        '@/hooks/use-trigger-config-aggregation'
+      )
+      populateTriggerFieldsFromConfig(
+        'agent',
+        { searchQuery: 'saved' },
+        'gmail_poller',
+        'workflow-1'
+      )
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'searchQuery')).toBe('saved')
+      doc.transact(() => {
+        setWorkflowSubBlockValues(doc, [
+          { blockId: 'agent', subBlockId: 'userPrompt', value: 'unsaved work' },
+          { blockId: 'agent', subBlockId: 'searchQuery', value: '' },
+        ])
+        doc
+          .getMap('variables')
+          .set('inflight', { id: 'inflight', name: 'inflight', type: 'string', value: 'keep' })
+      }, YJS_ORIGINS.USER)
+      if (replay) {
+        const saved = readWorkflowSnapshot(server)
+        const local = readWorkflowSnapshot(doc)
+        setWorkflowState(
+          doc,
+          {
+            ...local,
+            blocks: { ...local.blocks, agent: { ...local.blocks.agent, name: 'Shared' } },
+          },
+          YJS_ORIGINS.USER
+        )
+        setWorkflowState(rebuilt, {
+          ...saved,
+          blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+        })
+        provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(rebuilt)))
+        await vi.waitFor(() => expect(providerInstances).toHaveLength(2))
+        undoSharedWorkflowSession('workflow-1')
+        expect(readWorkflowSnapshot(doc).blocks.agent.name).toBe('Shared')
+        populateTriggerFieldsFromConfig(
+          'agent',
+          { searchQuery: 'during recovery' },
+          'gmail_poller',
+          'workflow-1'
+        )
+        expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'searchQuery')).toBe('')
+        const replacement = providerInstances[1]
+        replacement.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(rebuilt)))
+        replacement.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(rebuilt)))
+        replacement.emit('sync', true)
+      } else {
+        provider.emit('connection-close', { code: YJS_CLOSE_CODE_DOCUMENT_REJECTED }, provider)
+      }
+      await vi.waitFor(() =>
+        expect(getSharedWorkflowSessionState('workflow-1')).toMatchObject({
+          doc,
+          provider: null,
+          canUndo: false,
+          canRedo: false,
+          isSynced: false,
+          error: errorMessage,
+        })
+      )
+      undoSharedWorkflowSession('workflow-1')
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'userPrompt')).toBe('unsaved work')
+      const { getReadableWorkflowState } = await import(
+        '@/lib/copilot/tools/client/workflow/workflow-review-tool-utils'
+      )
+      await expect(getReadableWorkflowState('workflow-1')).rejects.toThrow(errorMessage)
+      populateTriggerFieldsFromConfig(
+        'agent',
+        { searchQuery: 'late response' },
+        'gmail_poller',
+        'workflow-1'
+      )
+      expect(readWorkflowSubBlockFieldValue(doc, 'agent', 'searchQuery')).toBe('')
+      const { useWorkflowJsonStore } = await import('@/stores/workflows/json/store')
+      const exported = JSON.parse(
+        await useWorkflowJsonStore.getState().getJson({
+          workflowId: 'workflow-1',
+          name: 'Local workflow',
+        })
+      )
+      expect(exported.workflows[0].state.blocks.agent.subBlocks.userPrompt.value).toBe(
+        'unsaved work'
+      )
+      expect(exported.workflows[0].state.variables.inflight.value).toBe('keep')
+      expect(provider.destroy).not.toHaveBeenCalled()
+      await expect(
+        acquireWritableWorkflowSessionLease({
+          workflowId: 'workflow-1',
+          workspaceId: 'workspace-1',
+        })
+      ).rejects.toThrow(errorMessage)
+      expect(providerInstances).toHaveLength(replay ? 2 : 1)
+    } finally {
+      vi.useFakeTimers()
+      release()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(provider.destroy).toHaveBeenCalledOnce()
+      server.destroy()
+      rebuilt.destroy()
+    }
+  })
+
+  it.each([false, true])(
+    'publishes pending replay only when its final graph is valid (%s)',
+    async (valid) => {
+      const local = createSerperWorkflow()
+      addConnectedBlock(local)
+      const saved = readWorkflowSnapshot(local)
+      const server = new Y.Doc()
+      setWorkflowState(server, {
+        ...saved,
+        blocks: { ...saved.blocks, other: { ...saved.blocks.other, name: 'Shared' } },
+      })
+      const pending: YjsPendingLocalEdits = { base: Y.encodeStateAsUpdate(local), replay: [] }
+      local.on('update', (update) => pending.replay.push({ pending: true, update }))
+      const rename = (name: string) =>
+        setWorkflowState(local, {
+          ...saved,
+          blocks: { ...saved.blocks, agent: { ...saved.blocks.agent, name } },
+        })
+      rename('Shared')
+      local.getMap('variables').set('pending', 'local edit')
+      if (valid) rename('Recovered')
+
+      const { bootstrapYjsProvider } = await import('./provider')
+      const recovery = bootstrapYjsProvider(
+        descriptor,
+        'ws://localhost:3002',
+        'write',
+        pending
+      ).catch((error: Error) => error)
+      await vi.waitFor(() => expect(providerInstances).toHaveLength(1))
+      const provider = providerInstances[0]
+      const published: Uint8Array[] = []
+      provider.doc.on('update', (update, origin) => {
+        if (origin !== provider) published.push(update)
+      })
+      provider.receive(encodeYjsDurableCheckpoint('lineage-2', Y.snapshot(server)))
+      provider.receive(createSyncUpdateMessage(Y.encodeStateAsUpdate(server)))
+      provider.emit('sync', true)
+      const result = await recovery
+      try {
+        if (!valid) {
+          expect(result).toBeInstanceOf(Error)
+          expect((result as Error).message).toMatch(/Duplicate block name/)
+          expect(result).toMatchObject({ retryable: false, code: YJS_CLOSE_CODE_DOCUMENT_REJECTED })
+          expect(published).toHaveLength(0)
+          expect(readWorkflowSnapshot(provider.doc)).toEqual(readWorkflowSnapshot(server))
+          expect(provider.doc.getMap('variables').has('pending')).toBe(false)
+        } else {
+          if (result instanceof Error) throw result
+          expect(published).toHaveLength(1)
+          Y.applyUpdate(server, published[0])
+          expect(() => validateWorkflowToolLists(getToolInputFields, server)).not.toThrow()
+          expect(readWorkflowSnapshot(server).blocks.agent.name).toBe('Recovered')
+          expect(readWorkflowSnapshot(server).blocks.other.name).toBe('Shared')
+          expect(server.getMap('variables').get('pending')).toBe('local edit')
+        }
+      } finally {
+        if (!(result instanceof Error)) result.dispose()
+        local.destroy()
+        server.destroy()
+      }
+    }
+  )
 
   it.each(['empty', 'configured'])(
     'rejects a staging workflow with a %s tool list before replaying offline edits',
@@ -627,12 +822,23 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it.each(['preserved', 'rebuilt'])(
-    'restores a checkpointed block deletion with a pending undo (%s room)',
-    async (room) => {
+  it.each([
+    { room: 'preserved', removal: 'block' },
+    { room: 'rebuilt', removal: 'block' },
+    { room: 'preserved', removal: 'tool and block' },
+    { room: 'rebuilt', removal: 'tool and block' },
+    { room: 'preserved', removal: 'undo addition' },
+    { room: 'rebuilt', removal: 'undo addition' },
+  ])(
+    'restores a checkpointed deletion with a pending inverse ($room room, remove $removal)',
+    async ({ room, removal }) => {
       const server = createSerperWorkflow()
       edit(server, { query: 'saved search' })
       const { blocks, edges } = addConnectedBlock(server)
+      if (removal === 'undo addition') {
+        readWorkflowSubBlockFieldsMap(server).delete('agent')
+        readWorkflowMap(server).set('edges', [])
+      }
       const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(server))
       const provider = providerInstances.at(-1)!
       const undo = new Y.UndoManager(
@@ -640,9 +846,17 @@ describe('bootstrapYjsProvider', () => {
         { trackedOrigins: createYjsUndoTrackedOrigins() }
       )
       const withoutAgent = createWorkflowSnapshot({ blocks: { other: blocks.other } })
-      setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      if (removal === 'undo addition') {
+        setWorkflowState(client.doc, createWorkflowSnapshot({ blocks, edges }), YJS_ORIGINS.USER)
+        undo.undo()
+      } else {
+        if (removal === 'tool and block') write(client.doc, [])
+        setWorkflowState(client.doc, withoutAgent, YJS_ORIGINS.USER)
+      }
+      expect(readWorkflowSnapshot(client.doc).blocks.agent).toBeUndefined()
       Y.applyUpdate(server, Y.encodeStateAsUpdate(client.doc, Y.encodeStateVector(server)))
-      undo.undo()
+      if (removal === 'undo addition') undo.redo()
+      else undo.undo()
       provider.receive(encodeYjsDurableCheckpoint('lineage-1', Y.snapshot(server)))
 
       const target = new Y.Doc()
@@ -651,9 +865,14 @@ describe('bootstrapYjsProvider', () => {
         const saved = extractPersistedStateFromDoc(server, 'storage')
         setWorkflowState(target, saved, undefined, 'storage')
       }
+      const retainedId = readWorkflowSubBlockFieldsMap(target).get('agent')?._item?.id
       const recovered = await recoverInRoom(client, target)
       expect(readWorkflowSnapshot(recovered.doc)).toMatchObject({ blocks, edges })
       expect(tools(recovered.doc)).toEqual(blocks.agent.subBlocks.tools.value)
+      if (retainedId)
+        expect(readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?._item?.id).toEqual(
+          retainedId
+        )
       recovered.dispose()
       undo.destroy()
       client.dispose()
@@ -662,27 +881,82 @@ describe('bootstrapYjsProvider', () => {
     }
   )
 
-  it('recovers a new block that explicitly reuses a deleted block ID', async () => {
-    const original = createSerperWorkflow()
-    const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
-    const replacement = createSerperWorkflow()
-    edit(replacement, { query: 'replacement search' })
-    expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
-    const expected = readWorkflowSnapshot(replacement)
-    const empty = createWorkflowSnapshot()
-    setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
-    setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+  it.each([
+    { room: 'preserved', saved: 'edit' },
+    { room: 'rebuilt', saved: 'edit' },
+    { room: 'preserved', saved: 'replacement' },
+    { room: 'rebuilt', saved: 'replacement' },
+  ])(
+    'deletes only the proven original block ($room room, saved $saved)',
+    async ({ room, saved }) => {
+      const original = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      setWorkflowState(client.doc, createWorkflowSnapshot(), YJS_ORIGINS.USER)
+      if (saved === 'replacement') {
+        const replacement = readWorkflowSnapshot(original)
+        setWorkflowState(original, createWorkflowSnapshot())
+        setWorkflowState(original, replacement)
+      }
+      setWorkflowSubBlockValues(original, [
+        { blockId: 'agent', subBlockId: 'userPrompt', value: 'saved edit' },
+      ])
+      const target = new Y.Doc()
+      if (room === 'preserved') Y.applyUpdate(target, Y.encodeStateAsUpdate(original))
+      else
+        setWorkflowState(
+          target,
+          extractPersistedStateFromDoc(original, 'storage'),
+          undefined,
+          'storage'
+        )
+      const recovered = await recoverInRoom(client, target)
+      if (saved === 'replacement' || room === 'rebuilt')
+        expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(
+          readWorkflowSnapshot(original).blocks
+        )
+      else expect(readWorkflowSnapshot(recovered.doc).blocks.agent).toBeUndefined()
+      expect(
+        readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?.get('userPrompt')?.toString()
+      ).toBe('saved edit')
+      recovered.dispose()
+      client.dispose()
+      target.destroy()
+      original.destroy()
+    }
+  )
 
-    const rebuilt = new Y.Doc()
-    setWorkflowState(rebuilt, empty, undefined, 'storage')
-    const recovered = await recoverInRoom(client, rebuilt)
-    expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(expected.blocks)
-    recovered.dispose()
-    client.dispose()
-    rebuilt.destroy()
-    replacement.destroy()
-    original.destroy()
-  })
+  it.each(['preserved', 'rebuilt'])(
+    'recovers a new block that explicitly reuses a deleted block ID (%s)',
+    async (room) => {
+      const original = createSerperWorkflow()
+      const client = await bootstrapSyncedProvider(Y.encodeStateAsUpdate(original))
+      const replacement = createSerperWorkflow()
+      edit(replacement, { query: 'replacement search' })
+      expect(tools(replacement)[0].instanceId).not.toBe(tools(original)[0].instanceId)
+      const expected = readWorkflowSnapshot(replacement)
+      const empty = createWorkflowSnapshot()
+      setWorkflowState(client.doc, empty, YJS_ORIGINS.USER)
+      setWorkflowState(client.doc, expected, YJS_ORIGINS.USER)
+
+      const rebuilt = new Y.Doc()
+      if (room === 'preserved') {
+        Y.applyUpdate(rebuilt, Y.encodeStateAsUpdate(original))
+        setWorkflowState(rebuilt, empty)
+      } else setWorkflowState(rebuilt, empty, undefined, 'storage')
+      const previousId = readWorkflowSubBlockFieldsMap(rebuilt).get('agent')?._item?.id
+      const recovered = await recoverInRoom(client, rebuilt)
+      expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual(expected.blocks)
+      if (previousId)
+        expect(readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?._item?.id).not.toEqual(
+          previousId
+        )
+      recovered.dispose()
+      client.dispose()
+      rebuilt.destroy()
+      replacement.destroy()
+      original.destroy()
+    }
+  )
 
   it.each(['kept', 'removed'] as const)(
     'replays an offline tool removal when its block was %s',
@@ -696,7 +970,9 @@ describe('bootstrapYjsProvider', () => {
       const recovered = await recoverInRoom(client, original)
       if (block === 'removed') {
         expect(readWorkflowSnapshot(recovered.doc).blocks).toEqual({})
-        expect(readWorkflowSubBlockFieldsMap(recovered.doc).has('agent')).toBe(false)
+        expect(
+          readWorkflowSubBlockFieldsMap(recovered.doc).get('agent')?.get(WORKFLOW_BLOCK_DELETED)
+        ).toBe(true)
       } else expect(tools(recovered.doc)).toEqual([])
       recovered.dispose()
       original.destroy()

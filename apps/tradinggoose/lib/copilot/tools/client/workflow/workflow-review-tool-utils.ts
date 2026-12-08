@@ -10,7 +10,6 @@ import {
   readWorkflowSnapshot,
   type WorkflowSnapshot,
 } from '@/lib/yjs/workflow-session'
-import { getRegisteredWorkflowSession } from '@/lib/yjs/workflow-session-registry'
 import { acquireWritableWorkflowSessionLease } from '@/lib/yjs/workflow-shared-session'
 
 type WorkflowTarget = {
@@ -51,16 +50,6 @@ export async function getReadableWorkflowState(entityId?: string): Promise<{
   variables: Record<string, any>
 }> {
   const resolvedWorkflowId = requireCopilotEntityId({ entityId })
-
-  const liveSession = getRegisteredWorkflowSession(resolvedWorkflowId)
-
-  if (liveSession) {
-    return {
-      workflowState: readWorkflowSnapshot(liveSession.doc),
-      workspaceId: liveSession.workspaceId ?? null,
-      variables: getVariablesSnapshot(liveSession.doc),
-    }
-  }
 
   const lease = await acquireWritableWorkflowSessionLease({
     workflowId: resolvedWorkflowId,

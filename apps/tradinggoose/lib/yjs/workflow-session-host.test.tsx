@@ -56,7 +56,11 @@ vi.mock('@/lib/yjs/workflow-shared-session', () => ({
 
 function SessionProbe() {
   const session = useOptionalWorkflowSession()
-  mocks.observations({ workflowId: session?.workflowId ?? null, doc: session?.doc ?? null })
+  mocks.observations({
+    workflowId: session?.workflowId ?? null,
+    doc: session?.doc ?? null,
+    canEdit: session?.canEdit,
+  })
   return null
 }
 
@@ -68,6 +72,45 @@ const stateWithDoc = (doc: Y.Doc): SharedWorkflowSessionState => ({
 })
 
 describe('WorkflowSessionProvider', () => {
+  it.each([false, true])('blocks rejected writes before rerender: %s', async (beforeRerender) => {
+    const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    const root = createRoot(document.createElement('div'))
+    const doc = new Y.Doc()
+    let session: ReturnType<typeof useOptionalWorkflowSession>
+    function Probe() {
+      session = useOptionalWorkflowSession()
+      return null
+    }
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    const rejectedState = {
+      ...stateWithDoc(doc),
+      canUndo: true,
+      canRedo: true,
+      error: 'Yjs session was rejected',
+    }
+    mocks.states.set('rejected', beforeRerender ? stateWithDoc(doc) : rejectedState)
+    try {
+      await act(async () =>
+        root.render(
+          <WorkflowSessionProvider workspaceId='workspace-1' workflowId='rejected'>
+            <Probe />
+          </WorkflowSessionProvider>
+        )
+      )
+      if (beforeRerender) mocks.states.set('rejected', rejectedState)
+      else expect(session!).toMatchObject({ doc, canEdit: false, canUndo: false, canRedo: false })
+      const write = vi.fn()
+      session!.transactWorkflow(write)
+      expect(write).not.toHaveBeenCalled()
+      expect(session!.readWorkflowSnapshot()).not.toBeNull()
+    } finally {
+      act(() => root.unmount())
+      doc.destroy()
+      mocks.states.clear()
+      reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    }
+  })
+
   it('never exposes the departed workflow document under a new workflow identity', async () => {
     const reactActEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
     const container = document.createElement('div')
@@ -92,16 +135,22 @@ describe('WorkflowSessionProvider', () => {
       expect(mocks.observations).toHaveBeenLastCalledWith({
         workflowId: 'workflow-a',
         doc: workflowADoc,
+        canEdit: true,
       })
 
       await renderSession('workflow-b')
-      expect(mocks.observations).not.toHaveBeenCalledWith({
+      expect(mocks.observations).not.toHaveBeenCalledWith(
+        expect.objectContaining({ workflowId: 'workflow-b', doc: workflowADoc })
+      )
+      expect(mocks.observations).toHaveBeenCalledWith({
         workflowId: 'workflow-b',
-        doc: workflowADoc,
+        doc: null,
+        canEdit: false,
       })
       expect(mocks.observations).toHaveBeenLastCalledWith({
         workflowId: 'workflow-b',
         doc: workflowBDoc,
+        canEdit: true,
       })
     } finally {
       act(() => root.unmount())

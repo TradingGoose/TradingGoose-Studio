@@ -5,8 +5,8 @@
  * and provides helpers to read/write the live workflow state.
  *
  * Top-level collections:
- *   - "workflow"  (Y.Map) — editable blocks, edges, and save timestamp
- *   - "subBlockFields" (Y.Map) — per-block Y.Maps of scalar or collaborative text field values
+ *   - "workflow" (Y.Map) — edges, direction, and save timestamp
+ *   - "subBlockFields" (Y.Map) — one shared map per block for its structure and editable fields
  *   - "variables" (Y.Map) — per-workflow variable records keyed by variable id
  *   - "metadata"  (Y.Map) — session-level workflow metadata
  */
@@ -21,10 +21,13 @@ import { YJS_ORIGINS } from '@/lib/yjs/transaction-origins'
 import {
   readToolGenerations,
   readToolRows,
+  readWorkflowSubBlockFieldsMap,
   setToolRows,
   TOOL_LIST_ID,
   type ToolFields,
-  WORKFLOW_SUB_BLOCK_FIELDS,
+  WORKFLOW_BLOCK_DELETED,
+  WORKFLOW_BLOCK_STATE,
+  WorkflowGraphConflictError,
 } from '@/lib/yjs/workflow-serializers'
 import { getBlock } from '@/blocks/registry'
 import { resolveOutputType } from '@/blocks/utils'
@@ -34,7 +37,11 @@ import type {
   Parallel,
   WorkflowDirection,
 } from '@/stores/workflows/workflow/types'
-import { generateLoopBlocks, generateParallelBlocks } from '@/stores/workflows/workflow/utils'
+import {
+  generateLoopBlocks,
+  generateParallelBlocks,
+  getWorkflowGraphIssue,
+} from '@/stores/workflows/workflow/utils'
 import {
   getInitialToolParams,
   getToolParameterParents,
@@ -42,16 +49,16 @@ import {
   TOOL_SELECTION_DEFAULTS,
 } from '@/tools/params'
 
+export { readWorkflowSubBlockFieldsMap }
+
 // ---------------------------------------------------------------------------
 // Yjs map key constants (avoids stringly-typed keys across the codebase)
 // ---------------------------------------------------------------------------
 
 export const YJS_KEYS = {
   WORKFLOW: 'workflow',
-  SUB_BLOCK_FIELDS: WORKFLOW_SUB_BLOCK_FIELDS,
   VARIABLES: 'variables',
   METADATA: 'metadata',
-  BLOCKS: 'blocks',
   EDGES: 'edges',
   DIRECTION: 'direction',
   LAST_SAVED: 'lastSaved',
@@ -69,16 +76,36 @@ export function getVariablesMap(doc: Y.Doc): Y.Map<any> {
   return doc.getMap(YJS_KEYS.VARIABLES)
 }
 
-export function readWorkflowSubBlockFieldsMap(doc: Y.Doc): Y.Map<Y.Map<any>> {
-  return doc.getMap<Y.Map<any>>(YJS_KEYS.SUB_BLOCK_FIELDS)
+export function readWorkflowBlocks(doc: Y.Doc): Record<string, BlockState> {
+  return Object.fromEntries(
+    Array.from(readWorkflowSubBlockFieldsMap(doc))
+      .filter(([, fields]) => !fields.get(WORKFLOW_BLOCK_DELETED))
+      .map(([id, fields]) => [id, fields.get(WORKFLOW_BLOCK_STATE)])
+  )
 }
 
-export function ensureWorkflowBlockFieldsMap(doc: Y.Doc, blockId: string): Y.Map<any> {
+export function getToolInputFields(blockType: string) {
+  return getBlock(blockType)?.subBlocks.filter(({ type }) => type === 'tool-input') ?? []
+}
+
+export function setWorkflowBlock(doc: Y.Doc, blockId: string, block: BlockState): Y.Map<any> {
   const fields = readWorkflowSubBlockFieldsMap(doc)
-  const existing = fields.get(blockId)
-  if (existing) return existing
-  const blockFields = new Y.Map<any>()
-  fields.set(blockId, blockFields)
+  let blockFields = fields.get(blockId)
+  if (!blockFields || blockFields.get(WORKFLOW_BLOCK_DELETED)) {
+    blockFields = new Y.Map<any>()
+    fields.set(blockId, blockFields)
+  }
+  if (!isEqual(blockFields.get(WORKFLOW_BLOCK_STATE), block))
+    blockFields.set(WORKFLOW_BLOCK_STATE, block)
+  for (const id of blockFields.keys()) {
+    if (id !== WORKFLOW_BLOCK_STATE && !Object.hasOwn(block.subBlocks ?? {}, id))
+      blockFields.delete(id)
+  }
+  for (const { id } of getToolInputFields(block.type)) {
+    if (!(blockFields.get(id) instanceof Y.Map)) {
+      blockFields.set(id, new Y.Map([[TOOL_LIST_ID, crypto.randomUUID()]]))
+    }
+  }
   return blockFields
 }
 
@@ -97,14 +124,6 @@ function isWorkflowTextField(blockType: string, subBlockId: string): boolean | u
           variant.type === 'code'
       )
     : undefined
-}
-
-function isToolInput(blockType: string, subBlockId: string): boolean {
-  return (
-    getBlock(blockType)?.subBlocks.some(
-      ({ id, type }) => id === subBlockId && type === 'tool-input'
-    ) ?? false
-  )
 }
 
 function assignToolInstanceIds(tools: any[], blockId: string, fieldId: string): any[] {
@@ -135,7 +154,7 @@ function encodeToolFields(
   if (!params || typeof params !== 'object' || Array.isArray(params)) return fields
 
   config.params = {}
-  const previousParams = previous && decodeToolFields(tool.instanceId, previous).params
+  const previousParams = previous && decodeToolFields(previous).params
   const block = getBlock(tool.type)
   const parameterConfig =
     block?.tools.access.includes(tool.toolId) && block.subBlocks.some((s) => s.dependsOn)
@@ -161,8 +180,8 @@ function encodeToolFields(
   return fields
 }
 
-function decodeToolFields(instanceId: string, fields: ToolFields) {
-  const tool = { instanceId, ...fields.config[0] }
+function decodeToolFields(fields: ToolFields) {
+  const tool = { ...fields.config[0] }
   if (fields.isExpanded) tool.isExpanded = fields.isExpanded[0]
   if (fields.usageControl) tool.usageControl = fields.usageControl[0]
   const params = Object.create(null)
@@ -194,19 +213,11 @@ function readTools(entries: Y.Map<any>, storedDefaults?: StoredToolDefaults) {
   return Object.entries(readToolRows(entries, defaults))
     .sort(([idA, a], [idB, b]) => a.order[0] - b.order[0] || idA.localeCompare(idB))
     .map(([id, fields]) => {
-      const tool = decodeToolFields(id, fields)
+      const tool = decodeToolFields(fields)
       if (storedDefaults && defaults?.[id])
         storedDefaults[tool.instanceId] = Object.keys(defaults[id])
       return tool
     })
-}
-
-function ensureToolEntries(fields: Y.Map<any>, fieldId: string): Y.Map<any> {
-  const existing = fields.get(fieldId)
-  if (existing instanceof Y.Map) return existing
-  const entries = new Y.Map<any>([[TOOL_LIST_ID, crypto.randomUUID()]])
-  fields.set(fieldId, entries)
-  return entries
 }
 
 export function createBuiltinToolInstanceId(
@@ -215,7 +226,8 @@ export function createBuiltinToolInstanceId(
   fieldId: string,
   type: string
 ): string {
-  const entries = ensureToolEntries(ensureWorkflowBlockFieldsMap(doc, blockId), fieldId)
+  const entries = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(fieldId)
+  if (!(entries instanceof Y.Map)) throw new Error('Workflow tool list is missing')
   const slot = `builtin:${type}`
   const generation = readToolGenerations(entries).get(slot) ?? 0
   // Peers share the list ID. A rebuilt list gets a fresh ID even if it has no tombstones.
@@ -241,13 +253,7 @@ function getToolDefaultFields(fields: ToolFields): ToolFields {
   )
 }
 
-function setTools(
-  fields: Y.Map<any>,
-  fieldId: string,
-  tools: any[],
-  storedDefaults?: StoredToolDefaults
-) {
-  const entries = ensureToolEntries(fields, fieldId)
+function setTools(entries: Y.Map<any>, tools: any[], storedDefaults?: StoredToolDefaults) {
   const previous = readToolRows(entries)
   const defaults: Record<string, ToolFields> = Object.create(null)
   const rows = Object.fromEntries(
@@ -280,7 +286,9 @@ export function readWorkflowSubBlockFieldValue(
   blockId: string,
   subBlockId: string
 ): any {
-  return readFieldValue(readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId))
+  if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED) return undefined
+  const fields = readWorkflowSubBlockFieldsMap(doc).get(blockId)
+  return fields?.get(WORKFLOW_BLOCK_DELETED) ? undefined : readFieldValue(fields?.get(subBlockId))
 }
 
 export function readWorkflowTextField(
@@ -288,7 +296,8 @@ export function readWorkflowTextField(
   blockId: string,
   subBlockId: string
 ): Y.Text | null {
-  const value = readWorkflowSubBlockFieldsMap(doc).get(blockId)?.get(subBlockId)
+  const fields = readWorkflowSubBlockFieldsMap(doc).get(blockId)
+  const value = fields?.get(WORKFLOW_BLOCK_DELETED) ? undefined : fields?.get(subBlockId)
   return value instanceof Y.Text ? value : null
 }
 
@@ -302,53 +311,57 @@ export function setWorkflowSubBlockValues(
     toolDefaults?: StoredToolDefaults
   }>
 ): void {
-  const blocks = readWorkflowMap(doc).get(YJS_KEYS.BLOCKS)
+  const fieldsByBlock = readWorkflowSubBlockFieldsMap(doc)
   for (const { blockId, subBlockId, value, collaborative, toolDefaults } of updates) {
-    const block = blocks?.[blockId]
-    if (!block) continue
-    const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
+    if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED)
+      throw new Error('Reserved workflow field ID')
+    const fields = fieldsByBlock.get(blockId)
+    if (!fields || fields.get(WORKFLOW_BLOCK_DELETED)) continue
+    const block = fields.get(WORKFLOW_BLOCK_STATE) as BlockState
     const existing = fields.get(subBlockId)
+    let next = value
     if (
       typeof value === 'string' &&
       (isWorkflowTextField(block.type, subBlockId) ?? collaborative ?? existing instanceof Y.Text)
     ) {
       if (existing instanceof Y.Text) {
-        if (existing.toString() === value) continue
-        existing.delete(0, existing.length)
-        existing.insert(0, value)
-      } else {
-        fields.set(subBlockId, new Y.Text(value))
+        if (existing.toString() !== value) {
+          existing.delete(0, existing.length)
+          existing.insert(0, value)
+        }
+        continue
       }
-    } else if (
-      Array.isArray(value) &&
-      isToolInput(block.type, subBlockId) &&
-      value.every((row) => row && typeof row === 'object' && !Array.isArray(row))
-    ) {
+      next = new Y.Text(value)
+    } else if (getToolInputFields(block.type).some(({ id }) => id === subBlockId)) {
+      if (!(existing instanceof Y.Map)) throw new Error('Workflow tool list is missing')
+      const tools = typeof value === 'string' ? JSON.parse(value.trim() || '[]') : (value ?? [])
+      if (
+        !Array.isArray(tools) ||
+        !tools.every((row) => row && typeof row === 'object' && !Array.isArray(row))
+      ) {
+        throw new Error('Workflow tool list must contain tool records')
+      }
       doc.transact(() =>
-        setTools(
-          fields,
-          subBlockId,
-          assignToolInstanceIds(value, blockId, subBlockId),
-          toolDefaults
-        )
+        setTools(existing, assignToolInstanceIds(tools, blockId, subBlockId), toolDefaults)
       )
-    } else if (!fields.has(subBlockId) || !isEqual(existing, value)) {
-      fields.set(subBlockId, value)
+      continue
+    } else if (fields.has(subBlockId) && isEqual(existing, value)) {
+      continue
     }
+    fields.set(subBlockId, next)
   }
 }
 
 export function materializeWorkflowBlockFields(
-  blockId: string,
-  block: BlockState | null,
-  subBlockFields: Y.Map<Y.Map<any>>,
+  fields: Y.Map<any> | undefined,
   format: WorkflowFormat = 'runtime'
 ): BlockState | null {
-  const fields = subBlockFields.get(blockId)
-  if (!block || !fields) return block
+  if (!fields || fields.get(WORKFLOW_BLOCK_DELETED)) return null
+  const block = fields.get(WORKFLOW_BLOCK_STATE) as BlockState
   let nextBlock = block
   let valuesChanged = false
   for (const [subBlockId, field] of fields) {
+    if (subBlockId === WORKFLOW_BLOCK_STATE || subBlockId === WORKFLOW_BLOCK_DELETED) continue
     const defaults: StoredToolDefaults | undefined =
       format === 'storage' && field instanceof Y.Map ? Object.create(null) : undefined
     const value = readFieldValue(field, defaults)
@@ -373,18 +386,21 @@ export function materializeWorkflowBlockFields(
 }
 
 export function materializeWorkflowFields(
-  blocks: Record<string, BlockState>,
   subBlockFields: Y.Map<Y.Map<any>>,
   format: WorkflowFormat = 'runtime'
 ): Record<string, BlockState> {
-  let nextBlocks = blocks
-  for (const [blockId, block] of Object.entries(blocks)) {
-    const materialized = materializeWorkflowBlockFields(blockId, block, subBlockFields, format)!
-    if (materialized === block) continue
-    if (nextBlocks === blocks) nextBlocks = { ...blocks }
-    nextBlocks[blockId] = materialized
+  // Map iteration can differ between peers. React Flow needs parents before their children.
+  const remaining = new Set([...subBlockFields.keys()].sort())
+  const blocks = new Map<string, BlockState>()
+  function addBlock(id: string) {
+    if (!remaining.delete(id)) return
+    const block = materializeWorkflowBlockFields(subBlockFields.get(id), format)
+    if (!block) return
+    if (block.data?.parentId) addBlock(block.data.parentId)
+    blocks.set(id, block)
   }
-  return nextBlocks
+  for (const id of remaining) addBlock(id)
+  return Object.fromEntries(blocks)
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +445,7 @@ export function readWorkflowSnapshot(
 ): WorkflowSnapshot {
   const wMap = readWorkflowMap(doc)
   const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
-  const blocks = materializeWorkflowFields(wMap.get(YJS_KEYS.BLOCKS) ?? {}, subBlockFields, format)
+  const blocks = materializeWorkflowFields(subBlockFields, format)
 
   return createWorkflowSnapshot({
     direction: wMap.get(YJS_KEYS.DIRECTION),
@@ -462,18 +478,27 @@ export function setWorkflowState(
   origin?: string,
   format: WorkflowFormat = 'runtime'
 ): void {
+  const issue = getWorkflowGraphIssue(state.blocks, state.edges)
+  if (issue) throw new WorkflowGraphConflictError(issue)
   doc.transact(() => {
     const wMap = readWorkflowMap(doc)
     const subBlockFields = readWorkflowSubBlockFieldsMap(doc)
-    if (state.direction !== undefined) wMap.set(YJS_KEYS.DIRECTION, state.direction)
-    let blocks = state.blocks
-    const updates = Object.entries(state.blocks).flatMap(([blockId, block]) =>
-      Object.entries<StoredSubBlock>(block.subBlocks).map(([subBlockId, subBlock]) => {
+    if (state.direction !== undefined && wMap.get(YJS_KEYS.DIRECTION) !== state.direction)
+      wMap.set(YJS_KEYS.DIRECTION, state.direction)
+    for (const [blockId, fields] of subBlockFields) {
+      // Keep field identities so delayed peer edits survive deletion undo.
+      if (!Object.hasOwn(state.blocks, blockId) && !fields.get(WORKFLOW_BLOCK_DELETED))
+        fields.set(WORKFLOW_BLOCK_DELETED, true)
+    }
+    for (const [blockId, block] of Object.entries(state.blocks)) {
+      let subBlocks = block.subBlocks
+      for (const { id, type } of getToolInputFields(block.type)) {
+        if (!subBlocks[id]) subBlocks = { ...subBlocks, [id]: { id, type, value: [] } }
+      }
+      const updates = Object.entries<StoredSubBlock>(subBlocks).map(([subBlockId, subBlock]) => {
         if (Object.hasOwn(subBlock, 'toolDefaults')) {
-          if (blocks === state.blocks) blocks = { ...blocks }
-          if (blocks[blockId] === block)
-            blocks[blockId] = { ...block, subBlocks: { ...block.subBlocks } }
-          blocks[blockId].subBlocks[subBlockId] = omit(subBlock, 'toolDefaults')
+          if (subBlocks === block.subBlocks) subBlocks = { ...subBlocks }
+          subBlocks[subBlockId] = omit(subBlock, 'toolDefaults')
         }
         return {
           blockId,
@@ -482,21 +507,12 @@ export function setWorkflowState(
           toolDefaults: format === 'storage' ? (subBlock.toolDefaults ?? {}) : undefined,
         }
       })
-    )
-    wMap.set(YJS_KEYS.BLOCKS, blocks)
-    wMap.set(YJS_KEYS.EDGES, state.edges)
+      const structure = subBlocks === block.subBlocks ? block : { ...block, subBlocks }
+      setWorkflowBlock(doc, blockId, structure)
+      setWorkflowSubBlockValues(doc, updates)
+    }
+    if (!isEqual(wMap.get(YJS_KEYS.EDGES), state.edges)) wMap.set(YJS_KEYS.EDGES, state.edges)
     if (state.lastSaved !== undefined) wMap.set(YJS_KEYS.LAST_SAVED, state.lastSaved)
-
-    for (const blockId of Array.from(subBlockFields.keys())) {
-      if (!state.blocks[blockId]) subBlockFields.delete(blockId)
-    }
-    for (const [blockId, block] of Object.entries(state.blocks)) {
-      const fields = ensureWorkflowBlockFieldsMap(doc, blockId)
-      for (const subBlockId of Array.from(fields.keys())) {
-        if (!block.subBlocks[subBlockId]) fields.delete(subBlockId)
-      }
-    }
-    setWorkflowSubBlockValues(doc, updates)
   }, origin ?? YJS_ORIGINS.SYSTEM)
 }
 

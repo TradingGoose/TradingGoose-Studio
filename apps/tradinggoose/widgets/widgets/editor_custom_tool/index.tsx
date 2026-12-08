@@ -6,6 +6,7 @@ import { useMessages } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { LoadingAgent } from '@/components/ui/loading-agent'
 import { widgetHeaderButtonGroupClassName } from '@/components/widget-header-control'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { useEntityList, useSavedEntityYjsSession } from '@/lib/yjs/use-entity-fields'
 import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
 import {
@@ -25,7 +26,6 @@ import {
   CustomToolEditor,
   type CustomToolEditorSection,
 } from '@/widgets/widgets/editor_custom_tool/custom-tool-editor'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 import { WorkflowRouteProvider } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
 
 function EditorCustomToolWidgetBody({

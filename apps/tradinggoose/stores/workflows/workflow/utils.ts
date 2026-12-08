@@ -1,5 +1,52 @@
 import type { Edge } from '@xyflow/react'
+import { isSingleInstanceTrigger, normalizeBlockName } from '@/stores/workflows/utils'
 import type { BlockState, Loop, Parallel } from '@/stores/workflows/workflow/types'
+
+export function getWorkflowGraphIssue(
+  blocks: Record<string, Pick<BlockState, 'type' | 'name' | 'data'>>,
+  edges: Edge[] = []
+): string | null {
+  const names = new Set<string>()
+  const types = new Set<string>()
+  const checked = new Set<string>()
+  for (const [id, block] of Object.entries(blocks)) {
+    if (typeof block.name !== 'string' || !block.name.trim()) return `Missing block name ${id}`
+    const name = normalizeBlockName(block.name)
+    if (names.has(name)) return `Duplicate block name ${block.name}`
+    names.add(name)
+    if (types.has(block.type) && isSingleInstanceTrigger(block.type)) {
+      return `Duplicate single-instance trigger ${block.type}`
+    }
+    types.add(block.type)
+    const path = new Set<string>()
+    let parent: string | undefined = id
+    while (parent && !checked.has(parent)) {
+      if (!Object.hasOwn(blocks, parent)) return `Missing parent block ${parent}`
+      if (path.has(parent)) return `Circular block parenting at ${parent}`
+      path.add(parent)
+      parent = blocks[parent].data?.parentId
+    }
+    for (const ancestor of path) checked.add(ancestor)
+  }
+  return getWorkflowEdgeIssues(blocks, edges)[0] ?? null
+}
+
+export function getWorkflowEdgeIssues(blocks: Record<string, unknown>, edges: Edge[]): string[] {
+  const issues: string[] = []
+  if (!Array.isArray(edges) || edges.length === 0) return issues
+  const blockIds = new Set(Object.keys(blocks))
+  for (const edge of edges) {
+    if (!edge || typeof edge !== 'object') {
+      issues.push('Invalid edge structure')
+      continue
+    }
+    if (!blockIds.has(edge.source))
+      issues.push(`Edge references non-existent source block '${edge.source}'`)
+    if (!blockIds.has(edge.target))
+      issues.push(`Edge references non-existent target block '${edge.target}'`)
+  }
+  return issues
+}
 
 export function convertLoopBlockToLoop(
   loopBlockId: string,
@@ -72,12 +119,11 @@ export function findAllDescendantNodes(
   blocks: Record<string, BlockState>
 ): string[] {
   const descendants: string[] = []
+  const visited = new Set([containerId])
   const findDescendants = (parentId: string) => {
-    const children = Object.values(blocks)
-      .filter((block) => block.data?.parentId === parentId)
-      .map((block) => block.id)
-
-    children.forEach((childId) => {
+    findChildNodes(parentId, blocks).forEach((childId) => {
+      if (visited.has(childId)) return
+      visited.add(childId)
       descendants.push(childId)
       findDescendants(childId)
     })
@@ -87,31 +133,21 @@ export function findAllDescendantNodes(
   return descendants
 }
 
-/**
- * Checks if any ancestor container of a block is locked.
- * Unlike {@link isBlockProtected}, this ignores the block's own locked state.
- */
-export function isAncestorProtected(blockId: string, blocks: Record<string, BlockState>): boolean {
+/** A lock protects the block and all of its descendants. */
+export function isBlockProtected(
+  blockId: string,
+  blocks: Record<string, BlockState> | ((id: string) => BlockState | undefined)
+): boolean {
+  const getBlock = typeof blocks === 'function' ? blocks : (id: string) => blocks[id]
   const visited = new Set<string>()
-  let parentId = blocks[blockId]?.data?.parentId
-
-  while (parentId && !visited.has(parentId)) {
-    visited.add(parentId)
-    if (blocks[parentId]?.locked) return true
-    parentId = blocks[parentId]?.data?.parentId
+  let id: string | undefined = blockId
+  while (id && !visited.has(id)) {
+    const block = getBlock(id)
+    if (block?.locked) return true
+    visited.add(id)
+    id = block?.data?.parentId
   }
-
   return false
-}
-
-/**
- * A block is protected if it is locked or inside a locked ancestor container.
- */
-export function isBlockProtected(blockId: string, blocks: Record<string, BlockState>): boolean {
-  const block = blocks[blockId]
-  if (!block) return false
-  if (block.locked) return true
-  return isAncestorProtected(blockId, blocks)
 }
 
 /**

@@ -1,10 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   createWorkflowExportFile,
   parseImportedWorkflowFile,
+  remapVariableIds,
   resolveImportedWorkflowName,
 } from '@/lib/workflows/import-export'
+import { getBlock } from '@/blocks/registry'
 import type { WorkflowState } from '@/stores/workflows/workflow/types'
+
+vi.unmock('@/blocks/registry')
 
 const createWorkflowState = (): WorkflowState => ({
   blocks: {
@@ -67,13 +71,34 @@ const createWorkflowStateWithSkills = (): WorkflowState => ({
 })
 
 describe('workflow import/export helpers', () => {
-  it('exports a unified workflow file with one workflow entry and sanitized state', () => {
+  it.each(['threshold', '__proto__'])('exports settings with variable %s', (id) => {
+    const state = {
+      ...createWorkflowState(),
+      direction: 'LR' as const,
+      variables: {
+        [id]: {
+          id,
+          workflowId: 'source',
+          name: 'threshold',
+          type: 'number' as const,
+          value: 12,
+        },
+      },
+    }
+    for (const [id, value] of Object.entries({
+      maxTokens: 4096,
+      authType: 'bearer',
+      tagFilters: '["tag-a"]',
+      documentTags: '["tag-b"]',
+    }))
+      state.blocks.block_1.subBlocks[id] = { id, type: 'short-input', value }
+    const original = structuredClone(state)
     const payload = createWorkflowExportFile({
       exportedFrom: 'workflowEditor',
       workflow: {
         name: '  Primary Workflow  ',
         description: '  Workflow used for trading  ',
-        state: createWorkflowState(),
+        state,
       },
     })
 
@@ -105,6 +130,57 @@ describe('workflow import/export helpers', () => {
       watchlists: [],
       indicators: [],
     })
+    const expected = structuredClone(original)
+    expected.blocks.block_1.subBlocks.apiKey.value = ''
+    expect(payload.workflows[0].state).toEqual(expected)
+    expect(parseImportedWorkflowFile(payload).data?.state).toEqual(expected)
+    const remapped = remapVariableIds(original.variables, 'imported')
+    expect(Object.hasOwn(remapped, id)).toBe(true)
+    expect(Object.getPrototypeOf(remapped)).toBe(Object.prototype)
+    expect(JSON.parse(JSON.stringify(remapped))).toEqual({
+      [id]: { ...original.variables[id], workflowId: 'imported' },
+    })
+    expect(state).toEqual(original)
+  })
+
+  it.each([
+    ['qdrant', 'apiKey'],
+    ['ssh', 'password'],
+    ['zoom', 'password'],
+    ['gmail', 'credential'],
+  ])('omits %s %s from blocks and Agent tools', (type, id) => {
+    const state = createWorkflowState()
+    const definition = getBlock(type)!
+    const block = state.blocks.block_1
+    block.type = type
+    block.subBlocks = {
+      [id]: {
+        id,
+        type: definition.subBlocks.find((field) => field.id === id)!.type,
+        value: 'fake-secret',
+      },
+    }
+    const tool = {
+      type,
+      toolId: definition.tools.access[0],
+      instanceId: 'tool-1',
+      params: { [id]: 'fake-secret', query: 'keep' },
+    }
+    state.blocks.agent = {
+      ...block,
+      id: 'agent',
+      name: 'Agent',
+      type: 'agent',
+      subBlocks: { tools: { id: 'tools', type: 'tool-input', value: [tool] as any } },
+    }
+    const original = structuredClone(state)
+    const exported = createWorkflowExportFile({ workflow: { name: 'Workflow', state } })
+      .workflows[0].state
+    expect(exported.blocks.block_1.subBlocks[id]).toEqual({ ...block.subBlocks[id], value: '' })
+    expect(exported.blocks.agent.subBlocks.tools.value).toEqual([
+      { ...tool, params: { ...tool.params, [id]: '' } },
+    ])
+    expect(state).toEqual(original)
   })
 
   it('exports workflow skills into the mixed unified format and resolves duplicate names', () => {

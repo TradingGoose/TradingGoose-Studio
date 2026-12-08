@@ -309,6 +309,13 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     updateTools((tools) => tools.filter((tool) => tool.instanceId !== instanceId))
   }
 
+  const getOperationParameters = (tool: StoredTool, operation = tool.operation) => {
+    if (tool.type === 'custom-tool' || tool.type === 'mcp') return null
+    const toolId = getToolIdForOperation(tool.type, operation) || tool.toolId
+    const block = allToolBlocks.find((block) => block.type === tool.type)
+    return getLocalizedToolParametersConfig(locale, toolId, block, { ...tool.params, operation })
+  }
+
   const handleParamChange = (
     instanceId: string,
     paramId: string,
@@ -322,10 +329,29 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
       if (parents.some(([id, expected]) => !isEqual(tool.params[id] ?? null, expected))) return tool
       if (isEqual(tool.params[paramId] ?? '', paramValue)) return tool
 
+      const rendered = selectedTools.find((row) => row.instanceId === instanceId)
+      if (!rendered || tool.type !== rendered.type) return tool
+      const sameOperation =
+        tool.toolId === rendered.toolId &&
+        tool.operation === rendered.operation &&
+        isEqual(tool.schema, rendered.schema)
+      const config =
+        !sameOperation || paramId === 'credential' ? getOperationParameters(tool) : null
+      const currentFields = sameOperation
+        ? fields
+        : (config?.userInputParameters ??
+          fields.filter(
+            ({ id }) => tool.type === 'mcp' && Object.hasOwn(tool.schema?.properties ?? {}, id)
+          ))
+      if (
+        !currentFields.some(({ id }) => id === paramId) &&
+        !(paramId === 'credential' && config?.toolConfig.oauth?.required)
+      )
+        return tool
       const params = { ...tool.params, [paramId]: paramValue }
       const changed = new Set([paramId])
       for (const field of changed) {
-        for (const { id, uiComponent } of fields) {
+        for (const { id, uiComponent } of currentFields) {
           if (changed.has(id) || !uiComponent?.dependsOn?.includes(field)) continue
           params[id] = ''
           changed.add(id)
@@ -339,24 +365,19 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
     if (disabled) return
 
     updateTool(instanceId, (tool) => {
-      const newToolId = getToolIdForOperation(tool.type, operation)
-
-      if (!newToolId) return tool
-
-      // Get parameters for the new tool
-      const toolBlock = allToolBlocks.find((block) => block.type === tool.type)
-      const toolParams = getLocalizedToolParametersConfig(locale, newToolId, toolBlock, {
-        ...tool.params,
-        operation,
-      })
-
+      const toolParams = getOperationParameters(tool, operation)
       if (!toolParams) return tool
 
       const newParamIds = new Set(toolParams.userInputParameters.map((param) => param.id))
       const preservedParams = Object.fromEntries(
         Object.entries(tool.params).filter(([id]) => newParamIds.has(id))
       )
-      return { ...tool, toolId: newToolId, operation, params: preservedParams }
+      return {
+        ...tool,
+        toolId: getToolIdForOperation(tool.type, operation) || tool.toolId,
+        operation,
+        params: preservedParams,
+      }
     })
   }
 
@@ -486,23 +507,9 @@ export function ToolInput({ blockId, subBlockId, isConnecting, disabled = false 
                 ? allToolBlocks.find((block) => block.type === tool.type)
                 : null
 
-            // Get the current tool ID (may change based on operation)
-            const currentToolId =
-              !isCustomTool && !isMcpTool
-                ? getToolIdForOperation(tool.type, tool.operation) || tool.toolId
-                : tool.toolId
             const operationOptions = tool.isExpanded ? getOperationOptions(tool.type) : []
             const currentToolContext = { ...tool.params, operation: tool.operation }
-
-            const toolParams =
-              !isCustomTool && !isMcpTool
-                ? getLocalizedToolParametersConfig(
-                    locale,
-                    currentToolId,
-                    toolBlock ?? undefined,
-                    currentToolContext
-                  )
-                : null
+            const toolParams = getOperationParameters(tool)
 
             const mcpTool = isMcpTool ? mcpTools.find((item) => item.id === tool.toolId) : null
             const schema = isMcpTool

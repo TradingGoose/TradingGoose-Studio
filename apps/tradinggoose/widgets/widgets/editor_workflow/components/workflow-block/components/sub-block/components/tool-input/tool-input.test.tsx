@@ -344,6 +344,47 @@ it('preserves sibling tool parameters through editing, save, reload and executio
     act(() => type(table(), 'A3'))
     act(() => vi.advanceTimersByTime(300))
     expect(tools(stalePeer)[0].params).toMatchObject({ baseId: 'base-A', tableId: 'A3' })
+
+    Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(stalePeer))
+    replace([{ ...tools(docs[1])[0], operation: 'get', toolId: 'airtable_get_record' }])
+    act(() => {
+      type(input('Maximum records to return (optional)'), '20')
+      type(table(), 'A4')
+      Y.applyUpdate(stalePeer, Y.encodeStateAsUpdate(docs[1]))
+      vi.advanceTimersByTime(300)
+    })
+    expect(tools(stalePeer)[0].params).toMatchObject({ tableId: 'A4' })
+    expect(tools(stalePeer)[0].params).not.toHaveProperty('maxRecords')
+
+    act(() => root.render(null))
+    replace([tool])
+    mount(docs[1])
+    act(() => {
+      type(input('Search term'), 'pending query')
+      type(input('Language filter'), 'removed field')
+      replace([
+        {
+          ...tools(docs[1])[0],
+          schema: { type: 'object', properties: { query: tool.schema.properties.query } },
+        },
+      ])
+      vi.advanceTimersByTime(300)
+    })
+    expect(tools(docs[1])[0].params).toEqual({ ...params, query: 'pending query' })
+
+    act(() =>
+      replace([
+        {
+          type: 'google_vault',
+          toolId: 'google_vault_create_matters_export',
+          operation: 'create_matters_export',
+          isExpanded: true,
+          params: {},
+        },
+      ])
+    )
+    selectOption('Create Export', 'List Matters')
+    expect(tools(docs[1])[0].toolId).toBe('google_vault_list_matters')
   } finally {
     act(() => root.unmount())
     client.clear()

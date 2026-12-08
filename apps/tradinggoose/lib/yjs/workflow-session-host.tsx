@@ -105,8 +105,9 @@ export function WorkflowSessionProvider({
   )
   const readOnly = !isPermissionsLoading && !canEdit
   const doc = isPermissionsLoading ? null : readOnly ? readSession.doc : writeState.doc
+  const canWrite = canEdit && !!writeState.doc && !writeState.error
   const writableDocRef = useRef<Y.Doc | null>(null)
-  writableDocRef.current = canEdit ? writeState.doc : null
+  writableDocRef.current = canWrite ? writeState.doc : null
   const awareness = isPermissionsLoading
     ? null
     : readOnly
@@ -120,8 +121,8 @@ export function WorkflowSessionProvider({
   const isLoading =
     isPermissionsLoading || (readOnly ? readSession.isLoading : writeState.isLoading)
   const error = isPermissionsLoading ? null : readOnly ? readSession.error : writeState.error
-  const canUndo = canEdit && writeState.canUndo
-  const canRedo = canEdit && writeState.canRedo
+  const canUndo = canWrite && writeState.canUndo
+  const canRedo = canWrite && writeState.canRedo
 
   useEffect(() => {
     if (!canEdit) {
@@ -162,27 +163,28 @@ export function WorkflowSessionProvider({
   const transactWorkflow = useCallback(
     <T,>(fn: (d: Y.Doc) => T, origin?: string): T | undefined => {
       const writableDoc = writableDocRef.current
-      if (!writableDoc) return undefined
+      const current = getSharedWorkflowSessionState(workflowId)
+      if (!writableDoc || current.error || current.doc !== writableDoc) return undefined
       let result: T | undefined
       writableDoc.transact(() => {
         result = fn(writableDoc)
       }, origin ?? YJS_ORIGINS.USER)
       return result
     },
-    []
+    [workflowId]
   )
 
   const undo = useCallback(() => {
-    if (canEdit) undoSharedWorkflowSession(workflowId)
-  }, [canEdit, workflowId])
+    if (canWrite) undoSharedWorkflowSession(workflowId)
+  }, [canWrite, workflowId])
 
   const redo = useCallback(() => {
-    if (canEdit) redoSharedWorkflowSession(workflowId)
-  }, [canEdit, workflowId])
+    if (canWrite) redoSharedWorkflowSession(workflowId)
+  }, [canWrite, workflowId])
 
   const value: WorkflowSessionContextValue = {
     workflowId,
-    canEdit,
+    canEdit: canWrite,
     doc,
     awareness,
     isSynced,

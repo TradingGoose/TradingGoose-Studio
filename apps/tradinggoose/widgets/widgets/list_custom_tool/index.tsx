@@ -21,6 +21,7 @@ import {
   widgetHeaderMenuItemClassName,
   widgetHeaderMenuTextClassName,
 } from '@/components/widget-header-control'
+import { WidgetStateMessage } from '@/components/widget-state-message'
 import { parseImportedCustomToolsFile } from '@/lib/custom-tools/import-export'
 import { generateAvailableName } from '@/lib/naming'
 import { renameSavedEntityAction } from '@/lib/saved-entities/actions'
@@ -44,7 +45,6 @@ import { useWidgetConfigRuntimeActions } from '@/widgets/widget-config-runtime'
 import { resolveEntityIdFromList } from '@/widgets/widget-contracts'
 import { CustomToolListItem } from '@/widgets/widgets/_shared/custom_tool/components/custom-tool-list-item'
 import { resolveCustomToolId } from '@/widgets/widgets/_shared/custom_tool/utils'
-import { WidgetStateMessage } from '@/widgets/widgets/editor_indicator/components/widget-state-message'
 import { customToolListWidgetContract } from '@/widgets/widgets/list_custom_tool/contract'
 
 const DEFAULT_CUSTOM_TOOL_NAME = 'newCustomTool'

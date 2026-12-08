@@ -153,7 +153,7 @@ class WSSharedDoc extends Y.Doc {
         this.discardValidationDoc()
       }
     })
-    this.on('update', (update: Uint8Array, origin: unknown) => {
+    this.on('update', (update, origin) => {
       // Socket writes have already been applied to the validation copy. Server edits supersede it.
       if (!this.conns.has(origin as WebSocket)) this.discardValidationDoc()
       if (origin !== YJS_ORIGINS.SYSTEM) {

@@ -67,17 +67,14 @@ export function getNodeDepth(
 }
 
 export function getNodeHierarchy(nodeId: string, getNodes: GetNodes, blocks: BlocksById): string[] {
-  const node = getNodes().find((n) => n.id === nodeId)
-  if (!node) {
-    return [nodeId]
+  const visited = new Set<string>()
+  let currentId: string | undefined = nodeId
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId)
+    if (!getNodes().some((node) => node.id === currentId)) break
+    currentId = blocks[currentId]?.data?.parentId
   }
-
-  const parentId = blocks[nodeId]?.data?.parentId
-  if (!parentId) {
-    return [nodeId]
-  }
-
-  return [...getNodeHierarchy(parentId, getNodes, blocks), nodeId]
+  return Array.from(visited).reverse()
 }
 
 export function getNodeAbsolutePosition(
