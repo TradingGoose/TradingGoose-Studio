@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getToolAsync } from '@/tools'
 import { transformTable } from '@/tools/http/utils'
+import { historicalDataTool } from '@/tools/market_data/series'
 import { mem0GetMemoriesTool } from '@/tools/mem0/get_memories'
 import type { ToolConfig } from '@/tools/types'
 import {
@@ -228,6 +229,22 @@ describe('formatRequestParams', async () => {
 })
 
 describe('validateRequiredParametersAfterMerge', () => {
+  it.each([
+    { provider: 'alpha-vantage', apiKey: 'key' },
+    { provider: 'finnhub', apiKey: 'key' },
+    { provider: 'yahoo-finance' },
+    { provider: 'alpaca', apiKey: 'key', apiSecret: 'secret', feed: 'iex' },
+    { provider: 'robinhood', credentialId: 'connection' },
+  ])('accepts Historical Data credentials for $provider without other providers', (params) => {
+    expect(() =>
+      validateRequiredParametersAfterMerge(historicalDataTool.id, historicalDataTool, {
+        ...params,
+        listing: { listing_id: 'us-aapl', base_id: '', quote_id: '', listing_type: 'default' },
+        window: { mode: 'bars', count: 10 },
+      })
+    ).not.toThrow()
+  })
+
   let mockTool: ToolConfig
 
   beforeEach(() => {
