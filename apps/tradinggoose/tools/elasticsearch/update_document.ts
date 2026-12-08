@@ -2,31 +2,8 @@ import type {
   ElasticsearchDocumentResponse,
   ElasticsearchUpdateDocumentParams,
 } from '@/tools/elasticsearch/types'
+import { buildBaseUrl } from '@/tools/elasticsearch/utils'
 import type { ToolConfig } from '@/tools/types'
-
-function buildBaseUrl(params: ElasticsearchUpdateDocumentParams): string {
-  if (params.deploymentType === 'cloud' && params.cloudId) {
-    const parts = params.cloudId.split(':')
-    if (parts.length >= 2) {
-      try {
-        const decoded = Buffer.from(parts[1], 'base64').toString('utf-8')
-        const [esHost] = decoded.split('$')
-        if (esHost) {
-          return `https://${parts[0]}.${esHost}`
-        }
-      } catch {
-        // Fallback
-      }
-    }
-    throw new Error('Invalid Cloud ID format')
-  }
-
-  if (!params.host) {
-    throw new Error('Host is required for self-hosted deployments')
-  }
-
-  return params.host.replace(/\/$/, '')
-}
 
 function buildAuthHeaders(params: ElasticsearchUpdateDocumentParams): Record<string, string> {
   const headers: Record<string, string> = {

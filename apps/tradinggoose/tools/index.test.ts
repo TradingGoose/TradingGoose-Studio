@@ -30,6 +30,7 @@ import type { ExecutionContext } from '@/executor/types'
 import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
 import { discordGetServerTool, discordSendMessageTool } from '@/tools/discord'
 import type { DiscordSendMessageParams } from '@/tools/discord/types'
+import * as elasticsearchTools from '@/tools/elasticsearch'
 import * as gitlabTools from '@/tools/gitlab'
 import * as vaultTools from '@/tools/google_vault'
 import { executeTool } from '@/tools/index'
@@ -308,6 +309,57 @@ describe('executeTool Function', () => {
     expect(result.timing?.endTime).toBeDefined()
     expect(result.timing?.duration).toBeGreaterThanOrEqual(0)
   })
+
+  it.each(Object.values(elasticsearchTools))(
+    'requires the selected $id destination without changing URLs or authentication',
+    async (tool: ToolConfig) => {
+      const params = {
+        deploymentType: 'cloud',
+        host: 'https://retained.example/',
+        authMethod: 'api_key',
+        apiKey: 'owned-key',
+        index: 'test index',
+        documentId: 'doc/1',
+        document: '{}',
+        operations: '{}\n',
+      }
+      for (const cloud of [{}, { cloudId: undefined }, { cloudId: null }, { cloudId: '' }]) {
+        expect(await executeTool(tool, { ...params, ...cloud })).toMatchObject({
+          success: false,
+          error: 'Cloud ID is required for cloud deployments',
+        })
+      }
+      expect(await executeTool(tool, { ...params, cloudId: 'invalid' })).toMatchObject({
+        success: false,
+        error: 'Invalid Cloud ID format',
+      })
+      expect(fetch).not.toHaveBeenCalled()
+
+      const url = tool.request.url as (params: Record<string, unknown>) => string
+      const cloudId = `owned:${Buffer.from('cloud.example$kibana').toString('base64')}`
+      const selfHosted = { ...params, deploymentType: 'self_hosted', cloudId }
+      const selfHostedUrl = url(selfHosted)
+      expect(selfHostedUrl).toMatch(/^https:\/\/retained\.example\//)
+      expect(url({ ...params, cloudId })).toBe(
+        selfHostedUrl.replace('https://retained.example', 'https://owned.cloud.example')
+      )
+      expect(() => url({ ...selfHosted, host: undefined })).toThrow(
+        'Host is required for self-hosted deployments'
+      )
+      expect(tool.request.headers(params).Authorization).toBe('ApiKey owned-key')
+      expect(
+        tool.request.headers({
+          ...selfHosted,
+          authMethod: 'basic_auth',
+          username: 'user',
+          password: 'password',
+        }).Authorization
+      ).toBe(`Basic ${Buffer.from('user:password').toString('base64')}`)
+      expect(() => tool.request.headers({ ...params, apiKey: '' })).toThrow(
+        'Invalid authentication configuration'
+      )
+    }
+  )
 
   it.each([
     ...Object.values(gitlabTools).map((tool) => [tool, 'accessToken', 'Access Token'] as const),
