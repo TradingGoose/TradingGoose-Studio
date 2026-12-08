@@ -365,12 +365,16 @@ describe('workflow shared session lifecycle', () => {
   it('keeps quick block moves and deletions separate during synchronized undo/redo', async () => {
     const doc = new Y.Doc()
     const peer = new Y.Doc()
+    let currentDoc = doc
     vi.doMock('@/lib/yjs/workflow-session-host', () => ({
-      useWorkflowSession: () => ({
-        doc,
-        transactWorkflow: (fn: (doc: Y.Doc) => void, origin?: string) =>
-          doc.transact(() => fn(doc), origin),
-      }),
+      useWorkflowSession: () => {
+        const doc = currentDoc
+        return {
+          doc,
+          transactWorkflow: (fn: (doc: Y.Doc) => void, origin?: string) =>
+            doc.transact(() => fn(doc), origin),
+        }
+      },
     }))
     const { useWorkflowMutations } = await import('./use-workflow-doc')
     let mutations!: ReturnType<typeof useWorkflowMutations>
@@ -397,8 +401,27 @@ describe('workflow shared session lifecycle', () => {
     })
     await waitForCondition(() => expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(doc))
 
+    mutations.setSubBlockValue('agent', 'systemPrompt', 'local text')
+    currentDoc = peer
+    renderToStaticMarkup(React.createElement(Harness))
+    peer.on('update', (update: Uint8Array) => Y.applyUpdate(doc, update, 'remote'))
+    mutations.addBlock('remote', 'function', 'Remote', { x: 0, y: 0 })
+    expect(getSharedWorkflowSessionState('workflow-1').canUndo).toBe(true)
+    undoSharedWorkflowSession('workflow-1')
+    expect(readWorkflowSnapshot(doc).blocks.agent.subBlocks.systemPrompt.value).toBe('keep')
+    expect(readWorkflowSnapshot(doc).blocks.remote).toBeDefined()
+    currentDoc = doc
+    renderToStaticMarkup(React.createElement(Harness))
+
     mutations.updateBlockPosition('agent', { x: 10, y: 20 })
     mutations.removeBlock('agent')
+    mutations.updateBlockPosition('other', { x: 5, y: 6 })
+    undoSharedWorkflowSession('workflow-1')
+    for (const candidate of [doc, peer]) {
+      const blocks = readWorkflowSnapshot(candidate).blocks
+      expect(blocks.agent).toBeUndefined()
+      expect(blocks.other.position).toEqual({ x: 0, y: 0 })
+    }
     for (const [action, position] of [
       [undoSharedWorkflowSession, { x: 10, y: 20 }],
       [undoSharedWorkflowSession, { x: 0, y: 0 }],
@@ -621,6 +644,7 @@ describe('workflow shared session lifecycle', () => {
       workspaceId: 'workspace-1',
     })
     await waitForCondition(() => expect(getSharedWorkflowSessionState('workflow-1').doc).toBe(doc))
+    if (conflict === 'name') mutations.setSubBlockValue('original', 'code', 'local text')
     if (conflict === 'parent') mutations.addBlock('original', type, 'Original', { x: 0, y: 0 })
     else if (conflict === 'name') mutations.updateBlockName('original', 'Renamed')
     else mutations.removeBlock('original')
