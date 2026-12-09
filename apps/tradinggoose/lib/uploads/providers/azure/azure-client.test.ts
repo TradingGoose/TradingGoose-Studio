@@ -3,6 +3,7 @@
  *
  * @vitest-environment node
  */
+import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockUpload = vi.fn()
@@ -148,25 +149,24 @@ describe('Azure Storage Client', () => {
       const testKey = 'test-file-key'
       const testContent = Buffer.from('downloaded content')
 
-      const mockReadableStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'data') {
-            callback(testContent)
-          } else if (event === 'end') {
-            callback()
-          }
-        }),
-      }
-
       mockDownload.mockResolvedValueOnce({
-        readableStreamBody: mockReadableStream,
+        readableStreamBody: Readable.from([testContent]),
+        contentLength: testContent.length,
       })
 
-      const result = await downloadFromAzure(testKey)
+      const result = await downloadFromAzure(testKey, undefined, testContent.length)
 
       expect(mockGetBlockBlobClient).toHaveBeenCalledWith(testKey)
       expect(mockDownload).toHaveBeenCalled()
       expect(result).toEqual(testContent)
+    })
+
+    it('bounds the actual bytes when the download length is missing', async () => {
+      const { downloadFromAzure } = await import('./azure-client')
+      const stream = Readable.from([Buffer.alloc(3), Buffer.alloc(3)])
+      mockDownload.mockResolvedValueOnce({ readableStreamBody: stream })
+      await expect(downloadFromAzure('photo.png', undefined, 5)).rejects.toThrow('maximum size')
+      expect(stream.destroyed).toBe(true)
     })
   })
 

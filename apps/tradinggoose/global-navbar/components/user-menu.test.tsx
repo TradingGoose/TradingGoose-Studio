@@ -73,6 +73,7 @@ function renderUserMenu(
     canConfigureSso?: boolean
     canOpenTeamSettings?: boolean
     sidebarTrigger?: boolean
+    userAvatar?: string
   } = {}
 ) {
   const userMenu = (
@@ -80,6 +81,7 @@ function renderUserMenu(
       userName='Ada Lovelace'
       userEmail='ada@example.com'
       userId='user-1'
+      userAvatar={options.userAvatar}
       onOpenSettings={mockOpenSettings}
       billingEnabled={options.billingEnabled ?? false}
       canAccessSystemAdmin={options.canAccessSystemAdmin}
@@ -153,7 +155,7 @@ async function selectLanguage(label: string) {
   await flush()
 }
 
-describe('UserMenu language selector', () => {
+describe('UserMenu', () => {
   let container: HTMLDivElement
   let root: Root
 
@@ -190,6 +192,7 @@ describe('UserMenu language selector', () => {
       root.unmount()
     })
     container.remove()
+    vi.restoreAllMocks()
   })
 
   afterAll(() => {
@@ -223,6 +226,53 @@ describe('UserMenu language selector', () => {
     expect(container.querySelector('button[data-sidebar="menu-button"]')).toBeNull()
   })
 
+  it.each([
+    ['workspace', true],
+    ['landing', false],
+  ] as const)(
+    'honors picture removal immediately and on remount in the %s navbar',
+    async (_, sidebarTrigger) => {
+      const userAvatar = 'https://avatars.githubusercontent.com/u/1'
+      const urlKey = 'user-avatar-url-user-1'
+      let storedUrl: string | null = null
+      vi.spyOn(window.localStorage, 'getItem').mockImplementation((key) =>
+        key === urlKey ? storedUrl : null
+      )
+      vi.spyOn(HTMLImageElement.prototype, 'complete', 'get').mockReturnValue(true)
+      vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(32)
+      vi.mocked(fetch).mockClear()
+      const mount = () =>
+        act(async () => renderUserMenu(root, 'en', { userAvatar, sidebarTrigger }))
+      const image = () => getUserMenuButton(container).querySelector('img')
+      const update = (detail: { url?: string | null; version: number }) =>
+        act(async () => {
+          window.dispatchEvent(new CustomEvent('user-avatar-updated', { detail }))
+        })
+
+      await mount()
+      expect(image()).toHaveAttribute('src', userAvatar)
+      await update({ url: null, version: 1 })
+      expect.soft(image()).toHaveAttribute('src', '/profile/avatar.png')
+      await update({ version: 2 })
+      expect.soft(image()).toHaveAttribute('src', '/profile/avatar.png')
+
+      await act(async () => root.render(null))
+      storedUrl = ''
+      await mount()
+      expect.soft(image()).toHaveAttribute('src', '/profile/avatar.png')
+
+      storedUrl = null
+      await act(async () => {
+        window.dispatchEvent(new StorageEvent('storage', { key: urlKey }))
+      })
+      expect(image()).toHaveAttribute('src', userAvatar)
+      await update({ url: '/replacement.png', version: 3 })
+      expect(image()).toHaveAttribute('src', '/replacement.png?v=3')
+      expect(fetch).not.toHaveBeenCalled()
+      expect(mockRefresh).not.toHaveBeenCalled()
+    }
+  )
+
   it('renders the sidebar trigger with user details inside the global navbar sidebar', async () => {
     await act(async () => {
       renderUserMenu(root, 'en', { sidebarTrigger: true })
@@ -240,6 +290,19 @@ describe('UserMenu language selector', () => {
 
     const menu = document.body.querySelector('[role="menu"]')
     expect(menu?.className).toContain('w-[var(--anchor-width)]')
+  })
+
+  it.each([
+    [userMenuCopy.accountDetail, 'account'],
+    [userMenuCopy.profile, 'profile'],
+  ])('opens %s settings', async (label, section) => {
+    await act(async () => renderUserMenu(root, 'en'))
+    await act(async () => openMenu(getUserMenuButton(container)))
+    const item = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === label
+    )!
+    await act(async () => item.click())
+    expect(mockOpenSettings).toHaveBeenCalledWith(section)
   })
 
   it('owns the system admin menu item for authorized users', async () => {

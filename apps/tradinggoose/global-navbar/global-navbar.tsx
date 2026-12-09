@@ -163,6 +163,8 @@ export function GlobalNavbar({
 
       const section: SettingsSection = (() => {
         switch (tab) {
+          case 'profile':
+            return 'profile'
           case 'service':
             return 'service'
           case 'team':

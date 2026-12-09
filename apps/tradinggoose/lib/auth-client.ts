@@ -1,14 +1,21 @@
 import { useContext } from 'react'
 import { ssoClient } from '@better-auth/sso/client'
 import { stripeClient } from '@better-auth/stripe/client'
-import { emailOTPClient, organizationClient, usernameClient } from 'better-auth/client/plugins'
+import {
+  emailOTPClient,
+  inferAdditionalFields,
+  organizationClient,
+  usernameClient,
+} from 'better-auth/client/plugins'
 import { createAuthClient } from 'better-auth/react'
+import type { auth } from '@/lib/auth'
 import { env } from '@/lib/env'
 import { SessionContext, type SessionHookResult } from '@/lib/session/session-context'
 
 export const client = createAuthClient({
   ...(typeof window === 'undefined' ? {} : { baseURL: window.location.origin }),
   plugins: [
+    inferAdditionalFields<typeof auth>(),
     emailOTPClient(),
     usernameClient({ displayUsername: false }),
     stripeClient({

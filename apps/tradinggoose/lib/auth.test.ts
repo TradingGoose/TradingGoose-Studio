@@ -1,4 +1,6 @@
+import { betterAuth } from 'better-auth'
 import { hashPassword } from 'better-auth/crypto'
+import { parseAdditionalUserInputFromProviderProfile } from 'better-auth/db'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
@@ -6,6 +8,7 @@ import { getBillingGateState } from '@/lib/billing/settings'
 import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
 import { handleAuthRequest } from '@/app/api/auth/[...all]/route'
 import { auth } from './auth'
+import { defaultProfile, profileSchema } from './auth/profile'
 import { isHosted } from './environment'
 import { getRobinhoodOAuthRedirectUri } from './oauth/robinhood-constants'
 
@@ -61,6 +64,11 @@ vi.mock('better-auth/adapters/drizzle', async () => {
   return { drizzleAdapter: () => memoryAdapter(tables) }
 })
 vi.mock('@modelcontextprotocol/sdk/client/auth.js', () => ({ registerClient }))
+vi.mock('@/lib/registration/service', () => ({
+  getRegistrationEligibility: async () => ({ allowed: true }),
+  markWaitlistEntrySignedUp: vi.fn(),
+}))
+vi.mock('@/lib/workspaces/service', () => ({ createDefaultWorkspaceForUser: vi.fn() }))
 vi.mock('@/lib/billing/plans', () => ({ getBetterAuthPlansConfig: () => [] }))
 vi.mock('@/lib/system-integrations/resolver', () => ({
   resolveSystemIntegrationDefinitions: resolveDefinitions,
@@ -91,6 +99,7 @@ async function signIn(userId: string) {
     id: userId,
     email,
     name: userId,
+    profile: defaultProfile,
     emailVerified: true,
     createdAt: date,
     updatedAt: date,
@@ -137,6 +146,130 @@ describe('managed OAuth through the auth handler', () => {
     resolveDefinitions.mockReset().mockResolvedValue({})
   })
   afterEach(() => vi.unstubAllGlobals())
+
+  it('normalizes native signup and update, preserves omitted profiles and clears both fields', async () => {
+    const signup = { email: 'native@example.com', username: 'nativeuser', name: 'Native', password }
+    const draft = {
+      about: '  First\nSecond  ',
+      profileLinks: [' https://z.test ', ' ', 'http://a.test', 'https://z.test'],
+    }
+    const normalized = {
+      about: 'First\nSecond',
+      profileLinks: ['https://z.test', 'http://a.test', 'https://z.test'],
+    }
+    const parseProvider = (data: Record<string, unknown>, action: 'create' | 'update') =>
+      parseAdditionalUserInputFromProviderProfile(auth.options, data, action)
+    expect(parseProvider({}, 'create').profile).toEqual(defaultProfile)
+    expect(parseProvider({}, 'update')).not.toHaveProperty('profile')
+    for (const action of ['create', 'update'] as const) {
+      expect(parseProvider({ profile: draft }, action).profile).toEqual(normalized)
+    }
+    const created = await request('/sign-up/email', { ...signup, profile: draft })
+    expect(created.status).toBe(200)
+    expect((await created.json()).user.profile).toEqual(normalized)
+    const cookie = cookies(created)
+    const { adapter } = await auth.$context
+    const stored = () =>
+      adapter.findOne({ model: 'user', where: [{ field: 'email', value: signup.email }] })
+    const update = (body: object) => request('/update-user', body, cookie)
+    const other = { ...signup, username: 'seconduser', email: 'second@example.com' }
+    for (const invalid of [
+      null,
+      { about: 'Partial' },
+      { profileLinks: [] },
+      { about: 42, profileLinks: [] },
+      { about: null, profileLinks: 'https://one.test' },
+      { ...draft, extra: true },
+      ...['mailto:a@b.test', '/relative', 'https:relative', 'ftp://bad.test', 'https://'].map(
+        (url) => ({ about: null, profileLinks: [url] })
+      ),
+    ]) {
+      expect(profileSchema.safeParse(invalid).success).toBe(false)
+      for (const action of ['create', 'update'] as const) {
+        expect(() => parseProvider({ profile: invalid }, action)).toThrow()
+      }
+      expect((await request('/sign-up/email', { ...other, profile: invalid })).status).toBe(400)
+      expect((await update({ profile: invalid })).status).toBe(400)
+    }
+    expect(tables.user).toHaveLength(1)
+    expect(await stored()).toMatchObject({ profile: normalized })
+    expect((await update({ name: 'Renamed', image: 'https://example.com/me.png' })).status).toBe(
+      200
+    )
+    expect(await stored()).toMatchObject({
+      name: 'Renamed',
+      image: 'https://example.com/me.png',
+      profile: normalized,
+    })
+    const replacement = { about: '  Replacement  ', profileLinks: [' http://x.test ', ''] }
+    expect((await update({ profile: replacement })).status).toBe(200)
+    expect(await stored()).toMatchObject({
+      profile: { about: 'Replacement', profileLinks: ['http://x.test'] },
+    })
+    expect((await update({ profile: draft })).status).toBe(200)
+    expect(await stored()).toMatchObject({ profile: normalized })
+    expect((await update({ profile: { about: '  ', profileLinks: [] } })).status).toBe(200)
+    expect(await stored()).toMatchObject({ profile: defaultProfile })
+    const withDefault = await request('/sign-up/email', other)
+    expect(withDefault.status).toBe(200)
+    expect((await withDefault.json()).user.profile).toEqual(defaultProfile)
+  })
+
+  it('validates mapped GitHub data on account creation and returning sign-in', async () => {
+    const email = 'mapped@example.com'
+    let blog = ' https://first.test '
+    const oauth = betterAuth({
+      ...auth.options,
+      socialProviders: {
+        github: {
+          clientId: 'fixture',
+          clientSecret: 'fixture',
+          overrideUserInfoOnSignIn: true,
+          mapProfileToUser: ({ bio, blog }) => ({ profile: { about: bio, profileLinks: [blog] } }),
+        },
+      },
+    })
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      switch (new URL(new Request(input).url).pathname) {
+        case '/login/oauth/access_token':
+          return Response.json({ access_token: 'fixture', token_type: 'bearer' })
+        case '/user':
+          return Response.json({ id: 42, login: 'mapped', email, bio: '  From GitHub  ', blog })
+        case '/user/emails':
+          return Response.json([{ email, primary: true, verified: true }])
+        default:
+          throw new Error('Unexpected GitHub fixture request')
+      }
+    })
+    const signIn = async () => {
+      const start = await oauth.api.signInSocial({
+        body: { provider: 'github', callbackURL: '/workspace' },
+        asResponse: true,
+      })
+      const state = new URL((await start.json()).url).searchParams.get('state')
+      return oauth.handler(
+        new Request(`${origin}/api/auth/callback/github?code=fixture&state=${state}`, {
+          headers: { cookie: cookies(start) },
+        })
+      )
+    }
+    const { adapter } = await oauth.$context
+    const stored = () =>
+      adapter.findOne({ model: 'user', where: [{ field: 'email', value: email }] })
+    expect((await signIn()).headers.get('location')).toBe('/workspace')
+    expect(await stored()).toMatchObject({
+      profile: { about: 'From GitHub', profileLinks: ['https://first.test'] },
+    })
+    blog = ' https://second.test '
+    expect((await signIn()).headers.get('location')).toBe('/workspace')
+    const before = await stored()
+    expect(before).toMatchObject({
+      profile: { about: 'From GitHub', profileLinks: ['https://second.test'] },
+    })
+    blog = 'ftp://invalid.test'
+    expect((await signIn()).headers.get('location')).not.toBe('/workspace')
+    expect(await stored()).toEqual(before)
+  })
 
   it('starts with optional providers unconfigured and reads a password session from its cookie', async () => {
     const session = await signIn('password-user')

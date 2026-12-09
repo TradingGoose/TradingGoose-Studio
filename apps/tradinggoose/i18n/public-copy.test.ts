@@ -407,12 +407,12 @@ describe('public copy', () => {
   it('includes localized account and help settings modal additions', () => {
     expect(
       formatTemplate(
-        getPublicCopy('en').workspace.settingsModal.account.status.profilePictureFileTooLarge,
+        getPublicCopy('en').workspace.settingsModal.profile.status.profilePictureFileTooLarge,
         { name: 'avatar.png' }
       )
     ).toContain('avatar.png')
     expect(
-      getPublicCopy('es').workspace.settingsModal.account.status.profilePictureUnsupportedFormat
+      getPublicCopy('es').workspace.settingsModal.profile.status.profilePictureUnsupportedFormat
     ).toContain('PNG')
     expect(getPublicCopy('zh').workspace.settingsModal.help.previewAlt).toBe('预览 {index}')
   })

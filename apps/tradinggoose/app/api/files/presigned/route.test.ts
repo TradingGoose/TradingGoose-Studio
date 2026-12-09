@@ -154,6 +154,43 @@ describe('/api/files/presigned', () => {
       expect(data.code).toBe('VALIDATION_ERROR')
     })
 
+    it.each([
+      ['profile-pictures', 5 * 1024 * 1024, 200],
+      ['profile-pictures', 5 * 1024 * 1024 + 1, 400],
+      ['general', 100 * 1024 * 1024, 200],
+    ])('enforces the upload limit for %s at %s bytes', async (purpose, fileSize, status) => {
+      setupFileApiMocks({ cloudEnabled: true, storageProvider: 's3' })
+      const { POST } = await import('./route')
+      const response = await POST(
+        new NextRequest(`http://localhost/api/files/presigned?type=${purpose}`, {
+          method: 'POST',
+          body: JSON.stringify({ fileSize, fileName: 'photo.webp', contentType: 'image/webp' }),
+        })
+      )
+      expect(response.status).toBe(status)
+    })
+
+    it('uses checked multipart for Azure profile pictures with account-key credentials', async () => {
+      setupFileApiMocks({ cloudEnabled: true, storageProvider: 'azure' })
+      const { POST } = await import('./route')
+      const response = await POST(
+        new NextRequest('http://localhost/api/files/presigned?type=profile-pictures', {
+          method: 'POST',
+          body: JSON.stringify({
+            fileSize: 1024,
+            fileName: 'photo.webp',
+            contentType: 'image/webp',
+          }),
+        })
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({
+        storageProvider: 'azure',
+        directUploadSupported: false,
+        presignedUrl: '',
+      })
+    })
+
     it('should generate S3 presigned URL successfully', async () => {
       setupFileApiMocks({
         cloudEnabled: true,

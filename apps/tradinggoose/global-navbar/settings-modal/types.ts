@@ -1,1 +1,1 @@
-export type SettingsSection = 'account' | 'service' | 'subscription' | 'team' | 'sso'
+export type SettingsSection = 'account' | 'profile' | 'service' | 'subscription' | 'team' | 'sso'
