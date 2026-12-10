@@ -2095,7 +2095,6 @@
           "openBillingPortal": "Error al abrir el portal de facturación",
           "unknown": "Ocurrió un error desconocido",
           "selectOrganization": "Selecciona una organización para gestionar la facturación.",
-          "activatePayg": "Error al activar PAYG",
           "loadBillingData": "Error al cargar los datos de facturación."
         },
         "usageHeader": {
@@ -2269,9 +2268,14 @@
           "edit": "Editar perfil del equipo",
           "save": "Guardar",
           "cancel": "Cancelar",
-          "name": "Nombre del equipo",
+          "name": "Nombre visible del equipo",
           "avatar": "Subir avatar del equipo",
-          "error": "No se pudo guardar el equipo"
+          "error": "No se pudo guardar el equipo",
+          "slug": "Slug del equipo",
+          "invalidSlug": "Usa solo letras minúsculas, números, guiones y guiones bajos en el slug del equipo.",
+          "slugTaken": "Este slug de equipo ya está en uso.",
+          "checkError": "No se pudo comprobar la disponibilidad del slug del equipo.",
+          "saving": "Guardando…"
         }
       },
       "sso": {
@@ -23483,7 +23487,6 @@
       "batch-invitation": "Te invitaron a unirte a {organizationName} y a espacios de trabajo en {brandName}",
       "workspace-invitation": "Te invitaron a unirte a {workspaceName} en {brandName}",
       "help-confirmation": "Recibimos tu solicitud",
-      "enterprise-subscription": "La facturación de tu organización ya está activa en {brandName}",
       "plan-welcome": "Tu nivel {planName} ya está activo en {brandName}",
       "usage-threshold": "Te acercas a tu presupuesto mensual en {brandName}",
       "free-tier-upgrade": "Tu nivel actual se acerca a su uso incluido en {brandName}",
@@ -23584,19 +23587,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Facturación de organización activada",
-        "welcome": "Bienvenido, {userName}.",
-        "body": "El nivel de facturación de tu organización ya está activo en {brandName}. Ahora tienes más capacidad, controles avanzados y acceso para toda la organización.",
-        "cta": "Acceder a tu cuenta",
-        "nextStepsTitle": "Siguientes pasos",
-        "nextSteps": [
-          "- Invita compañeros a tu organización",
-          "- Configura permisos para espacios de trabajo",
-          "- Empieza a crear flujos con los nuevos límites"
-        ],
-        "help": "¿Necesitas ayuda para empezar? Responde a este correo y nuestro equipo te asistirá."
-      },
       "planWelcome": {
         "preview": "{brandName}: tu nivel {planName} está activo",
         "title": "Nivel {planName} activado",

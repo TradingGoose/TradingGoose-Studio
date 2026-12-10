@@ -21,7 +21,6 @@ export type {
 // Export utility functions
 export {
   calculateSeatUsage,
-  generateSlug,
   validateEmail,
   validateSlug,
 } from '@/lib/organization/utils'

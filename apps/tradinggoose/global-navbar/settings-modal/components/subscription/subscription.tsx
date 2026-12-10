@@ -25,11 +25,7 @@ import { formatUsd } from '@/i18n/formatters'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import { UsageHeader } from '../shared/usage-header'
 import { PlanCard, UsageLimit, type UsageLimitRef } from './components'
-import {
-  getPersonalPaygUiState,
-  type PaygActivationErrorPayload,
-  shouldOpenBillingPortalForPaygActivationError,
-} from './payg-ui'
+import { getPersonalPaygUiState } from './payg-ui'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
@@ -231,13 +227,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     data: subscriptionData,
     isLoading: isSubscriptionLoading,
     isError: isSubscriptionError,
-    refetch: refetchSubscription,
   } = useSubscriptionData()
-  const {
-    data: usageLimitResponse,
-    isLoading: isUsageLimitLoading,
-    refetch: refetchUsageLimit,
-  } = useUsageLimitData()
+  const { data: usageLimitResponse, isLoading: isUsageLimitLoading } = useUsageLimitData()
   const { data: publicBillingCatalog, isLoading: isCatalogLoading } = usePublicBillingCatalog()
   const {
     accessCode,
@@ -355,32 +346,6 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const handleOpenBillingPortal = () =>
     void openBillingPortal().catch(() => alert(copy('errors.openBillingPortal')))
 
-  const activatePayg = useCallback(async () => {
-    setIsPrimaryActionPending(true)
-
-    try {
-      const response = await fetch('/api/billing/payg/activate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      })
-      const result = (await response.json().catch(() => ({}))) as PaygActivationErrorPayload
-
-      if (!response.ok) {
-        if (shouldOpenBillingPortalForPaygActivationError(response.status, result)) {
-          await openBillingPortal()
-          return
-        }
-
-        throw new Error(result?.error || copy('errors.activatePayg'))
-      }
-
-      await Promise.all([refetchSubscription(), refetchUsageLimit()])
-    } finally {
-      setIsPrimaryActionPending(false)
-    }
-  }, [copy, openBillingPortal, refetchSubscription, refetchUsageLimit])
-
   const handleBadgeClick = () => {
     if (isPrimaryActionPending) {
       return
@@ -394,9 +359,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           void handleOpenBillingPortal()
           return
         case 'activate_payg':
-          void activatePayg().catch(() => {
-            alert(copy('errors.activatePayg'))
-          })
+          if (surfaceState.currentTier)
+            void handleUpgradeWithErrorHandling(surfaceState.currentTier)
           return
         case 'increase_limit':
           if (usageLimitRef.current) {
@@ -509,6 +473,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
               >
                 {surfaceState.visiblePlanTiers.map((tier) => {
                   const isCurrentTier = tier.id === surfaceState.currentTier?.id
+                  const canActivate =
+                    isCurrentTier && personalPaygUiState.primaryAction === 'activate_payg'
 
                   return (
                     <PlanCard
@@ -524,16 +490,18 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
                       }
                       features={tier.pricingFeatures}
                       buttonText={
-                        isCurrentTier
-                          ? copy('titles.current')
-                          : subscription.isFree
-                            ? copy('titles.upgrade')
-                            : copy('actions.changeTo', { name: tier.displayName })
+                        canActivate
+                          ? copy('badges.activatePayg')
+                          : isCurrentTier
+                            ? copy('titles.current')
+                            : subscription.isFree
+                              ? copy('titles.upgrade')
+                              : copy('actions.changeTo', { name: tier.displayName })
                       }
                       onButtonClick={() => handleUpgradeWithErrorHandling(tier)}
                       buttonDisabled={!canManageSelectedPlan || isPrimaryActionPending}
-                      isCurrent={isCurrentTier}
-                      isError={!isCurrentTier && upgradeError === tier.id}
+                      isCurrent={isCurrentTier && !canActivate}
+                      isError={upgradeError === tier.id}
                     />
                   )
                 })}

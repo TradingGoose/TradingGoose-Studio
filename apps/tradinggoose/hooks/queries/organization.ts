@@ -1,7 +1,6 @@
 import { mutationOptions, type QueryClient, useQuery } from '@tanstack/react-query'
 import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
-import { generateSlug } from '@/lib/organization'
 import { getOrganizationAccessState } from '@/lib/organization/access'
 import { workspaceKeys } from '@/hooks/queries/workspace'
 import type { LocaleCode } from '@/i18n/utils'
@@ -211,6 +210,7 @@ interface UpdateSeatsParams {
 
 interface CreateOrganizationParams {
   name: string
+  slug: string
   logo?: string
 }
 
@@ -382,19 +382,25 @@ export const organizationMutationOptions = {
       mutationFn: async ({
         organizationId,
         name,
+        slug,
         logo,
       }: {
         organizationId: string
         name: string
+        slug: string
         logo: string
       }) => {
         const response = await fetch(`/api/organizations/${organizationId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, logo }),
+          body: JSON.stringify({ name, slug, logo }),
         })
-        if (!response.ok)
-          throw new Error((await response.json()).message || 'Failed to update team')
+        if (!response.ok) {
+          const error = await response.json()
+          throw Object.assign(new Error(error.error || 'Failed to update team'), {
+            code: error.code,
+          })
+        }
         return response.json()
       },
       onSuccess: (_data, variables) =>
@@ -434,16 +440,18 @@ export const organizationMutationOptions = {
 
   createOrganization(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ name, logo }: CreateOrganizationParams) => {
+      mutationFn: async ({ name, slug, logo }: CreateOrganizationParams) => {
         const result = await client.organization.create({
           name,
-          slug: `${generateSlug(name) || 'team'}-${crypto.randomUUID()}`,
+          slug,
           logo,
           keepCurrentActiveOrganization: true,
         })
 
         if (result.error) {
-          throw new Error(result.error.message || 'Failed to create organization')
+          throw Object.assign(new Error(result.error.message || 'Failed to create organization'), {
+            code: result.error.code,
+          })
         }
 
         if (!result.data?.id) {

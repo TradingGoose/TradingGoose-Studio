@@ -4,6 +4,8 @@ import { useTranslations } from 'next-intl'
 import { Button, Input } from '@/components/ui'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Dialog, DialogContent, DialogFooter, DialogTitle } from '@/components/ui/dialog'
+import { client } from '@/lib/auth-client'
+import { validateSlug } from '@/lib/organization/utils'
 import { organizationMutationOptions } from '@/hooks/queries/organization'
 import { useProfilePictureUpload } from '../hooks/use-profile-picture-upload'
 
@@ -13,7 +15,7 @@ export function TeamProfile({
   onClose,
   onCreated,
 }: {
-  organization?: { id: string; name: string; logo?: string | null }
+  organization?: { id: string; name: string; slug: string; logo?: string | null }
   suggestedName: string
   onClose: () => void
   onCreated?: (id: string) => void
@@ -21,8 +23,10 @@ export function TeamProfile({
   const copy = useTranslations('workspace.settingsModal.team.profile')
   const account = useTranslations('workspace.settingsModal.account')
   const [name, setName] = useState(organization?.name ?? suggestedName)
+  const [slug, setSlug] = useState(organization?.slug ?? '')
   const [logo, setLogo] = useState(organization?.logo ?? '')
   const [error, setError] = useState<string | null>(null)
+  const [isSaving, setIsSaving] = useState(false)
   const queryClient = useQueryClient()
   const create = useMutation(organizationMutationOptions.createOrganization(queryClient))
   const update = useMutation(organizationMutationOptions.updateProfile(queryClient))
@@ -39,16 +43,39 @@ export function TeamProfile({
       uploadFailed: account('status.unableToUpdateProfilePicture'),
     },
   })
-  const pending = create.isPending || update.isPending || upload.isUploading
+  const pending = isSaving || upload.isUploading
   async function save() {
+    const trimmedName = name.trim()
+    const trimmedSlug = slug.trim()
+    if (pending || !trimmedName || !trimmedSlug) return
     setError(null)
+    if (!validateSlug(trimmedSlug)) {
+      setError(copy('invalidSlug'))
+      return
+    }
+    setIsSaving(true)
     try {
-      if (organization)
-        await update.mutateAsync({ organizationId: organization.id, name: name.trim(), logo })
-      else onCreated?.((await create.mutateAsync({ name: name.trim(), logo })).organizationId)
+      if (!organization || trimmedSlug !== organization.slug) {
+        const result = await client.organization.checkSlug({ slug: trimmedSlug })
+        if (result.error)
+          throw Object.assign(new Error(result.error.message || copy('checkError')), {
+            code: result.error.code,
+          })
+        if (result.data?.status !== true) throw new Error(copy('checkError'))
+      }
+      const profile = { name: trimmedName, slug: trimmedSlug, logo }
+      if (organization) await update.mutateAsync({ organizationId: organization.id, ...profile })
+      else onCreated?.((await create.mutateAsync(profile)).organizationId)
       onClose()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : copy('error'))
+      const taken =
+        cause instanceof Error &&
+        'code' in cause &&
+        (cause.code === 'ORGANIZATION_SLUG_ALREADY_TAKEN' ||
+          cause.code === 'ORGANIZATION_ALREADY_EXISTS')
+      setError(taken ? copy('slugTaken') : cause instanceof Error ? cause.message : copy('error'))
+    } finally {
+      setIsSaving(false)
     }
   }
   return (
@@ -82,8 +109,17 @@ export function TeamProfile({
         <label htmlFor='team-profile-name'>{copy('name')}</label>
         <Input
           id='team-profile-name'
+          required
           value={name}
           onChange={(event) => setName(event.target.value)}
+          disabled={pending}
+        />
+        <label htmlFor='team-profile-slug'>{copy('slug')}</label>
+        <Input
+          id='team-profile-slug'
+          required
+          value={slug}
+          onChange={(event) => setSlug(event.target.value)}
           disabled={pending}
         />
         {error && (
@@ -95,8 +131,8 @@ export function TeamProfile({
           <Button variant='outline' onClick={onClose} disabled={pending}>
             {copy('cancel')}
           </Button>
-          <Button onClick={() => void save()} disabled={pending || !name.trim()}>
-            {copy(organization ? 'save' : 'create')}
+          <Button onClick={() => void save()} disabled={pending || !name.trim() || !slug.trim()}>
+            {copy(isSaving ? 'saving' : organization ? 'save' : 'create')}
           </Button>
         </DialogFooter>
       </DialogContent>

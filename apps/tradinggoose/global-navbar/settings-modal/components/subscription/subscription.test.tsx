@@ -1,7 +1,9 @@
 /** @vitest-environment jsdom */
 
 import { act, type ReactNode } from 'react'
+import { stripeClient } from '@better-auth/stripe/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createAuthClient } from 'better-auth/react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -23,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   organizationBillingId: '',
   organizationBillingPlaceholder: false,
   handleUpgrade: vi.fn(),
+  nativeUpgrade: vi.fn(),
+  useNativeUpgrade: false,
   personalBilling: null as Record<string, unknown> | null,
   privateTiers: [] as Array<Record<string, unknown>>,
   privateTierAccessError: null as Error | null,
@@ -38,12 +42,19 @@ vi.mock('next/navigation', () => ({
 
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: mocks.userId, email: 'user@example.com' } } }),
+  useSubscription: () => ({ upgrade: mocks.nativeUpgrade }),
 }))
 vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
 
-vi.mock('@/lib/subscription/upgrade', () => ({
-  useSubscriptionUpgrade: () => ({ handleUpgrade: mocks.handleUpgrade }),
-}))
+vi.mock('@/lib/subscription/upgrade', async (original) => {
+  const actual = await original<typeof import('@/lib/subscription/upgrade')>()
+  return {
+    useSubscriptionUpgrade: () =>
+      mocks.useNativeUpgrade
+        ? actual.useSubscriptionUpgrade()
+        : { handleUpgrade: mocks.handleUpgrade },
+  }
+})
 
 vi.mock('@/hooks/queries/subscription', () => ({
   useSubscriptionData: () => ({
@@ -110,29 +121,34 @@ vi.mock('@/hooks/queries/private-tier-access', async (importOriginal) => {
   }
 })
 
-vi.mock('./components', () => ({
-  PlanCard: ({
-    name,
-    price,
-    buttonText,
-    onButtonClick,
-  }: {
-    name: string
-    price: string
-    buttonText: string
-    onButtonClick: () => void
-  }) => (
-    <button type='button' data-testid='plan-card' data-price={price} onClick={onButtonClick}>
-      {`${name}:${buttonText}`}
-    </button>
-  ),
-  UsageLimit: () => null,
-  WorkspaceBillingOwnerEditor: () => <div data-testid='billing-owner-editor' />,
-}))
+vi.mock('./components', async () => {
+  const { PlanCard } = await import('./components/plan-card/plan-card')
+  return {
+    PlanCard: (props: Parameters<typeof PlanCard>[0]) =>
+      mocks.useNativeUpgrade ? (
+        <PlanCard {...props} />
+      ) : (
+        <button
+          type='button'
+          data-testid='plan-card'
+          data-price={props.price}
+          onClick={props.onButtonClick}
+        >
+          {`${props.name}:${props.buttonText}`}
+        </button>
+      ),
+    UsageLimit: () => null,
+    WorkspaceBillingOwnerEditor: () => <div data-testid='billing-owner-editor' />,
+  }
+})
 
-vi.mock('../shared/usage-header', () => ({
-  UsageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
-}))
+vi.mock('../shared/usage-header', async (original) => {
+  const { UsageHeader } = await original<typeof import('../shared/usage-header')>()
+  return {
+    UsageHeader: (props: Parameters<typeof UsageHeader>[0]) =>
+      mocks.useNativeUpgrade ? <UsageHeader {...props} /> : <h1>{props.title}</h1>,
+  }
+})
 
 function SettingsSync({ userId }: { userId: string }) {
   useGeneralSettings({ userId })
@@ -255,6 +271,8 @@ describe('Subscription billing subject', () => {
     mocks.organizationBillingPlaceholder = false
     mocks.personalBilling = personalPayload()
     mocks.handleUpgrade.mockReset()
+    mocks.useNativeUpgrade = false
+    mocks.nativeUpgrade.mockReset()
     mocks.privateTiers = []
     mocks.privateTierAccessError = null
     mocks.publicTiers = []
@@ -289,6 +307,70 @@ describe('Subscription billing subject', () => {
     })
     return onOpenChange
   }
+
+  it.each([false, true])(
+    'N8 real badge/card/hook opens native Checkout with saved method=%s',
+    async (hasPaymentMethodOnFile) => {
+      const current = tier('tier-payg', 'PAYG', 'user', {
+        isDefault: true,
+        monthlyPriceUsd: 0,
+        seatMode: 'fixed',
+        usageScope: 'individual',
+      })
+      mocks.publicTiers = [current]
+      mocks.personalBilling = {
+        data: {
+          ...personalPayload().data,
+          isPaid: false,
+          tier: current,
+          stripeSubscriptionId: null,
+          hasPaymentMethodOnFile,
+        },
+      }
+      mocks.useNativeUpgrade = true
+      const client = createAuthClient({
+        baseURL: window.location.origin,
+        plugins: [stripeClient({ subscription: true })],
+      })
+      mocks.nativeUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
+      const originalFetch = vi.mocked(fetch).getMockImplementation()!
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (!String(url).includes('/subscription/upgrade')) return originalFetch(url, init)
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          plan: 'tier-payg',
+          referenceId: 'user-1',
+          customerType: 'user',
+        })
+        return Response.json({ url: `${window.location.origin}/#payg`, redirect: true })
+      })
+      render()
+      const actions = [...container.querySelectorAll<HTMLElement>('button, div')].filter(
+        (element) =>
+          element.textContent === 'Activate PAYG' &&
+          (element.tagName === 'BUTTON' || element.childElementCount === 0)
+      )
+      expect(actions).toHaveLength(2)
+      expect(actions.map((action) => action.tagName).sort()).toEqual(['BUTTON', 'DIV'])
+      for (const [index, action] of actions.entries()) {
+        expect(action.matches(':disabled')).toBe(false)
+        await act(async () => {
+          action.click()
+          await vi.waitFor(() => expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(index + 1))
+          await mocks.nativeUpgrade.mock.results[index].value
+        })
+      }
+      expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(2)
+      expect(window.location.hash).toBe('#payg')
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.some(([url]) => String(url).includes('/api/billing/payg/activate'))
+      ).toBe(false)
+      expect(
+        vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/billing/portal'))
+      ).toBe(false)
+    }
+  )
 
   it('keeps billing notification changes independent of a saved telemetry opt-out', async () => {
     const userId = 'user-1'

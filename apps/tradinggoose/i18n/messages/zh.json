@@ -2082,7 +2082,6 @@
           "openBillingPortal": "打开账单门户失败",
           "unknown": "发生未知错误",
           "selectOrganization": "请选择一个组织来管理账单。",
-          "activatePayg": "激活按需付费失败",
           "loadBillingData": "加载账单数据失败。"
         },
         "usageHeader": {
@@ -2256,9 +2255,14 @@
           "edit": "编辑团队资料",
           "save": "保存",
           "cancel": "取消",
-          "name": "团队名称",
+          "name": "团队显示名称",
           "avatar": "上传团队头像",
-          "error": "无法保存团队"
+          "error": "无法保存团队",
+          "slug": "团队标识",
+          "invalidSlug": "团队标识只能包含小写字母、数字、连字符和下划线。",
+          "slugTaken": "此团队标识已被使用。",
+          "checkError": "无法检查团队标识是否可用。",
+          "saving": "正在保存…"
         }
       },
       "sso": {
@@ -23470,7 +23474,6 @@
       "batch-invitation": "你被邀请加入 {brandName} 上的 {organizationName} 和工作区",
       "workspace-invitation": "你被邀请加入 {brandName} 上的 {workspaceName}",
       "help-confirmation": "我们已收到你的请求",
-      "enterprise-subscription": "你的组织账单已在 {brandName} 激活",
       "plan-welcome": "你的 {planName} 层级已在 {brandName} 激活",
       "usage-threshold": "你接近 {brandName} 的月度预算",
       "free-tier-upgrade": "你当前层级接近包含用量上限",
@@ -23571,15 +23574,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "组织账单已激活",
-        "welcome": "欢迎，{userName}。",
-        "body": "你的组织账单层级已在 {brandName} 生效。现在你拥有更高容量、高级控制和组织范围访问权限。",
-        "cta": "访问你的账户",
-        "nextStepsTitle": "后续步骤",
-        "nextSteps": ["- 邀请团队成员加入组织", "- 配置工作区权限", "- 使用新限制开始构建工作流"],
-        "help": "需要入门帮助？回复此邮件，我们的团队会协助你。"
-      },
       "planWelcome": {
         "preview": "{brandName}：你的 {planName} 层级已激活",
         "title": "{planName} 层级已激活",

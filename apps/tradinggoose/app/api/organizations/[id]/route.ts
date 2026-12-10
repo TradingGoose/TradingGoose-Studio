@@ -1,5 +1,6 @@
 import { db, member, organization } from '@tradinggoose/db'
-import { and, eq, ne } from 'drizzle-orm'
+import { APIError } from 'better-auth/api'
+import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { auth, getSession } from '@/lib/auth'
 import {
@@ -7,6 +8,7 @@ import {
   getOrganizationSeatInfo,
 } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
+import { validateSlug } from '@/lib/organization/utils'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 
 const logger = createLogger('OrganizationAPI')
@@ -144,25 +146,13 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
       // Validate slug format
       if (slug !== undefined) {
-        const slugRegex = /^[a-z0-9-_]+$/
-        if (!slugRegex.test(slug)) {
+        if (!validateSlug(slug.trim())) {
           return NextResponse.json(
             {
               error: 'Slug can only contain lowercase letters, numbers, hyphens, and underscores',
             },
             { status: 400 }
           )
-        }
-
-        // Check if slug is already taken by another organization
-        const existingSlug = await db
-          .select()
-          .from(organization)
-          .where(and(eq(organization.slug, slug), ne(organization.id, organizationId)))
-          .limit(1)
-
-        if (existingSlug.length > 0) {
-          return NextResponse.json({ error: 'This slug is already taken' }, { status: 400 })
         }
       }
 
@@ -201,6 +191,11 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     return NextResponse.json({ error: 'No valid fields provided for update' }, { status: 400 })
   } catch (error) {
+    if (error instanceof APIError)
+      return NextResponse.json(
+        { error: error.message, code: error.body?.code },
+        { status: error.statusCode }
+      )
     logger.error('Failed to update organization', {
       organizationId: (await params).id,
       error,

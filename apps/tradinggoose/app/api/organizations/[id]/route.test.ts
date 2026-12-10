@@ -135,6 +135,42 @@ describe('Organization profile and DELETE routes', () => {
     }
   )
 
+  it('S4 trims the explicit slug once before native profile update', async () => {
+    selectResults.push([{ role: 'admin' }])
+    updateProfile.mockResolvedValueOnce({ id: 'org-B', name: 'New name', slug: 'chosen_team-2' })
+    const { PUT } = await import('./route')
+    const response = await PUT(
+      new NextRequest('http://localhost/api/organizations/org-B', {
+        method: 'PUT',
+        body: JSON.stringify({ name: ' New name ', slug: ' chosen_team-2 ' }),
+      }),
+      { params: Promise.resolve({ id: 'org-B' }) }
+    )
+    expect(response.status).toBe(200)
+    expect(updateProfile).toHaveBeenCalledExactlyOnceWith({
+      headers: expect.any(Headers),
+      body: { organizationId: 'org-B', data: { name: 'New name', slug: 'chosen_team-2' } },
+    })
+    expect(selectMock).toHaveBeenCalledOnce()
+  })
+
+  it.each(['', 'UPPER', 'invalid slug'])(
+    'S1 rejects invalid profile slug %j before native update',
+    async (slug) => {
+      selectResults.push([{ role: 'owner' }])
+      const { PUT } = await import('./route')
+      const response = await PUT(
+        new NextRequest('http://localhost/api/organizations/org-B', {
+          method: 'PUT',
+          body: JSON.stringify({ slug }),
+        }),
+        { params: Promise.resolve({ id: 'org-B' }) }
+      )
+      expect(response.status).toBe(400)
+      expect(updateProfile).not.toHaveBeenCalled()
+    }
+  )
+
   it('blocks deleting an organization while workspaces are still billed to it', async () => {
     mockAssertOrganizationCanBeDeleted.mockRejectedValue(
       new Error('Cannot delete an organization while workspaces are billed to it')

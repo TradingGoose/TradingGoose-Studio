@@ -67,7 +67,8 @@ it('A9 delayed team A details, billing, workspaces and members never render unde
     const workspaces = useOrganizationBillingWorkspaces(id).data
     const members = useOrganizationMembers(id).data
     const change = useMutation(organizationMutationOptions.updateProfile(queryClient))
-    update = () => change.mutate({ organizationId: id, name: 'Edited A', logo: '/avatar.png' })
+    update = () =>
+      change.mutate({ organizationId: id, name: 'Edited A', slug: 'team-a', logo: '/avatar.png' })
     return <output>{JSON.stringify({ org, billing, workspaces, members })}</output>
   }
   const render = (id: string) =>
@@ -98,7 +99,7 @@ it('A9 delayed team A details, billing, workspaces and members never render unde
       '/api/organizations/A',
       expect.objectContaining({
         method: 'PUT',
-        body: JSON.stringify({ name: 'Edited A', logo: '/avatar.png' }),
+        body: JSON.stringify({ name: 'Edited A', slug: 'team-a', logo: '/avatar.png' }),
       })
     )
     expect(client.setActive).not.toHaveBeenCalled()
@@ -108,19 +109,23 @@ it('A9 delayed team A details, billing, workspaces and members never render unde
   }
 })
 
-it('A10 creates repeated and empty-base names with distinct hidden slugs and keeps the active organization unchanged', async () => {
+it('A10 creates repeated and non-Latin names with entered slugs and keeps the active organization unchanged', async () => {
   client.create.mockResolvedValue({ data: { id: 'B' } })
   const queryClient = new QueryClient()
   try {
-    for (const name of ['Same name', 'Same name', '🔥']) {
+    const profiles = [
+      { name: 'Same name', slug: 'first-team' },
+      { name: 'Same name', slug: 'second-team' },
+      { name: '🔥', slug: 'chosen_team' },
+    ]
+    for (const profile of profiles) {
       await queryClient
         .getMutationCache()
         .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
-        .execute({ name, logo: '/team.png' })
+        .execute({ ...profile, logo: '/team.png' })
     }
     const inputs = client.create.mock.calls.map(([input]) => input)
-    expect(new Set(inputs.map((input) => input.slug)).size).toBe(3)
-    expect(inputs[2].slug).toMatch(/^team-[a-f\d-]{36}$/)
+    expect(inputs.map(({ name, slug }) => ({ name, slug }))).toEqual(profiles)
     for (const input of inputs)
       expect(input).toMatchObject({ keepCurrentActiveOrganization: true, logo: '/team.png' })
     expect(client.setActive).not.toHaveBeenCalled()

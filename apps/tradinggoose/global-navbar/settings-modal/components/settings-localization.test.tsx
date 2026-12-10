@@ -45,6 +45,7 @@ vi.mock('@/components/ui/select', () => ({
 }))
 
 vi.mock('@/lib/auth-client', () => ({
+  client: { organization: { checkSlug: vi.fn() } },
   useSubscription: () => mocks.nativeSubscription ?? { upgrade: mocks.mutate },
   useSession: () => ({
     data: { user: { id: 'user-1', name: 'Ana', email: 'ana@example.com' } },
@@ -703,7 +704,7 @@ describe('settings localization', () => {
       await act(async () =>
         container
           .querySelector<HTMLButtonElement>(
-            '[aria-label="' + (locale === 'es' ? 'Crear equipo' : '创建团队') + '"]'
+            `[aria-label="${locale === 'es' ? 'Crear equipo' : '创建团队'}"]`
           )!
           .click()
       )

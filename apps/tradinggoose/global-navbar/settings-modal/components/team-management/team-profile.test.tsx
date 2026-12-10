@@ -10,8 +10,11 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   update: vi.fn(),
   personal: vi.fn(),
+  checkSlug: vi.fn(),
 }))
-vi.mock('@/lib/auth-client', () => ({ client: { updateUser: mocks.personal } }))
+vi.mock('@/lib/auth-client', () => ({
+  client: { updateUser: mocks.personal, organization: { checkSlug: mocks.checkSlug } },
+}))
 vi.mock('../hooks/use-profile-picture-upload', () => ({
   useProfilePictureUpload: (options: any) => {
     mocks.upload = options
@@ -43,6 +46,7 @@ it.each([false, true])(
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     mocks.create.mockResolvedValue({ organizationId: 'B' })
     mocks.update.mockResolvedValue({ success: true })
+    mocks.checkSlug.mockResolvedValue({ data: { status: true } })
     const node = document.createElement('div')
     const root = createRoot(node)
     const client = new QueryClient()
@@ -52,7 +56,11 @@ it.each([false, true])(
         root.render(
           <QueryClientProvider client={client}>
             <TeamProfile
-              organization={editing ? { id: 'B', name: 'Team', logo: '/old.png' } : undefined}
+              organization={
+                editing
+                  ? { id: 'B', name: 'Team', slug: 'chosen-team', logo: '/old.png' }
+                  : undefined
+              }
               suggestedName='Team'
               onClose={close}
               onCreated={vi.fn()}
@@ -60,7 +68,17 @@ it.each([false, true])(
           </QueryClientProvider>
         )
       )
-      expect(node.querySelectorAll('input:not([type=file])')).toHaveLength(1)
+      expect(node.querySelectorAll('input:not([type=file])')).toHaveLength(2)
+      if (!editing) {
+        await act(async () => {
+          const input = node.querySelector<HTMLInputElement>('#team-profile-slug')!
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+            input,
+            'chosen-team'
+          )
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+      }
       await act(async () => mocks.upload.onUpload('/uploaded-team.png'))
       expect(mocks.create).not.toHaveBeenCalled()
       expect(mocks.update).not.toHaveBeenCalled()
@@ -69,11 +87,12 @@ it.each([false, true])(
       await act(async () => submit.click())
       expect(editing ? mocks.update : mocks.create).toHaveBeenCalledWith(
         editing
-          ? { organizationId: 'B', name: 'Team', logo: '/uploaded-team.png' }
-          : { name: 'Team', logo: '/uploaded-team.png' },
+          ? { organizationId: 'B', name: 'Team', slug: 'chosen-team', logo: '/uploaded-team.png' }
+          : { name: 'Team', slug: 'chosen-team', logo: '/uploaded-team.png' },
         expect.anything()
       )
       expect(close).toHaveBeenCalledOnce()
+      expect(mocks.checkSlug).toHaveBeenCalledTimes(editing ? 0 : 1)
       expect(mocks.personal).not.toHaveBeenCalled()
     } finally {
       await act(async () => root.unmount())
