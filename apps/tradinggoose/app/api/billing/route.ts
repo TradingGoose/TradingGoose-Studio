@@ -32,6 +32,7 @@ async function getOrganizationMemberRole(organizationId: string, userId: string)
 async function getPersonalHasPaymentMethodOnFile(params: {
   stripeConfigured: boolean
   stripeCustomerId: string | null | undefined
+  stripeSubscriptionId: string | null | undefined
   userId: string
 }) {
   if (!params.stripeConfigured || !params.stripeCustomerId) {
@@ -40,6 +41,17 @@ async function getPersonalHasPaymentMethodOnFile(params: {
 
   try {
     const stripe = requireStripeClient()
+    if (params.stripeSubscriptionId) {
+      const subscription = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
+      const customerId =
+        typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id
+      const method = subscription.default_payment_method
+      if (
+        customerId === params.stripeCustomerId &&
+        (typeof method === 'string' ? method : method?.id)
+      )
+        return true
+    }
     const customer = await stripe.customers.retrieve(params.stripeCustomerId)
 
     if (isDeletedStripeCustomer(customer)) {
@@ -146,6 +158,7 @@ export async function GET(request: NextRequest) {
           ? await getPersonalHasPaymentMethodOnFile({
               stripeConfigured: billingGate.stripeConfigured,
               stripeCustomerId: userRows[0]?.stripeCustomerId ?? null,
+              stripeSubscriptionId: summary.stripeSubscriptionId,
               userId: session.user.id,
             })
           : false

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
   mockAuthHandler,
+  mockStripeWebhookHandler,
   mockLoadSystemOAuthClientCredentials,
   mockRunWithSystemOAuthClientCredentials,
   mockIsSignInOAuthProviderId,
@@ -21,6 +22,7 @@ const {
   findVerificationValue,
 } = vi.hoisted(() => ({
   mockAuthHandler: vi.fn(),
+  mockStripeWebhookHandler: vi.fn(),
   mockLoadSystemOAuthClientCredentials: vi.fn(),
   mockRunWithSystemOAuthClientCredentials: vi.fn(),
   mockIsSignInOAuthProviderId: vi.fn(
@@ -67,6 +69,7 @@ vi.mock('@/lib/auth', () => ({
     $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
   },
   createOAuthAuth: () => ({ handler: mockAuthHandler }),
+  handleStripeWebhookWithAuth: mockStripeWebhookHandler,
   createOrganizationWithAuth: (request: Request) => mockAuthHandler(request),
   getSession: () => mockGetSession(),
 }))
@@ -161,11 +164,29 @@ describe('/api/auth/[...all] route', () => {
       return await queryClient
         .getMutationCache()
         .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
-        .execute({ name: 'Trading Desk' })
+        .execute({ name: 'Trading Desk', slug: 'chosen-desk' })
     } finally {
       queryClient.clear()
     }
   }
+
+  it.each([200, 400, 500])(
+    'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
+    async (status) => {
+      const { handleAuthRequest } = await import('./route')
+      const request = new Request('http://localhost/api/auth/stripe/webhook', {
+        method: 'POST',
+        headers: { 'stripe-signature': 'signature' },
+        body: '{"type":"customer.subscription.created"}',
+      })
+      const result = Response.json({ status }, { status })
+      mockStripeWebhookHandler.mockResolvedValue(result)
+      expect(await handleAuthRequest(request)).toBe(result)
+      expect(mockStripeWebhookHandler).toHaveBeenCalledExactlyOnceWith(request)
+      expect(mockAuthHandler).not.toHaveBeenCalled()
+      expect(mockGetSession).not.toHaveBeenCalled()
+    }
+  )
 
   it('A10 creates a team without activating it through the existing UI mutation and Better Auth client', async () => {
     mockAuthHandler.mockImplementation(async () => Response.json({ id: 'org-1' }))
@@ -176,7 +197,7 @@ describe('/api/auth/[...all] route', () => {
     ])
     await expect(requests[0].json()).resolves.toEqual({
       name: 'Trading Desk',
-      slug: expect.stringMatching(/^trading-desk-[a-f0-9-]+$/),
+      slug: 'chosen-desk',
       keepCurrentActiveOrganization: true,
     })
   })

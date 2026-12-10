@@ -5,7 +5,7 @@ import { getSession } from '@/lib/auth'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { ensureStripeUserCustomer } from '@/lib/billing/stripe-customers'
+import { getStoredStripeUserCustomerId } from '@/lib/billing/stripe-customers'
 import { createBillingManagementPortalSession } from '@/lib/billing/stripe-portal'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -47,7 +47,7 @@ export async function POST(request: Request) {
         .limit(1)
       customerId = team?.stripeCustomerId
     } else {
-      customerId = (await ensureStripeUserCustomer(stripe, { logger, userId: session.user.id }))?.id
+      customerId = await getStoredStripeUserCustomerId(session.user.id)
     }
     if (!customerId)
       return NextResponse.json({ error: 'Billing customer not found' }, { status: 404 })

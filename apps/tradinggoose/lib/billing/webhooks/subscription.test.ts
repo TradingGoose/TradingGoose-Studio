@@ -40,7 +40,6 @@ const {
   mockSyncSubscriptionBillingTierFromStripeSubscription: vi.fn(),
 }))
 
-let otherActiveSubscriptions: Array<Record<string, unknown>> = []
 let updateCalls: Array<Record<string, unknown>> = []
 
 vi.mock('@tradinggoose/db', () => ({
@@ -54,7 +53,9 @@ vi.mock('@tradinggoose/db/schema', () => ({
     stripeSubscriptionId: 'subscription.stripeSubscriptionId',
     status: 'subscription.status',
     id: 'subscription.id',
+    billingTierId: 'subscription.billingTierId',
   },
+  systemBillingTier: { id: 'tier.id', isDefault: 'tier.isDefault' },
 }))
 
 vi.mock('drizzle-orm', () => ({
@@ -108,6 +109,7 @@ vi.mock('@/lib/logs/console/logger', () => ({
 function createSelectQueryMock(result: unknown, terminal: 'where' | 'limit' = 'where') {
   const query = {
     from: vi.fn(() => query),
+    innerJoin: vi.fn(() => query),
     where: vi.fn(() => (terminal === 'where' ? Promise.resolve(result) : query)),
     limit: vi.fn(() => Promise.resolve(result)),
   }
@@ -193,84 +195,6 @@ function createDefaultSubscription(
     },
   }
 }
-
-describe('handleSubscriptionCreated', () => {
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-
-    updateCalls = []
-    otherActiveSubscriptions = []
-    mockDb.select.mockImplementation(() => createSelectQueryMock(otherActiveSubscriptions))
-    mockDb.transaction.mockImplementation(async (callback) => callback(mockDb))
-    mockDb.update.mockImplementation(() => createUpdateQueryMock())
-    mockCalculateSubscriptionOverage.mockResolvedValue(0)
-    mockGetBilledOverageForSubscription.mockResolvedValue(0)
-    mockRequireStripeClient.mockReturnValue({})
-    mockIsPaidBillingTier.mockReturnValue(false)
-  })
-
-  it('consumes onboarding allowance inline for a personal free/default -> subscribed transition', async () => {
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-  })
-
-  it('does not consume onboarding allowance for organization subscriptions', async () => {
-    mockIsPaidBillingTier.mockReturnValue(true)
-
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'organization',
-      referenceId: 'org-1',
-      status: 'active',
-      tier: {
-        displayName: 'Team',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).toHaveBeenCalledWith(
-      {
-        referenceId: 'org-1',
-        tier: expect.objectContaining({ displayName: 'Team' }),
-      },
-      mockDb
-    )
-  })
-
-  it('does nothing when the user was not previously on the free/default path', async () => {
-    otherActiveSubscriptions = [{ id: 'sub_existing' }]
-
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-  })
-})
 
 describe('handleStripeSubscriptionDeleted', () => {
   beforeEach(() => {

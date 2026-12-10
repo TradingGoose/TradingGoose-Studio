@@ -1,19 +1,22 @@
 import { db } from '@tradinggoose/db'
-import { subscription } from '@tradinggoose/db/schema'
-import { and, eq, ne } from 'drizzle-orm'
+import { subscription, systemBillingTier } from '@tradinggoose/db/schema'
+import { and, eq, inArray, isNotNull, ne, or } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { calculateSubscriptionOverage } from '@/lib/billing/core/billing'
 import {
   ensureDefaultUserSubscription,
   getSubscriptionByStripeSubscriptionId,
+  prepareBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
 import {
   decrementGrantedOnboardingAllowanceByCurrentPeriodUsage,
   resetUserDefaultUsageToOnboardingAllowanceBalance,
 } from '@/lib/billing/core/usage'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
 import { type BillingTierRecord, isPaidBillingTier } from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
+import { getSeatOccupancy } from '@/lib/billing/validation/seat-management'
 import {
   getBilledOverageForSubscription,
   resetUsageForSubscription,
@@ -44,82 +47,97 @@ function getStripeSubscriptionPeriod(stripeSubscription: Stripe.Subscription) {
   }
 }
 
-/**
- * Handle new subscription creation - reset usage if transitioning from free/default to subscribed
- */
+type InitializationContext = {
+  transaction: Parameters<Parameters<typeof db.transaction>[0]>[0]
+  afterCommit: (send: () => Promise<void>) => void
+}
+
+/** Initialize Studio billing effects for a subscription already persisted by Better Auth. */
 export async function handleSubscriptionCreated(
-  subscriptionData: TieredSubscriptionLifecycleRecord,
-  dbClient: Pick<typeof db, 'select' | 'update'> = db
+  input: {
+    subscription: { id: string }
+    stripeSubscription: Stripe.Subscription
+  },
+  context?: InitializationContext
 ) {
-  try {
-    const otherActiveSubscriptions = await dbClient
+  const initialize = async (tx: InitializationContext['transaction']) => {
+    const [record] = await tx
       .select()
       .from(subscription)
+      .where(eq(subscription.id, input.subscription.id))
+      .limit(1)
+      .for('update')
+    if (!record) throw new Error(`Native subscription ${input.subscription.id} does not exist`)
+
+    const tier = await syncSubscriptionBillingTierFromStripeSubscription(
+      {
+        subscriptionId: record.id,
+        stripeSubscription: input.stripeSubscription,
+      },
+      tx
+    )
+    if (!BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)) {
+      return null
+    }
+    const seats = record.seats ?? 1
+    const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
+    const maximum =
+      tier.ownerType === 'user' || tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
+    if (!Number.isSafeInteger(seats) || seats < minimum || (maximum !== null && seats > maximum)) {
+      throw new Error('Native subscription quantity does not satisfy configured tier seats')
+    }
+    if (tier.ownerType === 'organization') {
+      const { occupied } = await getSeatOccupancy(record.referenceId, tx)
+      if (seats < occupied) throw new Error('Native subscription has fewer seats than occupied')
+    }
+
+    const metadata = (record.metadata ?? {}) as Record<string, unknown>
+    if (metadata.initializedStripeSubscriptionId === input.stripeSubscription.id) return null
+
+    const otherActiveSubscriptions = await tx
+      .select({ id: subscription.id })
+      .from(subscription)
+      .innerJoin(systemBillingTier, eq(subscription.billingTierId, systemBillingTier.id))
       .where(
         and(
-          eq(subscription.referenceType, subscriptionData.referenceType),
-          eq(subscription.referenceId, subscriptionData.referenceId),
-          eq(subscription.status, 'active'),
-          ne(subscription.id, subscriptionData.id)
+          eq(subscription.referenceType, tier.ownerType),
+          eq(subscription.referenceId, record.referenceId),
+          inArray(subscription.status, [...BILLING_ACTIVE_SUBSCRIPTION_STATUSES]),
+          or(eq(systemBillingTier.isDefault, false), isNotNull(subscription.stripeSubscriptionId)),
+          ne(subscription.id, record.id)
         )
       )
-
-    const wasFreePreviously = otherActiveSubscriptions.length === 0
-    const isPaidPlan = isPaidBillingTier(subscriptionData.tier)
-    const isPersonalDefaultPathExit = wasFreePreviously && subscriptionData.referenceType === 'user'
-    const shouldResetUsage = isPersonalDefaultPathExit || (wasFreePreviously && isPaidPlan)
-
-    if (shouldResetUsage) {
-      logger.info('Detected free/default -> subscribed transition, resetting usage', {
-        subscriptionId: subscriptionData.id,
-        referenceType: subscriptionData.referenceType,
-        referenceId: subscriptionData.referenceId,
-        billingTier: subscriptionData.tier?.displayName,
-      })
-
-      if (isPersonalDefaultPathExit) {
-        // Leaving the default personal path settles already-consumed onboarding credit before
-        // resetting the period ledger. This applies to paid upgrades too because cancellation
-        // falls back to the default tier.
-        await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(
-          subscriptionData.referenceId,
-          dbClient
-        )
-      } else {
-        await resetUsageForSubscription(
-          {
-            referenceId: subscriptionData.referenceId,
-            tier: subscriptionData.tier,
-          },
-          dbClient
-        )
+    if (otherActiveSubscriptions.length === 0) {
+      if (tier.ownerType === 'user') {
+        await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(record.referenceId, tx)
+      } else if (isPaidBillingTier(tier)) {
+        await resetUsageForSubscription({ referenceId: record.referenceId, tier }, tx)
       }
-
-      logger.info('Successfully reset usage for free/default -> subscribed transition', {
-        subscriptionId: subscriptionData.id,
-        referenceType: subscriptionData.referenceType,
-        referenceId: subscriptionData.referenceId,
-        billingTier: subscriptionData.tier?.displayName,
-      })
-    } else {
-      logger.info('No usage reset needed', {
-        subscriptionId: subscriptionData.id,
-        referenceType: subscriptionData.referenceType,
-        referenceId: subscriptionData.referenceId,
-        billingTier: subscriptionData.tier?.displayName,
-        wasFreePreviously,
-        isPaidPlan,
-        otherActiveSubscriptionsCount: otherActiveSubscriptions.length,
-      })
     }
-  } catch (error) {
-    logger.error('Failed to handle subscription creation usage reset', {
-      subscriptionId: subscriptionData.id,
-      referenceType: subscriptionData.referenceType,
-      referenceId: subscriptionData.referenceId,
-      error,
-    })
-    throw error
+    const send = await prepareBillingTierWelcomeEmail(
+      { ...record, referenceType: tier.ownerType, tier },
+      tx
+    )
+    await tx
+      .update(subscription)
+      .set({
+        metadata: {
+          ...metadata,
+          initializedStripeSubscriptionId: input.stripeSubscription.id,
+        },
+      })
+      .where(eq(subscription.id, record.id))
+    return async () => {
+      logger.info('Initialized native subscription billing', { subscriptionId: record.id })
+      await send()
+    }
+  }
+  if (context) {
+    const send = await initialize(context.transaction)
+    if (send) context.afterCommit(send)
+  } else {
+    const send = await db.transaction(initialize)
+    if (send) await send()
   }
 }
 

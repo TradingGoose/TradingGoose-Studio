@@ -5,20 +5,6 @@ import type { BillingTierFeature } from '@tradinggoose/db/schema'
  * Centralized type definitions for the billing system
  */
 
-export interface EnterpriseSubscriptionMetadata {
-  // Enterprise subscriptions are organization-owned and store an explicit billing subject.
-  referenceType: 'organization'
-  referenceId: string
-  // Hidden organization tier to map the contract subscription onto
-  billingTierId: string
-  // The fixed monthly price for this enterprise customer (as string from Stripe metadata)
-  // This will be used to set the organization's usage limit
-  monthlyPrice: string
-  // Number of seats for invitation limits (not for billing) (as string from Stripe metadata)
-  // We set Stripe quantity to 1 and use this for actual seat count
-  seats: string
-}
-
 export interface UsageData {
   currentUsage: number
   limit: number

@@ -14,7 +14,7 @@ vi.mock('@tradinggoose/db', async () => ({
 }))
 const mockGetBillingGateState = vi.fn()
 const mockRequireStripeClient = vi.fn()
-const mockEnsureStripeUserCustomer = vi.fn()
+const mockGetStoredStripeUserCustomerId = vi.fn()
 const mockStripeBillingPortalSessionsCreate = vi.fn()
 const mockStripeBillingPortalConfigurationsList = vi.fn()
 const mockStripeBillingPortalConfigurationsCreate = vi.fn()
@@ -32,7 +32,7 @@ vi.mock('@/lib/billing/stripe-client', () => ({
 }))
 
 vi.mock('@/lib/billing/stripe-customers', () => ({
-  ensureStripeUserCustomer: mockEnsureStripeUserCustomer,
+  getStoredStripeUserCustomerId: mockGetStoredStripeUserCustomerId,
 }))
 
 vi.mock('@/lib/logs/console/logger', () => ({
@@ -83,9 +83,7 @@ describe('/api/billing/portal route', () => {
         },
       },
     })
-    mockEnsureStripeUserCustomer.mockResolvedValue({
-      id: 'cus_user_123',
-    })
+    mockGetStoredStripeUserCustomerId.mockResolvedValue('cus_user_123')
     mockStripeBillingPortalSessionsCreate.mockResolvedValue({
       url: 'https://billing.stripe.test/session',
     })
@@ -118,16 +116,13 @@ describe('/api/billing/portal route', () => {
     })
   })
 
-  it('opens a personal billing portal session from the shared Stripe customer result', async () => {
+  it('opens a personal portal using the existing native canonical Customer', async () => {
     const response = await postPortal()
     const payload = await response.json()
 
     expect(response.status).toBe(200)
     expect(payload.url).toBe('https://billing.stripe.test/session')
-    expect(mockEnsureStripeUserCustomer).toHaveBeenCalledWith(expect.any(Object), {
-      logger: expect.any(Object),
-      userId: 'user-1',
-    })
+    expect(mockGetStoredStripeUserCustomerId).toHaveBeenCalledWith('user-1')
     expectPortalSession('cus_user_123')
   })
 
@@ -141,7 +136,7 @@ describe('/api/billing/portal route', () => {
       referenceId: 'team',
     })
     expectPortalSession('cus_team')
-    expect(mockEnsureStripeUserCustomer).not.toHaveBeenCalled()
+    expect(mockGetStoredStripeUserCustomerId).not.toHaveBeenCalled()
     expect(mockStripeBillingPortalConfigurationsCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         features: expect.objectContaining({ subscription_update: { enabled: false } }),
@@ -162,7 +157,7 @@ describe('/api/billing/portal route', () => {
   )
 
   it('returns 404 when no personal user record can be resolved', async () => {
-    mockEnsureStripeUserCustomer.mockResolvedValueOnce(null)
+    mockGetStoredStripeUserCustomerId.mockResolvedValueOnce(null)
 
     const response = await postPortal()
     const payload = await response.json()
@@ -172,8 +167,8 @@ describe('/api/billing/portal route', () => {
     expect(mockStripeBillingPortalSessionsCreate).not.toHaveBeenCalled()
   })
 
-  it('returns 500 when shared personal customer resolution fails', async () => {
-    mockEnsureStripeUserCustomer.mockRejectedValueOnce(new Error('Stripe API unavailable'))
+  it('returns 500 when canonical personal Customer lookup fails', async () => {
+    mockGetStoredStripeUserCustomerId.mockRejectedValueOnce(new Error('Database unavailable'))
 
     const response = await postPortal()
     const payload = await response.json()
