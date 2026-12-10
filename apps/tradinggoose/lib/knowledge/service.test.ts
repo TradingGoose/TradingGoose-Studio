@@ -15,7 +15,9 @@ const state = vi.hoisted(() => ({
   firstWorkspace: Promise.resolve(),
   inserted: [] as any[],
 }))
-vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => false }))
+vi.mock('@/lib/billing/settings', () => ({
+  getBillingGateState: async () => ({ billingEnabled: false }),
+}))
 vi.mock('@/lib/billing/storage', async () => ({
   withWorkspaceStorage: (await import('@/lib/billing/storage/tracking')).withWorkspaceStorage,
 }))

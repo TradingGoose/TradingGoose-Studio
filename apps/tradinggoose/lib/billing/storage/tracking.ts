@@ -9,7 +9,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
 import { getActiveSubscriptionForReference } from '@/lib/billing/core/subscription'
-import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import { getBillingGateState } from '@/lib/billing/settings'
 import {
   serializeWorkspaceBillingOwner,
   type WorkspaceBillingOwner,
@@ -157,7 +157,7 @@ export function withWorkspaceStorage<T>(
       .orderBy(workspace.id)
       .for('update')
     if (rows.length !== ids.length) throw new Error('Workspace not found')
-    if (!(await isBillingEnabledForRuntime())) return mutate(tx)
+    if (!(await getBillingGateState(tx)).billingEnabled) return mutate(tx)
     const owners = [
       ...new Map(
         rows.map((row) => {

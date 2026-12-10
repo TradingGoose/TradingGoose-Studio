@@ -34,7 +34,12 @@ vi.mock('@/lib/permissions/utils', () => ({
     return row
   },
 }))
-vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => f.enabled }))
+vi.mock('@/lib/billing/settings', () => ({
+  getBillingGateState: async (store: unknown) => {
+    expect(store).toBe(f.tx)
+    return { billingEnabled: f.enabled }
+  },
+}))
 vi.mock('@/lib/billing/core/billing', () => ({
   getOrganizationSubscription: async () =>
     f.active ? { tier: { ownerType: 'organization' } } : null,

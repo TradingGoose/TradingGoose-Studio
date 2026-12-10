@@ -63,7 +63,13 @@ vi.mock('@/lib/permissions/utils', () => ({
     return { canWrite: true }
   },
 }))
-vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => f.enabled }))
+vi.mock('@/lib/billing/settings', () => ({
+  isBillingEnabledForRuntime: async () => f.enabled,
+  getBillingGateState: async (store: unknown) => {
+    expect(store).toBe(f.store)
+    return { billingEnabled: f.enabled }
+  },
+}))
 vi.mock('@/lib/billing/core/subscription', () => ({
   getActiveSubscriptionForReference: async ({ referenceId }: any) => ({
     tier: { storageLimitGb: f.limits[referenceId] / 1024 ** 3 },

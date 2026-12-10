@@ -2,7 +2,7 @@ import { db, member, permissions, subscription, workspace } from '@tradinggoose/
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
-import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import { getBillingGateState } from '@/lib/billing/settings'
 import {
   changeStorageUsage,
   getAccountStorageBytes,
@@ -246,7 +246,7 @@ export async function updateWorkspaceBillingOwner(args: {
               )
             if (
               !sameOwner &&
-              (await isBillingEnabledForRuntime()) &&
+              (await getBillingGateState(tx)).billingEnabled &&
               !isOrganizationSubscription(
                 await getOrganizationSubscription(destination.organizationId, tx)
               )
@@ -266,7 +266,7 @@ export async function updateWorkspaceBillingOwner(args: {
             )
               throw new WorkspaceBillingOwnerUpdateError('Workspace does not belong to this team')
           }
-          const accountForStorage = !sameOwner && (await isBillingEnabledForRuntime())
+          const accountForStorage = !sameOwner && (await getBillingGateState(tx)).billingEnabled
           let sourceBytes = 0
           let destinationBytes = 0
           if (accountForStorage) {
