@@ -957,17 +957,14 @@ export const auth = betterAuth({
         return getStripeServiceConfig().webhookSecret ?? ''
       },
       createCustomerOnSignUp: false,
+      organization: { enabled: true },
       subscription: {
         enabled: true,
         plans: getBetterAuthPlansConfig(),
         authorizeReference: async ({ user, referenceId }, context) => {
           const customerType = context.body?.customerType ?? context.query?.customerType
-          if (customerType === 'organization') {
-            return false
-          }
-
-          return await authorizeSubscriptionReference(user.id, {
-            referenceType: 'organization',
+          return authorizeSubscriptionReference(user.id, {
+            referenceType: customerType === 'organization' ? 'organization' : 'user',
             referenceId,
           })
         },

@@ -10,6 +10,7 @@ import {
   workflow,
 } from '@tradinggoose/db/schema'
 import { and, asc, eq, isNull, type SQL, sql } from 'drizzle-orm'
+import { withWorkspaceStorage } from '@/lib/billing/storage'
 import type { ReviewEntityKind } from '@/lib/copilot/review-sessions/types'
 import {
   listDashboardLayouts,
@@ -127,7 +128,7 @@ export async function deleteSavedEntity(
   if ((await resolveEntityWorkspaceId(entityKind, entityId)) !== workspaceId) return false
 
   const deleted = await runYjsDrainFencedTransaction({ sessionIds: [entityId] }, async (tx) => {
-    await lockSavedEntityList(tx, entityKind, workspaceId)
+    if (entityKind !== 'knowledge_base') await lockSavedEntityList(tx, entityKind, workspaceId)
     if (entityKind !== 'knowledge_base') {
       const members = await readEntityListMembersFromDb(entityKind, workspaceId, null, tx)
       if (!members.some((member) => member.id === entityId)) return false
@@ -142,20 +143,26 @@ export async function deleteSavedEntity(
         .returning({ id: watchlistTable.id })
       return Boolean(row)
     }
-    if (entityKind === 'knowledge_base') {
-      const now = new Date()
-      const [row] = await tx
-        .update(knowledgeBase)
-        .set({ deletedAt: now, updatedAt: now })
-        .where(
-          entityCondition(entityKind, [
-            eq(knowledgeBase.id, entityId),
-            eq(knowledgeBase.workspaceId, workspaceId),
-          ])
-        )
-        .returning({ id: knowledgeBase.id })
-      return Boolean(row)
-    }
+    if (entityKind === 'knowledge_base')
+      return withWorkspaceStorage(
+        [workspaceId],
+        async () => {
+          await lockSavedEntityList(tx, entityKind, workspaceId)
+          const now = new Date()
+          const [row] = await tx
+            .update(knowledgeBase)
+            .set({ deletedAt: now, updatedAt: now })
+            .where(
+              entityCondition(entityKind, [
+                eq(knowledgeBase.id, entityId),
+                eq(knowledgeBase.workspaceId, workspaceId),
+              ])
+            )
+            .returning({ id: knowledgeBase.id })
+          return Boolean(row)
+        },
+        tx
+      )
     const { table } = ENTITY_TABLES[entityKind]
     const [row] = await tx
       .delete(table)

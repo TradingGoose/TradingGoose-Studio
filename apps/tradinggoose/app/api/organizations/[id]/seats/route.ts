@@ -7,8 +7,9 @@ import { getSession } from '@/lib/auth'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { getOccupiedSeatCount, getSeatOccupancy } from '@/lib/billing/validation/seat-management'
+import { getSeatOccupancy } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 
 const logger = createLogger('OrganizationSeatsAPI')
 
@@ -44,168 +45,170 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     const { seats: newSeatCount } = validation.data
 
-    const memberEntry = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
+    return await withOrganizationAdmission({ organizationId }, async (tx) => {
+      const memberEntry = await tx
+        .select()
+        .from(member)
+        .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
+        .limit(1)
 
-    if (memberEntry.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
+      if (memberEntry.length === 0) {
+        return NextResponse.json(
+          { error: 'Forbidden - Not a member of this organization' },
+          { status: 403 }
+        )
+      }
+
+      if (memberEntry[0].role !== 'owner') {
+        return NextResponse.json(
+          { error: 'Forbidden - Organization owner access required' },
+          { status: 403 }
+        )
+      }
+
+      // Get the organization's subscription
+      const orgSubscription = await getOrganizationSubscription(organizationId, tx)
+
+      if (!orgSubscription) {
+        return NextResponse.json({ error: 'No active subscription found' }, { status: 404 })
+      }
+
+      if (
+        orgSubscription.tier.ownerType !== 'organization' ||
+        orgSubscription.tier.seatMode !== 'adjustable'
+      ) {
+        return NextResponse.json(
+          { error: 'Seat changes are only available for adjustable-seat billing tiers' },
+          { status: 400 }
+        )
+      }
+
+      const seatCount = orgSubscription.tier.seatCount ?? 1
+      const seatMaximum = orgSubscription.tier.seatMaximum
+
+      if (newSeatCount < seatCount) {
+        return NextResponse.json(
+          { error: `Minimum ${seatCount} seat${seatCount === 1 ? '' : 's'} required` },
+          { status: 400 }
+        )
+      }
+
+      if (seatMaximum !== null && newSeatCount > seatMaximum) {
+        return NextResponse.json(
+          { error: `Maximum ${seatMaximum} seats allowed for this tier` },
+          { status: 400 }
+        )
+      }
+
+      if (!orgSubscription.stripeSubscriptionId) {
+        return NextResponse.json(
+          { error: 'No Stripe subscription found for this organization' },
+          { status: 400 }
+        )
+      }
+
+      const occupiedSeats = (await getSeatOccupancy(organizationId, tx)).occupied
+
+      if (newSeatCount < occupiedSeats) {
+        return NextResponse.json(
+          {
+            error: `Cannot reduce seats below current occupied seat count (${occupiedSeats})`,
+            occupiedSeats,
+          },
+          { status: 400 }
+        )
+      }
+
+      const currentSeats = Math.max(orgSubscription.seats || seatCount || 1, 1)
+
+      // If no change, return early
+      if (newSeatCount === currentSeats) {
+        return NextResponse.json({
+          success: true,
+          message: 'No change in seat count',
+          data: {
+            seats: currentSeats,
+            stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
+          },
+        })
+      }
+
+      const stripe = requireStripeClient()
+
+      // Get the Stripe subscription to find the subscription item ID
+      const stripeSubscription = await stripe.subscriptions.retrieve(
+        orgSubscription.stripeSubscriptionId
       )
-    }
 
-    if (memberEntry[0].role !== 'owner') {
-      return NextResponse.json(
-        { error: 'Forbidden - Organization owner access required' },
-        { status: 403 }
-      )
-    }
+      if (stripeSubscription.status !== 'active') {
+        return NextResponse.json({ error: 'Stripe subscription is not active' }, { status: 400 })
+      }
 
-    // Get the organization's subscription
-    const orgSubscription = await getOrganizationSubscription(organizationId)
+      // Find the single Stripe subscription item that represents this adjustable-seat tier.
+      const subscriptionItem = stripeSubscription.items.data[0]
 
-    if (!orgSubscription) {
-      return NextResponse.json({ error: 'No active subscription found' }, { status: 404 })
-    }
+      if (!subscriptionItem) {
+        return NextResponse.json(
+          { error: 'No subscription item found in Stripe subscription' },
+          { status: 500 }
+        )
+      }
 
-    if (
-      orgSubscription.tier.ownerType !== 'organization' ||
-      orgSubscription.tier.seatMode !== 'adjustable'
-    ) {
-      return NextResponse.json(
-        { error: 'Seat changes are only available for adjustable-seat billing tiers' },
-        { status: 400 }
-      )
-    }
+      logger.info('Updating Stripe subscription quantity', {
+        organizationId,
+        stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
+        subscriptionItemId: subscriptionItem.id,
+        currentSeats,
+        newSeatCount,
+        userId: session.user.id,
+      })
 
-    const seatCount = orgSubscription.tier.seatCount ?? 1
-    const seatMaximum = orgSubscription.tier.seatMaximum
-
-    if (newSeatCount < seatCount) {
-      return NextResponse.json(
-        { error: `Minimum ${seatCount} seat${seatCount === 1 ? '' : 's'} required` },
-        { status: 400 }
-      )
-    }
-
-    if (seatMaximum !== null && newSeatCount > seatMaximum) {
-      return NextResponse.json(
-        { error: `Maximum ${seatMaximum} seats allowed for this tier` },
-        { status: 400 }
-      )
-    }
-
-    if (!orgSubscription.stripeSubscriptionId) {
-      return NextResponse.json(
-        { error: 'No Stripe subscription found for this organization' },
-        { status: 400 }
-      )
-    }
-
-    const occupiedSeats = await getOccupiedSeatCount(organizationId)
-
-    if (newSeatCount < occupiedSeats) {
-      return NextResponse.json(
+      // Update the subscription item quantity using Stripe's recommended approach
+      // This will automatically prorate the billing
+      const updatedSubscription = await stripe.subscriptions.update(
+        orgSubscription.stripeSubscriptionId,
         {
-          error: `Cannot reduce seats below current occupied seat count (${occupiedSeats})`,
-          occupiedSeats,
-        },
-        { status: 400 }
+          items: [
+            {
+              id: subscriptionItem.id,
+              quantity: newSeatCount,
+            },
+          ],
+          proration_behavior: 'create_prorations', // Stripe's default - charge/credit immediately
+        }
       )
-    }
 
-    const currentSeats = Math.max(orgSubscription.seats || seatCount || 1, 1)
+      // Update our local database to reflect the change
+      // Note: This will also be updated via webhook, but we update immediately for UX
+      await tx
+        .update(subscription)
+        .set({
+          seats: newSeatCount,
+        })
+        .where(eq(subscription.id, orgSubscription.id))
 
-    // If no change, return early
-    if (newSeatCount === currentSeats) {
+      logger.info('Successfully updated seat count', {
+        organizationId,
+        stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
+        oldSeats: currentSeats,
+        newSeats: newSeatCount,
+        updatedBy: session.user.id,
+        prorationBehavior: 'create_prorations',
+      })
+
       return NextResponse.json({
         success: true,
-        message: 'No change in seat count',
+        message:
+          newSeatCount > currentSeats
+            ? `Added ${newSeatCount - currentSeats} seat(s). Your billing has been adjusted.`
+            : `Removed ${currentSeats - newSeatCount} seat(s). You'll receive a prorated credit.`,
         data: {
-          seats: currentSeats,
-          stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
+          seats: newSeatCount,
+          previousSeats: currentSeats,
+          stripeSubscriptionId: updatedSubscription.id,
+          stripeStatus: updatedSubscription.status,
         },
       })
-    }
-
-    const stripe = requireStripeClient()
-
-    // Get the Stripe subscription to find the subscription item ID
-    const stripeSubscription = await stripe.subscriptions.retrieve(
-      orgSubscription.stripeSubscriptionId
-    )
-
-    if (stripeSubscription.status !== 'active') {
-      return NextResponse.json({ error: 'Stripe subscription is not active' }, { status: 400 })
-    }
-
-    // Find the single Stripe subscription item that represents this adjustable-seat tier.
-    const subscriptionItem = stripeSubscription.items.data[0]
-
-    if (!subscriptionItem) {
-      return NextResponse.json(
-        { error: 'No subscription item found in Stripe subscription' },
-        { status: 500 }
-      )
-    }
-
-    logger.info('Updating Stripe subscription quantity', {
-      organizationId,
-      stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
-      subscriptionItemId: subscriptionItem.id,
-      currentSeats,
-      newSeatCount,
-      userId: session.user.id,
-    })
-
-    // Update the subscription item quantity using Stripe's recommended approach
-    // This will automatically prorate the billing
-    const updatedSubscription = await stripe.subscriptions.update(
-      orgSubscription.stripeSubscriptionId,
-      {
-        items: [
-          {
-            id: subscriptionItem.id,
-            quantity: newSeatCount,
-          },
-        ],
-        proration_behavior: 'create_prorations', // Stripe's default - charge/credit immediately
-      }
-    )
-
-    // Update our local database to reflect the change
-    // Note: This will also be updated via webhook, but we update immediately for UX
-    await db
-      .update(subscription)
-      .set({
-        seats: newSeatCount,
-      })
-      .where(eq(subscription.id, orgSubscription.id))
-
-    logger.info('Successfully updated seat count', {
-      organizationId,
-      stripeSubscriptionId: orgSubscription.stripeSubscriptionId,
-      oldSeats: currentSeats,
-      newSeats: newSeatCount,
-      updatedBy: session.user.id,
-      prorationBehavior: 'create_prorations',
-    })
-
-    return NextResponse.json({
-      success: true,
-      message:
-        newSeatCount > currentSeats
-          ? `Added ${newSeatCount - currentSeats} seat(s). Your billing has been adjusted.`
-          : `Removed ${currentSeats - newSeatCount} seat(s). You'll receive a prorated credit.`,
-      data: {
-        seats: newSeatCount,
-        previousSeats: currentSeats,
-        stripeSubscriptionId: updatedSubscription.id,
-        stripeStatus: updatedSubscription.status,
-      },
     })
   } catch (error) {
     const { id: organizationId } = await params

@@ -8,6 +8,12 @@ const mocks = vi.hoisted(() => ({
   events: [] as string[],
 }))
 
+vi.mock('@/lib/billing/storage', () => ({
+  withWorkspaceStorage: async (_ids: string[], mutate: (tx: unknown) => unknown, tx: unknown) => {
+    mocks.events.push('storage')
+    return mutate(tx)
+  },
+}))
 vi.mock('@tradinggoose/db', () => ({ db: { select: mocks.select } }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
   runYjsDrainFencedTransaction: mocks.fenced,
@@ -54,7 +60,7 @@ describe('deleteSavedEntity', () => {
     ...protectedScenarios,
     ['skill', ['skill-1', 'remaining'], true, ['lock', 'read', 'refresh']],
     ['skill', ['remaining'], false, ['lock', 'read']],
-    ['knowledge_base', [], true, ['lock', 'refresh']],
+    ['knowledge_base', [], true, ['storage', 'lock', 'refresh']],
   ] as const)(
     'enforces the locked %s deletion scenario',
     async (entityKind, ids, expected, events) => {

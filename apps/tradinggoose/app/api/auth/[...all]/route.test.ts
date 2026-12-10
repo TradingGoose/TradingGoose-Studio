@@ -37,6 +37,23 @@ const {
   findVerificationValue: vi.fn(),
 }))
 
+const admission = vi.hoisted(() => ({ tail: Promise.resolve() }))
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: async (_target: unknown, write: () => Promise<unknown>) => {
+    const previous = admission.tail
+    let release!: () => void
+    admission.tail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await previous
+    try {
+      return await write()
+    } finally {
+      release()
+    }
+  },
+}))
+
 vi.mock('better-auth/next-js', () => ({
   toNextJsHandler: (handler: (request: Request) => Promise<Response>) => ({
     GET: handler,
@@ -144,25 +161,24 @@ describe('/api/auth/[...all] route', () => {
       return await queryClient
         .getMutationCache()
         .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
-        .execute({ name: 'Trading Desk', slug: 'trading-desk' })
+        .execute({ name: 'Trading Desk' })
     } finally {
       queryClient.clear()
     }
   }
 
-  it('creates and activates a team through the existing UI mutation and Better Auth client', async () => {
+  it('A10 creates a team without activating it through the existing UI mutation and Better Auth client', async () => {
     mockAuthHandler.mockImplementation(async () => Response.json({ id: 'org-1' }))
     await expect(createTeam()).resolves.toEqual({ success: true, organizationId: 'org-1' })
     const requests = mockAuthHandler.mock.calls.map(([request]) => request as Request)
     expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
       '/api/auth/organization/create',
-      '/api/auth/organization/set-active',
     ])
     await expect(requests[0].json()).resolves.toEqual({
       name: 'Trading Desk',
-      slug: 'trading-desk',
+      slug: expect.stringMatching(/^trading-desk-[a-f0-9-]+$/),
+      keepCurrentActiveOrganization: true,
     })
-    await expect(requests[1].json()).resolves.toEqual({ organizationId: 'org-1' })
   })
 
   it('preserves Better Auth creation refusals and does not activate an organization', async () => {
@@ -232,6 +248,37 @@ describe('/api/auth/[...all] route', () => {
     expect(mockHasPrivateBillingTierAccess).not.toHaveBeenCalled()
     expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
   })
+
+  it.each([undefined, 'user', 'organization'])(
+    'A4 derives organization customer mode from the validated tier (input: %s)',
+    async (customerType) => {
+      mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
+      mockGetBillingTierById.mockResolvedValue({
+        id: 'team',
+        status: 'active',
+        isPublic: true,
+        ownerType: 'organization',
+        seatMode: 'adjustable',
+        seatCount: 1,
+        seatMaximum: 10,
+      })
+      const { handleAuthRequest } = await import('./route')
+      expect(
+        (
+          await handleAuthRequest(
+            new Request('http://localhost/api/auth/subscription/upgrade', {
+              method: 'POST',
+              body: JSON.stringify({ plan: 'team', referenceId: 'org-1', customerType, seats: 2 }),
+            })
+          )
+        ).status
+      ).toBe(204)
+      expect(await mockAuthHandler.mock.calls[0][0].json()).toMatchObject({
+        customerType: 'organization',
+        referenceId: 'org-1',
+      })
+    }
+  )
 
   it('requires the plan-change Portal catalog for the subject existing subscription', async () => {
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
@@ -401,7 +448,7 @@ describe('/api/auth/[...all] route', () => {
     const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
     const delegatedBody = await delegatedRequest.json()
     expect(delegatedBody).toMatchObject({ seats: testCase.authorizedSeats })
-    expect(delegatedBody).not.toHaveProperty('customerType')
+    expect(delegatedBody).toHaveProperty('customerType', 'organization')
   })
 
   it.each([

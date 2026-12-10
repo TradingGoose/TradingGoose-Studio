@@ -322,7 +322,7 @@ describe('Organization and SSO access', () => {
     vi.unstubAllGlobals()
   })
 
-  it('refuses organization creation after another membership is admitted and creates its owner together otherwise', async () => {
+  it('A10 creates another organization and its owner without removing existing membership', async () => {
     vi.mocked(getBillingGateState).mockResolvedValue({
       billingEnabled: true,
       stripeConfigured: true,
@@ -332,14 +332,12 @@ describe('Organization and SSO access', () => {
     expect((await create()).status).toBe(401)
     const cookie = await signIn('candidate')
     tables.member.push({ userId: 'candidate', organizationId: 'first' })
-    expect((await create(cookie)).status).toBe(403)
-    expect(tables.organization).toHaveLength(0)
-    tables.member.length = 0
     const created = await create(cookie)
     expect(created.status).toBe(200)
     const { id } = await created.json()
     expect(tables.organization).toMatchObject([{ id, slug: 'example' }])
     expect(tables.member).toMatchObject([
+      { userId: 'candidate', organizationId: 'first' },
       { organizationId: id, userId: 'candidate', role: 'owner' },
     ])
   })
@@ -498,15 +496,17 @@ describe('Organization and SSO access', () => {
       expect(callback.headers.get('location')).toBe('/workspace')
       const session = await request('/get-session', undefined, cookies(callback))
       expect((await session.json()).user.id).toBe(userId)
-      if (scenario !== 'eligible') {
+      if (scenario === 'ineligible' || scenario === 'full') {
         expect(tables.member).toEqual(previousMembers)
         return
       }
-      expect(seats).toHaveBeenCalledWith(organizationId, 1, expect.anything())
+      if (scenario !== 'member elsewhere without billing')
+        expect(seats).toHaveBeenCalledWith(organizationId, 1, expect.anything())
       expect(tables.member).toEqual([
+        ...previousMembers,
         expect.objectContaining({ userId, organizationId, role: 'member' }),
       ])
-      const membership = { ...tables.member[0] }
+      const memberships = [...tables.member]
       seats
         .mockClear()
         .mockResolvedValue({ canInvite: false, currentSeats: 2, availableSeats: 0, maxSeats: 2 })
@@ -514,7 +514,7 @@ describe('Organization and SSO access', () => {
       expect(repeat.status).toBe(302)
       const returningSession = await request('/get-session', undefined, cookies(repeat))
       expect((await returningSession.json()).user.id).toBe(userId)
-      expect(tables.member).toEqual([membership])
+      expect(tables.member).toEqual(memberships)
       expect(seats).not.toHaveBeenCalled()
     }
   )

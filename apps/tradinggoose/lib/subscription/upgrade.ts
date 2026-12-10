@@ -1,4 +1,5 @@
 import { useCallback } from 'react'
+import { isSafeUrlScheme } from '@better-auth/core/utils/url'
 import { useQueryClient } from '@tanstack/react-query'
 import { useSession, useSubscription } from '@/lib/auth-client'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
@@ -23,6 +24,7 @@ export function useSubscriptionUpgrade() {
       options?: {
         seats?: number
         organizationId?: string
+        signal?: AbortSignal
       }
     ) => {
       const userId = session?.user?.id
@@ -38,7 +40,7 @@ export function useSubscriptionUpgrade() {
         }
 
         try {
-          const orgsResponse = await fetch('/api/organizations')
+          const orgsResponse = await fetch('/api/organizations', { signal: options.signal })
           if (!orgsResponse.ok) {
             await orgsResponse.text().catch(() => {})
             throw new Error('Failed to check organization status')
@@ -62,15 +64,20 @@ export function useSubscriptionUpgrade() {
       }
 
       const currentUrl = `${window.location.origin}${window.location.pathname}`
+      if (options?.signal?.aborted) return
       const initialSeats = Math.max(options?.seats ?? 0, targetTier.seatCount ?? 1, 1)
 
       try {
         const upgradeParams = {
           plan: targetTier.id,
           referenceId,
+          customerType: targetTier.ownerType === 'organization' ? 'organization' : 'user',
           successUrl: currentUrl,
           cancelUrl: currentUrl,
-          ...(targetTier.ownerType === 'organization' && { seats: initialSeats }),
+          ...(targetTier.ownerType === 'organization' && {
+            seats: initialSeats,
+            disableRedirect: true,
+          }),
         } as const
 
         logger.info('Requesting subscription upgrade', {
@@ -82,11 +89,15 @@ export function useSubscriptionUpgrade() {
         })
 
         const upgradeResult = await betterAuthSubscription.upgrade(upgradeParams)
+        if (options?.signal?.aborted) return
         if (upgradeResult.error) {
           throw new Error(upgradeResult.error.message || 'Failed to initiate subscription upgrade')
         }
 
         if (targetTier.ownerType === 'organization') {
+          if (upgradeResult.data?.url && isSafeUrlScheme(upgradeResult.data.url)) {
+            window.location.href = upgradeResult.data.url
+          }
           try {
             await queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
             logger.info('Refreshed organization data after organization-tier upgrade')

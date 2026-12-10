@@ -1,222 +1,296 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { member, workspace } from '@tradinggoose/db/schema'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  assertOrganizationCanBeDeleted,
+  assertWorkspaceBillingOwnerCanBeRemoved,
+  assertWorkspaceBillingOwnerRetainsAdminAccess,
+  updateWorkspaceBillingOwner,
+} from './billing-owner'
 
-describe('workspace billing owner helpers', () => {
-  const selectResults: any[][] = []
-  const mockHasWorkspaceAdminAccess = vi.fn()
-  const mockGetOrganizationSubscription = vi.fn()
-  const mockIsOrganizationSubscription = vi.fn()
-  const selectMock = vi.fn(() => ({
-    from: vi.fn(() => ({
-      where: vi.fn(() => ({
-        limit: vi.fn(() => selectResults.shift() ?? []),
-      })),
-    })),
-  }))
-
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-    selectResults.length = 0
-
-    vi.doMock('@tradinggoose/db', () => ({
-      db: {
-        select: selectMock,
-      },
-      member: {
-        id: 'member.id',
-        userId: 'member.userId',
-        organizationId: 'member.organizationId',
-        role: 'member.role',
-      },
-      workspace: {
-        id: 'workspace.id',
-        ownerId: 'workspace.ownerId',
-        billingOwnerType: 'workspace.billingOwnerType',
-        billingOwnerUserId: 'workspace.billingOwnerUserId',
-        billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
-      },
-      subscription: {
-        id: 'subscription.id',
-        referenceType: 'subscription.referenceType',
-        referenceId: 'subscription.referenceId',
-        status: 'subscription.status',
-        cancelAtPeriodEnd: 'subscription.cancelAtPeriodEnd',
-      },
-    }))
-
-    vi.doMock('@/lib/permissions/utils', () => ({
-      hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
-    }))
-
-    vi.doMock('@/lib/billing/core/billing', () => ({
-      getOrganizationSubscription: mockGetOrganizationSubscription,
-    }))
-
-    vi.doMock('@/lib/billing/tiers', () => ({
-      isOrganizationSubscription: mockIsOrganizationSubscription,
-    }))
-
-    mockGetOrganizationSubscription.mockResolvedValue({
-      id: 'subscription-1',
+const f = vi.hoisted(() => ({
+  row: {} as any,
+  reads: 0,
+  hold: Promise.resolve(),
+  role: 'owner',
+  active: true,
+  enabled: true,
+  fail: false,
+  balances: { A: 40, team: 0 } as Record<string, number>,
+  limits: { A: 10, team: 100 } as Record<string, number>,
+  events: [] as string[],
+  chain: Promise.resolve(),
+  tx: {} as any,
+  guardRows: [] as any[][],
+}))
+vi.mock('@tradinggoose/db', async () => ({
+  ...(await import('@tradinggoose/db/schema')),
+  db: { select: () => f.tx.select() },
+}))
+vi.mock('@/lib/permissions/utils', () => ({
+  getWorkspaceById: async () => {
+    const row = { ...f.row }
+    f.reads++
+    await f.hold
+    return row
+  },
+}))
+vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => f.enabled }))
+vi.mock('@/lib/billing/core/billing', () => ({
+  getOrganizationSubscription: async () =>
+    f.active ? { tier: { ownerType: 'organization' } } : null,
+}))
+vi.mock('@/lib/billing/tiers', () => ({
+  isOrganizationSubscription: (sub: any) => sub?.tier.ownerType === 'organization',
+}))
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: async (_target: any, write: any) => {
+    const previous = f.chain
+    let release!: () => void
+    f.chain = new Promise<void>((resolve) => {
+      release = resolve
     })
-    mockIsOrganizationSubscription.mockReturnValue(true)
-  })
+    await previous
+    f.events.push('organization')
+    const row = { ...f.row }
+    const balances = { ...f.balances }
+    try {
+      return await write(f.tx)
+    } catch (error) {
+      f.row = row
+      f.balances = balances
+      throw error
+    } finally {
+      release()
+    }
+  },
+}))
+vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
+  runYjsDrainFencedTransaction: async (_target: any, write: any, tx: any) => {
+    expect(tx).toBe(f.tx)
+    f.events.push('fence-drain')
+    return write(tx)
+  },
+}))
+vi.mock('@/lib/workspaces/access-revocation', () => ({
+  revokeWorkspaceExecutions: async () => {
+    f.events.push('revoke')
+    return []
+  },
+  drainRevokedExecutions: vi.fn(),
+}))
+vi.mock('@/lib/billing/storage/tracking', () => {
+  const key = (owner: any) => owner.userId ?? owner.organizationId
+  return {
+    lockStorageAccounts: async (_tx: any, owners: any[]) => {
+      f.events.push(`accounts:${owners.map(key).sort().join(',')}`)
+    },
+    getAccountStorageBytes: async (_tx: any, owner: any) =>
+      key(owner) === (f.row.billingOwnerUserId ?? f.row.billingOwnerOrganizationId) ? 40 : 0,
+    getStorageUsage: async (owner: any) => f.balances[key(owner)],
+    getStorageLimit: async (owner: any) => f.limits[key(owner)],
+    changeStorageUsage: async (_tx: any, owner: any, bytes: number) => {
+      if (f.fail) throw new Error('counter write failed')
+      f.balances[key(owner)] += bytes
+    },
+  }
+})
 
-  afterEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it('resolves a user billing owner when the target user has workspace admin access', async () => {
-    mockHasWorkspaceAdminAccess.mockResolvedValue(true)
-    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
-
-    await expect(
-      resolveWorkspaceBillingOwnerUpdate({
-        actingUserId: 'actor-1',
-        workspaceId: 'workspace-1',
-        workspaceOwnerId: 'owner-1',
-        billingOwner: {
-          type: 'user',
-          userId: 'user-2',
+beforeEach(() => {
+  f.row = {
+    id: 'ws',
+    ownerId: 'A',
+    billingOwnerType: 'user',
+    billingOwnerUserId: 'A',
+    billingOwnerOrganizationId: null,
+  }
+  f.reads = 0
+  f.hold = Promise.resolve()
+  f.role = 'owner'
+  f.active = true
+  f.enabled = true
+  f.fail = false
+  f.balances = { A: 40, team: 0 }
+  f.limits = { A: 10, team: 100 }
+  f.events = []
+  f.guardRows = []
+  f.chain = Promise.resolve()
+  f.tx = {
+    select: () => {
+      let table: unknown
+      const query: any = {
+        from: (value: unknown) => {
+          table = value
+          return query
         },
-      })
-    ).resolves.toEqual({
-      billingOwnerType: 'user',
-      billingOwnerUserId: 'user-2',
-      billingOwnerOrganizationId: null,
-    })
-
-    expect(mockHasWorkspaceAdminAccess).toHaveBeenCalledWith('user-2', 'workspace-1')
+        where: () => query,
+        limit: () => query,
+        for: () => {
+          f.events.push('workspace')
+          return query
+        },
+        then: (resolve: any) =>
+          Promise.resolve(
+            f.guardRows.length
+              ? f.guardRows.shift()
+              : table === workspace
+                ? [{ ...f.row }]
+                : table === member
+                  ? f.role
+                    ? [{ role: f.role }]
+                    : []
+                  : []
+          ).then(resolve),
+      }
+      return query
+    },
+    update: () => ({
+      set: (values: any) => ({
+        where: () => ({
+          returning: async () => {
+            Object.assign(f.row, values)
+            return [{ ...f.row }]
+          },
+        }),
+      }),
+    }),
+    delete: () => ({
+      where: async () => {
+        f.events.push('clear-grants')
+      },
+    }),
+  }
+})
+const move = (actingUserId = 'A') =>
+  updateWorkspaceBillingOwner({
+    actingUserId,
+    workspaceId: 'ws',
+    billingOwner: { type: 'organization', organizationId: 'team' },
+  })
+const release = (actingUserId = 'B') =>
+  updateWorkspaceBillingOwner({
+    actingUserId,
+    workspaceId: 'ws',
+    sourceOrganizationId: 'team',
+    billingOwner: { type: 'user', userId: 'A' },
   })
 
-  it('rejects a user billing owner without workspace admin access', async () => {
-    mockHasWorkspaceAdminAccess.mockResolvedValue(false)
-    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
-
-    await expect(
-      resolveWorkspaceBillingOwnerUpdate({
-        actingUserId: 'actor-1',
-        workspaceId: 'workspace-1',
-        workspaceOwnerId: 'owner-1',
-        billingOwner: {
-          type: 'user',
-          userId: 'user-2',
-        },
-      })
-    ).rejects.toThrow('Workspace billing owner user must have admin access')
-  })
-
-  it('resolves organization billing ownership when the workspace owner belongs to the org', async () => {
-    selectResults.push([{ id: 'member-1' }], [{ id: 'workspace-1' }])
-    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
-
-    await expect(
-      resolveWorkspaceBillingOwnerUpdate({
-        actingUserId: 'actor-1',
-        workspaceId: 'workspace-1',
-        workspaceOwnerId: 'owner-1',
-        billingOwner: {
-          type: 'organization',
-          organizationId: 'org-1',
-        },
-      })
-    ).resolves.toEqual({
+describe('A13–A15 shared workspace transfer', () => {
+  it('imports only an actual owner personal workspace and moves counters with its reference', async () => {
+    await move()
+    expect(f.row).toMatchObject({
       billingOwnerType: 'organization',
       billingOwnerUserId: null,
-      billingOwnerOrganizationId: 'org-1',
+      billingOwnerOrganizationId: 'team',
+      ownerId: 'A',
     })
+    expect(f.balances).toEqual({ A: 0, team: 40 })
+    expect(f.events).toEqual([
+      'organization',
+      'fence-drain',
+      'workspace',
+      'accounts:A,team',
+      'revoke',
+    ])
   })
-
-  it('rejects organization billing ownership when the workspace owner is not in the organization', async () => {
-    selectResults.push([{ id: 'member-1' }], [])
-    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
-
+  it.each(['other-owner', 'member', 'inactive', 'team-source'])(
+    'rejects %s without changing reference or counters',
+    async (reason) => {
+      if (reason === 'member') f.role = 'member'
+      if (reason === 'inactive') f.active = false
+      if (reason === 'team-source')
+        Object.assign(f.row, {
+          billingOwnerType: 'organization',
+          billingOwnerUserId: null,
+          billingOwnerOrganizationId: 'other',
+        })
+      const before = { ...f.row }
+      await expect(move(reason === 'other-owner' ? 'B' : 'A')).rejects.toThrow()
+      expect(f.row).toEqual(before)
+      expect(f.balances).toEqual({ A: 40, team: 0 })
+    }
+  )
+  it('rolls back ownership and counters when destination capacity or counter persistence fails', async () => {
+    f.limits.team = 20
+    await expect(move()).rejects.toThrow('storage limit')
+    expect(f.row.billingOwnerType).toBe('user')
+    expect(f.balances).toEqual({ A: 40, team: 0 })
+    f.limits.team = 100
+    f.fail = true
+    await expect(move()).rejects.toThrow('counter write failed')
+    expect(f.row.billingOwnerType).toBe('user')
+    expect(f.balances).toEqual({ A: 40, team: 0 })
+  })
+  it('releases to the retained owner despite inactive team and exceeded personal quota, once', async () => {
+    await move()
+    f.active = false
+    await release()
+    expect(f.row).toMatchObject({ billingOwnerType: 'user', billingOwnerUserId: 'A', ownerId: 'A' })
+    expect(f.balances).toEqual({ A: 40, team: 0 })
+    expect(f.events).toContain('clear-grants')
+    await expect(release()).rejects.toThrow('owner access required')
+    expect(f.balances).toEqual({ A: 40, team: 0 })
+  })
+  it('does not double-move on a same destination repeat or a concurrent changed-source retry', async () => {
+    let start!: () => void
+    f.hold = new Promise<void>((resolve) => {
+      start = resolve
+    })
+    const first = move()
+    await vi.waitFor(() => expect(f.reads).toBe(1))
+    const competing = move()
+    await vi.waitFor(() => expect(f.reads).toBe(2))
+    const rejected = expect(competing).rejects.toThrow('ownership changed')
+    start()
+    await Promise.all([first, rejected])
+    await move()
+    expect(f.balances).toEqual({ A: 0, team: 40 })
+  })
+  it('rejects arbitrary personal recipients and mismatched source organizations', async () => {
+    await move()
     await expect(
-      resolveWorkspaceBillingOwnerUpdate({
-        actingUserId: 'actor-1',
-        workspaceId: 'workspace-1',
-        workspaceOwnerId: 'owner-1',
-        billingOwner: {
-          type: 'organization',
-          organizationId: 'org-1',
-        },
+      updateWorkspaceBillingOwner({
+        actingUserId: 'B',
+        workspaceId: 'ws',
+        billingOwner: { type: 'user', userId: 'B' },
       })
-    ).rejects.toThrow('Workspace owner must belong to the billing organization')
-  })
-
-  it('rejects organization billing ownership when the organization has no active org tier', async () => {
-    selectResults.push([{ id: 'member-1' }], [{ id: 'workspace-1' }])
-    mockGetOrganizationSubscription.mockResolvedValue(null)
-    mockIsOrganizationSubscription.mockReturnValue(false)
-    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
-
+    ).rejects.toThrow('retained owner')
     await expect(
-      resolveWorkspaceBillingOwnerUpdate({
-        actingUserId: 'actor-1',
-        workspaceId: 'workspace-1',
-        workspaceOwnerId: 'owner-1',
-        billingOwner: {
-          type: 'organization',
-          organizationId: 'org-1',
-        },
+      updateWorkspaceBillingOwner({
+        actingUserId: 'B',
+        workspaceId: 'ws',
+        sourceOrganizationId: 'other',
+        billingOwner: { type: 'user', userId: 'A' },
       })
-    ).rejects.toThrow(
-      'Organization must have an active organization billing tier before workspaces can bill to it'
-    )
+    ).rejects.toThrow('does not belong')
   })
-
-  it('blocks a workspace owner from leaving a billing organization while owning billed workspaces', async () => {
-    selectResults.push([{ id: 'workspace-1' }])
-    const { assertWorkspaceOwnerCanLeaveBillingOrganization } = await import('./billing-owner')
-
-    await expect(
-      assertWorkspaceOwnerCanLeaveBillingOrganization({
-        organizationId: 'org-1',
-        workspaceOwnerId: 'owner-1',
-      })
-    ).rejects.toThrow('Workspace owner must reassign billing before leaving the organization')
+  it('preserves billing-disabled transfer behavior without counter writes', async () => {
+    f.enabled = false
+    f.active = false
+    await move()
+    await release()
+    expect(f.events.some((event) => event.startsWith('accounts:'))).toBe(false)
   })
+})
 
-  it('blocks deleting an organization while workspaces are still billed to it', async () => {
-    selectResults.push([{ id: 'workspace-1' }])
-    const { assertOrganizationCanBeDeleted } = await import('./billing-owner')
-
-    await expect(assertOrganizationCanBeDeleted('org-1')).rejects.toThrow(
-      'Cannot delete an organization while workspaces are billed to it'
-    )
-  })
-
-  it('blocks deleting an organization while it still has a billing subscription', async () => {
-    selectResults.push([])
-    selectResults.push([{ id: 'subscription-1' }])
-    const { assertOrganizationCanBeDeleted } = await import('./billing-owner')
-
-    await expect(assertOrganizationCanBeDeleted('org-1')).rejects.toThrow(
-      'Cannot delete an organization while it still has a billing subscription'
-    )
-  })
-
-  it('blocks downgrading the workspace billing owner away from admin', async () => {
-    const { assertWorkspaceBillingOwnerRetainsAdminAccess } = await import('./billing-owner')
-
-    expect(() =>
-      assertWorkspaceBillingOwnerRetainsAdminAccess({
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'user-2',
-        updates: [{ userId: 'user-2', permissions: 'write' }],
-      })
-    ).toThrow('Workspace billing owner must retain admin permissions')
-  })
-
-  it('blocks removing the workspace billing owner from the workspace', async () => {
-    const { assertWorkspaceBillingOwnerCanBeRemoved } = await import('./billing-owner')
-
-    expect(() =>
-      assertWorkspaceBillingOwnerCanBeRemoved({
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'user-2',
-        userId: 'user-2',
-      })
-    ).toThrow('Cannot remove the workspace billing owner. Please reassign billing first.')
-  })
+it('A7 keeps organization deletion guards for assigned workspaces and active subscriptions', async () => {
+  f.guardRows = [[{ id: 'ws' }]]
+  await expect(assertOrganizationCanBeDeleted('team')).rejects.toThrow('workspaces')
+  f.guardRows = [[], [{ id: 'sub' }]]
+  await expect(assertOrganizationCanBeDeleted('team')).rejects.toThrow('subscription')
+})
+it('preserves personal billing owner permission and removal guards', () => {
+  expect(() =>
+    assertWorkspaceBillingOwnerRetainsAdminAccess({
+      billingOwnerType: 'user',
+      billingOwnerUserId: 'A',
+      updates: [{ userId: 'A', permissions: 'read' }],
+    })
+  ).toThrow('retain admin')
+  expect(() =>
+    assertWorkspaceBillingOwnerCanBeRemoved({
+      billingOwnerType: 'user',
+      billingOwnerUserId: 'A',
+      userId: 'A',
+    })
+  ).toThrow('Cannot remove')
 })

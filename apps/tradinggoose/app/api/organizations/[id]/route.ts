@@ -1,7 +1,7 @@
 import { db, member, organization } from '@tradinggoose/db'
 import { and, eq, ne } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
+import { auth, getSession } from '@/lib/auth'
 import {
   getOrganizationSeatAnalytics,
   getOrganizationSeatInfo,
@@ -167,21 +167,19 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       }
 
       // Build update object with only provided fields
-      const updateData: any = { updatedAt: new Date() }
+      const updateData: { name?: string; slug?: string; logo?: string | null } = {}
       if (name !== undefined) updateData.name = name.trim()
       if (slug !== undefined) updateData.slug = slug.trim()
       if (logo !== undefined) updateData.logo = logo || null
 
-      // Update organization
-      const updatedOrg = await db
-        .update(organization)
-        .set(updateData)
-        .where(eq(organization.id, organizationId))
-        .returning()
+      // Native update also synchronizes the canonical Customer name.
+      const updatedOrg = await auth.api.updateOrganization({
+        headers: request.headers,
+        body: { organizationId, data: updateData },
+      })
 
-      if (updatedOrg.length === 0) {
+      if (!updatedOrg)
         return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
-      }
 
       logger.info('Organization settings updated', {
         organizationId,
@@ -193,11 +191,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         success: true,
         message: 'Organization updated successfully',
         data: {
-          id: updatedOrg[0].id,
-          name: updatedOrg[0].name,
-          slug: updatedOrg[0].slug,
-          logo: updatedOrg[0].logo,
-          updatedAt: updatedOrg[0].updatedAt,
+          id: updatedOrg.id,
+          name: updatedOrg.name,
+          slug: updatedOrg.slug,
+          logo: updatedOrg.logo,
         },
       })
     }

@@ -4,6 +4,7 @@ import { checkStorageQuota } from '@/lib/billing/storage'
 import { firefliesUploadAudioTool } from '@/tools/fireflies/upload_audio'
 import { formatRequestParams } from '@/tools/utils'
 import {
+  deleteWorkspaceFile,
   resolveAuthorizedWorkspaceFileReference,
   uploadWorkspaceFile,
 } from './workspace-file-manager'
@@ -14,6 +15,11 @@ const state = vi.hoisted(() => ({
   read: vi.fn(),
   upload: vi.fn(),
   sign: vi.fn(),
+  deleted: vi.fn(),
+  events: [] as string[],
+  locked: false,
+  rejectCommit: false,
+  bytes: 10,
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -23,6 +29,13 @@ vi.mock('@tradinggoose/db', () => ({
         from: () => ({ where: () => ({ limit: async () => (state.row ? [state.row] : []) }) }),
       }
     },
+    delete: () => ({
+      where: async () => {
+        expect(state.locked).toBe(true)
+        state.events.push('delete-row')
+        state.row = null
+      },
+    }),
     insert: () => ({
       values: async (row: unknown) => {
         state.row = row
@@ -33,18 +46,41 @@ vi.mock('@tradinggoose/db', () => ({
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: state.access }))
 vi.mock('@/lib/billing/storage', () => ({
   checkStorageQuota: vi.fn(),
-  decrementStorageUsage: vi.fn(),
-  incrementStorageUsage: vi.fn(),
+  withWorkspaceStorage: async (_ids: string[], mutate: (tx: unknown) => unknown) => {
+    const original = state.row
+    state.locked = true
+    try {
+      const result = await mutate((await import('@tradinggoose/db')).db)
+      if (state.rejectCommit) throw new Error('Transaction failed')
+      if (original && !state.row) state.bytes -= 10
+      state.events.push('commit')
+      return result
+    } catch (error) {
+      state.row = original
+      state.events.push('rollback')
+      throw error
+    } finally {
+      state.locked = false
+    }
+  },
 }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({
   uploadFile: state.upload,
   generatePresignedDownloadUrl: state.sign,
   downloadFile: vi.fn(),
-  deleteFile: vi.fn(),
+  deleteFile: state.deleted,
 }))
 vi.mock('@/lib/uploads', () => ({ getServePathPrefix: () => '/api/files/serve/s3/' }))
 beforeEach(() => {
   vi.clearAllMocks()
+  state.events = []
+  state.locked = false
+  state.rejectCommit = false
+  state.bytes = 10
+  state.deleted.mockImplementation(async () => {
+    expect(state.locked).toBe(false)
+    state.events.push('delete-object')
+  })
   state.row = {
     id: 'file',
     key: 'workspace/document.txt',
@@ -52,7 +88,7 @@ beforeEach(() => {
     name: 'document.txt',
     type: 'text/plain',
   }
-  state.access.mockResolvedValue({ hasAccess: true })
+  state.access.mockResolvedValue({ hasAccess: true, canWrite: true })
   state.sign.mockReset().mockResolvedValue('https://storage.example/audio.mp3?signed=now')
   state.upload.mockResolvedValue({ key: 'workspace/audio.mp3' })
   vi.mocked(checkStorageQuota).mockResolvedValue({ allowed: true } as any)
@@ -146,4 +182,31 @@ it('forwards ordinary HTTPS audio without accessing workspace storage', async ()
   )
   expect(state.read).not.toHaveBeenCalled()
   expect(state.sign).not.toHaveBeenCalled()
+})
+
+it.each(['access loss', 'transaction failure'])(
+  'L3 %s leaves the live file and billed bytes intact',
+  async (failure) => {
+    const original = state.row
+    if (failure === 'access loss')
+      state.access
+        .mockResolvedValueOnce({ canWrite: true })
+        .mockResolvedValueOnce({ canWrite: false })
+    else state.rejectCommit = true
+    await expect(deleteWorkspaceFile('workspace', 'file', 'actor')).rejects.toThrow()
+    expect(state.row).toBe(original)
+    expect(state.bytes).toBe(10)
+    expect(state.deleted).not.toHaveBeenCalled()
+    expect(state.events.at(-1)).toBe('rollback')
+  }
+)
+it('L3 authorized deletion commits its record and bytes before physical cleanup outside locks', async () => {
+  await deleteWorkspaceFile('workspace', 'file', 'actor')
+  expect(state.row).toBeNull()
+  expect(state.bytes).toBe(0)
+  expect(state.events).toEqual(['delete-row', 'commit', 'delete-object'])
+  expect(state.deleted).toHaveBeenCalledExactlyOnceWith({
+    key: 'workspace/document.txt',
+    context: 'workspace',
+  })
 })

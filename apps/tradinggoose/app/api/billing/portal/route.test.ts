@@ -5,6 +5,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockGetSession = vi.fn()
+const authorize = vi.fn()
+const team = vi.fn()
+vi.mock('@/lib/billing/authorization', () => ({ authorizeSubscriptionReference: authorize }))
+vi.mock('@tradinggoose/db', async () => ({
+  organization: (await import('@tradinggoose/db/schema')).organization,
+  db: { select: () => ({ from: () => ({ where: () => ({ limit: team }) }) }) },
+}))
 const mockGetBillingGateState = vi.fn()
 const mockRequireStripeClient = vi.fn()
 const mockEnsureStripeUserCustomer = vi.fn()
@@ -36,9 +43,14 @@ vi.mock('@/lib/urls/utils', () => ({
   getBaseUrl: () => 'https://example.com',
 }))
 
-async function postPortal() {
+async function postPortal(body = {}) {
   const { POST } = await import('./route')
-  return POST()
+  return POST(
+    new Request('https://example.com/api/billing/portal', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  )
 }
 
 function expectPortalSession(customer: string) {
@@ -119,6 +131,36 @@ describe('/api/billing/portal route', () => {
     expectPortalSession('cus_user_123')
   })
 
+  it('A2 another current owner opens the canonical team Customer portal with plan updates disabled', async () => {
+    mockGetSession.mockResolvedValue({ user: { id: 'owner-B' } })
+    authorize.mockResolvedValueOnce(true)
+    team.mockResolvedValueOnce([{ stripeCustomerId: 'cus_team' }])
+    expect((await postPortal({ organizationId: 'team' })).status).toBe(200)
+    expect(authorize).toHaveBeenCalledWith('owner-B', {
+      referenceType: 'organization',
+      referenceId: 'team',
+    })
+    expectPortalSession('cus_team')
+    expect(mockEnsureStripeUserCustomer).not.toHaveBeenCalled()
+    expect(mockStripeBillingPortalConfigurationsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        features: expect.objectContaining({ subscription_update: { enabled: false } }),
+      }),
+      expect.objectContaining({ idempotencyKey: 'billing-portal:management-configuration' })
+    )
+  })
+
+  it.each(['admin', 'member', 'departed-owner'])(
+    'A2 refuses the team portal for %s',
+    async (role) => {
+      mockGetSession.mockResolvedValue({ user: { id: role } })
+      authorize.mockResolvedValueOnce(false)
+      expect((await postPortal({ organizationId: 'team' })).status).toBe(403)
+      expect(team).not.toHaveBeenCalled()
+      expect(mockStripeBillingPortalSessionsCreate).not.toHaveBeenCalled()
+    }
+  )
+
   it('returns 404 when no personal user record can be resolved', async () => {
     mockEnsureStripeUserCustomer.mockResolvedValueOnce(null)
 
@@ -126,7 +168,7 @@ describe('/api/billing/portal route', () => {
     const payload = await response.json()
 
     expect(response.status).toBe(404)
-    expect(payload.error).toBe('User not found')
+    expect(payload.error).toBe('Billing customer not found')
     expect(mockStripeBillingPortalSessionsCreate).not.toHaveBeenCalled()
   })
 

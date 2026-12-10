@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
-import { organization, subscription, user } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { member, organization, subscription, user } from '@tradinggoose/db/schema'
+import { and, eq, isNull } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   getEmailSubject,
@@ -159,6 +159,11 @@ export async function handleManualEnterpriseSubscription(event: Stripe.Event) {
     .returning({ id: subscription.id })
   const subscriptionId = persistedSubscription?.id || subscriptionRow.id
 
+  await db
+    .update(organization)
+    .set({ stripeCustomerId, updatedAt: new Date() })
+    .where(and(eq(organization.id, referenceId), isNull(organization.stripeCustomerId)))
+
   if (billingTierRecord.usageScope === 'pooled') {
     const organizationUsageLimit = getTierIncludedUsageLimit(billingTierRecord) || monthlyPrice
 
@@ -206,8 +211,8 @@ export async function handleManualEnterpriseSubscription(event: Stripe.Event) {
         email: user.email,
       })
       .from(user)
-      .where(eq(user.stripeCustomerId, stripeCustomerId))
-      .limit(1)
+      .innerJoin(member, eq(member.userId, user.id))
+      .where(and(eq(member.organizationId, referenceId), eq(member.role, 'owner')))
 
     const orgDetails = await db
       .select({
@@ -219,36 +224,37 @@ export async function handleManualEnterpriseSubscription(event: Stripe.Event) {
       .limit(1)
 
     if (userDetails.length > 0 && orgDetails.length > 0) {
-      const user = userDetails[0]
-      const org = orgDetails[0]
-      const locale = await resolveEmailLocale({ userId: user.id, email: user.email })
+      for (const user of userDetails) {
+        const org = orgDetails[0]
+        const locale = await resolveEmailLocale({ userId: user.id, email: user.email })
 
-      const html = await renderEnterpriseSubscriptionEmail(
-        user.name || user.email,
-        user.email,
-        locale
-      )
+        const html = await renderEnterpriseSubscriptionEmail(
+          user.name || user.email,
+          user.email,
+          locale
+        )
 
-      const emailResult = await sendEmail({
-        to: user.email,
-        subject: getEmailSubject('enterprise-subscription', locale),
-        html,
-        emailType: 'transactional',
-      })
-
-      if (emailResult.success) {
-        logger.info('[subscription.created] Enterprise subscription email sent successfully', {
-          userId: user.id,
-          email: user.email,
-          organizationId: org.id,
-          subscriptionId: subscriptionRow.id,
+        const emailResult = await sendEmail({
+          to: user.email,
+          subject: getEmailSubject('enterprise-subscription', locale),
+          html,
+          emailType: 'transactional',
         })
-      } else {
-        logger.warn('[subscription.created] Failed to send enterprise subscription email', {
-          userId: user.id,
-          email: user.email,
-          error: emailResult.message,
-        })
+
+        if (emailResult.success) {
+          logger.info('[subscription.created] Enterprise subscription email sent successfully', {
+            userId: user.id,
+            email: user.email,
+            organizationId: org.id,
+            subscriptionId: subscriptionRow.id,
+          })
+        } else {
+          logger.warn('[subscription.created] Failed to send enterprise subscription email', {
+            userId: user.id,
+            email: user.email,
+            error: emailResult.message,
+          })
+        }
       }
     } else {
       logger.warn(

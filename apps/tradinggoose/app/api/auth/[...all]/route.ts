@@ -16,6 +16,7 @@ import {
   loadSystemOAuthClientCredentials,
   runWithSystemOAuthClientCredentials,
 } from '@/lib/oauth/system-managed-config'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 
 export const dynamic = 'force-dynamic'
 
@@ -54,7 +55,6 @@ async function prepareSubscriptionUpgrade(request: Request): Promise<Request | R
   const body: Record<string, unknown> =
     parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody) ? parsedBody : {}
   let preparedBody = { ...body }
-  preparedBody.customerType = undefined
   const billingTierId = typeof body.plan === 'string' ? body.plan.trim() : ''
   const referenceId = typeof body.referenceId === 'string' ? body.referenceId.trim() : ''
   const requestedSubscriptionId =
@@ -74,6 +74,8 @@ async function prepareSubscriptionUpgrade(request: Request): Promise<Request | R
   if (!tier || tier.status !== 'active') {
     return Response.json({ error: 'Billing tier is unavailable' }, { status: 403 })
   }
+
+  preparedBody.customerType = tier.ownerType === 'organization' ? 'organization' : 'user'
 
   if (!referenceId) {
     return Response.json({ error: 'Billing subject does not match the tier' }, { status: 403 })
@@ -119,8 +121,9 @@ async function prepareSubscriptionUpgrade(request: Request): Promise<Request | R
   }
   if (activeStripeSubscriptionId) {
     if (
+      tier.ownerType === 'user' &&
       existingSubscription?.stripeCustomerId !==
-      (await getStoredStripeUserCustomerId(session.user.id))
+        (await getStoredStripeUserCustomerId(session.user.id))
     ) {
       return Response.json(
         { error: 'Subscription billing customer does not match user' },
@@ -178,7 +181,7 @@ async function prepareSubscriptionUpgrade(request: Request): Promise<Request | R
 
 export const handleAuthRequest = async (request: Request) => {
   const pathname = new URL(request.url).pathname
-  let requestToHandle = request
+  const requestToHandle = request
 
   if (request.method === 'POST' && APP_OWNED_AUTH_POST_PATHS.has(pathname)) {
     return Response.json({ error: 'Not found' }, { status: 404 })
@@ -189,11 +192,20 @@ export const handleAuthRequest = async (request: Request) => {
   }
 
   if (request.method === 'POST' && pathname === SUBSCRIPTION_UPGRADE_PATH) {
-    const preparedRequest = await prepareSubscriptionUpgrade(request)
-    if (preparedRequest instanceof Response) {
-      return preparedRequest
+    const body = await request
+      .clone()
+      .json()
+      .catch(() => null)
+    const tier = typeof body?.plan === 'string' ? await getBillingTierById(body.plan.trim()) : null
+    const dispatch = async () => {
+      const prepared = await prepareSubscriptionUpgrade(request)
+      return prepared instanceof Response ? prepared : auth.handler(prepared)
     }
-    requestToHandle = preparedRequest
+    return tier?.ownerType === 'organization' &&
+      typeof body?.referenceId === 'string' &&
+      body.referenceId.trim()
+      ? withOrganizationAdmission({ organizationId: body.referenceId.trim() }, dispatch)
+      : dispatch()
   }
 
   const isCallback = pathname.startsWith('/api/auth/callback/')

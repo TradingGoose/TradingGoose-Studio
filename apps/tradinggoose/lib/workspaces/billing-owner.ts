@@ -1,9 +1,18 @@
-import { db, member, subscription, workspace } from '@tradinggoose/db'
+import { db, member, permissions, subscription, workspace } from '@tradinggoose/db'
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import {
+  changeStorageUsage,
+  getAccountStorageBytes,
+  getStorageLimit,
+  getStorageUsage,
+  lockStorageAccounts,
+} from '@/lib/billing/storage/tracking'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
-import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { getWorkspaceById } from '@/lib/permissions/utils'
 
 type WorkspaceBillingOwnerColumns = Pick<
   typeof workspace.$inferInsert,
@@ -105,25 +114,6 @@ async function hasOrganizationBilledWorkspaces(organizationId: string): Promise<
   return rows.length > 0
 }
 
-async function hasWorkspaceOwnedByBillingOrganization(args: {
-  organizationId: string
-  workspaceOwnerId: string
-}): Promise<boolean> {
-  const rows = await db
-    .select({ id: workspace.id })
-    .from(workspace)
-    .where(
-      and(
-        eq(workspace.ownerId, args.workspaceOwnerId),
-        eq(workspace.billingOwnerType, 'organization'),
-        eq(workspace.billingOwnerOrganizationId, args.organizationId)
-      )
-    )
-    .limit(1)
-
-  return rows.length > 0
-}
-
 async function hasBlockingOrganizationSubscription(organizationId: string): Promise<boolean> {
   const rows = await db
     .select({ id: subscription.id })
@@ -142,15 +132,6 @@ async function hasBlockingOrganizationSubscription(organizationId: string): Prom
     .limit(1)
 
   return rows.length > 0
-}
-
-export async function assertWorkspaceOwnerCanLeaveBillingOrganization(args: {
-  organizationId: string
-  workspaceOwnerId: string
-}): Promise<void> {
-  if (await hasWorkspaceOwnedByBillingOrganization(args)) {
-    throw new Error('Workspace owner must reassign billing before leaving the organization')
-  }
 }
 
 export async function assertOrganizationCanBeDeleted(organizationId: string): Promise<void> {
@@ -203,93 +184,136 @@ export function assertWorkspaceBillingOwnerCanBeRemoved(args: {
   }
 }
 
-async function hasOrganizationBillingAdminAccess(
-  userId: string,
-  organizationId: string
-): Promise<boolean> {
-  const rows = await db
-    .select({ id: member.id })
-    .from(member)
-    .where(
-      and(
-        eq(member.userId, userId),
-        eq(member.organizationId, organizationId),
-        or(eq(member.role, 'owner'), eq(member.role, 'admin'))
-      )
-    )
-    .limit(1)
-
-  return rows.length > 0
-}
-
-async function isWorkspaceOwnerInOrganization(
-  workspaceOwnerId: string,
-  organizationId: string
-): Promise<boolean> {
-  const rows = await db
-    .select({ id: member.id })
-    .from(member)
-    .where(and(eq(member.userId, workspaceOwnerId), eq(member.organizationId, organizationId)))
-    .limit(1)
-
-  return rows.length > 0
-}
-
-export async function resolveWorkspaceBillingOwnerUpdate(args: {
+export async function updateWorkspaceBillingOwner(args: {
   actingUserId: string
   workspaceId: string
-  workspaceOwnerId: string
   billingOwner: WorkspaceBillingOwnerInput
-}): Promise<WorkspaceBillingOwnerColumns> {
-  const { actingUserId, workspaceId, workspaceOwnerId, billingOwner } = args
-
-  if (billingOwner.type === 'user') {
-    const hasAdminAccess = await hasWorkspaceAdminAccess(billingOwner.userId, workspaceId)
-    if (!hasAdminAccess) {
-      throw new WorkspaceBillingOwnerUpdateError(
-        'Workspace billing owner user must have admin access'
+  sourceOrganizationId?: string
+  updates?: { name?: string; allowPersonalApiKeys?: boolean }
+}) {
+  const { drainRevokedExecutions, revokeWorkspaceExecutions } = await import(
+    '@/lib/workspaces/access-revocation'
+  )
+  const { runYjsDrainFencedTransaction } = await import('@/lib/yjs/server/snapshot-bridge')
+  const initial = await getWorkspaceById(args.workspaceId)
+  if (!initial) throw new WorkspaceBillingOwnerUpdateError('Workspace not found')
+  const organizationId =
+    args.billingOwner.type === 'organization'
+      ? args.billingOwner.organizationId
+      : (args.sourceOrganizationId ?? initial.billingOwnerOrganizationId)
+  const result = await withOrganizationAdmission(
+    { organizationId: organizationId ?? undefined },
+    async (tx) =>
+      runYjsDrainFencedTransaction(
+        { workspaceIds: [args.workspaceId] },
+        async () => {
+          const [row] = await tx
+            .select()
+            .from(workspace)
+            .where(eq(workspace.id, args.workspaceId))
+            .for('update')
+          if (!row) throw new WorkspaceBillingOwnerUpdateError('Workspace not found')
+          if (
+            row.billingOwnerType !== initial.billingOwnerType ||
+            row.billingOwnerOrganizationId !== initial.billingOwnerOrganizationId ||
+            row.billingOwnerUserId !== initial.billingOwnerUserId
+          )
+            throw new WorkspaceBillingOwnerUpdateError(
+              'Workspace ownership changed; retry the operation'
+            )
+          const source = serializeWorkspaceBillingOwner(row)
+          const destination = args.billingOwner
+          if (organizationId) {
+            const [membership] = await tx
+              .select({ role: member.role })
+              .from(member)
+              .where(
+                and(eq(member.organizationId, organizationId), eq(member.userId, args.actingUserId))
+              )
+              .limit(1)
+            if (!membership || !['owner', 'admin'].includes(membership.role))
+              throw new WorkspaceBillingOwnerUpdateError('Team owner or admin access required')
+          }
+          const sameOwner =
+            source.type === destination.type &&
+            (source.type === 'organization'
+              ? source.organizationId === (destination as { organizationId: string }).organizationId
+              : source.userId === (destination as { userId: string }).userId)
+          if (destination.type === 'organization') {
+            if (!sameOwner && (source.type !== 'user' || row.ownerId !== args.actingUserId))
+              throw new WorkspaceBillingOwnerUpdateError(
+                'Only your own personal workspace can be moved into a team'
+              )
+            if (
+              !sameOwner &&
+              (await isBillingEnabledForRuntime()) &&
+              !isOrganizationSubscription(
+                await getOrganizationSubscription(destination.organizationId, tx)
+              )
+            )
+              throw new WorkspaceBillingOwnerUpdateError('Team must have an active subscription')
+          } else {
+            if (destination.userId !== row.ownerId)
+              throw new WorkspaceBillingOwnerUpdateError(
+                'Workspace can only return to its retained owner'
+              )
+            if (source.type === 'user' && args.actingUserId !== row.ownerId)
+              throw new WorkspaceBillingOwnerUpdateError('Workspace owner access required')
+            if (
+              source.type === 'organization' &&
+              args.sourceOrganizationId &&
+              source.organizationId !== args.sourceOrganizationId
+            )
+              throw new WorkspaceBillingOwnerUpdateError('Workspace does not belong to this team')
+          }
+          const accountForStorage = !sameOwner && (await isBillingEnabledForRuntime())
+          let sourceBytes = 0
+          let destinationBytes = 0
+          if (accountForStorage) {
+            await lockStorageAccounts(tx, [source, destination])
+            sourceBytes = await getAccountStorageBytes(tx, source)
+            destinationBytes = await getAccountStorageBytes(tx, destination)
+          }
+          const columns: WorkspaceBillingOwnerColumns =
+            destination.type === 'organization'
+              ? {
+                  billingOwnerType: 'organization',
+                  billingOwnerOrganizationId: destination.organizationId,
+                  billingOwnerUserId: null,
+                }
+              : {
+                  billingOwnerType: 'user',
+                  billingOwnerOrganizationId: null,
+                  billingOwnerUserId: destination.userId,
+                }
+          const [updated] = await tx
+            .update(workspace)
+            .set({ ...args.updates, ...columns, updatedAt: new Date() })
+            .where(eq(workspace.id, row.id))
+            .returning()
+          if (accountForStorage) {
+            const sourceDelta = (await getAccountStorageBytes(tx, source)) - sourceBytes
+            const destinationDelta =
+              (await getAccountStorageBytes(tx, destination)) - destinationBytes
+            if (
+              destination.type === 'organization' &&
+              (await getStorageUsage(destination, tx)) + destinationDelta >
+                (await getStorageLimit(destination, tx))
+            )
+              throw new WorkspaceBillingOwnerUpdateError('Team storage limit exceeded')
+            await changeStorageUsage(tx, source, sourceDelta)
+            await changeStorageUsage(tx, destination, destinationDelta)
+          }
+          if (!sameOwner && destination.type === 'user')
+            await tx
+              .delete(permissions)
+              .where(and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, row.id)))
+          const revoked = sameOwner ? [] : await revokeWorkspaceExecutions(tx, [row.id])
+          return { workspace: updated, revoked }
+        },
+        tx
       )
-    }
-
-    return {
-      billingOwnerType: 'user',
-      billingOwnerUserId: billingOwner.userId,
-      billingOwnerOrganizationId: null,
-    }
-  }
-
-  const canManageOrganizationBilling = await hasOrganizationBillingAdminAccess(
-    actingUserId,
-    billingOwner.organizationId
   )
-
-  if (!canManageOrganizationBilling) {
-    throw new WorkspaceBillingOwnerUpdateError(
-      'Only organization owners or admins can assign organization billing'
-    )
-  }
-
-  const ownerBelongsToOrganization = await isWorkspaceOwnerInOrganization(
-    workspaceOwnerId,
-    billingOwner.organizationId
-  )
-
-  if (!ownerBelongsToOrganization) {
-    throw new WorkspaceBillingOwnerUpdateError(
-      'Workspace owner must belong to the billing organization'
-    )
-  }
-
-  const organizationSubscription = await getOrganizationSubscription(billingOwner.organizationId)
-  if (!isOrganizationSubscription(organizationSubscription)) {
-    throw new WorkspaceBillingOwnerUpdateError(
-      'Organization must have an active organization billing tier before workspaces can bill to it'
-    )
-  }
-
-  return {
-    billingOwnerType: 'organization',
-    billingOwnerUserId: null,
-    billingOwnerOrganizationId: billingOwner.organizationId,
-  }
+  await drainRevokedExecutions(result.revoked)
+  return result.workspace
 }

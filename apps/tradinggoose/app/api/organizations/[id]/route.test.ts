@@ -4,10 +4,11 @@
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-describe('Organization DELETE route', () => {
+describe('Organization profile and DELETE routes', () => {
   const mockGetBillingGateState = vi.fn()
   const selectResults: any[][] = []
   const deleteMock = vi.fn()
+  const updateProfile = vi.fn()
   const selectMock = vi.fn(() => ({
     from: vi.fn(() => ({
       where: vi.fn(() => ({
@@ -44,6 +45,7 @@ describe('Organization DELETE route', () => {
     }))
 
     vi.doMock('@/lib/auth', () => ({
+      auth: { api: { updateOrganization: updateProfile } },
       getSession: vi.fn().mockResolvedValue({
         user: {
           id: 'user-1',
@@ -85,6 +87,53 @@ describe('Organization DELETE route', () => {
   afterEach(() => {
     vi.clearAllMocks()
   })
+
+  it.each(['owner', 'admin'])(
+    'A10 %s updates the explicit team through native profile sync without changing its slug',
+    async (role) => {
+      selectResults.push([{ role }])
+      updateProfile.mockResolvedValueOnce({
+        id: 'org-B',
+        name: 'New name',
+        logo: '/team.png',
+        slug: 'unchanged-slug',
+      })
+      const { PUT } = await import('./route')
+      const response = await PUT(
+        new NextRequest('http://localhost/api/organizations/org-B', {
+          method: 'PUT',
+          body: JSON.stringify({ name: ' New name ', logo: '/team.png' }),
+        }),
+        { params: Promise.resolve({ id: 'org-B' }) }
+      )
+      expect(response.status).toBe(200)
+      expect(updateProfile).toHaveBeenCalledExactlyOnceWith({
+        headers: expect.any(Headers),
+        body: { organizationId: 'org-B', data: { name: 'New name', logo: '/team.png' } },
+      })
+      expect((await response.json()).data.slug).toBe('unchanged-slug')
+    }
+  )
+
+  it.each(['absent', 'member'])(
+    'A10 rejects team profile edits without current owner/admin membership: %j',
+    async (role) => {
+      selectResults.push(role === 'absent' ? [] : [{ role }])
+      const { PUT } = await import('./route')
+      expect(
+        (
+          await PUT(
+            new NextRequest('http://localhost/api/organizations/org-B', {
+              method: 'PUT',
+              body: JSON.stringify({ name: 'New name' }),
+            }),
+            { params: Promise.resolve({ id: 'org-B' }) }
+          )
+        ).status
+      ).toBe(403)
+      expect(updateProfile).not.toHaveBeenCalled()
+    }
+  )
 
   it('blocks deleting an organization while workspaces are still billed to it', async () => {
     mockAssertOrganizationCanBeDeleted.mockRejectedValue(
