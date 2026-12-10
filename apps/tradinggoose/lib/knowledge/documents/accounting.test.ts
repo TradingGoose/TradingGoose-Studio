@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
   bases: [] as any[],
   events: [] as string[],
   locked: false,
+  beforeStorage: async () => {},
   canWrite: true,
   scope: 'team',
   charges: [] as string[],
@@ -22,7 +23,8 @@ vi.mock('@/lib/knowledge/documents/document-processor', () => ({ processDocument
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({ refreshEntityListSession: state.refresh }))
 vi.mock('@/lib/permissions/utils', () => ({
   getUserEntityPermissions: async () => 'admin',
-  checkWorkspaceAccess: async (_id: string, _userId: string, tx: unknown) => {
+  checkWorkspaceAccess: async (_id: string, userId: string, tx: unknown) => {
+    expect(userId).toBe('actor')
     expect(state.locked).toBe(true)
     expect(tx).toBe((await import('@tradinggoose/db')).db)
     return { canWrite: state.canWrite }
@@ -35,6 +37,7 @@ vi.mock('@/lib/knowledge/documents/storage', () => ({
 vi.mock('@/lib/billing/storage', () => ({
   withWorkspaceStorage: async (ids: string[], write: (tx: any) => unknown) => {
     expect(ids).toEqual(['ws'])
+    await state.beforeStorage()
     const snapshot = structuredClone({ docs: state.docs, bases: state.bases })
     state.events.push('workspace-account-lock')
     state.locked = true
@@ -129,6 +132,7 @@ beforeEach(() => {
   state.bases = [{ id: 'kb', workspaceId: 'ws', name: 'Source' }]
   state.events = []
   state.locked = false
+  state.beforeStorage = async () => {}
   state.canWrite = true
   state.scope = 'team'
   state.charges = []
@@ -149,6 +153,45 @@ const input = {
   fileSize: 40,
   mimeType: 'application/pdf',
 }
+it.each(['transfer', 'release', 'revocation'])(
+  'B1 rejects document and tag creation when %s removes actor access while waiting for storage locks',
+  async (change) => {
+    let reached!: () => void
+    let unlock!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      reached = resolve
+    })
+    const acquired = new Promise<void>((resolve) => {
+      unlock = resolve
+    })
+    state.beforeStorage = async () => {
+      reached()
+      await acquired
+    }
+    const creating = createDocumentRecords(
+      [
+        {
+          ...input,
+          documentTagsData: JSON.stringify([
+            { tagName: 'Department', value: 'Research', fieldType: 'text' },
+          ]),
+        },
+      ],
+      'kb',
+      'request',
+      'actor'
+    )
+    await waiting
+    state.canWrite = false
+    state.scope = change === 'release' ? 'user' : 'new-team'
+    const rejected = expect(creating).rejects.toThrow('Write access to workspace required')
+    unlock()
+    await rejected
+    expect(state.docs).toEqual([])
+    expect(state.charges).toEqual([])
+    expect(state.events).toEqual(['workspace-account-lock', 'rollback'])
+  }
+)
 it('A15 creates knowledge records only inside the current storage transaction and rolls back a quota failure', async () => {
   const created = await createDocumentRecords([input], 'kb', 'request', 'actor')
   expect(state.docs[0].id).toBe(created[0].documentId)

@@ -13,6 +13,7 @@ import type { EmbeddingScope } from '@/lib/embeddings/utils'
 import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
 import { createLogger } from '@/lib/logs/console/logger'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
 import {
   checkDocumentAttempt,
@@ -483,7 +484,7 @@ export async function createDocumentRecords(
   }>,
   knowledgeBaseId: string,
   requestId: string,
-  userId?: string
+  userId: string
 ): Promise<DocumentData[]> {
   const [kb] = await db
     .select({ workspaceId: knowledgeBase.workspaceId })
@@ -492,6 +493,9 @@ export async function createDocumentRecords(
     .limit(1)
   if (!kb) throw new Error('Knowledge base not found')
   return await withWorkspaceStorage([kb.workspaceId], async (tx) => {
+    if (!(await checkWorkspaceAccess(kb.workspaceId, userId, tx)).canWrite) {
+      throw new Error('Write access to workspace required')
+    }
     const now = new Date()
     const documentRecords = []
     const returnData: DocumentData[] = []

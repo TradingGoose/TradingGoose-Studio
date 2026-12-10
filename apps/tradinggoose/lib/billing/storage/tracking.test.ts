@@ -57,6 +57,11 @@ vi.mock('@/lib/knowledge/documents/storage', () => ({
 }))
 vi.mock('@/lib/permissions/utils', () => ({
   getWorkspaceById: async (id: string) => ({ ...f.rows.find((row) => row.id === id) }),
+  checkWorkspaceAccess: async (_id: string, userId: string, tx: unknown) => {
+    expect(userId).toBe('A')
+    expect(tx).toBe(f.store)
+    return { canWrite: true }
+  },
 }))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => f.enabled }))
 vi.mock('@/lib/billing/core/subscription', () => ({
