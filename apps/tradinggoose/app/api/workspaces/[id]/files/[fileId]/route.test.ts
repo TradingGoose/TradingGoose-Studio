@@ -102,6 +102,7 @@ vi.mock('@/lib/billing/core/subscription', () => ({
   getPersonalBillingSnapshot: vi.fn(),
 }))
 vi.mock('@/lib/auth/hybrid', () => ({
+  AuthType: { SESSION: 'session', API_KEY: 'api_key', INTERNAL_JWT: 'internal_jwt' },
   checkHybridAuth: async () => ({ success: true, userId: 'current-writer' }),
 }))
 vi.mock('@/services/queue', () => ({ ExecutionLimiter: vi.fn() }))

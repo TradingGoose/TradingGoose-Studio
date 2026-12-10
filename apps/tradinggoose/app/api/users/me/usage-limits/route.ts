@@ -1,5 +1,5 @@
 import { type NextRequest, NextResponse } from 'next/server'
-import { checkHybridAuth } from '@/lib/auth/hybrid'
+import { AuthType, checkHybridAuth } from '@/lib/auth/hybrid'
 import {
   getActiveSubscriptionForReference,
   getPersonalBillingSnapshot,
@@ -25,6 +25,13 @@ export async function GET(request: NextRequest) {
     const authenticatedUserId = auth.userId
     const workspaceId = request.nextUrl.searchParams.get('workspaceId')
     if (workspaceId !== null) {
+      if (
+        auth.authType === AuthType.API_KEY &&
+        auth.apiKeyType === 'workspace' &&
+        (!auth.workspaceId || auth.workspaceId !== workspaceId)
+      ) {
+        return createErrorResponse('Workspace API key cannot access the requested workspace', 403)
+      }
       const access = await checkWorkspaceAccess(workspaceId, authenticatedUserId)
       if (!access.hasAccess || !access.workspace) return createErrorResponse('Access denied', 403)
       const owner = serializeWorkspaceBillingOwner(access.workspace)
