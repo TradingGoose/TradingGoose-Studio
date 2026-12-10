@@ -8,9 +8,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({
   session: vi.fn(),
   providerDelete: vi.fn(),
-  decrement: vi.fn(),
+  storageMutation: vi.fn(),
   workspaceReads: 0,
-  revokeBetweenChecks: false,
+  revokeAtRead: 0,
   rows: [] as Record<string, unknown>[],
   permissions: [] as Record<string, unknown>[],
   workspaces: [] as Record<string, unknown>[],
@@ -31,7 +31,7 @@ function predicate(table: string, condition: SQL, operation: string) {
     expect(query.sql).toContain('"permissions"."user_id" = $1')
     expect(query.sql).toContain('"permissions"."entity_type" = $2')
     expect(query.sql).toContain('"permissions"."entity_id" = $3')
-    if (state.revokeBetweenChecks && state.workspaceReads >= 2) return []
+    if (state.revokeAtRead && state.workspaceReads >= state.revokeAtRead) return []
     return state.permissions.filter(
       (row) =>
         row.userId === query.params[0] &&
@@ -77,8 +77,10 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 vi.mock('@/lib/auth', () => ({ getSession: state.session }))
 vi.mock('@/lib/billing/storage', () => ({
-  decrementStorageUsage: state.decrement,
-  incrementStorageUsage: vi.fn(),
+  withWorkspaceStorage: async (ids: string[], mutate: (tx: unknown) => unknown) => {
+    state.storageMutation(ids)
+    return mutate((await import('@tradinggoose/db')).db)
+  },
   checkStorageQuota: vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
@@ -122,34 +124,41 @@ const call = (id = workspaceId, file = fileId) =>
 const noMutation = () => {
   expect(state.providerDelete).not.toHaveBeenCalled()
   expect(state.deletes).toBe(0)
-  expect(state.decrement).not.toHaveBeenCalled()
+  expect(state.storageMutation).not.toHaveBeenCalled()
   expect(state.rows).toHaveLength(1)
 }
 beforeEach(() => {
   vi.resetAllMocks()
   state.workspaceReads = 0
-  state.revokeBetweenChecks = false
+  state.revokeAtRead = 0
   state.injectedFile = null
   state.queryError = false
   state.sql = []
   state.deletes = 0
   state.session.mockResolvedValue({ user: { id: actor } })
   state.providerDelete.mockResolvedValue(undefined)
-  state.decrement.mockResolvedValue(undefined)
-  state.workspaces = [{ id: workspaceId, ownerId: 'different-owner', name: 'Synthetic workspace' }]
+  state.storageMutation.mockResolvedValue(undefined)
+  state.workspaces = [
+    {
+      id: workspaceId,
+      ownerId: 'different-owner',
+      billingOwnerType: 'user',
+      name: 'Synthetic workspace',
+    },
+  ]
   state.permissions = [permission()]
   state.rows = [original()]
 })
 
 describe('canonical workspace-file deletion actual route/helper/guard', () => {
   it.each(['write', 'admin'])(
-    'allows the current %s writer only through the exact row, DELETE purpose and actual provider before scoped row/counter deletion',
+    'allows the current %s writer only through the exact row, DELETE purpose and scoped row/counter commit before the actual provider',
     async (level) => {
       state.permissions = [permission(level)]
       const response = await call()
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual({ success: true })
-      expect(state.workspaceReads).toBe(2)
+      expect(state.workspaceReads).toBe(3)
       expect(state.providerDelete).toHaveBeenCalledExactlyOnceWith(original().key, {
         token: 'synthetic-token',
       })
@@ -158,14 +167,14 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
         expect.objectContaining({ operation: 'delete', params: [fileId, workspaceId] }),
       ])
       expect(state.rows).toEqual([])
-      expect(state.decrement).toHaveBeenCalledExactlyOnceWith('original-uploader', 70, workspaceId)
+      expect(state.storageMutation).toHaveBeenCalledExactlyOnceWith([workspaceId])
     }
   )
   it('allows a current workspace owner without manufacturing a permission row', async () => {
     state.workspaces[0].ownerId = actor
     state.permissions = []
     expect((await call()).status).toBe(200)
-    expect(state.workspaceReads).toBe(2)
+    expect(state.workspaceReads).toBe(3)
     expect(state.providerDelete).toHaveBeenCalledOnce()
   })
   it('refuses an unauthenticated caller before DB/provider/counter mutation', async () => {
@@ -186,7 +195,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     }
   )
   it('rechecks fresh authorization between the route and helper and preserves the object on revocation', async () => {
-    state.revokeBetweenChecks = true
+    state.revokeAtRead = 2
     expect((await call()).status).toBe(403)
     expect(state.workspaceReads).toBe(2)
     expect(state.sql.some((query) => query.table === 'workspace_file')).toBe(false)
@@ -196,7 +205,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     'refuses %s through actual scoped SQL with zero physical or row deletion',
     async (mode) => {
       if (mode === 'wrong-workspace') {
-        state.workspaces.push({ id: 'other-workspace', ownerId: actor })
+        state.workspaces.push({ id: 'other-workspace', ownerId: actor, billingOwnerType: 'user' })
         expect((await call('other-workspace')).status).toBe(403)
       } else if (mode === 'wrong-file')
         expect((await call(workspaceId, 'other-file')).status).toBe(403)
@@ -206,7 +215,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
       }
       expect(state.providerDelete).not.toHaveBeenCalled()
       expect(state.deletes).toBe(0)
-      expect(state.decrement).not.toHaveBeenCalled()
+      expect(state.storageMutation).not.toHaveBeenCalled()
       expect(state.sql.find((query) => query.table === 'workspace_file')).toMatchObject({
         operation: 'select',
         params: [
@@ -224,7 +233,16 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
       noMutation()
     }
   )
-  it('preserves the canonical row/counter when the actual provider refuses deletion', async () => {
+  it('L3 transaction authorization denies a departed writer before physical deletion at the actual API boundary', async () => {
+    state.revokeAtRead = 3
+    expect((await call()).status).toBe(403)
+    expect(state.workspaceReads).toBe(3)
+    expect(state.storageMutation).toHaveBeenCalledExactlyOnceWith([workspaceId])
+    expect(state.providerDelete).not.toHaveBeenCalled()
+    expect(state.deletes).toBe(0)
+    expect(state.rows).toHaveLength(1)
+  })
+  it('L3 reports cleanup failure after authorized row/counter removal has committed', async () => {
     state.providerDelete.mockRejectedValueOnce(new Error('Provider refused deletion'))
     const response = await call()
     expect(response.status).toBe(500)
@@ -232,9 +250,12 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
       error: expect.stringContaining('Provider refused deletion'),
     })
     expect(state.providerDelete).toHaveBeenCalledOnce()
-    expect(state.deletes).toBe(0)
-    expect(state.decrement).not.toHaveBeenCalled()
-    expect(state.rows).toHaveLength(1)
+    expect(state.deletes).toBe(1)
+    expect(state.storageMutation).toHaveBeenCalledExactlyOnceWith([workspaceId])
+    expect(state.rows).toEqual([])
+    expect(state.storageMutation.mock.invocationCallOrder[0]).toBeLessThan(
+      state.providerDelete.mock.invocationCallOrder[0]
+    )
   })
   it('refuses a failed real row lookup instead of promoting a caller key or proof', async () => {
     state.queryError = true

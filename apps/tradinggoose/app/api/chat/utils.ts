@@ -41,8 +41,7 @@ export async function checkWorkflowAccessForChatCreation(
 }
 
 /**
- * Check if user has access to view/edit/delete a specific chat
- * Either the user owns the chat directly OR has admin permission for the workflow's workspace
+ * Check current workspace administration access to a chat deployment.
  */
 export async function checkChatAccess(
   chatId: string,
@@ -63,10 +62,6 @@ export async function checkChatAccess(
   }
 
   const { chat: chatRecord, workflowWorkspaceId } = chatData[0]
-
-  if (chatRecord.userId === userId) {
-    return { hasAccess: true, chat: chatRecord, workspaceId: workflowWorkspaceId }
-  }
 
   if (workflowWorkspaceId) {
     const hasAdmin = await hasWorkspaceAdminAccess(userId, workflowWorkspaceId)

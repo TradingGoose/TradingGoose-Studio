@@ -94,7 +94,9 @@ describe('workflow server tools', () => {
   })
 
   it('lists canonical workflow rows without fetching or mutating workflow documents', async () => {
-    mockDbLimit.mockResolvedValueOnce([{ id: 'workspace-1', ownerId: 'user-1' }])
+    mockDbLimit.mockResolvedValueOnce([
+      { id: 'workspace-1', ownerId: 'user-1', billingOwnerType: 'user' },
+    ])
     mockDbOrderBy.mockResolvedValueOnce([
       { id: 'wf-1', name: 'Strategy Workflow', description: 'Analyze prices', folderId: null },
     ])

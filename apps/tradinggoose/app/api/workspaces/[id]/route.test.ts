@@ -71,6 +71,18 @@ vi.mock('@tradinggoose/db', () => ({
   },
 }))
 
+vi.mock('@/lib/workspaces/access-revocation', () => ({
+  withWorkspaceAccessMutation: (id: string, operation: (tx: unknown) => Promise<unknown>) =>
+    drainHarness.fenced({ workspaceIds: [id] }, operation),
+}))
+vi.mock('@/lib/billing/storage', () => ({
+  withWorkspaceStorage: (
+    _ids: string[],
+    operation: (tx: unknown) => Promise<unknown>,
+    tx: unknown
+  ) => operation(tx),
+}))
+
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: drainHarness.assets }))
 vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: drainHarness.memories }))
 vi.mock('@/background/pending-execution-worker', () => ({
@@ -125,7 +137,7 @@ vi.mock('@/lib/workspaces/billing-owner', () => {
         organizationId: z.string().trim().min(1),
       }),
     ]),
-    resolveWorkspaceBillingOwnerUpdate: (...args: unknown[]) =>
+    updateWorkspaceBillingOwner: (...args: unknown[]) =>
       mockResolveWorkspaceBillingOwnerUpdate(...args),
     toWorkspaceApiRecord: (workspace: unknown) => mockToWorkspaceApiRecord(workspace),
   }
@@ -335,13 +347,13 @@ describe('Workspace by id route', () => {
       drainHarness[phase].mockRejectedValueOnce(new Error('Native storage unavailable'))
       expect((await deleteWorkspace()).status).toBe(500)
       expect(drainHarness.events).toEqual(['fence-begin'])
-      // The workflow delete remains uncommitted; parent/cascading deletes were never reached.
-      expect(drainHarness.delete).toHaveBeenCalledTimes(1)
+      // Cleanup failure happens before accounting locks and cascading deletes.
+      expect(drainHarness.delete).not.toHaveBeenCalled()
       expect((await deleteWorkspace()).status).toBe(200)
       expect(drainHarness.events).toEqual(['fence-begin', 'fence-begin', 'fence-commit'])
       expect(drainHarness.assets).toHaveBeenLastCalledWith(log)
       expect(drainHarness.memories).toHaveBeenCalledWith('workspace-1')
-      expect(drainHarness.delete).toHaveBeenCalledTimes(5)
+      expect(drainHarness.delete).toHaveBeenCalledTimes(4)
       const cascade = drainHarness.delete.mock.invocationCallOrder.at(-1)!
       expect(drainHarness.assets.mock.invocationCallOrder.at(-1)!).toBeLessThan(cascade)
       expect(drainHarness.memories.mock.invocationCallOrder.at(-1)!).toBeLessThan(cascade)

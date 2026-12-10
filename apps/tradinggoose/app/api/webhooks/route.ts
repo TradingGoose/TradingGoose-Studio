@@ -1,5 +1,5 @@
 import { db } from '@tradinggoose/db'
-import { webhook, workflow } from '@tradinggoose/db/schema'
+import { permissions, webhook, workflow, workspace } from '@tradinggoose/db/schema'
 import { and, desc, eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { type NextRequest, NextResponse } from 'next/server'
@@ -11,7 +11,7 @@ import {
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
 import { isMonitorProvider } from '@/lib/monitors/sources'
-import { getUserEntityPermissions } from '@/lib/permissions/utils'
+import { buildWorkspaceAccessScope, getUserEntityPermissions } from '@/lib/permissions/utils'
 import { generateRequestId } from '@/lib/utils'
 import {
   AirtableWebhookRejectedError,
@@ -63,15 +63,10 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ error: 'Workflow not found' }, { status: 404 })
       }
       const wfRecord = wf[0]
-      let canRead = wfRecord.userId === session.user.id
-      if (!canRead && wfRecord.workspaceId) {
-        const permission = await getUserEntityPermissions(
-          session.user.id,
-          'workspace',
-          wfRecord.workspaceId
-        )
-        canRead = permission === 'read' || permission === 'write' || permission === 'admin'
-      }
+      const permission = wfRecord.workspaceId
+        ? await getUserEntityPermissions(session.user.id, 'workspace', wfRecord.workspaceId)
+        : null
+      const canRead = permission !== null
       if (!canRead) {
         logger.warn(
           `[${requestId}] User ${session.user.id} denied permission to read webhooks for workflow ${workflowId}`
@@ -104,7 +99,7 @@ export async function GET(request: NextRequest) {
     if (workflowId && !blockId) {
       return NextResponse.json({ webhooks: [] }, { status: 200 })
     }
-    logger.debug(`[${requestId}] Fetching user-owned webhooks for ${session.user.id}`)
+    const scope = buildWorkspaceAccessScope(session.user.id, workflow.workspaceId)
     const webhooks = await db
       .select({
         webhook: webhook,
@@ -115,10 +110,12 @@ export async function GET(request: NextRequest) {
       })
       .from(webhook)
       .innerJoin(workflow, eq(webhook.workflowId, workflow.id))
-      .where(eq(workflow.userId, session.user.id))
+      .innerJoin(workspace, scope.workspaceJoin)
+      .leftJoin(permissions, scope.permissionJoin)
+      .where(scope.accessFilter)
 
     const genericWebhooks = webhooks.filter(({ webhook: candidate }) => isGenericWebhook(candidate))
-    logger.info(`[${requestId}] Retrieved ${genericWebhooks.length} user-owned webhooks`)
+    logger.info(`[${requestId}] Retrieved ${genericWebhooks.length} accessible webhooks`)
     return NextResponse.json({ webhooks: sanitizeWebhookResults(genericWebhooks) }, { status: 200 })
   } catch (error) {
     logger.error(`[${requestId}] Error fetching webhooks`, error)
@@ -207,16 +204,8 @@ export async function POST(request: NextRequest) {
     if (!workspaceId) {
       return NextResponse.json({ error: 'Workflow workspace is required' }, { status: 400 })
     }
-    let canModify = false
-    if (workflowRecord.userId === userId) {
-      canModify = true
-    }
-    if (!canModify) {
-      const userPermission = await getUserEntityPermissions(userId, 'workspace', workspaceId)
-      if (userPermission === 'write' || userPermission === 'admin') {
-        canModify = true
-      }
-    }
+    const permission = await getUserEntityPermissions(userId, 'workspace', workspaceId)
+    const canModify = permission === 'write' || permission === 'admin'
     if (!canModify) {
       logger.warn(
         `[${requestId}] User ${userId} denied permission to modify webhook for workflow ${workflowId}`

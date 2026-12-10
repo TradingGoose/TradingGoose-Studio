@@ -46,7 +46,13 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
-  permissions: { entityType: 'perm.type', entityId: 'perm.id', userId: 'perm.userId' },
+  member: { role: 'member.role', organizationId: 'member.organizationId', userId: 'member.userId' },
+  permissions: {
+    permissionType: 'permissions.permissionType',
+    entityType: 'perm.type',
+    entityId: 'perm.id',
+    userId: 'perm.userId',
+  },
   workflowExecutionLogs: {
     id: 'workflowExecutionLogs.id',
     workflowId: 'workflowExecutionLogs.workflowId',
@@ -74,6 +80,7 @@ const sql = vi.hoisted(() => {
 })
 
 vi.mock('drizzle-orm', () => ({
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   and: mocks.and,
   desc: vi.fn((value: unknown) => ({ type: 'desc', value })),
   eq: mocks.eq,
@@ -110,7 +117,7 @@ describe('readWorkflowLogsServerTool', () => {
     expect(mocks.chain.innerJoin).toHaveBeenCalled()
     expect(mocks.chain.leftJoin).toHaveBeenCalled()
     expect(mocks.eq).toHaveBeenCalledWith('perm.userId', 'user-1')
-    expect(mocks.eq).toHaveBeenCalledWith('ws.ownerId', 'user-1')
+    expect(mocks.eq).not.toHaveBeenCalledWith('ws.ownerId', 'user-1')
     expect(mocks.eq).toHaveBeenCalledWith('ws.personalKeys', true)
     expect(mocks.eq).toHaveBeenCalledWith('workflowExecutionLogs.id', 'deleted-workflow-1')
     expect(mocks.eq).toHaveBeenCalledWith('workflowExecutionLogs.workflowId', 'deleted-workflow-1')

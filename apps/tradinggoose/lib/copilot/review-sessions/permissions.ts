@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
-import { layoutMaps, permissions, workspace } from '@tradinggoose/db/schema'
-import { and, eq } from 'drizzle-orm'
+import { layoutMaps } from '@tradinggoose/db/schema'
+import { eq } from 'drizzle-orm'
 import {
   isEntityListSessionId,
   parseDashboardColorPairSessionId,
@@ -12,7 +12,7 @@ import type {
   YjsDocumentKind,
 } from '@/lib/copilot/review-sessions/types'
 import { createLogger } from '@/lib/logs/console/logger'
-import type { PermissionType } from '@/lib/permissions/utils'
+import { getUserEntityPermissions, type PermissionType } from '@/lib/permissions/utils'
 import { readWorkflowAccessContext } from '@/lib/workflows/utils'
 import type { SavedEntityKind } from '@/lib/yjs/entity-state'
 import { resolveEntityWorkspaceId } from '@/lib/yjs/server/entity-loaders'
@@ -37,23 +37,6 @@ interface ReviewTargetAccessInput {
 
 export const canWriteWithPermission = (permission: PermissionType | null) =>
   permission === 'admin' || permission === 'write'
-
-const permissionOrder: Record<PermissionType, number> = { admin: 3, write: 2, read: 1 }
-
-function resolveHighestPermission(
-  rows: Array<{ permissionType: PermissionType | null }>
-): PermissionType | null {
-  const permissions = rows.filter(
-    (row): row is { permissionType: PermissionType } => row.permissionType !== null
-  )
-  if (permissions.length === 0) return null
-
-  return permissions.reduce((highest, current) =>
-    permissionOrder[current.permissionType] > permissionOrder[highest.permissionType]
-      ? current
-      : highest
-  ).permissionType
-}
 
 /**
  * Builds a ReviewAccessResult from ownership / permission information.
@@ -106,34 +89,8 @@ async function verifyWorkspaceAccess(
   accessMode: ReviewAccessMode,
   readStore: ReviewAccessReadStore
 ): Promise<ReviewAccessResult> {
-  const [workspaceRow] = await readStore
-    .select({ ownerId: workspace.ownerId })
-    .from(workspace)
-    .where(eq(workspace.id, workspaceId))
-    .limit(1)
-
-  if (!workspaceRow) {
-    logger.warn('Attempt to access non-existent workspace', { userId, workspaceId })
-    return { hasAccess: false, userPermission: null, workspaceId: null, isOwner: false }
-  }
-
-  const permissionRows = await readStore
-    .select({ permissionType: permissions.permissionType })
-    .from(permissions)
-    .where(
-      and(
-        eq(permissions.entityType, 'workspace'),
-        eq(permissions.entityId, workspaceId),
-        eq(permissions.userId, userId)
-      )
-    )
-
-  return buildAccessResult({
-    isOwner: workspaceRow.ownerId === userId,
-    userPermission: resolveHighestPermission(permissionRows),
-    workspaceId,
-    accessMode,
-  })
+  const permission = await getUserEntityPermissions(userId, 'workspace', workspaceId, readStore)
+  return buildAccessResult({ isOwner: false, userPermission: permission, workspaceId, accessMode })
 }
 
 async function verifySavedEntityTargetAccess(

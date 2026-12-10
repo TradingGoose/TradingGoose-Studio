@@ -38,8 +38,6 @@ vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: m.auth }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: m.access }))
 vi.mock('@/lib/billing/storage', () => ({
   checkStorageQuota: vi.fn(),
-  decrementStorageUsage: vi.fn(),
-  incrementStorageUsage: vi.fn(),
 }))
 vi.mock('@/lib/uploads', () => ({ getServePathPrefix: () => '/api/files/serve/s3/' }))
 vi.mock('@/lib/logs/console/logger', () => ({
