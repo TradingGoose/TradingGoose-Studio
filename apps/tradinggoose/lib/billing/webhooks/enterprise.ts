@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { member, organization, subscription, user } from '@tradinggoose/db/schema'
-import { and, eq, isNull } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   getEmailSubject,
@@ -14,6 +14,7 @@ import {
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { sendEmail } from '@/lib/email/mailer'
 import { createLogger } from '@/lib/logs/console/logger'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 import type { EnterpriseSubscriptionMetadata } from '../types'
 
 const logger = createLogger('BillingEnterprise')
@@ -135,34 +136,50 @@ export async function handleManualEnterpriseSubscription(event: Stripe.Event) {
     metadata: metadataJson,
   }
 
-  const [persistedSubscription] = await db
-    .insert(subscription)
-    .values(subscriptionRow)
-    .onConflictDoUpdate({
-      target: subscription.stripeSubscriptionId,
-      set: {
-        plan: subscriptionRow.plan,
-        billingTierId: subscriptionRow.billingTierId,
-        referenceType: subscriptionRow.referenceType,
-        referenceId: subscriptionRow.referenceId,
-        stripeCustomerId: subscriptionRow.stripeCustomerId,
-        status: subscriptionRow.status,
-        periodStart: subscriptionRow.periodStart,
-        periodEnd: subscriptionRow.periodEnd,
-        cancelAtPeriodEnd: subscriptionRow.cancelAtPeriodEnd,
-        seats: subscriptionRow.seats,
-        trialStart: subscriptionRow.trialStart,
-        trialEnd: subscriptionRow.trialEnd,
-        metadata: subscriptionRow.metadata,
-      },
-    })
-    .returning({ id: subscription.id })
-  const subscriptionId = persistedSubscription?.id || subscriptionRow.id
+  const subscriptionId = await withOrganizationAdmission(
+    { organizationId: referenceId },
+    async (tx) => {
+      const [team] = await tx
+        .select({ stripeCustomerId: organization.stripeCustomerId })
+        .from(organization)
+        .where(eq(organization.id, referenceId))
+        .limit(1)
+        .for('update')
+      if (!team) throw new Error('Organization not found for enterprise subscription')
+      if (team.stripeCustomerId && team.stripeCustomerId !== stripeCustomerId)
+        throw new Error('Enterprise subscription Customer does not match organization Customer')
 
-  await db
-    .update(organization)
-    .set({ stripeCustomerId, updatedAt: new Date() })
-    .where(and(eq(organization.id, referenceId), isNull(organization.stripeCustomerId)))
+      if (!team.stripeCustomerId)
+        await tx
+          .update(organization)
+          .set({ stripeCustomerId, updatedAt: new Date() })
+          .where(eq(organization.id, referenceId))
+
+      const [persistedSubscription] = await tx
+        .insert(subscription)
+        .values(subscriptionRow)
+        .onConflictDoUpdate({
+          target: subscription.stripeSubscriptionId,
+          set: {
+            plan: subscriptionRow.plan,
+            billingTierId: subscriptionRow.billingTierId,
+            referenceType: subscriptionRow.referenceType,
+            referenceId: subscriptionRow.referenceId,
+            stripeCustomerId: subscriptionRow.stripeCustomerId,
+            status: subscriptionRow.status,
+            periodStart: subscriptionRow.periodStart,
+            periodEnd: subscriptionRow.periodEnd,
+            cancelAtPeriodEnd: subscriptionRow.cancelAtPeriodEnd,
+            seats: subscriptionRow.seats,
+            trialStart: subscriptionRow.trialStart,
+            trialEnd: subscriptionRow.trialEnd,
+            metadata: subscriptionRow.metadata,
+          },
+        })
+        .returning({ id: subscription.id })
+      return persistedSubscription?.id || subscriptionRow.id
+    }
+  )
 
   if (billingTierRecord.usageScope === 'pooled') {
     const organizationUsageLimit = getTierIncludedUsageLimit(billingTierRecord) || monthlyPrice
