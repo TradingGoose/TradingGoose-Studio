@@ -175,6 +175,9 @@ export async function handleSubscriptionDeleted(subscription: TieredSubscription
     if (remainingOverage > 0 && stripeSubscriptionId) {
       const stripeSubscription = await stripe.subscriptions.retrieve(stripeSubscriptionId)
       const customerId = stripeSubscription.customer as string
+      const paymentMethod = stripeSubscription.default_payment_method
+      const defaultPaymentMethod =
+        typeof paymentMethod === 'string' ? paymentMethod : paymentMethod?.id
       const cents = Math.round(remainingOverage * 100)
 
       // Use the subscription end date for the billing period
@@ -189,6 +192,7 @@ export async function handleSubscriptionDeleted(subscription: TieredSubscription
         const overageInvoice = await stripe.invoices.create(
           {
             customer: customerId,
+            ...(defaultPaymentMethod ? { default_payment_method: defaultPaymentMethod } : {}),
             collection_method: 'charge_automatically',
             auto_advance: true, // Auto-finalize and attempt payment
             description: `Final overage charges for ${subscription.tier?.displayName || 'subscription'} (${billingPeriod})`,
