@@ -8,8 +8,12 @@ import {
   workspaceFile,
 } from '@tradinggoose/db/schema'
 import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
-import { getActiveSubscriptionForReference } from '@/lib/billing/core/subscription'
+import {
+  getActiveSubscriptionForReference,
+  getPersonalEffectiveSubscription,
+} from '@/lib/billing/core/subscription'
 import { getBillingGateState } from '@/lib/billing/settings'
+import { getDefaultBillingTier } from '@/lib/billing/tiers'
 import {
   serializeWorkspaceBillingOwner,
   type WorkspaceBillingOwner,
@@ -53,13 +57,18 @@ export async function getStorageUsage(
 }
 
 export async function getStorageLimit(owner: WorkspaceBillingOwner, store: StorageStore = db) {
-  const subscription = await getActiveSubscriptionForReference(
+  // Quota reads can hold stats locks; subscription repair would reverse cancellation's order.
+  const tier =
     owner.type === 'organization'
-      ? { referenceType: 'organization', referenceId: owner.organizationId }
-      : { referenceType: 'user', referenceId: owner.userId },
-    store
-  )
-  const limit = subscription?.tier.storageLimitGb
+      ? (
+          await getActiveSubscriptionForReference(
+            { referenceType: 'organization', referenceId: owner.organizationId },
+            store
+          )
+        )?.tier
+      : ((await getPersonalEffectiveSubscription(owner.userId, store))?.tier ??
+        (await getDefaultBillingTier(store)))
+  const limit = tier?.storageLimitGb
   if (limit === null || limit === undefined || !Number.isFinite(Number(limit)) || Number(limit) < 0)
     return 0
   return Number(limit) * 1024 * 1024 * 1024

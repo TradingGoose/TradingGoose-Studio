@@ -45,6 +45,10 @@ vi.mock('@/lib/billing/tiers', () => ({
   isOrganizationSubscription: (sub: any) => sub?.tier.ownerType === 'organization',
 }))
 vi.mock('@/lib/billing/core/subscription', () => ({
+  getPersonalEffectiveSubscription: async (_userId: string, store: { scope: Scope }) => {
+    expect(store.scope).toBeDefined()
+    return { tier: { storageLimitGb: 1 } }
+  },
   getActiveSubscriptionForReference: async (_reference: unknown, store: { scope: Scope }) => {
     expect(store.scope).toBeDefined()
     return { tier: { storageLimitGb: 1 } }

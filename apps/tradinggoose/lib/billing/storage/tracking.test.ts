@@ -71,6 +71,9 @@ vi.mock('@/lib/billing/settings', () => ({
   },
 }))
 vi.mock('@/lib/billing/core/subscription', () => ({
+  getPersonalEffectiveSubscription: async (userId: string) => ({
+    tier: { storageLimitGb: f.limits[userId] / 1024 ** 3 },
+  }),
   getActiveSubscriptionForReference: async ({ referenceId }: any) => ({
     tier: { storageLimitGb: f.limits[referenceId] / 1024 ** 3 },
   }),
