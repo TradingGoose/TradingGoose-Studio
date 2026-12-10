@@ -2198,7 +2198,8 @@
           "removeMemberTooltip": "Remove member",
           "cancelling": "Cancelling...",
           "cancelInvitationTooltip": "Cancel invitation",
-          "leaveOrganization": "Leave organization"
+          "leaveOrganization": "Leave organization",
+          "role": "Role"
         },
         "invitation": {
           "title": "Invite team members",
@@ -2244,12 +2245,33 @@
           "current": "Current",
           "empty": "No organization plans are currently available.",
           "monthly": "/mo",
-          "yearly": "/yr"
+          "yearly": "/yr",
+          "choose": "Choose plan"
         },
         "errors": {
           "actionFailed": "The organization action failed. Please try again.",
           "loadFailed": "Failed to load organization data. Please try again.",
           "loadOrganizationBilling": "Failed to load organization billing. Try again before selecting a plan."
+        },
+        "selectTeam": "Select team",
+        "actions": "Team actions",
+        "manageMembers": "Manage members",
+        "manageWorkspaces": "Release workspaces",
+        "manageBilling": "Manage team billing",
+        "activateSso": "Use for SSO",
+        "tabs": {
+          "members": "Members",
+          "workspaces": "Workspaces",
+          "billing": "Billing"
+        },
+        "profile": {
+          "create": "Create team",
+          "edit": "Edit team profile",
+          "save": "Save",
+          "cancel": "Cancel",
+          "name": "Team name",
+          "avatar": "Upload team avatar",
+          "error": "Unable to save team"
         }
       },
       "sso": {

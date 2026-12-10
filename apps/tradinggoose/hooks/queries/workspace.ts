@@ -159,7 +159,6 @@ async function fetchAdminWorkspaces(userId: string | undefined): Promise<AdminWo
     async (workspace: {
       id: string
       name: string
-      isOwner?: boolean
       ownerId?: string
       billingOwner?: WorkspaceBillingOwner
     }) => {
@@ -185,9 +184,9 @@ async function fetchAdminWorkspaces(userId: string | undefined): Promise<AdminWo
     const { workspace, permissionData } = result
     const hasAdminAccess = permissionData.currentUserPermission === 'admin'
 
-    const isOwner = workspace.isOwner || workspace.ownerId === userId
+    const isOwner = workspace.billingOwner?.type === 'user' && workspace.ownerId === userId
 
-    if (hasAdminAccess || isOwner) {
+    if (hasAdminAccess) {
       adminWorkspaces.push({
         id: workspace.id,
         name: workspace.name,

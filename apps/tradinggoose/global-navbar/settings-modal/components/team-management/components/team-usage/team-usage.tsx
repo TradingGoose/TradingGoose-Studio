@@ -1,8 +1,6 @@
 import { useRef } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useActiveOrganization } from '@/lib/auth-client'
-import { openBillingPortal } from '@/lib/billing/billing-portal'
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
 import {
@@ -13,20 +11,26 @@ import { useOrganizationBilling } from '@/hooks/queries/organization'
 import { formatUsd } from '@/i18n/formatters'
 
 interface TeamUsageProps {
+  organizationId: string
   isOrganizationOwner: boolean
+  onResolvePayment: () => void
 }
 
-export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
+export function TeamUsage({
+  organizationId,
+  isOrganizationOwner,
+  onResolvePayment,
+}: TeamUsageProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
-  const { data: activeOrg } = useActiveOrganization()
   const {
     data: billingData,
     isLoading: isLoadingOrgBilling,
     error,
-  } = useOrganizationBilling(activeOrg?.id || '')
+  } = useOrganizationBilling(organizationId)
 
-  const organizationBillingPayload = (billingData as any)?.data ?? billingData
+  const organizationBillingPayload =
+    billingData?.organizationId === organizationId ? billingData : null
 
   const usageLimitRef = useRef<UsageLimitRef | null>(null)
 
@@ -59,7 +63,7 @@ export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
     )
   }
 
-  if (!organizationBillingPayload) {
+  if (!organizationBillingPayload || organizationBillingPayload.billingEnabled === false) {
     return null
   }
 
@@ -80,14 +84,12 @@ export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
   const title =
     organizationBillingPayload.subscriptionTier?.displayName || copy('titles.organizationUsage')
   const canEditUsageLimit = canTierEditUsageLimit(organizationBillingPayload.subscriptionTier)
-  const handleOpenBillingPortal = () =>
-    openBillingPortal().catch(() => alert(copy('errors.openBillingPortal')))
 
   return (
     <UsageHeader
       title={title}
       gradientTitle
-      showBadge={!!(isOrganizationOwner && activeOrg?.id && canEditUsageLimit)}
+      showBadge={!!(isOrganizationOwner && organizationId && canEditUsageLimit)}
       badgeText={canEditUsageLimit ? copy('titles.increaseLimit') : undefined}
       onBadgeClick={() => {
         if (canEditUsageLimit) usageLimitRef.current?.startEdit()
@@ -98,9 +100,9 @@ export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
       isBlocked={Boolean(organizationBillingPayload?.billingBlocked)}
       status={status}
       percentUsed={percentUsed}
-      onResolvePayment={isOrganizationOwner ? handleOpenBillingPortal : undefined}
+      onResolvePayment={isOrganizationOwner ? onResolvePayment : undefined}
       rightContent={
-        isOrganizationOwner && activeOrg?.id && canEditUsageLimit ? (
+        isOrganizationOwner && organizationId && canEditUsageLimit ? (
           <UsageLimit
             ref={usageLimitRef}
             currentLimit={currentCap}
@@ -108,7 +110,7 @@ export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
             canEdit={isOrganizationOwner && canEditUsageLimit}
             minimumLimit={minimumUsageLimit}
             context='organization'
-            organizationId={activeOrg.id}
+            organizationId={organizationId}
           />
         ) : (
           <span className='text-muted-foreground text-xs tabular-nums'>

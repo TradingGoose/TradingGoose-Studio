@@ -378,137 +378,47 @@ describe('Subscription billing subject', () => {
     }
   )
 
-  it('uses the exact workspace billing organization while keeping redemption user-scoped', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-
-    render()
-
-    expect(mocks.organizationBillingId).toBe('org-billing')
-    expect(container.textContent).toContain('Organization Pro')
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-  })
-
-  it('uses personal billing when the workspace billing owner is the session user', () => {
-    render()
-
-    expect(container.textContent).toContain('Personal Pro')
-    expect(container.textContent).not.toContain('Organization Pro')
-    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-  })
-
-  it('does not render keep-previous billing data while the organization owner changes', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-    mocks.organizationBilling = {
-      ...organizationPayload(),
-      organizationId: 'org-previous',
-      subscriptionTier: tier('tier-previous', 'Previous Organization', 'organization'),
+  it.each([
+    { type: 'user', userId: 'user-1' },
+    { type: 'user', userId: 'another-user' },
+    { type: 'organization', organizationId: 'org-billing' },
+  ] as const)(
+    'keeps personal subscriptions independent of workspace payer $type',
+    (billingOwner) => {
+      mocks.workspaceSettings = workspaceBillingOwner(billingOwner)
+      render()
+      expect(container.textContent).toContain('Personal Pro')
+      expect(container.textContent).not.toContain('Organization Pro')
+      expect(mocks.organizationBillingId).toBe('')
+      expect(container.querySelector('[data-testid="billing-owner-editor"]')).toBeNull()
+      expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
     }
-    mocks.organizationBillingPlaceholder = true
+  )
 
-    render()
-
-    expect(container.textContent).not.toContain('Previous Organization')
-    expect(container.textContent).not.toContain('Personal Pro')
-  })
-
-  it('does not substitute viewer billing when another user owns billing', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({ type: 'user', userId: 'user-2' })
-
-    render()
-
-    expect(container.textContent).toContain(
-      "This workspace's billing is managed by another workspace administrator."
-    )
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(container.querySelector('[data-testid="billing-owner-editor"]')).not.toBeNull()
-  })
-
-  it('keeps an inaccessible organization workspace open in repair-only mode', () => {
+  it('offers only personal public and private tiers even while viewing a team workspace', async () => {
     mocks.workspaceSettings = workspaceBillingOwner({
       type: 'organization',
       organizationId: 'org-billing',
     })
-    mocks.organizationBilling = null
-    mocks.organizationBillingError = true
-    const onOpenChange = render()
-
-    expect(container.textContent).toContain('You cannot access this billing organization.')
-    expect(container.querySelector('[data-testid="billing-owner-editor"]')).not.toBeNull()
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(onOpenChange).not.toHaveBeenCalled()
-  })
-
-  it('offers public and granted-private organization tiers to an unsubscribed organization owner', async () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-    mocks.organizationBilling = {
-      organizationId: 'org-billing',
-      billingEnabled: true,
-      subscriptionTier: null,
-      subscriptionStatus: null,
-      usedSeats: 3,
-      userRole: 'owner',
-    }
     mocks.publicTiers = [
-      catalogTier('tier-personal-public', 'Personal Public', 'user', 0),
-      {
-        ...catalogTier('tier-org-public', 'Organization Public', 'organization', 1),
-        seatMode: 'fixed',
-      },
+      catalogTier('personal', 'Personal Public', 'user', 0),
+      catalogTier('team', 'Team Public', 'organization', 1),
     ]
     mocks.privateTiers = [
-      {
-        ...catalogTier('tier-org-private', 'Organization Private', 'organization', 2),
-        seatMaximum: 8,
-      },
+      catalogTier('private-personal', 'Personal Private', 'user', 2),
+      catalogTier('private-team', 'Team Private', 'organization', 3),
     ]
-
     render()
-
-    expect(container.textContent).toContain('Organization Public:Change to Organization Public')
-    expect(container.textContent).toContain('Organization Private:Change to Organization Private')
-    expect(container.textContent).not.toContain('Personal Public')
-    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-
-    const privatePlan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Organization Private')
-    )
-    expect(privatePlan).toHaveAttribute('data-price', '$12.50')
-    await act(async () => privatePlan?.click())
-    expect(mocks.handleUpgrade).not.toHaveBeenCalled()
-    const dialog = document.querySelector('[role="dialog"]')!
-    const seats = dialog.querySelector('input')!
-    expect(seats).toHaveValue(3)
-    expect(seats).toHaveAttribute('max', '8')
-    expect(dialog).toHaveTextContent('Choose between 3 and 8 seats')
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(seats, '7')
-      seats.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const confirm = Array.from(dialog.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Set Up Team Subscription'
-    )
-    await act(async () => confirm?.click())
-    expect(mocks.handleUpgrade).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'tier-org-private', ownerType: 'organization' }),
-      { organizationId: 'org-billing', seats: 7 }
-    )
-    const fixedPlan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Organization Public')
-    )
-    await act(async () => fixedPlan?.click())
-    expect(mocks.handleUpgrade).toHaveBeenLastCalledWith(
-      expect.objectContaining({ id: 'tier-org-public' }),
-      { organizationId: 'org-billing', seats: undefined }
+    expect(container.textContent).toContain('Personal Public')
+    expect(container.textContent).toContain('Personal Private')
+    expect(container.textContent).not.toContain('Team Public')
+    expect(container.textContent).not.toContain('Team Private')
+    const button = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Personal Private')
+    )!
+    await act(async () => button.click())
+    expect(mocks.handleUpgrade).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'private-personal', ownerType: 'user' })
     )
   })
 

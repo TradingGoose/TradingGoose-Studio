@@ -2198,7 +2198,8 @@
           "removeMemberTooltip": "Eliminar miembro",
           "cancelling": "Cancelando...",
           "cancelInvitationTooltip": "Cancelar invitación",
-          "leaveOrganization": "Salir de la organización"
+          "leaveOrganization": "Salir de la organización",
+          "role": "Rol"
         },
         "invitation": {
           "title": "Invitar a miembros del equipo",
@@ -2244,12 +2245,33 @@
           "current": "Actual",
           "empty": "No hay planes de organización disponibles actualmente.",
           "monthly": "/mes",
-          "yearly": "/año"
+          "yearly": "/año",
+          "choose": "Elegir plan"
         },
         "errors": {
           "actionFailed": "La acción de la organización ha fallado. Inténtalo de nuevo.",
           "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo.",
           "loadOrganizationBilling": "No se ha podido cargar la facturación de la organización. Inténtalo de nuevo antes de seleccionar un plan."
+        },
+        "selectTeam": "Seleccionar equipo",
+        "actions": "Acciones del equipo",
+        "manageMembers": "Administrar miembros",
+        "manageWorkspaces": "Liberar espacios",
+        "manageBilling": "Administrar facturación del equipo",
+        "activateSso": "Usar para SSO",
+        "tabs": {
+          "members": "Miembros",
+          "workspaces": "Espacios",
+          "billing": "Facturación"
+        },
+        "profile": {
+          "create": "Crear equipo",
+          "edit": "Editar perfil del equipo",
+          "save": "Guardar",
+          "cancel": "Cancelar",
+          "name": "Nombre del equipo",
+          "avatar": "Subir avatar del equipo",
+          "error": "No se pudo guardar el equipo"
         }
       },
       "sso": {
