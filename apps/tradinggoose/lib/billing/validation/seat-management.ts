@@ -10,6 +10,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, count, eq } from 'drizzle-orm'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { OrganizationTransaction } from '@/lib/organization/admission'
@@ -78,6 +79,16 @@ export async function validateSeatAvailability(
   store: SeatReader = db
 ): Promise<SeatValidationResult> {
   try {
+    if (!(await isBillingEnabledForRuntime())) {
+      const { occupied: currentSeats } = await getSeatOccupancy(organizationId, store)
+      return {
+        canInvite: true,
+        currentSeats,
+        maxSeats: Number.MAX_SAFE_INTEGER,
+        availableSeats: Number.MAX_SAFE_INTEGER - currentSeats,
+      }
+    }
+
     // Get organization subscription directly (referenceId = organizationId)
     const subscription = await getOrganizationSubscription(organizationId, store)
 

@@ -27,13 +27,24 @@ afterEach(() => {
   vi.unstubAllGlobals()
   context.workspacePermissions.users = []
 })
-it.each(['personal', 'team', 'transfer', 'release', 'read failure'] as const)(
-  'R4/L5 workspace invitation resolves current ownership for %s without reloading the navbar',
+it.each([
+  'personal',
+  'team',
+  'transfer',
+  'release',
+  'read failure',
+  'existing teammate',
+  'mixed recipients',
+  'grant denied',
+  'grant stale',
+  'grant inactive',
+  'external denied',
+] as const)(
+  'B4/R4/L5 workspace invitation routes current access for %s without reloading the navbar',
   async (scenario) => {
-    const originalOwner =
-      scenario === 'team' || scenario === 'release'
-        ? { type: 'organization' as const, organizationId: 'team-B' }
-        : { type: 'user' as const, userId: 'owner' }
+    const originalOwner = !['personal', 'transfer', 'read failure'].includes(scenario)
+      ? { type: 'organization' as const, organizationId: 'team-B' }
+      : { type: 'user' as const, userId: 'owner' }
     let currentOwner: typeof originalOwner = originalOwner
     const staleWorkspace = {
       id: 'ws',
@@ -43,7 +54,30 @@ it.each(['personal', 'team', 'transfer', 'release', 'read failure'] as const)(
       permissions: 'admin' as const,
       billingOwner: originalOwner,
     }
+    context.refetchPermissions.mockClear()
     const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url === '/api/workspaces/members') {
+        const body = JSON.parse(options!.body as string)
+        if (['grant denied', 'grant stale', 'grant inactive'].includes(scenario)) {
+          return Response.json(
+            { error: 'Current grant rejected' },
+            { status: scenario === 'grant denied' ? 403 : scenario === 'grant stale' ? 409 : 400 }
+          )
+        }
+        return ['existing teammate', 'mixed recipients'].includes(scenario) &&
+          body.userEmail === 'guest@example.test'
+          ? Response.json({ success: true })
+          : Response.json({ code: 'TEAM_INVITATION_REQUIRED' }, { status: 409 })
+      }
+      if (
+        url === '/api/organizations/team-B/invitations?batch=true' &&
+        scenario === 'external denied'
+      ) {
+        return Response.json(
+          { error: 'Organization owner or admin access required' },
+          { status: 403 }
+        )
+      }
       if (url.startsWith('/api/organizations/team-B/workspaces')) {
         currentOwner =
           options?.method === 'DELETE'
@@ -98,16 +132,21 @@ it.each(['personal', 'team', 'transfer', 'release', 'read failure'] as const)(
         expect(currentOwner).not.toEqual(originalOwner)
       }
       const input = document.querySelector<HTMLInputElement>('#emails')!
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-          input,
-          'guest@example.test'
+      context.refetchPermissions.mockClear()
+      for (const email of scenario === 'mixed recipients'
+        ? ['guest@example.test', 'external@example.test']
+        : ['guest@example.test']) {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+            input,
+            email
+          )
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await act(async () =>
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
         )
-        input.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-      await act(async () =>
-        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
-      )
+      }
       await act(async () =>
         document
           .querySelector('form')!
@@ -124,6 +163,31 @@ it.each(['personal', 'team', 'transfer', 'release', 'read failure'] as const)(
       }
       const organizationId =
         currentOwner.type === 'organization' ? currentOwner.organizationId : undefined
+      const grants = fetch.mock.calls.filter(
+        ([url, options]) => url === '/api/workspaces/members' && options?.method === 'POST'
+      )
+      expect(grants).toHaveLength(organizationId ? (scenario === 'mixed recipients' ? 2 : 1) : 0)
+      if (organizationId) {
+        expect(JSON.parse(grants[0][1]!.body as string)).toEqual({
+          workspaceId: 'ws',
+          organizationId: 'team-B',
+          userEmail: 'guest@example.test',
+          permission: 'read',
+        })
+      }
+      if (scenario === 'existing teammate' || scenario.startsWith('grant ')) {
+        expect(sent).toBeUndefined()
+        if (scenario === 'existing teammate') expect(context.refetchPermissions).toHaveBeenCalled()
+        else {
+          expect(document.body.textContent).toContain('Current grant rejected')
+          expect(context.refetchPermissions).not.toHaveBeenCalled()
+        }
+        return
+      }
+      if (scenario === 'external denied') {
+        expect(document.body.textContent).toContain('Organization owner or admin access required')
+        expect(context.refetchPermissions).not.toHaveBeenCalled()
+      }
       expect(sent).toBeTruthy()
       expect(sent[0]).toBe(
         organizationId
@@ -133,7 +197,8 @@ it.each(['personal', 'team', 'transfer', 'release', 'read failure'] as const)(
       expect(JSON.parse(sent[1]!.body as string)).toEqual(
         organizationId
           ? {
-              email: 'guest@example.test',
+              email:
+                scenario === 'mixed recipients' ? 'external@example.test' : 'guest@example.test',
               role: 'member',
               workspaceInvitations: [{ workspaceId: 'ws', permission: 'read' }],
               locale: 'en',

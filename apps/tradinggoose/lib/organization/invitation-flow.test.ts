@@ -17,15 +17,19 @@ import {
   DELETE as cancelTeam,
   POST as invite,
 } from '@/app/api/organizations/[id]/invitations/route'
+import { POST as inviteMember } from '@/app/api/organizations/[id]/members/route'
 import {
   DELETE as cancelWorkspace,
   POST as resendWorkspace,
 } from '@/app/api/workspaces/invitations/[invitationId]/route'
+import { POST as grantWorkspace } from '@/app/api/workspaces/members/route'
 
 const state = vi.hoisted(() => ({
   rows: new Map<any, any[]>(),
   userId: 'owner',
   active: true,
+  billingEnabled: true,
+  lockEvents: [] as string[],
   seats: 2,
   beforeAdmission: () => {},
   beforeUpdate: async (_table: any, _values: any) => {},
@@ -55,7 +59,9 @@ vi.mock('@tradinggoose/db', () => {
           ? c.value.includes(value(c.field, context))
           : value(c.field, context) === value(c.value, context)
   const db: any = {
-    execute: async () => undefined,
+    execute: async () => {
+      state.lockEvents.push('organization')
+    },
     transaction: async (write: any) => {
       const before = state.tail
       let unlock!: () => void
@@ -113,7 +119,10 @@ vi.mock('@tradinggoose/db', () => {
           condition = c
           return q
         },
-        for: () => q,
+        for: () => {
+          if (table === workspace) state.lockEvents.push('workspace')
+          return q
+        },
         limit: () => q,
         then: (resolve: any) => Promise.resolve(read()).then(resolve),
       }
@@ -153,7 +162,6 @@ vi.mock('@tradinggoose/db', () => {
   return { db, organizationAdmissionDb: db }
 })
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: state.userId } }) }))
-vi.mock('@/lib/permissions/utils', () => ({ hasWorkspaceAdminAccess: async () => true }))
 vi.mock('@/lib/dashboard-layouts/operations', () => ({
   provisionDashboardLayoutForWorkspaceUserInTx: vi.fn(),
 }))
@@ -161,7 +169,9 @@ vi.mock('@/lib/billing/core/billing', () => ({
   getOrganizationSubscription: async () =>
     state.active ? { seats: state.seats, tier: { ownerType: 'organization' } } : null,
 }))
-vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
+vi.mock('@/lib/billing/settings', () => ({
+  isBillingEnabledForRuntime: async () => state.billingEnabled,
+}))
 vi.mock('@/components/emails/render-email', () => ({
   getEmailSubject: () => 'Invitation',
   renderBatchInvitationEmail: async () => '',
@@ -177,6 +187,8 @@ beforeEach(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   state.userId = 'owner'
   state.active = true
+  state.billingEnabled = true
+  state.lockEvents = []
   state.seats = 2
   state.beforeAdmission = () => {}
   state.beforeUpdate = async () => {}
@@ -535,3 +547,213 @@ it.each([
     expect(state.mail).not.toHaveBeenCalled()
   }
 )
+
+it.each(['no subscription', 'exhausted seats'])(
+  'B2 disabled billing allows linked reservation and acceptance with %s',
+  async (mode) => {
+    state.billingEnabled = false
+    state.active = mode !== 'no subscription'
+    state.seats = 1
+    expect((await send()).status).toBe(200)
+    expect(state.rows.get(invitation)).toHaveLength(1)
+    expect(state.rows.get(workspaceInvitation)).toHaveLength(1)
+    state.userId = 'guest'
+    expect((await confirm()).status).toBe(200)
+    expect(state.rows.get(member)).toHaveLength(2)
+    expect(state.rows.get(organizationMemberBillingLedger)).toEqual([
+      { organizationId: 'team', userId: 'guest' },
+    ])
+    expect(state.rows.get(permissions)).toContainEqual(
+      expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' })
+    )
+  }
+)
+
+it('B2 disabled billing supports validation-only and organization member invitation callers', async () => {
+  state.billingEnabled = false
+  state.active = false
+  const validation = await invite(
+    new NextRequest('http://localhost/api/organizations/team/invitations?validate=true', {
+      method: 'POST',
+      body: JSON.stringify({ emails: ['guest@example.test'] }),
+    }),
+    { params: Promise.resolve({ id: 'team' }) }
+  )
+  expect(validation.status).toBe(200)
+  expect(await validation.json()).toMatchObject({
+    data: { canInviteAll: true, validEmails: ['guest@example.test'] },
+  })
+  expect(state.rows.get(invitation)).toEqual([])
+  const response = await inviteMember(
+    new NextRequest('http://localhost/api/organizations/team/members', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'guest@example.test', role: 'member' }),
+    }),
+    { params: Promise.resolve({ id: 'team' }) }
+  )
+  expect(response.status).toBe(200)
+  expect(state.rows.get(invitation)).toEqual([
+    expect.objectContaining({ email: 'guest@example.test', role: 'member', status: 'pending' }),
+  ])
+})
+
+it('B2 disabled billing still deduplicates and excludes invalid, existing and pending recipients', async () => {
+  state.billingEnabled = false
+  state.active = false
+  existingGuest()
+  expect(
+    (
+      await send({
+        email: undefined,
+        emails: ['guest@example.test', 'new@example.test', 'NEW@example.test', 'invalid'],
+      })
+    ).status
+  ).toBe(200)
+  expect(state.rows.get(member)).toHaveLength(2)
+  expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
+  expect(state.rows.get(invitation)).toEqual([
+    expect.objectContaining({ email: 'new@example.test', status: 'pending' }),
+  ])
+  expect(state.rows.get(permissions)).toEqual([
+    expect.objectContaining({ userId: 'guest', permissionType: 'write' }),
+  ])
+  expect((await send({ email: 'new@example.test' })).status).toBe(400)
+  expect(state.rows.get(invitation)).toHaveLength(1)
+})
+
+it('B2 disabled billing does not bypass organization invitation authority or workspace ownership', async () => {
+  state.billingEnabled = false
+  state.active = false
+  state.rows.get(member)![0].role = 'member'
+  expect((await send()).status).toBe(403)
+  state.rows.get(member)![0].role = 'owner'
+  state.rows.get(workspace)![0].billingOwnerOrganizationId = 'other-team'
+  expect((await send()).status).toBe(400)
+  expect(state.rows.get(invitation)).toEqual([])
+  expect(state.rows.get(permissions)).toEqual([])
+})
+
+const directGrant = (overrides = {}) =>
+  grantWorkspace(
+    new Request('http://localhost/api/workspaces/members', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspaceId: 'ws',
+        organizationId: 'team',
+        userEmail: 'guest@example.test',
+        permission: 'write',
+        ...overrides,
+      }),
+    })
+  )
+function delegateWorkspaceAdmin() {
+  state.rows.get(member)![0].role = 'member'
+  state.rows
+    .get(permissions)!
+    .push({ userId: 'owner', entityId: 'ws', entityType: 'workspace', permissionType: 'admin' })
+}
+
+it.each(['full seats', 'billing disabled'])(
+  'B4 delegated workspace Admin grants an existing teammate with %s without membership admission',
+  async (mode) => {
+    existingGuest()
+    delegateWorkspaceAdmin()
+    state.active = mode !== 'billing disabled'
+    state.billingEnabled = mode !== 'billing disabled'
+    expect((await directGrant({ userEmail: ' GUEST@example.test ' })).status).toBe(200)
+    expect(state.lockEvents).toEqual(['organization', 'workspace'])
+    expect(state.rows.get(member)).toHaveLength(2)
+    expect(state.rows.get(member)!.every((row) => row.role === 'member')).toBe(true)
+    expect(state.rows.get(invitation)).toEqual([])
+    expect(state.rows.get(workspaceInvitation)).toEqual([])
+    expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
+    expect(state.rows.get(permissions)).toContainEqual(
+      expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' })
+    )
+    const { checkWorkspaceAccess } = await import('@/lib/permissions/utils')
+    expect((await checkWorkspaceAccess('ws', 'guest')).canWrite).toBe(true)
+    const { provisionDashboardLayoutForWorkspaceUserInTx } = await import(
+      '@/lib/dashboard-layouts/operations'
+    )
+    expect(provisionDashboardLayoutForWorkspaceUserInTx).toHaveBeenCalledWith(expect.anything(), {
+      workspaceId: 'ws',
+      ownerUserId: 'guest',
+    })
+    expect((await directGrant()).status).toBe(400)
+  }
+)
+
+it.each([
+  'actor revocation',
+  'actor permission loss',
+  'recipient removal',
+  'transfer',
+  'release',
+  'no subscription',
+])('B4 direct grant rejects current %s under the workspace lock', async (change) => {
+  existingGuest()
+  delegateWorkspaceAdmin()
+  state.beforeAdmission = () => {
+    if (change === 'actor revocation')
+      state.rows.set(
+        member,
+        state.rows.get(member)!.filter((row) => row.userId !== 'owner')
+      )
+    if (change === 'actor permission loss') state.rows.get(permissions)![0].permissionType = 'read'
+    if (change === 'recipient removal')
+      state.rows.set(
+        member,
+        state.rows.get(member)!.filter((row) => row.userId !== 'guest')
+      )
+    if (change === 'transfer')
+      state.rows.get(workspace)![0].billingOwnerOrganizationId = 'other-team'
+    if (change === 'release') state.rows.get(workspace)![0].billingOwnerType = 'user'
+    if (change === 'no subscription') state.active = false
+  }
+  const response = await directGrant()
+  expect(response.status).toBe(
+    change.startsWith('actor') ? 403 : change === 'no subscription' ? 400 : 409
+  )
+  expect(state.lockEvents).toEqual(['organization', 'workspace'])
+  expect(state.rows.get(permissions)!.some((row) => row.userId === 'guest')).toBe(false)
+  expect(state.rows.get(invitation)).toEqual([])
+})
+
+it.each(['existing account', 'new account'])(
+  'B4 external recipient (%s) requires organization invitation authority',
+  async (mode) => {
+    delegateWorkspaceAdmin()
+    if (mode === 'new account')
+      state.rows.set(
+        user,
+        state.rows.get(user)!.filter((row) => row.id !== 'guest')
+      )
+    const response = await directGrant()
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({ code: 'TEAM_INVITATION_REQUIRED' })
+    expect((await send()).status).toBe(403)
+    expect(state.rows.get(member)).toHaveLength(1)
+    expect(state.rows.get(invitation)).toEqual([])
+  }
+)
+
+it('B4 personal direct grants retain access without organization membership or paid subscription', async () => {
+  Object.assign(state.rows.get(workspace)![0], {
+    billingOwnerType: 'user',
+    billingOwnerOrganizationId: null,
+    ownerId: 'owner',
+  })
+  state.active = false
+  expect((await directGrant({ organizationId: undefined })).status).toBe(200)
+  expect(state.lockEvents).toEqual(['workspace'])
+  expect(state.rows.get(member)).toHaveLength(1)
+  expect(state.rows.get(permissions)).toEqual([
+    expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' }),
+  ])
+})
+
+it('B4 rejects an obsolete selected team even when the actor administers the current workspace', async () => {
+  existingGuest()
+  expect((await directGrant({ organizationId: 'previous-team' })).status).toBe(409)
+  expect(state.rows.get(permissions)).toEqual([])
+})

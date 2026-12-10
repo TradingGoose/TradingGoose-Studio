@@ -996,6 +996,24 @@ export function WorkspaceInviteModal({
               const userPermission = userPermissions.find((up) => up.email === email)
               const permissionType = userPermission?.permissionType || 'read'
 
+              if (organizationId) {
+                const grantResponse = await fetch('/api/workspaces/members', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    workspaceId: resolvedWorkspaceId,
+                    organizationId,
+                    userEmail: email,
+                    permission: permissionType,
+                  }),
+                })
+                const grantData = await grantResponse.json()
+                if (grantResponse.ok) return true
+                if (grantData.code !== 'TEAM_INVITATION_REQUIRED') {
+                  throw new Error(grantData.error || 'Failed to grant workspace access')
+                }
+              }
+
               const response = await fetch(
                 organizationId
                   ? `/api/organizations/${organizationId}/invitations?batch=true`
@@ -1041,7 +1059,8 @@ export function WorkspaceInviteModal({
               }
 
               return true
-            } catch {
+            } catch (error) {
+              if (error instanceof Error) setErrorMessage(error.message)
               if (!invalidEmails.includes(email)) {
                 failedInvites.push(email)
               }
@@ -1070,7 +1089,11 @@ export function WorkspaceInviteModal({
           }
 
           setInvalidEmails([])
-          setSuccessMessage('Invitations sent successfully!')
+          setSuccessMessage(
+            organizationId
+              ? 'Workspace access granted or invitation sent successfully!'
+              : 'Invitations sent successfully!'
+          )
           setTimeout(() => setSuccessMessage(null), 4000)
         }
       } catch (err) {
