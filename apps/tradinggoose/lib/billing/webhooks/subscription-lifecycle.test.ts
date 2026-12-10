@@ -24,6 +24,7 @@ const f = vi.hoisted(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   return {
     tables: {} as Tables,
+    sessionUserId: 'owner-B',
     stripeSubscriptions: [] as Stripe.Subscription[],
     tail: Promise.resolve(),
     held: false,
@@ -254,7 +255,7 @@ vi.mock('@/lib/auth/database', async () => {
   }
 })
 vi.mock('@/lib/auth', () => ({
-  getSession: async () => ({ user: { id: 'owner-B' } }),
+  getSession: async () => ({ user: { id: f.sessionUserId } }),
   auth: { handler: f.native, api: { updateOrganization: f.profile } },
   createOAuthAuth: vi.fn(),
   createOrganizationWithAuth: vi.fn(),
@@ -361,6 +362,7 @@ function personal() {
   return value
 }
 async function nativeFixture(userId = 'owner-B') {
+  f.sessionUserId = userId
   const auth = betterAuth({
     ...configuredAuth.options,
     database: memoryAdapter(f.tables),
@@ -379,7 +381,12 @@ async function nativeFixture(userId = 'owner-B') {
   f.native.mockImplementation((request: Request) => auth.handler(request))
   return {
     auth,
-    upgrade: (referenceId: string, customerType: 'user' | 'organization', seats?: number) =>
+    upgrade: (
+      referenceId: string,
+      customerType: 'user' | 'organization',
+      seats?: number,
+      annual?: boolean
+    ) =>
       handleAuthRequest(
         new Request('http://localhost:3000/api/auth/subscription/upgrade', {
           method: 'POST',
@@ -388,7 +395,8 @@ async function nativeFixture(userId = 'owner-B') {
             plan: f.tables.system_billing_tier[0].id,
             referenceId,
             customerType,
-            ...(seats ? { seats } : {}),
+            ...(seats !== undefined ? { seats } : {}),
+            ...(annual ? { annual } : {}),
             successUrl: '/workspace',
             cancelUrl: '/workspace',
             disableRedirect: true,
@@ -476,6 +484,7 @@ beforeEach(() => {
   f.held = false
   f.lifecycleHeld = false
   f.failCommit = false
+  f.sessionUserId = 'owner-B'
   f.stripeSubscriptions = []
   f.failure = ''
   f.retrieve.mockReset()
@@ -1841,6 +1850,182 @@ describe('J2 authoritative initialized native updates', () => {
         ).status
       ).toBe(500)
       expect(f.tables).toEqual(before)
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+})
+
+describe('K1 personal quantity before native charging', () => {
+  function personalPurchase(payg: boolean) {
+    const created = personal()
+    Object.assign(f.tables.system_billing_tier[0], {
+      isDefault: payg,
+      monthlyPriceUsd: payg ? '0' : '49',
+      yearlyPriceUsd: payg ? '0' : '490',
+      includedUsageLimitUsd: payg ? '0' : '10',
+    })
+    if (!payg)
+      f.tables.system_billing_tier.push({
+        ...f.tables.system_billing_tier[0],
+        id: 'tier_default',
+        isDefault: true,
+        monthlyPriceUsd: '0',
+        yearlyPriceUsd: '0',
+        includedUsageLimitUsd: '0',
+        stripeMonthlyPriceId: null,
+        stripeYearlyPriceId: null,
+      })
+    f.tables.subscription.push({
+      id: 'local_default',
+      referenceId: 'user_123',
+      referenceType: 'user',
+      billingTierId: payg ? 'tier_personal' : 'tier_default',
+      plan: payg ? 'tier_personal' : 'tier_default',
+      status: 'active',
+      stripeCustomerId: null,
+      stripeSubscriptionId: null,
+      metadata: { source: 'default-tier' },
+    })
+    return created
+  }
+  const purchases = [false, true].flatMap((payg) =>
+    [false, true].map((annual) => ({ payg, annual }))
+  )
+
+  it.each(purchases.flatMap((purchase) => [undefined, 1].map((seats) => ({ ...purchase, seats }))))(
+    'K1.1 native personal PAYG=$payg annual=$annual seats=$seats charges one and initializes once',
+    async ({ payg, annual, seats }) => {
+      const created = personalPurchase(payg)
+      const native = await nativeFixture('user_123')
+      expect((await native.upgrade('user_123', 'user', seats, annual)).status).toBe(200)
+      expect(f.checkoutCreate).toHaveBeenCalledOnce()
+      const params = f.checkoutCreate.mock.calls[0][0]
+      const price = annual ? 'price_yearly' : 'price_monthly'
+      expect(params.line_items).toEqual([{ price, quantity: 1 }])
+      expect(params.customer).toBe('cus_personal')
+      const sub = stripeObject(created)
+      sub.items.data[0].quantity = params.line_items[0].quantity
+      sub.items.data[0].price.id = price
+      sub.items.data[0].price.recurring!.interval = annual ? 'year' : 'month'
+      sub.metadata = params.subscription_data.metadata
+      f.retrieve.mockResolvedValue(sub)
+      const completed = {
+        ...created,
+        type: 'checkout.session.completed',
+        data: {
+          object: {
+            mode: 'subscription',
+            subscription: sub.id,
+            client_reference_id: params.client_reference_id,
+            metadata: params.metadata,
+          },
+        },
+      } as unknown as Stripe.Event
+      expect((await native.deliver(completed)).status).toBe(200)
+      expect((await native.deliver(completed)).status).toBe(200)
+      expect(f.tables.subscription.filter((row) => row.stripeSubscriptionId === sub.id)).toEqual([
+        expect.objectContaining({
+          referenceType: 'user',
+          referenceId: 'user_123',
+          billingTierId: 'tier_personal',
+          stripeCustomerId: 'cus_personal',
+          seats: 1,
+          billingInterval: annual ? 'year' : 'month',
+          metadata: expect.objectContaining({ initializedStripeSubscriptionId: sub.id }),
+        }),
+      ])
+      expect(f.tables.user[0].stripeCustomerId).toBe('cus_personal')
+      expect(f.tables.user_stats[0]).toMatchObject({
+        currentPeriodCost: '0',
+        grantedOnboardingAllowanceUsd: '7',
+      })
+      expect(f.writes.mock.calls.filter(([, table]) => table === 'user_stats')).toHaveLength(1)
+      expect(f.mail).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.each(purchases)(
+    'K1.2 native personal PAYG=$payg annual=$annual rejects two before any native purchase effects',
+    async ({ payg, annual }) => {
+      personalPurchase(payg)
+      const native = await nativeFixture('user_123')
+      const before = structuredClone(f.tables)
+      const response = await native.upgrade('user_123', 'user', 2, annual)
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({
+        error: 'Personal subscriptions require exactly one seat',
+      })
+      expect(f.native).not.toHaveBeenCalled()
+      expect(f.checkoutCreate).not.toHaveBeenCalled()
+      expect(f.portal).not.toHaveBeenCalled()
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.tables).toEqual(before)
+      expect(f.writes).not.toHaveBeenCalled()
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([undefined, 1])(
+    'K1.3 native personal plan change with seats=%s keeps one unit and canonical Customer',
+    async (seats) => {
+      const created = personal()
+      f.tables.user[0].stripeCustomerId = 'cus_personal'
+      const sub = stripeObject(created)
+      const native = await nativeFixture('user_123')
+      expect((await native.deliver(created)).status).toBe(200)
+      const initialized = structuredClone(f.tables.subscription[0])
+      f.tables.user_stats[0].currentPeriodCost = '4'
+      f.mail.mockClear()
+      f.writes.mockClear()
+      f.stripeSubscriptions = [sub]
+      f.tables.system_billing_tier.unshift({
+        ...f.tables.system_billing_tier[0],
+        id: 'tier_next',
+        stripeMonthlyPriceId: 'price_next',
+        stripeYearlyPriceId: 'price_next_yearly',
+      })
+      expect((await native.upgrade('user_123', 'user', 2)).status).toBe(400)
+      expect(f.portal).not.toHaveBeenCalled()
+      const annual = seats === 1
+      const price = annual ? 'price_next_yearly' : 'price_next'
+      expect((await native.upgrade('user_123', 'user', seats, annual)).status).toBe(200)
+      expect(f.portal).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          customer: 'cus_personal',
+          flow_data: expect.objectContaining({
+            type: 'subscription_update_confirm',
+            subscription_update_confirm: expect.objectContaining({
+              subscription: sub.id,
+              items: [expect.objectContaining({ price, quantity: 1 })],
+            }),
+          }),
+        })
+      )
+      expect(f.checkoutCreate).not.toHaveBeenCalled()
+      sub.items.data[0].price.id = price
+      sub.items.data[0].price.recurring!.interval = annual ? 'year' : 'month'
+      expect(
+        (
+          await native.deliver({
+            ...created,
+            type: 'customer.subscription.updated',
+          } as Stripe.Event)
+        ).status
+      ).toBe(200)
+      expect(f.tables.subscription[0]).toMatchObject({
+        id: initialized.id,
+        billingTierId: 'tier_next',
+        stripeCustomerId: 'cus_personal',
+        stripeSubscriptionId: sub.id,
+        seats: 1,
+        metadata: initialized.metadata,
+      })
+      expect(f.tables.user_stats[0]).toMatchObject({
+        currentPeriodCost: '4',
+        grantedOnboardingAllowanceUsd: '7',
+      })
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.writes.mock.calls.every(([, table]) => table === 'subscription')).toBe(true)
       expect(f.mail).not.toHaveBeenCalled()
     }
   )

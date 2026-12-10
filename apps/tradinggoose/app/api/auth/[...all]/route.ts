@@ -99,6 +99,13 @@ async function prepareSubscriptionUpgrade(request: Request): Promise<Request | R
     return Response.json({ error: 'Billing tier is unavailable' }, { status: 403 })
   }
 
+  if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1) {
+    return Response.json(
+      { error: 'Personal subscriptions require exactly one seat' },
+      { status: 400 }
+    )
+  }
+
   const existingSubscription = await getActiveSubscriptionForReference({
     referenceType: tier.ownerType,
     referenceId,

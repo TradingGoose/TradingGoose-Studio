@@ -241,6 +241,33 @@ describe('/api/auth/[...all] route', () => {
     expect(mockAuthHandler).toHaveBeenCalledTimes(1)
   })
 
+  it.each([2, 0, -1, 1.5, null, '1'])(
+    'K1 rejects unsupported personal seats=%s before subscription work or native dispatch',
+    async (seats) => {
+      mockGetBillingTierById.mockResolvedValue({
+        id: 'personal',
+        status: 'active',
+        isPublic: true,
+        ownerType: 'user',
+      })
+      const { handleAuthRequest } = await import('./route')
+      const response = await handleAuthRequest(
+        new Request('http://localhost/api/auth/subscription/upgrade', {
+          method: 'POST',
+          body: JSON.stringify({ plan: 'personal', referenceId: 'user-1', seats }),
+        })
+      )
+      expect(response.status).toBe(400)
+      await expect(response.json()).resolves.toEqual({
+        error: 'Personal subscriptions require exactly one seat',
+      })
+      expect(mockAuthorizeSubscriptionReference).toHaveBeenCalled()
+      expect(mockGetActiveSubscriptionForReference).not.toHaveBeenCalled()
+      expect(mockAuthHandler).not.toHaveBeenCalled()
+      expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
+    }
+  )
+
   it('starts first-subscription Checkout without requiring a Billing Portal configuration', async () => {
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
     mockEnsurePlanChangePortalConfiguration.mockRejectedValue(
