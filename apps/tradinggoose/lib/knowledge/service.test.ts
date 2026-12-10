@@ -25,7 +25,10 @@ vi.mock('@/lib/permissions/utils', () => ({
   getUserEntityPermissions: async () => 'write',
   checkWorkspaceAccess: async () => ({ canWrite: true }),
 }))
-vi.mock('@/lib/knowledge/documents/service', () => ({ enqueueDocumentProcessingJobs: vi.fn() }))
+vi.mock('@/lib/knowledge/documents/service', () => ({
+  enqueueDocumentProcessingJobs: vi.fn(),
+  deleteDocumentRecordsInTransaction: async () => ({ result: [], fileUrls: [] }),
+}))
 vi.mock('@/lib/knowledge/documents/storage', () => ({
   copyKnowledgeDocumentFile: vi.fn(),
   deleteKnowledgeDocumentFiles: vi.fn(),

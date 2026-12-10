@@ -108,7 +108,7 @@ vi.mock('@tradinggoose/db', () => ({
       where: (condition: any) => {
         const remove = () => {
           if (table === pendingExecution) {
-            expect(state.locked).toBe(false)
+            expect(state.locked).toBe(true)
             return []
           }
           expect(state.locked).toBe(true)

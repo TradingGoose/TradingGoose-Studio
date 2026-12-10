@@ -9,6 +9,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { withWorkspaceStorage } from '@/lib/billing/storage'
+import type { StorageTransaction } from '@/lib/billing/storage/tracking'
 import type { EmbeddingScope } from '@/lib/embeddings/utils'
 import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
@@ -39,21 +40,6 @@ type DocumentDeletionTarget = {
   knowledgeBaseId: string
   fileUrl: string
   fileSize: number
-}
-
-async function deleteQueuedDocumentExecutions(documentIds: string[]) {
-  await Promise.all(
-    documentIds.map((documentId) =>
-      db
-        .delete(pendingExecution)
-        .where(
-          and(
-            eq(pendingExecution.executionType, 'document'),
-            sql<boolean>`${pendingExecution.id} like ${`document_processing:${documentId}:%`}`
-          )
-        )
-    )
-  )
 }
 
 async function getUnreferencedDocumentFileUrls(
@@ -88,31 +74,49 @@ async function getUnreferencedDocumentFileUrls(
   return fileUrls.filter((fileUrl) => !stillReferenced.has(fileUrl))
 }
 
-async function deleteDocumentTargets(targets: DocumentDeletionTarget[], requestId: string) {
+export async function deleteDocumentRecordsInTransaction(
+  targets: DocumentDeletionTarget[],
+  tx: StorageTransaction
+) {
   const targetIds = targets.map((target) => target.id)
+  if (!targetIds.length) return { result: [], fileUrls: [] }
+  // Processing locks the queue marker before the document; deletion uses the same order.
+  await Promise.all(
+    targetIds.map((documentId) =>
+      tx
+        .delete(pendingExecution)
+        .where(
+          and(
+            eq(pendingExecution.executionType, 'document'),
+            sql<boolean>`${pendingExecution.id} like ${`document_processing:${documentId}:%`}`
+          )
+        )
+    )
+  )
+  await tx.delete(embedding).where(inArray(embedding.documentId, targetIds))
+  const result = await tx
+    .delete(document)
+    .where(inArray(document.id, targetIds))
+    .returning({ id: document.id })
+  const ids = new Set(result.map((row) => row.id))
+  const fileUrls = await getUnreferencedDocumentFileUrls(
+    targets.filter((target) => ids.has(target.id)),
+    tx
+  )
+  return { result, fileUrls }
+}
+
+async function deleteDocumentTargets(targets: DocumentDeletionTarget[]) {
   const bases = await db
     .select({ workspaceId: knowledgeBase.workspaceId })
     .from(knowledgeBase)
     .where(inArray(knowledgeBase.id, [...new Set(targets.map((target) => target.knowledgeBaseId))]))
   const { result, fileUrls } = await withWorkspaceStorage(
     bases.map((base) => base.workspaceId),
-    async (tx) => {
-      await tx.delete(embedding).where(inArray(embedding.documentId, targetIds))
-      const result = await tx
-        .delete(document)
-        .where(and(inArray(document.id, targetIds), isNull(document.deletedAt)))
-        .returning({ id: document.id })
-      const ids = new Set(result.map((row) => row.id))
-      const fileUrls = await getUnreferencedDocumentFileUrls(
-        targets.filter((target) => ids.has(target.id)),
-        tx
-      )
-      return { result, fileUrls }
-    }
+    (tx) => deleteDocumentRecordsInTransaction(targets, tx)
   )
   const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
   await deleteKnowledgeDocumentFiles(fileUrls)
-  await deleteQueuedDocumentExecutions(result.map((row) => row.id))
   return result.map((row) => ({ ...row, deletedAt: new Date() }))
 }
 
@@ -496,6 +500,18 @@ export async function createDocumentRecords(
     if (!(await checkWorkspaceAccess(kb.workspaceId, userId, tx)).canWrite) {
       throw new Error('Write access to workspace required')
     }
+    const [liveBase] = await tx
+      .select({ id: knowledgeBase.id })
+      .from(knowledgeBase)
+      .where(
+        and(
+          eq(knowledgeBase.id, knowledgeBaseId),
+          eq(knowledgeBase.workspaceId, kb.workspaceId),
+          isNull(knowledgeBase.deletedAt)
+        )
+      )
+      .limit(1)
+    if (!liveBase) throw new Error('Knowledge base not found')
     const now = new Date()
     const documentRecords = []
     const returnData: DocumentData[] = []
@@ -807,7 +823,7 @@ export async function bulkDocumentOperation(
   }>
 
   if (operation === 'delete') {
-    updateResult = await deleteDocumentTargets(documentsToUpdate, requestId)
+    updateResult = await deleteDocumentTargets(documentsToUpdate)
   } else {
     // Handle bulk enable/disable
     const enabled = operation === 'enable'
@@ -1054,7 +1070,7 @@ export async function deleteDocument(
     throw new Error(`Document ${documentId} not found`)
   }
 
-  await deleteDocumentTargets([documentToDelete], requestId)
+  await deleteDocumentTargets([documentToDelete])
 
   logger.info(`[${requestId}] Document deleted: ${documentId}`)
 

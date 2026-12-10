@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import {
   customTools,
+  document,
   knowledgeBase,
   layoutMaps,
   mcpServers,
@@ -127,6 +128,7 @@ export async function deleteSavedEntity(
 ): Promise<boolean> {
   if ((await resolveEntityWorkspaceId(entityKind, entityId)) !== workspaceId) return false
 
+  let documentFileUrls: string[] = []
   const deleted = await runYjsDrainFencedTransaction({ sessionIds: [entityId] }, async (tx) => {
     if (entityKind !== 'knowledge_base') await lockSavedEntityList(tx, entityKind, workspaceId)
     if (entityKind !== 'knowledge_base') {
@@ -159,6 +161,22 @@ export async function deleteSavedEntity(
               ])
             )
             .returning({ id: knowledgeBase.id })
+          if (row) {
+            const targets = await tx
+              .select({
+                id: document.id,
+                knowledgeBaseId: document.knowledgeBaseId,
+                fileUrl: document.fileUrl,
+                fileSize: document.fileSize,
+              })
+              .from(document)
+              .where(eq(document.knowledgeBaseId, row.id))
+            const { deleteDocumentRecordsInTransaction } = await import(
+              '@/lib/knowledge/documents/service'
+            )
+            const cleanup = await deleteDocumentRecordsInTransaction(targets, tx)
+            documentFileUrls = cleanup.fileUrls
+          }
           return Boolean(row)
         },
         tx
@@ -172,7 +190,13 @@ export async function deleteSavedEntity(
       .returning({ id: table.id })
     return Boolean(row)
   })
-  if (deleted) await refreshEntityListSession(entityKind, workspaceId)
+  if (deleted) {
+    if (entityKind === 'knowledge_base') {
+      const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
+      await deleteKnowledgeDocumentFiles(documentFileUrls)
+    }
+    await refreshEntityListSession(entityKind, workspaceId)
+  }
   return deleted
 }
 
