@@ -15,17 +15,16 @@ import { Agent, fetch as undiciFetch } from 'undici/index.js'
 export function extractStorageKey(filePath: string): string {
   let path = filePath
   while (true) {
-    path = path.split(/[?#]/)[0]
     const proxy = path.match(
       /^(?:https?:\/\/[^/]+)?\/api\/files\/serve\/(?:(?:s3|azure|vercel)\/)?(.*)$/i
     )
     if (proxy) {
-      path = decodeURIComponent(proxy[1])
+      path = decodeURIComponent(proxy[1].split(/[?#]/)[0])
       continue
     }
     const blob = path.match(/^https?:\/\/[^/]+\/(.*)$/i)
     if (blob && new URL(path).hostname.endsWith('.blob.vercel-storage.com'))
-      return decodeURIComponent(blob[1])
+      return decodeURIComponent(blob[1].split(/[?#]/)[0])
     return path
   }
 }
@@ -76,26 +75,20 @@ export function assertStorageReferenceAccess(value: unknown, context?: unknown):
   if (context !== undefined && (typeof context !== 'string' || !FILE_CONTEXTS.has(context)))
     throw new StorageAccessError()
   if (typeof value !== 'string') throw new StorageAccessError()
-  let decoded: string
   let key: string
   try {
-    decoded = decodeURIComponent(value)
-    const extracted = extractStorageKey(value)
-    if (extracted !== value.split(/[?#]/)[0] && ENCODED_PATH_CONTROL.test(extracted))
-      throw new StorageAccessError()
-    key = decodeURIComponent(extracted)
+    key = extractStorageKey(value)
+    // External URLs are still encoded; terminal object keys are already decoded data.
+    if (/^https?:\/\//i.test(key)) key = decodeURIComponent(key)
   } catch {
     throw new StorageAccessError()
   }
   if (
     ENCODED_PATH_CONTROL.test(key) ||
-    [decoded, key].some(
-      (path) =>
-        path.includes(String.fromCharCode(0)) ||
-        path.includes(String.fromCharCode(92)) ||
-        path.toLowerCase().startsWith('file:') ||
-        path.split(/[/?#]/).some((part) => part === '.' || part === '..')
-    )
+    key.includes(String.fromCharCode(0)) ||
+    key.includes(String.fromCharCode(92)) ||
+    key.toLowerCase().startsWith('file:') ||
+    key.split('/').some((part) => part === '.' || part === '..')
   )
     throw new StorageAccessError()
 }

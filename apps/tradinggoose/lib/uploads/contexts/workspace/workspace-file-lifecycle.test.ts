@@ -36,6 +36,8 @@ const f = vi.hoisted(() => ({
   publicFetch: vi.fn(),
   s3: vi.fn(),
   azure: vi.fn(),
+  s3Read: vi.fn(),
+  azureRead: vi.fn(),
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -109,9 +111,13 @@ vi.mock('@/lib/uploads', async () => ({
   getServePathPrefix: () => '/api/files/serve/vercel/',
 }))
 vi.mock('@vercel/blob', () => ({ get: f.read, put: vi.fn(), del: vi.fn() }))
-vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({ getPresignedUrlWithConfig: f.s3 }))
+vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
+  getPresignedUrlWithConfig: f.s3,
+  downloadFromS3: f.s3Read,
+}))
 vi.mock('@/lib/uploads/providers/azure/azure-client', () => ({
   getPresignedUrlWithConfig: f.azure,
+  downloadFromAzure: f.azureRead,
 }))
 vi.mock('@/lib/uploads/utils/file-utils', async (original) => ({
   ...(await original<typeof import('@/lib/uploads/utils/file-utils')>()),
@@ -158,7 +164,9 @@ beforeEach(() => {
   f.read.mockImplementation(async () => ({ statusCode: 200, stream: new Response('content').body }))
   f.s3.mockResolvedValue('https://provider.example/s3?native=token')
   f.azure.mockResolvedValue('https://provider.example/azure?native=token')
-  f.external.mockResolvedValue(Response.json({ pages: [] }))
+  f.s3Read.mockResolvedValue(Buffer.from('content'))
+  f.azureRead.mockResolvedValue(Buffer.from('content'))
+  f.external.mockImplementation(async () => Response.json({ pages: [] }))
   f.publicFetch.mockResolvedValue(new Response('public'))
   vi.stubGlobal('fetch', f.external)
 })
@@ -559,12 +567,113 @@ it('E1 preserves genuine external/general aliases, S3/Azure extraction and works
   ).toBe(403)
   expect(f.read).not.toHaveBeenCalled()
 })
+it.each(['folder/../private', 'folder/%252e%252e/private', 'folder/%255cprivate', '%2fprivate'])(
+  'E1 preserves invalid terminal-path rejection through nested proxies: %s',
+  (path) => {
+    expect(() => assertStorageReferenceAccess(proxy(proxy(path)))).toThrow('denied')
+  }
+)
+
+const filenames = [
+  'report#1.txt',
+  'report?1.txt',
+  'report%1.txt',
+  'report%zz.txt',
+  'report%23.txt',
+  'report?workspaceId=other#1%zz.txt',
+]
+it.each(filenames)(
+  'F1 preserves exact terminal %s across actual parsing and signed workspace downloads',
+  async (filename) => {
+    const exact = `${workspaceId}/123456-abc-${filename}`
+    f.rows[0].key = exact
+    const nativeUrl = `https://store.private.blob.vercel-storage.com/${encodeURIComponent(exact)}?download=1#fragment`
+    for (const reference of [
+      exact,
+      proxy(exact),
+      proxy(proxy(exact)),
+      nativeUrl,
+      proxy(nativeUrl),
+    ]) {
+      expect(extractStorageKey(reference)).toBe(exact)
+      expect(() => assertStorageReferenceAccess(reference)).not.toThrow()
+      expect((await parse(request('/api/files/parse', { filePath: reference }))).status).toBe(200)
+      expect(f.read).toHaveBeenLastCalledWith(exact, {
+        access: 'private',
+        token: 'mock-blob-token',
+      })
+      for (const issuer of ['generic', 'Mistral', 'Fireflies', 'workspace']) {
+        f.external.mockClear()
+        const url = await issue(issuer, reference)
+        expect(
+          await verifyVercelDownloadToken(new URL(url).searchParams.get('downloadToken')!)
+        ).toEqual({ key: exact, context: 'workspace', sub: 'issuer' })
+        f.actor = null
+        expect((await get(url)).status).toBe(200)
+        expect(f.read).toHaveBeenLastCalledWith(exact, {
+          access: 'private',
+          token: 'mock-blob-token',
+        })
+        f.actor = 'issuer'
+      }
+    }
+    const url = await generatePresignedDownloadUrl(nativeUrl, 'workspace', 300, 'issuer')
+    f.read.mockClear()
+    f.actor = null
+    f.allowed = []
+    expect((await get(url)).status).toBe(403)
+    f.allowed = ['issuer']
+    f.rows = []
+    expect((await get(url)).status).toBe(403)
+    expect(f.read).not.toHaveBeenCalled()
+  }
+)
+it.each(
+  ['s3', 'azure', 'vercel'].flatMap((provider) =>
+    filenames.map((filename) => ({ provider, filename }))
+  )
+)(
+  'F1 $provider general parse and Mistral preserve exact $filename',
+  async ({ provider, filename }) => {
+    f.provider = provider
+    const exact = `1730000000000-${filename}`
+    const reference = `/api/files/serve/${provider}/${encodeURIComponent(exact)}?context=general#fragment`
+    const read = provider === 's3' ? f.s3Read : provider === 'azure' ? f.azureRead : f.read
+    expect(extractStorageKey(reference)).toBe(exact)
+    for (const filePath of [exact, reference]) {
+      expect((await parse(request('/api/files/parse', { filePath }))).status).toBe(200)
+      expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object))
+    }
+    const url = await issue('Mistral', reference)
+    if (provider === 'vercel') {
+      expect(
+        await verifyVercelDownloadToken(new URL(url).searchParams.get('downloadToken')!)
+      ).toMatchObject({ key: exact, context: 'general' })
+      f.actor = null
+      expect((await get(url)).status).toBe(200)
+      expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object))
+    } else {
+      expect(provider === 's3' ? f.s3 : f.azure).toHaveBeenLastCalledWith(
+        exact,
+        expect.any(Object),
+        300
+      )
+      expect(url).toBe(`https://provider.example/${provider}?native=token`)
+    }
+  }
+)
 it.each([
-  'folder/../private',
-  'folder/%252e%252e/private',
-  'folder/%255cprivate',
-  '%2fprivate',
-  'broken%zz',
-])('E1 preserves invalid terminal-path rejection through nested proxies: %s', (path) => {
-  expect(() => assertStorageReferenceAccess(proxy(proxy(path)))).toThrow('denied')
+  '/api/files/serve/vercel/broken%zz',
+  proxy('/api/files/serve/vercel/broken%zz'),
+  'https://store.private.blob.vercel-storage.com/broken%zz',
+  '/api/files/serve/vercel/folder%2F..%2Fprivate',
+  '/api/files/serve/vercel/%252fprivate',
+  '/api/files/serve/vercel/folder%5Cprivate',
+  '/api/files/serve/vercel/folder%00private',
+])('F1 rejects malformed or dangerous encoded layer %s before providers', async (reference) => {
+  expect(() => assertStorageReferenceAccess(reference)).toThrow('denied')
+  expect((await parse(request('/api/files/parse', { filePath: reference }))).status).toBe(403)
+  expect((await download(request('/api/files/download', { key: reference }))).status).toBe(403)
+  expect(f.read).not.toHaveBeenCalled()
+  expect(f.external).not.toHaveBeenCalled()
 })

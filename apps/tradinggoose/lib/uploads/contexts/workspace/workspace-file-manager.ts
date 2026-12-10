@@ -242,21 +242,24 @@ export async function resolveAuthorizedWorkspaceFileReference(
   actorUserId: string | undefined
 ): Promise<WorkspaceFileRecord | null> {
   assertStorageReferenceAccess(reference)
-  const url = new URL(reference, 'https://storage-reference.invalid')
+  const url =
+    /^https?:\/\//i.test(reference) || reference.startsWith('/api/files/serve/')
+      ? new URL(reference, 'https://storage-reference.invalid')
+      : null
   const key = extractStorageKey(reference)
   if (/^https?:/i.test(key)) return null
   const [file] = await db.select().from(workspaceFile).where(eq(workspaceFile.key, key)).limit(1)
   if (!file) {
-    if (isWorkspaceFileKey(key) || url.searchParams.get('context') === 'workspace')
+    if (isWorkspaceFileKey(key) || url?.searchParams.get('context') === 'workspace')
       throw new StorageAccessError()
     return null
   }
   if (!actorUserId || !(await checkWorkspaceAccess(file.workspaceId, actorUserId)).hasAccess)
     throw new StorageAccessError()
   if (
-    (url.searchParams.has('workspaceId') &&
+    (url?.searchParams.has('workspaceId') &&
       url.searchParams.get('workspaceId') !== file.workspaceId) ||
-    (url.searchParams.has('fileId') && url.searchParams.get('fileId') !== file.id)
+    (url?.searchParams.has('fileId') && url.searchParams.get('fileId') !== file.id)
   )
     throw new StorageAccessError()
   return { ...file, path: reference }

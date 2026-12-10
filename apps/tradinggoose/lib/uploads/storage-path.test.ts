@@ -49,9 +49,12 @@ beforeEach(() => {
   fixture.fetch.mockReset().mockImplementation(fixture.nativeFetch)
 })
 
-it.each(['folder/../private', 'broken%zz'])('rejects inaccessible file reference %s', (value) => {
-  expect(() => assertStorageReferenceAccess(value)).toThrow()
-})
+it.each(['folder/../private', '/api/files/serve/broken%zz'])(
+  'rejects inaccessible file reference %s',
+  (value) => {
+    expect(() => assertStorageReferenceAccess(value)).toThrow()
+  }
+)
 it.each([
   '127.0.0.1',
   '2130706433',
