@@ -8,6 +8,11 @@ import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
+import {
+  reserveOrganizationInvitations,
+  validateSeatAvailability,
+} from '@/lib/billing/validation/seat-management'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { handleAuthRequest } from '@/app/api/auth/[...all]/route'
 import { POST as portalRoute } from '@/app/api/billing/portal/route'
 import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
@@ -19,6 +24,7 @@ const f = vi.hoisted(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   return {
     tables: {} as Tables,
+    stripeSubscriptions: [] as Stripe.Subscription[],
     tail: Promise.resolve(),
     held: false,
     lifecycleHeld: false,
@@ -168,8 +174,10 @@ function store(read: () => Tables, scope: string) {
         },
       }),
     }),
-    insert: () => {
-      throw new Error('Only the native adapter may create subscriptions')
+    insert: (table: Parameters<typeof getTableName>[0]) => {
+      if (getTableName(table) !== 'invitation')
+        throw new Error('Only the native adapter may create subscriptions')
+      return { values: async (rows: Row[]) => read().invitation.push(...rows) }
     },
   }
 }
@@ -263,12 +271,14 @@ vi.mock('@/lib/logs/console/logger', () => ({
 }))
 vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: async () => ({ billingEnabled: true }),
+  isBillingEnabledForRuntime: async () => true,
   BILLING_DISABLED_ERROR: 'Disabled',
 }))
 vi.mock('@/lib/system-services/stripe-runtime', () => ({
   createStripeClientProxy: () => ({
     webhooks: { constructEventAsync: f.verify },
-    subscriptions: { retrieve: f.retrieve, list: async () => ({ data: [] }) },
+    subscriptions: { retrieve: f.retrieve, list: async () => ({ data: f.stripeSubscriptions }) },
+    billingPortal: { sessions: { create: f.portal } },
     customers: {
       create: f.customerCreate,
       search: f.customerSearch,
@@ -466,6 +476,7 @@ beforeEach(() => {
   f.held = false
   f.lifecycleHeld = false
   f.failCommit = false
+  f.stripeSubscriptions = []
   f.failure = ''
   f.retrieve.mockReset()
   f.verify.mockReset()
@@ -1667,6 +1678,169 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       )
       expect(f.tables).toEqual(before)
       expect(f.writes).not.toHaveBeenCalled()
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+})
+
+describe('J2 authoritative initialized native updates', () => {
+  it.each(['fixed', 'adjustable'])(
+    'J2.1 native %s confirmation synchronizes after an invitation consumes the old capacity',
+    async (seatMode) => {
+      f.tables.organization[0].stripeCustomerId = 'cus_team'
+      const created = event()
+      const sub = stripeObject(created)
+      const native = await nativeFixture()
+      expect((await native.deliver(created)).status).toBe(200)
+      const initialized = structuredClone(f.tables.subscription[0])
+      f.tables.organization_billing_ledger[0].currentPeriodCost = '4'
+      f.mail.mockClear()
+      f.render.mockClear()
+      f.writes.mockClear()
+      f.stripeSubscriptions = [sub]
+      f.tables.system_billing_tier.unshift({
+        ...f.tables.system_billing_tier[0],
+        id: 'tier_two_seats',
+        displayName: 'Two seat team',
+        stripeMonthlyPriceId: 'price_two',
+        stripeYearlyPriceId: 'price_two_yearly',
+        seatMode,
+        seatCount: 2,
+        seatMaximum: seatMode === 'fixed' ? 2 : 8,
+      })
+      expect((await native.upgrade('org_123', 'organization', 2)).status).toBe(200)
+      expect(f.portal).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          customer: 'cus_team',
+          flow_data: expect.objectContaining({
+            type: 'subscription_update_confirm',
+            subscription_update_confirm: expect.objectContaining({
+              subscription: sub.id,
+              items: [expect.objectContaining({ price: 'price_two', quantity: 2 })],
+            }),
+          }),
+        })
+      )
+      const reserve = (email: string) =>
+        withOrganizationAdmission({ organizationId: 'org_123' }, (tx) =>
+          reserveOrganizationInvitations(tx, {
+            organizationId: 'org_123',
+            inviterId: 'owner-B',
+            emails: [email],
+            role: 'member',
+          })
+        )
+      expect(await validateSeatAvailability('org_123')).toMatchObject({
+        canInvite: true,
+        currentSeats: 2,
+        maxSeats: 5,
+      })
+      expect((await reserve('third@example.com')).invitations).toHaveLength(1)
+      expect(f.tables.invitation).toHaveLength(1)
+      sub.items.data[0].quantity = 2
+      sub.items.data[0].price.id = 'price_two'
+      sub.items.data[0].current_period_end += 500
+      const updated = { ...created, type: 'customer.subscription.updated' } as Stripe.Event
+      expect((await native.deliver(updated)).status).toBe(200)
+      expect((await native.deliver(updated)).status).toBe(200)
+      expect(f.tables.subscription[0]).toMatchObject({
+        id: initialized.id,
+        billingTierId: 'tier_two_seats',
+        plan: 'tier_two_seats',
+        seats: 2,
+        stripeCustomerId: 'cus_team',
+        stripeSubscriptionId: sub.id,
+        periodEnd: new Date(sub.items.data[0].current_period_end * 1000),
+        metadata: initialized.metadata,
+      })
+      sub.items.data[0].current_period_end += 500
+      sub.cancel_at_period_end = true
+      expect((await native.deliver(updated)).status).toBe(200)
+      expect(f.tables.subscription[0]).toMatchObject({
+        cancelAtPeriodEnd: true,
+        periodEnd: new Date(sub.items.data[0].current_period_end * 1000),
+      })
+      expect(await validateSeatAvailability('org_123')).toMatchObject({
+        canInvite: false,
+        currentSeats: 3,
+        maxSeats: 2,
+        availableSeats: 0,
+      })
+      expect((await reserve('fourth@example.com')).invitations).toEqual([])
+      expect(f.tables.invitation).toHaveLength(1)
+      expect(f.tables.member).toHaveLength(2)
+      expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
+      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe('4')
+      expect(f.writes.mock.calls.every(([, table]) => table === 'subscription')).toBe(true)
+      expect(f.mail).not.toHaveBeenCalled()
+      expect(f.render).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(
+    ['created', 'updated'].flatMap((delivery) =>
+      ['configured-quantity', 'occupied-seats'].map((violation) => ({ delivery, violation }))
+    )
+  )(
+    'J2.2 first initialization through $delivery still rejects $violation and recovers on redelivery',
+    async ({ delivery, violation }) => {
+      f.tables.organization[0].stripeCustomerId = 'cus_team'
+      const created = event()
+      const sub = stripeObject(created)
+      const native = await nativeFixture()
+      if (delivery === 'updated') {
+        sub.status = 'incomplete'
+        expect((await native.deliver(created)).status).toBe(200)
+      }
+      if (violation === 'occupied-seats')
+        f.tables.invitation.push({ id: 'pending', organizationId: 'org_123', status: 'pending' })
+      sub.status = 'active'
+      sub.items.data[0].quantity = violation === 'configured-quantity' ? 9 : 2
+      const value = { ...created, type: `customer.subscription.${delivery}` } as Stripe.Event
+      const before = structuredClone(f.tables)
+      expect((await native.deliver(value)).status).toBe(500)
+      expect(f.tables).toEqual(before)
+      expect(f.mail).not.toHaveBeenCalled()
+      expect(f.render).not.toHaveBeenCalled()
+      f.tables.invitation = []
+      sub.items.data[0].quantity = 2
+      f.writes.mockClear()
+      expect((await native.deliver(value)).status).toBe(200)
+      expect((await native.deliver(value)).status).toBe(200)
+      expect(f.tables.subscription).toHaveLength(1)
+      expect(f.tables.subscription[0]).toMatchObject({
+        seats: 2,
+        metadata: { initializedStripeSubscriptionId: sub.id },
+      })
+      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe('0')
+      expect(
+        f.writes.mock.calls.filter(([, table]) => table === 'organization_billing_ledger')
+      ).toHaveLength(1)
+      expect(f.mail).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it.each(['customer', 'price'])(
+    'J2.3 an initialized marker does not bypass canonical %s validation',
+    async (invalid) => {
+      f.tables.organization[0].stripeCustomerId = 'cus_team'
+      const created = event()
+      const sub = stripeObject(created)
+      const native = await nativeFixture()
+      expect((await native.deliver(created)).status).toBe(200)
+      const before = structuredClone(f.tables)
+      f.mail.mockClear()
+      if (invalid === 'customer') sub.customer = 'cus_other'
+      else sub.items.data[0].price.id = 'price_unmapped'
+      expect(
+        (
+          await native.deliver({
+            ...created,
+            type: 'customer.subscription.updated',
+          } as Stripe.Event)
+        ).status
+      ).toBe(500)
+      expect(f.tables).toEqual(before)
       expect(f.mail).not.toHaveBeenCalled()
     }
   )

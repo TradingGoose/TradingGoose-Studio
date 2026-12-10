@@ -79,6 +79,9 @@ export async function handleSubscriptionCreated(
     if (!BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)) {
       return null
     }
+    const metadata = (record.metadata ?? {}) as Record<string, unknown>
+    if (metadata.initializedStripeSubscriptionId === input.stripeSubscription.id) return null
+
     const seats = record.seats ?? 1
     const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
     const maximum =
@@ -90,9 +93,6 @@ export async function handleSubscriptionCreated(
       const { occupied } = await getSeatOccupancy(record.referenceId, tx)
       if (seats < occupied) throw new Error('Native subscription has fewer seats than occupied')
     }
-
-    const metadata = (record.metadata ?? {}) as Record<string, unknown>
-    if (metadata.initializedStripeSubscriptionId === input.stripeSubscription.id) return null
 
     const otherActiveSubscriptions = await tx
       .select({ id: subscription.id })
