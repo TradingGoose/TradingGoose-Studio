@@ -51,7 +51,9 @@ vi.mock('@tradinggoose/db', () => ({
       set: mockUpdateSet,
     })),
   },
-  knowledgeBase: {},
+  knowledgeBase: { id: 'knowledgeBase.id', workspaceId: 'knowledgeBase.workspaceId' },
+  document: { id: 'document.id' },
+  workspaceFile: { id: 'workspaceFile.id', workspaceId: 'workspaceFile.workspaceId' },
   permissions: {},
   workflowExecutionLogs: {
     id: 'logs.id',
@@ -82,6 +84,12 @@ vi.mock('@/lib/billing/storage', () => ({
     tx: unknown
   ) => operation(tx),
 }))
+
+vi.mock('@/lib/knowledge/documents/service', () => ({
+  deleteDocumentRecordsInTransaction: vi.fn().mockResolvedValue({ result: [], fileUrls: [] }),
+}))
+vi.mock('@/lib/knowledge/documents/storage', () => ({ deleteKnowledgeDocumentFiles: vi.fn() }))
+vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn() }))
 
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: drainHarness.assets }))
 vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: drainHarness.memories }))
@@ -214,6 +222,7 @@ describe('Workspace by id route', () => {
       const query = {
         from: (table: { id: string }) => {
           if (table.id === 'workspace.id') rows = [{ id: 'workspace-1' }]
+          else if (table.id === 'workspaceFile.id' || table.id === 'document.id') rows = []
           return query
         },
         where: (value: typeof predicate) => {
@@ -221,6 +230,7 @@ describe('Workspace by id route', () => {
           return query
         },
         for: () => query,
+        innerJoin: () => query,
         limit: (value: number) => {
           limit = value
           return query

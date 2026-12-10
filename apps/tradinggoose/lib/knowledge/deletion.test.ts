@@ -1,19 +1,27 @@
 /** @vitest-environment node */
+
+import { workspaceFile } from '@tradinggoose/db/schema'
 import { getTableName, type SQL, sql } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
+import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { checkStorageQuota } from '@/lib/billing/storage/limits'
-import { getAccountStorageBytes } from '@/lib/billing/storage/tracking'
+import { getAccountStorageBytes, withWorkspaceStorage } from '@/lib/billing/storage/tracking'
 import {
   bulkDocumentOperation,
   createDocumentRecords,
   deleteDocument,
 } from '@/lib/knowledge/documents/service'
 import { deleteSavedEntity } from '@/lib/yjs/server/entity-loaders'
+import { DELETE } from '@/app/api/workspaces/[id]/route'
 import { createKnowledgeBase } from './service'
 
 const f = vi.hoisted(() => ({
   workspaces: [] as any[],
+  files: [] as any[],
+  permission: 'admin',
+  transactionPermission: 'admin',
+  active: false,
   bases: [] as any[],
   docs: [] as any[],
   embeddings: [] as any[],
@@ -36,7 +44,8 @@ const f = vi.hoisted(() => ({
   deleteFile: vi.fn(),
   logError: vi.fn(),
 }))
-vi.mock('@tradinggoose/db', () => ({
+vi.mock('@tradinggoose/db', async () => ({
+  ...(await import('@tradinggoose/db/schema')),
   db: {
     select: (...args: any[]) => {
       f.globalReads++
@@ -52,6 +61,8 @@ vi.mock('@tradinggoose/db', () => ({
       await prior
       expect(f.locked).toBe(false)
       const snapshot = structuredClone({
+        workspaces: f.workspaces,
+        files: f.files,
         bases: f.bases,
         docs: f.docs,
         embeddings: f.embeddings,
@@ -88,8 +99,23 @@ vi.mock('@/lib/uploads/core/storage-service', () => ({
 vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ error: f.logError, info: vi.fn(), warn: vi.fn(), debug: vi.fn() }),
 }))
+vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'actor' } }) }))
+vi.mock('@/lib/workspaces/service', () => ({ getUserWorkspaces: async () => f.workspaces }))
+vi.mock('@/lib/workspaces/access-revocation', () => ({
+  withWorkspaceAccessMutation: async (_id: string, write: any) => {
+    f.events.push('fence')
+    return (await import('@tradinggoose/db')).db.transaction(write)
+  },
+}))
+vi.mock('@/lib/logs/execution/logger', () => ({
+  executionLogger: { settleWorkflowExecutionUsage: vi.fn() },
+}))
+vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: vi.fn() }))
+vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: vi.fn() }))
 vi.mock('@/lib/permissions/utils', () => ({
-  getUserEntityPermissions: async () => 'admin',
+  getWorkspaceById: async (id: string) => f.workspaces.find((row) => row.id === id),
+  getUserEntityPermissions: async (_actor: string, _type: string, _id: string, tx: unknown) =>
+    tx ? f.transactionPermission : f.permission,
   checkWorkspaceAccess: async (_workspace: string, actor: string, tx: unknown) => {
     expect(actor).toBe('actor')
     expect(tx).toBe(f.store)
@@ -106,11 +132,15 @@ vi.mock('@/lib/billing/settings', () => ({
   },
 }))
 vi.mock('@/lib/billing/core/subscription', () => ({
+  getPersonalEffectiveSubscription: async (userId: string) => ({
+    tier: { storageLimitGb: f.limits[userId] / 1024 ** 3 },
+  }),
   getActiveSubscriptionForReference: async ({ referenceId }: any) => ({
     tier: { storageLimitGb: f.limits[referenceId] / 1024 ** 3 },
   }),
 }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
+  SocketServerBridgeError: class SocketServerBridgeError extends Error {},
   refreshEntityListSession: async () => {
     expect(f.locked).toBe(false)
     f.events.push('refresh')
@@ -131,7 +161,7 @@ function mockStore() {
       expect(params(condition)[0]).toBe(1904202618)
       f.events.push('list')
     },
-    select: () => {
+    select: (selection?: any) => {
       let table: any
       let condition: SQL
       let locked = false
@@ -172,7 +202,7 @@ function mockStore() {
             } else if (name === 'knowledge_base') {
               rows = f.bases.filter(
                 (row) =>
-                  values.includes(row.id) &&
+                  (!text.includes('"knowledge_base"."id"') || values.includes(row.id)) &&
                   (!text.includes('"knowledge_base"."deleted_at" is null') || !row.deletedAt) &&
                   (!text.includes('"knowledge_base"."workspace_id" =') ||
                     values.includes(row.workspaceId))
@@ -180,9 +210,14 @@ function mockStore() {
             } else if (name === 'document') {
               rows = f.docs.filter((row) =>
                 joined
-                  ? values.includes(row.fileUrl) &&
-                    !row.deletedAt &&
-                    !f.bases.find((base) => base.id === row.knowledgeBaseId)?.deletedAt
+                  ? (text.includes('"knowledge_base"."workspace_id"')
+                      ? values.includes(
+                          f.bases.find((base) => base.id === row.knowledgeBaseId)?.workspaceId
+                        )
+                      : values.includes(row.fileUrl)) &&
+                    (!text.includes('"document"."deleted_at" is null') || !row.deletedAt) &&
+                    (!text.includes('"knowledge_base"."deleted_at" is null') ||
+                      !f.bases.find((base) => base.id === row.knowledgeBaseId)?.deletedAt)
                   : (!text.includes('"document"."id"') || values.includes(row.id)) &&
                     (!text.includes('"document"."knowledge_base_id"') ||
                       values.includes(row.knowledgeBaseId)) &&
@@ -196,7 +231,22 @@ function mockStore() {
                 f.events.push('account')
               }
               rows = [{ bytes: f.balances[String(values[0])] }]
-            } else if (name === 'workspace_file') rows = [{ bytes: 0 }]
+            } else if (name === 'workflow_execution_logs')
+              rows = f.active && !text.includes('workflow_id') ? [{ id: 'active' }] : []
+            else if (name === 'workspace_file')
+              rows = selection?.bytes
+                ? [
+                    {
+                      bytes: f.files
+                        .filter(
+                          (file) =>
+                            owner(f.workspaces.find((row) => row.id === file.workspaceId)) ===
+                            values[1]
+                        )
+                        .reduce((sum, file) => sum + file.size, 0),
+                    },
+                  ]
+                : f.files.filter((file) => values.includes(file.workspaceId))
             else if (name === 'stored_documents') {
               const account = String(params(table.condition)[1])
               const totals = new Map<string, number>()
@@ -234,6 +284,7 @@ function mockStore() {
         const rows = Array.isArray(input) ? input : [input]
         if (name === 'knowledge_base') f.bases.push(...rows)
         else if (name === 'document') f.docs.push(...rows)
+        else if (name === 'workspace_file') f.files.push(...rows)
         else if (name === 'knowledge_base_tag_definitions') f.tags.push(...rows)
         else throw new Error(`Unexpected insert ${name}`)
         f.events.push(`insert:${name}`)
@@ -289,6 +340,22 @@ function mockStore() {
           }
           if (name === 'embedding') {
             f.embeddings = f.embeddings.filter((row) => !ids.includes(row.documentId))
+            return []
+          }
+          if (name === 'workflow' || name === 'permissions') return []
+          if (name === 'workspace') {
+            f.files = f.files.filter((file) => !ids.includes(file.workspaceId))
+            f.workspaces = f.workspaces.filter((row) => !ids.includes(row.id))
+            return []
+          }
+          if (name === 'knowledge_base') {
+            const baseIds = f.bases
+              .filter((base) => ids.includes(base.workspaceId))
+              .map((base) => base.id)
+            f.bases = f.bases.filter((base) => !baseIds.includes(base.id))
+            f.docs = f.docs.filter((doc) => !baseIds.includes(doc.knowledgeBaseId))
+            f.embeddings = f.embeddings.filter((row) => !baseIds.includes(row.knowledgeBaseId))
+            f.tags = f.tags.filter((row) => !baseIds.includes(row.knowledgeBaseId))
             return []
           }
           expect(name).toBe('document')
@@ -350,6 +417,10 @@ beforeEach(() => {
     billingOwnerUserId: 'actor',
     billingOwnerOrganizationId: null,
   }))
+  f.files = []
+  f.permission = 'admin'
+  f.transactionPermission = 'admin'
+  f.active = false
   f.bases = []
   f.docs = []
   f.embeddings = []
@@ -371,7 +442,7 @@ beforeEach(() => {
   f.store = mockStore()
   f.deleteFile.mockImplementation(async ({ key, context }) => {
     expect(f.locked).toBe(false)
-    expect(context).toBe('knowledge-base')
+    expect(['workspace', 'knowledge-base']).toContain(context)
     f.events.push('provider')
     f.objects.delete(key)
   })
@@ -652,5 +723,202 @@ it.each(['single', 'bulk'])(
       context: 'knowledge-base',
     })
     expect(f.events.indexOf('release')).toBeLessThan(f.events.indexOf('provider'))
+  }
+)
+
+const removeWorkspace = () =>
+  DELETE(new NextRequest('http://localhost/api/workspaces/ws'), {
+    params: Promise.resolve({ id: 'ws' }),
+  })
+function seedWorkspace() {
+  seedBase()
+  f.files = [{ id: 'upload', workspaceId: 'ws', key: 'ws/upload.txt', size: 3 }]
+  f.objects.add('ws/upload.txt')
+  f.balances.actor += 3
+}
+
+it.each(
+  [true, false].flatMap((enabled) =>
+    ['user', 'organization'].map((ownerType) => ({ enabled, ownerType }))
+  )
+)(
+  'M1.1 actual workspace DELETE purges uploads and owned documents after commit; preserves shared content (billing=$enabled, owner=$ownerType)',
+  async ({ enabled, ownerType }) => {
+    seedWorkspace()
+    f.enabled = enabled
+    const account = ownerType === 'user' ? 'actor' : 'team'
+    if (ownerType === 'organization')
+      f.workspaces.forEach((row) =>
+        Object.assign(row, {
+          billingOwnerType: 'organization',
+          billingOwnerUserId: null,
+          billingOwnerOrganizationId: 'team',
+        })
+      )
+    f.bases.push(
+      { id: 'other', workspaceId: 'other-ws' },
+      { id: 'old', workspaceId: 'ws', deletedAt: new Date() }
+    )
+    f.docs.push(
+      { id: 'duplicate', knowledgeBaseId: 'kb', fileUrl: url('owned'), fileSize: 5 },
+      { id: 'shared', knowledgeBaseId: 'kb', fileUrl: url('shared'), fileSize: 7 },
+      { id: 'survivor', knowledgeBaseId: 'other', fileUrl: url('shared'), fileSize: 7 },
+      {
+        id: 'old',
+        knowledgeBaseId: 'old',
+        fileUrl: url('old'),
+        fileSize: 9,
+        deletedAt: new Date(),
+      },
+      { id: 'inline', knowledgeBaseId: 'kb', ...inline },
+      { id: 'external', knowledgeBaseId: 'kb', fileUrl: 'https://example.com/file', fileSize: 20 }
+    )
+    f.queue = f.docs.map((doc) => ({
+      id: `document_processing:${doc.id}:request`,
+      executionType: 'document',
+    }))
+    f.embeddings = f.docs.map((doc) => ({
+      documentId: doc.id,
+      knowledgeBaseId: doc.knowledgeBaseId,
+    }))
+    f.objects.add('ws/kb/shared.txt')
+    f.objects.add('ws/kb/old.txt')
+    f.balances[account] = 20
+    const response = await removeWorkspace()
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ success: true })
+    expect(f.objects).toEqual(new Set(['ws/kb/shared.txt']))
+    expect(f.deleteFile.mock.calls.map(([target]) => target)).toEqual(
+      expect.arrayContaining([
+        { key: 'ws/upload.txt', context: 'workspace' },
+        { key: 'ws/kb/owned.txt', context: 'knowledge-base' },
+        { key: 'ws/kb/old.txt', context: 'knowledge-base' },
+      ])
+    )
+    expect(f.deleteFile).toHaveBeenCalledTimes(3)
+    expect(f.workspaces.map((row) => row.id)).toEqual(['other-ws'])
+    expect(f.files).toEqual([])
+    expect(f.docs.map((row) => row.id)).toEqual(['survivor'])
+    expect(f.embeddings.map((row) => row.documentId)).toEqual(['survivor'])
+    expect(f.queue.map((row) => row.id)).toEqual(['document_processing:survivor:request'])
+    expect(f.balances[account]).toBe(enabled ? 7 : 20)
+    expect(f.deltas).toEqual(enabled ? [-13] : [])
+    expect(f.requests).toBe(1)
+    expect(f.events.lastIndexOf('delete:pending_execution')).toBeLessThan(
+      f.events.indexOf('delete:document')
+    )
+    expect(f.events.indexOf('release')).toBeLessThan(f.events.indexOf('provider'))
+  }
+)
+
+it.each([
+  'denied',
+  'revoked',
+  'last-workspace',
+  'active',
+  'pending_execution',
+  'account',
+  'workspace',
+  'commit',
+])('M1.2 %s prevents provider cleanup and preserves owned data and accounting', async (failure) => {
+  seedWorkspace()
+  if (failure === 'denied') f.permission = 'read'
+  else if (failure === 'revoked') f.transactionPermission = 'read'
+  else if (failure === 'last-workspace') f.workspaces.pop()
+  else if (failure === 'active') f.active = true
+  else f.fail = failure
+  const before = structuredClone({
+    workspaces: f.workspaces,
+    files: f.files,
+    bases: f.bases,
+    docs: f.docs,
+    queue: f.queue,
+    embeddings: f.embeddings,
+    balances: f.balances,
+  })
+  expect((await removeWorkspace()).status).toBe(
+    failure === 'denied'
+      ? 403
+      : failure === 'last-workspace'
+        ? 400
+        : failure === 'active'
+          ? 409
+          : 500
+  )
+  expect({
+    workspaces: f.workspaces,
+    files: f.files,
+    bases: f.bases,
+    docs: f.docs,
+    queue: f.queue,
+    embeddings: f.embeddings,
+    balances: f.balances,
+  }).toEqual(before)
+  expect(f.deltas).toEqual([])
+  expect(f.deleteFile).not.toHaveBeenCalled()
+  expect(f.objects.size).toBe(2)
+})
+
+it('M1.3 cleanup failure is logged after commit without reversing logical DELETE success or skipping the other context', async () => {
+  seedWorkspace()
+  f.deleteFile.mockImplementation(async ({ key }) => {
+    expect(f.locked).toBe(false)
+    expect(f.files).toEqual([])
+    expect(f.docs).toEqual([])
+    expect(f.balances.actor).toBe(0)
+    throw new Error(`cleanup failed: ${key}`)
+  })
+  expect((await removeWorkspace()).status).toBe(200)
+  expect(f.deleteFile).toHaveBeenCalledTimes(2)
+  expect(f.logError).toHaveBeenCalledTimes(2)
+  expect(f.deltas).toEqual([-8])
+  expect(f.objects.size).toBe(2)
+  expect((await removeWorkspace()).status).toBe(404)
+  expect(f.deleteFile).toHaveBeenCalledTimes(2)
+  expect(f.deltas).toEqual([-8])
+})
+
+it.each(['user', 'organization'])(
+  'M1.4 repeated %s workspace upload/delete cycles use one deletion delta and leave no owned objects',
+  async (ownerType) => {
+    const template = {
+      ...f.workspaces[0],
+      ...(ownerType === 'organization'
+        ? {
+            billingOwnerType: 'organization',
+            billingOwnerUserId: null,
+            billingOwnerOrganizationId: 'team',
+          }
+        : {}),
+    }
+    const account = ownerType === 'user' ? 'actor' : 'team'
+    for (let i = 0; i < 3; i++) {
+      f.workspaces = [{ ...template }, f.workspaces.find((row) => row.id === 'other-ws')]
+      const base = await createBase()
+      const fileUrl = url(`cycle-${i}`)
+      f.objects.add(`ws/kb/cycle-${i}.txt`)
+      f.objects.add('ws/upload.txt')
+      await withWorkspaceStorage(['ws'], async (tx) => {
+        await tx.insert(workspaceFile).values({
+          id: 'file',
+          workspaceId: 'ws',
+          key: 'ws/upload.txt',
+          size: 3,
+          name: 'file',
+          uploadedBy: 'actor',
+          type: 'text/plain',
+        })
+      })
+      await createDocumentRecords([{ ...inline, fileUrl }], base.id, 'request', 'actor')
+      expect(f.balances[account]).toBe(8)
+      const transactions = f.requests
+      expect((await removeWorkspace()).status).toBe(200)
+      expect(f.requests).toBe(transactions + 1)
+      expect(f.balances[account]).toBe(0)
+      expect(f.deltas.slice(-3)).toEqual([3, 5, -8])
+      expect(f.files).toEqual([])
+      expect(f.docs).toEqual([])
+      expect(f.objects.size).toBe(0)
+    }
   }
 )

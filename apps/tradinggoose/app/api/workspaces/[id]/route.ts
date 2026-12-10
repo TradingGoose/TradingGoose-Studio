@@ -1,10 +1,12 @@
 import {
   db,
+  document,
   knowledgeBase,
   permissions,
   workflow,
   workflowExecutionLogs,
   workspace,
+  workspaceFile,
 } from '@tradinggoose/db'
 import { and, eq, isNull } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
@@ -263,6 +265,24 @@ export async function DELETE(
           // remain workspace-owned until the workspace row is deleted below.
           await tx.delete(workflow).where(eq(workflow.workspaceId, workspaceId))
 
+          const files = await tx
+            .select({ key: workspaceFile.key })
+            .from(workspaceFile)
+            .where(eq(workspaceFile.workspaceId, workspaceId))
+          const documents = await tx
+            .select({
+              id: document.id,
+              knowledgeBaseId: document.knowledgeBaseId,
+              fileUrl: document.fileUrl,
+              fileSize: document.fileSize,
+            })
+            .from(document)
+            .innerJoin(knowledgeBase, eq(document.knowledgeBaseId, knowledgeBase.id))
+            .where(eq(knowledgeBase.workspaceId, workspaceId))
+          const { deleteDocumentRecordsInTransaction } = await import(
+            '@/lib/knowledge/documents/service'
+          )
+          const { fileUrls } = await deleteDocumentRecordsInTransaction(documents, tx)
           await tx.delete(knowledgeBase).where(eq(knowledgeBase.workspaceId, workspaceId))
 
           await tx
@@ -272,7 +292,7 @@ export async function DELETE(
             )
 
           await tx.delete(workspace).where(eq(workspace.id, workspaceId))
-          return true
+          return { workspaceKeys: [...new Set(files.map((file) => file.key))], fileUrls }
         },
         tx
       )
@@ -282,6 +302,18 @@ export async function DELETE(
         { error: 'Stop active workflow executions before deleting the workspace' },
         { status: 409 }
       )
+    const { deleteFile } = await import('@/lib/uploads/core/storage-service')
+    await Promise.all(
+      deleted.workspaceKeys.map(async (key) => {
+        try {
+          await deleteFile({ key, context: 'workspace' })
+        } catch (error) {
+          logger.error(`Failed to delete workspace file ${key}:`, error)
+        }
+      })
+    )
+    const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
+    await deleteKnowledgeDocumentFiles(deleted.fileUrls)
     return NextResponse.json({ success: true })
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)
