@@ -37,6 +37,7 @@ describe('Workspace member DELETE route', () => {
     })),
   }))
   const mockHasWorkspaceAdminAccess = vi.fn()
+  const mockGetUsersWithPermissions = vi.fn()
   const mockRunYjsDrainFencedTransaction = vi.fn()
   const mockCreateSavedEntityErrorResponse = vi.fn()
 
@@ -44,6 +45,7 @@ describe('Workspace member DELETE route', () => {
     vi.resetModules()
     vi.clearAllMocks()
     selectResults.length = 0
+    mockGetUsersWithPermissions.mockResolvedValue([])
 
     vi.doMock('@tradinggoose/db', () => ({
       db: {
@@ -82,6 +84,7 @@ describe('Workspace member DELETE route', () => {
 
     vi.doMock('@/lib/permissions/utils', () => ({
       hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
+      getUsersWithPermissions: mockGetUsersWithPermissions,
     }))
 
     vi.doMock('@/lib/workspaces/billing-owner', () => ({
@@ -94,6 +97,11 @@ describe('Workspace member DELETE route', () => {
           }
         }
       ),
+    }))
+
+    vi.doMock('@/lib/workspaces/access-revocation', () => ({
+      withWorkspaceAccessMutation: (id: string, operation: (tx: unknown) => Promise<unknown>) =>
+        mockRunYjsDrainFencedTransaction({ workspaceIds: [id] }, operation),
     }))
 
     vi.doMock('@/lib/yjs/server/snapshot-bridge', () => ({
@@ -215,5 +223,20 @@ describe('Workspace member DELETE route', () => {
     expect(response.status).toBe(503)
     expect(deleteMock).not.toHaveBeenCalled()
     expect(mockRunYjsDrainFencedTransaction).toHaveBeenCalledOnce()
+  })
+  it('C5 rejects removing a direct grant when the team role still supplies Admin access', async () => {
+    selectResults.push(
+      [{ ownerId: 'owner-1', billingOwnerType: 'organization', billingOwnerUserId: null }],
+      [{ userId: 'user-2', permissionType: 'read' }]
+    )
+    mockGetUsersWithPermissions.mockResolvedValue([
+      { userId: 'user-2', permissionType: 'admin', permissionSource: 'organization' },
+    ])
+    const response = await deleteMember('user-2')
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({
+      error: 'Team administrator access is managed in Team Management',
+    })
+    expect(deleteMock).not.toHaveBeenCalled()
   })
 })

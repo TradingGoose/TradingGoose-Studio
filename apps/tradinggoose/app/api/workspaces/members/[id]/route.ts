@@ -4,9 +4,9 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import { getUsersWithPermissions, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import { withWorkspaceAccessMutation } from '@/lib/workspaces/access-revocation'
 import { assertWorkspaceBillingOwnerCanBeRemoved } from '@/lib/workspaces/billing-owner'
-import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 
 const logger = createLogger('WorkspaceMemberAPI')
@@ -52,7 +52,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
     }
 
-    if (workspaceRow[0].ownerId === userId) {
+    if (workspaceRow[0].billingOwnerType === 'user' && workspaceRow[0].ownerId === userId) {
       return NextResponse.json({ error: 'Cannot remove the workspace owner' }, { status: 400 })
     }
 
@@ -86,8 +86,18 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       return NextResponse.json({ error: 'User not found in workspace' }, { status: 404 })
     }
 
-    await runYjsDrainFencedTransaction({ workspaceIds: [workspaceId] }, (tx) =>
-      tx
+    const result = await withWorkspaceAccessMutation(workspaceId, async (tx) => {
+      if (!isSelf && !(await hasWorkspaceAdminAccess(session.user.id, workspaceId, tx)))
+        throw new Error('Admin access required')
+      const target = (await getUsersWithPermissions(workspaceId, tx)).find(
+        (row) => row.userId === userId
+      )
+      if (target?.permissionSource === 'organization')
+        return NextResponse.json(
+          { error: 'Team administrator access is managed in Team Management' },
+          { status: 400 }
+        )
+      await tx
         .delete(permissions)
         .where(
           and(
@@ -96,7 +106,8 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
             eq(permissions.entityId, workspaceId)
           )
         )
-    )
+    })
+    if (result) return result
 
     return NextResponse.json({ success: true })
   } catch (error) {

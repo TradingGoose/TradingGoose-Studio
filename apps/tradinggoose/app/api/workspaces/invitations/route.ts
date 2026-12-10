@@ -107,6 +107,12 @@ export async function POST(req: NextRequest) {
     if (!workspaceDetails) {
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
+    if (workspaceDetails.billingOwnerType === 'organization') {
+      return NextResponse.json(
+        { error: 'Use a team invitation with workspace access for this workspace' },
+        { status: 409 }
+      )
+    }
 
     // Check if the user is already a member
     // First find if a user with this email exists

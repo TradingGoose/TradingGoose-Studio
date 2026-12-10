@@ -10,14 +10,16 @@ import { ssoAdmission } from '@/lib/sso/options'
 import { PUT as accept } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
-const { transaction, seats, tables } = vi.hoisted(() => ({
+const { transaction, seats, tables, grant } = vi.hoisted(() => ({
   transaction: vi.fn(),
   seats: vi.fn(),
+  grant: vi.fn(),
   tables: { member: [], invitation: [] } as Record<string, Record<string, unknown>[]>,
 }))
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
   db: { transaction },
+  organizationAdmissionDb: { transaction },
 }))
 vi.mock('better-auth/adapters/drizzle', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')
@@ -27,6 +29,8 @@ vi.mock('@/lib/billing/validation/seat-management', () => ({ validateSeatAvailab
 vi.mock('@/lib/sso/management', () => ({
   requireOrganizationSsoEnabled: async () => ({ billingEnabled: true }),
 }))
+vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
+vi.mock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'user' } }) }))
 
 const execute = vi.fn<(statement: SQL) => Promise<void>>()
@@ -38,6 +42,7 @@ const auth = betterAuth({
 })
 
 beforeEach(() => {
+  grant.mockReset()
   tables.member.length = 0
   tables.invitation.length = 0
   execute.mockReset().mockResolvedValue(undefined)
@@ -68,7 +73,7 @@ it('awaits the user and organization locks in order before admitting the writer'
   expect(write).toHaveBeenCalledExactlyOnceWith({ execute })
 })
 
-it('reuses membership in the same organization and refuses a different organization', async () => {
+it('A11 reuses membership in the same team while allowing a second team', async () => {
   const { adapter } = await auth.$context
   const join = (organizationId: string) =>
     adapter.create({
@@ -77,9 +82,9 @@ it('reuses membership in the same organization and refuses a different organizat
     })
   const member = await join('first')
   await expect(join('first')).resolves.toEqual(member)
-  await expect(join('second')).rejects.toMatchObject({ status: 'FORBIDDEN' })
-  expect(tables.member).toHaveLength(1)
-  expect(seats).toHaveBeenCalledOnce()
+  await expect(join('second')).resolves.toMatchObject({ organizationId: 'second' })
+  expect(tables.member).toHaveLength(2)
+  expect(seats).toHaveBeenCalledTimes(2)
 })
 
 it('preserves a pending invitation and refuses native provisioning when the last seat is occupied', async () => {
@@ -107,14 +112,26 @@ it('preserves a pending invitation and refuses native provisioning when the last
   expect(tables.member).toHaveLength(0)
 })
 
-it('converts a reserved seat to membership once when acceptance is retried', async () => {
-  const invite = { id: 'invite', email: 'guest@example.com', role: 'admin', status: 'pending' }
+it('A11 converts a reserved seat, member ledger and linked workspace grant once while preserving team A', async () => {
+  tables.member.push({ userId: 'user', organizationId: 'A', role: 'member' })
+  const invite = {
+    id: 'invite',
+    email: 'guest@example.com',
+    role: 'admin',
+    status: 'pending',
+    expiresAt: new Date(Date.now() + 60_000),
+  }
   const where = vi
     .fn()
     .mockReturnValueOnce({ for: async () => [invite] })
     .mockResolvedValueOnce([{ email: invite.email }])
     .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: 'linked', workspaceId: 'ws-B', permissions: 'write' }])
+    .mockReturnValueOnce({
+      for: async () => [
+        { id: 'ws-B', billingOwnerType: 'organization', billingOwnerOrganizationId: 'org' },
+      ],
+    })
     .mockReturnValueOnce({ for: async () => [{ ...invite, status: 'accepted' }] })
   const values = vi.fn(() => ({ onConflictDoNothing: vi.fn() }))
   const set = vi.fn(() => ({ where: vi.fn() }))
@@ -136,9 +153,52 @@ it('converts a reserved seat to membership once when acceptance is retried', asy
     )
   expect((await confirm()).status).toBe(200)
   expect((await confirm()).status).toBe(400)
-  expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'accepted' })
+  expect(set).toHaveBeenNthCalledWith(1, { status: 'accepted' })
+  expect(grant).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+    workspaceId: 'ws-B',
+    userId: 'user',
+    permissionType: 'write',
+  })
+  expect(tables.member).toEqual([{ userId: 'user', organizationId: 'A', role: 'member' }])
   expect(values.mock.calls).toEqual([
     [expect.objectContaining({ userId: 'user', organizationId: 'org', role: 'admin' })],
     [{ userId: 'user', organizationId: 'org' }],
   ])
 })
+
+it.each(['expired', 'wrong-email', 'seat-full'] as const)(
+  'A11 rejects %s invitation without changing membership or ledger',
+  async (scenario) => {
+    const invite = {
+      id: 'invite',
+      email: 'guest@example.com',
+      role: 'member',
+      status: 'pending',
+      expiresAt: new Date(scenario === 'expired' ? 0 : Date.now() + 60_000),
+    }
+    const where = vi
+      .fn()
+      .mockReturnValueOnce({ for: async () => [invite] })
+      .mockResolvedValueOnce([
+        { email: scenario === 'wrong-email' ? 'another@example.com' : invite.email },
+      ])
+      .mockResolvedValueOnce([])
+    const insert = vi.fn()
+    const update = vi.fn()
+    seats.mockResolvedValue({ canInvite: false, currentSeats: 3, maxSeats: 2 })
+    transaction.mockImplementation((callback) =>
+      callback({ execute, select: () => ({ from: () => ({ where }) }), insert, update })
+    )
+    const response = await accept(
+      new NextRequest('http://localhost/api/invitation', {
+        method: 'PUT',
+        body: JSON.stringify({ status: 'accepted' }),
+      }),
+      { params: Promise.resolve({ id: 'B', invitationId: 'invite' }) }
+    )
+    expect(response.status).toBe(scenario === 'wrong-email' ? 403 : 400)
+    expect(insert).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+    if (scenario === 'seat-full') expect(seats).toHaveBeenCalledWith('B', 0, expect.anything())
+  }
+)

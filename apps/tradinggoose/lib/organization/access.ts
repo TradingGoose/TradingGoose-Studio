@@ -18,7 +18,7 @@ export function getOrganizationAccessState(input: {
   isOrganizationAdmin: boolean
   organizationTier?: OrganizationAccessTier | null
 }) {
-  const canCreateOrganization = !input.hasOrganization && input.billingEnabled
+  const canCreateOrganization = true
   const canConfigureSso =
     input.hasOrganization &&
     input.isOrganizationAdmin &&

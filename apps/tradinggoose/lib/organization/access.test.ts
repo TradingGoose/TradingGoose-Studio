@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { getOrganizationAccessState } from './access'
 
 describe('getOrganizationAccessState', () => {
-  it('hides organization creation when billing is disabled', () => {
+  it('A10 allows organization creation without billing', () => {
     expect(
       getOrganizationAccessState({
         billingEnabled: false,
@@ -10,8 +10,8 @@ describe('getOrganizationAccessState', () => {
         isOrganizationAdmin: false,
       })
     ).toMatchObject({
-      canCreateOrganization: false,
-      canOpenTeamSettings: false,
+      canCreateOrganization: true,
+      canOpenTeamSettings: true,
     })
   })
 

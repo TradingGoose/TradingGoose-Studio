@@ -49,7 +49,8 @@ describe('Workspace permissions PATCH route', () => {
   const adminMember = { userId: 'user-1', permissionType: 'admin' }
   const targetMember = { userId: 'user-2', permissionType: 'read' }
   const queueFencedState = (members: unknown[], currentWorkspace = workspaceRow) => {
-    selectResults.push([currentWorkspace], members)
+    selectResults.push([currentWorkspace])
+    mockGetUsersWithPermissions.mockResolvedValueOnce(members)
   }
 
   beforeEach(() => {
@@ -98,6 +99,7 @@ describe('Workspace permissions PATCH route', () => {
     vi.doMock('@/lib/permissions/utils', () => ({
       assertActiveWorkspaceAccess: mockAssertActiveWorkspaceAccess,
       getUserEntityPermissions: mockGetUserEntityPermissions,
+      getWorkspacePermission: mockGetUserEntityPermissions,
       getUsersWithPermissions: mockGetUsersWithPermissions,
       hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
     }))
@@ -105,6 +107,11 @@ describe('Workspace permissions PATCH route', () => {
     vi.doMock('../../../../../lib/workspaces/billing-owner', () => ({
       assertWorkspaceBillingOwnerRetainsAdminAccess:
         mockAssertWorkspaceBillingOwnerRetainsAdminAccess,
+    }))
+
+    vi.doMock('@/lib/workspaces/access-revocation', () => ({
+      withWorkspaceAccessMutation: (id: string, operation: (tx: unknown) => Promise<unknown>) =>
+        mockRunYjsDrainFencedTransaction({ workspaceIds: [id] }, operation),
     }))
 
     vi.doMock('@/lib/yjs/server/snapshot-bridge', () => ({
@@ -223,6 +230,7 @@ describe('Workspace permissions PATCH route', () => {
   })
 
   it('rejects an actor whose admin access was revoked while waiting for the fence', async () => {
+    mockGetUserEntityPermissions.mockResolvedValue('read')
     queueFencedState([{ userId: 'user-1', permissionType: 'read' }, targetMember])
 
     const response = await patchPermissions({
@@ -281,5 +289,23 @@ describe('Workspace permissions PATCH route', () => {
     expect(response.status).toBe(503)
     expect(selectMock).not.toHaveBeenCalled()
     expect(updateMock).not.toHaveBeenCalled()
+  })
+  it('C5 rejects changing effective team Admin authority inside the existing fence', async () => {
+    queueFencedState(
+      [{ ...targetMember, permissionType: 'admin', permissionSource: 'organization' }],
+      { ...workspaceRow, billingOwnerType: 'organization' }
+    )
+    const response = await patchPermissions({
+      updates: [{ userId: 'user-2', permissions: 'read' }],
+    })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({
+      error: 'Team administrator access is managed in Team Management',
+    })
+    expect(updateMock).not.toHaveBeenCalled()
+    expect(mockGetUsersWithPermissions).toHaveBeenCalledWith(
+      'workspace-1',
+      expect.objectContaining({ select: selectMock })
+    )
   })
 })

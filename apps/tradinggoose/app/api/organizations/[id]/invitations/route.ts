@@ -5,11 +5,10 @@ import {
   member,
   organization,
   user,
-  type WorkspaceInvitationStatus,
   workspace,
   workspaceInvitation,
 } from '@tradinggoose/db/schema'
-import { and, eq, inArray, isNull, or } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import {
   getEmailSubject,
@@ -26,8 +25,13 @@ import { sendEmail } from '@/lib/email/mailer'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { createLogger } from '@/lib/logs/console/logger'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
+import {
+  manageOrganizationInvitation,
+  OrganizationInvitationError,
+} from '@/lib/organization/invitations'
 import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
+import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 import { localizeUrl } from '@/i18n/utils'
 
 const logger = createLogger('OrganizationInvitations')
@@ -195,60 +199,110 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const validWorkspaceInvitations: WorkspaceInvitation[] = []
-    if (isBatch && workspaceInvitations && workspaceInvitations.length > 0) {
-      for (const wsInvitation of workspaceInvitations) {
-        const canInvite = await hasWorkspaceAdminAccess(session.user.id, wsInvitation.workspaceId)
+    const reservation = await withOrganizationAdmission({ organizationId }, async (tx) => {
+      const [currentMember] = await tx
+        .select()
+        .from(member)
+        .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
+        .limit(1)
+      if (!currentMember || !['owner', 'admin'].includes(currentMember.role))
+        return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
+      if (isBatch && workspaceInvitations && workspaceInvitations.length > 0) {
+        for (const wsInvitation of [...workspaceInvitations].sort((a, b) =>
+          a.workspaceId.localeCompare(b.workspaceId)
+        )) {
+          if (!['read', 'write', 'admin'].includes(wsInvitation.permission)) {
+            return NextResponse.json({ error: 'Invalid workspace permission' }, { status: 400 })
+          }
+          const [targetWorkspace] = await tx
+            .select()
+            .from(workspace)
+            .where(eq(workspace.id, wsInvitation.workspaceId))
+            .limit(1)
+            .for('update')
+          if (
+            !targetWorkspace ||
+            targetWorkspace.billingOwnerType !== 'organization' ||
+            targetWorkspace.billingOwnerOrganizationId !== organizationId
+          ) {
+            return NextResponse.json(
+              { error: 'Workspace does not belong to this team' },
+              { status: 400 }
+            )
+          }
+          const canInvite = await hasWorkspaceAdminAccess(session.user.id, wsInvitation.workspaceId)
 
-        if (!canInvite) {
-          return NextResponse.json(
-            {
-              error: `You don't have permission to invite users to workspace ${wsInvitation.workspaceId}`,
-            },
-            { status: 403 }
-          )
+          if (!canInvite) {
+            return NextResponse.json(
+              {
+                error: `You don't have permission to invite users to workspace ${wsInvitation.workspaceId}`,
+              },
+              { status: 403 }
+            )
+          }
+
+          validWorkspaceInvitations.push(wsInvitation)
         }
-
-        validWorkspaceInvitations.push(wsInvitation)
       }
-    }
 
-    const { validation, invitations: invitationsToCreate } = await withOrganizationAdmission(
-      { organizationId },
-      async (tx) => {
-        const result = await reserveOrganizationInvitations(tx, {
-          organizationId,
-          inviterId: session.user.id,
-          emails: processedEmails,
-          role,
-        })
-        for (const orgInvite of result.invitations) {
+      const result = await reserveOrganizationInvitations(tx, {
+        organizationId,
+        inviterId: session.user.id,
+        emails: processedEmails,
+        role,
+      })
+      const workspaceGrants: string[] = []
+      if (result.validation.validationResult.canInvite && validWorkspaceInvitations.length) {
+        const recipients = await tx
+          .select({ userId: member.userId, email: user.email })
+          .from(member)
+          .innerJoin(user, eq(member.userId, user.id))
+          .where(
+            and(
+              eq(member.organizationId, organizationId),
+              inArray(user.email, result.validation.existingMembers)
+            )
+          )
+        for (const recipient of recipients) {
           for (const wsInvitation of validWorkspaceInvitations) {
-            await tx.insert(workspaceInvitation).values({
-              id: randomUUID(),
+            await grantWorkspaceAccessInTx(tx, {
               workspaceId: wsInvitation.workspaceId,
-              email: orgInvite.email,
-              inviterId: session.user.id,
-              role: 'member',
-              status: 'pending',
-              token: randomUUID(),
-              permissions: wsInvitation.permission,
-              orgInvitationId: orgInvite.id,
-              expiresAt: orgInvite.expiresAt,
-              createdAt: orgInvite.createdAt,
-              updatedAt: orgInvite.createdAt,
+              userId: recipient.userId,
+              permissionType: wsInvitation.permission,
             })
           }
+          workspaceGrants.push(recipient.email)
         }
-        return result
       }
-    )
+      for (const orgInvite of result.invitations) {
+        for (const wsInvitation of validWorkspaceInvitations) {
+          await tx.insert(workspaceInvitation).values({
+            id: randomUUID(),
+            workspaceId: wsInvitation.workspaceId,
+            email: orgInvite.email,
+            inviterId: session.user.id,
+            role: 'member',
+            status: 'pending',
+            token: randomUUID(),
+            permissions: wsInvitation.permission,
+            orgInvitationId: orgInvite.id,
+            expiresAt: orgInvite.expiresAt,
+            createdAt: orgInvite.createdAt,
+            updatedAt: orgInvite.createdAt,
+          })
+        }
+      }
+      return { ...result, workspaceGrants }
+    })
+    if (reservation instanceof Response) return reservation
+    const { validation, invitations: invitationsToCreate, workspaceGrants } = reservation
     const {
       validEmails: emailsToInvite,
       existingMembers,
       pendingInvitations,
       validationResult: seatValidation,
     } = validation
-    if (!emailsToInvite.length) {
+    if (!emailsToInvite.length && !workspaceGrants.length && seatValidation.canInvite) {
       return NextResponse.json(
         {
           error: 'All emails are already members or have pending invitations',
@@ -365,9 +419,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     return NextResponse.json({
       success: true,
-      message: `${invitationsToCreate.length} invitation(s) sent successfully`,
+      message: invitationsToCreate.length
+        ? `${invitationsToCreate.length} invitation(s) sent successfully`
+        : 'Workspace access granted successfully',
       data: {
         invitationsSent: invitationsToCreate.length,
+        workspaceGrantedEmails: workspaceGrants,
         invitedEmails: emailsToInvite,
         existingMembers,
         pendingInvitations,
@@ -418,67 +475,18 @@ export async function DELETE(
       )
     }
 
-    const memberEntry = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
-
-    if (memberEntry.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
-      )
-    }
-
-    if (!['owner', 'admin'].includes(memberEntry[0].role)) {
-      return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
-    }
-
-    const result = await db
-      .update(invitation)
-      .set({ status: 'cancelled' })
-      .where(
-        and(
-          eq(invitation.id, invitationId),
-          eq(invitation.organizationId, organizationId),
-          or(
-            eq(invitation.status, 'pending'),
-            eq(invitation.status, 'rejected') // Allow cancelling rejected invitations too
-          )
-        )
-      )
-      .returning()
-
-    if (result.length === 0) {
-      return NextResponse.json(
-        { error: 'Invitation not found or already processed' },
-        { status: 404 }
-      )
-    }
-
-    await db
-      .update(workspaceInvitation)
-      .set({ status: 'cancelled' as WorkspaceInvitationStatus })
-      .where(eq(workspaceInvitation.orgInvitationId, invitationId))
-
-    await db
-      .update(workspaceInvitation)
-      .set({ status: 'cancelled' as WorkspaceInvitationStatus })
-      .where(
-        and(
-          isNull(workspaceInvitation.orgInvitationId),
-          eq(workspaceInvitation.email, result[0].email),
-          eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus),
-          eq(workspaceInvitation.inviterId, session.user.id)
-        )
-      )
+    const result = await manageOrganizationInvitation({
+      invitationId,
+      organizationId,
+      userId: session.user.id,
+      action: 'cancel',
+    })
 
     logger.info('Organization invitation cancelled', {
       organizationId,
       invitationId,
       cancelledBy: session.user.id,
-      email: result[0].email,
+      email: result.email,
     })
 
     return NextResponse.json({
@@ -486,6 +494,8 @@ export async function DELETE(
       message: 'Invitation cancelled successfully',
     })
   } catch (error) {
+    if (error instanceof OrganizationInvitationError)
+      return NextResponse.json({ error: error.message }, { status: error.status })
     logger.error('Failed to cancel organization invitation', {
       organizationId: (await params).id,
       error,

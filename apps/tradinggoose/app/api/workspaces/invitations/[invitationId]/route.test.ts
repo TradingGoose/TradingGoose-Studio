@@ -45,6 +45,10 @@ describe('Workspace Invitation [invitationId] API Route', () => {
     vi.resetAllMocks()
 
     mockDbResults = []
+    vi.doMock('@/lib/organization/invitations', () => ({
+      manageOrganizationInvitation: vi.fn().mockResolvedValue({}),
+      OrganizationInvitationError: class extends Error {},
+    }))
     mockConsoleLogger()
     mockAuth(mockUser)
 
@@ -137,6 +141,101 @@ describe('Workspace Invitation [invitationId] API Route', () => {
     }))
   })
 
+  it.each([null, 'org-invite'])(
+    'L5 standalone acceptance cannot bypass team membership (linked: %s)',
+    async (orgInvitationId) => {
+      mockGetSession.mockResolvedValue({ user: { ...mockUser, email: mockInvitation.email } })
+      mockDbResults = [
+        [{ ...mockInvitation, orgInvitationId }],
+        [
+          {
+            ...mockWorkspace,
+            billingOwnerType: 'organization',
+            billingOwnerOrganizationId: 'team',
+          },
+        ],
+      ]
+      const { GET } = await import('./route')
+      const response = await GET(
+        new NextRequest(
+          'https://test.tradinggoose.ai/api/workspaces/invitations/invitation-789?token=token-abc123'
+        ),
+        { params: Promise.resolve({ invitationId: mockInvitation.id }) }
+      )
+      expect(response.status).toBe(orgInvitationId ? 307 : 409)
+      if (orgInvitationId)
+        expect(response.headers.get('location')).toBe(
+          'https://test.tradinggoose.ai/en/invite/org-invite'
+        )
+      expect(mockTransaction).not.toHaveBeenCalled()
+      expect(mockGrantWorkspaceAccessInTx).not.toHaveBeenCalled()
+    }
+  )
+
+  it('L5 rechecks a personal invitation after concurrent team assignment before granting access', async () => {
+    mockGetSession.mockResolvedValue({ user: { ...mockUser, email: mockInvitation.email } })
+    mockDbResults = [[mockInvitation], [mockWorkspace], [mockUser]]
+    mockTransaction.mockImplementation(async (write: any) =>
+      write({
+        select: () => ({
+          from: () => ({
+            where: () => ({
+              for: async () => [{ ...mockWorkspace, billingOwnerType: 'organization' }],
+            }),
+          }),
+        }),
+      })
+    )
+    const { GET } = await import('./route')
+    const response = await GET(
+      new NextRequest(
+        'https://test.tradinggoose.ai/api/workspaces/invitations/invitation-789?token=token-abc123'
+      ),
+      { params: Promise.resolve({ invitationId: mockInvitation.id }) }
+    )
+    expect(response.status).toBe(409)
+    expect(mockGrantWorkspaceAccessInTx).not.toHaveBeenCalled()
+  })
+
+  it.each([null, 'org-invite'])(
+    'L5 resends the canonical acceptance link (linked: %s)',
+    async (orgInvitationId) => {
+      const renderEmail = vi.fn().mockResolvedValue('<html>invite</html>')
+      vi.doMock('@/components/emails/render-email', () => ({
+        renderWorkspaceInvitationEmail: renderEmail,
+        getEmailSubject: () => 'Invitation',
+      }))
+      vi.doMock('@/lib/email/locale', () => ({ resolveEmailLocale: async () => 'en' }))
+      vi.doMock('@/lib/email/mailer', () => ({ sendEmail: async () => ({ success: true }) }))
+      mockGetSession.mockResolvedValue({ user: mockUser })
+      mockHasWorkspaceAdminAccess.mockResolvedValue(true)
+      mockDbResults = [[{ ...mockInvitation, orgInvitationId }], [mockWorkspace]]
+      const { POST } = await import('./route')
+      const response = await POST(
+        new NextRequest('https://test.tradinggoose.ai/api/workspaces/invitations/invitation-789', {
+          method: 'POST',
+        }),
+        { params: Promise.resolve({ invitationId: mockInvitation.id }) }
+      )
+      expect(response.status).toBe(200)
+      const { manageOrganizationInvitation } = await import('@/lib/organization/invitations')
+      if (orgInvitationId)
+        expect(manageOrganizationInvitation).toHaveBeenCalledWith({
+          invitationId: orgInvitationId,
+          userId: mockUser.id,
+          action: 'resend',
+        })
+      else expect(manageOrganizationInvitation).not.toHaveBeenCalled()
+      expect(renderEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          invitationLink: orgInvitationId
+            ? 'https://test.tradinggoose.ai/en/invite/org-invite'
+            : 'https://test.tradinggoose.ai/en/invite/invitation-789?token=mock-uuid-1234',
+        })
+      )
+    }
+  )
+
   describe('GET /api/workspaces/invitations/[invitationId]', () => {
     it('should return invitation details when called without token', async () => {
       const { GET } = await import('./route')
@@ -193,6 +292,7 @@ describe('Workspace Invitation [invitationId] API Route', () => {
 
       mockTransaction.mockImplementation(async (callback: any) => {
         await callback({
+          select: () => ({ from: () => ({ where: () => ({ for: async () => [mockWorkspace] }) }) }),
           insert: vi.fn().mockReturnThis(),
           values: vi.fn().mockResolvedValue(undefined),
           update: vi.fn().mockReturnThis(),
@@ -232,6 +332,9 @@ describe('Workspace Invitation [invitationId] API Route', () => {
         mockDbResults.push([{ ...mockUser, email: 'invited@example.com' }])
         mockTransaction.mockImplementation(async (callback: any) => {
           await callback({
+            select: () => ({
+              from: () => ({ where: () => ({ for: async () => [mockWorkspace] }) }),
+            }),
             update: vi.fn().mockReturnThis(),
             set: vi.fn().mockReturnThis(),
             where: vi.fn().mockResolvedValue(undefined),

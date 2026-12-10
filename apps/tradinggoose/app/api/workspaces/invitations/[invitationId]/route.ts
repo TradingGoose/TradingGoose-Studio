@@ -11,6 +11,10 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { getEmailSubject, renderWorkspaceInvitationEmail } from '@/components/emails/render-email'
 import { getSession } from '@/lib/auth'
 import { resolveEmailLocale } from '@/lib/email/locale'
+import {
+  manageOrganizationInvitation,
+  OrganizationInvitationError,
+} from '@/lib/organization/invitations'
 import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
@@ -90,6 +94,15 @@ export async function GET(
     }
 
     if (isAcceptFlow) {
+      if (invitation.orgInvitationId) {
+        return NextResponse.redirect(redirectUrl(`/invite/${invitation.orgInvitationId}`))
+      }
+      if (workspaceDetails.billingOwnerType === 'organization') {
+        return NextResponse.json(
+          { error: 'This workspace requires a team invitation' },
+          { status: 409 }
+        )
+      }
       if (invitation.status !== ('pending' as WorkspaceInvitationStatus)) {
         return NextResponse.redirect(
           redirectUrl(`/invite/${invitation.id}?error=already-processed`)
@@ -115,7 +128,17 @@ export async function GET(
         return NextResponse.redirect(redirectUrl(`/invite/${invitation.id}?error=email-mismatch`))
       }
 
-      await db.transaction(async (tx) => {
+      const result = await db.transaction(async (tx) => {
+        const [currentWorkspace] = await tx
+          .select()
+          .from(workspace)
+          .where(eq(workspace.id, invitation.workspaceId))
+          .for('update')
+        if (!currentWorkspace || currentWorkspace.billingOwnerType === 'organization')
+          return NextResponse.json(
+            { error: 'This workspace requires a team invitation' },
+            { status: 409 }
+          )
         await grantWorkspaceAccessInTx(tx, {
           workspaceId: invitation.workspaceId,
           userId: session.user.id,
@@ -131,6 +154,7 @@ export async function GET(
           .where(eq(workspaceInvitation.id, invitation.id))
       })
 
+      if (result instanceof Response) return result
       return NextResponse.redirect(redirectUrl(`/workspace/${invitation.workspaceId}/dashboard`))
     }
 
@@ -164,6 +188,7 @@ export async function DELETE(
         email: workspaceInvitation.email,
         inviterId: workspaceInvitation.inviterId,
         status: workspaceInvitation.status,
+        orgInvitationId: workspaceInvitation.orgInvitationId,
       })
       .from(workspaceInvitation)
       .where(eq(workspaceInvitation.id, invitationId))
@@ -183,11 +208,21 @@ export async function DELETE(
       return NextResponse.json({ error: 'Can only delete pending invitations' }, { status: 400 })
     }
 
-    await db.delete(workspaceInvitation).where(eq(workspaceInvitation.id, invitationId))
+    if (invitation.orgInvitationId) {
+      await manageOrganizationInvitation({
+        invitationId: invitation.orgInvitationId,
+        userId: session.user.id,
+        action: 'cancel',
+      })
+    } else {
+      await db.delete(workspaceInvitation).where(eq(workspaceInvitation.id, invitationId))
+    }
 
     return NextResponse.json({ success: true })
   } catch (error) {
     console.error('Error deleting workspace invitation:', error)
+    if (error instanceof OrganizationInvitationError)
+      return NextResponse.json({ error: error.message }, { status: error.status })
     return NextResponse.json({ error: 'Failed to delete invitation' }, { status: 500 })
   }
 }
@@ -238,15 +273,24 @@ export async function POST(
     const newExpiresAt = new Date()
     newExpiresAt.setDate(newExpiresAt.getDate() + 7)
 
-    await db
-      .update(workspaceInvitation)
-      .set({ token: newToken, expiresAt: newExpiresAt, updatedAt: new Date() })
-      .where(eq(workspaceInvitation.id, invitationId))
+    if (invitation.orgInvitationId) {
+      await manageOrganizationInvitation({
+        invitationId: invitation.orgInvitationId,
+        userId: session.user.id,
+        action: 'resend',
+      })
+    } else
+      await db
+        .update(workspaceInvitation)
+        .set({ token: newToken, expiresAt: newExpiresAt, updatedAt: new Date() })
+        .where(eq(workspaceInvitation.id, invitationId))
 
     const [{ sendEmail }] = await Promise.all([import('@/lib/email/mailer')])
     const locale = await resolveEmailLocale({ email: invitation.email })
     const baseUrl = getBaseUrl()
-    const invitationLink = `${localizeUrl(baseUrl, locale, `/invite/${invitationId}`)}?token=${newToken}`
+    const invitationLink = invitation.orgInvitationId
+      ? localizeUrl(baseUrl, locale, `/invite/${invitation.orgInvitationId}`)
+      : `${localizeUrl(baseUrl, locale, `/invite/${invitationId}`)}?token=${newToken}`
 
     const emailHtml = await renderWorkspaceInvitationEmail({
       workspaceName: ws.name,
@@ -272,6 +316,8 @@ export async function POST(
     return NextResponse.json({ success: true })
   } catch (error) {
     console.error('Error resending workspace invitation:', error)
+    if (error instanceof OrganizationInvitationError)
+      return NextResponse.json({ error: error.message }, { status: error.status })
     return NextResponse.json({ error: 'Failed to resend invitation' }, { status: 500 })
   }
 }

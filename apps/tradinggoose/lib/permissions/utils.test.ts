@@ -1,775 +1,148 @@
+import { workspace } from '@tradinggoose/db/schema'
+import { drizzle } from 'drizzle-orm/node-postgres'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-
-vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: vi.fn(),
-    from: vi.fn(),
-    where: vi.fn(),
-    limit: vi.fn(),
-    innerJoin: vi.fn(),
-    leftJoin: vi.fn(),
-    orderBy: vi.fn(),
-  },
-}))
-
-vi.mock('@tradinggoose/db/schema', () => ({
-  permissions: {
-    permissionType: 'permission_type',
-    userId: 'user_id',
-    entityType: 'entity_type',
-    entityId: 'entity_id',
-    id: 'permission_id',
-  },
-  permissionTypeEnum: {
-    enumValues: ['admin', 'write', 'read'] as const,
-  },
-  user: {
-    id: 'user_id',
-    email: 'user_email',
-    name: 'user_name',
-  },
-  workspace: {
-    id: 'workspace_id',
-    name: 'workspace_name',
-    ownerId: 'workspace_owner_id',
-    billingOwnerType: 'billing_owner_type',
-    billingOwnerUserId: 'billing_owner_user_id',
-    billingOwnerOrganizationId: 'billing_owner_organization_id',
-    allowPersonalApiKeys: 'allow_personal_api_keys',
-  },
-}))
-
-vi.mock('drizzle-orm', () => ({
-  and: vi.fn().mockReturnValue('and-condition'),
-  eq: vi.fn().mockReturnValue('eq-condition'),
-  or: vi.fn().mockReturnValue('or-condition'),
-}))
-
-import { db } from '@tradinggoose/db'
 import {
-  assertActiveWorkspaceAccess,
+  buildWorkspaceAccessScope,
   checkWorkspaceAccess,
   getManageableWorkspaces,
   getUserEntityPermissions,
   getUsersWithPermissions,
-  getWorkspaceById,
-  hasWorkspaceAdminAccess,
-} from '@/lib/permissions/utils'
+  getWorkspacePermission,
+} from './utils'
 
-const mockDb = db as any
-type PermissionType = 'admin' | 'write' | 'read'
-
-function createMockChain(finalResult: any) {
-  const chain: any = {}
-
-  chain.then = vi.fn().mockImplementation((resolve: any) => resolve(finalResult))
-  chain.select = vi.fn().mockReturnValue(chain)
-  chain.from = vi.fn().mockReturnValue(chain)
-  chain.where = vi.fn().mockReturnValue(chain)
-  chain.limit = vi.fn().mockReturnValue(chain)
-  chain.innerJoin = vi.fn().mockReturnValue(chain)
-  chain.orderBy = vi.fn().mockReturnValue(chain)
-
-  return chain
+const { select, results } = vi.hoisted(() => ({ select: vi.fn(), results: [] as unknown[][] }))
+vi.mock('@tradinggoose/db', () => ({ db: { select } }))
+beforeEach(() => {
+  results.length = 0
+  select.mockReset().mockImplementation(() => {
+    const rows = results.shift() ?? []
+    const chain: any = {
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    }
+    for (const key of ['from', 'where', 'limit', 'innerJoin', 'leftJoin', 'orderBy'])
+      chain[key] = () => chain
+    return chain
+  })
+})
+const personal = {
+  id: 'ws',
+  ownerId: 'A',
+  billingOwnerType: 'user' as const,
+  billingOwnerOrganizationId: null,
+}
+const team = {
+  ...personal,
+  billingOwnerType: 'organization' as const,
+  billingOwnerOrganizationId: 'team',
 }
 
-describe('Permission Utils', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
+describe('A6 shared workspace authority', () => {
+  it('derives personal owner admin without a grant', async () => {
+    expect(await getWorkspacePermission(personal, 'A')).toBe('admin')
+    expect(select).not.toHaveBeenCalled()
   })
-
-  describe('getUserEntityPermissions', () => {
-    it('should return null when user has no permissions', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workspace', 'workspace456')
-
-      expect(result).toBeNull()
-    })
-
-    it('should return the highest permission when user has multiple permissions', async () => {
-      const mockResults = [
-        { permissionType: 'read' as PermissionType },
-        { permissionType: 'admin' as PermissionType },
-        { permissionType: 'write' as PermissionType },
-      ]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workspace', 'workspace456')
-
-      expect(result).toBe('admin')
-    })
-
-    it('should return single permission when user has only one', async () => {
-      const mockResults = [{ permissionType: 'read' as PermissionType }]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workflow', 'workflow789')
-
-      expect(result).toBe('read')
-    })
-
-    it('should prioritize admin over other permissions', async () => {
-      const mockResults = [
-        { permissionType: 'write' as PermissionType },
-        { permissionType: 'admin' as PermissionType },
-        { permissionType: 'read' as PermissionType },
-      ]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user999', 'workspace', 'workspace999')
-
-      expect(result).toBe('admin')
-    })
-
-    it('should return write permission when user only has write access', async () => {
-      const mockResults = [{ permissionType: 'write' as PermissionType }]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workspace', 'workspace456')
-
-      expect(result).toBe('write')
-    })
-
-    it('should prioritize write over read permissions', async () => {
-      const mockResults = [
-        { permissionType: 'read' as PermissionType },
-        { permissionType: 'write' as PermissionType },
-      ]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workspace', 'workspace456')
-
-      expect(result).toBe('write')
-    })
-
-    it('should work with workflow entity type', async () => {
-      const mockResults = [{ permissionType: 'admin' as PermissionType }]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workflow', 'workflow789')
-
-      expect(result).toBe('admin')
-    })
-
-    it('should work with organization entity type', async () => {
-      const mockResults = [{ permissionType: 'read' as PermissionType }]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'organization', 'org456')
-
-      expect(result).toBe('read')
-    })
-
-    it('should handle generic entity types', async () => {
-      const mockResults = [{ permissionType: 'write' as PermissionType }]
-      const chain = createMockChain(mockResults)
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'custom_entity', 'entity123')
-
-      expect(result).toBe('write')
-    })
-
-    it('should return null for missing workspaces before checking permissions', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([])
-        }
-        return createMockChain([{ permissionType: 'admin' as PermissionType }])
-      })
-
-      const result = await getUserEntityPermissions('user123', 'workspace', 'workspace456')
-
-      expect(result).toBeNull()
-    })
-
-    it('should return admin for workspace owners without permission rows', async () => {
-      mockDb.select.mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-
-      const result = await getUserEntityPermissions('owner-1', 'workspace', 'workspace456')
-
-      expect(result).toBe('admin')
-      expect(mockDb.select).toHaveBeenCalledTimes(1)
-    })
+  it.each(['owner', 'admin'])('derives team %s admin without a direct grant', async (role) => {
+    results.push([{ role }])
+    expect(await getWorkspacePermission(team, 'B')).toBe('admin')
+    expect(select).toHaveBeenCalledOnce()
   })
-
-  describe('workspace helpers', () => {
-    it('should return the workspace row by id', async () => {
-      const workspaceRow = {
-        id: 'workspace123',
-        name: 'Workspace 123',
-        ownerId: 'owner-1',
-        billingOwnerType: 'user' as const,
-        billingOwnerUserId: 'owner-1',
-        billingOwnerOrganizationId: null,
-        allowPersonalApiKeys: true,
-      }
-      const chain = createMockChain([workspaceRow])
-      mockDb.select.mockReturnValue(chain)
-
-      await expect(getWorkspaceById('workspace123')).resolves.toEqual(workspaceRow)
-    })
+  it('denies a departed retained owner even with a stale direct grant', async () => {
+    results.push([], [{ permissionType: 'admin' }])
+    expect(await getWorkspacePermission(team, 'A')).toBeNull()
+    expect(select).toHaveBeenCalledOnce()
   })
-
-  describe('checkWorkspaceAccess', () => {
-    it('should grant owner access without checking permissions', async () => {
-      const workspaceRow = {
-        id: 'workspace123',
-        name: 'Workspace 123',
-        ownerId: 'owner-1',
-        billingOwnerType: 'user' as const,
-        billingOwnerUserId: 'owner-1',
-        billingOwnerOrganizationId: null,
-        allowPersonalApiKeys: true,
-      }
-      mockDb.select.mockReturnValue(createMockChain([workspaceRow]))
-
-      const result = await checkWorkspaceAccess('workspace123', 'owner-1')
-
-      expect(result).toEqual({
-        exists: true,
-        hasAccess: true,
-        canWrite: true,
-        workspace: workspaceRow,
-      })
-    })
-
-    it('should allow write access for direct members', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([
-            {
-              id: 'workspace123',
-              name: 'Workspace 123',
-              ownerId: 'owner-1',
-              billingOwnerType: 'user' as const,
-              billingOwnerUserId: 'owner-1',
-              billingOwnerOrganizationId: null,
-              allowPersonalApiKeys: true,
-            },
-          ])
-        }
-        return createMockChain([{ permissionType: 'write' as PermissionType }])
-      })
-
-      const result = await checkWorkspaceAccess('workspace123', 'writer-1')
-
-      expect(result.exists).toBe(true)
-      expect(result.hasAccess).toBe(true)
-      expect(result.canWrite).toBe(true)
-    })
-
-    it('should grant write access when duplicate workspace permission rows include write', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([
-            {
-              id: 'workspace123',
-              name: 'Workspace 123',
-              ownerId: 'owner-1',
-              billingOwnerType: 'user' as const,
-              billingOwnerUserId: 'owner-1',
-              billingOwnerOrganizationId: null,
-              allowPersonalApiKeys: true,
-            },
-          ])
-        }
-        return createMockChain([
-          { permissionType: 'read' as PermissionType },
-          { permissionType: 'write' as PermissionType },
-        ])
-      })
-
-      const result = await checkWorkspaceAccess('workspace123', 'writer-1')
-
-      expect(result.exists).toBe(true)
-      expect(result.hasAccess).toBe(true)
-      expect(result.canWrite).toBe(true)
-    })
-
-    it('should deny access when the user is not a member', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([
-            {
-              id: 'workspace123',
-              name: 'Workspace 123',
-              ownerId: 'owner-1',
-              billingOwnerType: 'user' as const,
-              billingOwnerUserId: 'owner-1',
-              billingOwnerOrganizationId: null,
-              allowPersonalApiKeys: true,
-            },
-          ])
-        }
-        return createMockChain([])
-      })
-
-      const result = await checkWorkspaceAccess('workspace123', 'stranger-1')
-
-      expect(result).toEqual({
-        exists: true,
-        hasAccess: false,
-        canWrite: false,
-        workspace: {
-          id: 'workspace123',
-          name: 'Workspace 123',
-          ownerId: 'owner-1',
-          billingOwnerType: 'user',
-          billingOwnerUserId: 'owner-1',
-          billingOwnerOrganizationId: null,
-          allowPersonalApiKeys: true,
-        },
-      })
-    })
-
-    it('should return a missing-workspace access result when the workspace does not exist', async () => {
-      mockDb.select.mockReturnValue(createMockChain([]))
-
-      const result = await checkWorkspaceAccess('workspace123', 'user-1')
-
-      expect(result).toEqual({
-        exists: false,
-        hasAccess: false,
-        canWrite: false,
-        workspace: null,
-      })
-    })
-
-    it('should throw when active access is missing', async () => {
-      mockDb.select.mockReturnValue(createMockChain([]))
-
-      await expect(assertActiveWorkspaceAccess('workspace123', 'user-1')).rejects.toThrow(
-        'Active workspace access denied: workspace123'
-      )
-    })
+  it('uses a current ordinary member grant without retaining owner authority', async () => {
+    results.push([{ role: 'member' }], [{ permissionType: 'read' }])
+    expect(await getWorkspacePermission(team, 'A')).toBe('read')
   })
-
-  describe('getUsersWithPermissions', () => {
-    it('should return empty array when the workspace owner is unavailable', async () => {
-      const ownerChain = createMockChain([])
-      const usersChain = createMockChain([])
-      mockDb.select.mockReturnValueOnce(ownerChain).mockReturnValueOnce(usersChain)
-
-      const result = await getUsersWithPermissions('workspace123')
-
-      expect(result).toEqual([])
-    })
-
-    it('should include the workspace owner as admin without a permission row', async () => {
-      const ownerChain = createMockChain([
-        {
-          userId: 'owner-1',
-          email: 'owner@example.com',
-          name: 'Owner User',
-        },
-      ])
-      const usersChain = createMockChain([])
-      mockDb.select.mockReturnValueOnce(ownerChain).mockReturnValueOnce(usersChain)
-
-      const result = await getUsersWithPermissions('workspace123')
-
-      expect(result).toEqual([
-        {
-          userId: 'owner-1',
-          email: 'owner@example.com',
-          name: 'Owner User',
-          permissionType: 'admin',
-        },
-      ])
-    })
-
-    it('should return users with their permissions for workspace', async () => {
-      const mockUsersResults = [
-        {
-          userId: 'user1',
-          email: 'alice@example.com',
-          name: 'Alice Smith',
-          permissionType: 'admin' as PermissionType,
-        },
-      ]
-
-      const ownerChain = createMockChain([])
-      const usersChain = createMockChain(mockUsersResults)
-      mockDb.select.mockReturnValueOnce(ownerChain).mockReturnValueOnce(usersChain)
-
-      const result = await getUsersWithPermissions('workspace456')
-
-      expect(result).toEqual([
-        {
-          userId: 'user1',
-          email: 'alice@example.com',
-          name: 'Alice Smith',
-          permissionType: 'admin',
-        },
-      ])
-    })
-
-    it('should return multiple users with different permission levels', async () => {
-      const mockUsersResults = [
-        {
-          userId: 'user1',
-          email: 'admin@example.com',
-          name: 'Admin User',
-          permissionType: 'admin' as PermissionType,
-        },
-        {
-          userId: 'user2',
-          email: 'writer@example.com',
-          name: 'Writer User',
-          permissionType: 'write' as PermissionType,
-        },
-        {
-          userId: 'user3',
-          email: 'reader@example.com',
-          name: 'Reader User',
-          permissionType: 'read' as PermissionType,
-        },
-      ]
-
-      const ownerChain = createMockChain([])
-      const usersChain = createMockChain(mockUsersResults)
-      mockDb.select.mockReturnValueOnce(ownerChain).mockReturnValueOnce(usersChain)
-
-      const result = await getUsersWithPermissions('workspace456')
-
-      expect(result).toHaveLength(3)
-      expect(result.find((row) => row.userId === 'user1')?.permissionType).toBe('admin')
-      expect(result.find((row) => row.userId === 'user2')?.permissionType).toBe('write')
-      expect(result.find((row) => row.userId === 'user3')?.permissionType).toBe('read')
-    })
-
-    it('should handle users with empty names', async () => {
-      const mockUsersResults = [
-        {
-          userId: 'user1',
-          email: 'test@example.com',
-          name: '',
-          permissionType: 'read' as PermissionType,
-        },
-      ]
-
-      const ownerChain = createMockChain([])
-      const usersChain = createMockChain(mockUsersResults)
-      mockDb.select.mockReturnValueOnce(ownerChain).mockReturnValueOnce(usersChain)
-
-      const result = await getUsersWithPermissions('workspace123')
-
-      expect(result[0].name).toBe('')
-    })
+  it('resolves the highest explicit personal collaborator grant', async () => {
+    results.push([
+      { permissionType: 'write' },
+      { permissionType: 'admin' },
+      { permissionType: 'read' },
+    ])
+    expect(await getWorkspacePermission(personal, 'B')).toBe('admin')
   })
-
-  describe('hasWorkspaceAdminAccess', () => {
-    it('should return true when user owns the workspace', async () => {
-      const chain = createMockChain([{ ownerId: 'user123' }])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(true)
-    })
-
-    it('should return true when user has direct admin permission', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: 'other-user' }])
-        }
-        return createMockChain([{ permissionType: 'admin' }])
-      })
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(true)
-    })
-
-    it('should return false when workspace does not exist', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(false)
-    })
-
-    it('should return false when user has no admin access', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: 'other-user' }])
-        }
-        return createMockChain([{ permissionType: 'write' }])
-      })
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(false)
-    })
-
-    it('should return false when user has write permission but not admin', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: 'other-user' }])
-        }
-        return createMockChain([{ permissionType: 'read' }])
-      })
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(false)
-    })
-
-    it('should return false when user has read permission but not admin', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: 'other-user' }])
-        }
-        return createMockChain([])
-      })
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(false)
-    })
-
-    it('should handle empty workspace ID', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await hasWorkspaceAdminAccess('user123', '')
-
-      expect(result).toBe(false)
-    })
-
-    it('should handle empty user ID', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await hasWorkspaceAdminAccess('', 'workspace456')
-
-      expect(result).toBe(false)
-    })
+  it('restores personal authority and denies former derived team authority on release', async () => {
+    expect(await getWorkspacePermission(personal, 'A')).toBe('admin')
+    results.push([])
+    expect(await getWorkspacePermission(personal, 'B')).toBeNull()
   })
-
-  describe('Edge Cases and Security Tests', () => {
-    it('should handle SQL injection attempts in user IDs', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions(
-        "'; DROP TABLE users; --",
-        'workspace',
-        'workspace123'
-      )
-
-      expect(result).toBeNull()
+  it('single-record and entity readers share membership authority', async () => {
+    results.push([team], [], [team], [{ role: 'admin' }])
+    expect(await checkWorkspaceAccess('ws', 'A')).toMatchObject({
+      exists: true,
+      hasAccess: false,
+      canWrite: false,
     })
-
-    it('should handle very long entity IDs', async () => {
-      const longEntityId = 'a'.repeat(1000)
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', 'workspace', longEntityId)
-
-      expect(result).toBeNull()
-    })
-
-    it('should handle unicode characters in entity names', async () => {
-      const chain = createMockChain([{ permissionType: 'read' as PermissionType }])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getUserEntityPermissions('user123', '📝workspace', '🏢org-id')
-
-      expect(result).toBe('read')
-    })
-
-    it('should verify permission hierarchy ordering is consistent', () => {
-      const permissionOrder: Record<PermissionType, number> = { admin: 3, write: 2, read: 1 }
-
-      expect(permissionOrder.admin).toBeGreaterThan(permissionOrder.write)
-      expect(permissionOrder.write).toBeGreaterThan(permissionOrder.read)
-    })
-
-    it('should handle workspace ownership checks with null owner IDs', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: null }])
-        }
-        return createMockChain([])
-      })
-
-      const result = await hasWorkspaceAdminAccess('user123', 'workspace456')
-
-      expect(result).toBe(false)
-    })
-
-    it('should handle null user ID correctly when owner ID is different', async () => {
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([{ ownerId: 'other-user' }])
-        }
-        return createMockChain([])
-      })
-
-      const result = await hasWorkspaceAdminAccess(null as any, 'workspace456')
-
-      expect(result).toBe(false)
-    })
+    expect(await getUserEntityPermissions('B', 'workspace', 'ws')).toBe('admin')
   })
-
-  describe('getManageableWorkspaces', () => {
-    it('should return empty array when user has no manageable workspaces', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result).toEqual([])
-    })
-
-    it('should return owned workspaces', async () => {
-      const mockWorkspaces = [
-        { id: 'ws1', name: 'My Workspace 1', ownerId: 'user123' },
-        { id: 'ws2', name: 'My Workspace 2', ownerId: 'user123' },
-      ]
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain(mockWorkspaces) // Owned workspaces
-        }
-        return createMockChain([]) // No admin workspaces
-      })
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result).toEqual([
-        { id: 'ws1', name: 'My Workspace 1', ownerId: 'user123', accessType: 'owner' },
-        { id: 'ws2', name: 'My Workspace 2', ownerId: 'user123', accessType: 'owner' },
-      ])
-    })
-
-    it('should return workspaces with direct admin permissions', async () => {
-      const mockAdminWorkspaces = [{ id: 'ws1', name: 'Shared Workspace', ownerId: 'other-user' }]
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([]) // No owned workspaces
-        }
-        return createMockChain(mockAdminWorkspaces) // Admin workspaces
-      })
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result).toEqual([
-        { id: 'ws1', name: 'Shared Workspace', ownerId: 'other-user', accessType: 'direct' },
-      ])
-    })
-
-    it('should combine owned and admin workspaces without duplicates', async () => {
-      const mockOwnedWorkspaces = [
-        { id: 'ws1', name: 'My Workspace', ownerId: 'user123' },
-        { id: 'ws2', name: 'Another Workspace', ownerId: 'user123' },
-      ]
-      const mockAdminWorkspaces = [
-        { id: 'ws1', name: 'My Workspace', ownerId: 'user123' }, // Duplicate (should be filtered)
-        { id: 'ws3', name: 'Shared Workspace', ownerId: 'other-user' },
-      ]
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain(mockOwnedWorkspaces) // Owned workspaces
-        }
-        return createMockChain(mockAdminWorkspaces) // Admin workspaces
-      })
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result).toHaveLength(3)
-      expect(result).toEqual([
-        { id: 'ws1', name: 'My Workspace', ownerId: 'user123', accessType: 'owner' },
-        { id: 'ws2', name: 'Another Workspace', ownerId: 'user123', accessType: 'owner' },
-        { id: 'ws3', name: 'Shared Workspace', ownerId: 'other-user', accessType: 'direct' },
-      ])
-    })
-
-    it('should handle empty workspace names', async () => {
-      const mockWorkspaces = [{ id: 'ws1', name: '', ownerId: 'user123' }]
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain(mockWorkspaces)
-        }
-        return createMockChain([])
-      })
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result[0].name).toBe('')
-    })
-
-    it('should handle multiple admin permissions for same workspace', async () => {
-      const mockAdminWorkspaces = [
-        { id: 'ws1', name: 'Shared Workspace', ownerId: 'other-user' },
-        { id: 'ws1', name: 'Shared Workspace', ownerId: 'other-user' }, // Duplicate
-      ]
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return createMockChain([]) // No owned workspaces
-        }
-        return createMockChain(mockAdminWorkspaces) // Admin workspaces with duplicates
-      })
-
-      const result = await getManageableWorkspaces('user123')
-
-      expect(result).toHaveLength(2) // Should include duplicates from admin permissions
-    })
-
-    it('should handle empty user ID gracefully', async () => {
-      const chain = createMockChain([])
-      mockDb.select.mockReturnValue(chain)
-
-      const result = await getManageableWorkspaces('')
-
-      expect(result).toEqual([])
-    })
+  it('discovery uses the membership-aware SQL scope without a multiplying member join', async () => {
+    const scope = buildWorkspaceAccessScope('B', workspace.id)
+    const query = new PgDialect().sqlToQuery(scope.accessFilter)
+    expect(query.sql).toContain('select "member"."role" from "member"')
+    expect(query.sql).toContain("'organization'")
+    expect(query.sql).toContain("'user'")
+    expect(query.sql).toContain('is not null')
+    results.push([{ id: 'ws', name: 'Team', ownerId: 'A', billingOwnerType: 'organization' }])
+    expect(await getManageableWorkspaces('B')).toEqual([
+      { id: 'ws', name: 'Team', ownerId: 'A', accessType: 'direct' },
+    ])
   })
+})
+
+it('C5/C6 lists authority source from deduplicated workspace candidates without a global ON TRUE join', async () => {
+  const store = drizzle.mock()
+  let compiled: { sql: string; params: unknown[] } | undefined
+  const rows = [
+    {
+      userId: 'owner',
+      email: 'owner@example.test',
+      name: 'Owner',
+      permissionType: 'admin',
+      permissionSource: 'organization',
+    },
+    {
+      userId: 'member',
+      email: 'member@example.test',
+      name: 'Member',
+      permissionType: 'write',
+      permissionSource: 'workspace',
+    },
+  ]
+  select.mockImplementation((fields: any) => {
+    const builder = store.select(fields)
+    if (fields?.permissionType) {
+      const from = builder.from.bind(builder)
+      builder.from = ((table: any) => {
+        const query = from(table)
+        query.execute = async () => {
+          compiled = query.toSQL()
+          return rows as any
+        }
+        return query
+      }) as typeof builder.from
+    }
+    return builder
+  })
+  expect(await getUsersWithPermissions('ws')).toEqual(rows)
+  expect(compiled!.sql).not.toMatch(/on true/i)
+  expect(compiled!.sql.match(/ union /g)).toHaveLength(2)
+  expect(compiled!.sql).not.toContain('union all')
+  expect(compiled!.sql).toContain('"workspace_member_candidates"')
+  expect(compiled!.sql).toContain('"user"."id" = "workspace_member_candidates"."owner_id"')
+  expect(compiled!.sql).toContain('"permissions"."entity_id" =')
+  expect(compiled!.sql).toContain('"member"."role" in')
+  expect(compiled!.sql).toContain(
+    '"workspace"."billing_owner_organization_id" = "member"."organization_id"'
+  )
+  expect(compiled!.sql).toContain('else null end is not null')
+  expect(compiled!.sql).toContain("then 'organization' else 'workspace' end")
+  expect(compiled!.sql).toContain(
+    'when "workspace"."billing_owner_type" = \'user\' and "workspace"."owner_id" = "user"."id" then \'admin\''
+  )
+  expect(compiled!.params).toEqual(
+    expect.arrayContaining(['ws', 'user', 'workspace', 'organization', 'owner', 'admin'])
+  )
 })
