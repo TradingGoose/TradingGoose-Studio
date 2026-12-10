@@ -265,3 +265,154 @@ it.each(['none', 'list', 'usage', 'both'])(
     }
   }
 )
+
+it.each(
+  ['http', 'logical', 'network', 'json'].flatMap((failure) =>
+    [false, true].map((staleFirst) => ({ failure, staleFirst }))
+  )
+)(
+  'K2.1 real-hook $failure deletion failure settles loading with stale read first=$staleFirst',
+  async ({ failure, staleFirst }) => {
+    const stale = deferred<Response>()
+    const deletion = deferred<Response>()
+    let lists = 0
+    let reads = 0
+    let latest!: ReturnType<typeof useWorkspaceFilesManager>
+    const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+      if (options?.method === 'DELETE') {
+        const response = await deletion.promise
+        if (failure === 'network') throw new Error('Connection lost')
+        return response
+      }
+      if (url === '/api/workspaces/ws/files') {
+        lists++
+        if (lists === 2) return stale.promise
+        return lists === 1
+          ? Response.json({ success: true, files })
+          : Response.json({ success: false }, { status: 500 })
+      }
+      if (url === '/api/users/me/usage-limits?workspaceId=ws')
+        return ++reads === 1
+          ? Response.json(usage(120))
+          : Response.json({ success: false }, { status: 500 })
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetch)
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    function Harness() {
+      latest = useWorkspaceFilesManager('ws')
+      return null
+    }
+    const root = createRoot(document.createElement('div'))
+    try {
+      await act(async () => root.render(<Harness />))
+      let pending!: Promise<void>
+      await act(async () => {
+        pending = latest.loadFiles()
+      })
+      expect(latest.loading).toBe(true)
+      let deleting!: Promise<void>
+      await act(async () => {
+        deleting = latest.deleteFile(files[0])
+      })
+      expect(latest.files.map((file) => file.id)).toEqual(['B', 'C'])
+      const finishStale = async () => {
+        stale.resolve(Response.json({ success: true, files: [] }))
+        await pending
+      }
+      if (staleFirst) {
+        await act(finishStale)
+        expect(latest.loading).toBe(true)
+      }
+      await act(async () => {
+        deletion.resolve(
+          failure === 'json'
+            ? new Response('invalid JSON', { status: 500 })
+            : Response.json(
+                { success: false, error: 'Deletion failed' },
+                { status: failure === 'http' ? 403 : 200 }
+              )
+        )
+        await deleting
+      })
+      expect(latest.loading).toBe(false)
+      expect(latest.files.map((file) => file.id)).toEqual(['A', 'B', 'C'])
+      expect(latest.storageInfo?.usedBytes).toBe(120)
+      expect(latest.deletingFileId).toBeNull()
+      if (!staleFirst) await act(finishStale)
+      expect(latest.loading).toBe(false)
+      expect(latest.files.map((file) => file.id)).toEqual(['A', 'B', 'C'])
+      expect(latest.storageInfo?.usedBytes).toBe(120)
+      expect(latest.storageLoading).toBe(false)
+      const refreshes = failure === 'network' || failure === 'json'
+      expect(lists).toBe(refreshes ? 3 : 2)
+      expect(reads).toBe(refreshes ? 2 : 1)
+    } finally {
+      await act(async () => root.unmount())
+    }
+  }
+)
+
+it.each([false, true])(
+  'K2.2 failed deletion cannot settle a newer list request (workspace switched: %s)',
+  async (switchWorkspace) => {
+    const oldList = deferred<Response>()
+    const newerList = deferred<Response>()
+    const deletion = deferred<Response>()
+    let lists = 0
+    let latest!: ReturnType<typeof useWorkspaceFilesManager>
+    const nextFiles = [{ ...files[0], id: 'D', workspaceId: switchWorkspace ? 'next' : 'ws' }]
+    const fetch = vi.fn(async (url: string, options?: RequestInit) => {
+      if (options?.method === 'DELETE') return deletion.promise
+      if (url.includes('usage-limits')) return Response.json(usage(url.endsWith('next') ? 40 : 120))
+      lists++
+      return lists === 1
+        ? Response.json({ success: true, files })
+        : lists === 2
+          ? oldList.promise
+          : newerList.promise
+    })
+    vi.stubGlobal('fetch', fetch)
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+    function Harness({ id }: { id: string }) {
+      latest = useWorkspaceFilesManager(id)
+      return null
+    }
+    const root = createRoot(document.createElement('div'))
+    try {
+      await act(async () => root.render(<Harness id='ws' />))
+      let pendingOld!: Promise<void>
+      let deleting!: Promise<void>
+      await act(async () => {
+        pendingOld = latest.loadFiles()
+      })
+      await act(async () => {
+        deleting = latest.deleteFile(files[0])
+      })
+      let pendingNew: Promise<void> | undefined
+      await act(async () => {
+        if (switchWorkspace) root.render(<Harness id='next' />)
+        else pendingNew = latest.loadFiles()
+      })
+      expect(latest.loading).toBe(true)
+      await act(async () => {
+        deletion.resolve(Response.json({ success: false }, { status: 403 }))
+        await deleting
+        oldList.resolve(Response.json({ success: true, files: [] }))
+        await pendingOld
+      })
+      expect(latest.loading).toBe(true)
+      expect(latest.files.map((file) => file.id)).toEqual(switchWorkspace ? [] : ['A', 'B', 'C'])
+      expect(latest.storageInfo?.usedBytes).toBe(switchWorkspace ? 40 : 120)
+      await act(async () => {
+        newerList.resolve(Response.json({ success: true, files: nextFiles }))
+        await pendingNew
+      })
+      expect(latest.loading).toBe(false)
+      expect(latest.files.map((file) => file.id)).toEqual(['D'])
+      expect(latest.storageInfo?.usedBytes).toBe(switchWorkspace ? 40 : 120)
+    } finally {
+      await act(async () => root.unmount())
+    }
+  }
+)

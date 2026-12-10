@@ -216,7 +216,7 @@ export function useWorkspaceFilesManager(workspaceId?: string | null) {
 
       const previousFiles = files
       const current = () => currentWorkspace.current === workspaceId
-      filesRequest.current++
+      const requestId = ++filesRequest.current
       try {
         setDeletingFileId(file.id)
         setFiles((prev) => prev.filter((f) => f.id !== file.id))
@@ -227,6 +227,7 @@ export function useWorkspaceFilesManager(workspaceId?: string | null) {
         if (!current()) return
         if (!response.ok || !data.success) {
           setFiles(previousFiles)
+          if (requestId === filesRequest.current) setLoading(false)
           logger.error('Failed to delete file:', data.error)
           return
         }
