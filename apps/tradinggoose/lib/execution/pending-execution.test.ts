@@ -173,6 +173,7 @@ vi.mock('@trigger.dev/sdk', async (importOriginal) => ({
 }))
 
 vi.mock('drizzle-orm', () => ({
+  inArray: vi.fn((field, values) => ({ field, values, operator: 'in' })),
   and: andMock,
   or: andMock,
   asc: vi.fn(),
@@ -2851,18 +2852,27 @@ describe('cancelPendingWorkflowExecution', () => {
   )
 
   it.each([
-    { resuming: false, direct: true },
-    { resuming: true, direct: true },
-    { resuming: true, direct: false },
+    { resuming: false, direct: true, executionType: 'workflow' as const },
+    { resuming: false, direct: true, executionType: 'schedule' as const },
+    { resuming: false, direct: true, executionType: 'webhook' as const },
+    { resuming: false, direct: true, executionType: 'monitor' as const },
+    { resuming: true, direct: true, executionType: 'workflow' as const },
+    { resuming: true, direct: false, executionType: 'workflow' as const },
   ])(
-    'cancels queued workflows without execution capacity (resuming: $resuming, direct: $direct)',
-    async ({ resuming, direct }) => {
+    'A17 cancels queued $executionType without execution capacity (resuming: $resuming, direct: $direct)',
+    async ({ resuming, direct, executionType }) => {
       const payload = {
         triggerType: 'manual',
         ...(resuming ? { resumeExecutionId: 'paused-1' } : {}),
       }
       const row = createPendingRow({
-        source: resuming ? 'human_in_the_loop' : 'workflow_api',
+        executionType,
+        source:
+          executionType === 'monitor'
+            ? 'monitor:portfolio'
+            : resuming
+              ? 'human_in_the_loop'
+              : 'workflow_api',
         payload,
       })
       selectLimitMock.mockResolvedValueOnce(direct ? [row] : [])
@@ -2880,11 +2890,13 @@ describe('cancelPendingWorkflowExecution', () => {
           pendingExecutionId: direct ? row.id : 'paused-1',
           userId: 'user-1',
           wake: false,
+          descendantCancellation: executionType !== 'workflow',
         })
       ).resolves.toEqual({ status: 'cancelling' })
       expect(terminalizeWorkflowExecutionMock).toHaveBeenCalledWith(
         expect.objectContaining({
           id: 'pending-1',
+          executionType,
           userId: 'user-1',
           workspaceId: 'workspace-1',
           payload,

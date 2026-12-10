@@ -7,6 +7,7 @@ import { getPersonalAndWorkspaceEnv } from '@/lib/environment/utils'
 import { createLogger } from '@/lib/logs/console/logger'
 import { LoggingSession } from '@/lib/logs/execution/logging-session'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { decryptSecret } from '@/lib/utils-server'
 import { loadDeployedWorkflowState, requireWorkflowRealtimeState } from '@/lib/workflows/db-helpers'
 import { workflowPauseLinks } from '@/lib/workflows/human-in-the-loop/links'
@@ -375,6 +376,10 @@ export async function runPreparedWorkflowExecution(params: {
       throw new WorkflowUsageLimitError(
         usageCheck.message || 'Usage limit exceeded. Please upgrade your billing tier to continue.'
       )
+    }
+
+    if (!workspaceId || !(await checkWorkspaceAccess(workspaceId, params.actorUserId)).canWrite) {
+      throw new Error('Execution actor no longer has workspace access')
     }
 
     if (params.resume) {

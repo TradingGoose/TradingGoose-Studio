@@ -347,6 +347,7 @@ export function mockScheduleStatusDb({
   workflow = [
     {
       userId: 'user-id',
+      workspaceId: 'workspace-id',
     },
   ],
 }: {

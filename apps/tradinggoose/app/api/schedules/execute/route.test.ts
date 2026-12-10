@@ -156,7 +156,12 @@ describe('schedule admission', () => {
       workflowId: 'workflow-1',
       workspaceId: 'workspace-1',
       pendingExecutionId: `schedule_execution:schedule-1:${occurrence.toISOString()}`,
-      payload: { utcOffset: -240, cronExpression: '*/2 * * * *', failedCount: 1 },
+      payload: {
+        userId: 'actor-1',
+        utcOffset: -240,
+        cronExpression: '*/2 * * * *',
+        failedCount: 1,
+      },
     })
     expect(queued.payload).not.toHaveProperty('timezone')
     expect(isScheduleExecutionPayload(queued.payload)).toBe(true)
