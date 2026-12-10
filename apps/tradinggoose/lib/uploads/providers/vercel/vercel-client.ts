@@ -2,6 +2,7 @@ import { del, get, put } from '@vercel/blob'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { VERCEL_BLOB_CONFIG, type VercelBlobAccess } from '@/lib/uploads/core/setup'
+import { assertStorageReferenceAccess, extractStorageKey } from '@/lib/uploads/utils/file-utils'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { createVercelDownloadToken } from './download-token'
 
@@ -45,9 +46,12 @@ function buildServePath(key: string, context?: string): string {
 async function buildSignedServeUrl(
   key: string,
   expiresIn: number,
-  context?: StorageContext
+  context?: StorageContext,
+  actorUserId?: string
 ): Promise<string> {
-  const token = await createVercelDownloadToken({ key, context }, expiresIn)
+  assertStorageReferenceAccess(key, context)
+  key = extractStorageKey(key)
+  const token = await createVercelDownloadToken({ key, context, sub: actorUserId }, expiresIn)
   const url = new URL(`/api/files/serve/vercel/${encodeURIComponent(key)}`, getBaseUrl())
   url.searchParams.set('downloadToken', token)
   return url.toString()
@@ -150,8 +154,9 @@ export async function getDownloadUrlWithConfig(
   key: string,
   customConfig: CustomVercelConfig,
   expiresIn = 3600,
-  context?: StorageContext
+  context?: StorageContext,
+  actorUserId?: string
 ): Promise<string> {
   getConfig(customConfig)
-  return buildSignedServeUrl(key, expiresIn, context)
+  return buildSignedServeUrl(key, expiresIn, context, actorUserId)
 }

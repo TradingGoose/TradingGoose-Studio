@@ -30,11 +30,15 @@ vi.mock('@tradinggoose/db', () => ({
       }
     },
     delete: () => ({
-      where: async () => {
-        expect(state.locked).toBe(true)
-        state.events.push('delete-row')
-        state.row = null
-      },
+      where: () => ({
+        returning: async () => {
+          expect(state.locked).toBe(true)
+          state.events.push('delete-row')
+          const rows = state.row ? [state.row] : []
+          state.row = null
+          return rows
+        },
+      }),
     }),
     insert: () => ({
       values: async (row: unknown) => {
@@ -140,7 +144,12 @@ it('signs new workspace uploads at the actual Fireflies request boundary', async
   expect(JSON.parse(request.body as string).variables.input.url).toBe(
     'https://storage.example/audio.mp3?signed=now'
   )
-  expect(state.sign).toHaveBeenCalledExactlyOnceWith('workspace/audio.mp3', 'workspace', 86400)
+  expect(state.sign).toHaveBeenCalledExactlyOnceWith(
+    'workspace/audio.mp3',
+    'workspace',
+    86400,
+    'actor'
+  )
   expect(state.access).toHaveBeenCalledWith('workspace', 'actor')
 })
 
@@ -153,7 +162,7 @@ it('resolves saved workspace picker paths and refuses revoked access or signing 
   expect((await formatRequestParams(firefliesUploadAudioTool, params)).body).toContain(
     'https://storage.example/audio.mp3?signed=now'
   )
-  expect(state.sign).toHaveBeenCalledWith('workspace/document.txt', 'workspace', 86400)
+  expect(state.sign).toHaveBeenCalledWith('workspace/document.txt', 'workspace', 86400, 'actor')
   state.sign.mockClear()
   state.access.mockResolvedValueOnce({ hasAccess: false })
   await expect(formatRequestParams(firefliesUploadAudioTool, params)).rejects.toThrow('denied')

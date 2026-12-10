@@ -34,8 +34,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     const file = await resolveAuthorizedWorkspaceFileReference(key, actor.userId)
     if (file) {
-      if (file.key !== key) throw new StorageAccessError()
-      const signed = await generatePresignedDownloadUrl(file.key, 'workspace', 5 * 60)
+      const signed = await generatePresignedDownloadUrl(file.key, 'workspace', 5 * 60, actor.userId)
       const url = new URL(signed, request.url)
       if (url.pathname.startsWith('/api/files/serve/')) {
         url.searchParams.set('context', 'workspace')

@@ -13,6 +13,7 @@ import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
+  isWorkspaceFileKey,
   StorageAccessError,
 } from '@/lib/uploads/utils/file-utils'
 import type { UserFile } from '@/executor/types'
@@ -164,7 +165,7 @@ export async function listWorkspaceFiles(workspaceId: string): Promise<Workspace
     }))
   } catch (error) {
     logger.error(`Failed to list workspace files for ${workspaceId}:`, error)
-    return []
+    throw error
   }
 }
 
@@ -209,28 +210,29 @@ export async function deleteWorkspaceFile(
     throw new StorageAccessError()
   logger.info(`Deleting workspace file: ${fileId}`)
 
-  try {
-    const fileRecord = await getWorkspaceFile(workspaceId, fileId)
-    if (!fileRecord || fileRecord.workspaceId !== workspaceId || fileRecord.id !== fileId)
+  const fileRecord = await withWorkspaceStorage([workspaceId], async (tx) => {
+    if (!(await checkWorkspaceAccess(workspaceId, actorUserId, tx)).canWrite)
       throw new StorageAccessError()
+    const [deleted] = await tx
+      .delete(workspaceFile)
+      .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
+      .returning()
+    return deleted
+  })
+  if (!fileRecord) return
+  logger.info('Workspace file logical deletion committed', { workspaceId, fileId })
 
-    await withWorkspaceStorage([workspaceId], async (tx) => {
-      if (!(await checkWorkspaceAccess(workspaceId, actorUserId, tx)).canWrite)
-        throw new StorageAccessError()
-      await tx
-        .delete(workspaceFile)
-        .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-    })
-
+  try {
     await deleteFile({ key: fileRecord.key, context: 'workspace' })
-
-    logger.info(`Successfully deleted workspace file: ${fileRecord.name}`)
   } catch (error) {
-    logger.error(`Failed to delete workspace file ${fileId}:`, error)
-    if (error instanceof StorageAccessError) throw error
-    throw new Error(
-      `Failed to delete file: ${error instanceof Error ? error.message : 'Unknown error'}`
-    )
+    // shortcut: cleanup is best-effort; durable retries require a separate accepted contract.
+    logger.error('Workspace file cleanup failed after logical deletion', {
+      workspaceId,
+      fileId,
+      key: fileRecord.key,
+      context: 'workspace',
+      error,
+    })
   }
 }
 
@@ -241,11 +243,12 @@ export async function resolveAuthorizedWorkspaceFileReference(
 ): Promise<WorkspaceFileRecord | null> {
   assertStorageReferenceAccess(reference)
   const url = new URL(reference, 'https://storage-reference.invalid')
-  if (/^https?:/.test(reference) && !url.pathname.startsWith('/api/files/serve/')) return null
   const key = extractStorageKey(reference)
+  if (/^https?:/i.test(key)) return null
   const [file] = await db.select().from(workspaceFile).where(eq(workspaceFile.key, key)).limit(1)
   if (!file) {
-    if (url.searchParams.get('context') === 'workspace') throw new StorageAccessError()
+    if (isWorkspaceFileKey(key) || url.searchParams.get('context') === 'workspace')
+      throw new StorageAccessError()
     return null
   }
   if (!actorUserId || !(await checkWorkspaceAccess(file.workspaceId, actorUserId)).hasAccess)

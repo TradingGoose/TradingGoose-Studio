@@ -1,6 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { env } from '@/lib/env'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
+import {
+  assertStorageReferenceAccess,
+  extractStorageKey,
+  isWorkspaceFileKey,
+  StorageAccessError,
+} from '@/lib/uploads/utils/file-utils'
 
 const VERCEL_DOWNLOAD_AUDIENCE = 'tradinggoose-vercel-download'
 const VERCEL_DOWNLOAD_ISSUER = 'tradinggoose-internal'
@@ -14,11 +20,13 @@ interface VercelDownloadTokenPayload {
   key: string
   type: 'vercel-download'
   context?: StorageContext
+  sub?: string
 }
 
 export interface VercelDownloadClaims {
   key: string
   context?: StorageContext
+  sub?: string
 }
 
 function encodeBase64Url(value: string): string {
@@ -37,14 +45,22 @@ export async function createVercelDownloadToken(
   claims: VercelDownloadClaims,
   expiresIn: number
 ): Promise<string> {
+  assertStorageReferenceAccess(claims.key, claims.context)
+  const key = extractStorageKey(claims.key)
+  if (
+    (claims.context === 'workspace' || isWorkspaceFileKey(key)) &&
+    (claims.context !== 'workspace' || typeof claims.sub !== 'string' || !claims.sub.trim())
+  )
+    throw new StorageAccessError()
   const issuedAt = Math.floor(Date.now() / 1000)
   const payload: VercelDownloadTokenPayload = {
     aud: VERCEL_DOWNLOAD_AUDIENCE,
     exp: issuedAt + Math.max(1, expiresIn),
     iat: issuedAt,
     iss: VERCEL_DOWNLOAD_ISSUER,
-    key: claims.key,
+    key,
     type: 'vercel-download',
+    sub: claims.sub,
   }
 
   if (claims.context) {
@@ -62,7 +78,9 @@ export async function verifyVercelDownloadToken(
   token: string
 ): Promise<VercelDownloadClaims | null> {
   try {
-    const [encodedHeader, encodedPayload, encodedSignature] = token.split('.')
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const [encodedHeader, encodedPayload, encodedSignature] = parts
 
     if (!encodedHeader || !encodedPayload || !encodedSignature) {
       return null
@@ -77,6 +95,8 @@ export async function verifyVercelDownloadToken(
     if (!signatureMatches) {
       return null
     }
+    const header = JSON.parse(decodeBase64Url(encodedHeader))
+    if (header.alg !== JWT_HEADER.alg || header.typ !== JWT_HEADER.typ) return null
 
     const payload = JSON.parse(
       decodeBase64Url(encodedPayload)
@@ -93,11 +113,19 @@ export async function verifyVercelDownloadToken(
     ) {
       return null
     }
+    assertStorageReferenceAccess(payload.key, payload.context)
+    const key = extractStorageKey(payload.key)
+    if (
+      (payload.context === 'workspace' || isWorkspaceFileKey(key)) &&
+      (payload.context !== 'workspace' || typeof payload.sub !== 'string' || !payload.sub.trim())
+    )
+      return null
 
     return {
-      key: payload.key,
+      key,
       context:
         typeof payload.context === 'string' ? (payload.context as StorageContext) : undefined,
+      sub: typeof payload.sub === 'string' ? payload.sub : undefined,
     }
   } catch {
     return null

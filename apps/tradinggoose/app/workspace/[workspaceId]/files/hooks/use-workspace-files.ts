@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { WorkspaceFileRecord } from '@/lib/uploads/contexts/workspace'
@@ -66,6 +66,10 @@ interface FilesResponse {
 
 export function useWorkspaceFilesManager(workspaceId?: string | null) {
   const t = useTranslations('workspace.files')
+  const currentWorkspace = useRef(workspaceId)
+  currentWorkspace.current = workspaceId
+  const filesRequest = useRef(0)
+  const storageRequest = useRef(0)
   const [files, setFiles] = useState<WorkspaceFileRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
@@ -79,27 +83,36 @@ export function useWorkspaceFilesManager(workspaceId?: string | null) {
 
   const loadFiles = useCallback(async () => {
     if (!workspaceId) return
+    const requestId = ++filesRequest.current
+    const current = () =>
+      currentWorkspace.current === workspaceId && requestId === filesRequest.current
     try {
       setLoading(true)
       const response = await fetch(`/api/workspaces/${workspaceId}/files`)
       const data: FilesResponse = await response.json()
-      if (data.success) {
+      if (current() && response.ok && data.success) {
         setFiles(data.files)
       }
     } catch (error) {
       logger.error('Error loading workspace files:', error)
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
   }, [workspaceId])
 
   const loadStorageInfo = useCallback(async () => {
+    if (!workspaceId) return
+    const requestId = ++storageRequest.current
+    const current = () =>
+      currentWorkspace.current === workspaceId && requestId === storageRequest.current
     try {
       setStorageLoading(true)
-      const response = await fetch('/api/users/me/usage-limits')
+      const response = await fetch(
+        `/api/users/me/usage-limits?${new URLSearchParams({ workspaceId })}`
+      )
       const data: UsageResponse = await response.json()
 
-      if (data.success && data.storage) {
+      if (current() && response.ok && data.success && data.storage) {
         setStorageInfo(data.storage)
         setTierDisplayName(data.usage?.tier?.displayName || t('billingTierFallback'))
         setIsPaidTier(isPaidTierFromUsageTier(data.usage?.tier))
@@ -107,9 +120,9 @@ export function useWorkspaceFilesManager(workspaceId?: string | null) {
     } catch (error) {
       logger.error('Error loading storage info:', error)
     } finally {
-      setStorageLoading(false)
+      if (current()) setStorageLoading(false)
     }
-  }, [])
+  }, [workspaceId])
 
   const uploadFiles = useCallback(
     async (list: FileList | File[]) => {
@@ -201,48 +214,51 @@ export function useWorkspaceFilesManager(workspaceId?: string | null) {
     async (file: WorkspaceFileRecord) => {
       if (!workspaceId) return
 
+      const previousFiles = files
+      const current = () => currentWorkspace.current === workspaceId
+      filesRequest.current++
       try {
         setDeletingFileId(file.id)
-        const previousFiles = files
-        const previousStorageInfo = storageInfo
-
         setFiles((prev) => prev.filter((f) => f.id !== file.id))
-
-        if (storageInfo) {
-          const newUsedBytes = Math.max(0, storageInfo.usedBytes - file.size)
-          const newPercentUsed = (newUsedBytes / storageInfo.limitBytes) * 100
-          setStorageInfo({
-            ...storageInfo,
-            usedBytes: newUsedBytes,
-            percentUsed: newPercentUsed,
-          })
-        }
-
         const response = await fetch(`/api/workspaces/${workspaceId}/files/${file.id}`, {
           method: 'DELETE',
         })
-
         const data = await response.json()
-        if (!data.success) {
+        if (!current()) return
+        if (!response.ok || !data.success) {
           setFiles(previousFiles)
-          setStorageInfo(previousStorageInfo)
           logger.error('Failed to delete file:', data.error)
+          return
         }
+        setFiles((prev) => prev.filter((f) => f.id !== file.id))
+        await Promise.all([loadFiles(), loadStorageInfo()])
       } catch (error) {
         logger.error('Error deleting file:', error)
-        await loadFiles()
-        await loadStorageInfo()
+        if (current()) {
+          setFiles(previousFiles)
+          await Promise.all([loadFiles(), loadStorageInfo()])
+        }
       } finally {
-        setDeletingFileId(null)
+        if (current()) setDeletingFileId(null)
       }
     },
-    [workspaceId, files, storageInfo, loadFiles, loadStorageInfo]
+    [workspaceId, files, loadFiles, loadStorageInfo]
   )
 
   useEffect(() => {
+    currentWorkspace.current = workspaceId
+    setFiles([])
+    setStorageInfo(null)
+    setTierDisplayName(t('billingTierFallback'))
+    setIsPaidTier(false)
     if (!workspaceId) return
     void loadFiles()
     void loadStorageInfo()
+    return () => {
+      currentWorkspace.current = undefined
+      filesRequest.current++
+      storageRequest.current++
+    }
   }, [workspaceId, loadFiles, loadStorageInfo])
 
   return {

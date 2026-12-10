@@ -7,6 +7,7 @@ import { resolveAuthorizedWorkspaceFileReference } from '@/lib/uploads/contexts/
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
+  isWorkspaceFileKey,
   StorageAccessError,
 } from '@/lib/uploads/utils/file-utils'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -24,7 +25,7 @@ function inferContextFromKey(key: string): StorageContext {
 
   const segments = key.split('/')
   if (segments.length >= 4 && segments[0].match(/^[a-f0-9-]{36}$/)) return 'execution'
-  if (key.match(/^[a-f0-9-]{36}\/\d+-[a-z0-9]+-/)) return 'workspace'
+  if (isWorkspaceFileKey(key)) return 'workspace'
 
   return 'general'
 }
@@ -76,7 +77,8 @@ export async function POST(request: NextRequest) {
       fileUrl = await StorageService.generatePresignedDownloadUrl(
         workspaceFile.key,
         'workspace',
-        5 * 60
+        5 * 60,
+        authResult.userId
       )
     } else if (validatedData.filePath?.includes('/api/files/serve/')) {
       try {

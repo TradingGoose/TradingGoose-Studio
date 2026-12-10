@@ -14,7 +14,15 @@ const state = vi.hoisted(() => ({
   rows: [] as Record<string, unknown>[],
   permissions: [] as Record<string, unknown>[],
   workspaces: [] as Record<string, unknown>[],
-  injectedFile: null as Record<string, unknown> | null,
+  beforeMutation: () => {},
+  commitError: false,
+  lookupError: false,
+  locked: false,
+  bytes: 70,
+  delta: 0,
+  tail: Promise.resolve(),
+  events: [] as string[],
+  logError: vi.fn(),
   queryError: false,
   sql: [] as { table: string; text: string; params: unknown[]; operation: string }[],
   deletes: 0,
@@ -22,6 +30,7 @@ const state = vi.hoisted(() => ({
 function predicate(table: string, condition: SQL, operation: string) {
   const query = new PgDialect().sqlToQuery(condition)
   state.sql.push({ table, text: query.sql, params: query.params, operation })
+  if (state.lookupError) throw new Error('Lookup failed')
   if (table === 'workspace') {
     expect(query.sql).toBe('"workspace"."id" = $1')
     state.workspaceReads++
@@ -40,6 +49,8 @@ function predicate(table: string, condition: SQL, operation: string) {
     )
   }
   expect(table).toBe('workspace_file')
+  if (query.params.length === 1 && query.sql.includes('workspace_id'))
+    return state.rows.filter((row) => row.workspaceId === query.params[0])
   expect(query.sql).toContain('"workspace_file"."id" = $1')
   expect(query.sql).toContain('"workspace_file"."workspace_id" = $2')
   expect(query.params).toHaveLength(2)
@@ -48,16 +59,17 @@ function predicate(table: string, condition: SQL, operation: string) {
     (row) => row.id === query.params[0] && row.workspaceId === query.params[1]
   )
   if (operation === 'delete') {
-    state.deletes++
+    state.deletes += found.length
     state.rows = state.rows.filter((row) => !found.includes(row))
   }
-  return operation === 'select' && state.injectedFile ? [state.injectedFile] : found
+  return found
 }
 vi.mock('@tradinggoose/db', () => ({
   db: {
     select: () => ({
       from: (table: Parameters<typeof getTableName>[0]) => ({
         where: (condition: SQL) => ({
+          orderBy: async () => predicate(getTableName(table), condition, 'select'),
           limit: async (limit: number) =>
             predicate(getTableName(table), condition, 'select').slice(0, limit),
           then: (
@@ -71,17 +83,62 @@ vi.mock('@tradinggoose/db', () => ({
       }),
     }),
     delete: (table: Parameters<typeof getTableName>[0]) => ({
-      where: async (condition: SQL) => predicate(getTableName(table), condition, 'delete'),
+      where: (condition: SQL) => ({
+        returning: async () => predicate(getTableName(table), condition, 'delete'),
+      }),
     }),
   },
 }))
+vi.mock('@/lib/logs/console/logger', () => ({
+  createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: state.logError }),
+}))
+vi.mock('@/lib/billing/storage/tracking', () => ({
+  getStorageUsage: async () => state.bytes,
+  getStorageLimit: async () => 70,
+}))
+vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
+vi.mock('@/lib/billing/core/subscription', () => ({
+  getActiveSubscriptionForReference: async () => ({ tier: null }),
+  getPersonalBillingSnapshot: vi.fn(),
+}))
+vi.mock('@/lib/auth/hybrid', () => ({
+  checkHybridAuth: async () => ({ success: true, userId: 'current-writer' }),
+}))
+vi.mock('@/services/queue', () => ({ ExecutionLimiter: vi.fn() }))
 vi.mock('@/lib/auth', () => ({ getSession: state.session }))
 vi.mock('@/lib/billing/storage', () => ({
   withWorkspaceStorage: async (ids: string[], mutate: (tx: unknown) => unknown) => {
     state.storageMutation(ids)
-    return mutate((await import('@tradinggoose/db')).db)
+    const before = state.tail
+    let release!: () => void
+    state.tail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await before
+    state.beforeMutation()
+    const snapshot = structuredClone(state.rows)
+    state.locked = true
+    try {
+      const result = await mutate((await import('@tradinggoose/db')).db)
+      if (state.commitError) throw new Error('Transaction failed')
+      const delta = snapshot.length - state.rows.length
+      state.delta += delta
+      state.bytes -= delta * 70
+      state.events.push('commit')
+      return result
+    } catch (error) {
+      state.rows = snapshot
+      state.events.push('rollback')
+      throw error
+    } finally {
+      state.locked = false
+      state.events.push('unlock')
+      release()
+    }
   },
   checkStorageQuota: vi.fn(),
+  getUserStorageUsage: vi.fn(),
+  getUserStorageLimit: vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
   env: {
@@ -93,6 +150,8 @@ vi.mock('@/lib/env', () => ({
 vi.mock('@/lib/uploads', () => ({ getServePathPrefix: () => '/api/files/serve/vercel/' }))
 vi.mock('@vercel/blob', () => ({ del: state.providerDelete, get: vi.fn(), put: vi.fn() }))
 
+import { GET as readUsage } from '@/app/api/users/me/usage-limits/route'
+import { GET as listFiles } from '@/app/api/workspaces/[id]/files/route'
 import { DELETE } from './route'
 
 const actor = 'current-writer'
@@ -131,18 +190,29 @@ beforeEach(() => {
   vi.resetAllMocks()
   state.workspaceReads = 0
   state.revokeAtRead = 0
-  state.injectedFile = null
+  state.beforeMutation = () => {}
+  state.commitError = false
+  state.lookupError = false
+  state.locked = false
+  state.bytes = 70
+  state.delta = 0
+  state.tail = Promise.resolve()
+  state.events = []
   state.queryError = false
   state.sql = []
   state.deletes = 0
   state.session.mockResolvedValue({ user: { id: actor } })
-  state.providerDelete.mockResolvedValue(undefined)
+  state.providerDelete.mockImplementation(async () => {
+    expect(state.locked).toBe(false)
+    state.events.push('provider')
+  })
   state.storageMutation.mockResolvedValue(undefined)
   state.workspaces = [
     {
       id: workspaceId,
       ownerId: 'different-owner',
       billingOwnerType: 'user',
+      billingOwnerUserId: 'different-owner',
       name: 'Synthetic workspace',
     },
   ]
@@ -163,7 +233,6 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
         token: 'synthetic-token',
       })
       expect(state.sql.filter((query) => query.table === 'workspace_file')).toEqual([
-        expect.objectContaining({ operation: 'select', params: [fileId, workspaceId] }),
         expect.objectContaining({ operation: 'delete', params: [fileId, workspaceId] }),
       ])
       expect(state.rows).toEqual([])
@@ -202,35 +271,26 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     noMutation()
   })
   it.each(['wrong-workspace', 'wrong-file', 'missing-row'])(
-    'refuses %s through actual scoped SQL with zero physical or row deletion',
+    'B3.2 authorized %s is an absent scoped DELETE without a provider target',
     async (mode) => {
-      if (mode === 'wrong-workspace') {
+      if (mode === 'wrong-workspace')
         state.workspaces.push({ id: 'other-workspace', ownerId: actor, billingOwnerType: 'user' })
-        expect((await call('other-workspace')).status).toBe(403)
-      } else if (mode === 'wrong-file')
-        expect((await call(workspaceId, 'other-file')).status).toBe(403)
-      else {
-        state.rows = []
-        expect((await call()).status).toBe(403)
-      }
+      if (mode === 'missing-row') state.rows = []
+      const response = await call(
+        mode === 'wrong-workspace' ? 'other-workspace' : workspaceId,
+        mode === 'wrong-file' ? 'other-file' : fileId
+      )
+      expect(response.status).toBe(200)
       expect(state.providerDelete).not.toHaveBeenCalled()
       expect(state.deletes).toBe(0)
-      expect(state.storageMutation).not.toHaveBeenCalled()
+      expect(state.delta).toBe(0)
       expect(state.sql.find((query) => query.table === 'workspace_file')).toMatchObject({
-        operation: 'select',
+        operation: 'delete',
         params: [
           mode === 'wrong-file' ? 'other-file' : fileId,
           mode === 'wrong-workspace' ? 'other-workspace' : workspaceId,
         ],
       })
-    }
-  )
-  it.each(['id', 'workspaceId'])(
-    'refuses an inconsistent returned %s even after a correctly scoped query',
-    async (field) => {
-      state.injectedFile = { ...original(), [field]: 'malformed-off-scope' }
-      expect((await call()).status).toBe(403)
-      noMutation()
     }
   )
   it('L3 transaction authorization denies a departed writer before physical deletion at the actual API boundary', async () => {
@@ -242,24 +302,98 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     expect(state.deletes).toBe(0)
     expect(state.rows).toHaveLength(1)
   })
-  it('L3 reports cleanup failure after authorized row/counter removal has committed', async () => {
+  it('L3 keeps the committed logical deletion and successful response when provider cleanup fails after commit', async () => {
     state.providerDelete.mockRejectedValueOnce(new Error('Provider refused deletion'))
     const response = await call()
-    expect(response.status).toBe(500)
-    expect(await response.json()).toMatchObject({
-      error: expect.stringContaining('Provider refused deletion'),
-    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ success: true })
     expect(state.providerDelete).toHaveBeenCalledOnce()
     expect(state.deletes).toBe(1)
+    expect(state.bytes).toBe(0)
+    expect(state.logError).toHaveBeenCalledWith(
+      'Workspace file cleanup failed after logical deletion',
+      expect.objectContaining({
+        workspaceId,
+        fileId,
+        key: original().key,
+        context: 'workspace',
+        error: expect.any(Error),
+      })
+    )
     expect(state.storageMutation).toHaveBeenCalledExactlyOnceWith([workspaceId])
     expect(state.rows).toEqual([])
     expect(state.storageMutation.mock.invocationCallOrder[0]).toBeLessThan(
       state.providerDelete.mock.invocationCallOrder[0]
     )
   })
-  it('refuses a failed real row lookup instead of promoting a caller key or proof', async () => {
-    state.queryError = true
-    expect((await call()).status).toBe(403)
-    noMutation()
+  it('treats an authorized already-absent file as a successful no-op with no provider call or row restoration', async () => {
+    state.rows = []
+    const response = await call()
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ success: true })
+    expect(state.providerDelete).not.toHaveBeenCalled()
+    expect(state.deletes).toBe(0)
+    expect(state.storageMutation).toHaveBeenCalledExactlyOnceWith([workspaceId])
+    expect(state.delta).toBe(0)
+    expect(state.rows).toEqual([])
+  })
+  it.each(['lookup', 'delete', 'commit'])(
+    'B3.2 %s failure stays unsuccessful without provider deletion or counter change',
+    async (failure) => {
+      state.lookupError = failure === 'lookup'
+      state.queryError = failure === 'delete'
+      state.commitError = failure === 'commit'
+      expect((await call()).status).toBe(500)
+      expect(state.rows).toEqual([original()])
+      expect(state.bytes).toBe(70)
+      expect(state.delta).toBe(0)
+      expect(state.providerDelete).not.toHaveBeenCalled()
+    }
+  )
+  it('B3.1 cleanup uses only the transaction-returned target after a lock waiter resumes', async () => {
+    state.beforeMutation = () => {
+      state.rows[0].key = 'current-key.png'
+    }
+    expect((await call()).status).toBe(200)
+    expect(state.providerDelete).toHaveBeenCalledWith('current-key.png', {
+      token: 'synthetic-token',
+    })
+    expect(
+      state.sql.filter((row) => row.table === 'workspace_file').map((row) => row.operation)
+    ).toEqual(['delete'])
+  })
+  it('B3.2/B3.3 duplicate deletion succeeds while first cleanup is pending with one target and one delta', async () => {
+    let entered!: () => void
+    let finish!: () => void
+    const cleanup = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    state.providerDelete.mockImplementationOnce(async () => {
+      expect(state.locked).toBe(false)
+      expect(state.events).toEqual(['commit', 'unlock'])
+      entered()
+      await pending
+    })
+    const first = call()
+    await cleanup
+    expect(state.rows).toEqual([])
+    expect(state.bytes).toBe(0)
+    const listing = await listFiles(
+      new NextRequest(`https://studio.example/api/workspaces/${workspaceId}/files`),
+      { params: Promise.resolve({ id: workspaceId }) }
+    )
+    expect(await listing.json()).toMatchObject({ success: true, files: [] })
+    const usage = await readUsage(
+      new NextRequest(`https://studio.example/api/users/me/usage-limits?workspaceId=${workspaceId}`)
+    )
+    expect(await usage.json()).toMatchObject({ success: true, storage: { usedBytes: 0 } })
+    expect((await call()).status).toBe(200)
+    expect(state.delta).toBe(1)
+    expect(state.providerDelete).toHaveBeenCalledOnce()
+    finish()
+    expect((await first).status).toBe(200)
   })
 })
