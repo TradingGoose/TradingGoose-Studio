@@ -49,6 +49,8 @@ const f = vi.hoisted(() => {
     customerUpdate: vi.fn(),
     profile: vi.fn(),
     checkoutCreate: vi.fn(),
+    checkoutList: vi.fn(),
+    checkoutExpire: vi.fn(),
   }
 })
 const camel = (name: string) => name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
@@ -286,12 +288,19 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
       retrieve: f.customerRetrieve,
       update: f.customerUpdate,
     },
-    checkout: { sessions: { create: f.checkoutCreate } },
+    checkout: {
+      sessions: { create: f.checkoutCreate, list: f.checkoutList, expire: f.checkoutExpire },
+    },
   }),
   hasStripeSecretKey: () => true,
   getStripeServiceConfig: () => ({ webhookSecret: 'whsec_mock' }),
 }))
-vi.mock('@/lib/billing/stripe-client', () => ({ requireStripeClient: () => ({}) }))
+vi.mock('@/lib/billing/stripe-client', () => ({
+  requireStripeClient: () => ({
+    subscriptions: { retrieve: f.retrieve },
+    checkout: { sessions: { list: f.checkoutList, expire: f.checkoutExpire } },
+  }),
+}))
 vi.mock('@/lib/billing/stripe-portal', () => ({
   createBillingManagementPortalSession: f.portal,
   ensurePlanChangePortalConfiguration: vi.fn(),
@@ -361,10 +370,19 @@ function personal() {
   sub.items.data[0].quantity = 1
   return value
 }
-async function nativeFixture(userId = 'owner-B') {
+async function nativeFixture(userId = 'owner-B', enforceOriginChecks = false) {
   f.sessionUserId = userId
   const auth = betterAuth({
     ...configuredAuth.options,
+    ...(enforceOriginChecks
+      ? {
+          advanced: {
+            ...configuredAuth.options.advanced,
+            disableOriginCheck: false,
+            disableCSRFCheck: false,
+          },
+        }
+      : {}),
     database: memoryAdapter(f.tables),
     plugins: [
       ...configuredAuth.options.plugins.map((plugin) =>
@@ -381,18 +399,20 @@ async function nativeFixture(userId = 'owner-B') {
   f.native.mockImplementation((request: Request) => auth.handler(request))
   return {
     auth,
+    headers,
     upgrade: (
       referenceId: string,
       customerType: 'user' | 'organization',
       seats?: number,
-      annual?: boolean
+      annual?: boolean,
+      plan = f.tables.system_billing_tier[0].id
     ) =>
       handleAuthRequest(
         new Request('http://localhost:3000/api/auth/subscription/upgrade', {
           method: 'POST',
           headers: { ...Object.fromEntries(headers), 'content-type': 'application/json' },
           body: JSON.stringify({
-            plan: f.tables.system_billing_tier[0].id,
+            plan,
             referenceId,
             customerType,
             ...(seats !== undefined ? { seats } : {}),
@@ -510,7 +530,9 @@ beforeEach(() => {
   }))
   f.customerRetrieve.mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
-  f.checkoutCreate.mockResolvedValue({
+  f.checkoutList.mockReset().mockImplementation(() => ({ async *[Symbol.asyncIterator]() {} }))
+  f.checkoutExpire.mockReset().mockResolvedValue({ status: 'expired' })
+  f.checkoutCreate.mockReset().mockResolvedValue({
     id: 'checkout_native',
     url: 'https://checkout.stripe.test/session',
   })
@@ -1955,7 +1977,8 @@ describe('K1 personal quantity before native charging', () => {
       expect(await response.json()).toEqual({
         error: 'Personal subscriptions require exactly one seat',
       })
-      expect(f.native).not.toHaveBeenCalled()
+      expect(f.native).toHaveBeenCalledOnce()
+      expect(f.checkoutList).not.toHaveBeenCalled()
       expect(f.checkoutCreate).not.toHaveBeenCalled()
       expect(f.portal).not.toHaveBeenCalled()
       expect(f.customerCreate).not.toHaveBeenCalled()
@@ -2029,4 +2052,328 @@ describe('K1 personal quantity before native charging', () => {
       expect(f.mail).not.toHaveBeenCalled()
     }
   )
+})
+
+describe('O1 canonical native Checkout retries and stale deliveries', () => {
+  it.each(['checkout.session.completed', 'customer.subscription.updated'] as const)(
+    'O1 stale PAYG %s cannot replace an initialized paid native subscription',
+    async (type) => {
+      const { native, created, completed } = await checkoutFixture()
+      const payg = stripeObject(created)
+      const paid = structuredClone(payg)
+      paid.id = 'sub_paid'
+      paid.items.data[0].price.id = 'price_paid'
+      f.tables.system_billing_tier.push({
+        ...f.tables.system_billing_tier[0],
+        id: 'tier_paid',
+        isDefault: false,
+        monthlyPriceUsd: '49',
+        stripeMonthlyPriceId: 'price_paid',
+        stripeYearlyPriceId: null,
+      })
+      const paidCompletion = structuredClone(completed)
+      ;(paidCompletion.data.object as Stripe.Checkout.Session).subscription = paid.id
+      f.retrieve.mockImplementation(async (id: string) => (id === paid.id ? paid : payg))
+      expect((await native.deliver(paidCompletion)).status).toBe(200)
+      f.tables.user_stats[0].currentPeriodCost = '17'
+      const before = structuredClone(f.tables)
+      f.writes.mockClear()
+      f.mail.mockClear()
+      const stale = type === 'checkout.session.completed' ? completed : { ...created, type }
+      expect((await native.deliver(stale as Stripe.Event)).status).toBe(500)
+      expect(f.tables).toEqual(before)
+      expect(f.writes).not.toHaveBeenCalled()
+      expect(f.mail).not.toHaveBeenCalled()
+      expect((await native.deliver(paidCompletion)).status).toBe(200)
+      expect(f.tables).toEqual(before)
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it('O1 allows native reactivation after the established initialized contract is canceled', async () => {
+    const { native, created, completed } = await checkoutFixture()
+    const previous = stripeObject(created)
+    expect((await native.deliver(completed)).status).toBe(200)
+    previous.status = 'canceled'
+    f.tables.subscription[0].status = 'canceled'
+    const replacement = structuredClone(previous)
+    replacement.id = 'sub_reactivated'
+    replacement.status = 'active'
+    const completion = structuredClone(completed)
+    ;(completion.data.object as Stripe.Checkout.Session).subscription = replacement.id
+    f.retrieve.mockImplementation(async (id: string) =>
+      id === previous.id ? previous : replacement
+    )
+    f.mail.mockClear()
+    expect((await native.deliver(completion)).status).toBe(200)
+    expect(f.tables.subscription[0]).toMatchObject({
+      stripeSubscriptionId: replacement.id,
+      metadata: { initializedStripeSubscriptionId: replacement.id },
+    })
+    expect((await native.deliver(completion)).status).toBe(200)
+    expect(f.mail).toHaveBeenCalledOnce()
+  })
+
+  it('O1 expires native PAYG Checkout before a paid replacement reuses its default subscription row', async () => {
+    const { native } = await checkoutFixture()
+    const params = f.checkoutCreate.mock.lastCall![0]
+    f.checkoutList.mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield {
+          ...params,
+          id: 'cs_payg',
+          status: 'open',
+          url: 'https://checkout.stripe.test/payg',
+          line_items: { data: [{ price: { id: 'price_monthly' }, quantity: 1 }] },
+        }
+      },
+    }))
+    f.tables.system_billing_tier.push({
+      ...f.tables.system_billing_tier[0],
+      id: 'tier_paid',
+      isDefault: false,
+      monthlyPriceUsd: '49',
+      stripeMonthlyPriceId: 'price_paid',
+    })
+    const before = structuredClone(f.tables.subscription)
+    expect((await native.upgrade('user_123', 'user', 1, false, 'tier_paid')).status).toBe(200)
+    expect(f.checkoutExpire).toHaveBeenCalledExactlyOnceWith('cs_payg')
+    expect(f.checkoutExpire.mock.invocationCallOrder[0]).toBeLessThan(
+      f.checkoutCreate.mock.invocationCallOrder[1]
+    )
+    expect(f.checkoutCreate.mock.lastCall![0]).toMatchObject({
+      line_items: [{ price: 'price_paid', quantity: 1 }],
+      metadata: { subscriptionId: 'default_personal', referenceId: 'user_123' },
+    })
+    expect(f.tables.subscription).toEqual(before)
+    expect(f.tables.user_stats[0].grantedOnboardingAllowanceUsd).toBe('10')
+    expect(f.mail).not.toHaveBeenCalled()
+  })
+
+  it.each(['user', 'organization'] as const)(
+    'O1 serializes %s retries, reuses matching native Checkout and expires a superseded price',
+    async (owner) => {
+      if (owner === 'user') personal()
+      const native = await nativeFixture(owner === 'user' ? 'user_123' : 'owner-B')
+      const sessions: any[] = []
+      f.checkoutCreate.mockImplementation(async (params: any) => {
+        expect(f.held).toBe(true)
+        const session = {
+          ...params,
+          id: `cs_${sessions.length}`,
+          status: 'open',
+          url: `https://checkout.stripe.test/${sessions.length}`,
+          line_items: {
+            data: params.line_items.map((item: any) => ({
+              price: { id: item.price },
+              quantity: item.quantity,
+            })),
+          },
+        }
+        sessions.push(session)
+        return session
+      })
+      f.checkoutList.mockImplementation((query: any) => ({
+        async *[Symbol.asyncIterator]() {
+          expect(f.held).toBe(true)
+          expect(query).toMatchObject({
+            customer: owner === 'user' ? 'cus_personal' : 'cus_team',
+            status: 'open',
+            expand: ['data.line_items'],
+          })
+          // Other Stripe flows on this Customer are not native attempts for this subject.
+          for (const fields of [
+            { mode: 'payment' },
+            { metadata: { referenceId: reference, subscriptionId: 'unmapped' } },
+            {
+              metadata: {
+                referenceId: 'another-subject',
+                subscriptionId: sessions[0]?.metadata.subscriptionId,
+              },
+            },
+          ])
+            yield { ...sessions[0], ...fields, id: 'unrelated-session' }
+          yield* sessions.filter((session) => session.status === 'open')
+        },
+      }))
+      f.checkoutExpire.mockImplementation(async (id: string) => {
+        expect(f.held).toBe(true)
+        const session = sessions.find((session) => session.id === id)
+        session.status = 'expired'
+        return session
+      })
+      const reference = owner === 'user' ? 'user_123' : 'org_123'
+      const seats = owner === 'user' ? 1 : 5
+      const responses = await Promise.all([
+        native.upgrade(reference, owner, seats),
+        native.upgrade(reference, owner, seats),
+      ])
+      expect(responses.map((response) => response.status)).toEqual([200, 200])
+      expect(await responses[0].json()).toEqual(await responses[1].json())
+      expect(f.checkoutCreate).toHaveBeenCalledOnce()
+      expect(f.customerCreate).toHaveBeenCalledOnce()
+      const changed = await native.upgrade(reference, owner, seats, true)
+      expect(changed.status).toBe(200)
+      expect(f.checkoutExpire).toHaveBeenCalledExactlyOnceWith('cs_0')
+      expect(sessions.map((session) => session.status)).toEqual(['expired', 'open'])
+      expect(f.checkoutCreate).toHaveBeenCalledTimes(2)
+      // A racing completion/failed expiry must not open yet another Checkout.
+      f.checkoutExpire.mockRejectedValueOnce(new Error('Session is no longer open'))
+      expect((await native.upgrade(reference, owner, seats)).status).toBe(503)
+      expect(f.checkoutCreate).toHaveBeenCalledTimes(2)
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+})
+
+describe('Checkout native validation before reconciliation', () => {
+  it('P1 preserves native server API upgrades without HTTP Checkout reconciliation', async () => {
+    personal()
+    const native = await nativeFixture('user_123')
+    await expect(
+      native.auth.api.upgradeSubscription({
+        headers: native.headers,
+        body: {
+          plan: 'tier_personal',
+          referenceId: 'user_123',
+          customerType: 'user',
+          seats: 1,
+          disableRedirect: true,
+        },
+      })
+    ).resolves.toMatchObject({ url: 'https://checkout.stripe.test/session', redirect: false })
+    expect(f.checkoutCreate).toHaveBeenCalledOnce()
+    expect(f.checkoutList).not.toHaveBeenCalled()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+  })
+
+  const rejected: Array<{
+    name: string
+    headers?: Record<string, string>
+    body?: Record<string, unknown>
+    raw?: string
+    status: number
+  }> = [
+    { name: 'cookie Origin', headers: { origin: 'https://untrusted.example' }, status: 403 },
+    ...['successUrl', 'cancelUrl', 'returnUrl'].map((field) => ({
+      name: field,
+      body: { [field]: 'https://untrusted.example/return' },
+      status: 403,
+    })),
+    { name: 'annual string', body: { annual: 'true' }, status: 400 },
+    { name: 'redirect boolean', body: { disableRedirect: 'true' }, status: 400 },
+    { name: 'redirect body type', body: { cancelUrl: {} }, status: 400 },
+    { name: 'text media', headers: { 'content-type': 'text/plain' }, status: 415 },
+    { name: 'malformed JSON', raw: '{"plan":', status: 400 },
+  ]
+  it.each(
+    rejected.flatMap((input) => [false, true].map((replacement) => ({ ...input, replacement })))
+  )('P1 rejects $name before Checkout changes (replacement=$replacement)', async (input) => {
+    personal()
+    const native = await nativeFixture('user_123', true)
+    const body = {
+      plan: 'tier_personal',
+      referenceId: 'user_123',
+      customerType: 'user',
+      seats: 1,
+      successUrl: '/workspace',
+      cancelUrl: '/workspace',
+      disableRedirect: true,
+    }
+    const request = (value: any, headers: Record<string, string> = {}, raw?: string) =>
+      handleAuthRequest(
+        new Request('http://localhost:3000/api/auth/subscription/upgrade', {
+          method: 'POST',
+          headers: {
+            ...Object.fromEntries(native.headers),
+            origin: 'http://localhost:3000',
+            'content-type': 'application/json',
+            ...headers,
+          },
+          body: raw ?? JSON.stringify(value),
+        })
+      )
+    expect((await request(body)).status).toBe(200)
+    const params = f.checkoutCreate.mock.lastCall![0]
+    const open = {
+      ...params,
+      id: 'cs_open',
+      status: 'open',
+      url: 'https://checkout.stripe.test/open',
+      line_items: { data: [{ price: { id: 'price_monthly' }, quantity: 1 }] },
+    }
+    f.checkoutList.mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield open
+      },
+    }))
+    const before = structuredClone(f.tables)
+    f.checkoutList.mockClear()
+    f.checkoutCreate.mockClear()
+    f.checkoutExpire.mockClear()
+    f.customerCreate.mockClear()
+    const response = await request(
+      {
+        ...body,
+        ...(input.replacement ? { annual: true } : {}),
+        ...('body' in input ? input.body : {}),
+      },
+      'headers' in input ? input.headers : {},
+      'raw' in input ? input.raw : undefined
+    )
+    expect(response.status).toBe(input.status)
+    expect(f.checkoutList).not.toHaveBeenCalled()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.tables).toEqual(before)
+    expect(f.mail).not.toHaveBeenCalled()
+  })
+
+  it('P1 native defaults permit valid provisioning, reuse and replacement through the authenticated HTTP handler', async () => {
+    personal()
+    const native = await nativeFixture('user_123', true)
+    const body = { plan: 'tier_personal', referenceId: 'user_123' }
+    const request = (value: any) =>
+      handleAuthRequest(
+        new Request('http://localhost:3000/api/auth/subscription/upgrade', {
+          method: 'POST',
+          headers: {
+            ...Object.fromEntries(native.headers),
+            origin: 'http://localhost:3000',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(value),
+        })
+      )
+    expect((await request(body)).status).toBe(200)
+    const params = f.checkoutCreate.mock.lastCall![0]
+    expect(params).toMatchObject({
+      cancel_url: 'http://localhost:3000/',
+      line_items: [{ price: 'price_monthly', quantity: 1 }],
+    })
+    expect(new URL(params.success_url).searchParams.get('callbackURL')).toBe('/')
+    const open = {
+      ...params,
+      id: 'cs_default',
+      status: 'open',
+      url: 'https://checkout.stripe.test/default',
+      line_items: { data: [{ price: { id: 'price_monthly' }, quantity: 1 }] },
+    }
+    f.checkoutList.mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield open
+      },
+    }))
+    const reuse = await request(body)
+    expect(reuse.status).toBe(200)
+    expect(await reuse.json()).toMatchObject({ url: open.url, redirect: true })
+    expect(f.checkoutCreate).toHaveBeenCalledOnce()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+    expect((await request({ ...body, annual: true })).status).toBe(200)
+    expect(f.checkoutExpire).toHaveBeenCalledExactlyOnceWith(open.id)
+    expect(f.checkoutCreate).toHaveBeenCalledTimes(2)
+    expect(f.customerCreate).toHaveBeenCalledOnce()
+    expect(f.mail).not.toHaveBeenCalled()
+  })
 })

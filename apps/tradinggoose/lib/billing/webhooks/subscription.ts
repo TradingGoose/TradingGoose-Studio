@@ -69,6 +69,16 @@ export async function handleSubscriptionCreated(
       .for('update')
     if (!record) throw new Error(`Native subscription ${input.subscription.id} does not exist`)
 
+    const metadata = (record.metadata ?? {}) as Record<string, unknown>
+    const initializedId = metadata.initializedStripeSubscriptionId
+    if (typeof initializedId === 'string' && initializedId !== input.stripeSubscription.id) {
+      // Native events update this row before the callback. Preserve its live contract by
+      // rejecting the scoped transaction before tier, allowance or notification effects.
+      const established = await requireStripeClient().subscriptions.retrieve(initializedId)
+      if (established.status !== 'canceled' && established.status !== 'incomplete_expired') {
+        throw new Error('Native event conflicts with the initialized subscription')
+      }
+    }
     const tier = await syncSubscriptionBillingTierFromStripeSubscription(
       {
         subscriptionId: record.id,
@@ -79,7 +89,6 @@ export async function handleSubscriptionCreated(
     if (!BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)) {
       return null
     }
-    const metadata = (record.metadata ?? {}) as Record<string, unknown>
     if (metadata.initializedStripeSubscriptionId === input.stripeSubscription.id) return null
 
     const seats = record.seats ?? 1
