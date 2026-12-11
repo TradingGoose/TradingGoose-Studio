@@ -4,7 +4,7 @@ import { workspaceFile } from '@tradinggoose/db/schema'
 import { getTableName, type SQL, sql } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkStorageQuota } from '@/lib/billing/storage/limits'
 import { getAccountStorageBytes, withWorkspaceStorage } from '@/lib/billing/storage/tracking'
 import {
@@ -12,6 +12,7 @@ import {
   createDocumentRecords,
   deleteDocument,
 } from '@/lib/knowledge/documents/service'
+import { updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
 import { deleteSavedEntity } from '@/lib/yjs/server/entity-loaders'
 import { DELETE } from '@/app/api/workspaces/[id]/route'
 import { createKnowledgeBase } from './service'
@@ -45,9 +46,8 @@ const f = vi.hoisted(() => ({
   deleteFile: vi.fn(),
   logError: vi.fn(),
 }))
-vi.mock('@tradinggoose/db', async () => ({
-  ...(await import('@tradinggoose/db/schema')),
-  db: {
+vi.mock('@tradinggoose/db', async () => {
+  const db = {
     select: (...args: any[]) => {
       f.globalReads++
       return f.store.select(...args)
@@ -61,17 +61,7 @@ vi.mock('@tradinggoose/db', async () => ({
       })
       await prior
       expect(f.locked).toBe(false)
-      const snapshot = structuredClone({
-        workspaces: f.workspaces,
-        files: f.files,
-        bases: f.bases,
-        docs: f.docs,
-        embeddings: f.embeddings,
-        queue: f.queue,
-        tags: f.tags,
-        balances: f.balances,
-        deltas: f.deltas,
-      })
+      const before = snapshot()
       f.locked = true
       f.aborted = false
       f.events.push('begin')
@@ -82,7 +72,7 @@ vi.mock('@tradinggoose/db', async () => ({
         f.events.push('commit')
         return result
       } catch (error) {
-        Object.assign(f, snapshot)
+        Object.assign(f, before)
         f.events.push('rollback')
         throw error
       } finally {
@@ -91,8 +81,9 @@ vi.mock('@tradinggoose/db', async () => ({
         release()
       }
     },
-  },
-}))
+  }
+  return { ...(await import('@tradinggoose/db/schema')), db, organizationAdmissionDb: db }
+})
 vi.mock('@/lib/knowledge/documents/document-processor', () => ({ processDocument: vi.fn() }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({
   deleteFile: f.deleteFile,
@@ -105,6 +96,8 @@ vi.mock('@/lib/logs/console/logger', () => ({
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'actor' } }) }))
 vi.mock('@/lib/workspaces/service', () => ({ getUserWorkspaces: async () => f.workspaces }))
 vi.mock('@/lib/workspaces/access-revocation', () => ({
+  revokeWorkspaceExecutions: async () => [],
+  drainRevokedExecutions: async () => {},
   withWorkspaceAccessMutation: async (_id: string, write: any) => {
     f.events.push('fence')
     return (await import('@tradinggoose/db')).db.transaction(write)
@@ -142,17 +135,37 @@ vi.mock('@/lib/billing/core/subscription', () => ({
     tier: { storageLimitGb: f.limits[referenceId] / 1024 ** 3 },
   }),
 }))
+vi.mock('@/lib/billing/core/billing', () => ({
+  getOrganizationSubscription: async () => ({ tier: { ownerType: 'organization' } }),
+}))
+vi.mock('@/lib/billing/tiers', () => ({ isOrganizationSubscription: () => true }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
   SocketServerBridgeError: class SocketServerBridgeError extends Error {},
   refreshEntityListSession: async () => {
     expect(f.locked).toBe(false)
     f.events.push('refresh')
   },
-  runYjsDrainFencedTransaction: async (_target: unknown, write: any) => {
+  runYjsDrainFencedTransaction: async (_target: unknown, write: any, tx?: unknown) => {
     f.events.push('fence')
-    return (await import('@tradinggoose/db')).db.transaction(write)
+    return tx ? write(tx) : (await import('@tradinggoose/db')).db.transaction(write)
   },
 }))
+const snapshot = () =>
+  structuredClone(
+    Object.fromEntries(
+      [
+        'workspaces',
+        'files',
+        'bases',
+        'docs',
+        'embeddings',
+        'queue',
+        'tags',
+        'balances',
+        'deltas',
+      ].map((key) => [key, f[key as keyof typeof f]])
+    )
+  )
 const compile = (condition: SQL) => new PgDialect().sqlToQuery(condition)
 const params = (condition: SQL) => compile(condition).params
 const owner = (workspace: any) =>
@@ -161,14 +174,16 @@ function mockStore() {
   return {
     execute: async (condition: SQL) => {
       expect(f.locked).toBe(true)
-      expect(params(condition)[0]).toBe(1904202618)
-      f.events.push('list')
+      const lock = params(condition)[0]
+      expect([1904202618, 1910620202]).toContain(lock)
+      f.events.push(lock === 1904202618 ? 'list' : 'organization')
     },
     select: (selection?: any) => {
       let table: any
       let condition: SQL
       let locked = false
       let joined = false
+      let groups: SQL[] = []
       const q: any = {
         from: (value: any) => {
           table = value
@@ -184,12 +199,15 @@ function mockStore() {
         },
         orderBy: () => q,
         limit: () => q,
-        groupBy: () => q,
+        groupBy: (...value: SQL[]) => {
+          groups = value
+          return q
+        },
         for: () => {
           locked = true
           return q
         },
-        as: () => ({ storedDocuments: true, condition, bytes: sql`bytes` }),
+        as: () => ({ storedDocuments: true, condition, groups, bytes: sql`bytes` }),
         then: async (resolve: any, reject: any) => {
           try {
             const name = table.storedDocuments ? 'stored_documents' : getTableName(table)
@@ -226,12 +244,13 @@ function mockStore() {
                       values.includes(row.knowledgeBaseId)) &&
                     (!text.includes('"document"."deleted_at" is null') || !row.deletedAt)
               )
-            } else if (name === 'knowledge_base_tag_definitions') {
+            } else if (name === 'member') rows = [{ role: 'owner' }]
+            else if (name === 'knowledge_base_tag_definitions') {
               rows = f.tags.filter((row) => values.includes(row.knowledgeBaseId))
             } else if (name === 'organization' || name === 'user_stats') {
               if (locked) {
                 expect(f.locked).toBe(true)
-                f.events.push('account')
+                f.events.push(`account:${name}:${values[0]}`)
               }
               rows = [{ bytes: f.balances[String(values[0])] }]
             } else if (name === 'workflow_execution_logs')
@@ -251,7 +270,14 @@ function mockStore() {
                   ]
                 : f.files.filter((file) => values.includes(file.workspaceId))
             else if (name === 'stored_documents') {
-              const account = String(params(table.condition)[1])
+              const stored = compile(table.condition)
+              expect(stored.sql).toContain('"knowledge_base"."deleted_at" is null')
+              expect(stored.sql).toContain('"document"."deleted_at" is null')
+              expect(stored.sql).toContain("like 'data:%'")
+              expect(compile(table.groups[1]).sql).toBe(
+                'case when "document"."file_url" like \'data:%\' then "document"."id" end'
+              )
+              const account = String(stored.params[1])
               const totals = new Map<string, number>()
               for (const doc of f.docs) {
                 const base = f.bases.find((base) => base.id === doc.knowledgeBaseId)
@@ -312,6 +338,11 @@ function mockStore() {
           const write = async () => {
             expect(f.locked).toBe(true)
             const name = getTableName(table)
+            if (name === 'workspace') {
+              const row = f.workspaces.find((row) => row.id === params(condition)[0])
+              Object.assign(row, values)
+              return [{ ...row }]
+            }
             if (name === 'knowledge_base') {
               await f.beforeBaseDelete()
               const ids = params(condition)
@@ -464,64 +495,42 @@ beforeEach(() => {
   })
 })
 
-it.each([false, true])(
-  'O3 repeated trimmed structured tags commit one definition and correct batch accounting; existing=%s',
-  async (existing) => {
-    const base = await createBase()
-    if (existing)
-      f.tags.push({
-        id: 'tag',
-        knowledgeBaseId: base.id,
-        tagSlot: 'tag1',
-        displayName: 'Topic',
-        fieldType: 'text',
-      })
-    const tags = JSON.stringify([
-      { tagName: ' Topic ', fieldType: 'text', value: ' first ' },
-      { tagName: 'Topic', fieldType: 'text', value: ' last ' },
-    ])
-    await createDocumentRecords(
-      [
-        { ...inline, documentTagsData: tags },
-        { ...inline, filename: 'second.txt', documentTagsData: tags },
-      ],
-      base.id,
-      'request',
-      'actor'
-    )
+it.each(['new', 'existing', 'over quota'])('O3 repeated structured tags: %s', async (mode) => {
+  const base = await createBase()
+  if (mode === 'existing')
+    f.tags.push({
+      id: 'tag',
+      knowledgeBaseId: base.id,
+      tagSlot: 'tag1',
+      displayName: 'Topic',
+      fieldType: 'text',
+    })
+  if (mode === 'over quota') f.limits.actor = 4
+  const documentTagsData = JSON.stringify([
+    { tagName: ' Topic ', fieldType: 'text', value: ' first ' },
+    { tagName: 'Topic', fieldType: 'text', value: ' last ' },
+  ])
+  const creating = createDocumentRecords(
+    [
+      { ...inline, documentTagsData },
+      { ...inline, filename: 'second.txt', documentTagsData },
+    ],
+    base.id,
+    'request',
+    'actor'
+  )
+  if (mode === 'over quota') {
+    await expect(creating).rejects.toThrow('Storage limit exceeded')
+    expect(f).toMatchObject({ tags: [], docs: [], balances: { actor: 0 }, deltas: [] })
+  } else {
+    await creating
     expect(f.tags).toHaveLength(1)
     expect(f.tags[0].displayName).toBe('Topic')
-    expect(f.docs).toHaveLength(2)
     expect(f.docs.map((doc) => doc[f.tags[0].tagSlot])).toEqual(['last', 'last'])
     expect(f.balances.actor).toBe(10)
     expect(f.deltas).toEqual([10])
     expect(f.events).not.toContain('rollback')
   }
-)
-
-it('O3 repeated tags and documents roll back together when the batch exceeds quota', async () => {
-  const base = await createBase()
-  f.limits.actor = 4
-  await expect(
-    createDocumentRecords(
-      [
-        {
-          ...inline,
-          documentTagsData: JSON.stringify([
-            { tagName: 'Topic', fieldType: 'text', value: 'first' },
-            { tagName: ' Topic ', fieldType: 'text', value: 'last' },
-          ]),
-        },
-      ],
-      base.id,
-      'request',
-      'actor'
-    )
-  ).rejects.toThrow('Storage limit exceeded')
-  expect(f.tags).toEqual([])
-  expect(f.docs).toEqual([])
-  expect(f.balances.actor).toBe(0)
-  expect(f.deltas).toEqual([])
 })
 
 it('L10.1 three actual five-byte inline upload/delete cycles purge content as quota is restored', async () => {
@@ -627,24 +636,12 @@ it.each(['pending_execution', 'embedding', 'document', 'account', 'commit'])(
   'L10.3 %s failure rolls back base/dependent records and accounting without provider cleanup',
   async (failure) => {
     seedBase()
-    const before = structuredClone({
-      bases: f.bases,
-      docs: f.docs,
-      embeddings: f.embeddings,
-      queue: f.queue,
-      balances: f.balances,
-    })
+    const before = snapshot()
     f.fail = failure
     await expect(deleteSavedEntity('knowledge_base', 'kb', 'ws')).rejects.toThrow(
       `${failure} failed`
     )
-    expect({
-      bases: f.bases,
-      docs: f.docs,
-      embeddings: f.embeddings,
-      queue: f.queue,
-      balances: f.balances,
-    }).toEqual(before)
+    expect(snapshot()).toEqual(before)
     expect(f.deltas).toEqual([])
     expect(f.events).toContain('rollback')
     expect(f.events).not.toContain('refresh')
@@ -903,15 +900,7 @@ it.each([
   else if (failure === 'last-workspace') f.workspaces.pop()
   else if (failure === 'active') f.active = true
   else f.fail = failure
-  const before = structuredClone({
-    workspaces: f.workspaces,
-    files: f.files,
-    bases: f.bases,
-    docs: f.docs,
-    queue: f.queue,
-    embeddings: f.embeddings,
-    balances: f.balances,
-  })
+  const before = snapshot()
   expect((await removeWorkspace()).status).toBe(
     failure === 'denied'
       ? 403
@@ -921,15 +910,7 @@ it.each([
           ? 409
           : 500
   )
-  expect({
-    workspaces: f.workspaces,
-    files: f.files,
-    bases: f.bases,
-    docs: f.docs,
-    queue: f.queue,
-    embeddings: f.embeddings,
-    balances: f.balances,
-  }).toEqual(before)
+  expect(snapshot()).toEqual(before)
   expect(f.deltas).toEqual([])
   expect(f.deleteFile).not.toHaveBeenCalled()
   expect(f.objects.size).toBe(2)
@@ -998,3 +979,157 @@ it.each(['user', 'organization'])(
     }
   }
 )
+
+describe('A14–A16/D2 storage transfers and inline accounting', () => {
+  beforeEach(() => {
+    f.bases = [
+      { id: 'kb-ws', workspaceId: 'ws' },
+      { id: 'kb-other-ws', workspaceId: 'other-ws' },
+      { id: 'deleted-kb', workspaceId: 'ws', deletedAt: new Date() },
+    ]
+  })
+  function storedDoc(workspaceId: string, fileUrl = '/api/files/serve/shared') {
+    return {
+      id: `physical-${workspaceId}-${fileUrl}`,
+      knowledgeBaseId: `kb-${workspaceId}`,
+      fileUrl,
+      fileSize: 20,
+    }
+  }
+  const personal = { type: 'user' as const, userId: 'actor' }
+  const team = { type: 'organization' as const, organizationId: 'team' }
+  const move = (id = 'ws') =>
+    updateWorkspaceBillingOwner({ actingUserId: 'actor', workspaceId: id, billingOwner: team })
+  const release = () =>
+    updateWorkspaceBillingOwner({
+      actingUserId: 'team-admin',
+      workspaceId: 'ws',
+      sourceOrganizationId: 'team',
+      billingOwner: personal,
+    })
+  it('A14 moves current bytes on import/release and deletion debits the current account', async () => {
+    await withWorkspaceStorage(['ws'], async () => {
+      f.files.push({ workspaceId: 'ws', size: 40 })
+    })
+    await move()
+    expect(f.balances).toEqual({ actor: 0, team: 40 })
+    f.limits.actor = 10
+    await release()
+    expect(f.balances).toEqual({ actor: 40, team: 0 })
+    expect((await checkStorageQuota('actor', 1, 'ws')).allowed).toBe(false)
+    await withWorkspaceStorage(['ws'], async () => {
+      f.files = []
+    })
+    expect(f.balances).toEqual({ actor: 0, team: 0 })
+  })
+  it('A15 a held upload transaction commits before import, then delete uses the imported scope', async () => {
+    let unblock!: () => void
+    const uploaded = withWorkspaceStorage(['ws'], async () => {
+      f.files.push({ workspaceId: 'ws', size: 40 })
+      await new Promise<void>((resolve) => {
+        unblock = resolve
+      })
+    })
+    await vi.waitFor(() => expect(f.files).toHaveLength(1))
+    const importing = move()
+    expect(f.workspaces[0].billingOwnerType).toBe('user')
+    unblock()
+    await uploaded
+    await importing
+    expect(f.balances).toEqual({ actor: 0, team: 40 })
+    await withWorkspaceStorage(['ws'], async () => {
+      f.files = []
+    })
+    expect(f.balances).toEqual({ actor: 0, team: 0 })
+    const transferOrder = f.events.slice(f.events.indexOf('organization'))
+    expect(transferOrder.slice(0, 5)).toEqual([
+      'organization',
+      'fence',
+      'workspace',
+      'account:organization:team',
+      'account:user_stats:actor',
+    ])
+  })
+  it('A15 two workspace imports competing for remaining team storage admit only the fitting transfer', async () => {
+    f.files = [
+      { workspaceId: 'ws', size: 40 },
+      { workspaceId: 'other-ws', size: 40 },
+    ]
+    f.balances.actor = 80
+    f.limits.team = 60
+    const results = await Promise.allSettled([move('ws'), move('other-ws')])
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected'])
+    expect(f.balances).toEqual({ actor: 40, team: 40 })
+    expect(f.workspaces.map((row) => row.billingOwnerType)).toEqual(['organization', 'user'])
+  })
+  const unicode = () => {
+    const content = '¡búho 🦉'
+    return {
+      filename: 'inline.txt',
+      fileUrl: `data:text/plain;base64,${Buffer.from(content).toString('base64')}`,
+      fileSize: Buffer.byteLength(content, 'utf8'),
+      mimeType: 'text/plain',
+    }
+  }
+  it('D2 actual inline document creation enforces exhausted quota and rolls records/counters back', async () => {
+    f.limits.actor = unicode().fileSize
+    await createDocumentRecords([unicode()], 'kb-ws', 'request', 'actor')
+    expect(f.balances.actor).toBe(unicode().fileSize)
+    await expect(createDocumentRecords([unicode()], 'kb-ws', 'request', 'actor')).rejects.toThrow(
+      'Storage limit exceeded'
+    )
+    expect(f.docs).toHaveLength(1)
+    expect(f.balances.actor).toBe(unicode().fileSize)
+    expect(f.events).toContain('rollback')
+  })
+  it('D2 identical live inline rows count independently alongside shared physical references and deleted/external exclusions', async () => {
+    f.docs = [
+      storedDoc('ws'),
+      storedDoc('other-ws'),
+      storedDoc('ws', 'https://external.test/file'),
+      { ...storedDoc('ws', '/api/files/serve/deleted'), deletedAt: new Date() },
+      { ...storedDoc('ws', '/api/files/serve/deleted-base'), knowledgeBaseId: 'deleted-kb' },
+      { ...unicode(), id: 'deleted', knowledgeBaseId: 'kb-ws', deletedAt: new Date() },
+      { ...unicode(), id: 'deleted-base', knowledgeBaseId: 'deleted-kb' },
+    ]
+    f.balances.actor = 20
+    await createDocumentRecords([unicode(), unicode()], 'kb-ws', 'request', 'actor')
+    expect(
+      new Set(
+        f.docs
+          .filter(
+            (doc) =>
+              doc.id !== 'deleted' && doc.id !== 'deleted-base' && doc.fileUrl.startsWith('data:')
+          )
+          .map((doc) => doc.id)
+      ).size
+    ).toBe(2)
+    expect(await getAccountStorageBytes(f.store, personal)).toBe(20 + 2 * unicode().fileSize)
+    expect(f.balances.actor).toBe(20 + 2 * unicode().fileSize)
+    await move()
+    expect(f.balances).toEqual({ actor: 20, team: 20 + 2 * unicode().fileSize })
+    f.limits.actor = 0
+    await release()
+    expect(f.balances).toEqual({ actor: 20 + 2 * unicode().fileSize, team: 0 })
+    await withWorkspaceStorage(['ws'], async () => {
+      f.docs.find(
+        (doc) =>
+          doc.fileUrl.startsWith('data:') && !doc.deletedAt && doc.knowledgeBaseId === 'kb-ws'
+      ).deletedAt = new Date()
+    })
+    expect(f.balances.actor).toBe(20 + unicode().fileSize)
+    const live = f.docs.find(
+      (doc) => doc.fileUrl.startsWith('data:') && !doc.deletedAt && doc.knowledgeBaseId === 'kb-ws'
+    )
+    await deleteDocument(live.id, 'request')
+    expect(f.deleteFile).not.toHaveBeenCalled()
+    expect(f.balances.actor).toBe(20)
+  })
+  it('D2 inline import rejects insufficient destination capacity without moving ownership or bytes', async () => {
+    await createDocumentRecords([unicode(), unicode()], 'kb-ws', 'request', 'actor')
+    f.limits.team = unicode().fileSize
+    await expect(move()).rejects.toThrow('Team storage limit exceeded')
+    expect(f.workspaces[0].billingOwnerType).toBe('user')
+    expect(f.balances).toEqual({ actor: 2 * unicode().fileSize, team: 0 })
+  })
+})

@@ -21,7 +21,10 @@ import { POST as workspaceDownload } from '@/app/api/workspaces/[id]/files/[file
 import { GET as list } from '@/app/api/workspaces/[id]/files/route'
 import { firefliesUploadAudioTool } from '@/tools/fireflies/upload_audio'
 import { formatRequestParams } from '@/tools/utils'
-import { resolveAuthorizedWorkspaceFileReference } from './workspace-file-manager'
+import {
+  resolveAuthorizedWorkspaceFileReference,
+  uploadWorkspaceFile,
+} from './workspace-file-manager'
 
 const f = vi.hoisted(() => ({
   rows: [] as any[],
@@ -30,6 +33,7 @@ const f = vi.hoisted(() => ({
   listError: false,
   provider: 'vercel',
   read: vi.fn(),
+  put: vi.fn(),
   access: vi.fn(),
   hybrid: vi.fn(),
   external: vi.fn(),
@@ -41,6 +45,11 @@ const f = vi.hoisted(() => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    insert: () => ({
+      values: async (row: unknown) => {
+        f.rows.push(row)
+      },
+    }),
     select: () => ({
       from: () => ({
         where: (condition: any) => {
@@ -73,8 +82,9 @@ vi.mock('@/lib/auth', () => ({
 vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: f.hybrid }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
 vi.mock('@/lib/billing/storage', () => ({
-  checkStorageQuota: vi.fn(),
-  withWorkspaceStorage: vi.fn(),
+  checkStorageQuota: async () => ({ allowed: true }),
+  withWorkspaceStorage: async (_ids: string[], mutate: (tx: unknown) => unknown) =>
+    mutate((await import('@tradinggoose/db')).db),
 }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'b3-test-only-secret' },
@@ -110,7 +120,7 @@ vi.mock('@/lib/uploads', async () => ({
   isUsingCloudStorage: () => true,
   getServePathPrefix: () => '/api/files/serve/vercel/',
 }))
-vi.mock('@vercel/blob', () => ({ get: f.read, put: vi.fn(), del: vi.fn() }))
+vi.mock('@vercel/blob', () => ({ get: f.read, put: f.put, del: vi.fn() }))
 vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
   getPresignedUrlWithConfig: f.s3,
   downloadFromS3: f.s3Read,
@@ -140,6 +150,7 @@ const get = (url: string) => {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  f.put.mockImplementation(async (pathname: string) => ({ pathname }))
   f.actor = 'issuer'
   f.allowed = ['issuer']
   f.provider = 'vercel'
@@ -212,70 +223,6 @@ async function issue(issuer: string, reference = issuer === 'generic' ? key : fi
   expect(result.status).toBe(200)
   return (await result.json()).downloadUrl as string
 }
-it.each(['Fireflies', 'Mistral', 'generic', 'workspace'])(
-  'B3.9 actual %s issuer binds its trusted actor through builder/signer and serves without a cookie',
-  async (issuer) => {
-    const url = await issue(issuer)
-    const claims = await verifyVercelDownloadToken(new URL(url).searchParams.get('downloadToken')!)
-    expect(claims).toEqual({ key, context: 'workspace', sub: 'issuer' })
-    expect(f.rows[0].uploadedBy).toBe('uploader')
-    f.actor = null
-    f.hybrid.mockClear()
-    const response = await get(url)
-    expect(response.status).toBe(200)
-    expect(await response.text()).toBe('content')
-    expect(f.hybrid).not.toHaveBeenCalled()
-    expect(f.access).toHaveBeenLastCalledWith(workspaceId, 'issuer')
-    f.allowed = []
-    f.read.mockClear()
-    expect((await get(url)).status).toBe(403)
-    expect(f.read).not.toHaveBeenCalled()
-    f.allowed = ['issuer']
-    f.rows = []
-    expect((await get(url)).status).toBe(403)
-    expect(f.read).not.toHaveBeenCalled()
-  }
-)
-it.each(['raw', 'omitted context', 'forged context'])(
-  'B3.8 canonical missing or revoked %s references fail before serve/download/parse/Mistral provider access',
-  async (mode) => {
-    const reference =
-      mode === 'raw' ? key : `${filePath}${mode === 'forged context' ? '?context=general' : ''}`
-    for (const condition of ['missing', 'revoked']) {
-      if (condition === 'missing') f.rows = []
-      else {
-        f.rows = [{ id: 'A', workspaceId, key }]
-        f.allowed = []
-      }
-      await expect(resolveAuthorizedWorkspaceFileReference(reference, 'issuer')).rejects.toThrow(
-        'denied'
-      )
-      expect(
-        (
-          await download(
-            request('/api/files/download', {
-              key,
-              context: mode === 'forged context' ? 'general' : undefined,
-            })
-          )
-        ).status
-      ).toBe(403)
-      expect((await parse(request('/api/files/parse', { filePath: reference }))).status).toBe(403)
-      expect(
-        (
-          await mistral(
-            request('/api/tools/mistral/parse', { apiKey: 'mock', filePath: reference })
-          )
-        ).status
-      ).toBe(403)
-      expect((await get(mode === 'raw' ? `/api/files/serve/${key}` : reference)).status).toBe(403)
-    }
-    expect(f.read).not.toHaveBeenCalled()
-    expect(f.external).not.toHaveBeenCalled()
-    expect(f.s3).not.toHaveBeenCalled()
-    expect(f.azure).not.toHaveBeenCalled()
-  }
-)
 it('B3.8 authorized live raw parse and genuine general-file fallbacks remain usable', async () => {
   expect((await parse(request('/api/files/parse', { filePath: key }))).status).toBe(200)
   expect(f.read).toHaveBeenCalledWith(key, { access: 'private', token: 'mock-blob-token' })
@@ -336,67 +283,33 @@ function resign(token: string, update: (payload: any) => void, header?: object) 
   return `${unsigned}.${createHmac('sha256', 'b3-test-only-secret').update(unsigned).digest('base64url')}`
 }
 it.each([
-  'malformed',
-  'extra segment',
-  'actorless',
-  'empty actor',
-  'expired',
-  'tampered',
-  'key mismatch',
-  'query context mismatch',
-  'claim context mismatch',
-  'issuer',
-  'audience',
-  'type',
-  'header',
-])(
-  'B3.10 real verifier rejects %s workspace token without fallback or provider access',
-  async (invalid) => {
-    let token = await createVercelDownloadToken({ key, context: 'workspace', sub: 'issuer' }, 300)
-    if (invalid === 'malformed') token = 'invalid'
-    if (invalid === 'extra segment') token += '.extra'
-    if (invalid === 'actorless')
-      token = resign(token, (p) => {
-        p.sub = undefined
-      })
-    if (invalid === 'empty actor')
-      token = resign(token, (p) => {
-        p.sub = ' '
-      })
-    if (invalid === 'expired')
-      token = resign(token, (p) => {
-        p.exp = 0
-      })
-    if (invalid === 'tampered') token = `${token.slice(0, -3)}abc`
-    if (invalid === 'key mismatch')
-      token = resign(token, (p) => {
-        p.key = `${key}.other`
-      })
-    if (invalid === 'claim context mismatch')
-      token = resign(token, (p) => {
-        p.context = 'general'
-      })
-    if (invalid === 'issuer')
-      token = resign(token, (p) => {
-        p.iss = 'other'
-      })
-    if (invalid === 'audience')
-      token = resign(token, (p) => {
-        p.aud = 'other'
-      })
-    if (invalid === 'type')
-      token = resign(token, (p) => {
-        p.type = 'other'
-      })
-    if (invalid === 'header') token = resign(token, () => {}, { alg: 'none', typ: 'JWT' })
-    const url = new URL(filePath, 'https://studio.example')
-    url.searchParams.set('downloadToken', token)
-    if (invalid === 'query context mismatch') url.searchParams.set('context', 'general')
-    expect((await get(url.toString())).status).toBe(403)
-    expect(f.hybrid).not.toHaveBeenCalled()
-    expect(f.read).not.toHaveBeenCalled()
-  }
-)
+  ['malformed', () => 'invalid'],
+  ['extra segment', (token: string) => `${token}.extra`],
+  ['tampered', (token: string) => `${token.slice(0, -3)}abc`],
+  ['header', (token: string) => resign(token, () => {}, { alg: 'none', typ: 'JWT' })],
+  ['query context mismatch', (token: string) => token],
+  ...Object.entries({
+    actorless: { sub: undefined },
+    'empty actor': { sub: ' ' },
+    expired: { exp: 0 },
+    'key mismatch': { key: `${key}.other` },
+    'claim context mismatch': { context: 'general' },
+    issuer: { iss: 'other' },
+    audience: { aud: 'other' },
+    type: { type: 'other' },
+  }).map(
+    ([name, patch]) =>
+      [name, (token: string) => resign(token, (p) => Object.assign(p, patch))] as const
+  ),
+] as const)('B3.10 verifier rejects %s before provider access', async (invalid, mutate) => {
+  const token = await createVercelDownloadToken({ key, context: 'workspace', sub: 'issuer' }, 300)
+  const url = new URL(filePath, 'https://studio.example')
+  url.searchParams.set('downloadToken', mutate(token))
+  if (invalid === 'query context mismatch') url.searchParams.set('context', 'general')
+  expect((await get(url.toString())).status).toBe(403)
+  expect(f.hybrid).not.toHaveBeenCalled()
+  expect(f.read).not.toHaveBeenCalled()
+})
 it('B3.10 signer refuses workspace claims without the issuing actor and preserves actorless general tokens', async () => {
   await expect(createVercelDownloadToken({ key, context: 'workspace' }, 300)).rejects.toThrow(
     'denied'
@@ -424,7 +337,10 @@ it.each(['s3', 'azure'])(
 const proxy = (reference: string) =>
   `https://studio.example/api/files/serve/vercel/${encodeURIComponent(reference)}`
 const blobUrl = `https://store.private.blob.vercel-storage.com/${key}`
-const aliases = [
+const references = [
+  ['raw', key],
+  ['omitted context', filePath],
+  ['forged context', `${filePath}?context=general`],
   ['private Blob URL', blobUrl],
   [
     'encoded Blob pathname',
@@ -439,11 +355,11 @@ const aliases = [
   ['nested proxy', proxy(proxy(blobUrl))],
 ] as const
 it.each(
-  aliases.flatMap(([name, reference]) =>
-    ['generic', 'Fireflies', 'Mistral'].map((issuer) => ({ name, reference, issuer }))
+  references.flatMap(([name, reference]) =>
+    ['generic', 'Fireflies', 'Mistral', 'workspace'].map((issuer) => ({ name, reference, issuer }))
   )
 )(
-  'E1 $issuer authorizes $name through the actual signer and sessionless serve',
+  'B3/E1 $issuer authorizes $name through the actual signer and sessionless serve',
   async ({ reference, issuer }) => {
     expect(extractStorageKey(reference)).toBe(key)
     expect(isWorkspaceFileKey(reference)).toBe(true)
@@ -454,9 +370,14 @@ it.each(
       context: 'workspace',
       sub: 'issuer',
     })
+    expect(f.rows[0].uploadedBy).toBe('uploader')
     f.actor = null
+    f.hybrid.mockClear()
     // Both the issued canonical URL and an equivalent proxy representation use the same authority.
-    expect((await get(url)).status).toBe(200)
+    const served = await get(url)
+    expect(served.status).toBe(200)
+    expect(await served.text()).toBe('content')
+    expect(f.hybrid).not.toHaveBeenCalled()
     const aliased = `${proxy(reference)}?downloadToken=${token}`
     expect((await get(aliased)).status).toBe(200)
     expect(f.read).toHaveBeenLastCalledWith(key, { access: 'private', token: 'mock-blob-token' })
@@ -470,12 +391,15 @@ it.each(
     expect(f.read).not.toHaveBeenCalled()
   }
 )
-it.each(aliases)(
-  'E1 %s cannot reissue, parse or serve a missing or revoked workspace file',
+it.each(references)(
+  'B3/E1 %s cannot reissue, parse or serve a missing or revoked workspace file',
   async (_name, reference) => {
     for (const state of ['revoked', 'missing']) {
       f.allowed = state === 'revoked' ? [] : ['issuer']
       if (state === 'missing') f.rows = []
+      await expect(resolveAuthorizedWorkspaceFileReference(reference, 'issuer')).rejects.toThrow(
+        'denied'
+      )
       expect(
         (await download(request('/api/files/download', { key: reference, context: 'general' })))
           .status
@@ -500,9 +424,11 @@ it.each(aliases)(
     expect(f.read).not.toHaveBeenCalled()
     expect(f.external).not.toHaveBeenCalled()
     expect(f.publicFetch).not.toHaveBeenCalled()
+    expect(f.s3).not.toHaveBeenCalled()
+    expect(f.azure).not.toHaveBeenCalled()
   }
 )
-it.each(aliases)(
+it.each(references)(
   'E1 %s keeps canonical subject and context checks in builder/signer/verifier',
   async (_name, reference) => {
     await expect(generatePresignedDownloadUrl(reference, 'general', 300)).rejects.toThrow('denied')
@@ -561,10 +487,14 @@ it('E1 preserves genuine external/general aliases, S3/Azure extraction and works
   })
   f.actor = 'issuer'
   f.read.mockClear()
-  expect(
-    (await download(request('/api/files/download', { key: `${proxy(blobUrl)}?workspaceId=other` })))
-      .status
-  ).toBe(403)
+  for (const locator of ['workspaceId', 'fileId'])
+    expect(
+      (
+        await download(
+          request('/api/files/download', { key: `${proxy(blobUrl)}?${locator}=other` })
+        )
+      ).status
+    ).toBe(403)
   expect(f.read).not.toHaveBeenCalled()
 })
 it.each(['folder/../private', 'folder/%252e%252e/private', 'folder/%255cprivate', '%2fprivate'])(
@@ -676,4 +606,36 @@ it.each([
   expect((await download(request('/api/files/download', { key: reference }))).status).toBe(403)
   expect(f.read).not.toHaveBeenCalled()
   expect(f.external).not.toHaveBeenCalled()
+})
+
+it('signs a new workspace upload at the actual Fireflies boundary', async () => {
+  f.rows = []
+  const file = await uploadWorkspaceFile(
+    workspaceId,
+    'issuer',
+    Buffer.from('recording'),
+    'audio.mp3',
+    'audio/mpeg'
+  )
+  expect(file.url).toMatch(/^\/api\/files\/serve\/vercel\//)
+  expect(file.url).not.toContain('downloadToken')
+  expect(f.rows[0]).toMatchObject({ key: file.key, size: 9, uploadedBy: 'issuer' })
+  const url = await issue('Fireflies', file.url)
+  expect(await verifyVercelDownloadToken(new URL(url).searchParams.get('downloadToken')!)).toEqual({
+    key: file.key,
+    context: 'workspace',
+    sub: 'issuer',
+  })
+  f.actor = null
+  expect((await get(url)).status).toBe(200)
+})
+it('Fireflies refuses absent actors and propagates native signing failures', async () => {
+  f.actor = null
+  await expect(issue('Fireflies')).rejects.toThrow('denied')
+  f.actor = 'issuer'
+  f.provider = 's3'
+  f.s3.mockRejectedValueOnce(new Error('Signing unavailable'))
+  await expect(issue('Fireflies')).rejects.toThrow('Signing unavailable')
+  f.s3.mockResolvedValueOnce('/api/files/serve/workspace/document.txt')
+  await expect(issue('Fireflies')).rejects.toThrow('Audio URL must be a valid HTTPS URL')
 })
