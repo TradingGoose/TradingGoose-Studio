@@ -8,6 +8,7 @@ import {
   getOrganizationSeatInfo,
 } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { validateSlug } from '@/lib/organization/utils'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 
@@ -222,47 +223,51 @@ export async function DELETE(
 
     const { id: organizationId } = await params
 
-    const memberEntry = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
+    const response = await withOrganizationAdmission({ organizationId }, async (tx) => {
+      const memberEntry = await tx
+        .select()
+        .from(member)
+        .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
+        .limit(1)
 
-    if (memberEntry.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
-      )
-    }
-
-    if (!['owner', 'admin'].includes(memberEntry[0].role)) {
-      return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
-    }
-
-    try {
-      await assertOrganizationCanBeDeleted(organizationId)
-    } catch (error) {
-      if (error instanceof Error) {
-        return NextResponse.json({ error: error.message }, { status: 409 })
+      if (memberEntry.length === 0) {
+        return NextResponse.json(
+          { error: 'Forbidden - Not a member of this organization' },
+          { status: 403 }
+        )
       }
-      throw error
-    }
 
-    const deleted = await db
-      .delete(organization)
-      .where(eq(organization.id, organizationId))
-      .returning()
+      if (!['owner', 'admin'].includes(memberEntry[0].role)) {
+        return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
+      }
 
-    if (deleted.length === 0) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
-    }
+      try {
+        await assertOrganizationCanBeDeleted(organizationId, tx)
+      } catch (error) {
+        if (error instanceof Error) {
+          return NextResponse.json({ error: error.message }, { status: 409 })
+        }
+        throw error
+      }
 
-    logger.info('Organization deleted', {
-      organizationId,
-      deletedBy: session.user.id,
+      const deleted = await tx
+        .delete(organization)
+        .where(eq(organization.id, organizationId))
+        .returning()
+
+      if (deleted.length === 0) {
+        return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
+      }
+
+      return NextResponse.json({ success: true })
     })
+    if (response.ok)
+      logger.info('Organization deleted', {
+        organizationId,
+        deletedBy: session.user.id,
+      })
 
-    return NextResponse.json({ success: true })
+    return response
   } catch (error) {
     logger.error('Failed to delete organization', {
       organizationId: (await params).id,

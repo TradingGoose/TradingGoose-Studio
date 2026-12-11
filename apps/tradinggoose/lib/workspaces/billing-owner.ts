@@ -1,4 +1,4 @@
-import { db, member, permissions, subscription, workspace } from '@tradinggoose/db'
+import { member, organization, permissions, subscription, workspace } from '@tradinggoose/db'
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
@@ -10,8 +10,12 @@ import {
   getStorageUsage,
   lockStorageAccounts,
 } from '@/lib/billing/storage/tracking'
+import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import {
+  type OrganizationTransaction,
+  withOrganizationAdmission,
+} from '@/lib/organization/admission'
 import { getWorkspaceById } from '@/lib/permissions/utils'
 
 type WorkspaceBillingOwnerColumns = Pick<
@@ -99,8 +103,11 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
   }
 }
 
-async function hasOrganizationBilledWorkspaces(organizationId: string): Promise<boolean> {
-  const rows = await db
+async function hasOrganizationBilledWorkspaces(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const rows = await tx
     .select({ id: workspace.id })
     .from(workspace)
     .where(
@@ -114,8 +121,11 @@ async function hasOrganizationBilledWorkspaces(organizationId: string): Promise<
   return rows.length > 0
 }
 
-async function hasBlockingOrganizationSubscription(organizationId: string): Promise<boolean> {
-  const rows = await db
+async function hasBlockingOrganizationSubscription(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const rows = await tx
     .select({ id: subscription.id })
     .from(subscription)
     .where(
@@ -134,14 +144,84 @@ async function hasBlockingOrganizationSubscription(organizationId: string): Prom
   return rows.length > 0
 }
 
-export async function assertOrganizationCanBeDeleted(organizationId: string): Promise<void> {
-  if (await hasOrganizationBilledWorkspaces(organizationId)) {
+async function hasUnresolvedOrganizationBilling(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const [team] = await tx
+    .select({ stripeCustomerId: organization.stripeCustomerId })
+    .from(organization)
+    .where(eq(organization.id, organizationId))
+    .limit(1)
+  if (!team?.stripeCustomerId) return false
+
+  // Native Checkout rows default to user until the completion callback initializes them.
+  const records = await tx
+    .select({ id: subscription.id, stripeSubscriptionId: subscription.stripeSubscriptionId })
+    .from(subscription)
+    .where(eq(subscription.referenceId, organizationId))
+  const nativeIds = new Set(records.map((row) => row.id))
+  const stripeIds = new Set(
+    records.flatMap((row) => (row.stripeSubscriptionId ? [row.stripeSubscriptionId] : []))
+  )
+  const stripe = requireStripeClient()
+  for await (const session of stripe.checkout.sessions.list({
+    customer: team.stripeCustomerId,
+    limit: 100,
+  })) {
+    if (
+      session.mode !== 'subscription' ||
+      session.metadata?.referenceId !== organizationId ||
+      !nativeIds.has(session.metadata?.subscriptionId ?? '')
+    )
+      continue
+    if (session.status === 'expired') continue
+    if (session.status !== 'complete' || !session.subscription) return true
+    stripeIds.add(
+      typeof session.subscription === 'string' ? session.subscription : session.subscription.id
+    )
+  }
+  for (const id of stripeIds) {
+    const remote = await stripe.subscriptions.retrieve(id)
+    const customerId = typeof remote.customer === 'string' ? remote.customer : remote.customer.id
+    if (
+      customerId !== team.stripeCustomerId ||
+      !['canceled', 'incomplete_expired'].includes(remote.status)
+    )
+      return true
+  }
+  // Native outside-Checkout subscriptions can precede their first webhook and local row.
+  for await (const remote of stripe.subscriptions.list({
+    customer: team.stripeCustomerId,
+    status: 'all',
+    limit: 100,
+  })) {
+    if (!['canceled', 'incomplete_expired'].includes(remote.status)) return true
+  }
+  return false
+}
+
+export async function assertOrganizationCanBeDeleted(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<void> {
+  if (await hasOrganizationBilledWorkspaces(organizationId, tx)) {
     throw new Error('Cannot delete an organization while workspaces are billed to it')
   }
 
-  if (await hasBlockingOrganizationSubscription(organizationId)) {
+  if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
     throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
+  let unresolved: boolean
+  try {
+    unresolved = await hasUnresolvedOrganizationBilling(organizationId, tx)
+  } catch {
+    throw new Error('Cannot verify organization billing; try deleting again later')
+  }
+  if (unresolved)
+    throw new Error(
+      'Cannot delete an organization while Checkout or subscription payment is unresolved'
+    )
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {

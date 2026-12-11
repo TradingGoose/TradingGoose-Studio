@@ -15,7 +15,7 @@ import {
 import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { handleAuthRequest } from '@/app/api/auth/[...all]/route'
 import { POST as portalRoute } from '@/app/api/billing/portal/route'
-import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
+import { DELETE as deleteTeam, PUT as profileRoute } from '@/app/api/organizations/[id]/route'
 import { handleSubscriptionCreated } from './subscription'
 
 type Row = Record<string, any>
@@ -25,7 +25,9 @@ const f = vi.hoisted(() => {
   return {
     tables: {} as Tables,
     sessionUserId: 'owner-B',
+    billingEnabled: true,
     stripeSubscriptions: [] as Stripe.Subscription[],
+    providerSubscriptionsList: vi.fn(),
     tail: Promise.resolve(),
     held: false,
     lifecycleHeld: false,
@@ -51,6 +53,9 @@ const f = vi.hoisted(() => {
     checkoutCreate: vi.fn(),
     checkoutList: vi.fn(),
     checkoutExpire: vi.fn(),
+    deletes: vi.fn(),
+    deletionHold: Promise.resolve(),
+    reads: [] as { scope: string; table: string }[],
   }
 })
 const camel = (name: string) => name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
@@ -96,6 +101,7 @@ function store(read: () => Tables, scope: string) {
       let joined = false
       let limit: number | undefined
       const rows = () => {
+        f.reads.push({ scope, table })
         if (f.lifecycleHeld && scope === 'global')
           throw new Error('Global DB read while transaction held')
         if (f.failure === 'recipients' && table === 'member' && fields?.email) {
@@ -182,6 +188,30 @@ function store(read: () => Tables, scope: string) {
         throw new Error('Only the native adapter may create subscriptions')
       return { values: async (rows: Row[]) => read().invitation.push(...rows) }
     },
+    delete: (value: Parameters<typeof getTableName>[0]) => ({
+      where: (condition: SQL) => ({
+        returning: async () => {
+          const table = getTableName(value)
+          f.deletes(scope, table)
+          await f.deletionHold
+          const tables = read()
+          const removed = matching(table, condition, tables)
+          tables[table] = tables[table].filter((row) => !removed.includes(row))
+          // Model the organization FK cascades used by the actual DELETE route.
+          if (table === 'organization')
+            for (const dependent of [
+              'member',
+              'invitation',
+              'organization_billing_ledger',
+              'organization_member_billing_ledger',
+            ])
+              tables[dependent] = tables[dependent].filter(
+                (row) => !removed.some((team) => team.id === row.organizationId)
+              )
+          return removed
+        },
+      }),
+    }),
   }
 }
 async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, options?: unknown) {
@@ -263,7 +293,6 @@ vi.mock('@/lib/auth', () => ({
   createOrganizationWithAuth: vi.fn(),
   handleStripeWebhookWithAuth: (request: Request) => f.webhook(request),
 }))
-vi.mock('@/lib/billing/authorization', () => ({ authorizeSubscriptionReference: async () => true }))
 vi.mock('@/components/emails/render-email', () => ({
   getPlanWelcomeSubject: (name: string) => `${name} activated`,
   renderPlanWelcomeEmail: f.render,
@@ -273,8 +302,8 @@ vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ error: vi.fn(), info: f.info, warn: vi.fn(), debug: vi.fn() }),
 }))
 vi.mock('@/lib/billing/settings', () => ({
-  getBillingGateState: async () => ({ billingEnabled: true }),
-  isBillingEnabledForRuntime: async () => true,
+  getBillingGateState: async () => ({ billingEnabled: f.billingEnabled }),
+  isBillingEnabledForRuntime: async () => f.billingEnabled,
   BILLING_DISABLED_ERROR: 'Disabled',
 }))
 vi.mock('@/lib/system-services/stripe-runtime', () => ({
@@ -297,7 +326,7 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
 }))
 vi.mock('@/lib/billing/stripe-client', () => ({
   requireStripeClient: () => ({
-    subscriptions: { retrieve: f.retrieve },
+    subscriptions: { retrieve: f.retrieve, list: f.providerSubscriptionsList },
     checkout: { sessions: { list: f.checkoutList, expire: f.checkoutExpire } },
   }),
 }))
@@ -505,8 +534,16 @@ beforeEach(() => {
   f.lifecycleHeld = false
   f.failCommit = false
   f.sessionUserId = 'owner-B'
+  f.billingEnabled = true
   f.stripeSubscriptions = []
+  f.providerSubscriptionsList.mockReset().mockImplementation(() => ({
+    async *[Symbol.asyncIterator]() {
+      yield* f.stripeSubscriptions
+    },
+  }))
   f.failure = ''
+  f.deletionHold = Promise.resolve()
+  f.reads = []
   f.retrieve.mockReset()
   f.verify.mockReset()
   f.transactionOptions = []
@@ -2224,6 +2261,427 @@ describe('O1 canonical native Checkout retries and stale deliveries', () => {
       expect(f.mail).not.toHaveBeenCalled()
     }
   )
+})
+
+describe('Q1 team deletion and payable native Checkout', () => {
+  const remove = () =>
+    deleteTeam(
+      new NextRequest('http://localhost:3000/api/organizations/org_123', { method: 'DELETE' }),
+      {
+        params: Promise.resolve({ id: 'org_123' }),
+      }
+    )
+  function listCheckout(
+    status: string | null,
+    subscription: string | { id: string } | null = null
+  ) {
+    const session = { ...f.checkoutCreate.mock.lastCall![0], id: 'cs_team', status, subscription }
+    f.checkoutList.mockImplementation((query: any) => ({
+      async *[Symbol.asyncIterator]() {
+        expect(query.customer).toBe('cus_team')
+        if (!query.status || query.status === session.status) yield session
+      },
+    }))
+    return session
+  }
+  function hold() {
+    let release!: () => void
+    const promise = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return { promise, release }
+  }
+  const expectRetained = (before: Tables) => {
+    expect(f.tables).toEqual(before)
+    expect(f.deletes).not.toHaveBeenCalled()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+    expect(f.reads.length).toBeGreaterThan(0)
+    expect(f.reads.every(({ scope }) => scope === 'transaction')).toBe(true)
+  }
+
+  it.each([false, true])(
+    'Q1 provider creation retains billing access before its first webhook, canceled history=%s',
+    async (history) => {
+      let native: Awaited<ReturnType<typeof nativeFixture>>
+      if (history) {
+        const previous = await checkoutFixture('organization')
+        native = previous.native
+        expect((await native.deliver(previous.completed)).status).toBe(200)
+        const old = stripeObject(previous.created)
+        old.status = 'canceled'
+        expect(
+          (
+            await native.deliver({
+              ...previous.created,
+              type: 'customer.subscription.updated',
+              data: { object: old },
+            })
+          ).status
+        ).toBe(200)
+        listCheckout('complete', old.id)
+        f.stripeSubscriptions.push(old)
+      } else {
+        f.tables.organization[0].stripeCustomerId = 'cus_team'
+        native = await nativeFixture()
+      }
+      const created = event('cus_team', 'sub_dashboard')
+      const remote = stripeObject(created)
+      remote.metadata = {}
+      f.stripeSubscriptions.push(remote)
+      expect(f.tables.subscription.every((row) => row.stripeSubscriptionId !== remote.id)).toBe(
+        true
+      )
+      f.tables.organization_billing_ledger[0].currentPeriodCost = '12'
+      f.reads = []
+      f.mail.mockClear()
+      f.customerCreate.mockClear()
+      f.checkoutCreate.mockClear()
+      const before = structuredClone(f.tables)
+      expect((await remove()).status).toBe(409)
+      expectRetained(before)
+      expect(f.providerSubscriptionsList).toHaveBeenCalledExactlyOnceWith({
+        customer: 'cus_team',
+        status: 'all',
+        limit: 100,
+      })
+      await portal('cus_team')
+      expect((await native.deliver(created)).status).toBe(200)
+      expect((await native.deliver(created)).status).toBe(200)
+      expect(f.tables.subscription.filter((row) => row.stripeSubscriptionId === remote.id)).toEqual(
+        [
+          expect.objectContaining({
+            referenceType: 'organization',
+            referenceId: 'org_123',
+            stripeCustomerId: 'cus_team',
+            billingTierId: 'tier_team',
+            status: 'active',
+          }),
+        ]
+      )
+      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe('0')
+      expect(f.mail).toHaveBeenCalledTimes(2)
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.checkoutCreate).not.toHaveBeenCalled()
+      await portal('cus_team')
+    }
+  )
+
+  it.each([
+    'active',
+    'trialing',
+    'incomplete',
+    'past_due',
+    'unpaid',
+    'paused',
+    'canceled',
+    'incomplete_expired',
+  ] as const)(
+    'Q1 provider-only %s subscription preserves terminal-only admin deletion',
+    async (status) => {
+      f.tables.organization[0].stripeCustomerId = 'cus_team'
+      f.tables.member[0].role = 'admin'
+      const remote = stripeObject(event())
+      remote.status = status
+      f.stripeSubscriptions = [remote]
+      const before = structuredClone(f.tables)
+      const terminal = status === 'canceled' || status === 'incomplete_expired'
+      expect((await remove()).status).toBe(terminal ? 200 : 409)
+      if (terminal) {
+        expect(f.tables.organization).toEqual([])
+        expect(f.tables.member).toEqual([])
+      } else expectRetained(before)
+      expect(f.providerSubscriptionsList).toHaveBeenCalledExactlyOnceWith({
+        customer: 'cus_team',
+        status: 'all',
+        limit: 100,
+      })
+      expect(f.retrieve).not.toHaveBeenCalled()
+      expect(f.checkoutExpire).not.toHaveBeenCalled()
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['live second page', 'list failure', 'second page failure'])(
+    'Q1 provider listing retains access for %s',
+    async (reason) => {
+      f.tables.organization[0].stripeCustomerId = 'cus_team'
+      const pages = vi.fn()
+      f.providerSubscriptionsList.mockImplementation(() => ({
+        async *[Symbol.asyncIterator]() {
+          expect(f.held).toBe(true)
+          if (reason === 'list failure') throw new Error('Provider listing failed')
+          for (let i = 0; i < 100; i++)
+            yield { ...stripeObject(event()), id: `old_${i}`, status: 'canceled' }
+          pages('second')
+          if (reason === 'second page failure') throw new Error('Provider listing failed')
+          yield stripeObject(event())
+        },
+      }))
+      const before = structuredClone(f.tables)
+      expect((await remove()).status).toBe(409)
+      expectRetained(before)
+      expect(pages).toHaveBeenCalledTimes(reason === 'list failure' ? 0 : 1)
+      expect(f.providerSubscriptionsList).toHaveBeenCalledExactlyOnceWith({
+        customer: 'cus_team',
+        status: 'all',
+        limit: 100,
+      })
+    }
+  )
+
+  it.each(['open', 'complete'])(
+    'Q1 retains the native Customer and access for %s Checkout, then initializes completion once',
+    async (status) => {
+      const { native, created, completed } = await checkoutFixture('organization')
+      const checkout = listCheckout(status, status === 'complete' ? stripeObject(created).id : null)
+      expect(f.tables.subscription[0]).toMatchObject({ status: 'incomplete' })
+      expect(f.tables.subscription[0].referenceType).not.toBe('organization')
+      const before = structuredClone(f.tables)
+      f.reads = []
+      const response = await remove()
+      expect(response.status).toBe(409)
+      expect(await response.json()).toEqual({
+        error: 'Cannot delete an organization while Checkout or subscription payment is unresolved',
+      })
+      expectRetained(before)
+      expect(f.checkoutList).toHaveBeenLastCalledWith({ customer: 'cus_team', limit: 100 })
+      checkout.status = 'complete'
+      checkout.subscription = stripeObject(created).id
+      expect((await native.deliver(completed)).status).toBe(200)
+      expect((await native.deliver(completed)).status).toBe(200)
+      expect(f.tables.subscription[0]).toMatchObject({
+        referenceType: 'organization',
+        status: 'active',
+        stripeCustomerId: 'cus_team',
+      })
+      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe('0')
+      expect(f.mail).toHaveBeenCalledTimes(2)
+      await portal('cus_team')
+    }
+  )
+
+  it.each(['expired', 'canceled', 'incomplete_expired'])(
+    'Q1 permits ordinary admin deletion after verified %s abandonment',
+    async (status) => {
+      const { created } = await checkoutFixture('organization')
+      f.tables.member[0].role = 'admin'
+      listCheckout(
+        status === 'expired' ? 'expired' : 'complete',
+        status === 'expired' ? null : { id: stripeObject(created).id }
+      )
+      if (status !== 'expired') stripeObject(created).status = status as Stripe.Subscription.Status
+      f.retrieve.mockClear()
+      f.reads = []
+      expect((await remove()).status).toBe(200)
+      expect(f.tables.organization).toEqual([])
+      expect(f.tables.member).toEqual([])
+      expect(f.deletes).toHaveBeenCalledExactlyOnceWith('transaction', 'organization')
+      expect(f.reads.every(({ scope }) => scope === 'transaction')).toBe(true)
+      expect(f.retrieve).toHaveBeenCalledTimes(status === 'expired' ? 0 : 1)
+      expect(f.checkoutExpire).not.toHaveBeenCalled()
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    'active',
+    'trialing',
+    'incomplete',
+    'past_due',
+    'unpaid',
+    'paused',
+    'canceled',
+    'incomplete_expired',
+  ] as const)(
+    'Q1 checks a native %s subscription ID even without an open Checkout or normalized reference type',
+    async (status) => {
+      const { created } = await checkoutFixture('organization')
+      const remote = stripeObject(created)
+      remote.status = status
+      // A native update can persist the Stripe ID before Studio initialization.
+      f.tables.subscription[0].stripeSubscriptionId = remote.id
+      f.reads = []
+      const terminal = status === 'canceled' || status === 'incomplete_expired'
+      expect((await remove()).status).toBe(terminal ? 200 : 409)
+      expect(f.tables.organization).toHaveLength(terminal ? 0 : 1)
+      expect(f.retrieve).toHaveBeenLastCalledWith(remote.id)
+      expect(f.checkoutExpire).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    'missing subscription',
+    'unknown status',
+    'wrong customer',
+    'list failure',
+    'retrieve failure',
+  ])('Q1 retains the team and memberships when billing is unresolved: %s', async (reason) => {
+    const { created } = await checkoutFixture('organization')
+    listCheckout(
+      reason === 'unknown status' ? null : 'complete',
+      reason === 'missing subscription' ? null : stripeObject(created).id
+    )
+    if (reason === 'wrong customer') stripeObject(created).customer = 'cus_other'
+    if (reason === 'list failure')
+      f.checkoutList.mockImplementation(() => {
+        throw new Error('Stripe lookup failed')
+      })
+    if (reason === 'retrieve failure')
+      f.retrieve.mockRejectedValue(new Error('Stripe lookup failed'))
+    const before = structuredClone(f.tables)
+    f.reads = []
+    expect((await remove()).status).toBe(409)
+    expectRetained(before)
+  })
+
+  it('Q1 ignores unrelated sessions on the canonical Customer', async () => {
+    await checkoutFixture('organization')
+    const session = listCheckout('expired')
+    f.checkoutList.mockImplementation(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield { ...session, status: 'open', mode: 'payment' }
+        yield {
+          ...session,
+          status: 'open',
+          metadata: { referenceId: 'other', subscriptionId: session.metadata.subscriptionId },
+        }
+        yield {
+          ...session,
+          status: 'open',
+          metadata: { referenceId: 'org_123', subscriptionId: 'unmapped' },
+        }
+        yield session
+      },
+    }))
+    expect((await remove()).status).toBe(200)
+    expect(f.retrieve).not.toHaveBeenCalled()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])(
+    'Q1 deletes a no-Customer team without Stripe reads, billing enabled=%s',
+    async (enabled) => {
+      f.billingEnabled = enabled
+      expect((await remove()).status).toBe(200)
+      expect(f.tables.organization).toEqual([])
+      expect(f.checkoutList).not.toHaveBeenCalled()
+      expect(f.providerSubscriptionsList).not.toHaveBeenCalled()
+      expect(f.retrieve).not.toHaveBeenCalled()
+      expect(f.checkoutExpire).not.toHaveBeenCalled()
+    }
+  )
+
+  it('Q1 checkout-first holds deletion until the payable native session exists', async () => {
+    const native = await nativeFixture()
+    const gate = hold()
+    f.checkoutCreate.mockImplementation(async (params: Row) => {
+      await gate.promise
+      return { ...params, id: 'cs_team', status: 'open', url: 'https://checkout.stripe.test/team' }
+    })
+    const purchase = native.upgrade('org_123', 'organization', 5)
+    await vi.waitFor(() => expect(f.checkoutCreate).toHaveBeenCalledOnce())
+    const deletion = remove()
+    try {
+      await vi.waitFor(() => expect(f.events.filter((event) => event === 'wait')).toHaveLength(2))
+      expect(f.deletes).not.toHaveBeenCalled()
+      listCheckout('open')
+    } finally {
+      gate.release()
+    }
+    expect((await purchase).status).toBe(200)
+    expect((await deletion).status).toBe(409)
+    expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
+    expect(f.tables.member).toHaveLength(2)
+    expect(f.customerCreate).toHaveBeenCalledOnce()
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+  })
+
+  it('Q1 delete-first holds Checkout through commit, which then rejects without creating a Customer', async () => {
+    const native = await nativeFixture()
+    const gate = hold()
+    f.deletionHold = gate.promise
+    const deletion = remove()
+    await vi.waitFor(() => expect(f.deletes).toHaveBeenCalledOnce())
+    const purchase = native.upgrade('org_123', 'organization', 5)
+    try {
+      await vi.waitFor(() => expect(f.events.filter((event) => event === 'wait')).toHaveLength(2))
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.checkoutCreate).not.toHaveBeenCalled()
+    } finally {
+      gate.release()
+    }
+    expect((await deletion).status).toBe(200)
+    expect((await purchase).status).toBe(403)
+    expect(f.tables.organization).toEqual([])
+    expect(f.tables.member).toEqual([])
+    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.checkoutCreate).not.toHaveBeenCalled()
+  })
+
+  it('Q1 rechecks deletion authority after waiting behind an organization mutation', async () => {
+    const gate = hold()
+    const mutation = withOrganizationAdmission({ organizationId: 'org_123' }, async () => {
+      await gate.promise
+      f.tables.member[0].role = 'member'
+    })
+    await vi.waitFor(() => expect(f.events).toContain('lock'))
+    const deletion = remove()
+    try {
+      await vi.waitFor(() => expect(f.events.filter((event) => event === 'wait')).toHaveLength(2))
+    } finally {
+      gate.release()
+    }
+    await mutation
+    expect((await deletion).status).toBe(403)
+    expect(f.deletes).not.toHaveBeenCalled()
+    expect(f.checkoutList).not.toHaveBeenCalled()
+    expect(f.tables.organization).toHaveLength(1)
+  })
+
+  it.each(['signed out', 'departed', 'member'])(
+    'Q1 rejects %s deletion before reading or mutating Stripe',
+    async (actor) => {
+      f.sessionUserId =
+        actor === 'signed out' ? '' : actor === 'departed' ? 'departed-A' : 'member-C'
+      expect((await remove()).status).toBe(actor === 'signed out' ? 401 : 403)
+      expect(f.checkoutList).not.toHaveBeenCalled()
+      expect(f.retrieve).not.toHaveBeenCalled()
+      expect(f.deletes).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['workspace', 'active', 'trialing', 'scheduled cancellation'])(
+    'Q1 preserves the existing %s deletion guard inside admission',
+    async (blocker) => {
+      if (blocker === 'workspace')
+        f.tables.workspace = [
+          { id: 'ws', billingOwnerType: 'organization', billingOwnerOrganizationId: 'org_123' },
+        ]
+      else
+        f.tables.subscription.push({
+          id: 'blocking',
+          referenceType: 'organization',
+          referenceId: 'org_123',
+          status: blocker,
+          cancelAtPeriodEnd: blocker === 'scheduled cancellation',
+        })
+      expect((await remove()).status).toBe(409)
+      expect(f.reads.every(({ scope }) => scope === 'transaction')).toBe(true)
+      expect(f.deletes).not.toHaveBeenCalled()
+      expect(f.checkoutList).not.toHaveBeenCalled()
+    }
+  )
+
+  it('Q1 a failed deletion commit preserves the canonical Customer and membership', async () => {
+    await checkoutFixture('organization')
+    listCheckout('expired')
+    const before = structuredClone(f.tables)
+    f.failCommit = true
+    expect((await remove()).status).toBe(500)
+    expect(f.tables).toEqual(before)
+    expect(f.checkoutExpire).not.toHaveBeenCalled()
+  })
 })
 
 describe('Checkout native validation before reconciliation', () => {

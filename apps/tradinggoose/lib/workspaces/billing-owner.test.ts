@@ -279,9 +279,9 @@ describe('A13–A15 shared workspace transfer', () => {
 
 it('A7 keeps organization deletion guards for assigned workspaces and active subscriptions', async () => {
   f.guardRows = [[{ id: 'ws' }]]
-  await expect(assertOrganizationCanBeDeleted('team')).rejects.toThrow('workspaces')
+  await expect(assertOrganizationCanBeDeleted('team', f.tx)).rejects.toThrow('workspaces')
   f.guardRows = [[], [{ id: 'sub' }]]
-  await expect(assertOrganizationCanBeDeleted('team')).rejects.toThrow('subscription')
+  await expect(assertOrganizationCanBeDeleted('team', f.tx)).rejects.toThrow('subscription')
 })
 it('preserves personal billing owner permission and removal guards', () => {
   expect(() =>

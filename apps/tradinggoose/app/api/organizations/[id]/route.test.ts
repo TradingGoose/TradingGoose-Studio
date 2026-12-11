@@ -17,6 +17,7 @@ describe('Organization profile and DELETE routes', () => {
     })),
   }))
   const mockAssertOrganizationCanBeDeleted = vi.fn()
+  const tx = { select: selectMock, delete: deleteMock }
 
   beforeEach(() => {
     vi.resetModules()
@@ -53,6 +54,13 @@ describe('Organization profile and DELETE routes', () => {
           name: 'Admin',
         },
       }),
+    }))
+
+    vi.doMock('@/lib/organization/admission', () => ({
+      withOrganizationAdmission: async (target: unknown, write: (store: typeof tx) => unknown) => {
+        expect(target).toEqual({ organizationId: 'org-1' })
+        return write(tx)
+      },
     }))
 
     vi.doMock('@/lib/billing/settings', () => ({
@@ -190,7 +198,7 @@ describe('Organization profile and DELETE routes', () => {
       error: 'Cannot delete an organization while workspaces are billed to it',
     })
     expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1')
+    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1', tx)
   })
 
   it('blocks deleting an organization while it still has a billing subscription', async () => {
@@ -212,6 +220,6 @@ describe('Organization profile and DELETE routes', () => {
       error: 'Cannot delete an organization while it still has a billing subscription',
     })
     expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1')
+    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1', tx)
   })
 })
