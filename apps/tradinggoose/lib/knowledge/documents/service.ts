@@ -202,6 +202,7 @@ export async function processDocumentTags(
           }
 
           await store.insert(knowledgeBaseTagDefinitions).values(newDefinition)
+          existingByName.set(tagName, newDefinition)
           existingBySlot.set(targetSlot, newDefinition)
 
           logger.info(`[${requestId}] Created tag definition: ${tagName} -> ${targetSlot}`)

@@ -36,6 +36,7 @@ const f = vi.hoisted(() => ({
   requests: 0,
   globalReads: 0,
   locked: false,
+  aborted: false,
   enabled: true,
   fail: '',
   beforeBaseDelete: async () => {},
@@ -72,9 +73,11 @@ vi.mock('@tradinggoose/db', async () => ({
         deltas: f.deltas,
       })
       f.locked = true
+      f.aborted = false
       f.events.push('begin')
       try {
         const result = await write(f.store)
+        if (f.aborted) throw new Error('Transaction aborted by duplicate tag name')
         if (f.fail === 'commit') throw new Error('commit failed')
         f.events.push('commit')
         return result
@@ -279,14 +282,27 @@ function mockStore() {
     insert: (table: any) => ({
       values: async (input: any) => {
         expect(f.locked).toBe(true)
+        if (f.aborted) throw new Error('Transaction aborted by duplicate tag name')
         const name = getTableName(table)
         if (name === 'document') await f.beforeDocumentInsert()
         const rows = Array.isArray(input) ? input : [input]
         if (name === 'knowledge_base') f.bases.push(...rows)
         else if (name === 'document') f.docs.push(...rows)
         else if (name === 'workspace_file') f.files.push(...rows)
-        else if (name === 'knowledge_base_tag_definitions') f.tags.push(...rows)
-        else throw new Error(`Unexpected insert ${name}`)
+        else if (name === 'knowledge_base_tag_definitions') {
+          for (const row of rows) {
+            if (
+              f.tags.some(
+                (tag) =>
+                  tag.knowledgeBaseId === row.knowledgeBaseId && tag.displayName === row.displayName
+              )
+            ) {
+              f.aborted = true
+              throw new Error('Duplicate knowledge-base tag name')
+            }
+            f.tags.push(row)
+          }
+        } else throw new Error(`Unexpected insert ${name}`)
         f.events.push(`insert:${name}`)
       },
     }),
@@ -446,6 +462,66 @@ beforeEach(() => {
     f.events.push('provider')
     f.objects.delete(key)
   })
+})
+
+it.each([false, true])(
+  'O3 repeated trimmed structured tags commit one definition and correct batch accounting; existing=%s',
+  async (existing) => {
+    const base = await createBase()
+    if (existing)
+      f.tags.push({
+        id: 'tag',
+        knowledgeBaseId: base.id,
+        tagSlot: 'tag1',
+        displayName: 'Topic',
+        fieldType: 'text',
+      })
+    const tags = JSON.stringify([
+      { tagName: ' Topic ', fieldType: 'text', value: ' first ' },
+      { tagName: 'Topic', fieldType: 'text', value: ' last ' },
+    ])
+    await createDocumentRecords(
+      [
+        { ...inline, documentTagsData: tags },
+        { ...inline, filename: 'second.txt', documentTagsData: tags },
+      ],
+      base.id,
+      'request',
+      'actor'
+    )
+    expect(f.tags).toHaveLength(1)
+    expect(f.tags[0].displayName).toBe('Topic')
+    expect(f.docs).toHaveLength(2)
+    expect(f.docs.map((doc) => doc[f.tags[0].tagSlot])).toEqual(['last', 'last'])
+    expect(f.balances.actor).toBe(10)
+    expect(f.deltas).toEqual([10])
+    expect(f.events).not.toContain('rollback')
+  }
+)
+
+it('O3 repeated tags and documents roll back together when the batch exceeds quota', async () => {
+  const base = await createBase()
+  f.limits.actor = 4
+  await expect(
+    createDocumentRecords(
+      [
+        {
+          ...inline,
+          documentTagsData: JSON.stringify([
+            { tagName: 'Topic', fieldType: 'text', value: 'first' },
+            { tagName: ' Topic ', fieldType: 'text', value: 'last' },
+          ]),
+        },
+      ],
+      base.id,
+      'request',
+      'actor'
+    )
+  ).rejects.toThrow('Storage limit exceeded')
+  expect(f.tags).toEqual([])
+  expect(f.docs).toEqual([])
+  expect(f.balances.actor).toBe(0)
+  expect(f.deltas).toEqual([])
 })
 
 it('L10.1 three actual five-byte inline upload/delete cycles purge content as quota is restored', async () => {
