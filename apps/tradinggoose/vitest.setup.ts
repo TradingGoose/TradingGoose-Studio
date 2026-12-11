@@ -6,6 +6,7 @@ import type { LocaleCode } from './i18n/utils'
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
   db: {},
+  organizationAdmissionDb: {},
 }))
 
 vi.mock('pg', async (importOriginal) => {

@@ -19,6 +19,7 @@ import {
   assertStorageReferenceAccess,
   extractStorageKey,
   fetchPublicStorageUrl,
+  isWorkspaceFileKey,
   StorageAccessError,
 } from '@/lib/uploads/utils/file-utils'
 import '@/lib/uploads/core/setup.server'
@@ -35,7 +36,7 @@ function inferContextFromKey(key: string): StorageContext {
 
   const segments = key.split('/')
   if (segments.length >= 4 && segments[0].match(/^[a-f0-9-]{36}$/)) return 'execution'
-  if (key.match(/^[a-f0-9-]{36}\/\d+-[a-z0-9]+-/)) return 'workspace'
+  if (isWorkspaceFileKey(key)) return 'workspace'
 
   return 'general'
 }

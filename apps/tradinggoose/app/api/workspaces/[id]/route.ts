@@ -1,15 +1,18 @@
 import {
   db,
+  document,
   knowledgeBase,
   permissions,
   workflow,
   workflowExecutionLogs,
   workspace,
+  workspaceFile,
 } from '@tradinggoose/db'
 import { and, eq, isNull } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
+import { withWorkspaceStorage } from '@/lib/billing/storage'
 import { PENDING_EXECUTION_CANCELLATION_ERROR } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
@@ -22,15 +25,15 @@ import {
   getWorkspaceById,
 } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
+import { withWorkspaceAccessMutation } from '@/lib/workspaces/access-revocation'
 import {
-  resolveWorkspaceBillingOwnerUpdate,
   toWorkspaceApiRecord,
+  updateWorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
   workspaceBillingOwnerSchema,
 } from '@/lib/workspaces/billing-owner'
 import { getUserWorkspaces } from '@/lib/workspaces/service'
 import { lockSavedEntityList, SAVED_ENTITY_LIST_LOCK_KINDS } from '@/lib/yjs/server/entity-loaders'
-import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 
 const logger = createLogger('WorkspaceByIdAPI')
@@ -110,28 +113,18 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     }
 
     if (billingOwner !== undefined) {
-      Object.assign(
-        updateData,
-        await resolveWorkspaceBillingOwnerUpdate({
-          actingUserId: session.user.id,
-          workspaceId,
-          workspaceOwnerId: existingWorkspace.ownerId,
-          billingOwner,
-        })
-      )
-    }
-
-    if (Object.keys(updateData).length === 0) {
-      return NextResponse.json({ error: 'No valid updates provided' }, { status: 400 })
-    }
-
-    await db
-      .update(workspace)
-      .set({
-        ...updateData,
-        updatedAt: new Date(),
+      await updateWorkspaceBillingOwner({
+        actingUserId: session.user.id,
+        workspaceId,
+        billingOwner,
+        updates: updateData,
       })
-      .where(eq(workspace.id, workspaceId))
+    } else {
+      await db
+        .update(workspace)
+        .set({ ...updateData, updatedAt: new Date() })
+        .where(eq(workspace.id, workspaceId))
+    }
 
     const updatedWorkspace = await getWorkspaceById(workspaceId)
     if (!updatedWorkspace) {
@@ -141,7 +134,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return NextResponse.json({
       workspace: {
         ...toWorkspaceApiRecord(updatedWorkspace),
-        permissions: userPermission,
+        permissions: await getUserEntityPermissions(session.user.id, 'workspace', workspaceId),
       },
     })
   } catch (error) {
@@ -226,64 +219,101 @@ export async function DELETE(
       )
     }
 
-    const deleted = await runYjsDrainFencedTransaction(
-      { workspaceIds: [workspaceId] },
-      async (tx) => {
-        // The parent lock closes admission through the execution log's workspace foreign key.
-        await tx
-          .select({ id: workspace.id })
-          .from(workspace)
-          .where(eq(workspace.id, workspaceId))
-          .for('update')
-        const active = await tx
-          .select({ id: workflowExecutionLogs.id })
-          .from(workflowExecutionLogs)
-          .where(
-            and(
-              eq(workflowExecutionLogs.workspaceId, workspaceId),
-              isNull(workflowExecutionLogs.endedAt)
+    const deleted = await withWorkspaceAccessMutation(workspaceId, async (tx) => {
+      if (
+        (await getUserEntityPermissions(session.user.id, 'workspace', workspaceId, tx)) !== 'admin'
+      )
+        throw new Error('Workspace admin access required')
+      // The parent lock closes admission through the execution log's workspace foreign key.
+      await tx
+        .select({ id: workspace.id })
+        .from(workspace)
+        .where(eq(workspace.id, workspaceId))
+        .for('update')
+      const active = await tx
+        .select({ id: workflowExecutionLogs.id })
+        .from(workflowExecutionLogs)
+        .where(
+          and(
+            eq(workflowExecutionLogs.workspaceId, workspaceId),
+            isNull(workflowExecutionLogs.endedAt)
+          )
+        )
+        .limit(1)
+      if (active.length) return false
+      const logs = await tx
+        .select({
+          id: workflowExecutionLogs.id,
+          workspaceId: workflowExecutionLogs.workspaceId,
+          executionId: workflowExecutionLogs.executionId,
+          files: workflowExecutionLogs.files,
+        })
+        .from(workflowExecutionLogs)
+        .where(eq(workflowExecutionLogs.workspaceId, workspaceId))
+      for (const log of logs)
+        await executionLogger.settleWorkflowExecutionUsage(log.executionId, tx)
+      await deleteWorkflowMemories(workspaceId)
+      for (const log of logs) await deleteExecutionLogAssets(log)
+      return withWorkspaceStorage(
+        [workspaceId],
+        async () => {
+          for (const entityKind of SAVED_ENTITY_LIST_LOCK_KINDS) {
+            await lockSavedEntityList(tx, entityKind, workspaceId)
+          }
+
+          // Delete live workflow definitions first. Durable execution logs and snapshots
+          // remain workspace-owned until the workspace row is deleted below.
+          await tx.delete(workflow).where(eq(workflow.workspaceId, workspaceId))
+
+          const files = await tx
+            .select({ key: workspaceFile.key })
+            .from(workspaceFile)
+            .where(eq(workspaceFile.workspaceId, workspaceId))
+          const documents = await tx
+            .select({
+              id: document.id,
+              knowledgeBaseId: document.knowledgeBaseId,
+              fileUrl: document.fileUrl,
+              fileSize: document.fileSize,
+            })
+            .from(document)
+            .innerJoin(knowledgeBase, eq(document.knowledgeBaseId, knowledgeBase.id))
+            .where(eq(knowledgeBase.workspaceId, workspaceId))
+          const { deleteDocumentRecordsInTransaction } = await import(
+            '@/lib/knowledge/documents/service'
+          )
+          const { fileUrls } = await deleteDocumentRecordsInTransaction(documents, tx)
+          await tx.delete(knowledgeBase).where(eq(knowledgeBase.workspaceId, workspaceId))
+
+          await tx
+            .delete(permissions)
+            .where(
+              and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, workspaceId))
             )
-          )
-          .limit(1)
-        if (active.length) return false
-        const logs = await tx
-          .select({
-            id: workflowExecutionLogs.id,
-            workspaceId: workflowExecutionLogs.workspaceId,
-            executionId: workflowExecutionLogs.executionId,
-            files: workflowExecutionLogs.files,
-          })
-          .from(workflowExecutionLogs)
-          .where(eq(workflowExecutionLogs.workspaceId, workspaceId))
-        for (const log of logs)
-          await executionLogger.settleWorkflowExecutionUsage(log.executionId, tx)
-        for (const entityKind of SAVED_ENTITY_LIST_LOCK_KINDS) {
-          await lockSavedEntityList(tx, entityKind, workspaceId)
-        }
 
-        // Delete live workflow definitions first. Durable execution logs and snapshots
-        // remain workspace-owned until the workspace row is deleted below.
-        await tx.delete(workflow).where(eq(workflow.workspaceId, workspaceId))
-        await deleteWorkflowMemories(workspaceId)
-        for (const log of logs) await deleteExecutionLogAssets(log)
-
-        await tx.delete(knowledgeBase).where(eq(knowledgeBase.workspaceId, workspaceId))
-
-        await tx
-          .delete(permissions)
-          .where(
-            and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, workspaceId))
-          )
-
-        await tx.delete(workspace).where(eq(workspace.id, workspaceId))
-        return true
-      }
-    )
+          await tx.delete(workspace).where(eq(workspace.id, workspaceId))
+          return { workspaceKeys: [...new Set(files.map((file) => file.key))], fileUrls }
+        },
+        tx
+      )
+    })
     if (!deleted)
       return NextResponse.json(
         { error: 'Stop active workflow executions before deleting the workspace' },
         { status: 409 }
       )
+    const { deleteFile } = await import('@/lib/uploads/core/storage-service')
+    await Promise.all(
+      deleted.workspaceKeys.map(async (key) => {
+        try {
+          await deleteFile({ key, context: 'workspace' })
+        } catch (error) {
+          logger.error(`Failed to delete workspace file ${key}:`, error)
+        }
+      })
+    )
+    const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
+    await deleteKnowledgeDocumentFiles(deleted.fileUrls)
     return NextResponse.json({ success: true })
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)

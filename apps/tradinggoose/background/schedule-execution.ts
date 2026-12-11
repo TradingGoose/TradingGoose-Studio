@@ -1,7 +1,6 @@
 import { db, workflow, workflowSchedule } from '@tradinggoose/db'
 import type { Cron } from 'croner'
 import { and, eq, lte } from 'drizzle-orm'
-import { getApiKeyOwnerUserId } from '@/lib/api-key/service'
 import { readWorkflowExecutionEventState } from '@/lib/execution/workflow-execution-events'
 import { createLogger } from '@/lib/logs/console/logger'
 import { createScheduleCron } from '@/lib/schedules/utils'
@@ -13,6 +12,7 @@ const MAX_CONSECUTIVE_FAILURES = 3
 export type ScheduleExecutionPayload = {
   scheduleId: string
   workflowId: string
+  userId: string
   executionId: string
   blockId: string
   cronExpression: string
@@ -30,6 +30,7 @@ export function isScheduleExecutionPayload(value: unknown): value is ScheduleExe
   return (
     typeof candidate.scheduleId === 'string' &&
     typeof candidate.workflowId === 'string' &&
+    typeof candidate.userId === 'string' &&
     typeof candidate.blockId === 'string' &&
     typeof candidate.executionId === 'string' &&
     typeof candidate.cronExpression === 'string' &&
@@ -107,15 +108,6 @@ export async function executeScheduleJob(payload: ScheduleExecutionPayload, sign
       return
     }
 
-    const actorUserId = await getApiKeyOwnerUserId(workflowRecord.pinnedApiKeyId)
-
-    if (!actorUserId) {
-      logger.warn(
-        `[${requestId}] Skipping schedule ${payload.scheduleId}: pinned API key required to attribute usage.`
-      )
-      return
-    }
-
     signal?.throwIfAborted()
     const { loadWorkflowExecutionBlueprint, runPreparedWorkflowExecution } = await import(
       '@/lib/workflows/execution-runner'
@@ -136,7 +128,7 @@ export async function executeScheduleJob(payload: ScheduleExecutionPayload, sign
     const { result, dispatchFailureReason } = await runPreparedWorkflowExecution({
       signal,
       blueprint,
-      actorUserId,
+      actorUserId: payload.userId,
       requestId,
       executionId,
       triggerType: 'schedule',

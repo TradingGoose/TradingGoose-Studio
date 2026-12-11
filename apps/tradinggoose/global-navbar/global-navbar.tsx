@@ -102,10 +102,13 @@ export function GlobalNavbar({
   const activeNavItem = React.useMemo(() => navMain.find((item) => item.isActive), [navMain])
   const isAuthenticated = Boolean(sessionData?.user?.id)
   const shouldShowSkeleton = isSessionLoading
-  const { billingEnabled, canConfigureSso, canOpenTeamSettings } =
-    useCurrentOrganizationAccessState({
-      enabled: isAuthenticated && !isSessionLoading,
-    })
+  const {
+    billingEnabled,
+    canOpenSso: canConfigureSso,
+    canOpenTeamSettings,
+  } = useCurrentOrganizationAccessState({
+    enabled: isAuthenticated && !isSessionLoading,
+  })
   const [activeSettingsSection, setActiveSettingsSection] =
     React.useState<SettingsSection>('account')
   const [isSettingsModalOpen, setIsSettingsModalOpen] = React.useState(false)

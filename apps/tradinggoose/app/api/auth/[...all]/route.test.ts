@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
   mockAuthHandler,
+  mockStripeWebhookHandler,
   mockLoadSystemOAuthClientCredentials,
   mockRunWithSystemOAuthClientCredentials,
   mockIsSignInOAuthProviderId,
@@ -21,6 +22,7 @@ const {
   findVerificationValue,
 } = vi.hoisted(() => ({
   mockAuthHandler: vi.fn(),
+  mockStripeWebhookHandler: vi.fn(),
   mockLoadSystemOAuthClientCredentials: vi.fn(),
   mockRunWithSystemOAuthClientCredentials: vi.fn(),
   mockIsSignInOAuthProviderId: vi.fn(
@@ -37,6 +39,28 @@ const {
   findVerificationValue: vi.fn(),
 }))
 
+const admission = vi.hoisted(() => ({ tail: Promise.resolve() }))
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: async (_target: unknown, write: () => Promise<unknown>) => {
+    const previous = admission.tail
+    let release!: () => void
+    admission.tail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await previous
+    try {
+      return await write()
+    } finally {
+      release()
+    }
+  },
+}))
+
+// Native Checkout/session behavior is exercised by subscription-lifecycle.test.ts.
+vi.mock('@tradinggoose/db', () => ({
+  db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
+}))
+
 vi.mock('better-auth/next-js', () => ({
   toNextJsHandler: (handler: (request: Request) => Promise<Response>) => ({
     GET: handler,
@@ -46,10 +70,23 @@ vi.mock('better-auth/next-js', () => ({
 
 vi.mock('@/lib/auth', () => ({
   auth: {
-    handler: mockAuthHandler,
+    handler: async (request: Request) => {
+      if (new URL(request.url).pathname === '/api/auth/subscription/upgrade') {
+        const { prepareSubscriptionUpgrade } = await import('@/lib/billing/checkout')
+        const prepared = await prepareSubscriptionUpgrade(
+          request,
+          await request.clone().json(),
+          (await mockGetSession())?.user?.id
+        )
+        if (prepared instanceof Response) return prepared
+        return mockAuthHandler(new Request(request, { body: JSON.stringify(prepared) }))
+      }
+      return mockAuthHandler(request)
+    },
     $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
   },
   createOAuthAuth: () => ({ handler: mockAuthHandler }),
+  handleStripeWebhookWithAuth: mockStripeWebhookHandler,
   createOrganizationWithAuth: (request: Request) => mockAuthHandler(request),
   getSession: () => mockGetSession(),
 }))
@@ -144,25 +181,42 @@ describe('/api/auth/[...all] route', () => {
       return await queryClient
         .getMutationCache()
         .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
-        .execute({ name: 'Trading Desk', slug: 'trading-desk' })
+        .execute({ name: 'Trading Desk', slug: 'chosen-desk' })
     } finally {
       queryClient.clear()
     }
   }
 
-  it('creates and activates a team through the existing UI mutation and Better Auth client', async () => {
+  it.each([200, 400, 500])(
+    'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
+    async (status) => {
+      const { handleAuthRequest } = await import('./route')
+      const request = new Request('http://localhost/api/auth/stripe/webhook', {
+        method: 'POST',
+        headers: { 'stripe-signature': 'signature' },
+        body: '{"type":"customer.subscription.created"}',
+      })
+      const result = Response.json({ status }, { status })
+      mockStripeWebhookHandler.mockResolvedValue(result)
+      expect(await handleAuthRequest(request)).toBe(result)
+      expect(mockStripeWebhookHandler).toHaveBeenCalledExactlyOnceWith(request)
+      expect(mockAuthHandler).not.toHaveBeenCalled()
+      expect(mockGetSession).not.toHaveBeenCalled()
+    }
+  )
+
+  it('A10 creates a team without activating it through the existing UI mutation and Better Auth client', async () => {
     mockAuthHandler.mockImplementation(async () => Response.json({ id: 'org-1' }))
     await expect(createTeam()).resolves.toEqual({ success: true, organizationId: 'org-1' })
     const requests = mockAuthHandler.mock.calls.map(([request]) => request as Request)
     expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
       '/api/auth/organization/create',
-      '/api/auth/organization/set-active',
     ])
     await expect(requests[0].json()).resolves.toEqual({
       name: 'Trading Desk',
-      slug: 'trading-desk',
+      slug: 'chosen-desk',
+      keepCurrentActiveOrganization: true,
     })
-    await expect(requests[1].json()).resolves.toEqual({ organizationId: 'org-1' })
   })
 
   it('preserves Better Auth creation refusals and does not activate an organization', async () => {
@@ -204,6 +258,33 @@ describe('/api/auth/[...all] route', () => {
     expect(mockAuthHandler).toHaveBeenCalledTimes(1)
   })
 
+  it.each([2, 0, -1, 1.5, null, '1'])(
+    'K1 rejects unsupported personal seats=%s before subscription work or native dispatch',
+    async (seats) => {
+      mockGetBillingTierById.mockResolvedValue({
+        id: 'personal',
+        status: 'active',
+        isPublic: true,
+        ownerType: 'user',
+      })
+      const { handleAuthRequest } = await import('./route')
+      const response = await handleAuthRequest(
+        new Request('http://localhost/api/auth/subscription/upgrade', {
+          method: 'POST',
+          body: JSON.stringify({ plan: 'personal', referenceId: 'user-1', seats }),
+        })
+      )
+      expect(response.status).toBe(400)
+      await expect(response.json()).resolves.toEqual({
+        error: 'Personal subscriptions require exactly one seat',
+      })
+      expect(mockAuthorizeSubscriptionReference).toHaveBeenCalled()
+      expect(mockGetActiveSubscriptionForReference).not.toHaveBeenCalled()
+      expect(mockAuthHandler).not.toHaveBeenCalled()
+      expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
+    }
+  )
+
   it('starts first-subscription Checkout without requiring a Billing Portal configuration', async () => {
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
     mockEnsurePlanChangePortalConfiguration.mockRejectedValue(
@@ -232,6 +313,37 @@ describe('/api/auth/[...all] route', () => {
     expect(mockHasPrivateBillingTierAccess).not.toHaveBeenCalled()
     expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
   })
+
+  it.each([undefined, 'user', 'organization'])(
+    'A4 derives organization customer mode from the validated tier (input: %s)',
+    async (customerType) => {
+      mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
+      mockGetBillingTierById.mockResolvedValue({
+        id: 'team',
+        status: 'active',
+        isPublic: true,
+        ownerType: 'organization',
+        seatMode: 'adjustable',
+        seatCount: 1,
+        seatMaximum: 10,
+      })
+      const { handleAuthRequest } = await import('./route')
+      expect(
+        (
+          await handleAuthRequest(
+            new Request('http://localhost/api/auth/subscription/upgrade', {
+              method: 'POST',
+              body: JSON.stringify({ plan: 'team', referenceId: 'org-1', customerType, seats: 2 }),
+            })
+          )
+        ).status
+      ).toBe(204)
+      expect(await mockAuthHandler.mock.calls[0][0].json()).toMatchObject({
+        customerType: 'organization',
+        referenceId: 'org-1',
+      })
+    }
+  )
 
   it('requires the plan-change Portal catalog for the subject existing subscription', async () => {
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
@@ -401,7 +513,7 @@ describe('/api/auth/[...all] route', () => {
     const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
     const delegatedBody = await delegatedRequest.json()
     expect(delegatedBody).toMatchObject({ seats: testCase.authorizedSeats })
-    expect(delegatedBody).not.toHaveProperty('customerType')
+    expect(delegatedBody).toHaveProperty('customerType', 'organization')
   })
 
   it.each([

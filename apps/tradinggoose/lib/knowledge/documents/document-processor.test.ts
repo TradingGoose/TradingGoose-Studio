@@ -26,8 +26,6 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 vi.mock('@/lib/billing/storage', () => ({
   checkStorageQuota: vi.fn(),
-  decrementStorageUsage: vi.fn(),
-  incrementStorageUsage: vi.fn(),
 }))
 vi.mock('@/lib/permissions/utils', () => ({
   checkWorkspaceAccess: async (_workspaceId: string, actor: string) => ({

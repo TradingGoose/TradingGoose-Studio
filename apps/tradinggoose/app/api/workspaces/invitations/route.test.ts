@@ -114,6 +114,20 @@ describe('Workspace Invitations API Route', () => {
     }))
   })
 
+  it('L5 rejects standalone team-workspace invitations before creating records or mail', async () => {
+    mockGetSession.mockResolvedValue({ user: mockUser })
+    mockDbResults = [
+      [{ ...mockWorkspace, billingOwnerType: 'organization', billingOwnerOrganizationId: 'team' }],
+    ]
+    const { POST } = await import('./route')
+    const response = await POST(
+      createMockRequest('POST', { workspaceId: mockWorkspace.id, email: 'guest@example.test' })
+    )
+    expect(response.status).toBe(409)
+    expect(mockInsertValues).not.toHaveBeenCalled()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
   describe('GET /api/workspaces/invitations', () => {
     it('should return 401 when user is not authenticated', async () => {
       mockGetSession.mockResolvedValue(null)

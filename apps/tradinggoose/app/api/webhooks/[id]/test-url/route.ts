@@ -54,16 +54,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
 
     const wf = rows[0].workflow
 
-    // Permissions: owner OR workspace write/admin
-    let canMint = false
-    if (wf.userId === session.user.id) {
-      canMint = true
-    } else if (wf.workspaceId) {
-      const perm = await getUserEntityPermissions(session.user.id, 'workspace', wf.workspaceId)
-      if (perm === 'write' || perm === 'admin') {
-        canMint = true
-      }
-    }
+    const permission = wf.workspaceId
+      ? await getUserEntityPermissions(session.user.id, 'workspace', wf.workspaceId)
+      : null
+    const canMint = permission === 'write' || permission === 'admin'
 
     if (!canMint) {
       logger.warn(`[${requestId}] User ${session.user.id} denied mint for webhook ${id}`)

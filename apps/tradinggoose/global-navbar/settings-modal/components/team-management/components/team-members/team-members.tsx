@@ -4,6 +4,13 @@ import { useLocale, useTranslations } from 'next-intl'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { Invitation, Member, Organization } from '@/lib/organization/types'
@@ -19,6 +26,7 @@ interface TeamMembersProps {
   actionsDisabled: boolean
   pendingInvitationId?: string | null
   error?: string | null
+  onChangeRole?: (userId: string, role: 'owner' | 'admin' | 'member') => Promise<unknown>
   onRemoveMember: (member: Member) => void
   onCancelInvitation: (invitationId: string) => Promise<void>
 }
@@ -53,6 +61,7 @@ export function TeamMembers({
   actionsDisabled,
   pendingInvitationId,
   error,
+  onChangeRole,
   onRemoveMember,
   onCancelInvitation,
 }: TeamMembersProps) {
@@ -66,6 +75,7 @@ export function TeamMembers({
 
   // Fetch member usage data when organization changes and user is admin
   useEffect(() => {
+    let cancelled = false
     const fetchMemberUsage = async () => {
       if (!organization?.id || !isAdminOrOwner) {
         setMemberUsageData({})
@@ -79,6 +89,7 @@ export function TeamMembers({
         const response = await fetch(`/api/organizations/${organization.id}/members?include=usage`)
         if (response.ok) {
           const result = await response.json()
+          if (cancelled) return
           const usageMap: Record<string, number> = {}
           const usageMode =
             result.usageScope === 'pooled' || result.usageScope === 'individual'
@@ -102,16 +113,20 @@ export function TeamMembers({
           setSharedUsageTotal(pooledUsageTotal)
         }
       } catch (error) {
+        if (cancelled) return
         logger.error('Failed to fetch member usage data', { error })
         setMemberUsageData({})
         setMemberUsageMode('individual')
         setSharedUsageTotal(null)
       } finally {
-        setIsLoadingUsage(false)
+        if (!cancelled) setIsLoadingUsage(false)
       }
     }
 
-    fetchMemberUsage()
+    void fetchMemberUsage()
+    return () => {
+      cancelled = true
+    }
   }, [organization?.id, isAdminOrOwner])
 
   // Combine members and pending invitations into a single list
@@ -172,7 +187,9 @@ export function TeamMembers({
   // Check if current user can leave (is a member but not owner)
   const currentUserMember = organization.members?.find((m) => m.user?.email === currentUserEmail)
   const canLeaveOrganization =
-    currentUserMember && currentUserMember.role !== 'owner' && currentUserMember.user?.id
+    currentUserMember?.user?.id &&
+    (currentUserMember.role !== 'owner' ||
+      (organization.members ?? []).filter((member) => member.role === 'owner').length > 1)
 
   return (
     <div className='flex flex-col gap-4'>
@@ -263,10 +280,41 @@ export function TeamMembers({
 
             {/* Actions */}
             <div className='ml-4 flex gap-1'>
+              {item.type === 'member' &&
+                isAdminOrOwner &&
+                onChangeRole &&
+                (item.role !== 'owner' || currentUserMember?.role === 'owner') && (
+                  <Select
+                    value={item.role}
+                    disabled={actionsDisabled}
+                    onValueChange={(role) => {
+                      if (role && item.member.user?.id)
+                        void onChangeRole(item.member.user.id, role as 'owner' | 'admin' | 'member')
+                    }}
+                  >
+                    <SelectTrigger
+                      aria-label={`${item.name}: ${copy('role')}`}
+                      className='h-8 w-28'
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(currentUserMember?.role === 'owner'
+                        ? ['owner', 'admin', 'member']
+                        : ['admin', 'member']
+                      ).map((role) => (
+                        <SelectItem key={role} value={role}>
+                          {roles(role as 'owner' | 'admin' | 'member')}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+
               {/* Admin/Owner can remove other members */}
               {isAdminOrOwner &&
                 item.type === 'member' &&
-                item.role !== 'owner' &&
+                (item.role !== 'owner' || currentUserMember?.role === 'owner') &&
                 item.email !== currentUserEmail && (
                   <Tooltip>
                     <TooltipTrigger

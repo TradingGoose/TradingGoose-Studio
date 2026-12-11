@@ -57,6 +57,7 @@ interface UserPermissions {
   userId?: string
   email: string
   permissionType: PermissionType
+  permissionSource?: 'organization' | 'workspace'
   isCurrentUser?: boolean
   isPendingInvitation?: boolean
   invitationId?: string
@@ -215,6 +216,7 @@ const PermissionsTable = ({
         return {
           userId: user.userId,
           email: user.email,
+          permissionSource: user.permissionSource,
           permissionType:
             changes.permissionType !== undefined ? changes.permissionType : permissionType,
           isCurrentUser: user.userId === currentUserId,
@@ -298,6 +300,7 @@ const PermissionsTable = ({
           {allUsers.map((user) => {
             const isCurrentUser = user.isCurrentUser === true
             const isWorkspaceOwner = user.userId === workspaceOwnerId
+            const isTeamAdmin = user.permissionSource === 'organization'
             const isExistingUser = filteredExistingUsers.some((eu) => eu.email === user.email)
             const isPendingInvitation = user.isPendingInvitation === true
             const userIdentifier = user.userId || user.email
@@ -314,6 +317,7 @@ const PermissionsTable = ({
               isWorkspaceMember &&
               !isCurrentUser &&
               !isWorkspaceOwner &&
+              !isTeamAdmin &&
               !isPendingInvitation &&
               currentUserIsAdmin &&
               user.userId
@@ -356,18 +360,29 @@ const PermissionsTable = ({
                 </div>
 
                 <div className='flex flex-shrink-0 items-center gap-2'>
-                  <PermissionSelector
-                    value={user.permissionType}
-                    onChange={(newPermission) => onPermissionChange(userIdentifier, newPermission)}
-                    disabled={
-                      disabled ||
-                      !currentUserIsAdmin ||
-                      isWorkspaceOwner ||
-                      isPendingInvitation ||
-                      (isCurrentUser && user.permissionType === 'admin')
-                    }
-                    className='w-auto'
-                  />
+                  {isTeamAdmin ? (
+                    <span
+                      className='text-muted-foreground text-sm'
+                      title='Managed in Team Management'
+                    >
+                      Admin · Team role
+                    </span>
+                  ) : (
+                    <PermissionSelector
+                      value={user.permissionType}
+                      onChange={(newPermission) =>
+                        onPermissionChange(userIdentifier, newPermission)
+                      }
+                      disabled={
+                        disabled ||
+                        !currentUserIsAdmin ||
+                        isWorkspaceOwner ||
+                        isPendingInvitation ||
+                        (isCurrentUser && user.permissionType === 'admin')
+                      }
+                      className='w-auto'
+                    />
+                  )}
 
                   <div className='flex h-4 w-10 items-center justify-center gap-1 sm:w-12'>
                     {isPendingInvitation &&
@@ -964,6 +979,15 @@ export function WorkspaceInviteModal({
       setIsSubmitting(true)
 
       try {
+        const workspaceResponse = await fetch(`/api/workspaces/${resolvedWorkspaceId}`)
+        const workspaceData = await workspaceResponse.json()
+        if (!workspaceResponse.ok) {
+          throw new Error(workspaceData.error || 'Failed to fetch workspace')
+        }
+        const organizationId =
+          workspaceData.workspace.billingOwner.type === 'organization'
+            ? workspaceData.workspace.billingOwner.organizationId
+            : undefined
         const failedInvites: string[] = []
 
         const results = await Promise.all(
@@ -972,19 +996,53 @@ export function WorkspaceInviteModal({
               const userPermission = userPermissions.find((up) => up.email === email)
               const permissionType = userPermission?.permissionType || 'read'
 
-              const response = await fetch('/api/workspaces/invitations', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  workspaceId: resolvedWorkspaceId,
-                  email: email,
-                  role: 'member',
-                  permission: permissionType,
-                  locale,
-                }),
-              })
+              if (organizationId) {
+                const grantResponse = await fetch('/api/workspaces/members', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    workspaceId: resolvedWorkspaceId,
+                    organizationId,
+                    userEmail: email,
+                    permission: permissionType,
+                  }),
+                })
+                const grantData = await grantResponse.json()
+                if (grantResponse.ok) return true
+                if (grantData.code !== 'TEAM_INVITATION_REQUIRED') {
+                  throw new Error(grantData.error || 'Failed to grant workspace access')
+                }
+              }
+
+              const response = await fetch(
+                organizationId
+                  ? `/api/organizations/${organizationId}/invitations?batch=true`
+                  : '/api/workspaces/invitations',
+                {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify(
+                    organizationId
+                      ? {
+                          email,
+                          role: 'member',
+                          workspaceInvitations: [
+                            { workspaceId: resolvedWorkspaceId, permission: permissionType },
+                          ],
+                          locale,
+                        }
+                      : {
+                          workspaceId: resolvedWorkspaceId,
+                          email: email,
+                          role: 'member',
+                          permission: permissionType,
+                          locale,
+                        }
+                  ),
+                }
+              )
 
               const data = await response.json()
 
@@ -1001,7 +1059,8 @@ export function WorkspaceInviteModal({
               }
 
               return true
-            } catch {
+            } catch (error) {
+              if (error instanceof Error) setErrorMessage(error.message)
               if (!invalidEmails.includes(email)) {
                 failedInvites.push(email)
               }
@@ -1014,6 +1073,7 @@ export function WorkspaceInviteModal({
 
         if (successCount > 0) {
           fetchPendingInvitations()
+          refetchPermissions()
           setInputValue('')
 
           if (failedInvites.length > 0) {
@@ -1029,7 +1089,11 @@ export function WorkspaceInviteModal({
           }
 
           setInvalidEmails([])
-          setSuccessMessage('Invitations sent successfully!')
+          setSuccessMessage(
+            organizationId
+              ? 'Workspace access granted or invitation sent successfully!'
+              : 'Invitations sent successfully!'
+          )
           setTimeout(() => setSuccessMessage(null), 4000)
         }
       } catch (err) {
@@ -1049,6 +1113,7 @@ export function WorkspaceInviteModal({
       userPermissions,
       invalidEmails,
       fetchPendingInvitations,
+      refetchPermissions,
       onOpenChange,
     ]
   )
@@ -1328,7 +1393,9 @@ export function WorkspaceDialogs({
             currentUserEmail={workspaceUser.email}
             workspaceName={inviteWorkspace?.name}
             workspaceId={inviteWorkspace?.id}
-            workspaceOwnerId={inviteWorkspace.ownerId}
+            workspaceOwnerId={
+              inviteWorkspace.billingOwner?.type === 'user' ? inviteWorkspace.ownerId : undefined
+            }
           />
         </WorkspacePermissionsProvider>
       ) : null}

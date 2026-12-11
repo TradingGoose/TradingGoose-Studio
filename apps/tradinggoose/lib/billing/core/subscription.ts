@@ -340,105 +340,54 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
   }
 }
 
-/**
- * Send welcome email for active billing tiers
- */
-export async function sendBillingTierWelcomeEmail(subscriptionRecord: {
-  id: string
-  referenceType: 'user' | 'organization'
-  referenceId: string
-  tier?: SubscriptionWithTier['tier'] | null
-}): Promise<void> {
-  try {
-    const hydratedSubscription = subscriptionRecord?.tier
-      ? subscriptionRecord
-      : (
-          await hydrateSubscriptionsWithTiers(
-            await db
-              .select()
-              .from(subscription)
-              .where(eq(subscription.id, subscriptionRecord.id))
-              .limit(1)
-          )
-        )[0]
-    const tier = hydratedSubscription?.tier
-    if (!tier) {
-      return
-    }
-
-    const { getPlanWelcomeSubject, renderPlanWelcomeEmail } = await import(
-      '@/components/emails/render-email'
-    )
-    const { sendEmail } = await import('@/lib/email/mailer')
-    const { resolveEmailLocale } = await import('@/lib/email/locale')
-    const baseUrl = getBaseUrl()
-
-    if (hydratedSubscription.referenceType === 'user') {
-      const users = await db
-        .select({ id: user.id, email: user.email, name: user.name })
-        .from(user)
-        .where(eq(user.id, hydratedSubscription.referenceId))
-        .limit(1)
-
-      if (users.length === 0 || !users[0].email) {
-        return
-      }
-
-      const locale = await resolveEmailLocale({ userId: users[0].id, email: users[0].email })
-      const html = await renderPlanWelcomeEmail({
-        planName: getTierDisplayName(tier),
-        userName: users[0].name || undefined,
-        loginLink: `${baseUrl}/login`,
-        locale,
-      })
-
-      await sendEmail({
-        to: users[0].email,
-        subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
-        html,
-        emailType: 'updates',
-      })
-
-      logger.info('Billing tier welcome email sent successfully', {
-        userId: hydratedSubscription.referenceId,
-        email: users[0].email,
-        billingTier: tier.displayName,
-      })
-      return
-    }
-
-    const recipients = await db
-      .select({ id: user.id, email: user.email, name: user.name })
-      .from(member)
-      .innerJoin(user, eq(member.userId, user.id))
-      .where(eq(member.organizationId, hydratedSubscription.referenceId))
-
-    for (const recipient of recipients) {
-      if (!recipient.email) {
-        continue
-      }
-
-      const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email })
-      const html = await renderPlanWelcomeEmail({
-        planName: getTierDisplayName(tier),
-        userName: recipient.name || undefined,
-        loginLink: `${baseUrl}/login`,
-        locale,
-      })
-
-      await sendEmail({
-        to: recipient.email,
-        subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
-        html,
-        emailType: 'updates',
-      })
-    }
-  } catch (error) {
-    logger.error('Failed to send billing tier welcome email', {
-      error,
-      subscriptionId: subscriptionRecord.id,
-      billingTier: subscriptionRecord.tier?.displayName,
+/** Prepare every welcome message before committing subscription initialization. */
+export async function prepareBillingTierWelcomeEmail(
+  subscriptionRecord: {
+    id: string
+    referenceType: 'user' | 'organization'
+    referenceId: string
+    tier: SubscriptionWithTier['tier']
+  },
+  store: Pick<typeof db, 'select'>
+): Promise<() => Promise<void>> {
+  const { tier } = subscriptionRecord
+  const { getPlanWelcomeSubject, renderPlanWelcomeEmail } = await import(
+    '@/components/emails/render-email'
+  )
+  const { sendEmail } = await import('@/lib/email/mailer')
+  const { resolveEmailLocale } = await import('@/lib/email/locale')
+  const baseUrl = getBaseUrl()
+  const fields = { id: user.id, email: user.email, name: user.name }
+  const recipients =
+    subscriptionRecord.referenceType === 'user'
+      ? await store
+          .select(fields)
+          .from(user)
+          .where(eq(user.id, subscriptionRecord.referenceId))
+          .limit(1)
+      : await store
+          .select(fields)
+          .from(member)
+          .innerJoin(user, eq(member.userId, user.id))
+          .where(eq(member.organizationId, subscriptionRecord.referenceId))
+  const messages: Parameters<typeof sendEmail>[0][] = []
+  for (const recipient of recipients) {
+    if (!recipient.email) continue
+    const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email }, store)
+    const html = await renderPlanWelcomeEmail({
+      planName: getTierDisplayName(tier),
+      userName: recipient.name || undefined,
+      loginLink: `${baseUrl}/login`,
+      locale,
     })
-    throw error
+    messages.push({
+      to: recipient.email,
+      subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
+      html,
+      emailType: 'updates',
+    })
+  }
+  return async () => {
+    for (const message of messages) await sendEmail(message)
   }
 }

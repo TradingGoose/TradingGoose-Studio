@@ -38,10 +38,7 @@ export interface WorkspaceBillingContext {
   scopeType: BillingScopeType
 }
 
-export function toRateLimitBillingScope(
-  billingContext: WorkspaceBillingContext,
-  actorUserId: string
-): BillingScope {
+export function toRateLimitBillingScope(billingContext: WorkspaceBillingContext): BillingScope {
   return {
     scopeType: billingContext.scopeType,
     scopeId: billingContext.scopeId,
@@ -54,7 +51,7 @@ export function toRateLimitBillingScope(
         : null,
     userId:
       billingContext.scopeType === 'organization_member'
-        ? actorUserId
+        ? billingContext.billingUserId
         : billingContext.scopeType === 'user'
           ? billingContext.billingUserId
           : null,
@@ -80,20 +77,15 @@ function getBillingOwnerId(billingOwner: WorkspaceBillingOwner): string {
 }
 
 function resolveBillingUserId(params: {
-  ownerId: string | null
+  actorUserId: string | null
   billingOwner: WorkspaceBillingOwner
 }): string {
   if (params.billingOwner.type === 'user') {
     return params.billingOwner.userId
   }
 
-  // Organization billing keeps a stable workspace owner reference for user-scoped
-  // actions, while the actual pooled billing ledger lives on the organization row.
-  if (params.ownerId) {
-    return params.ownerId
-  }
-
-  throw new Error('Organization-billed workspace is missing a stable workspace owner')
+  if (params.actorUserId) return params.actorUserId
+  throw new Error('Organization execution requires an actor')
 }
 
 export async function getWorkspaceBillingSettings(
@@ -150,14 +142,13 @@ async function hydrateBillingContext(
   params: {
     workspaceId: string | null
     actorUserId: string | null
-    ownerId: string | null
     billingOwner: WorkspaceBillingOwner
   },
   store: Pick<typeof db, 'insert' | 'select'> = db
 ): Promise<WorkspaceBillingContext> {
   const subscription = await getBillingOwnerSubscription(params.billingOwner, store)
   const billingUserId = resolveBillingUserId({
-    ownerId: params.ownerId,
+    actorUserId: params.actorUserId,
     billingOwner: params.billingOwner,
   })
   if (!subscription?.tier) {
@@ -197,7 +188,7 @@ export async function resolveWorkspaceBillingContext(
     }
 
     return hydrateBillingContext(
-      { workspaceId, actorUserId, ownerId: settings.ownerId, billingOwner: settings.billingOwner },
+      { workspaceId, actorUserId, billingOwner: settings.billingOwner },
       store
     )
   }
@@ -210,7 +201,6 @@ export async function resolveWorkspaceBillingContext(
     {
       workspaceId: null,
       actorUserId,
-      ownerId: actorUserId,
       billingOwner: { type: 'user', userId: actorUserId },
     },
     store
@@ -225,7 +215,6 @@ export async function resolveWorkflowBillingContext(params: {
     .select({
       workflowUserId: workflow.userId,
       workspaceId: workflow.workspaceId,
-      workspaceOwnerId: workspace.ownerId,
       billingOwnerType: workspace.billingOwnerType,
       billingOwnerUserId: workspace.billingOwnerUserId,
       billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
@@ -241,7 +230,8 @@ export async function resolveWorkflowBillingContext(params: {
 
   const row = rows[0]
   const workspaceId = row.workspaceId ?? null
-  const actorUserId = params.actorUserId ?? row.workflowUserId ?? null
+  const actorUserId =
+    params.actorUserId ?? (row.billingOwnerType === 'organization' ? null : row.workflowUserId)
 
   if (workspaceId && !row.billingOwnerType) {
     logger.error('Workflow workspace is missing billing owner', {
@@ -254,7 +244,6 @@ export async function resolveWorkflowBillingContext(params: {
   return hydrateBillingContext({
     workspaceId,
     actorUserId,
-    ownerId: row.workspaceOwnerId ?? row.workflowUserId,
     billingOwner:
       workspaceId && row.billingOwnerType
         ? serializeWorkspaceBillingOwner({

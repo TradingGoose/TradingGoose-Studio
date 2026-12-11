@@ -1,6 +1,12 @@
 import { db } from '@tradinggoose/db'
-import { document, embedding, knowledgeBase, pendingExecution } from '@tradinggoose/db/schema'
-import { and, eq, inArray, ne, sql } from 'drizzle-orm'
+import {
+  document,
+  embedding,
+  knowledgeBase,
+  pendingExecution,
+  workspace,
+} from '@tradinggoose/db/schema'
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 import type {
   PendingExecutionClaim,
   PendingExecutionTransaction,
@@ -304,6 +310,16 @@ export async function reserveDocumentRetry(
   knowledgeBaseId: string,
   documentId: string
 ) {
+  // Take the queue's parent FK lock before the document, compatible with other admissions.
+  const [parent] = await tx
+    .select({ id: workspace.id })
+    .from(workspace)
+    .innerJoin(knowledgeBase, eq(knowledgeBase.workspaceId, workspace.id))
+    .where(and(eq(knowledgeBase.id, knowledgeBaseId), isNull(knowledgeBase.deletedAt)))
+    .limit(1)
+    .for('key share', { of: workspace })
+  if (!parent) return false
+
   const [reserved] = await tx
     .update(document)
     .set({

@@ -40,6 +40,7 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
+  member: { role: 'member.role', organizationId: 'member.organizationId', userId: 'member.userId' },
   pendingExecution: {
     id: 'pendingExecution.id',
     workflowId: 'pendingExecution.workflowId',
@@ -51,6 +52,7 @@ vi.mock('@tradinggoose/db/schema', () => ({
     executionType: 'pendingExecution.executionType',
   },
   permissions: {
+    permissionType: 'permissions.permissionType',
     userId: 'permissions.userId',
     entityType: 'permissions.entityType',
     entityId: 'permissions.entityId',
@@ -68,10 +70,14 @@ vi.mock('@tradinggoose/db/schema', () => ({
   workspace: {
     id: 'workspace.id',
     ownerId: 'workspace.ownerId',
+    billingOwnerType: 'workspace.billingOwnerType',
+    billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
   },
 }))
 
 vi.mock('drizzle-orm', () => ({
+  sql: vi.fn((strings, ...values) => ({ strings, values, type: 'sql' })),
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   eq: eqMock,
   and: andMock,
   or: orMock,

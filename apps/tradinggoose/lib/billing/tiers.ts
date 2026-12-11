@@ -96,20 +96,12 @@ function isSeatBillingTier(
   return tier?.ownerType === 'organization' && tier?.seatMode === 'adjustable'
 }
 
-function usesSeatBasedBilling(tier: BillingTierRecord | null | undefined): boolean {
-  return tier?.ownerType === 'organization'
-}
-
 export function usesIndividualBillingLedger(tier: BillingTierRecord | null | undefined): boolean {
   return Boolean(tier && tier.usageScope === 'individual')
 }
 
 export function getTierBasePrice(tier: BillingTierRecord | null | undefined): number {
   return parseBillingAmount(tier?.monthlyPriceUsd)
-}
-
-export function getTierIncludedUsageLimit(tier: BillingTierRecord | null | undefined): number {
-  return parseBillingAmount(tier?.includedUsageLimitUsd)
 }
 
 export function getTierUsageAllowanceUsd(tier: BillingTierRecord | null | undefined): number {
@@ -134,7 +126,7 @@ export function getSubscriptionUsageAllowanceUsd(
     return 0
   }
 
-  if (usesSeatBasedBilling(tier)) {
+  if (tier.ownerType === 'organization') {
     return seats * getTierUsageAllowanceUsd(tier)
   }
 
@@ -309,15 +301,6 @@ export async function getBillingTierById(id: string): Promise<BillingTierRecord 
   return rows[0] ?? null
 }
 
-export async function requireBillingTierById(id: string): Promise<BillingTierRecord> {
-  const tier = await getBillingTierById(id)
-  if (!tier) {
-    throw new Error(`Billing tier not found: ${id}`)
-  }
-
-  return tier
-}
-
 export async function getDefaultBillingTier(
   store: Pick<typeof db, 'select'> = db
 ): Promise<BillingTierRecord | null> {
@@ -373,8 +356,10 @@ export async function getActiveStripeBillingTiers(
     .orderBy(asc(systemBillingTier.displayOrder))
 }
 
-export async function getResolvableStripeBillingTiers(): Promise<BillingTierRecord[]> {
-  return db
+export async function getResolvableStripeBillingTiers(
+  store: Pick<typeof db, 'select'> = db
+): Promise<BillingTierRecord[]> {
+  return store
     .select()
     .from(systemBillingTier)
     .where(

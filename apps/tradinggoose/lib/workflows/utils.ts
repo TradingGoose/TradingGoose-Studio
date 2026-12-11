@@ -3,7 +3,7 @@ import { apiKey, permissions, workflow as workflowTable, workspace } from '@trad
 import type { InferSelectModel } from 'drizzle-orm'
 import { and, eq } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
-import type { PermissionType } from '@/lib/permissions/utils'
+import { buildWorkspaceAccessScope, type PermissionType } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
 import type { ExecutionResult } from '@/executor/types'
 import { getToolParameterFieldPrefix } from '@/stores/workflows/utils'
@@ -133,11 +133,12 @@ export async function readWorkflowAccessContext(
   userId?: string,
   readStore: WorkflowAccessReadStore = db
 ): Promise<WorkflowAccessContext | null> {
+  const scope = buildWorkspaceAccessScope(userId ?? '', workflowTable.workspaceId)
   const rows = await readStore
     .select({
       ...WORKFLOW_BASE_SELECTION,
       workspaceOwnerId: workspace.ownerId,
-      workspacePermission: permissions.permissionType,
+      workspacePermission: scope.permissionType,
     })
     .from(workflowTable)
     .leftJoin(apiKey, eq(workflowTable.pinnedApiKeyId, apiKey.id))
@@ -175,8 +176,8 @@ export async function readWorkflowAccessContext(
 
   const resolvedUserId = userId ?? null
 
-  const isOwner = resolvedUserId ? workflow.userId === resolvedUserId : false
-  const isWorkspaceOwner = resolvedUserId ? resolvedWorkspaceOwner === resolvedUserId : false
+  const isOwner = Boolean(resolvedWorkspacePermission && workflow.userId === resolvedUserId)
+  const isWorkspaceOwner = resolvedWorkspacePermission === 'admin'
 
   return {
     workflow,

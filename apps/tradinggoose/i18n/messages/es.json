@@ -2095,7 +2095,6 @@
           "openBillingPortal": "Error al abrir el portal de facturación",
           "unknown": "Ocurrió un error desconocido",
           "selectOrganization": "Selecciona una organización para gestionar la facturación.",
-          "activatePayg": "Error al activar PAYG",
           "loadBillingData": "Error al cargar los datos de facturación."
         },
         "usageHeader": {
@@ -2158,8 +2157,6 @@
         "removeTeamMember": "Eliminar miembro del equipo",
         "leaveOrganizationDescription": "¿Estás seguro de que quieres salir de esta organización? Perderás el acceso a todos los recursos del equipo.",
         "removeMemberDescription": "¿Estás seguro de que quieres eliminar a {name} del equipo?",
-        "alsoReduceSeatCount": "Reducir también el número de asientos en mi suscripción",
-        "reduceSeatCountDescription": "Si se selecciona, el número de asientos de tu equipo se reducirá en 1, lo que disminuirá tu facturación mensual.",
         "thisActionCannotBeUndone": "Esta acción no se puede deshacer.",
         "cancel": "Cancelar",
         "remove": "Eliminar",
@@ -2198,7 +2195,8 @@
           "removeMemberTooltip": "Eliminar miembro",
           "cancelling": "Cancelando...",
           "cancelInvitationTooltip": "Cancelar invitación",
-          "leaveOrganization": "Salir de la organización"
+          "leaveOrganization": "Salir de la organización",
+          "role": "Rol"
         },
         "invitation": {
           "title": "Invitar a miembros del equipo",
@@ -2244,12 +2242,38 @@
           "current": "Actual",
           "empty": "No hay planes de organización disponibles actualmente.",
           "monthly": "/mes",
-          "yearly": "/año"
+          "yearly": "/año",
+          "choose": "Elegir plan"
         },
         "errors": {
           "actionFailed": "La acción de la organización ha fallado. Inténtalo de nuevo.",
           "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo.",
           "loadOrganizationBilling": "No se ha podido cargar la facturación de la organización. Inténtalo de nuevo antes de seleccionar un plan."
+        },
+        "selectTeam": "Seleccionar equipo",
+        "actions": "Acciones del equipo",
+        "manageMembers": "Administrar miembros",
+        "manageWorkspaces": "Liberar espacios",
+        "manageBilling": "Administrar facturación del equipo",
+        "activateSso": "Usar para SSO",
+        "tabs": {
+          "members": "Miembros",
+          "workspaces": "Espacios",
+          "billing": "Facturación"
+        },
+        "profile": {
+          "create": "Crear equipo",
+          "edit": "Editar perfil del equipo",
+          "save": "Guardar",
+          "cancel": "Cancelar",
+          "name": "Nombre visible del equipo",
+          "avatar": "Subir avatar del equipo",
+          "error": "No se pudo guardar el equipo",
+          "slug": "Slug del equipo",
+          "invalidSlug": "Usa solo letras minúsculas, números, guiones y guiones bajos en el slug del equipo.",
+          "slugTaken": "Este slug de equipo ya está en uso.",
+          "checkError": "No se pudo comprobar la disponibilidad del slug del equipo.",
+          "saving": "Guardando…"
         }
       },
       "sso": {
@@ -23461,7 +23485,6 @@
       "batch-invitation": "Te invitaron a unirte a {organizationName} y a espacios de trabajo en {brandName}",
       "workspace-invitation": "Te invitaron a unirte a {workspaceName} en {brandName}",
       "help-confirmation": "Recibimos tu solicitud",
-      "enterprise-subscription": "La facturación de tu organización ya está activa en {brandName}",
       "plan-welcome": "Tu nivel {planName} ya está activo en {brandName}",
       "usage-threshold": "Te acercas a tu presupuesto mensual en {brandName}",
       "free-tier-upgrade": "Tu nivel actual se acerca a su uso incluido en {brandName}",
@@ -23562,19 +23585,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Facturación de organización activada",
-        "welcome": "Bienvenido, {userName}.",
-        "body": "El nivel de facturación de tu organización ya está activo en {brandName}. Ahora tienes más capacidad, controles avanzados y acceso para toda la organización.",
-        "cta": "Acceder a tu cuenta",
-        "nextStepsTitle": "Siguientes pasos",
-        "nextSteps": [
-          "- Invita compañeros a tu organización",
-          "- Configura permisos para espacios de trabajo",
-          "- Empieza a crear flujos con los nuevos límites"
-        ],
-        "help": "¿Necesitas ayuda para empezar? Responde a este correo y nuestro equipo te asistirá."
-      },
       "planWelcome": {
         "preview": "{brandName}: tu nivel {planName} está activo",
         "title": "Nivel {planName} activado",

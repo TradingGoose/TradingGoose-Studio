@@ -12,7 +12,8 @@ describe('Chat API Route', () => {
     vi.resetModules()
 
     mockSelect.mockReturnValue({ from: mockFrom })
-    mockFrom.mockReturnValue({ where: mockWhere })
+    const query = { innerJoin: vi.fn(() => query), leftJoin: vi.fn(() => query), where: mockWhere }
+    mockFrom.mockReturnValue(query)
 
     vi.doMock('@tradinggoose/db', () => ({
       db: {
@@ -20,9 +21,7 @@ describe('Chat API Route', () => {
       },
     }))
 
-    vi.doMock('@tradinggoose/db/schema', () => ({
-      chat: { userId: 'userId' },
-    }))
+    vi.doUnmock('@tradinggoose/db/schema')
 
     vi.doMock('@/lib/logs/console/logger', () => ({
       createLogger: vi.fn().mockReturnValue({

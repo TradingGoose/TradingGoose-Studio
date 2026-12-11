@@ -5,7 +5,7 @@ import { getSession } from '@/lib/auth'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { createLogger } from '@/lib/logs/console/logger'
-import { assertWorkspaceOwnerCanLeaveBillingOrganization } from '@/lib/workspaces/billing-owner'
+import { changeOrganizationMember, MembershipError } from '@/lib/organization/membership'
 
 const logger = createLogger('OrganizationMemberAPI')
 
@@ -158,217 +158,41 @@ export async function GET(
   }
 }
 
-/**
- * PUT /api/organizations/[id]/members/[memberId]
- * Update organization member role
- */
+async function changeMember(
+  request: NextRequest,
+  params: Promise<{ id: string; memberId: string }>,
+  remove: boolean
+) {
+  const session = await getSession()
+  if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  try {
+    const { id: organizationId, memberId: userId } = await params
+    const role = remove ? null : (await request.json()).role
+    if (!remove && !['owner', 'admin', 'member'].includes(role))
+      return NextResponse.json({ error: 'Invalid role' }, { status: 400 })
+    const data = await changeOrganizationMember({
+      organizationId,
+      actorUserId: session.user.id,
+      userId,
+      role,
+    })
+    return NextResponse.json({ success: true, data })
+  } catch (error) {
+    if (error instanceof MembershipError)
+      return NextResponse.json({ error: error.message }, { status: error.status })
+    logger.error('Failed to change team membership', { error })
+    return NextResponse.json({ error: 'Failed to change team membership' }, { status: 500 })
+  }
+}
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string; memberId: string }> }
 ) {
-  try {
-    const session = await getSession()
-
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const { id: organizationId, memberId } = await params
-    const { role } = await request.json()
-
-    // Validate input
-    if (!role || !['admin', 'member'].includes(role)) {
-      return NextResponse.json({ error: 'Invalid role' }, { status: 400 })
-    }
-
-    // Verify user has admin access
-    const userMember = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
-
-    if (userMember.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
-      )
-    }
-
-    if (!['owner', 'admin'].includes(userMember[0].role)) {
-      return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
-    }
-
-    // Check if target member exists
-    const targetMember = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, memberId)))
-      .limit(1)
-
-    if (targetMember.length === 0) {
-      return NextResponse.json({ error: 'Member not found' }, { status: 404 })
-    }
-
-    // Prevent changing owner role
-    if (targetMember[0].role === 'owner') {
-      return NextResponse.json({ error: 'Cannot change owner role' }, { status: 400 })
-    }
-
-    // Prevent non-owners from promoting to admin
-    if (role === 'admin' && userMember[0].role !== 'owner') {
-      return NextResponse.json(
-        { error: 'Only owners can promote members to admin' },
-        { status: 403 }
-      )
-    }
-
-    // Prevent admins from changing other admins' roles - only owners can modify admin roles
-    if (targetMember[0].role === 'admin' && userMember[0].role !== 'owner') {
-      return NextResponse.json({ error: 'Only owners can change admin roles' }, { status: 403 })
-    }
-
-    // Update member role
-    const updatedMember = await db
-      .update(member)
-      .set({ role })
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, memberId)))
-      .returning()
-
-    if (updatedMember.length === 0) {
-      return NextResponse.json({ error: 'Failed to update member role' }, { status: 500 })
-    }
-
-    logger.info('Organization member role updated', {
-      organizationId,
-      memberId,
-      newRole: role,
-      updatedBy: session.user.id,
-    })
-
-    return NextResponse.json({
-      success: true,
-      message: 'Member role updated successfully',
-      data: {
-        id: updatedMember[0].id,
-        userId: updatedMember[0].userId,
-        role: updatedMember[0].role,
-        updatedBy: session.user.id,
-      },
-    })
-  } catch (error) {
-    logger.error('Failed to update organization member role', {
-      organizationId: (await params).id,
-      memberId: (await params).memberId,
-      error,
-    })
-
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
-  }
+  return changeMember(request, params, false)
 }
-
-/**
- * DELETE /api/organizations/[id]/members/[memberId]
- * Remove member from organization
- */
 export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string; memberId: string }> }
 ) {
-  try {
-    const session = await getSession()
-
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    const { id: organizationId, memberId } = await params
-
-    // Verify user has admin access
-    const userMember = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
-
-    if (userMember.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
-      )
-    }
-
-    const canRemoveMembers =
-      ['owner', 'admin'].includes(userMember[0].role) || session.user.id === memberId
-
-    if (!canRemoveMembers) {
-      return NextResponse.json({ error: 'Forbidden - Insufficient permissions' }, { status: 403 })
-    }
-
-    // Check if target member exists
-    const targetMember = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, memberId)))
-      .limit(1)
-
-    if (targetMember.length === 0) {
-      return NextResponse.json({ error: 'Member not found' }, { status: 404 })
-    }
-
-    // Prevent removing the owner
-    if (targetMember[0].role === 'owner') {
-      return NextResponse.json({ error: 'Cannot remove organization owner' }, { status: 400 })
-    }
-
-    try {
-      await assertWorkspaceOwnerCanLeaveBillingOrganization({
-        organizationId,
-        workspaceOwnerId: memberId,
-      })
-    } catch (error) {
-      if (error instanceof Error) {
-        return NextResponse.json({ error: error.message }, { status: 409 })
-      }
-      throw error
-    }
-
-    // Remove member
-    const removedMember = await db
-      .delete(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, memberId)))
-      .returning()
-
-    if (removedMember.length === 0) {
-      return NextResponse.json({ error: 'Failed to remove member' }, { status: 500 })
-    }
-
-    logger.info('Organization member removed', {
-      organizationId,
-      removedMemberId: memberId,
-      removedBy: session.user.id,
-      wasSelfRemoval: session.user.id === memberId,
-    })
-
-    return NextResponse.json({
-      success: true,
-      message:
-        session.user.id === memberId
-          ? 'You have left the organization'
-          : 'Member removed successfully',
-      data: {
-        removedMemberId: memberId,
-        removedBy: session.user.id,
-        removedAt: new Date().toISOString(),
-      },
-    })
-  } catch (error) {
-    logger.error('Failed to remove organization member', {
-      organizationId: (await params).id,
-      memberId: (await params).memberId,
-      error,
-    })
-
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
-  }
+  return changeMember(request, params, true)
 }

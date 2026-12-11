@@ -58,6 +58,7 @@ vi.mock('@/lib/workflows/execution-runner', () => ({
 
 const payload = {
   executionId: 'execution-1',
+  userId: 'actor-1',
   scheduleId: 'schedule-1',
   workflowId: 'workflow-1',
   blockId: 'trigger-1',
@@ -81,7 +82,7 @@ describe('executeScheduleJob', () => {
   })
   afterEach(() => vi.useRealTimers())
 
-  it.each(['executionId', 'cronExpression', 'utcOffset'])(
+  it.each(['executionId', 'userId', 'cronExpression', 'utcOffset'])(
     'requires canonical queued schedule field %s',
     (field) => {
       expect(isScheduleExecutionPayload({ ...payload, [field]: undefined })).toBe(false)

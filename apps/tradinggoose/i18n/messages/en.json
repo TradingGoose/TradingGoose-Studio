@@ -2095,7 +2095,6 @@
           "openBillingPortal": "Failed to open billing portal",
           "unknown": "Unknown error occurred",
           "selectOrganization": "Select an organization to manage billing.",
-          "activatePayg": "Failed to activate PAYG",
           "loadBillingData": "Failed to load billing data."
         },
         "usageHeader": {
@@ -2158,8 +2157,6 @@
         "removeTeamMember": "Remove Team Member",
         "leaveOrganizationDescription": "Are you sure you want to leave this organization? You will lose access to all team resources.",
         "removeMemberDescription": "Are you sure you want to remove {name} from the team?",
-        "alsoReduceSeatCount": "Also reduce seat count in my subscription",
-        "reduceSeatCountDescription": "If selected, your team seat count will be reduced by 1, lowering your monthly billing.",
         "thisActionCannotBeUndone": "This action cannot be undone.",
         "cancel": "Cancel",
         "remove": "Remove",
@@ -2198,7 +2195,8 @@
           "removeMemberTooltip": "Remove member",
           "cancelling": "Cancelling...",
           "cancelInvitationTooltip": "Cancel invitation",
-          "leaveOrganization": "Leave organization"
+          "leaveOrganization": "Leave organization",
+          "role": "Role"
         },
         "invitation": {
           "title": "Invite team members",
@@ -2244,12 +2242,38 @@
           "current": "Current",
           "empty": "No organization plans are currently available.",
           "monthly": "/mo",
-          "yearly": "/yr"
+          "yearly": "/yr",
+          "choose": "Choose plan"
         },
         "errors": {
           "actionFailed": "The organization action failed. Please try again.",
           "loadFailed": "Failed to load organization data. Please try again.",
           "loadOrganizationBilling": "Failed to load organization billing. Try again before selecting a plan."
+        },
+        "selectTeam": "Select team",
+        "actions": "Team actions",
+        "manageMembers": "Manage members",
+        "manageWorkspaces": "Release workspaces",
+        "manageBilling": "Manage team billing",
+        "activateSso": "Use for SSO",
+        "tabs": {
+          "members": "Members",
+          "workspaces": "Workspaces",
+          "billing": "Billing"
+        },
+        "profile": {
+          "create": "Create team",
+          "edit": "Edit team profile",
+          "save": "Save",
+          "cancel": "Cancel",
+          "name": "Team display name",
+          "avatar": "Upload team avatar",
+          "error": "Unable to save team",
+          "slug": "Team slug",
+          "invalidSlug": "Use only lowercase letters, numbers, hyphens and underscores for the team slug.",
+          "slugTaken": "This team slug is already taken.",
+          "checkError": "Unable to check team slug availability.",
+          "saving": "Saving…"
         }
       },
       "sso": {
@@ -23461,7 +23485,6 @@
       "batch-invitation": "You've been invited to join {organizationName} and workspaces on {brandName}",
       "workspace-invitation": "You've been invited to join {workspaceName} on {brandName}",
       "help-confirmation": "Your request has been received",
-      "enterprise-subscription": "Your organization billing is now active on {brandName}",
       "plan-welcome": "Your {planName} tier is now active on {brandName}",
       "usage-threshold": "You're nearing your monthly budget on {brandName}",
       "free-tier-upgrade": "Your current tier is nearing its included usage on {brandName}",
@@ -23562,19 +23585,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Organization billing activated",
-        "welcome": "Welcome aboard, {userName}.",
-        "body": "Your organization billing tier is live on {brandName}. You now have expanded capacity, advanced controls, and organization-wide access.",
-        "cta": "Access Your Account",
-        "nextStepsTitle": "Next steps",
-        "nextSteps": [
-          "- Invite teammates to your organization",
-          "- Configure permissions for workspaces",
-          "- Start building workflows with the new limits"
-        ],
-        "help": "Need help getting started? Reply to this email and our team will assist you."
-      },
       "planWelcome": {
         "preview": "{brandName}: your {planName} tier is active",
         "title": "{planName} tier activated",

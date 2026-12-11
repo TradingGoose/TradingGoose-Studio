@@ -1,17 +1,30 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronDown, Copy, Eye, EyeOff } from 'lucide-react'
+import { useTranslations } from 'next-intl'
 import { Alert, AlertDescription, Button, Input, Label } from '@/components/ui'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getOrganizationAccessState } from '@/lib/organization/access'
-import { getUserRole } from '@/lib/organization/helpers'
+import { getUserRole } from '@/lib/organization/utils'
 import { normalizeSsoDomains } from '@/lib/sso/domains'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { cn } from '@/lib/utils'
-import { useOrganizationBilling, useOrganizations } from '@/hooks/queries/organization'
+import {
+  organizationKeys,
+  useOrganizationBilling,
+  useOrganizations,
+} from '@/hooks/queries/organization'
 
 const logger = createLogger('SSO')
 
@@ -93,6 +106,62 @@ const initialForm = {
 }
 
 export function SSO() {
+  const { data } = useOrganizations()
+  const session = useSession()
+  const queryClient = useQueryClient()
+  const copy = useTranslations('workspace.settingsModal.team')
+  const [selectedId, setSelectedId] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const activeId = data?.activeOrganization?.id ?? ''
+  const targetId = selectedId || activeId
+  async function activate() {
+    setPending(true)
+    setError(null)
+    try {
+      const result = await client.organization.setActive({ organizationId: targetId })
+      if (result.error) throw new Error(result.error.message)
+      await Promise.all([
+        session.refetch(),
+        queryClient.invalidateQueries({ queryKey: organizationKeys.all }),
+      ])
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : copy('errors.actionFailed'))
+    } finally {
+      setPending(false)
+    }
+  }
+  return (
+    <div className='h-full overflow-y-auto'>
+      <div className='flex gap-2 px-6 pt-4'>
+        <Select value={targetId} onValueChange={(id) => setSelectedId(id ?? '')} disabled={pending}>
+          <SelectTrigger aria-label={copy('selectTeam')}>
+            <SelectValue>
+              {data?.organizations.find((org) => org.id === targetId)?.name ?? copy('selectTeam')}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {data?.organizations.map((org) => (
+              <SelectItem key={org.id} value={org.id}>
+                {org.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          onClick={() => void activate()}
+          disabled={pending || !targetId || targetId === activeId}
+        >
+          {copy('activateSso')}
+        </Button>
+      </div>
+      {error && <p role='alert'>{error}</p>}
+      {!pending && <ActiveSSO key={activeId} />}
+    </div>
+  )
+}
+
+function ActiveSSO() {
   const { data: session } = useSession()
   const { data: organizationsData } = useOrganizations()
   const activeOrganization = organizationsData?.activeOrganization

@@ -11,6 +11,7 @@ const mockGetSimplifiedBillingSummary = vi.fn()
 const mockGetOrganizationBillingData = vi.fn()
 const mockRequireStripeClient = vi.fn()
 const mockStripeCustomersRetrieve = vi.fn()
+const mockStripeSubscriptionsRetrieve = vi.fn()
 
 const memberTable = {
   role: 'role',
@@ -116,8 +117,11 @@ describe('/api/billing route', () => {
       customers: {
         retrieve: mockStripeCustomersRetrieve,
       },
+      subscriptions: { retrieve: mockStripeSubscriptionsRetrieve },
     })
     mockStripeCustomersRetrieve.mockReset()
+    mockStripeSubscriptionsRetrieve.mockReset()
+    mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
 
     mockGetBillingGateState.mockResolvedValue({
       billingEnabled: true,
@@ -154,6 +158,40 @@ describe('/api/billing route', () => {
       },
     })
   })
+
+  it.each([
+    ['subscription', 'pm_subscription', null, 'cus_123', true],
+    ['expanded subscription', { id: 'pm_subscription' }, null, 'cus_123', true],
+    ['customer fallback', null, 'pm_customer', 'cus_123', true],
+    ['missing', null, null, 'cus_123', false],
+    ['unrelated Customer', 'pm_foreign', null, 'cus_other', false],
+  ])(
+    'N8 personal payment state uses %s',
+    async (_name, subscriptionMethod, customerMethod, subscriptionCustomer, expected) => {
+      userRows = [{ stripeCustomerId: 'cus_123' }]
+      mockGetSimplifiedBillingSummary.mockResolvedValue({
+        stripeSubscriptionId: 'sub_personal',
+        tier: { hasStripeMonthlyPriceId: true },
+      })
+      mockStripeSubscriptionsRetrieve.mockResolvedValue({
+        customer: subscriptionCustomer,
+        default_payment_method: subscriptionMethod,
+      })
+      mockStripeCustomersRetrieve.mockResolvedValue({
+        id: 'cus_123',
+        invoice_settings: { default_payment_method: customerMethod },
+      })
+      const { GET } = await import('./route')
+      const response = await GET(createRequest('http://localhost:3000/api/billing?context=user'))
+      expect(response.status).toBe(200)
+      expect((await response.json()).data.hasPaymentMethodOnFile).toBe(expected)
+      expect(mockGetSimplifiedBillingSummary).toHaveBeenCalledWith('user-1')
+      expect(mockStripeSubscriptionsRetrieve).toHaveBeenCalledWith('sub_personal')
+      if (subscriptionCustomer === 'cus_123' && subscriptionMethod)
+        expect(mockStripeCustomersRetrieve).not.toHaveBeenCalled()
+      else expect(mockStripeCustomersRetrieve).toHaveBeenCalledWith('cus_123')
+    }
+  )
 
   it('returns the personal billing summary for context=user even when the session is org-active', async () => {
     mockGetSession.mockResolvedValue({

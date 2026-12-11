@@ -396,7 +396,8 @@ async function generateAzurePresignedUrl(
 export async function generatePresignedDownloadUrl(
   key: string,
   context: StorageContext,
-  expirationSeconds = 3600
+  expirationSeconds = 3600,
+  actorUserId?: string
 ): Promise<string> {
   logger.info(`Generating presigned download URL for ${context}: ${key}`)
 
@@ -430,7 +431,13 @@ export async function generatePresignedDownloadUrl(
 
   if (USE_VERCEL_STORAGE) {
     const { getDownloadUrlWithConfig } = await import('../providers/vercel/vercel-client')
-    return getDownloadUrlWithConfig(key, createVercelConfig(config), expirationSeconds, context)
+    return getDownloadUrlWithConfig(
+      key,
+      createVercelConfig(config),
+      expirationSeconds,
+      context,
+      actorUserId
+    )
   }
 
   return `/api/files/serve/${encodeURIComponent(key)}`

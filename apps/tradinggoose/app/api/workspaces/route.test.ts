@@ -51,6 +51,11 @@ describe('Workspaces API Route', () => {
     }))
 
     vi.doMock('@tradinggoose/db/schema', () => ({
+      member: {
+        role: 'member.role',
+        organizationId: 'member.organizationId',
+        userId: 'member.userId',
+      },
       permissions: {
         permissionType: 'permissions.permissionType',
         userId: 'permissions.userId',
@@ -61,6 +66,8 @@ describe('Workspaces API Route', () => {
         table: 'workspace',
         id: 'workspace.id',
         ownerId: 'workspace.ownerId',
+        billingOwnerType: 'workspace.billingOwnerType',
+        billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
         createdAt: 'workspace.createdAt',
       },
       layoutMaps: {
@@ -184,7 +191,7 @@ describe('Workspaces API Route', () => {
           createdAt: new Date('2026-04-10T00:00:00.000Z'),
           updatedAt: new Date('2026-04-10T00:00:00.000Z'),
         },
-        permissionType: null,
+        permissionType: 'admin',
       },
     ]
 

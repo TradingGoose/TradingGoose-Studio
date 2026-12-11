@@ -17,21 +17,21 @@ function getStripeRecurringPriceIds(stripeSubscription: Stripe.Subscription) {
   )
 }
 
-export async function syncSubscriptionBillingTierFromStripeSubscription(input: {
-  subscriptionId: string
-  stripeSubscription: Stripe.Subscription
-}) {
-  const stripePriceIds = getStripeRecurringPriceIds(input.stripeSubscription)
+export async function syncSubscriptionBillingTierFromStripeSubscription(
+  input: {
+    subscriptionId: string
+    stripeSubscription: Stripe.Subscription
+  },
+  store: Pick<typeof db, 'select' | 'update'> = db
+) {
+  const { stripeSubscription } = input
+  const stripePriceIds = getStripeRecurringPriceIds(stripeSubscription)
   if (stripePriceIds.length === 0) {
-    throw new Error(`Stripe subscription ${input.stripeSubscription.id} has no recurring price`)
+    throw new Error(`Stripe subscription ${stripeSubscription.id} has no recurring price`)
   }
 
-  const tiers = await db
-    .select({
-      id: systemBillingTier.id,
-      displayName: systemBillingTier.displayName,
-      ownerType: systemBillingTier.ownerType,
-    })
+  const tiers = await store
+    .select()
     .from(systemBillingTier)
     .where(
       and(
@@ -46,21 +46,29 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(input: {
 
   if (tiers.length !== 1) {
     logger.error('Stripe subscription did not resolve to exactly one billing tier', {
-      stripeSubscriptionId: input.stripeSubscription.id,
+      stripeSubscriptionId: stripeSubscription.id,
       stripePriceIds,
       billingTierIds: tiers.map((tier) => tier.id),
     })
     throw new Error(
-      `Stripe subscription ${input.stripeSubscription.id} matched ${tiers.length} billing tiers`
+      `Stripe subscription ${stripeSubscription.id} matched ${tiers.length} billing tiers`
     )
   }
   const [tier] = tiers
+  const items = stripeSubscription.items.data.filter(
+    (item) =>
+      item.price.recurring &&
+      (item.price.id === tier.stripeMonthlyPriceId || item.price.id === tier.stripeYearlyPriceId)
+  )
+  if (items.length !== 1) {
+    throw new Error(`Stripe subscription ${stripeSubscription.id} must have one tier price item`)
+  }
   const stripeCustomerId =
     typeof input.stripeSubscription.customer === 'string'
       ? input.stripeSubscription.customer
       : input.stripeSubscription.customer.id
 
-  const [subscriptionRecord] = await db
+  const [subscriptionRecord] = await store
     .select({ referenceId: subscription.referenceId })
     .from(subscription)
     .where(eq(subscription.id, input.subscriptionId))
@@ -70,8 +78,8 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(input: {
   }
 
   const referenceTable = tier.ownerType === 'organization' ? organization : user
-  const [referenceRecord] = await db
-    .select({ id: referenceTable.id })
+  const [referenceRecord] = await store
+    .select({ id: referenceTable.id, stripeCustomerId: referenceTable.stripeCustomerId })
     .from(referenceTable)
     .where(eq(referenceTable.id, subscriptionRecord.referenceId))
     .limit(1)
@@ -80,7 +88,11 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(input: {
     throw new Error(`Subscription ${input.subscriptionId} does not reference ${referenceLabel}`)
   }
 
-  await db
+  if (!stripeCustomerId || referenceRecord.stripeCustomerId !== stripeCustomerId) {
+    throw new Error('Subscription Customer does not match native canonical Customer')
+  }
+
+  await store
     .update(subscription)
     .set({
       billingTierId: tier.id,

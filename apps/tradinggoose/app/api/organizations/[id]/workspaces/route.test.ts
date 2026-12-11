@@ -29,6 +29,9 @@ describe('Organization workspaces DELETE route', () => {
     selectResults.length = 0
     updateWhereMock.mockResolvedValue([])
     mockResolveWorkspaceBillingOwnerUpdate.mockResolvedValue({
+      id: 'workspace-1',
+      ownerId: 'owner-1',
+      name: 'Workspace 1',
       billingOwnerType: 'user',
       billingOwnerUserId: 'owner-1',
       billingOwnerOrganizationId: null,
@@ -79,12 +82,12 @@ describe('Organization workspaces DELETE route', () => {
     }))
 
     vi.doMock('@/lib/permissions/utils', () => ({
-      getManageableWorkspaces: vi.fn(),
+      getWorkspaceById: vi.fn(async () => selectResults.shift()?.[0]),
       hasWorkspaceAdminAccess: vi.fn(),
     }))
 
     vi.doMock('@/lib/workspaces/billing-owner', () => ({
-      resolveWorkspaceBillingOwnerUpdate: mockResolveWorkspaceBillingOwnerUpdate,
+      updateWorkspaceBillingOwner: mockResolveWorkspaceBillingOwnerUpdate,
       toWorkspaceApiRecord: vi.fn((record) => ({
         id: record.id,
         ownerId: record.ownerId,
@@ -141,13 +144,13 @@ describe('Organization workspaces DELETE route', () => {
     expect(mockResolveWorkspaceBillingOwnerUpdate).toHaveBeenCalledWith({
       actingUserId: 'user-1',
       workspaceId: 'workspace-1',
-      workspaceOwnerId: 'owner-1',
+      sourceOrganizationId: 'org-1',
       billingOwner: {
         type: 'user',
         userId: 'owner-1',
       },
     })
-    expect(updateMock).toHaveBeenCalled()
+    expect(updateMock).not.toHaveBeenCalled()
     expect(await response.json()).toEqual({
       success: true,
       workspace: {

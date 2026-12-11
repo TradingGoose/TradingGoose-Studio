@@ -1,12 +1,15 @@
 import { db, member, organization } from '@tradinggoose/db'
-import { and, eq, ne } from 'drizzle-orm'
+import { APIError } from 'better-auth/api'
+import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
+import { auth, getSession } from '@/lib/auth'
 import {
   getOrganizationSeatAnalytics,
   getOrganizationSeatInfo,
 } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { validateSlug } from '@/lib/organization/utils'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 
 const logger = createLogger('OrganizationAPI')
@@ -144,8 +147,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
       // Validate slug format
       if (slug !== undefined) {
-        const slugRegex = /^[a-z0-9-_]+$/
-        if (!slugRegex.test(slug)) {
+        if (!validateSlug(slug.trim())) {
           return NextResponse.json(
             {
               error: 'Slug can only contain lowercase letters, numbers, hyphens, and underscores',
@@ -153,35 +155,22 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
             { status: 400 }
           )
         }
-
-        // Check if slug is already taken by another organization
-        const existingSlug = await db
-          .select()
-          .from(organization)
-          .where(and(eq(organization.slug, slug), ne(organization.id, organizationId)))
-          .limit(1)
-
-        if (existingSlug.length > 0) {
-          return NextResponse.json({ error: 'This slug is already taken' }, { status: 400 })
-        }
       }
 
       // Build update object with only provided fields
-      const updateData: any = { updatedAt: new Date() }
+      const updateData: { name?: string; slug?: string; logo?: string | null } = {}
       if (name !== undefined) updateData.name = name.trim()
       if (slug !== undefined) updateData.slug = slug.trim()
       if (logo !== undefined) updateData.logo = logo || null
 
-      // Update organization
-      const updatedOrg = await db
-        .update(organization)
-        .set(updateData)
-        .where(eq(organization.id, organizationId))
-        .returning()
+      // Native update also synchronizes the canonical Customer name.
+      const updatedOrg = await auth.api.updateOrganization({
+        headers: request.headers,
+        body: { organizationId, data: updateData },
+      })
 
-      if (updatedOrg.length === 0) {
+      if (!updatedOrg)
         return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
-      }
 
       logger.info('Organization settings updated', {
         organizationId,
@@ -193,17 +182,21 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
         success: true,
         message: 'Organization updated successfully',
         data: {
-          id: updatedOrg[0].id,
-          name: updatedOrg[0].name,
-          slug: updatedOrg[0].slug,
-          logo: updatedOrg[0].logo,
-          updatedAt: updatedOrg[0].updatedAt,
+          id: updatedOrg.id,
+          name: updatedOrg.name,
+          slug: updatedOrg.slug,
+          logo: updatedOrg.logo,
         },
       })
     }
 
     return NextResponse.json({ error: 'No valid fields provided for update' }, { status: 400 })
   } catch (error) {
+    if (error instanceof APIError)
+      return NextResponse.json(
+        { error: error.message, code: error.body?.code },
+        { status: error.statusCode }
+      )
     logger.error('Failed to update organization', {
       organizationId: (await params).id,
       error,
@@ -230,47 +223,51 @@ export async function DELETE(
 
     const { id: organizationId } = await params
 
-    const memberEntry = await db
-      .select()
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
-      .limit(1)
+    const response = await withOrganizationAdmission({ organizationId }, async (tx) => {
+      const memberEntry = await tx
+        .select()
+        .from(member)
+        .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
+        .limit(1)
 
-    if (memberEntry.length === 0) {
-      return NextResponse.json(
-        { error: 'Forbidden - Not a member of this organization' },
-        { status: 403 }
-      )
-    }
-
-    if (!['owner', 'admin'].includes(memberEntry[0].role)) {
-      return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
-    }
-
-    try {
-      await assertOrganizationCanBeDeleted(organizationId)
-    } catch (error) {
-      if (error instanceof Error) {
-        return NextResponse.json({ error: error.message }, { status: 409 })
+      if (memberEntry.length === 0) {
+        return NextResponse.json(
+          { error: 'Forbidden - Not a member of this organization' },
+          { status: 403 }
+        )
       }
-      throw error
-    }
 
-    const deleted = await db
-      .delete(organization)
-      .where(eq(organization.id, organizationId))
-      .returning()
+      if (!['owner', 'admin'].includes(memberEntry[0].role)) {
+        return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
+      }
 
-    if (deleted.length === 0) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
-    }
+      try {
+        await assertOrganizationCanBeDeleted(organizationId, tx)
+      } catch (error) {
+        if (error instanceof Error) {
+          return NextResponse.json({ error: error.message }, { status: 409 })
+        }
+        throw error
+      }
 
-    logger.info('Organization deleted', {
-      organizationId,
-      deletedBy: session.user.id,
+      const deleted = await tx
+        .delete(organization)
+        .where(eq(organization.id, organizationId))
+        .returning()
+
+      if (deleted.length === 0) {
+        return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
+      }
+
+      return NextResponse.json({ success: true })
     })
+    if (response.ok)
+      logger.info('Organization deleted', {
+        organizationId,
+        deletedBy: session.user.id,
+      })
 
-    return NextResponse.json({ success: true })
+    return response
   } catch (error) {
     logger.error('Failed to delete organization', {
       organizationId: (await params).id,

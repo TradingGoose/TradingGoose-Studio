@@ -8,9 +8,10 @@ import {
   assertActiveWorkspaceAccess,
   getUserEntityPermissions,
   getUsersWithPermissions,
+  getWorkspacePermission,
   hasWorkspaceAdminAccess,
 } from '@/lib/permissions/utils'
-import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
+import { withWorkspaceAccessMutation } from '@/lib/workspaces/access-revocation'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 import { assertWorkspaceBillingOwnerRetainsAdminAccess } from '../../../../../lib/workspaces/billing-owner'
 
@@ -124,84 +125,89 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       )
     }
 
-    const fencedResponse = await runYjsDrainFencedTransaction(
-      { workspaceIds: [workspaceId] },
-      async (tx) => {
-        const [workspaceRow] = await tx
-          .select({
-            ownerId: workspace.ownerId,
-            billingOwnerType: workspace.billingOwnerType,
-            billingOwnerUserId: workspace.billingOwnerUserId,
-          })
-          .from(workspace)
-          .where(eq(workspace.id, workspaceId))
-          .limit(1)
+    const fencedResponse = await withWorkspaceAccessMutation(workspaceId, async (tx) => {
+      const [workspaceRow] = await tx
+        .select({
+          id: workspace.id,
+          ownerId: workspace.ownerId,
+          billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
+          billingOwnerType: workspace.billingOwnerType,
+          billingOwnerUserId: workspace.billingOwnerUserId,
+        })
+        .from(workspace)
+        .where(eq(workspace.id, workspaceId))
+        .limit(1)
 
-        if (!workspaceRow) {
-          return NextResponse.json(
-            { error: 'Workspace not found or access denied' },
-            { status: 404 }
-          )
-        }
-
-        const memberRows = await tx
-          .select({ userId: permissions.userId, permissionType: permissions.permissionType })
-          .from(permissions)
-          .where(
-            and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, workspaceId))
-          )
-        const actorIsAdmin =
-          workspaceRow.ownerId === session.user.id ||
-          memberRows.some((row) => row.userId === session.user.id && row.permissionType === 'admin')
-        if (!actorIsAdmin) {
-          return NextResponse.json(
-            { error: 'Admin access required to update permissions' },
-            { status: 403 }
-          )
-        }
-
-        if (body.updates.some((update) => update.userId === workspaceRow.ownerId)) {
-          return NextResponse.json(
-            { error: 'Workspace owner permissions are managed by workspace ownership' },
-            { status: 400 }
-          )
-        }
-
-        try {
-          assertWorkspaceBillingOwnerRetainsAdminAccess({
-            billingOwnerType: workspaceRow.billingOwnerType,
-            billingOwnerUserId: workspaceRow.billingOwnerUserId,
-            updates: body.updates,
-          })
-        } catch (error) {
-          if (error instanceof Error) {
-            return NextResponse.json({ error: error.message }, { status: 400 })
-          }
-          throw error
-        }
-
-        const memberIds = new Set(memberRows.map((row) => row.userId))
-        const missingMember = body.updates.find((update) => !memberIds.has(update.userId))
-        if (missingMember) {
-          return NextResponse.json({ error: 'Workspace member not found' }, { status: 400 })
-        }
-
-        for (const update of body.updates) {
-          const now = new Date()
-          await tx
-            .update(permissions)
-            .set({ permissionType: update.permissions, updatedAt: now })
-            .where(
-              and(
-                eq(permissions.userId, update.userId),
-                eq(permissions.entityType, 'workspace'),
-                eq(permissions.entityId, workspaceId)
-              )
-            )
-        }
-        return null
+      if (!workspaceRow) {
+        return NextResponse.json({ error: 'Workspace not found or access denied' }, { status: 404 })
       }
-    )
+
+      const memberRows = await getUsersWithPermissions(workspaceId, tx)
+      const actorIsAdmin =
+        (await getWorkspacePermission(workspaceRow, session.user.id, tx)) === 'admin'
+      if (!actorIsAdmin) {
+        return NextResponse.json(
+          { error: 'Admin access required to update permissions' },
+          { status: 403 }
+        )
+      }
+
+      if (
+        workspaceRow.billingOwnerType === 'user' &&
+        body.updates.some((update) => update.userId === workspaceRow.ownerId)
+      ) {
+        return NextResponse.json(
+          { error: 'Workspace owner permissions are managed by workspace ownership' },
+          { status: 400 }
+        )
+      }
+      if (
+        body.updates.some((update) =>
+          memberRows.some(
+            (row) => row.userId === update.userId && row.permissionSource === 'organization'
+          )
+        )
+      ) {
+        return NextResponse.json(
+          { error: 'Team administrator access is managed in Team Management' },
+          { status: 400 }
+        )
+      }
+
+      try {
+        assertWorkspaceBillingOwnerRetainsAdminAccess({
+          billingOwnerType: workspaceRow.billingOwnerType,
+          billingOwnerUserId: workspaceRow.billingOwnerUserId,
+          updates: body.updates,
+        })
+      } catch (error) {
+        if (error instanceof Error) {
+          return NextResponse.json({ error: error.message }, { status: 400 })
+        }
+        throw error
+      }
+
+      const memberIds = new Set(memberRows.map((row) => row.userId))
+      const missingMember = body.updates.find((update) => !memberIds.has(update.userId))
+      if (missingMember) {
+        return NextResponse.json({ error: 'Workspace member not found' }, { status: 400 })
+      }
+
+      for (const update of body.updates) {
+        const now = new Date()
+        await tx
+          .update(permissions)
+          .set({ permissionType: update.permissions, updatedAt: now })
+          .where(
+            and(
+              eq(permissions.userId, update.userId),
+              eq(permissions.entityType, 'workspace'),
+              eq(permissions.entityId, workspaceId)
+            )
+          )
+      }
+      return null
+    })
     if (fencedResponse) return fencedResponse
 
     const updatedUsers = await getUsersWithPermissions(workspaceId)

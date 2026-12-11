@@ -8,7 +8,17 @@ const mocks = vi.hoisted(() => ({
   events: [] as string[],
 }))
 
+vi.mock('@/lib/billing/storage', () => ({
+  withWorkspaceStorage: async (_ids: string[], mutate: (tx: unknown) => unknown, tx: unknown) => {
+    mocks.events.push('storage')
+    return mutate(tx)
+  },
+}))
 vi.mock('@tradinggoose/db', () => ({ db: { select: mocks.select } }))
+vi.mock('@/lib/knowledge/documents/service', () => ({
+  deleteDocumentRecordsInTransaction: async () => ({ result: [], fileUrls: [] }),
+}))
+vi.mock('@/lib/knowledge/documents/storage', () => ({ deleteKnowledgeDocumentFiles: vi.fn() }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
   runYjsDrainFencedTransaction: mocks.fenced,
   refreshEntityListSession: mocks.refresh,
@@ -18,7 +28,13 @@ import { deleteSavedEntity } from '@/lib/yjs/server/entity-loaders'
 
 const protectedKinds = ['skill', 'custom_tool', 'indicator', 'mcp_server', 'watchlist'] as const
 const query = (read: () => unknown[]) => ({
-  from: () => ({ where: () => ({ limit: read, orderBy: read }) }),
+  from: () => ({
+    where: () => ({
+      limit: read,
+      orderBy: read,
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(read()).then(resolve),
+    }),
+  }),
 })
 const member = (id: string) => ({
   id,
@@ -54,7 +70,7 @@ describe('deleteSavedEntity', () => {
     ...protectedScenarios,
     ['skill', ['skill-1', 'remaining'], true, ['lock', 'read', 'refresh']],
     ['skill', ['remaining'], false, ['lock', 'read']],
-    ['knowledge_base', [], true, ['lock', 'refresh']],
+    ['knowledge_base', [], true, ['storage', 'lock', 'read', 'refresh']],
   ] as const)(
     'enforces the locked %s deletion scenario',
     async (entityKind, ids, expected, events) => {

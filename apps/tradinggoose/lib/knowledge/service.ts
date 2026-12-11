@@ -5,9 +5,10 @@ import {
   embedding,
   knowledgeBase,
   knowledgeBaseTagDefinitions,
+  workspace,
 } from '@tradinggoose/db/schema'
 import { and, count, eq, inArray, isNull } from 'drizzle-orm'
-import { checkStorageQuota, incrementStorageUsage } from '@/lib/billing/storage'
+import { withWorkspaceStorage } from '@/lib/billing/storage'
 import { ENTITY_KIND_KNOWLEDGE_BASE } from '@/lib/copilot/review-sessions/types'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import {
@@ -104,6 +105,11 @@ export async function createKnowledgeBase(
   }
 
   await db.transaction(async (tx) => {
+    await tx
+      .select({ id: workspace.id })
+      .from(workspace)
+      .where(eq(workspace.id, data.workspaceId))
+      .for('update')
     await lockSavedEntityList(tx, 'knowledge_base', data.workspaceId)
     await options?.beforeInsert?.(tx)
     await tx.insert(knowledgeBase).values(newKnowledgeBase)
@@ -140,14 +146,6 @@ export async function copyKnowledgeBaseToWorkspace(
     .from(document)
     .where(and(eq(document.knowledgeBaseId, sourceKnowledgeBaseId), isNull(document.deletedAt)))
 
-  const totalDocumentSize = sourceDocuments.reduce((sum, doc) => sum + doc.fileSize, 0)
-  if (totalDocumentSize > 0) {
-    const quotaCheck = await checkStorageQuota(userId, totalDocumentSize, targetWorkspaceId)
-    if (!quotaCheck.allowed) {
-      throw new Error(quotaCheck.error || 'Storage limit exceeded')
-    }
-  }
-
   const newKnowledgeBaseId = randomUUID()
   const now = new Date()
   const processingJobs: Parameters<typeof enqueueDocumentProcessingJobs>[0] = []
@@ -177,7 +175,9 @@ export async function copyKnowledgeBaseToWorkspace(
   }
 
   const copiedName = `${sourceKnowledgeBase.name} (Copy)`
-  const copyTransaction = db.transaction(async (tx) => {
+  const copyTransaction = withWorkspaceStorage([targetWorkspaceId], async (tx) => {
+    if (!(await checkWorkspaceAccess(targetWorkspaceId, userId, tx)).canWrite)
+      throw new Error('User does not have permission to create knowledge bases in this workspace')
     await lockSavedEntityList(tx, 'knowledge_base', targetWorkspaceId)
     await tx.insert(knowledgeBase).values({
       id: newKnowledgeBaseId,
@@ -334,14 +334,6 @@ export async function copyKnowledgeBaseToWorkspace(
   }
 
   await refreshEntityListSession('knowledge_base', targetWorkspaceId)
-
-  if (totalDocumentSize > 0) {
-    try {
-      await incrementStorageUsage(userId, totalDocumentSize, targetWorkspaceId)
-    } catch (error) {
-      logger.error(`[${requestId}] Failed to update copied knowledge base storage usage:`, error)
-    }
-  }
 
   if (processingJobs.length > 0) {
     await enqueueDocumentProcessingJobs(processingJobs, requestId, userId)
