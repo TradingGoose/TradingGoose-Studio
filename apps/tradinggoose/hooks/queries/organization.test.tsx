@@ -9,7 +9,6 @@ import {
   useOrganization,
   useOrganizationBilling,
   useOrganizationBillingWorkspaces,
-  useOrganizationMembers,
 } from './organization'
 
 const client = vi.hoisted(() => ({
@@ -33,7 +32,7 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-it('A9 delayed team A details, billing, workspaces and members never render under B; mutation completion stays A-scoped', async () => {
+it('A9 delayed team A details, billing and workspaces never render under B; mutation completion stays A-scoped', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const held = deferred<any>()
   const mutation = deferred<Response>()
@@ -65,11 +64,10 @@ it('A9 delayed team A details, billing, workspaces and members never render unde
     const org = useOrganization(id).data
     const billing = useOrganizationBilling(id).data
     const workspaces = useOrganizationBillingWorkspaces(id).data
-    const members = useOrganizationMembers(id).data
     const change = useMutation(organizationMutationOptions.updateProfile(queryClient))
     update = () =>
       change.mutate({ organizationId: id, name: 'Edited A', slug: 'team-a', logo: '/avatar.png' })
-    return <output>{JSON.stringify({ org, billing, workspaces, members })}</output>
+    return <output>{JSON.stringify({ org, billing, workspaces })}</output>
   }
   const render = (id: string) =>
     act(async () => {

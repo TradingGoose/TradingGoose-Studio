@@ -2,7 +2,6 @@ import { mutationOptions, type QueryClient, useQuery } from '@tanstack/react-que
 import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getOrganizationAccessState } from '@/lib/organization/access'
-import { workspaceKeys } from '@/hooks/queries/workspace'
 import type { LocaleCode } from '@/i18n/utils'
 
 const logger = createLogger('OrganizationQueries')
@@ -14,7 +13,6 @@ export const organizationKeys = {
   detail: (id: string) => [...organizationKeys.details(), id] as const,
   billing: (id: string) => [...organizationKeys.detail(id), 'billing'] as const,
   members: (id: string) => [...organizationKeys.detail(id), 'members'] as const,
-  memberUsage: (id: string) => [...organizationKeys.detail(id), 'member-usage'] as const,
   workspaces: (id: string) => [...organizationKeys.detail(id), 'workspaces'] as const,
   availableWorkspaces: (id: string) => [...organizationKeys.workspaces(id), 'available'] as const,
 }
@@ -156,28 +154,6 @@ export function useAvailableOrganizationBillingWorkspaces(orgId: string, enabled
   })
 }
 
-async function fetchOrganizationMembers(orgId: string) {
-  const response = await fetch(`/api/organizations/${orgId}/members?include=usage`)
-
-  if (response.status === 404) {
-    return { members: [] }
-  }
-
-  if (!response.ok) {
-    throw new Error('Failed to fetch organization members')
-  }
-  return response.json()
-}
-
-export function useOrganizationMembers(orgId: string) {
-  return useQuery({
-    queryKey: organizationKeys.memberUsage(orgId),
-    queryFn: () => fetchOrganizationMembers(orgId),
-    enabled: !!orgId,
-    staleTime: 30 * 1000,
-  })
-}
-
 /**
  * Update organization usage limit mutation with optimistic updates
  */
@@ -195,7 +171,6 @@ interface InviteMemberParams {
 interface RemoveMemberParams {
   memberId: string
   orgId: string
-  shouldReduceSeats?: boolean
 }
 
 interface CancelInvitationParams {
@@ -296,7 +271,6 @@ export const organizationMutationOptions = {
       onSuccess: (_data, variables) => {
         queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
         queryClient.invalidateQueries({ queryKey: organizationKeys.billing(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.memberUsage(variables.orgId) })
         queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
       },
     })
@@ -304,13 +278,10 @@ export const organizationMutationOptions = {
 
   removeMember(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ memberId, orgId, shouldReduceSeats }: RemoveMemberParams) => {
-        const response = await fetch(
-          `/api/organizations/${orgId}/members/${memberId}?shouldReduceSeats=${shouldReduceSeats}`,
-          {
-            method: 'DELETE',
-          }
-        )
+      mutationFn: async ({ memberId, orgId }: RemoveMemberParams) => {
+        const response = await fetch(`/api/organizations/${orgId}/members/${memberId}`, {
+          method: 'DELETE',
+        })
 
         if (!response.ok) {
           const error = await response.json()
@@ -322,7 +293,6 @@ export const organizationMutationOptions = {
       onSuccess: (_data, variables) => {
         queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
         queryClient.invalidateQueries({ queryKey: organizationKeys.billing(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.memberUsage(variables.orgId) })
         queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
       },
     })
@@ -496,10 +466,6 @@ export const organizationMutationOptions = {
             queryKey: organizationKeys.workspaces(variables.organizationId),
           }),
           queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
-          queryClient.invalidateQueries({
             queryKey: organizationKeys.billing(variables.organizationId),
           }),
         ]),
@@ -539,10 +505,6 @@ export const organizationMutationOptions = {
           queryClient.invalidateQueries({
             queryKey: organizationKeys.workspaces(variables.organizationId),
           }),
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
           queryClient.invalidateQueries({
             queryKey: organizationKeys.billing(variables.organizationId),
           }),

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
-import type { Organization } from '@/lib/organization'
+import type { Organization } from '@/lib/organization/types'
 import { getClientMessages } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { UsageHeader } from './shared/usage-header'
@@ -89,11 +89,6 @@ vi.mock('@/hooks/queries/organization', () => {
     },
   }
 })
-
-vi.mock('@/hooks/queries/workspace', () => ({
-  useAdminWorkspaces: () => ({ data: [], refetch: mocks.refetch }),
-  workspaceMutationOptions: { updateSettings: () => ({ mutationFn: mocks.mutate }) },
-}))
 
 vi.mock('@/hooks/queries/subscription', () => ({
   useSubscriptionData: () => ({ data: null, isLoading: false }),

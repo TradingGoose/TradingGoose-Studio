@@ -23,7 +23,7 @@ import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { BillingTierSummary } from '@/lib/billing/types'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getUsedSeats, getUserRole, isAdminOrOwner } from '@/lib/organization'
+import { calculateSeatUsage, getUserRole } from '@/lib/organization/utils'
 import { useSubscriptionUpgrade } from '@/lib/subscription/upgrade'
 import {
   organizationMutationOptions,
@@ -146,7 +146,7 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
   const [maintenance, setMaintenance] = useState<'members' | 'workspaces' | null>(null)
   const [editing, setEditing] = useState(false)
   const userRole = getUserRole(displayOrganization, session?.user?.email)
-  const adminOrOwner = isAdminOrOwner(displayOrganization, session?.user?.email)
+  const adminOrOwner = userRole === 'owner' || userRole === 'admin'
   const isOrganizationOwner = userRole === 'owner'
 
   const {
@@ -202,9 +202,8 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
     open: boolean
     memberId: string
     memberName: string
-    shouldReduceSeats: boolean
     isSelfRemoval?: boolean
-  }>({ open: false, memberId: '', memberName: '', shouldReduceSeats: false })
+  }>({ open: false, memberId: '', memberName: '' })
   const [seatSelection, setSeatSelection] = useState<{
     tier: PublicBillingTierDisplay
     organizationId: string
@@ -348,7 +347,7 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
     billingEnabled && adminOrOwner && !organizationBillingPending && organizationBillingError
   )
 
-  const usedSeats = getUsedSeats(displayOrganization)
+  const usedSeats = calculateSeatUsage(displayOrganization)
   const canInviteMembers = managementActive
   const seatLimited = billingEnabled && canInviteMembers
   const inviteUnavailableMessage =
@@ -414,36 +413,30 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
         open: true,
         memberId: member.user.id,
         memberName: displayName,
-        shouldReduceSeats: false,
         isSelfRemoval: isLeavingSelf,
       })
     },
     [session?.user, activeOrgId, copy]
   )
 
-  const confirmRemoveMember = useCallback(
-    async (shouldReduceSeats = false) => {
-      const { memberId } = removeMemberDialog
-      if (!session?.user || !activeOrgId || !memberId) return
+  const confirmRemoveMember = useCallback(async () => {
+    const { memberId } = removeMemberDialog
+    if (!session?.user || !activeOrgId || !memberId) return
 
-      const succeeded = await runAction('remove', () =>
-        removeMemberMutation.mutateAsync({
-          memberId,
-          orgId: activeOrgId,
-          shouldReduceSeats,
-        })
-      )
-      if (succeeded) {
-        setRemoveMemberDialog({
-          open: false,
-          memberId: '',
-          memberName: '',
-          shouldReduceSeats: false,
-        })
-      }
-    },
-    [removeMemberDialog.memberId, session?.user?.id, activeOrgId, removeMemberMutation, runAction]
-  )
+    const succeeded = await runAction('remove', () =>
+      removeMemberMutation.mutateAsync({
+        memberId,
+        orgId: activeOrgId,
+      })
+    )
+    if (succeeded) {
+      setRemoveMemberDialog({
+        open: false,
+        memberId: '',
+        memberName: '',
+      })
+    }
+  }, [removeMemberDialog.memberId, session?.user?.id, activeOrgId, removeMemberMutation, runAction])
 
   const handleReduceSeats = useCallback(async () => {
     if (!session?.user || !activeOrgId || !subscriptionData) return
@@ -839,8 +832,6 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
       <RemoveMemberDialog
         open={removeMemberDialog.open}
         memberName={removeMemberDialog.memberName}
-        shouldReduceSeats={removeMemberDialog.shouldReduceSeats}
-        canReduceSeats={false}
         isSelfRemoval={removeMemberDialog.isSelfRemoval}
         isPending={pendingAction === 'remove' || removeMemberMutation.isPending}
         error={actionFailure('remove')}
@@ -849,22 +840,12 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
             setRemoveMemberDialog((prev) => (prev.open ? { ...prev, open: false } : prev))
           }
         }}
-        onShouldReduceSeatsChange={(shouldReduce: boolean) =>
-          setRemoveMemberDialog((prev) =>
-            prev.shouldReduceSeats === shouldReduce
-              ? prev
-              : { ...prev, shouldReduceSeats: shouldReduce }
-          )
-        }
-        onConfirmRemove={(shouldReduceSeats: boolean) =>
-          confirmRemoveMember(isAdjustableSeatTier ? shouldReduceSeats : false)
-        }
+        onConfirmRemove={confirmRemoveMember}
         onCancel={() =>
           setRemoveMemberDialog({
             open: false,
             memberId: '',
             memberName: '',
-            shouldReduceSeats: false,
             isSelfRemoval: false,
           })
         }

@@ -29,7 +29,6 @@ import {
 import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
-import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import { ensureDefaultUserSubscription } from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
@@ -71,7 +70,6 @@ import {
   type SystemOAuthClientCredentials,
   setSystemOAuthClientIdForRequest,
 } from '@/lib/oauth/system-managed-config'
-import { getOrganizationAccessState } from '@/lib/organization/access'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { getRegistrationEligibility, markWaitlistEntrySignedUp } from '@/lib/registration/service'
 import {
@@ -478,20 +476,8 @@ function stripePlugin(
   })
 }
 
-function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
+function organizationPlugin() {
   return organization({
-    allowUserToCreateOrganization: async (user) => {
-      const [{ billingEnabled }, hasOrganization] = await Promise.all([
-        getBillingGateState(store),
-        hasOrganizationMembership(user.id, store),
-      ])
-
-      return getOrganizationAccessState({
-        billingEnabled,
-        hasOrganization,
-        isOrganizationAdmin: false,
-      }).canCreateOrganization
-    },
     // Set a fixed membership limit of 50, but the actual limit will be enforced in the invitation flow
     membershipLimit: 50,
     sendInvitationEmail: async (data: any) => {
@@ -1016,7 +1002,7 @@ export async function createOrganizationWithAuth(request: Request) {
         ...auth.options,
         database: nativeAuthDatabase(tx),
         plugins: auth.options.plugins.map((plugin) =>
-          plugin.id === 'organization' ? organizationPlugin(tx) : plugin
+          plugin.id === 'organization' ? organizationPlugin() : plugin
         ),
       })
       const response = await scoped.handler(request)
@@ -1061,7 +1047,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
             },
           },
           plugins: auth.options.plugins.map((plugin) => {
-            if (plugin.id === 'organization') return organizationPlugin(tx)
+            if (plugin.id === 'organization') return organizationPlugin()
             if (plugin.id !== 'stripe') return plugin
             return stripePlugin(tx, (input) => {
               lifecycle.pending = handleSubscriptionCreated(input, {

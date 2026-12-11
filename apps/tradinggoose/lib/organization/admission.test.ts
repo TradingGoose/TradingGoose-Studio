@@ -3,17 +3,14 @@ import { betterAuth } from 'better-auth'
 import { organization } from 'better-auth/plugins'
 import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
-import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { authDatabase } from '@/lib/auth/database'
 import { ssoAdmission } from '@/lib/sso/options'
-import { PUT as accept } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
-const { transaction, seats, tables, grant } = vi.hoisted(() => ({
+const { transaction, seats, tables } = vi.hoisted(() => ({
   transaction: vi.fn(),
   seats: vi.fn(),
-  grant: vi.fn(),
   tables: { member: [], invitation: [] } as Record<string, Record<string, unknown>[]>,
 }))
 vi.mock('@tradinggoose/db', async () => ({
@@ -30,8 +27,6 @@ vi.mock('@/lib/sso/management', () => ({
   requireOrganizationSsoEnabled: async () => ({ billingEnabled: true }),
 }))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
-vi.mock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
-vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'user' } }) }))
 
 const execute = vi.fn<(statement: SQL) => Promise<void>>()
 const auth = betterAuth({
@@ -42,7 +37,6 @@ const auth = betterAuth({
 })
 
 beforeEach(() => {
-  grant.mockReset()
   tables.member.length = 0
   tables.invitation.length = 0
   execute.mockReset().mockResolvedValue(undefined)
@@ -111,94 +105,3 @@ it('preserves a pending invitation and refuses native provisioning when the last
   await expect(provision()).rejects.toMatchObject({ status: 'FORBIDDEN' })
   expect(tables.member).toHaveLength(0)
 })
-
-it('A11 converts a reserved seat, member ledger and linked workspace grant once while preserving team A', async () => {
-  tables.member.push({ userId: 'user', organizationId: 'A', role: 'member' })
-  const invite = {
-    id: 'invite',
-    email: 'guest@example.com',
-    role: 'admin',
-    status: 'pending',
-    expiresAt: new Date(Date.now() + 60_000),
-  }
-  const where = vi
-    .fn()
-    .mockReturnValueOnce({ for: async () => [invite] })
-    .mockResolvedValueOnce([{ email: invite.email }])
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([{ id: 'linked', workspaceId: 'ws-B', permissions: 'write' }])
-    .mockReturnValueOnce({
-      for: async () => [
-        { id: 'ws-B', billingOwnerType: 'organization', billingOwnerOrganizationId: 'org' },
-      ],
-    })
-    .mockReturnValueOnce({ for: async () => [{ ...invite, status: 'accepted' }] })
-  const values = vi.fn(() => ({ onConflictDoNothing: vi.fn() }))
-  const set = vi.fn(() => ({ where: vi.fn() }))
-  transaction.mockImplementation((callback) =>
-    callback({
-      execute,
-      select: () => ({ from: () => ({ where }) }),
-      insert: () => ({ values }),
-      update: () => ({ set }),
-    })
-  )
-  const confirm = () =>
-    accept(
-      new NextRequest('http://localhost/api/invitation', {
-        method: 'PUT',
-        body: JSON.stringify({ status: 'accepted' }),
-      }),
-      { params: Promise.resolve({ id: 'org', invitationId: invite.id }) }
-    )
-  expect((await confirm()).status).toBe(200)
-  expect((await confirm()).status).toBe(400)
-  expect(set).toHaveBeenNthCalledWith(1, { status: 'accepted' })
-  expect(grant).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
-    workspaceId: 'ws-B',
-    userId: 'user',
-    permissionType: 'write',
-  })
-  expect(tables.member).toEqual([{ userId: 'user', organizationId: 'A', role: 'member' }])
-  expect(values.mock.calls).toEqual([
-    [expect.objectContaining({ userId: 'user', organizationId: 'org', role: 'admin' })],
-    [{ userId: 'user', organizationId: 'org' }],
-  ])
-})
-
-it.each(['expired', 'wrong-email', 'seat-full'] as const)(
-  'A11 rejects %s invitation without changing membership or ledger',
-  async (scenario) => {
-    const invite = {
-      id: 'invite',
-      email: 'guest@example.com',
-      role: 'member',
-      status: 'pending',
-      expiresAt: new Date(scenario === 'expired' ? 0 : Date.now() + 60_000),
-    }
-    const where = vi
-      .fn()
-      .mockReturnValueOnce({ for: async () => [invite] })
-      .mockResolvedValueOnce([
-        { email: scenario === 'wrong-email' ? 'another@example.com' : invite.email },
-      ])
-      .mockResolvedValueOnce([])
-    const insert = vi.fn()
-    const update = vi.fn()
-    seats.mockResolvedValue({ canInvite: false, currentSeats: 3, maxSeats: 2 })
-    transaction.mockImplementation((callback) =>
-      callback({ execute, select: () => ({ from: () => ({ where }) }), insert, update })
-    )
-    const response = await accept(
-      new NextRequest('http://localhost/api/invitation', {
-        method: 'PUT',
-        body: JSON.stringify({ status: 'accepted' }),
-      }),
-      { params: Promise.resolve({ id: 'B', invitationId: 'invite' }) }
-    )
-    expect(response.status).toBe(scenario === 'wrong-email' ? 403 : 400)
-    expect(insert).not.toHaveBeenCalled()
-    expect(update).not.toHaveBeenCalled()
-    if (scenario === 'seat-full') expect(seats).toHaveBeenCalledWith('B', 0, expect.anything())
-  }
-)

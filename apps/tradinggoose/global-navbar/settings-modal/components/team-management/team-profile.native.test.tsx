@@ -23,6 +23,7 @@ const f = vi.hoisted(() => ({
   race: false,
   checkResponse: null as Response | null,
   holdCheck: null as Promise<void> | null,
+  upload: null as null | ((url: string) => void),
 }))
 vi.mock('@/lib/auth-client', async () => {
   const { createAuthClient } = await import('better-auth/react')
@@ -58,13 +59,16 @@ vi.mock('@/lib/billing/validation/seat-management', () => ({
 }))
 vi.mock('@/lib/workspaces/billing-owner', () => ({ assertOrganizationCanBeDeleted: vi.fn() }))
 vi.mock('../hooks/use-profile-picture-upload', () => ({
-  useProfilePictureUpload: (options: { currentImage: string }) => ({
-    previewUrl: options.currentImage,
-    isUploading: false,
-    fileInputRef: { current: null },
-    handleThumbnailClick: vi.fn(),
-    handleFileChange: vi.fn(),
-  }),
+  useProfilePictureUpload: (options: { currentImage: string; onUpload: (url: string) => void }) => {
+    f.upload = options.onUpload
+    return {
+      previewUrl: options.currentImage,
+      isUploading: false,
+      fileInputRef: { current: null },
+      handleThumbnailClick: vi.fn(),
+      handleFileChange: vi.fn(),
+    }
+  },
 }))
 vi.mock('@/components/ui/dialog', () => ({
   Dialog: ({ children }: any) => <div>{children}</div>,
@@ -195,6 +199,26 @@ afterEach(async () => {
   node.remove()
   vi.unstubAllGlobals()
 })
+
+it.each([false, true])(
+  'A10 keeps an uploaded team avatar as a draft (editing=%s)',
+  async (editing) => {
+    const teams = structuredClone(f.tables.organization)
+    const users = structuredClone(f.tables.user)
+    await render(editing)
+    if (!editing) await change('slug', 'new-team')
+    await act(async () => f.upload!('/uploaded-team.png'))
+    expect(f.requests).toEqual([])
+    expect(f.tables.organization).toEqual(teams)
+    await save(editing ? 1 : 2)
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
+    expect(f.requests.at(-1)?.body.logo).toBe('/uploaded-team.png')
+    expect(
+      f.tables.organization.find((team) => team.slug === (editing ? 'team-b' : 'new-team')).logo
+    ).toBe('/uploaded-team.png')
+    expect(f.tables.user).toEqual(users)
+  }
+)
 
 it.each(['', 'UPPER', 'two words', 'invalid/slug'])(
   'S1 empty/invalid slug %j cannot check or save',

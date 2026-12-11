@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildWorkspaceAccessScope,
   checkWorkspaceAccess,
-  getManageableWorkspaces,
   getUserEntityPermissions,
   getUsersWithPermissions,
   getWorkspacePermission,
@@ -85,10 +84,6 @@ describe('A6 shared workspace authority', () => {
     expect(query.sql).toContain("'organization'")
     expect(query.sql).toContain("'user'")
     expect(query.sql).toContain('is not null')
-    results.push([{ id: 'ws', name: 'Team', ownerId: 'A', billingOwnerType: 'organization' }])
-    expect(await getManageableWorkspaces('B')).toEqual([
-      { id: 'ws', name: 'Team', ownerId: 'A', accessType: 'direct' },
-    ])
   })
 })
 

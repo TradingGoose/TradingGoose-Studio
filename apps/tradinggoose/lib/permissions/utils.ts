@@ -205,23 +205,3 @@ export async function hasWorkspaceAdminAccess(
 ): Promise<boolean> {
   return (await getUserEntityPermissions(userId, 'workspace', workspaceId, connection)) === 'admin'
 }
-
-export async function getManageableWorkspaces(
-  userId: string
-): Promise<Array<{ id: string; name: string; ownerId: string; accessType: 'direct' | 'owner' }>> {
-  const scope = buildWorkspaceAccessScope(userId, workspace.id)
-  const rows = await db
-    .select({
-      id: workspace.id,
-      name: workspace.name,
-      ownerId: workspace.ownerId,
-      billingOwnerType: workspace.billingOwnerType,
-    })
-    .from(workspace)
-    .leftJoin(permissions, scope.permissionJoin)
-    .where(eq(scope.permissionType, 'admin'))
-  return rows.map(({ billingOwnerType, ...row }) => ({
-    ...row,
-    accessType: billingOwnerType === 'user' && row.ownerId === userId ? 'owner' : 'direct',
-  }))
-}

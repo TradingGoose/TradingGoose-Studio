@@ -235,42 +235,66 @@ const send = (overrides = {}) =>
     }),
     { params: Promise.resolve({ id: 'team' }) }
   )
-const confirm = () =>
+const confirm = (status = 'accepted') =>
   accept(
     new NextRequest('http://localhost/api/organizations/team/invitations/invite', {
       method: 'PUT',
-      body: JSON.stringify({ status: 'accepted' }),
+      body: JSON.stringify({ status }),
     }),
     { params: Promise.resolve({ id: 'team', invitationId: state.rows.get(invitation)![0].id }) }
   )
-it('L5 team workspace invitation reserves a seat then atomically creates membership, ledger and usable linked grant', async () => {
-  expect((await send()).status).toBe(200)
-  const orgInvite = state.rows.get(invitation)![0]
-  expect(state.rows.get(workspaceInvitation)).toEqual([
-    expect.objectContaining({
-      workspaceId: 'ws',
-      orgInvitationId: orgInvite.id,
-      permissions: 'write',
-    }),
-  ])
-  state.userId = 'guest'
-  expect((await confirm()).status).toBe(200)
-  expect(state.rows.get(member)).toContainEqual(
-    expect.objectContaining({ userId: 'guest', organizationId: 'team', role: 'member' })
-  )
-  expect(state.rows.get(permissions)).toContainEqual(
-    expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' })
-  )
-  expect(state.rows.get(organizationMemberBillingLedger)).toEqual([
-    { organizationId: 'team', userId: 'guest' },
-  ])
-  expect(state.rows.get(workspaceInvitation)![0].status).toBe('accepted')
-  expect((await confirm()).status).toBe(400)
-  expect(state.rows.get(permissions)).toHaveLength(1)
-})
-it.each(['inactive', 'full', 'member', 'wrong team', 'invalid permission'])(
-  'L5 refuses %s invitation without reserving or granting access',
-  async (reason) => {
+it.each(['paid', 'disabled no subscription', 'disabled exhausted seats'])(
+  'L5/B2 %s invitation atomically reserves membership, ledger and usable linked access',
+  async (mode) => {
+    state.billingEnabled = mode === 'paid'
+    state.active = mode !== 'disabled no subscription'
+    state.seats = mode === 'paid' ? 2 : 1
+    const otherMembership = {
+      id: 'other-member',
+      userId: 'guest',
+      organizationId: 'other-team',
+      role: 'member',
+    }
+    state.rows.get(member)!.push(otherMembership)
+    const role = mode === 'paid' ? 'admin' : 'member'
+    expect((await send({ role })).status).toBe(200)
+    const orgInvite = state.rows.get(invitation)![0]
+    expect(state.rows.get(workspaceInvitation)).toEqual([
+      expect.objectContaining({
+        workspaceId: 'ws',
+        orgInvitationId: orgInvite.id,
+        permissions: 'write',
+      }),
+    ])
+    state.userId = 'guest'
+    expect((await confirm()).status).toBe(200)
+    expect(state.rows.get(member)).toContainEqual(
+      expect.objectContaining({ userId: 'guest', organizationId: 'team', role })
+    )
+    expect(state.rows.get(permissions)).toContainEqual(
+      expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' })
+    )
+    expect(state.rows.get(organizationMemberBillingLedger)).toEqual([
+      { organizationId: 'team', userId: 'guest' },
+    ])
+    expect(state.rows.get(workspaceInvitation)![0].status).toBe('accepted')
+    expect((await confirm()).status).toBe(400)
+    expect(state.rows.get(permissions)).toHaveLength(1)
+    expect(state.rows.get(member)).toHaveLength(3)
+    expect(state.rows.get(member)).toContainEqual(otherMembership)
+  }
+)
+it.each([
+  ...['inactive', 'full', 'member', 'wrong team', 'invalid permission'].map((reason) => ({
+    reason,
+    enabled: true,
+  })),
+  ...['member', 'wrong team'].map((reason) => ({ reason, enabled: false })),
+])(
+  'L5/B2 refuses $reason invitation (billing=$enabled) without reserving or granting access',
+  async ({ reason, enabled }) => {
+    state.billingEnabled = enabled
+    state.active = enabled
     if (reason === 'inactive') state.active = false
     if (reason === 'full') state.seats = 1
     if (reason === 'member') state.rows.get(member)![0].role = 'member'
@@ -286,29 +310,24 @@ it.each(['inactive', 'full', 'member', 'wrong team', 'invalid permission'])(
     expect(state.rows.get(permissions)).toEqual([])
   }
 )
-it.each(['inactive', 'full'])(
+it.each(['inactive', 'full', 'released', 'expired', 'wrong-email'])(
   'L5 rechecks %s admission when a linked invitation is accepted',
   async (reason) => {
     expect((await send()).status).toBe(200)
     if (reason === 'inactive') state.active = false
-    else state.seats = 1
+    else if (reason === 'full') state.seats = 1
+    else if (reason === 'released') state.rows.get(workspace)![0].billingOwnerType = 'user'
+    else if (reason === 'expired') state.rows.get(invitation)![0].expiresAt = new Date(0)
+    else state.rows.get(user)!.find((row) => row.id === 'guest')!.email = 'another@example.test'
     state.userId = 'guest'
-    expect((await confirm()).status).toBe(400)
+    expect((await confirm()).status).toBe(
+      reason === 'released' ? 409 : reason === 'wrong-email' ? 403 : 400
+    )
     expect(state.rows.get(member)).toHaveLength(1)
     expect(state.rows.get(invitation)![0].status).toBe('pending')
     expect(state.rows.get(permissions)).toEqual([])
   }
 )
-
-it('L5 a released workspace cannot be granted through its previous team invitation', async () => {
-  expect((await send()).status).toBe(200)
-  state.rows.get(workspace)![0].billingOwnerType = 'user'
-  state.userId = 'guest'
-  expect((await confirm()).status).toBe(409)
-  expect(state.rows.get(invitation)![0].status).toBe('pending')
-  expect(state.rows.get(member)).toHaveLength(1)
-  expect(state.rows.get(permissions)).toEqual([])
-})
 
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -321,60 +340,41 @@ function existingGuest() {
     .push({ id: 'guest-member', userId: 'guest', organizationId: 'team', role: 'member' })
 }
 
-it('R3 grants an existing ordinary member usable workspace access at full seats without another membership or seat', async () => {
-  existingGuest()
-  const response = await send()
-  expect(response.status).toBe(200)
-  expect(await response.json()).toMatchObject({
-    data: {
-      invitationsSent: 0,
-      workspaceGrantedEmails: ['guest@example.test'],
-      seatInfo: { seatsUsed: 2, maxSeats: 2, availableSeats: 0 },
-    },
-  })
-  expect((await send()).status).toBe(200)
-  expect(state.rows.get(member)).toHaveLength(2)
-  expect(state.rows.get(member)![1].role).toBe('member')
-  expect(state.rows.get(permissions)).toEqual([
-    expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' }),
-  ])
-  expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
-  expect(state.rows.get(invitation)).toEqual([])
-  expect(state.rows.get(workspaceInvitation)).toEqual([])
-  const { provisionDashboardLayoutForWorkspaceUserInTx } = await import(
-    '@/lib/dashboard-layouts/operations'
-  )
-  expect(provisionDashboardLayoutForWorkspaceUserInTx).toHaveBeenCalledWith(expect.anything(), {
-    workspaceId: 'ws',
-    ownerUserId: 'guest',
-  })
-})
-
-it('R3 mixes existing workspace grants with linked admission for external recipients', async () => {
-  existingGuest()
-  state.seats = 3
-  const response = await send({
-    email: undefined,
-    emails: ['guest@example.test', 'new@example.test'],
-  })
-  expect(response.status).toBe(200)
-  expect(await response.json()).toMatchObject({
-    data: {
-      invitationsSent: 1,
-      workspaceGrantedEmails: ['guest@example.test'],
-      invitedEmails: ['new@example.test'],
-    },
-  })
-  expect(state.rows.get(member)).toHaveLength(2)
-  expect(state.rows.get(invitation)).toHaveLength(1)
-  expect(state.rows.get(workspaceInvitation)).toEqual([
-    expect.objectContaining({
-      email: 'new@example.test',
-      orgInvitationId: state.rows.get(invitation)![0].id,
-    }),
-  ])
-  expect(state.rows.get(permissions)).toHaveLength(1)
-})
+it.each([true, false])(
+  'R3/B2 grants existing members and admits only distinct external recipients (billing=%s)',
+  async (enabled) => {
+    existingGuest()
+    state.billingEnabled = enabled
+    state.active = enabled
+    state.seats = enabled ? 3 : 1
+    const response = await send({
+      email: undefined,
+      emails: ['guest@example.test', 'new@example.test', 'NEW@example.test', 'invalid'],
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      data: {
+        invitationsSent: 1,
+        workspaceGrantedEmails: ['guest@example.test'],
+        invitedEmails: ['new@example.test'],
+      },
+    })
+    expect(state.rows.get(member)).toHaveLength(2)
+    expect(state.rows.get(invitation)).toHaveLength(1)
+    expect(state.rows.get(workspaceInvitation)).toEqual([
+      expect.objectContaining({
+        email: 'new@example.test',
+        orgInvitationId: state.rows.get(invitation)![0].id,
+      }),
+    ])
+    expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
+    expect(state.rows.get(permissions)).toEqual([
+      expect.objectContaining({ userId: 'guest', permissionType: 'write' }),
+    ])
+    expect((await send({ email: 'new@example.test' })).status).toBe(400)
+    expect(state.rows.get(invitation)).toHaveLength(1)
+  }
+)
 
 it.each(['inactive', 'lost authority', 'released workspace'])(
   'R3 refuses existing-member access after %s under admission',
@@ -420,18 +420,7 @@ it.each(['workspace', 'organization', 'put'])(
         ? await manageChild(cancelWorkspace)
         : surface === 'organization'
           ? await cancelParent()
-          : await accept(
-              new NextRequest('http://localhost/api/organizations/team/invitations/parent', {
-                method: 'PUT',
-                body: JSON.stringify({ status: 'cancelled' }),
-              }),
-              {
-                params: Promise.resolve({
-                  id: 'team',
-                  invitationId: state.rows.get(invitation)![0].id,
-                }),
-              }
-            )
+          : await confirm('cancelled')
     expect(cancel.status).toBe(200)
     expect(state.rows.get(invitation)![0].status).toBe('cancelled')
     expect(state.rows.get(workspaceInvitation)![0].status).toBe('cancelled')
@@ -548,27 +537,6 @@ it.each([
   }
 )
 
-it.each(['no subscription', 'exhausted seats'])(
-  'B2 disabled billing allows linked reservation and acceptance with %s',
-  async (mode) => {
-    state.billingEnabled = false
-    state.active = mode !== 'no subscription'
-    state.seats = 1
-    expect((await send()).status).toBe(200)
-    expect(state.rows.get(invitation)).toHaveLength(1)
-    expect(state.rows.get(workspaceInvitation)).toHaveLength(1)
-    state.userId = 'guest'
-    expect((await confirm()).status).toBe(200)
-    expect(state.rows.get(member)).toHaveLength(2)
-    expect(state.rows.get(organizationMemberBillingLedger)).toEqual([
-      { organizationId: 'team', userId: 'guest' },
-    ])
-    expect(state.rows.get(permissions)).toContainEqual(
-      expect.objectContaining({ userId: 'guest', entityId: 'ws', permissionType: 'write' })
-    )
-  }
-)
-
 it('B2 disabled billing supports validation-only and organization member invitation callers', async () => {
   state.billingEnabled = false
   state.active = false
@@ -597,42 +565,6 @@ it('B2 disabled billing supports validation-only and organization member invitat
   ])
 })
 
-it('B2 disabled billing still deduplicates and excludes invalid, existing and pending recipients', async () => {
-  state.billingEnabled = false
-  state.active = false
-  existingGuest()
-  expect(
-    (
-      await send({
-        email: undefined,
-        emails: ['guest@example.test', 'new@example.test', 'NEW@example.test', 'invalid'],
-      })
-    ).status
-  ).toBe(200)
-  expect(state.rows.get(member)).toHaveLength(2)
-  expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
-  expect(state.rows.get(invitation)).toEqual([
-    expect.objectContaining({ email: 'new@example.test', status: 'pending' }),
-  ])
-  expect(state.rows.get(permissions)).toEqual([
-    expect.objectContaining({ userId: 'guest', permissionType: 'write' }),
-  ])
-  expect((await send({ email: 'new@example.test' })).status).toBe(400)
-  expect(state.rows.get(invitation)).toHaveLength(1)
-})
-
-it('B2 disabled billing does not bypass organization invitation authority or workspace ownership', async () => {
-  state.billingEnabled = false
-  state.active = false
-  state.rows.get(member)![0].role = 'member'
-  expect((await send()).status).toBe(403)
-  state.rows.get(member)![0].role = 'owner'
-  state.rows.get(workspace)![0].billingOwnerOrganizationId = 'other-team'
-  expect((await send()).status).toBe(400)
-  expect(state.rows.get(invitation)).toEqual([])
-  expect(state.rows.get(permissions)).toEqual([])
-})
-
 const directGrant = (overrides = {}) =>
   grantWorkspace(
     new Request('http://localhost/api/workspaces/members', {
@@ -653,17 +585,27 @@ function delegateWorkspaceAdmin() {
     .push({ userId: 'owner', entityId: 'ws', entityType: 'workspace', permissionType: 'admin' })
 }
 
-it.each(['full seats', 'billing disabled'])(
-  'B4 delegated workspace Admin grants an existing teammate with %s without membership admission',
-  async (mode) => {
+it.each(['organization', 'workspace', 'workspace billing disabled'])(
+  'R3/B4 %s grants an existing teammate without membership admission',
+  async (surface) => {
     existingGuest()
-    delegateWorkspaceAdmin()
-    state.active = mode !== 'billing disabled'
-    state.billingEnabled = mode !== 'billing disabled'
-    expect((await directGrant({ userEmail: ' GUEST@example.test ' })).status).toBe(200)
+    if (surface !== 'organization') delegateWorkspaceAdmin()
+    state.active = state.billingEnabled = surface !== 'workspace billing disabled'
+    const members = structuredClone(state.rows.get(member))
+    const grant = () =>
+      surface === 'organization' ? send() : directGrant({ userEmail: ' GUEST@example.test ' })
+    const response = await grant()
+    expect(response.status).toBe(200)
+    if (surface === 'organization')
+      expect(await response.json()).toMatchObject({
+        data: {
+          invitationsSent: 0,
+          workspaceGrantedEmails: ['guest@example.test'],
+          seatInfo: { seatsUsed: 2, maxSeats: 2, availableSeats: 0 },
+        },
+      })
     expect(state.lockEvents).toEqual(['organization', 'workspace'])
-    expect(state.rows.get(member)).toHaveLength(2)
-    expect(state.rows.get(member)!.every((row) => row.role === 'member')).toBe(true)
+    expect(state.rows.get(member)).toEqual(members)
     expect(state.rows.get(invitation)).toEqual([])
     expect(state.rows.get(workspaceInvitation)).toEqual([])
     expect(state.rows.get(organizationMemberBillingLedger)).toEqual([])
@@ -679,7 +621,8 @@ it.each(['full seats', 'billing disabled'])(
       workspaceId: 'ws',
       ownerUserId: 'guest',
     })
-    expect((await directGrant()).status).toBe(400)
+    expect((await grant()).status).toBe(surface === 'organization' ? 200 : 400)
+    expect(state.rows.get(permissions)!.filter((row) => row.userId === 'guest')).toHaveLength(1)
   }
 )
 

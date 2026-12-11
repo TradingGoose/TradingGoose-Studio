@@ -35,9 +35,6 @@ const { tables, resolveDefinitions, registerClient, origin } = vi.hoisted(() => 
 
 vi.mock('@/lib/billing/core/organization', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/billing/core/organization')>()),
-  hasOrganizationMembership: vi.fn(async (userId: string) =>
-    tables.member.some((row) => row.userId === userId)
-  ),
   isOrganizationOwnerOrAdmin: vi.fn(async () => true),
 }))
 vi.mock('@/lib/billing/validation/seat-management', async (original) => ({

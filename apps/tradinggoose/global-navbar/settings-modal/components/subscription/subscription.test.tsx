@@ -20,10 +20,6 @@ import { useGeneralStore } from '@/stores/settings/general/store'
 import { Subscription } from './subscription'
 
 const mocks = vi.hoisted(() => ({
-  organizationBilling: null as Record<string, unknown> | null,
-  organizationBillingError: false,
-  organizationBillingId: '',
-  organizationBillingPlaceholder: false,
   handleUpgrade: vi.fn(),
   nativeUpgrade: vi.fn(),
   useNativeUpgrade: false,
@@ -31,13 +27,7 @@ const mocks = vi.hoisted(() => ({
   privateTiers: [] as Array<Record<string, unknown>>,
   privateTierAccessError: null as Error | null,
   publicTiers: [] as Array<Record<string, unknown>>,
-  workspaceId: 'workspace-1',
   userId: 'user-1',
-  workspaceSettings: null as Record<string, unknown> | null,
-}))
-
-vi.mock('next/navigation', () => ({
-  useParams: () => ({ workspaceId: mocks.workspaceId }),
 }))
 
 vi.mock('@/lib/auth-client', () => ({
@@ -64,29 +54,6 @@ vi.mock('@/hooks/queries/subscription', () => ({
     refetch: vi.fn(),
   }),
   useUsageLimitData: () => ({ data: null, isLoading: false, refetch: vi.fn() }),
-}))
-
-vi.mock('@/hooks/queries/workspace', () => ({
-  useWorkspaceSettings: () => ({
-    data: mocks.workspaceSettings,
-    isLoading: false,
-    isError: false,
-  }),
-  workspaceMutationOptions: { updateSettings: vi.fn() },
-}))
-
-vi.mock('@/hooks/queries/organization', () => ({
-  useOrganizationBilling: (id: string) => {
-    mocks.organizationBillingId = id
-    return {
-      data: mocks.organizationBilling,
-      isLoading: false,
-      isError: mocks.organizationBillingError,
-      isPlaceholderData: mocks.organizationBillingPlaceholder,
-    }
-  },
-  useOrganizations: () => ({ data: { activeOrganization: null }, isLoading: false }),
-  organizationMutationOptions: { assignWorkspace: vi.fn() },
 }))
 
 vi.mock('@/hooks/queries/public-billing-catalog', () => ({
@@ -138,7 +105,6 @@ vi.mock('./components', async () => {
         </button>
       ),
     UsageLimit: () => null,
-    WorkspaceBillingOwnerEditor: () => <div data-testid='billing-owner-editor' />,
   }
 })
 
@@ -196,26 +162,6 @@ function personalPayload() {
   }
 }
 
-function organizationPayload() {
-  return {
-    organizationId: 'org-billing',
-    subscriptionTier: tier('tier-org', 'Organization Pro', 'organization', {
-      usageScope: 'pooled',
-      seatMode: 'adjustable',
-      seatCount: 3,
-    }),
-    subscriptionStatus: 'active',
-    totalSeats: 3,
-    totalCurrentUsage: 10,
-    totalUsageLimit: 100,
-    minimumUsageLimit: 100,
-    warningThresholdPercent: 80,
-    billingPeriodEnd: null,
-    billingBlocked: false,
-    userRole: 'admin',
-  }
-}
-
 function catalogTier(
   id: string,
   displayName: string,
@@ -240,22 +186,6 @@ function catalogTier(
   }
 }
 
-function workspaceBillingOwner(
-  billingOwner: { type: 'user'; userId: string } | { type: 'organization'; organizationId: string }
-) {
-  return {
-    settings: {
-      workspace: {
-        id: 'workspace-1',
-        ownerId: 'user-1',
-        permissions: 'admin',
-        billingOwner,
-      },
-    },
-    permissions: { users: [], currentUserPermission: 'admin' },
-  }
-}
-
 describe('Subscription billing subject', () => {
   let container: HTMLDivElement
   let queryClient: QueryClient
@@ -265,10 +195,6 @@ describe('Subscription billing subject', () => {
     ;(
       globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
     ).IS_REACT_ACT_ENVIRONMENT = true
-    mocks.organizationBilling = organizationPayload()
-    mocks.organizationBillingError = false
-    mocks.organizationBillingId = ''
-    mocks.organizationBillingPlaceholder = false
     mocks.personalBilling = personalPayload()
     mocks.handleUpgrade.mockReset()
     mocks.useNativeUpgrade = false
@@ -277,7 +203,6 @@ describe('Subscription billing subject', () => {
     mocks.privateTierAccessError = null
     mocks.publicTiers = []
     mocks.userId = 'user-1'
-    mocks.workspaceSettings = workspaceBillingOwner({ type: 'user', userId: 'user-1' })
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     })
@@ -460,28 +385,14 @@ describe('Subscription billing subject', () => {
     }
   )
 
-  it.each([
-    { type: 'user', userId: 'user-1' },
-    { type: 'user', userId: 'another-user' },
-    { type: 'organization', organizationId: 'org-billing' },
-  ] as const)(
-    'keeps personal subscriptions independent of workspace payer $type',
-    (billingOwner) => {
-      mocks.workspaceSettings = workspaceBillingOwner(billingOwner)
-      render()
-      expect(container.textContent).toContain('Personal Pro')
-      expect(container.textContent).not.toContain('Organization Pro')
-      expect(mocks.organizationBillingId).toBe('')
-      expect(container.querySelector('[data-testid="billing-owner-editor"]')).toBeNull()
-      expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-    }
-  )
+  it('shows personal billing without workspace or team billing controls', () => {
+    render()
+    expect(container.textContent).toContain('Personal Pro')
+    expect(container.textContent).not.toContain('Organization Pro')
+    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
+  })
 
-  it('offers only personal public and private tiers even while viewing a team workspace', async () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
+  it('offers only personal public and private tiers', async () => {
     mocks.publicTiers = [
       catalogTier('personal', 'Personal Public', 'user', 0),
       catalogTier('team', 'Team Public', 'organization', 1),

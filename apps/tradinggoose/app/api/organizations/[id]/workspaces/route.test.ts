@@ -83,7 +83,6 @@ describe('Organization workspaces DELETE route', () => {
 
     vi.doMock('@/lib/permissions/utils', () => ({
       getWorkspaceById: vi.fn(async () => selectResults.shift()?.[0]),
-      getManageableWorkspaces: vi.fn(),
       hasWorkspaceAdminAccess: vi.fn(),
     }))
 

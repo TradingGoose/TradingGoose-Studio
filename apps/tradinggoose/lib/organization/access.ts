@@ -18,15 +18,13 @@ export function getOrganizationAccessState(input: {
   isOrganizationAdmin: boolean
   organizationTier?: OrganizationAccessTier | null
 }) {
-  const canCreateOrganization = true
   const canConfigureSso =
     input.hasOrganization &&
     input.isOrganizationAdmin &&
     isOrganizationSsoEnabled(input.billingEnabled, input.organizationTier)
 
   return {
-    canCreateOrganization,
-    canOpenTeamSettings: input.hasOrganization || canCreateOrganization,
+    canOpenTeamSettings: true,
     canManageOrganization: input.hasOrganization && input.isOrganizationAdmin,
     canConfigureSso,
   }
