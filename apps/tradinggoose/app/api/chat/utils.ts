@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
-import { apiKey, chat, workflow } from '@tradinggoose/db/schema'
-import { and, eq, gte, isNull, or } from 'drizzle-orm'
+import { chat, workflow } from '@tradinggoose/db/schema'
+import { eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { isDev } from '@/lib/environment'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -9,36 +9,6 @@ import { decryptSecret } from '@/lib/utils-server'
 import { CHAT_ERROR_CODES } from '@/app/chat/constants'
 
 const logger = createLogger('ChatAuthUtils')
-
-/**
- * Check if user has permission to create a chat for a specific workflow
- * Either the user owns the workflow directly OR has admin permission for the workflow's workspace
- */
-export async function checkWorkflowAccessForChatCreation(
-  workflowId: string,
-  userId: string
-): Promise<{ hasAccess: boolean; workflow?: any }> {
-  const workflowData = await db.select().from(workflow).where(eq(workflow.id, workflowId)).limit(1)
-
-  if (workflowData.length === 0) {
-    return { hasAccess: false }
-  }
-
-  const workflowRecord = workflowData[0]
-
-  if (workflowRecord.userId === userId) {
-    return { hasAccess: true, workflow: workflowRecord }
-  }
-
-  if (workflowRecord.workspaceId) {
-    const hasAdmin = await hasWorkspaceAdminAccess(userId, workflowRecord.workspaceId)
-    if (hasAdmin) {
-      return { hasAccess: true, workflow: workflowRecord }
-    }
-  }
-
-  return { hasAccess: false }
-}
 
 /**
  * Check current workspace administration access to a chat deployment.
@@ -71,40 +41,6 @@ export async function checkChatAccess(
   }
 
   return { hasAccess: false }
-}
-
-/**
- * Resolve and validate an API key id that can be pinned for workflow deployment billing.
- * Returns null when no key is provided or key is invalid for this user/workflow workspace.
- */
-export async function resolveDeployApiKeyId(
-  keyId: string | undefined,
-  userId: string,
-  workspaceId?: string | null
-): Promise<string | null> {
-  const trimmedKeyId = keyId?.trim()
-  if (!trimmedKeyId) return null
-
-  const accessConditions = [
-    and(eq(apiKey.userId, userId), eq(apiKey.type, 'personal')),
-    ...(workspaceId
-      ? [and(eq(apiKey.workspaceId, workspaceId), eq(apiKey.type, 'workspace'))]
-      : []),
-  ]
-
-  const [matchingKey] = await db
-    .select({ id: apiKey.id })
-    .from(apiKey)
-    .where(
-      and(
-        eq(apiKey.id, trimmedKeyId),
-        or(...accessConditions),
-        or(isNull(apiKey.expiresAt), gte(apiKey.expiresAt, new Date()))
-      )
-    )
-    .limit(1)
-
-  return matchingKey?.id ?? null
 }
 
 export const encryptAuthToken = (chatId: string, type: string): string => {
