@@ -48,7 +48,7 @@ describe('shared background dispatch', () => {
       waitForBackgroundExecution({ id: 'row', executionType, source, ...scope }, 1800)
       expect(m.triggerAndWait).toHaveBeenCalledWith(
         taskId,
-        { pendingExecutionId: 'row', ...scope },
+        { pendingExecutionId: 'row', source, ...scope },
         { idempotencyKey: `${taskId}:row`, maxDuration: 1800, machine }
       )
     }

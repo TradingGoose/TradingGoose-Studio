@@ -263,14 +263,34 @@ const createPendingRow = (
   ...overrides,
 })
 
+const workflowScope = {
+  args: [
+    {
+      field: 'pendingExecution.executionType',
+      values: ['workflow', 'webhook', 'schedule'],
+      operator: 'in',
+    },
+    {
+      args: [
+        { field: 'pendingExecution.executionType', value: 'monitor' },
+        { field: 'pendingExecution.source', value: 'monitor:portfolio' },
+      ],
+    },
+  ],
+}
+
 const createSupervisorPayload = (
-  row: Pick<PendingExecutionClaim, 'id' | 'billingScopeId' | 'billingScopeType' | 'executionType'>,
+  row: Pick<
+    PendingExecutionClaim,
+    'id' | 'billingScopeId' | 'billingScopeType' | 'executionType' | 'source'
+  >,
   executionMaxDuration?: number
 ) => ({
   pendingExecutionId: row.id,
   billingScopeId: row.billingScopeId,
   billingScopeType: row.billingScopeType,
   executionType: row.executionType,
+  source: row.source,
   ...(executionMaxDuration === undefined ? {} : { executionMaxDuration }),
 })
 
@@ -796,7 +816,7 @@ describe('processing-row reconciliation', () => {
         expect(scope.args).toEqual([
           { field: 'pendingExecution.id', value: row.id },
           { field: 'pendingExecution.status', value: 'processing' },
-          { field: 'pendingExecution.executionType', value: 'workflow' },
+          workflowScope,
           { field: 'pendingExecution.billingScopeId', value: row.billingScopeId },
           { field: 'pendingExecution.billingScopeType', value: row.billingScopeType },
         ])
@@ -1094,84 +1114,102 @@ describe('processing-row reconciliation', () => {
     selectChain.where.mockReturnThis()
   })
 
-  it.each([
-    ['worker returned', 'COMPLETED', returnedWorkload, true],
-    [
-      'worker threw a string',
-      'FAILED',
-      { ...failedWorkload, error: { type: 'STRING_ERROR', raw: 'failed' } },
-      true,
-    ],
-    [
-      'worker threw an object',
-      'FAILED',
-      { ...failedWorkload, error: { type: 'CUSTOM_ERROR', raw: '{}' } },
-      true,
-    ],
-    ['crash without a confirmed exit', 'CRASHED', failedWorkload, false],
-    [
-      'completed without a worker acknowledgement',
-      'COMPLETED',
-      { ...returnedWorkload, output: undefined },
-      false,
-    ],
-    [
-      'worker returned for another owner',
-      'COMPLETED',
-      { ...returnedWorkload, output: { success: true, pendingExecutionId: 'another-owner' } },
-      false,
-    ],
-    [
-      'process exited after its grace period',
-      'SYSTEM_FAILURE',
-      exitResult('GRACEFUL_EXIT_TIMEOUT'),
-      true,
-    ],
-    [
-      'process exited with status 137',
-      'CRASHED',
-      exitResult('TASK_PROCESS_MAYBE_OOM_KILLED'),
-      true,
-    ],
-    ['process exited with status 1', 'CRASHED', nonzeroExit, true],
-    ['process aborted with SIGABRT', 'CRASHED', abortedExit, true],
-    [
-      'disconnected without an observed exit',
-      'CRASHED',
-      exitResult(
-        'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
-        'Process exited with code -1 after signal null.'
-      ),
-      false,
-    ],
-    [
-      'unknown process status and signal',
-      'CRASHED',
-      exitResult(
-        'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
-        'Process exited with code -1 after signal undefined.'
-      ),
-      false,
-    ],
-    ['heartbeat classified as OOM', 'CRASHED', exitResult('TASK_PROCESS_OOM_KILLED'), false],
-    [
-      'disconnected process channel',
-      'CRASHED',
-      exitResult('TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE'),
-      false,
-    ],
-    ['missing result', 'SYSTEM_FAILURE', null, false],
-    ['different workload', 'SYSTEM_FAILURE', { ...exitResult(), id: 'another-run' }, false],
-    [
-      'different task',
-      'SYSTEM_FAILURE',
-      { ...exitResult(), taskIdentifier: 'another-task' },
-      false,
-    ],
-  ] as const)(
-    'checks the started workload receipt for %s',
-    async (_case, status, result, settled) => {
+  it.each(
+    (
+      [
+        ['worker returned', 'COMPLETED', returnedWorkload, true],
+        [
+          'worker threw a string',
+          'FAILED',
+          { ...failedWorkload, error: { type: 'STRING_ERROR', raw: 'failed' } },
+          true,
+        ],
+        [
+          'worker threw an object',
+          'FAILED',
+          { ...failedWorkload, error: { type: 'CUSTOM_ERROR', raw: '{}' } },
+          true,
+        ],
+        ['crash without a confirmed exit', 'CRASHED', failedWorkload, false],
+        [
+          'completed without a worker acknowledgement',
+          'COMPLETED',
+          { ...returnedWorkload, output: undefined },
+          false,
+        ],
+        [
+          'worker returned for another owner',
+          'COMPLETED',
+          { ...returnedWorkload, output: { success: true, pendingExecutionId: 'another-owner' } },
+          false,
+        ],
+        [
+          'process exited after its grace period',
+          'SYSTEM_FAILURE',
+          exitResult('GRACEFUL_EXIT_TIMEOUT'),
+          true,
+        ],
+        [
+          'process exited with status 137',
+          'CRASHED',
+          exitResult('TASK_PROCESS_MAYBE_OOM_KILLED'),
+          true,
+        ],
+        ['process exited with status 1', 'CRASHED', nonzeroExit, true],
+        ['process aborted with SIGABRT', 'CRASHED', abortedExit, true],
+        [
+          'disconnected without an observed exit',
+          'CRASHED',
+          exitResult(
+            'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+            'Process exited with code -1 after signal null.'
+          ),
+          false,
+        ],
+        [
+          'unknown process status and signal',
+          'CRASHED',
+          exitResult(
+            'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+            'Process exited with code -1 after signal undefined.'
+          ),
+          false,
+        ],
+        ['heartbeat classified as OOM', 'CRASHED', exitResult('TASK_PROCESS_OOM_KILLED'), false],
+        [
+          'disconnected process channel',
+          'CRASHED',
+          exitResult('TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE'),
+          false,
+        ],
+        ['missing result', 'SYSTEM_FAILURE', null, false],
+        ['different workload', 'SYSTEM_FAILURE', { ...exitResult(), id: 'another-run' }, false],
+        [
+          'different task',
+          'SYSTEM_FAILURE',
+          { ...exitResult(), taskIdentifier: 'another-task' },
+          false,
+        ],
+      ] as const
+    ).flatMap(([label, status, result, settled]) =>
+      ['workflow', 'schedule', 'webhook', 'monitor'].map(
+        (executionType) => [label, status, result, settled, executionType] as const
+      )
+    )
+  )(
+    'O2 checks the started workload receipt for %s (%s, %j, settled=%s, task=%s)',
+    async (_case, status, original, settled, kind) => {
+      const executionType = kind as PendingExecutionClaim['executionType']
+      const result = original && {
+        ...original,
+        taskIdentifier:
+          original.taskIdentifier === 'workflow-execution'
+            ? `${executionType}-execution`
+            : original.taskIdentifier,
+      }
       const row = createPendingRow({
+        executionType,
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
         status: 'processing',
         payload: { cancelRequestedAt: new Date().toISOString() },
       })
@@ -1179,7 +1217,7 @@ describe('processing-row reconciliation', () => {
       runsListMock.mockResolvedValueOnce({ data: [startedSupervisor] })
       runsRetrieveMock.mockResolvedValueOnce({
         relatedRuns: {
-          children: [{ ...exitedChild, status }],
+          children: [{ ...exitedChild, status, taskIdentifier: `${executionType}-execution` }],
         },
       })
       const read = mockWorkloadResult(result)
@@ -1235,185 +1273,220 @@ describe('processing-row reconciliation', () => {
     ['after process exit status 1', { ...exitedChild, status: 'CRASHED' }, nonzeroExit],
     ['after process SIGABRT', { ...exitedChild, status: 'CRASHED' }, abortedExit],
   ] as const
-  it.each(stages)('releases a stopped slot %s', async (_stage, child, receipt) => {
-    const stopped = createPendingRow({
-      id: 'stopped',
-      status: 'processing',
-      processingStartedAt: new Date(),
-      payload:
-        child?.status === 'SYSTEM_FAILURE' ? {} : { cancelRequestedAt: new Date().toISOString() },
-    })
-    const active = [stopped]
-    deliverSettlement()
-    txExecuteMock.mockResolvedValue([{ acquired: true }])
-    const next = createPendingRow()
-    resolveServerExecutionBillingTierForScopeMock.mockResolvedValue({ concurrencyLimit: 1 })
-    txSelectLimitMock.mockResolvedValue([next])
-    txSelectRowsMock.mockImplementation(async () => active)
-    selectChain.orderBy.mockResolvedValueOnce(active)
-    runsListMock.mockResolvedValue({
-      data: [child ? startedSupervisor : createTriggerRun('CANCELED', true, { durationMs: 0 })],
-    })
-    finalizePendingExecutionFailureMock.mockImplementationOnce((row) =>
-      settlePendingExecutionOwner(row, { wake: false })
+  it.each(
+    stages.flatMap((stage) =>
+      (['workflow', 'schedule', 'webhook', 'monitor'] as const).map(
+        (kind) => [...stage, kind] as const
+      )
     )
-    deleteReturningMock.mockImplementationOnce(async () => active.splice(0))
-
-    if (child) {
-      let workerAlive = true
-      if (child.startedAt) {
-        selectLimitMock.mockImplementation(async () => active)
-        mockWorkloadResult(receipt ?? (child.status === 'FAILED' ? failedWorkload : exitResult()))
-        txExecuteMock.mockImplementation(async (query) => {
-          if (query.strings.join('').includes('pg_try_advisory_xact_lock')) {
-            expect(
-              query.values.flatMap((value: { values?: unknown[] }) => value?.values ?? value)
-            ).toContain(stopped.id)
-            return [{ acquired: !workerAlive }]
-          }
-        })
-      }
-      runsRetrieveMock.mockResolvedValueOnce({
-        relatedRuns: {
-          children: [
-            { ...child, status: child.startedAt ? 'EXECUTING' : 'QUEUED', isCompleted: false },
-          ],
-        },
+  )(
+    'O2 releases a stopped slot %s (%j, %j, task=%s)',
+    async (_stage, originalChild, originalReceipt, executionType) => {
+      const taskIdentifier = `${executionType}-execution`
+      const child = originalChild && { ...originalChild, taskIdentifier }
+      const receipt = originalReceipt && { ...originalReceipt, taskIdentifier }
+      const stopped = createPendingRow({
+        id: 'stopped',
+        executionType,
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+        status: 'processing',
+        processingStartedAt: new Date(),
+        payload:
+          child?.status === 'SYSTEM_FAILURE' ? {} : { cancelRequestedAt: new Date().toISOString() },
       })
+      const active = [stopped]
+      deliverSettlement()
+      txExecuteMock.mockResolvedValue([{ acquired: true }])
+      const next = createPendingRow()
+      resolveServerExecutionBillingTierForScopeMock.mockResolvedValue({ concurrencyLimit: 1 })
+      txSelectLimitMock.mockResolvedValue([next])
+      txSelectRowsMock.mockImplementation(async () => active)
+      selectChain.orderBy.mockResolvedValueOnce(active)
+      runsListMock.mockResolvedValue({
+        data: [child ? startedSupervisor : createTriggerRun('CANCELED', true, { durationMs: 0 })],
+      })
+      finalizePendingExecutionFailureMock.mockImplementationOnce((row) =>
+        settlePendingExecutionOwner(row, { wake: false })
+      )
+      deleteReturningMock.mockImplementationOnce(async () => active.splice(0))
+
+      if (child) {
+        let workerAlive = true
+        if (child.startedAt) {
+          selectLimitMock.mockImplementation(async () => active)
+          mockWorkloadResult(
+            receipt ?? {
+              ...(child.status === 'FAILED' ? failedWorkload : exitResult()),
+              taskIdentifier,
+            }
+          )
+          txExecuteMock.mockImplementation(async (query) => {
+            if (query.strings.join('').includes('pg_try_advisory_xact_lock')) {
+              expect(
+                query.values.flatMap((value: { values?: unknown[] }) => value?.values ?? value)
+              ).toContain(stopped.id)
+              return [{ acquired: !workerAlive }]
+            }
+          })
+        }
+        runsRetrieveMock.mockResolvedValueOnce({
+          relatedRuns: {
+            children: [
+              { ...child, status: child.startedAt ? 'EXECUTING' : 'QUEUED', isCompleted: false },
+            ],
+          },
+        })
+        await expect(dispatchNextPendingExecution(userBillingScope)).resolves.toEqual({
+          status: 'capacity_blocked',
+          pendingExecutionId: next.id,
+        })
+        expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+        expect(deleteWhereMock).not.toHaveBeenCalled()
+        if (child.startedAt) {
+          stopped.payload.cancelRequestedAt = new Date().toISOString()
+        }
+        workerAlive = false
+        selectChain.orderBy.mockResolvedValueOnce(active)
+        runsRetrieveMock.mockResolvedValueOnce({ relatedRuns: { children: [child] } })
+      }
+      updateReturningMock.mockResolvedValueOnce([stopped])
+      mockClaimableRow(next)
       await expect(dispatchNextPendingExecution(userBillingScope)).resolves.toEqual({
-        status: 'capacity_blocked',
+        status: 'dispatched',
         pendingExecutionId: next.id,
       })
-      expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
-      expect(deleteWhereMock).not.toHaveBeenCalled()
-      if (child.startedAt) {
-        stopped.payload.cancelRequestedAt = new Date().toISOString()
-      }
-      workerAlive = false
-      selectChain.orderBy.mockResolvedValueOnce(active)
-      runsRetrieveMock.mockResolvedValueOnce({ relatedRuns: { children: [child] } })
-    }
-    updateReturningMock.mockResolvedValueOnce([stopped])
-    mockClaimableRow(next)
-    await expect(dispatchNextPendingExecution(userBillingScope)).resolves.toEqual({
-      status: 'dispatched',
-      pendingExecutionId: next.id,
-    })
-    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
-      stopped,
-      'Workflow execution was cancelled',
-      0
-    )
-    expect(deleteWhereMock).toHaveBeenCalledExactlyOnceWith({
-      field: 'pendingExecution.id',
-      value: stopped.id,
-    })
-    expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
-      'pending-execution',
-      createSupervisorPayload(next, TIMEOUT_NONE),
-      expect.anything()
-    )
-    expect(runsRetrieveMock.mock.calls).toEqual(
-      child ? [[startedSupervisor.id], [startedSupervisor.id]] : []
-    )
-    selectChain.where.mockResolvedValueOnce(active)
-    readWorkflowCheckpointChildrenMock.mockResolvedValueOnce([])
-    await waitForPendingWorkflowExecutionDrain(
-      {
-        pendingExecutionId: stopped.id,
-        userId: stopped.userId,
-        workspaceId: stopped.workspaceId!,
-        workflowId: stopped.workflowId!,
-      },
-      { status: 'cancelling', pendingExecutionId: stopped.id },
-      AbortSignal.timeout(2000)
-    )
-  })
-
-  it('recovers a terminated workflow from an outstanding Stop without another admission', async () => {
-    const row = createPendingRow({
-      status: 'processing',
-      payload: { cancelRequestedAt: new Date().toISOString() },
-    })
-    const active = mockDrainingOwner(row)
-    let release!: () => void
-    let terminate!: (error: Error) => void
-    const held = new Promise<void>((resolve, reject) => {
-      release = resolve
-      terminate = reject
-    })
-    let workerKey: unknown
-    let workerExited = false
-    const receipt = mockWorkloadResult()
-    const tryLock = vi.fn((key) => {
-      expect(key).toEqual(workerKey)
-      return [{ acquired: workerExited }]
-    })
-    txExecuteMock.mockImplementation(async ({ strings, values }) => {
-      const statement = strings.join('')
-      if (statement.includes('pg_advisory_xact_lock_shared')) workerKey = values[0]
-      if (statement.includes('pg_try_advisory_xact_lock')) return tryLock(values[0])
-    })
-    const workload = withPendingWorkflowExecution(row.id, () => held).finally(() => {
-      workerExited = true
-    })
-    await vi.waitFor(() =>
-      expect(workerKey).toMatchObject({ values: [expect.any(Number), row.id] })
-    )
-    runsListMock
-      .mockResolvedValueOnce({ data: [] })
-      .mockResolvedValue({ data: [startedSupervisor] })
-    runsRetrieveMock.mockImplementation(async () => ({
-      relatedRuns: {
-        children: [
-          workerExited ? exitedChild : { ...exitedChild, status: 'EXECUTING', isCompleted: false },
-        ],
-      },
-    }))
-    const acknowledged = vi.fn()
-    try {
-      const stop = waitForPendingWorkflowExecutionDrain(
-        {
-          pendingExecutionId: row.id,
-          userId: row.userId,
-          workspaceId: row.workspaceId!,
-          workflowId: row.workflowId!,
-        },
-        { status: 'cancelling', pendingExecutionId: row.id },
-        AbortSignal.timeout(5000)
-      ).then(acknowledged)
-      await vi.waitFor(() => expect(runsRetrieveMock).toHaveBeenCalled(), { timeout: 2000 })
-      expect(receipt).not.toHaveBeenCalled()
-      expect(tryLock).not.toHaveBeenCalled()
-      expect(acknowledged).not.toHaveBeenCalled()
-      expect(updateChain.set).not.toHaveBeenCalled()
-      expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
-      expect(triggerMock).not.toHaveBeenCalled()
-      terminate(new Error('worker terminated'))
-      await expect(workload).rejects.toThrow('worker terminated')
-      await stop
-      expect(receipt).toHaveBeenCalledOnce()
-      expect(tryLock).toHaveBeenCalledOnce()
-      expect(acknowledged).toHaveBeenCalledOnce()
-      expect(updateChain.where).toHaveBeenCalledWith({
-        args: [
-          { field: 'pendingExecution.id', value: row.id },
-          { field: 'pendingExecution.status', value: 'processing' },
-          { field: 'pendingExecution.executionType', value: 'workflow' },
-          { field: 'pendingExecution.billingScopeType', value: 'local', operator: 'ne' },
-        ],
-      })
       expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
-        row,
+        stopped,
         'Workflow execution was cancelled',
         0
       )
-      expect(active).toHaveLength(0)
-      expect(triggerMock).not.toHaveBeenCalled()
-    } finally {
-      release()
+      expect(deleteWhereMock).toHaveBeenCalledExactlyOnceWith({
+        field: 'pendingExecution.id',
+        value: stopped.id,
+      })
+      expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
+        'pending-execution',
+        createSupervisorPayload(next, TIMEOUT_NONE),
+        expect.anything()
+      )
+      expect(runsRetrieveMock.mock.calls).toEqual(
+        child ? [[startedSupervisor.id], [startedSupervisor.id]] : []
+      )
+      selectChain.where.mockResolvedValueOnce(active)
+      readWorkflowCheckpointChildrenMock.mockResolvedValueOnce([])
+      await waitForPendingWorkflowExecutionDrain(
+        {
+          pendingExecutionId: stopped.id,
+          userId: stopped.userId,
+          descendantCancellation: executionType !== 'workflow',
+          workspaceId: stopped.workspaceId!,
+          workflowId: stopped.workflowId!,
+        },
+        { status: 'cancelling', pendingExecutionId: stopped.id },
+        AbortSignal.timeout(2000)
+      )
     }
-  })
+  )
+
+  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
+    'O2 recovers a terminated %s from an outstanding Stop without another admission',
+    async (executionType) => {
+      const row = createPendingRow({
+        executionType,
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+        status: 'processing',
+        payload: { cancelRequestedAt: new Date().toISOString() },
+      })
+      const active = mockDrainingOwner(row)
+      let release!: () => void
+      let terminate!: (error: Error) => void
+      const held = new Promise<void>((resolve, reject) => {
+        release = resolve
+        terminate = reject
+      })
+      let workerKey: unknown
+      let workerExited = false
+      const taskIdentifier = `${executionType}-execution`
+      const receipt = mockWorkloadResult({ ...exitResult(), taskIdentifier })
+      const stoppedChild = { ...exitedChild, taskIdentifier }
+      const tryLock = vi.fn((key) => {
+        expect(key).toEqual(workerKey)
+        return [{ acquired: workerExited }]
+      })
+      txExecuteMock.mockImplementation(async ({ strings, values }) => {
+        const statement = strings.join('')
+        if (statement.includes('pg_advisory_xact_lock_shared')) workerKey = values[0]
+        if (statement.includes('pg_try_advisory_xact_lock')) return tryLock(values[0])
+      })
+      const workload = withPendingWorkflowExecution(row.id, () => held).finally(() => {
+        workerExited = true
+      })
+      await vi.waitFor(() =>
+        expect(workerKey).toMatchObject({ values: [expect.any(Number), row.id] })
+      )
+      runsListMock
+        .mockResolvedValueOnce({ data: [] })
+        .mockResolvedValue({ data: [startedSupervisor] })
+      runsRetrieveMock.mockImplementation(async () => ({
+        relatedRuns: {
+          children: [
+            workerExited
+              ? stoppedChild
+              : { ...stoppedChild, status: 'EXECUTING', isCompleted: false },
+          ],
+        },
+      }))
+      const acknowledged = vi.fn()
+      const controller = new AbortController()
+      let stop: Promise<unknown> | undefined
+      try {
+        stop = waitForPendingWorkflowExecutionDrain(
+          {
+            pendingExecutionId: row.id,
+            userId: row.userId,
+            descendantCancellation: executionType !== 'workflow',
+            workspaceId: row.workspaceId!,
+            workflowId: row.workflowId!,
+          },
+          { status: 'cancelling', pendingExecutionId: row.id },
+          controller.signal
+        ).then(acknowledged)
+        void stop.catch(() => undefined)
+        await vi.waitFor(() => expect(runsRetrieveMock).toHaveBeenCalled(), { timeout: 2000 })
+        expect(receipt).not.toHaveBeenCalled()
+        expect(tryLock).not.toHaveBeenCalled()
+        expect(acknowledged).not.toHaveBeenCalled()
+        expect(updateChain.set).not.toHaveBeenCalled()
+        expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+        expect(triggerMock).not.toHaveBeenCalled()
+        terminate(new Error('worker terminated'))
+        await expect(workload).rejects.toThrow('worker terminated')
+        await stop
+        expect(receipt).toHaveBeenCalledOnce()
+        expect(tryLock).toHaveBeenCalledOnce()
+        expect(acknowledged).toHaveBeenCalledOnce()
+        expect(updateChain.where).toHaveBeenCalledWith({
+          args: [
+            { field: 'pendingExecution.id', value: row.id },
+            { field: 'pendingExecution.status', value: 'processing' },
+            workflowScope,
+            { field: 'pendingExecution.billingScopeType', value: 'local', operator: 'ne' },
+          ],
+        })
+        expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
+          row,
+          'Workflow execution was cancelled',
+          0
+        )
+        expect(active).toHaveLength(0)
+        expect(triggerMock).not.toHaveBeenCalled()
+      } finally {
+        controller.abort()
+        release()
+        await stop?.catch(() => undefined)
+      }
+    }
+  )
 
   it('releases a completed parent when its stopped workflow-block child was forcibly terminated', async () => {
     mockWorkloadResult()

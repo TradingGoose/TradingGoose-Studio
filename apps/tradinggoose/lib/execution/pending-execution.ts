@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { pendingExecution, workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
-import { and, asc, eq, lte, ne, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, lte, ne, or, sql } from 'drizzle-orm'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { env } from '@/lib/env'
 import {
@@ -167,9 +167,10 @@ const usesParentExecutionCapacity = (
   return parentPendingExecutionId !== null && activeExecutionIds.has(parentPendingExecutionId)
 }
 
-export function isWorkflowPendingExecution(
-  row: Pick<PendingExecutionClaim, 'executionType' | 'source'>
-) {
+export function isWorkflowPendingExecution(row: {
+  executionType?: PendingExecutionType
+  source?: string
+}) {
   return (
     row.executionType === 'workflow' ||
     row.executionType === 'webhook' ||
@@ -202,6 +203,7 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
         billingScopeId: row.billingScopeId,
         billingScopeType: row.billingScopeType,
         executionType: row.executionType,
+        source: row.source,
         executionMaxDuration: tier?.workflowExecutionTimeLimitSeconds ?? timeout.None,
       },
       {
@@ -749,11 +751,21 @@ export async function withPendingWorkflowExecution<T>(
 
 type WorkflowBillingScope = Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>
 
+function workflowExecutionScope() {
+  return or(
+    inArray(pendingExecution.executionType, ['workflow', 'webhook', 'schedule']),
+    and(
+      eq(pendingExecution.executionType, 'monitor'),
+      eq(pendingExecution.source, 'monitor:portfolio')
+    )
+  )
+}
+
 function processingWorkflowScope(id: string, scope: WorkflowBillingScope) {
   return and(
     eq(pendingExecution.id, id),
     eq(pendingExecution.status, 'processing'),
-    eq(pendingExecution.executionType, 'workflow'),
+    workflowExecutionScope(),
     eq(pendingExecution.billingScopeId, scope.billingScopeId),
     eq(pendingExecution.billingScopeType, scope.billingScopeType)
   )
@@ -836,7 +848,7 @@ export async function finalizeCancelledPendingWorkflow(
         and(
           eq(pendingExecution.id, pendingExecutionId),
           eq(pendingExecution.status, 'processing'),
-          eq(pendingExecution.executionType, 'workflow'),
+          workflowExecutionScope(),
           ne(pendingExecution.billingScopeType, 'local')
         )
       )
@@ -856,17 +868,17 @@ export async function finalizeCancelledPendingWorkflow(
 
 async function hasWorkflowSettlementReceipt(
   workload: { id: string; status: string },
-  pendingExecutionId: string,
+  owner: Pick<PendingExecutionClaim, 'id' | 'executionType'>,
   signal?: AbortSignal
 ): Promise<boolean> {
   if (workload.status === 'COMPLETED') {
     const run = await runs.retrieve(workload.id)
     return (
       run.id === workload.id &&
-      run.taskIdentifier === backgroundTaskIds.workflow &&
+      run.taskIdentifier === backgroundTaskIds[owner.executionType] &&
       run.status === 'COMPLETED' &&
       run.output?.success === true &&
-      run.output.pendingExecutionId === pendingExecutionId
+      run.output.pendingExecutionId === owner.id
     )
   }
   const base = process.env.TRIGGER_API_URL || 'https://api.trigger.dev'
@@ -884,7 +896,7 @@ async function hasWorkflowSettlementReceipt(
   const result = await response.json()
   if (
     result?.id !== workload.id ||
-    result.taskIdentifier !== backgroundTaskIds.workflow ||
+    result.taskIdentifier !== backgroundTaskIds[owner.executionType] ||
     result.ok !== false
   )
     return false
@@ -1068,7 +1080,7 @@ async function reconcileProcessingPendingExecution(
     typeof row.payload.ownerCompletedAt === 'string' ||
     (run?.isCompleted && run.status === 'COMPLETED')
   ) {
-    if (row.executionType === 'workflow' && run?.status === 'CANCELED')
+    if (isWorkflowPendingExecution(row) && run?.status === 'CANCELED')
       await requestCancelledWorkflowSettlement(row.id, row, run.durationMs)
     else await settlePendingExecutionOwner(row, { wake: false })
     return releasedPendingExecutionCapacity(capacityOwnerId)
@@ -1088,7 +1100,7 @@ async function reconcileProcessingPendingExecution(
   if (
     run.status === 'CANCELED' &&
     run.startedAt &&
-    (row.executionType === 'workflow' || typeof row.payload.cancelRequestedAt === 'string')
+    (isWorkflowPendingExecution(row) || typeof row.payload.cancelRequestedAt === 'string')
   ) {
     const { relatedRuns } = await runs.retrieve(run.id)
     stopSignal?.throwIfAborted()
@@ -1101,24 +1113,24 @@ async function reconcileProcessingPendingExecution(
     )
     if (!workloads.length) {
       const duration = drainedRunDuration(row, run.id)
-      if (children.length || row.executionType !== 'workflow' || duration === undefined)
+      if (children.length || !isWorkflowPendingExecution(row) || duration === undefined)
         return false
       cancelledWorkflowDurationMs = duration
     }
     if (workloads.some((child) => !child.isCompleted)) return false
     for (const child of workloads) {
       if (child.startedAt) {
-        if (row.executionType !== 'workflow') return false
+        if (!isWorkflowPendingExecution(row)) return false
         if (child.status === 'CANCELED') {
           // Trigger can finalize cancellation on heartbeat expiry while the workload is still executing.
           const duration = drainedRunDuration(row, child.id)
           if (duration === undefined) return false
           cancelledWorkflowDurationMs = duration
-        } else if (!(await hasWorkflowSettlementReceipt(child, row.id, stopSignal))) return false
+        } else if (!(await hasWorkflowSettlementReceipt(child, row, stopSignal))) return false
       } else if (child.status !== 'CANCELED') return false
     }
   }
-  if (run.status === 'CANCELED' && row.executionType === 'workflow') {
+  if (run.status === 'CANCELED' && isWorkflowPendingExecution(row)) {
     stopSignal?.throwIfAborted()
     await requestCancelledWorkflowSettlement(row.id, row, cancelledWorkflowDurationMs)
     return releasedPendingExecutionCapacity(capacityOwnerId)
@@ -1144,7 +1156,8 @@ export async function reconcileStoppedWorkflowOwner(
     signal.throwIfAborted()
     const row = await getProcessingPendingExecution(id)
     if (
-      row?.executionType !== 'workflow' ||
+      !row ||
+      !isWorkflowPendingExecution(row) ||
       row.billingScopeType === 'local' ||
       typeof row.payload.cancelRequestedAt !== 'string'
     )

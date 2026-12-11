@@ -32,7 +32,8 @@ vi.mock('./monitor-execution', () => ({
 vi.mock('./pending-execution-worker', () => ({
   executePendingExecutionRun: mocks.executePendingExecutionRun,
 }))
-vi.mock('@/lib/execution/pending-execution', () => ({
+vi.mock('@/lib/execution/pending-execution', async (original) => ({
+  ...(await original<typeof import('@/lib/execution/pending-execution')>()),
   requestCancelledWorkflowSettlement: mocks.requestCancelledWorkflowSettlement,
   withPendingWorkflowExecution: mocks.withPendingWorkflowExecution,
 }))
@@ -54,6 +55,9 @@ vi.mock('./workflow-execution', () => ({
 
 import { createBackgroundExecutionTask, executeBackgroundExecution } from './execution-job'
 import { copilotExecutionTask } from './tasks/copilot-execution'
+
+// Resolve the shared classification graph outside test deadlines.
+await import('@/lib/execution/pending-execution')
 
 const documentPayload = {
   knowledgeBaseId: 'knowledge-base-1',
@@ -111,41 +115,68 @@ describe('background execution job', () => {
     expect(mocks.executeCopilotJob).toHaveBeenCalledWith(payload, signal)
   })
 
-  it('acknowledges Trigger cancellation only after the workflow workload drains', async () => {
-    const task = createBackgroundExecutionTask('workflow') as any
-    const payload = {
-      pendingExecutionId: 'stopped',
-      billingScopeType: 'user',
-      billingScopeId: 'scope',
+  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
+    'O2 acknowledges Trigger cancellation only after the %s workload drains',
+    async (executionType) => {
+      const task = createBackgroundExecutionTask(executionType) as any
+      const payload = {
+        pendingExecutionId: 'stopped',
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+        billingScopeType: 'user',
+        billingScopeId: 'scope',
+      }
+      let terminate!: (error: Error) => void
+      mocks.executePendingExecutionRun.mockReturnValueOnce(
+        new Promise<void>((_, reject) => {
+          terminate = reject
+        })
+      )
+      const controller = new AbortController()
+      const runPromise = task.run(payload, { signal: controller.signal })
+      await vi.waitFor(() => expect(mocks.executePendingExecutionRun).toHaveBeenCalledOnce())
+      const ctx = { run: { id: 'workflow-run' }, attempt: { startedAt: new Date() } }
+      controller.abort()
+      const cancellation = task.onCancel({ payload, ctx, runPromise })
+      await Promise.resolve()
+      expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+      terminate(new Error('aborted'))
+      await expect(runPromise).rejects.toThrow('aborted')
+      await cancellation
+      expect(mocks.withPendingWorkflowExecution).toHaveBeenCalledExactlyOnceWith(
+        'stopped',
+        expect.any(Function)
+      )
+      expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
+        'stopped',
+        payload,
+        expect.any(Number),
+        ctx.run.id
+      )
     }
-    let terminate!: (error: Error) => void
-    mocks.executePendingExecutionRun.mockReturnValueOnce(
-      new Promise<void>((_, reject) => {
-        terminate = reject
+  )
+
+  it.each(['document', 'monitor'] as const)(
+    'O2 leaves %s non-workflow cancellation on its existing path',
+    async (executionType) => {
+      const task = createBackgroundExecutionTask(executionType) as any
+      const payload = {
+        pendingExecutionId: 'other',
+        source: 'monitor:indicator:calculation',
+        billingScopeId: 'scope',
+        billingScopeType: 'user',
+      }
+      const runPromise = task.run(payload, { signal: new AbortController().signal })
+      await runPromise
+      if (executionType === 'document') expect(task.onCancel).toBeUndefined()
+      await task.onCancel?.({
+        payload,
+        runPromise,
+        ctx: { run: { id: 'other-run' }, attempt: { startedAt: new Date() } },
       })
-    )
-    const controller = new AbortController()
-    const runPromise = task.run(payload, { signal: controller.signal })
-    await vi.waitFor(() => expect(mocks.executePendingExecutionRun).toHaveBeenCalledOnce())
-    const ctx = { run: { id: 'workflow-run' }, attempt: { startedAt: new Date() } }
-    controller.abort()
-    const cancellation = task.onCancel({ payload, ctx, runPromise })
-    await Promise.resolve()
-    expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
-    terminate(new Error('aborted'))
-    await expect(runPromise).rejects.toThrow('aborted')
-    await cancellation
-    expect(mocks.withPendingWorkflowExecution).toHaveBeenCalledExactlyOnceWith(
-      'stopped',
-      expect.any(Function)
-    )
-    expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
-      'stopped',
-      payload,
-      expect.any(Number),
-      ctx.run.id
-    )
-  })
+      expect(mocks.withPendingWorkflowExecution).not.toHaveBeenCalled()
+      expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+    }
+  )
 
   it('finalizes Copilot task failure and waits for cancellation drainage', async () => {
     const payload = { id: 'copilot-job', executionType: 'copilot', payload: { runId: 'run' } }

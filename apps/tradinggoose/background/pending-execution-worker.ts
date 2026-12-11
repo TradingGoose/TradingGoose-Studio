@@ -36,6 +36,7 @@ export type PendingExecutionTaskPayload = {
   billingScopeId: string
   billingScopeType: string
   executionType?: PendingExecutionType
+  source?: string
   executionMaxDuration?: number
   cancelledWorkflowDurationMs?: number
   documentRecoveryRunId?: string
@@ -110,7 +111,7 @@ export async function executePendingExecutionRun(
     }
   }
   // The workflow cancellation hook hands retirement and the queue wake to an independent run.
-  if (row.executionType !== 'document' && !(row.executionType === 'workflow' && signal?.aborted))
+  if (row.executionType !== 'document' && !(isWorkflowPendingExecution(row) && signal?.aborted))
     await settlePendingExecutionOwner(row, { wake: false })
   return { success: true, pendingExecutionId: row.id }
 }
