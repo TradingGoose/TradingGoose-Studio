@@ -5,6 +5,8 @@ import { type BetterAuthOptions, betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { getAuthTables } from 'better-auth/db'
 import { testUtils } from 'better-auth/plugins'
+import { getTableName, type SQL } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { afterEach, expect, it, vi } from 'vitest'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
 
@@ -867,6 +869,7 @@ it('A5 holds the checkout admission lock until native Customer persistence for t
       seatMode: 'adjustable',
       seatCount: 1,
       seatMaximum: 10,
+      stripeMonthlyPriceId: 'price-team',
     }),
   }))
   vi.doMock('@/lib/billing/core/subscription', () => ({
@@ -875,13 +878,46 @@ it('A5 holds the checkout admission lock until native Customer persistence for t
   vi.doMock('@/lib/billing/validation/seat-management', () => ({
     getOccupiedSeatCount: async () => 2,
   }))
+  vi.doMock('@tradinggoose/db', () => ({
+    db: {
+      select: () => ({
+        from: (table: Parameters<typeof getTableName>[0]) => ({
+          where: (condition: SQL) => {
+            const model = getTableName(table)
+            const read = () =>
+              context.adapter.findMany({
+                model,
+                where: [
+                  {
+                    field: model === 'subscription' ? 'referenceId' : 'id',
+                    value: String(new PgDialect().sqlToQuery(condition).params[0]),
+                  },
+                ],
+              })
+            return {
+              limit: read,
+              then: (resolve: any, reject: any) => read().then(resolve, reject),
+            }
+          },
+        }),
+      }),
+    },
+  }))
+  vi.doMock('@/lib/billing/stripe-client', () => ({
+    requireStripeClient: () => ({
+      checkout: { sessions: { list: () => ({ async *[Symbol.asyncIterator]() {} }) } },
+    }),
+  }))
   try {
     const { handleAuthRequest } = await import('@/app/api/auth/[...all]/route')
     const request = async (userId: string) =>
       handleAuthRequest(
         new Request('http://localhost:3000/api/auth/subscription/upgrade', {
           method: 'POST',
-          headers: (await context.test.login({ userId })).headers,
+          headers: {
+            ...Object.fromEntries((await context.test.login({ userId })).headers),
+            'content-type': 'application/json',
+          },
           body: JSON.stringify({
             plan: 'team',
             referenceId: 'organization-1',
@@ -923,6 +959,8 @@ it('A5 holds the checkout admission lock until native Customer persistence for t
   } finally {
     unlock()
     for (const path of [
+      '@tradinggoose/db',
+      '@/lib/billing/stripe-client',
       '@/lib/organization/admission',
       '@/lib/billing/tiers',
       '@/lib/billing/core/subscription',

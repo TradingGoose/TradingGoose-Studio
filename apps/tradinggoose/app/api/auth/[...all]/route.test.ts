@@ -56,6 +56,11 @@ vi.mock('@/lib/organization/admission', () => ({
   },
 }))
 
+// Native Checkout/session behavior is exercised by subscription-lifecycle.test.ts.
+vi.mock('@tradinggoose/db', () => ({
+  db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
+}))
+
 vi.mock('better-auth/next-js', () => ({
   toNextJsHandler: (handler: (request: Request) => Promise<Response>) => ({
     GET: handler,
@@ -65,7 +70,19 @@ vi.mock('better-auth/next-js', () => ({
 
 vi.mock('@/lib/auth', () => ({
   auth: {
-    handler: mockAuthHandler,
+    handler: async (request: Request) => {
+      if (new URL(request.url).pathname === '/api/auth/subscription/upgrade') {
+        const { prepareSubscriptionUpgrade } = await import('@/lib/billing/checkout')
+        const prepared = await prepareSubscriptionUpgrade(
+          request,
+          await request.clone().json(),
+          (await mockGetSession())?.user?.id
+        )
+        if (prepared instanceof Response) return prepared
+        return mockAuthHandler(new Request(request, { body: JSON.stringify(prepared) }))
+      }
+      return mockAuthHandler(request)
+    },
     $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
   },
   createOAuthAuth: () => ({ handler: mockAuthHandler }),

@@ -35,6 +35,7 @@ vi.mock('postgres', () => ({
       }
     }
     return {
+      select: () => ({ from: () => ({ where: () => ({ limit: () => run(async () => []) }) }) }),
       execute: (statement: SQL) =>
         run(async () => {
           const query = new PgDialect().sqlToQuery(statement)
@@ -84,17 +85,20 @@ vi.mock('@/lib/auth', () => ({
   createOrganizationWithAuth: vi.fn(),
   auth: {
     handler: async (request: Request) => {
-      const { referenceId, customerType } = await request.json()
+      const { prepareSubscriptionUpgrade } = await import('@/lib/billing/checkout')
+      const prepared = await prepareSubscriptionUpgrade(request, await request.json(), 'owner')
+      if (prepared instanceof Response) return prepared
+      const { referenceId, customerType } = prepared
       expect(customerType).toBe('organization')
       state.events.push(`native:${referenceId}`)
       // Model the native adapter's global-pool reads/writes; A1/A5 exercise the pinned native plugin.
       await db.execute(sql`lookup ${referenceId}`)
-      if (!state.customers.has(referenceId)) {
+      if (!state.customers.has(String(referenceId))) {
         state.events.push(`create:${referenceId}`)
         await state.stripe
         await db.execute(sql`persist ${referenceId}`)
       }
-      return Response.json({ customer: state.customers.get(referenceId) })
+      return Response.json({ customer: state.customers.get(String(referenceId)) })
     },
   },
 }))

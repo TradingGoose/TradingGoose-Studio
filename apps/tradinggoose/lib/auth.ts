@@ -8,6 +8,7 @@ import {
   createAuthMiddleware,
   getAuthoritativeSessionFromCtx,
   getOAuthState,
+  originCheck,
 } from 'better-auth/api'
 import { nextCookies } from 'better-auth/next-js'
 import { emailOTP, genericOAuth, oneTimeToken, organization, username } from 'better-auth/plugins'
@@ -542,6 +543,8 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
   })
 }
 
+const nativeStripePlugin = stripePlugin()
+
 export const auth = betterAuth({
   baseURL: getBaseUrl(),
   disabledPaths: ['/sign-in/email-otp', '/sign-in/username'],
@@ -781,6 +784,28 @@ export const auth = betterAuth({
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path === '/subscription/upgrade' && ctx.request) {
+        // Endpoint schema and redirect middleware run after before hooks.
+        const parsed = nativeStripePlugin.endpoints.upgradeSubscription.options.body.safeParse(
+          ctx.body
+        )
+        if (!parsed.success) throw new APIError('BAD_REQUEST', { message: parsed.error.message })
+        ctx.body = parsed.data
+        await originCheck((context) => [
+          context.body.successUrl,
+          context.body.cancelUrl,
+          context.body.returnUrl,
+        ])(ctx)
+        const session = await getAuthoritativeSessionFromCtx(ctx)
+        const { prepareSubscriptionUpgrade } = await import('@/lib/billing/checkout')
+        const prepared = await prepareSubscriptionUpgrade(
+          ctx.request,
+          parsed.data,
+          session?.user.id
+        )
+        return prepared instanceof Response ? prepared : { context: { body: prepared } }
+      }
+
       if (
         ctx.path === '/sign-up/email' &&
         (typeof ctx.body?.username !== 'string' || !ctx.body.username)
@@ -966,7 +991,7 @@ export const auth = betterAuth({
     }),
     // Include SSO plugin when enabled
     ...(env.SSO_ENABLED ? [sso(ssoOptions)] : []),
-    stripePlugin(),
+    nativeStripePlugin,
     organizationPlugin(),
     nextCookies(),
   ],
