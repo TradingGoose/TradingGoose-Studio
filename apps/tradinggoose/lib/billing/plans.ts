@@ -1,4 +1,4 @@
-import { getResolvableStripeBillingTiers, getTierIncludedUsageLimit } from '@/lib/billing/tiers'
+import { getResolvableStripeBillingTiers, getTierUsageAllowanceUsd } from '@/lib/billing/tiers'
 
 interface BillingPlan {
   name: string
@@ -31,7 +31,7 @@ export async function getPlans(
     priceId: tier.stripeMonthlyPriceId || '',
     annualDiscountPriceId: tier.stripeYearlyPriceId || undefined,
     limits: {
-      cost: getTierIncludedUsageLimit(tier),
+      cost: getTierUsageAllowanceUsd(tier),
     },
   }))
 }
