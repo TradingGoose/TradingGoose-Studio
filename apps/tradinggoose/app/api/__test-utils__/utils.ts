@@ -560,9 +560,7 @@ export function mockUuid(mockValue = 'test-uuid') {
  * Mock crypto.randomUUID for tests
  */
 export function mockCryptoUuid(mockValue = 'mock-uuid-1234-5678') {
-  vi.stubGlobal('crypto', {
-    randomUUID: vi.fn().mockReturnValue(mockValue),
-  })
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue(mockValue as ReturnType<typeof crypto.randomUUID>)
 }
 
 /**

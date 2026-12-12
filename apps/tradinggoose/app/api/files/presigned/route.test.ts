@@ -9,15 +9,34 @@ import { setupFileApiMocks } from '@/app/api/__test-utils__/utils'
  */
 
 describe('/api/files/presigned', () => {
+  it.each(['s3', 'azure', 'vercel'] as const)(
+    'binds a %s profile upload receipt to its actor, provider and object',
+    async (storageProvider) => {
+      setupFileApiMocks({ cloudEnabled: true, storageProvider })
+      const { POST } = await import('./route')
+      const response = await POST(
+        new NextRequest('http://localhost/api/files/presigned?type=profile-pictures', {
+          method: 'POST',
+          body: JSON.stringify({ fileName: 'avatar.png', contentType: 'image/png', fileSize: 4 }),
+        })
+      )
+      expect(response.status).toBe(200)
+      const data = await response.json()
+      const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
+      expect(await verifyUploadToken(data.clientUploadAuthorization)).toMatchObject({
+        provider: storageProvider,
+        pathname: data.fileInfo.key,
+        context: 'profile-pictures',
+        userId: 'user-123',
+        size: 4,
+      })
+    }
+  )
   beforeEach(() => {
     vi.clearAllMocks()
     vi.resetModules()
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2024-01-01T00:00:00Z'))
-
-    vi.stubGlobal('crypto', {
-      randomUUID: vi.fn().mockReturnValue('mock-uuid-1234-5678'),
-    })
   })
 
   afterEach(() => {
