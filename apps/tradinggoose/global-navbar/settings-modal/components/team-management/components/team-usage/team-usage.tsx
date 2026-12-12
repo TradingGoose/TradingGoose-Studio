@@ -13,7 +13,7 @@ import { formatUsd } from '@/i18n/formatters'
 interface TeamUsageProps {
   organizationId: string
   isOrganizationOwner: boolean
-  onResolvePayment: () => void
+  onResolvePayment?: () => void
 }
 
 export function TeamUsage({

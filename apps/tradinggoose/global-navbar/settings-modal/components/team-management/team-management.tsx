@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { UsersRound } from 'lucide-react'
 import { useLocale, useTranslations } from 'next-intl'
+import { flushSync } from 'react-dom'
 import { Button, Input, Skeleton } from '@/components/ui'
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty'
 import {
   Select,
   SelectContent,
@@ -83,18 +92,51 @@ type TeamSubscriptionData = {
 }
 
 export function TeamManagement() {
-  const { data } = useOrganizations()
+  const { data, isPending, error } = useOrganizations()
   const { data: session } = useSession()
   const copy = useTranslations('workspace.settingsModal.team')
   const [selectedId, setSelectedId] = useState('')
   const [creating, setCreating] = useState(false)
+  const createButtonRef = useRef<HTMLButtonElement>(null)
   const organizations = data?.organizations ?? []
   const selected =
     organizations.find((org) => org.id === selectedId)?.id ?? organizations[0]?.id ?? ''
+  if (!creating && (isPending || error))
+    return (
+      <div className='p-6'>
+        {error ? (
+          <p role='alert'>{copy('errors.loadFailed')}</p>
+        ) : (
+          <Skeleton className='h-48 w-full' role='status' aria-label={copy('loading')} />
+        )}
+      </div>
+    )
+  const createButton = (
+    <Button ref={createButtonRef} onClick={() => setCreating(true)} disabled={creating}>
+      {copy('profile.create')}
+    </Button>
+  )
+  if (!selected && !creating)
+    return (
+      <Empty className='min-h-72'>
+        <EmptyHeader>
+          <EmptyMedia variant='icon'>
+            <UsersRound aria-hidden='true' />
+          </EmptyMedia>
+          <EmptyTitle>{copy('empty.title')}</EmptyTitle>
+          <EmptyDescription>{copy('empty.description')}</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>{createButton}</EmptyContent>
+      </Empty>
+    )
   return (
-    <div className='flex h-full flex-col'>
+    <div className='flex flex-col'>
       <div className='flex gap-2 px-6 pt-4'>
-        <Select value={selected} onValueChange={(id) => setSelectedId(id ?? '')}>
+        <Select
+          value={selected}
+          onValueChange={(id) => setSelectedId(id ?? '')}
+          disabled={creating || !selected}
+        >
           <SelectTrigger aria-label={copy('selectTeam')}>
             <SelectValue>
               {organizations.find((org) => org.id === selected)?.name ?? copy('selectTeam')}
@@ -108,17 +150,19 @@ export function TeamManagement() {
             ))}
           </SelectContent>
         </Select>
-        <Button aria-label={copy('profile.create')} onClick={() => setCreating(true)}>
-          +
-        </Button>
+        {createButton}
       </div>
-      {selected && <SelectedTeam key={selected} organizationId={selected} />}
-      {creating && (
+      {creating ? (
         <TeamProfile
           suggestedName={copy('defaultTeamName', { name: session?.user?.name ?? '' })}
-          onClose={() => setCreating(false)}
+          onClose={() => {
+            flushSync(() => setCreating(false))
+            createButtonRef.current?.focus()
+          }}
           onCreated={setSelectedId}
         />
+      ) : (
+        <SelectedTeam key={selected} organizationId={selected} />
       )}
     </div>
   )
@@ -126,6 +170,7 @@ export function TeamManagement() {
 
 function SelectedTeam({ organizationId }: { organizationId: string }) {
   const billingController = useRef<AbortController | null>(null)
+  const actionsButtonRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const controller = new AbortController()
     billingController.current = controller
@@ -143,7 +188,6 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
   const displayOrganization = organization?.id === organizationId ? organization : null
   const activeOrgId = organizationId
   const [tab, setTab] = useState('billing')
-  const [maintenance, setMaintenance] = useState<'members' | 'workspaces' | null>(null)
   const [editing, setEditing] = useState(false)
   const userRole = getUserRole(displayOrganization, session?.user?.email)
   const adminOrOwner = userRole === 'owner' || userRole === 'admin'
@@ -235,7 +279,7 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
         await operation()
         return true
       } catch (cause) {
-        logger.error('Organization action failed', { action, error: cause })
+        logger.error('Organization action failed', { action }, cause)
         setActionError({ action, message: copy('errors.actionFailed') })
         return false
       } finally {
@@ -304,6 +348,13 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
     organizationBillingPayload?.billingEnabled ??
     organizationsData?.billingData?.data?.billingEnabled ??
     true
+  const canOpenBillingPortal = Boolean(
+    billingEnabled &&
+      isOrganizationOwner &&
+      displayOrganization &&
+      'stripeCustomerId' in displayOrganization &&
+      displayOrganization.stripeCustomerId
+  )
   const availableOrganizationTiers = mergeAccessibleBillingTiers(
     publicBillingCatalog?.publicTiers,
     privateTierAccess.data?.privateTiers
@@ -325,8 +376,7 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
     enterprisePlaceholder: publicBillingCatalog?.enterprisePlaceholder ?? null,
   })
   const organizationPlanTiers = organizationPlanSurface.visiblePlanTiers
-  const managementActive = !billingEnabled || Boolean(organizationSubscriptionTier)
-  const visibleTab = managementActive ? tab : 'billing'
+  const visibleTab = tab === 'workspaces' && !adminOrOwner ? 'members' : tab
   const isLoadingSubscription = organizationBillingPending
   const isAdjustableSeatTier =
     billingEnabled &&
@@ -348,10 +398,10 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
   )
 
   const usedSeats = calculateSeatUsage(displayOrganization)
-  const canInviteMembers = managementActive
-  const seatLimited = billingEnabled && canInviteMembers
+  const hasOrganizationBilling = !billingEnabled || Boolean(organizationSubscriptionTier)
+  const seatLimited = billingEnabled && hasOrganizationBilling
   const inviteUnavailableMessage =
-    displayOrganization && !canInviteMembers ? copy('inviteUnavailableMessage') : null
+    displayOrganization && !hasOrganizationBilling ? copy('inviteUnavailableMessage') : null
 
   const handleInviteMember = useCallback(async () => {
     if (!session?.user || !activeOrgId || !inviteEmail.trim()) return
@@ -565,111 +615,69 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
         )}
       </div>
     )
-
-  const members = (
-    <TeamMembers
-      organization={displayOrganization}
-      currentUserEmail={session?.user?.email ?? ''}
-      isAdminOrOwner={adminOrOwner}
-      actionsDisabled={isPending}
-      pendingInvitationId={
-        pendingAction?.startsWith('cancel:') ? pendingAction.slice('cancel:'.length) : null
-      }
-      error={
-        actionFailure('role') ||
-        (actionError?.action.startsWith('cancel:') ? actionError.message : null)
-      }
-      onChangeRole={(userId, role) =>
-        runAction('role', () => roleMutation.mutateAsync({ orgId: organizationId, userId, role }))
-      }
-      onRemoveMember={handleRemoveMember}
-      onCancelInvitation={async (invitationId: string) => {
-        if (!displayOrganization?.id) return
-        await runAction(`cancel:${invitationId}`, () =>
-          cancelInvitationMutation.mutateAsync({
-            invitationId,
-            orgId: displayOrganization.id,
-          })
-        )
-      }}
-    />
-  )
-  const workspaces = (
-    <WorkspaceBilling
-      billedWorkspaces={organizationBillingWorkspaces}
-      availableWorkspaces={availableOrganizationBillingWorkspaces}
-      canManage={adminOrOwner}
-      hasOrganizationBilling={managementActive}
-      isLoading={
-        isLoadingOrganizationBillingWorkspaces || isLoadingAvailableOrganizationBillingWorkspaces
-      }
-      isPending={isPending}
-      pendingAction={pendingAction}
-      error={
-        pendingAction?.startsWith('assign:') || pendingAction?.startsWith('release:')
-          ? null
-          : actionError?.action.startsWith('assign:') || actionError?.action.startsWith('release:')
-            ? actionError.message
-            : null
-      }
-      onAssignWorkspace={handleAssignWorkspaceBilling}
-      onReleaseWorkspace={handleReleaseWorkspaceBilling}
-    />
-  )
+  if (editing)
+    return (
+      <TeamProfile
+        organization={displayOrganization}
+        suggestedName=''
+        onClose={() => {
+          flushSync(() => setEditing(false))
+          actionsButtonRef.current?.focus()
+        }}
+      />
+    )
 
   return (
-    <div className='flex h-full flex-col px-6 pt-4 pb-4'>
-      <div className='mb-4 flex items-center justify-between gap-2'>
-        <Tabs value={visibleTab} onValueChange={(value) => setTab(String(value))}>
-          <TabsList>
-            {managementActive && (
-              <>
-                <TabsTrigger value='members'>{copy('tabs.members')}</TabsTrigger>
-                <TabsTrigger value='workspaces'>{copy('tabs.workspaces')}</TabsTrigger>
-              </>
+    <div className='flex flex-col px-6 pt-4 pb-4'>
+      <div className='mb-4 flex flex-wrap items-center justify-between gap-2'>
+        <Tabs
+          className='max-w-full'
+          value={visibleTab}
+          onValueChange={(value) => setTab(String(value))}
+        >
+          <TabsList className='flex-wrap'>
+            <TabsTrigger value='members'>{copy('tabs.members')}</TabsTrigger>
+            {adminOrOwner && (
+              <TabsTrigger value='workspaces'>{copy('tabs.workspaces')}</TabsTrigger>
             )}
             <TabsTrigger value='billing'>{copy('tabs.billing')}</TabsTrigger>
           </TabsList>
         </Tabs>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button variant='outline' aria-label={copy('actions')}>
-                {copy('actions')}
-              </Button>
-            }
-          />
-          <DropdownMenuContent>
-            {adminOrOwner && (
+        {adminOrOwner && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button ref={actionsButtonRef} variant='outline' aria-label={copy('actions')}>
+                  {copy('actions')}
+                </Button>
+              }
+            />
+            <DropdownMenuContent>
+              {canOpenBillingPortal && (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => void handleOpenBillingPortal()}
+                >
+                  {copy('manageBilling')}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onClick={() => setEditing(true)}>
                 {copy('profile.edit')}
               </DropdownMenuItem>
-            )}
-            <DropdownMenuItem onClick={() => setMaintenance('members')}>
-              {copy('manageMembers')}
-            </DropdownMenuItem>
-            {adminOrOwner && (
-              <DropdownMenuItem onClick={() => setMaintenance('workspaces')}>
-                {copy('manageWorkspaces')}
-              </DropdownMenuItem>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </div>
-      <div className='flex flex-1 flex-col gap-6 overflow-y-auto'>
+      <div className='flex flex-col gap-6'>
         {visibleTab === 'billing' && (
           <>
-            {billingEnabled && isOrganizationOwner && (
-              <Button variant='outline' onClick={() => void handleOpenBillingPortal()}>
-                {copy('manageBilling')}
-              </Button>
-            )}
-
             {/* Team Usage Overview */}
             <TeamUsage
               organizationId={organizationId}
               isOrganizationOwner={isOrganizationOwner}
-              onResolvePayment={() => void handleOpenBillingPortal()}
+              onResolvePayment={
+                canOpenBillingPortal ? () => void handleOpenBillingPortal() : undefined
+              }
             />
 
             {canShowOrganizationPlans ? (
@@ -766,13 +774,38 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
                 onAddSeatDialog={handleAddSeatDialog}
               />
             )}
-
-            {/* Team Members */}
           </>
         )}
         {visibleTab === 'members' && (
           <>
-            {members}
+            <TeamMembers
+              organization={displayOrganization}
+              currentUserEmail={session?.user?.email ?? ''}
+              isAdminOrOwner={adminOrOwner}
+              actionsDisabled={isPending}
+              pendingInvitationId={
+                pendingAction?.startsWith('cancel:') ? pendingAction.slice('cancel:'.length) : null
+              }
+              error={
+                actionFailure('role') ||
+                (actionError?.action.startsWith('cancel:') ? actionError.message : null)
+              }
+              onChangeRole={(userId, role) =>
+                runAction('role', () =>
+                  roleMutation.mutateAsync({ orgId: organizationId, userId, role })
+                )
+              }
+              onRemoveMember={handleRemoveMember}
+              onCancelInvitation={async (invitationId: string) => {
+                if (!displayOrganization?.id) return
+                await runAction(`cancel:${invitationId}`, () =>
+                  cancelInvitationMutation.mutateAsync({
+                    invitationId,
+                    orgId: displayOrganization.id,
+                  })
+                )
+              }}
+            />
             {/* Member Invitation Card */}
             {adminOrOwner && (
               <MemberInvitationCard
@@ -791,7 +824,7 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
                 }}
                 onWorkspaceToggle={handleWorkspaceToggle}
                 invitedWorkspaceCount={invitedWorkspaceCount}
-                canInviteMembers={canInviteMembers}
+                canInviteMembers={hasOrganizationBilling}
                 inviteUnavailableMessage={inviteUnavailableMessage}
                 seatLimited={seatLimited}
                 availableSeats={Math.max(0, (subscriptionData?.seats || 0) - usedSeats.used)}
@@ -799,7 +832,29 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
             )}
           </>
         )}
-        {visibleTab === 'workspaces' && workspaces}
+        {visibleTab === 'workspaces' && (
+          <WorkspaceBilling
+            billedWorkspaces={organizationBillingWorkspaces}
+            availableWorkspaces={availableOrganizationBillingWorkspaces}
+            hasOrganizationBilling={hasOrganizationBilling}
+            isLoading={
+              isLoadingOrganizationBillingWorkspaces ||
+              isLoadingAvailableOrganizationBillingWorkspaces
+            }
+            isPending={isPending}
+            pendingAction={pendingAction}
+            error={
+              pendingAction?.startsWith('assign:') || pendingAction?.startsWith('release:')
+                ? null
+                : actionError?.action.startsWith('assign:') ||
+                    actionError?.action.startsWith('release:')
+                  ? actionError.message
+                  : null
+            }
+            onAssignWorkspace={handleAssignWorkspaceBilling}
+            onReleaseWorkspace={handleReleaseWorkspaceBilling}
+          />
+        )}
         {actionError && (
           <p role='alert' className='text-destructive text-sm'>
             {actionError.message}
@@ -807,28 +862,6 @@ function SelectedTeam({ organizationId }: { organizationId: string }) {
         )}
       </div>
 
-      {editing && (
-        <TeamProfile
-          organization={displayOrganization}
-          suggestedName=''
-          onClose={() => setEditing(false)}
-        />
-      )}
-      {maintenance && (
-        <Dialog
-          open
-          onOpenChange={(open) => {
-            if (!open) setMaintenance(null)
-          }}
-        >
-          <DialogContent className='max-h-[80vh] overflow-y-auto'>
-            <DialogTitle>
-              {copy(maintenance === 'members' ? 'manageMembers' : 'manageWorkspaces')}
-            </DialogTitle>
-            {maintenance === 'members' ? members : workspaces}
-          </DialogContent>
-        </Dialog>
-      )}
       <RemoveMemberDialog
         open={removeMemberDialog.open}
         memberName={removeMemberDialog.memberName}

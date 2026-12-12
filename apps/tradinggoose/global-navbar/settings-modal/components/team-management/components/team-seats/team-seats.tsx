@@ -76,7 +76,10 @@ export function TeamSeats({
         onOpenChange(nextOpen)
       }}
     >
-      <DialogContent hideCloseButton={isLoading}>
+      <DialogContent
+        hideCloseButton={isLoading}
+        className='max-h-[calc(100dvh-2rem)] overflow-y-auto'
+      >
         <DialogHeader>
           <DialogTitle>{showCostBreakdown ? t('addSeats.title') : tier.displayName}</DialogTitle>
           {pricePerSeat !== null && (

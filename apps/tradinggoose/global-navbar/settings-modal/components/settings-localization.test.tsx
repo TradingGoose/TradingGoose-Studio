@@ -11,8 +11,9 @@ import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { Organization } from '@/lib/organization/types'
-import { getClientMessages } from '@/i18n/public-copy'
+import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
+import { SettingsModal } from '../settings-modal'
 import { UsageHeader } from './shared/usage-header'
 import { MemberInvitationCard } from './team-management/components/member-invitation-card/member-invitation-card'
 import { TeamSeatsOverview } from './team-management/components/team-seats-overview/team-seats-overview'
@@ -22,10 +23,13 @@ vi.unmock('next-intl')
 
 const mocks = vi.hoisted(() => ({
   organization: null as Organization | null,
+  listPending: false,
+  listError: null as Error | null,
   organizations: null as Organization[] | null,
   publicTiers: [] as PublicBillingTierDisplay[],
   billing: null as Record<string, unknown> | null,
   workspaces: [] as any[],
+  availableWorkspaces: [] as any[],
   refetch: vi.fn(),
   mutate: vi.fn(),
   nativeUpgrade: false,
@@ -33,8 +37,12 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/components/ui/select', () => ({
-  Select: ({ children, value, onValueChange }: any) => (
-    <select value={value} onChange={(event) => onValueChange(event.target.value)}>
+  Select: ({ children, value, onValueChange, disabled }: any) => (
+    <select
+      value={value}
+      disabled={disabled}
+      onChange={(event) => onValueChange(event.target.value)}
+    >
       {children}
     </select>
   ),
@@ -67,6 +75,8 @@ vi.mock('@/hooks/queries/organization', () => {
   return {
     organizationKeys: { lists: () => ['organizations', 'list'] },
     useOrganizations: () => ({
+      isPending: mocks.listPending,
+      error: mocks.listError,
       data: {
         organizations: mocks.organizations ?? (mocks.organization ? [mocks.organization] : []),
         activeOrganization: mocks.organization,
@@ -75,7 +85,10 @@ vi.mock('@/hooks/queries/organization', () => {
     useOrganization: () => ({ data: mocks.organization, isLoading: false }),
     useOrganizationBilling: () => ({ data: mocks.billing, isLoading: false }),
     useOrganizationBillingWorkspaces: () => ({ data: mocks.workspaces, isLoading: false }),
-    useAvailableOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
+    useAvailableOrganizationBillingWorkspaces: () => ({
+      data: mocks.availableWorkspaces,
+      isLoading: false,
+    }),
     organizationMutationOptions: {
       inviteMember: mutation,
       removeMember: mutation,
@@ -109,7 +122,9 @@ vi.mock('@/hooks/queries/private-tier-access', () => ({
 }))
 
 vi.mock('./team-management/components', async () => ({
-  MemberInvitationCard: () => null,
+  MemberInvitationCard: (
+    await import('./team-management/components/member-invitation-card/member-invitation-card')
+  ).MemberInvitationCard,
   RemoveMemberDialog: () => null,
   TeamMembers: (await import('./team-management/components/team-members/team-members')).TeamMembers,
   TeamSeats: (await import('./team-management/components/team-seats/team-seats')).TeamSeats,
@@ -134,8 +149,11 @@ describe('settings localization', () => {
     mocks.publicTiers = []
     mocks.organizations = null
     mocks.organization = null
+    mocks.listPending = false
+    mocks.listError = null
     mocks.billing = null
     mocks.workspaces = []
+    mocks.availableWorkspaces = []
     mocks.nativeUpgrade = false
     mocks.nativeSubscription = null
     queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
@@ -169,6 +187,19 @@ describe('settings localization', () => {
     })
   }
 
+  async function openTeamActions() {
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click()
+    )
+  }
+
+  const openTeamTab = (name: string) =>
+    act(async () =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+        .find((tab) => tab.textContent === name)!
+        .click()
+    )
+
   it.each([
     ['en', 'Manage team billing', 'Billing'],
     ['es', 'Administrar facturación del equipo', 'Facturación'],
@@ -177,6 +208,7 @@ describe('settings localization', () => {
     mocks.organization = {
       id: 'org-1',
       name: 'Design team',
+      stripeCustomerId: 'cus_team',
       slug: 'design-team',
       createdAt: '2025-06-15T12:00:00Z',
       members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
@@ -200,41 +232,75 @@ describe('settings localization', () => {
 
     await render(locale, <TeamManagement />)
 
-    expect(container.textContent).toContain(title)
+    expect(container.textContent).not.toContain(title)
     expect(container.textContent).toContain(role)
     if (locale !== 'en') {
       expect(container.textContent).not.toContain('Organization plans')
       expect(container.textContent).not.toContain('Team ID:')
       expect(container.textContent).not.toContain('licensed seats')
     }
+    await openTeamActions()
+    expect(document.querySelector('[role="menu"]')?.textContent).toContain(title)
   })
 
-  it.each([true, false])(
-    'A8 keeps maintenance reachable with no subscription (billing enabled: %s)',
-    async (billingEnabled) => {
+  it.each(
+    [true, false].flatMap((billingEnabled) =>
+      [null, 'cus_team'].flatMap((stripeCustomerId) =>
+        ['owner', 'admin', 'member'].map((role) => ({ billingEnabled, stripeCustomerId, role }))
+      )
+    )
+  )(
+    'A8 scopes team actions without a subscription (billing=$billingEnabled, customer=$stripeCustomerId, role=$role)',
+    async ({ billingEnabled, stripeCustomerId, role }) => {
       mocks.organization = {
         id: 'org-1',
         name: 'Team',
+        stripeCustomerId,
         slug: 'team',
         createdAt: '2025-01-01',
         members: [
-          { id: 'member-1', role: 'owner', user: { id: 'user-1', email: 'ana@example.com' } },
+          { id: 'member-1', role, user: { id: 'user-1', email: 'ana@example.com' } },
           { id: 'member-2', role: 'owner', user: { id: 'user-2', email: 'other@example.com' } },
         ],
       }
-      mocks.billing = { organizationId: 'org-1', billingEnabled, subscriptionTier: null }
+      mocks.billing = {
+        organizationId: 'org-1',
+        billingEnabled,
+        subscriptionTier: null,
+        billingBlocked: true,
+      }
       await render('en', <TeamManagement />)
       const tabs = [...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)
-      expect(tabs).toEqual(billingEnabled ? ['Billing'] : ['Members', 'Workspaces', 'Billing'])
-      expect(container.textContent?.includes('Manage team billing')).toBe(billingEnabled)
+      expect(tabs).toEqual(
+        role === 'member' ? ['Members', 'Billing'] : ['Members', 'Workspaces', 'Billing']
+      )
+      const canManageBilling = billingEnabled && Boolean(stripeCustomerId) && role === 'owner'
+      expect(container.textContent).not.toContain('Manage team billing')
+      expect(container.textContent?.includes('Resolve payment')).toBe(canManageBilling)
+      if (billingEnabled && role === 'owner')
+        expect(container.textContent).toContain('Organization plans')
       expect(container.textContent).not.toContain('Add Seat')
-      const actions = container.querySelector<HTMLButtonElement>(
-        'button[aria-label="Team actions"]'
-      )!
-      expect(actions).toBeTruthy()
-      await act(async () => actions.click())
-      expect(document.body.textContent).toContain('Manage members')
-      expect(document.body.textContent).toContain('Release workspaces')
+      if (role === 'member') {
+        expect(container.querySelector('[aria-label="Team actions"]')).toBeNull()
+      } else {
+        await openTeamActions()
+        const menu = document.querySelector('[role="menu"]')!
+        expect(menu.textContent?.includes('Manage team billing')).toBe(canManageBilling)
+        expect(menu.textContent).not.toMatch(/Manage members|Release workspaces/)
+        await act(async () =>
+          container.querySelector<HTMLButtonElement>('[aria-label="Team actions"]')!.click()
+        )
+      }
+      await openTeamTab('Members')
+      expect(container).toHaveTextContent('ana@example.com')
+      const email = [...container.querySelectorAll('input')].find(
+        (input) =>
+          input.placeholder ===
+          getPublicCopy('en').workspace.settingsModal.team.invitation.emailPlaceholder
+      )
+      if (role === 'member') expect(email).toBeUndefined()
+      else expect(email!.disabled).toBe(billingEnabled)
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
     }
   )
 
@@ -242,6 +308,7 @@ describe('settings localization', () => {
     const team = {
       id: 'A',
       name: 'Team A',
+      stripeCustomerId: 'cus_A',
       slug: 'a',
       createdAt: '2025-01-01',
       members: [
@@ -249,7 +316,10 @@ describe('settings localization', () => {
       ],
     } as Organization
     mocks.organization = team
-    mocks.organizations = [team, { ...team, id: 'B', name: 'Team B', slug: 'b' }]
+    mocks.organizations = [
+      team,
+      { ...team, id: 'B', name: 'Team B', slug: 'b', stripeCustomerId: null },
+    ]
     mocks.billing = {
       organizationId: 'A',
       billingEnabled: true,
@@ -258,49 +328,11 @@ describe('settings localization', () => {
     }
   }
   it.each([
-    { entry: 'Manage team billing', leave: 'switch' },
-    { entry: 'Resolve payment', leave: 'switch' },
-    { entry: 'Manage team billing', leave: 'unmount' },
-    { entry: 'Resolve payment', leave: 'unmount' },
-  ])(
-    'L6 ignores a delayed $entry response after team $leave at the navigation boundary',
-    async ({ entry, leave }) => {
-      portalTeam()
-      let finish!: (response: Response) => void
-      const fetch = vi.fn(
-        (_input: RequestInfo | URL, _init?: RequestInit) =>
-          new Promise<Response>((resolve) => {
-            finish = resolve
-          })
-      )
-      vi.stubGlobal('fetch', fetch)
-      await render('en', <TeamManagement />)
-      await act(async () =>
-        [...container.querySelectorAll('button')]
-          .find((button) => button.textContent === entry)!
-          .click()
-      )
-      expect(fetch).toHaveBeenCalledOnce()
-      const options = fetch.mock.calls[0][1] as RequestInit
-      expect(JSON.parse(options.body as string)).toEqual({ organizationId: 'A' })
-      if (leave === 'switch') {
-        mocks.organization = mocks.organizations![1]
-        mocks.billing = { organizationId: 'B', billingEnabled: true, subscriptionTier: null }
-        await act(async () => {
-          const select = container.querySelector('select')!
-          select.value = 'B'
-          select.dispatchEvent(new Event('change', { bubbles: true }))
-        })
-      } else await render('en', <div>closed</div>)
-      expect(options.signal?.aborted).toBe(true)
-      await act(async () => {
-        finish(new Response(JSON.stringify({ url: `${window.location.origin}/#portal-A` })))
-        await new Promise((resolve) => setTimeout(resolve, 0))
-      })
-      expect(window.location.hash).toBe('')
-    }
-  )
-  it.each([
+    { flow: 'Manage team billing', leave: 'switch' },
+    { flow: 'Resolve payment', leave: 'switch' },
+    { flow: 'Manage team billing', leave: 'unmount' },
+    { flow: 'Resolve payment', leave: 'unmount' },
+    { flow: 'Manage team billing', leave: 'stay' },
     { flow: 'checkout', leave: 'switch' },
     { flow: 'checkout', leave: 'unmount' },
     { flow: 'plan change', leave: 'switch' },
@@ -309,69 +341,75 @@ describe('settings localization', () => {
     { flow: 'plan change', leave: 'stay' },
     { flow: 'checkout', leave: 'unsafe URL' },
   ])(
-    'C4 native $flow navigates only for the mounted selected team ($leave)',
+    'L6/C4 $flow navigates only for the mounted selected team ($leave)',
     async ({ flow, leave }) => {
       portalTeam()
-      const tier: PublicBillingTierDisplay = {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'new-team-plan',
-        displayName: 'New team plan',
-        description: '',
-        isDefault: false,
-        ownerType: 'organization',
-        usageScope: 'pooled',
-        seatMode: 'fixed',
-        seatCount: 2,
-        monthlyPriceUsd: 20,
+      const native = flow === 'checkout' || flow === 'plan change'
+      if (native) {
+        const tier: PublicBillingTierDisplay = {
+          ...EMPTY_BILLING_TIER_SUMMARY,
+          id: 'new-team-plan',
+          displayName: 'New team plan',
+          description: '',
+          isDefault: false,
+          ownerType: 'organization',
+          usageScope: 'pooled',
+          seatMode: 'fixed',
+          seatCount: 2,
+          monthlyPriceUsd: 20,
+        }
+        mocks.publicTiers = [tier]
+        mocks.billing = {
+          organizationId: 'A',
+          billingEnabled: true,
+          subscriptionTier:
+            flow === 'plan change'
+              ? { ...tier, id: 'old-plan', hasStripeMonthlyPriceId: true }
+              : null,
+          subscriptionStatus: flow === 'plan change' ? 'active' : null,
+        }
+        mocks.nativeUpgrade = true
       }
-      mocks.publicTiers = [tier]
-      mocks.billing = {
-        organizationId: 'A',
-        billingEnabled: true,
-        subscriptionTier:
-          flow === 'plan change'
-            ? { ...tier, id: 'old-plan', hasStripeMonthlyPriceId: true }
-            : null,
-        subscriptionStatus: flow === 'plan change' ? 'active' : null,
-      }
-      mocks.nativeUpgrade = true
       let finish!: (response: Response) => void
       let submitted: Record<string, unknown> | undefined
+      let signal: AbortSignal | null | undefined
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-          if (String(url) === '/api/organizations') {
-            return Response.json({
-              organizations: [
-                { id: 'A', role: 'owner' },
-                { id: 'B', role: 'owner' },
-              ],
-            })
-          }
-          expect(String(url)).toContain('/subscription/upgrade')
+          if (String(url) === '/api/organizations')
+            return Response.json({ organizations: ['A', 'B'].map((id) => ({ id, role: 'owner' })) })
+          expect(String(url)).toContain(native ? '/subscription/upgrade' : '/api/billing/portal')
           submitted = JSON.parse(init!.body as string)
+          signal = init?.signal
           return new Promise<Response>((resolve) => {
             finish = resolve
           })
         })
       )
-      // Exercise Better Auth's real response redirect plugin; mock only its transport.
-      mocks.nativeSubscription = createAuthClient({
-        baseURL: window.location.origin,
-        plugins: [stripeClient({ subscription: true })],
-      }).subscription
+      if (native) {
+        // Exercise Better Auth's real response redirect plugin; mock only its transport.
+        mocks.nativeSubscription = createAuthClient({
+          baseURL: window.location.origin,
+          plugins: [stripeClient({ subscription: true })],
+        }).subscription
+      }
       await render('en', <TeamManagement />)
+      if (flow === 'Manage team billing') await openTeamActions()
       await act(async () => {
-        ;[...container.querySelectorAll('button')]
-          .find((button) => button.textContent === 'Choose plan')!
+        ;[...document.querySelectorAll<HTMLElement>('button, [role="menuitem"]')]
+          .find((button) => button.textContent === (native ? 'Choose plan' : flow))!
           .click()
         await vi.waitFor(() => expect(submitted).toBeDefined())
       })
-      expect(submitted).toMatchObject({
-        referenceId: 'A',
-        customerType: 'organization',
-        disableRedirect: true,
-      })
+      expect(submitted).toEqual(
+        native
+          ? expect.objectContaining({
+              referenceId: 'A',
+              customerType: 'organization',
+              disableRedirect: true,
+            })
+          : { organizationId: 'A' }
+      )
       if (leave === 'switch') {
         mocks.organization = mocks.organizations![1]
         mocks.billing = { organizationId: 'B', billingEnabled: true, subscriptionTier: null }
@@ -380,18 +418,24 @@ describe('settings localization', () => {
           select.value = 'B'
           select.dispatchEvent(new Event('change', { bubbles: true }))
         })
+        expect(container.textContent).not.toContain('Resolve payment')
+        await openTeamActions()
+        expect(document.querySelector('[role="menu"]')).not.toHaveTextContent('Manage team billing')
       } else if (leave === 'unmount') await render('en', <div>closed</div>)
+      if (!native) expect(signal?.aborted).toBe(leave !== 'stay')
       await act(async () => {
         finish(
           Response.json({
             url:
-              leave === 'unsafe URL' ? 'javascript:void(0)' : `${window.location.origin}/#native-A`,
+              leave === 'unsafe URL'
+                ? 'javascript:void(0)'
+                : `${window.location.origin}/#billing-A`,
             redirect: !submitted!.disableRedirect,
           })
         )
         await new Promise((resolve) => setTimeout(resolve, 0))
       })
-      expect(window.location.hash).toBe(leave === 'stay' ? '#native-A' : '')
+      expect(window.location.hash).toBe(leave === 'stay' ? '#billing-A' : '')
     }
   )
 
@@ -406,37 +450,13 @@ describe('settings localization', () => {
     expect(window.location.hash).toBe('#personal')
     expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({})
   })
-  it('L6 still opens the selected team portal while mounted', async () => {
-    portalTeam()
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        async () => new Response(JSON.stringify({ url: `${window.location.origin}/#portal-A` }))
-      )
-    )
-    await render('en', <TeamManagement />)
-    await act(async () =>
-      [...container.querySelectorAll('button')]
-        .find((button) => button.textContent === 'Manage team billing')!
-        .click()
-    )
-    expect(window.location.hash).toBe('#portal-A')
-  })
-  it('L7 role rejection appears inside the inactive-team maintenance dialog', async () => {
+  it('L7 role rejection stays visible in the inactive-team Members tab', async () => {
     portalTeam()
     mocks.mutate.mockRejectedValueOnce(new Error('Team must retain an owner'))
     await render('en', <TeamManagement />)
-    await act(async () =>
-      container.querySelector<HTMLButtonElement>('button[aria-label="Team actions"]')!.click()
-    )
-    await act(async () =>
-      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-        .find((item) => item.textContent === 'Manage members')!
-        .click()
-    )
-    const dialog = document.querySelector('[role="dialog"]')!
+    await openTeamTab('Members')
     await act(async () => {
-      const role = dialog.querySelector('select')!
+      const role = container.querySelectorAll('select')[1]!
       role.value = 'member'
       role.dispatchEvent(new Event('change', { bubbles: true }))
       await new Promise((resolve) => setTimeout(resolve, 0))
@@ -445,35 +465,27 @@ describe('settings localization', () => {
       { orgId: 'A', userId: 'user-1', role: 'member' },
       expect.anything()
     )
-    expect(dialog.querySelector('[role="alert"]')?.textContent).toBeTruthy()
+    expect(container.querySelector('[role="alert"]')?.textContent).toBeTruthy()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
   it.each([true, false])(
-    'L8 shared workspace controls release the selected team workspace (active: %s)',
-    async (active) => {
+    'L8 workspace release stays accessible without a subscription (billing enabled: %s)',
+    async (billingEnabled) => {
       portalTeam()
-      mocks.billing!.billingEnabled = !active
+      mocks.billing!.billingEnabled = billingEnabled
       mocks.workspaces = [{ id: 'ws-A', name: 'Workspace A', ownerId: 'user-1' }]
+      mocks.availableWorkspaces = [{ id: 'personal', name: 'Personal', ownerId: 'user-1' }]
       mocks.mutate.mockResolvedValueOnce({ success: true })
       await render('en', <TeamManagement />)
-      if (active)
-        await act(async () =>
-          [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
-            .find((tab) => tab.textContent === 'Workspaces')!
-            .click()
-        )
-      else {
-        await act(async () =>
-          container.querySelector<HTMLButtonElement>('button[aria-label="Team actions"]')!.click()
-        )
-        await act(async () =>
-          [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-            .find((item) => item.textContent === 'Release workspaces')!
-            .click()
-        )
-      }
-      const surface = active ? container : document.querySelector('[role="dialog"]')!
+      await openTeamTab('Workspaces')
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      expect(
+        [...container.querySelectorAll('button')].find(
+          (button) => button.textContent === 'Bill to organization'
+        )!.disabled
+      ).toBe(billingEnabled)
       await act(async () =>
-        [...surface.querySelectorAll('button')]
+        [...container.querySelectorAll('button')]
           .find((button) => button.textContent === 'Return to owner billing')!
           .click()
       )
@@ -689,23 +701,100 @@ describe('settings localization', () => {
     expect(mocks.mutate.mock.calls[0]?.[0]).toEqual({ orgId: 'org-1', seats: 3 })
   })
 
-  it.each([
-    ['es', 'Equipo de Ana'],
-    ['zh', 'Ana 的团队'],
-  ] as const)(
-    'uses the selected language for the default team name in %s',
-    async (locale, name) => {
-      await render(locale, <TeamManagement />)
+  it.each(
+    ['en', 'es', 'zh'].flatMap((locale) =>
+      [false, true].map((hasTeams) => ({ locale: locale as LocaleCode, hasTeams }))
+    )
+  )(
+    'creation keeps its header and focus in one dialog ($locale, existing teams: $hasTeams)',
+    async ({ locale, hasTeams }) => {
+      if (hasTeams) portalTeam()
+      const copy = getPublicCopy(locale).workspace.settingsModal.team
+      await render(
+        locale,
+        <SettingsModal open onOpenChange={vi.fn()} title='Team Management'>
+          <TeamManagement />
+        </SettingsModal>
+      )
+      const dialog = document.querySelector<HTMLElement>('[role=dialog]')!
+      if (!hasTeams) {
+        expect(dialog).toHaveTextContent(copy.empty.title)
+        expect(dialog).toHaveTextContent(copy.empty.description)
+        expect(dialog.querySelector('select')).toBeNull()
+      }
       await act(async () =>
-        container
-          .querySelector<HTMLButtonElement>(
-            `[aria-label="${locale === 'es' ? 'Crear equipo' : '创建团队'}"]`
-          )!
+        [...dialog.querySelectorAll('button')]
+          .find((b) => b.textContent === copy.profile.create)!
           .click()
       )
-      expect(document.querySelector<HTMLInputElement>('#team-profile-name')?.value).toBe(name)
+      expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1)
+      expect(dialog.querySelector('#team-profile-name')).toHaveValue(
+        copy.defaultTeamName.replace('{name}', 'Ana')
+      )
+      expect(dialog.querySelector('#team-profile-name')).toHaveFocus()
+      expect(dialog.querySelector('#team-profile-slug')).toBeTruthy()
+      expect(dialog.querySelector('select')).toBeDisabled()
+      expect(
+        [...dialog.querySelectorAll('button')].find((b) => b.textContent === copy.profile.create)
+      ).toBeDisabled()
+      expect(dialog).not.toHaveTextContent(copy.empty.title)
+      await act(async () =>
+        [...dialog.querySelectorAll('button')]
+          .find((b) => b.textContent === copy.profile.cancel)!
+          .click()
+      )
+      expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1)
+      if (!hasTeams) expect(dialog).toHaveTextContent(copy.empty.title)
+      expect(dialog.querySelector('#team-profile-name')).toBeNull()
+      await vi.waitFor(() =>
+        expect(
+          [...dialog.querySelectorAll('button')].find((b) => b.textContent === copy.profile.create)
+        ).toHaveFocus()
+      )
     }
   )
+
+  it.each(['loading', 'error'])('does not present %s teams as an empty account', async (state) => {
+    mocks.listPending = state === 'loading'
+    mocks.listError = state === 'error' ? new Error('List failed') : null
+    await render('en', <TeamManagement />)
+    expect(
+      container.querySelector(state === 'loading' ? '[role=status]' : '[role=alert]')
+    ).toBeTruthy()
+    expect(container.textContent).not.toContain('No teams yet')
+    expect(container.querySelector('button')).toBeNull()
+  })
+
+  it('editing a team replaces its details inside the same dialog and Cancel restores them', async () => {
+    portalTeam()
+    await render(
+      'en',
+      <SettingsModal open onOpenChange={vi.fn()} title='Team Management'>
+        <TeamManagement />
+      </SettingsModal>
+    )
+    const dialog = document.querySelector<HTMLElement>('[role=dialog]')!
+    await act(async () =>
+      dialog.querySelector<HTMLButtonElement>('button[aria-label="Team actions"]')!.click()
+    )
+    await act(async () =>
+      [...document.querySelectorAll<HTMLElement>('[role=menuitem]')]
+        .find((item) => item.textContent === 'Edit team profile')!
+        .click()
+    )
+    expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1)
+    expect(dialog.querySelector('#team-profile-name')).toHaveValue(mocks.organization!.name)
+    expect(dialog.querySelector('button[aria-label="Team actions"]')).toBeNull()
+    await act(async () =>
+      [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Cancel')!.click()
+    )
+    expect(document.querySelectorAll('[role=dialog]')).toHaveLength(1)
+    expect(dialog.querySelector('#team-profile-name')).toBeNull()
+    expect(dialog.querySelector('button[aria-label="Team actions"]')).toBeTruthy()
+    await vi.waitFor(() =>
+      expect(dialog.querySelector('button[aria-label="Team actions"]')).toHaveFocus()
+    )
+  })
 
   it.each(['es', 'zh'] as const)(
     'localizes shared billing status and currency in %s',

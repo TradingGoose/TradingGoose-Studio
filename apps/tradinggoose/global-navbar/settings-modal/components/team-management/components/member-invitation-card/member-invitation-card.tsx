@@ -153,8 +153,8 @@ export function MemberInvitationCard({
       </div>
 
       {/* Main invitation input - clean layout */}
-      <div className='flex items-start gap-3'>
-        <div className='flex-1'>
+      <div className='flex flex-wrap items-start gap-3'>
+        <div className='min-w-0 flex-1 basis-full sm:basis-0'>
           <div>
             <Input
               placeholder={copy('emailPlaceholder')}

@@ -1913,6 +1913,7 @@
           "failed": "Unable to save username."
         },
         "profilePicture": "Profile Picture",
+        "uploadingImage": "Uploading image…",
         "profilePictureAlt": "Profile picture",
         "dropImage": "Drop an image or click to upload",
         "imageHint": "PNG or JPG, max 5MB",
@@ -2252,8 +2253,6 @@
         },
         "selectTeam": "Select team",
         "actions": "Team actions",
-        "manageMembers": "Manage members",
-        "manageWorkspaces": "Release workspaces",
         "manageBilling": "Manage team billing",
         "activateSso": "Use for SSO",
         "tabs": {
@@ -2261,13 +2260,20 @@
           "workspaces": "Workspaces",
           "billing": "Billing"
         },
+        "empty": {
+          "title": "No teams yet",
+          "description": "Create a team to collaborate and manage shared workspaces."
+        },
         "profile": {
+          "uploading": "Uploading logo…",
           "create": "Create team",
           "edit": "Edit team profile",
           "save": "Save",
           "cancel": "Cancel",
           "name": "Team display name",
-          "avatar": "Upload team avatar",
+          "logo": "Team logo",
+          "description": "Set your team’s display name and unique slug.",
+          "uploadFailed": "Unable to upload team logo.",
           "error": "Unable to save team",
           "slug": "Team slug",
           "invalidSlug": "Use only lowercase letters, numbers, hyphens and underscores for the team slug.",

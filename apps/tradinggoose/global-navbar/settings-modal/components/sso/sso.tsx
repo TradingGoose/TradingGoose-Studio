@@ -15,14 +15,12 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getOrganizationAccessState } from '@/lib/organization/access'
-import { getUserRole } from '@/lib/organization/utils'
 import { normalizeSsoDomains } from '@/lib/sso/domains'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { cn } from '@/lib/utils'
 import {
   organizationKeys,
-  useOrganizationBilling,
+  useCurrentOrganizationAccessState,
   useOrganizations,
 } from '@/hooks/queries/organization'
 
@@ -107,6 +105,7 @@ const initialForm = {
 
 export function SSO() {
   const { data } = useOrganizations()
+  const { ssoOrganizations, isPending, error: accessError } = useCurrentOrganizationAccessState()
   const session = useSession()
   const queryClient = useQueryClient()
   const copy = useTranslations('workspace.settingsModal.team')
@@ -114,8 +113,12 @@ export function SSO() {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const activeId = data?.activeOrganization?.id ?? ''
-  const targetId = selectedId || activeId
+  const targetId =
+    ssoOrganizations.find((org) => org.id === (selectedId || activeId))?.id ??
+    ssoOrganizations[0]?.id ??
+    ''
   async function activate() {
+    if (!targetId || pending || targetId === activeId) return
     setPending(true)
     setError(null)
     try {
@@ -131,17 +134,28 @@ export function SSO() {
       setPending(false)
     }
   }
+  if (!ssoOrganizations.length) {
+    if (isPending) return <SsoSkeleton />
+    if (!accessError) return null
+    return (
+      <div className='p-6'>
+        <Alert>
+          <AlertDescription>{copy('errors.loadFailed')}</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
   return (
-    <div className='h-full overflow-y-auto'>
+    <div>
       <div className='flex gap-2 px-6 pt-4'>
         <Select value={targetId} onValueChange={(id) => setSelectedId(id ?? '')} disabled={pending}>
           <SelectTrigger aria-label={copy('selectTeam')}>
             <SelectValue>
-              {data?.organizations.find((org) => org.id === targetId)?.name ?? copy('selectTeam')}
+              {ssoOrganizations.find((org) => org.id === targetId)?.name ?? copy('selectTeam')}
             </SelectValue>
           </SelectTrigger>
           <SelectContent>
-            {data?.organizations.map((org) => (
+            {ssoOrganizations.map((org) => (
               <SelectItem key={org.id} value={org.id}>
                 {org.name}
               </SelectItem>
@@ -156,17 +170,12 @@ export function SSO() {
         </Button>
       </div>
       {error && <p role='alert'>{error}</p>}
-      {!pending && <ActiveSSO key={activeId} />}
+      {!pending && targetId === activeId && <ActiveSSO key={activeId} />}
     </div>
   )
 }
 
 function ActiveSSO() {
-  const { data: session } = useSession()
-  const { data: organizationsData } = useOrganizations()
-  const activeOrganization = organizationsData?.activeOrganization
-  const activeOrganizationId = activeOrganization?.id
-  const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId || '')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [providerLoadError, setProviderLoadError] = useState<string | null>(null)
@@ -194,32 +203,10 @@ function ActiveSSO() {
   })
   const [showErrors, setShowErrors] = useState(false)
 
-  const userEmail = session?.user?.email
-  const userRole = getUserRole(activeOrganization, userEmail)
-  const isOwner = userRole === 'owner'
-  const isAdmin = userRole === 'admin'
-  const organizationAccess = getOrganizationAccessState({
-    billingEnabled:
-      organizationBillingData?.billingEnabled ??
-      organizationsData?.billingData?.data?.billingEnabled ??
-      true,
-    hasOrganization: Boolean(activeOrganizationId),
-    isOrganizationAdmin: isOwner || isAdmin,
-    organizationTier: organizationBillingData?.subscriptionTier,
-  })
-  const shouldFetchProviders = Boolean(activeOrganizationId && organizationAccess.canConfigureSso)
-
   useEffect(() => {
     let cancelled = false
 
     const fetchProviders = async () => {
-      if (!shouldFetchProviders) {
-        setProviders([])
-        setProviderLoadError(null)
-        setIsLoadingProviders(false)
-        return
-      }
-
       try {
         setIsLoadingProviders(true)
         const response = await fetch('/api/auth/sso/providers')
@@ -258,41 +245,7 @@ function ActiveSSO() {
     return () => {
       cancelled = true
     }
-  }, [activeOrganizationId, shouldFetchProviders])
-
-  if (!activeOrganization) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>
-            You must be part of an organization to configure Single Sign-On.
-          </AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
-
-  if (!organizationAccess.canManageOrganization) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>
-            Only organization owners and admins can configure Single Sign-On settings.
-          </AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
-
-  if (!organizationAccess.canConfigureSso) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>Single Sign-On is not enabled for this billing tier.</AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
+  }, [])
 
   const validateProviderId = (value: string): string[] => {
     const out: string[] = []
@@ -558,7 +511,7 @@ function ActiveSSO() {
 
   if (providerLoadError) {
     return (
-      <div className='flex h-full items-center justify-center p-6'>
+      <div className='p-6'>
         <Alert variant='destructive'>
           <AlertDescription>{providerLoadError}</AlertDescription>
         </Alert>
@@ -570,8 +523,8 @@ function ActiveSSO() {
   const showStatus = hasProviders && !showConfigForm
 
   return (
-    <div className='flex h-full flex-col'>
-      <div className='flex-1 overflow-y-auto px-6 pt-4 pb-4'>
+    <div className='flex flex-col'>
+      <div className='px-6 pt-4 pb-4'>
         <div className='space-y-6'>
           {error && (
             <Alert variant='destructive' className='rounded-sm'>
@@ -1119,8 +1072,8 @@ function ActiveSSO() {
 
 function SsoSkeleton() {
   return (
-    <div className='flex h-full flex-col'>
-      <div className='flex-1 overflow-y-auto px-6 pt-4 pb-4'>
+    <div className='flex flex-col'>
+      <div className='px-6 pt-4 pb-4'>
         <div className='space-y-4'>
           {/* Provider type toggle */}
           <div className='space-y-1'>

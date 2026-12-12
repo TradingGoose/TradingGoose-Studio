@@ -1900,6 +1900,7 @@
           "failed": "无法保存用户名。"
         },
         "profilePicture": "个人头像",
+        "uploadingImage": "正在上传图片…",
         "profilePictureAlt": "个人头像",
         "dropImage": "拖放图片或点击上传",
         "imageHint": "PNG 或 JPG 格式，最大 5MB",
@@ -2239,8 +2240,6 @@
         },
         "selectTeam": "选择团队",
         "actions": "团队操作",
-        "manageMembers": "管理成员",
-        "manageWorkspaces": "移出工作区",
         "manageBilling": "管理团队账单",
         "activateSso": "用于单点登录",
         "tabs": {
@@ -2248,13 +2247,20 @@
           "workspaces": "工作区",
           "billing": "账单"
         },
+        "empty": {
+          "title": "暂无团队",
+          "description": "创建团队以协作并管理共享工作区。"
+        },
         "profile": {
+          "uploading": "正在上传团队图标…",
           "create": "创建团队",
           "edit": "编辑团队资料",
           "save": "保存",
           "cancel": "取消",
           "name": "团队显示名称",
-          "avatar": "上传团队头像",
+          "logo": "团队标志",
+          "description": "设置团队显示名称和唯一标识。",
+          "uploadFailed": "无法上传团队标志。",
           "error": "无法保存团队",
           "slug": "团队标识",
           "invalidSlug": "团队标识只能包含小写字母、数字、连字符和下划线。",

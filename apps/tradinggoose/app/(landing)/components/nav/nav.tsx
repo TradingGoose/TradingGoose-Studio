@@ -130,8 +130,9 @@ export default function Nav({
   const userAvatar = user?.image
   const userAvatarVersion = user?.updatedAt ? new Date(user.updatedAt).getTime() : null
   const showStandaloneLanguageSwitcher = variant !== 'landing' || !isAuthenticated
-  const { billingEnabled, canConfigureSso, canOpenTeamSettings } =
-    useCurrentOrganizationAccessState({ enabled: isAuthenticated })
+  const { billingEnabled, canOpenSso } = useCurrentOrganizationAccessState({
+    enabled: isAuthenticated,
+  })
 
   const openSettings = useCallback((section: SettingsSection) => {
     setActiveSettingsSection(section)
@@ -191,8 +192,7 @@ export default function Nav({
         userAvatarVersion={userAvatarVersion}
         onOpenSettings={openSettings}
         billingEnabled={billingEnabled}
-        canOpenTeamSettings={canOpenTeamSettings}
-        canConfigureSso={canConfigureSso}
+        canOpenSso={canOpenSso}
       />
     ) : null
 

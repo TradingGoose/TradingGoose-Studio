@@ -33,7 +33,7 @@ export function Service() {
   }
 
   return (
-    <div className='h-full px-6 py-4'>
+    <div className='px-6 py-4'>
       <MarketKeyPanel />
     </div>
   )

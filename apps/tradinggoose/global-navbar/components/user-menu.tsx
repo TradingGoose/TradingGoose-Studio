@@ -66,8 +66,7 @@ interface UserMenuProps {
   userId?: string | null
   onOpenSettings: (section: SettingsSection) => void
   billingEnabled: boolean
-  canOpenTeamSettings: boolean
-  canConfigureSso: boolean
+  canOpenSso: boolean
   canAccessSystemAdmin?: boolean
   sidebarTrigger?: boolean
 }
@@ -80,8 +79,7 @@ export function UserMenu({
   userId,
   onOpenSettings,
   billingEnabled,
-  canOpenTeamSettings,
-  canConfigureSso,
+  canOpenSso,
   canAccessSystemAdmin = false,
   sidebarTrigger = false,
 }: UserMenuProps) {
@@ -460,35 +458,19 @@ export function UserMenu({
           </DropdownMenuGroup>
         </>
       ) : null}
-      {canOpenTeamSettings || canConfigureSso ? (
-        <>
-          <DropdownMenuSeparator />
-          <DropdownMenuGroup>
-            {canOpenTeamSettings ? (
-              <DropdownMenuItem
-                closeOnClick={false}
-                onClick={() => {
-                  onOpenSettings('team')
-                }}
-              >
-                <Users />
-                {userMenuCopy.teamManagement}
-              </DropdownMenuItem>
-            ) : null}
-            {canConfigureSso ? (
-              <DropdownMenuItem
-                closeOnClick={false}
-                onClick={() => {
-                  onOpenSettings('sso')
-                }}
-              >
-                <LogIn />
-                {userMenuCopy.singleSignOn}
-              </DropdownMenuItem>
-            ) : null}
-          </DropdownMenuGroup>
-        </>
-      ) : null}
+      <DropdownMenuSeparator />
+      <DropdownMenuGroup>
+        <DropdownMenuItem closeOnClick={false} onClick={() => onOpenSettings('team')}>
+          <Users />
+          {userMenuCopy.teamManagement}
+        </DropdownMenuItem>
+        {canOpenSso && (
+          <DropdownMenuItem closeOnClick={false} onClick={() => onOpenSettings('sso')}>
+            <LogIn />
+            {userMenuCopy.singleSignOn}
+          </DropdownMenuItem>
+        )}
+      </DropdownMenuGroup>
       {canAccessSystemAdmin ? (
         <>
           <DropdownMenuSeparator />

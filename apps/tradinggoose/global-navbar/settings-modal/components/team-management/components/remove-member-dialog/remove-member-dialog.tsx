@@ -41,7 +41,10 @@ export function RemoveMemberDialog({
         onOpenChange(nextOpen)
       }}
     >
-      <DialogContent hideCloseButton={isPending}>
+      <DialogContent
+        hideCloseButton={isPending}
+        className='max-h-[calc(100dvh-2rem)] overflow-y-auto'
+      >
         <DialogHeader>
           <DialogTitle>
             {isSelfRemoval ? t('leaveOrganization') : t('removeTeamMember')}

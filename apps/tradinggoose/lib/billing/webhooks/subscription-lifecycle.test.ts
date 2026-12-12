@@ -1047,6 +1047,12 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
       plugins: [testUtils()],
     })
     const { headers } = await (await loginAuth.$context).test.login({ userId: 'owner-B' })
+    expect(
+      await configuredAuth.api.getFullOrganization({
+        headers,
+        query: { organizationId: 'org_123' },
+      })
+    ).toMatchObject({ id: 'org_123', stripeCustomerId: 'cus_team' })
     const orgPlugin = configuredAuth.options.plugins.find(
       (plugin) => plugin.id === 'organization'
     ) as ReturnType<typeof organization>

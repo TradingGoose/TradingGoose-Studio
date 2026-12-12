@@ -7,7 +7,6 @@ import { formatLocalizedNumber } from '@/i18n/formatters'
 interface WorkspaceBillingProps {
   billedWorkspaces: OrganizationWorkspaceRecord[]
   availableWorkspaces: OrganizationWorkspaceRecord[]
-  canManage: boolean
   hasOrganizationBilling: boolean
   isLoading: boolean
   isPending: boolean
@@ -77,7 +76,6 @@ function WorkspaceRow(props: {
 export function WorkspaceBilling({
   billedWorkspaces,
   availableWorkspaces,
-  canManage,
   hasOrganizationBilling,
   isLoading,
   isPending,
@@ -88,10 +86,6 @@ export function WorkspaceBilling({
 }: WorkspaceBillingProps) {
   const copy = useTranslations('workspace.settingsModal.team.billing')
   const locale = useLocale()
-  if (!canManage) {
-    return null
-  }
-
   if (isLoading) {
     return <WorkspaceBillingSkeleton />
   }

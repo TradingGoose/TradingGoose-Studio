@@ -3,7 +3,6 @@
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createRoot } from 'react-dom/client'
-import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const verification = vi.hoisted(() => ({
@@ -13,7 +12,7 @@ const verification = vi.hoisted(() => ({
 }))
 const mockUseSession = vi.fn()
 const mockUseOrganizations = vi.fn()
-const mockUseOrganizationBilling = vi.fn()
+const mockUseOrganizationAccess = vi.fn()
 
 vi.mock('@/components/ui', () => ({
   Alert: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -58,7 +57,7 @@ vi.mock('@/hooks/queries/organization', () => ({
       },
     }
   },
-  useOrganizationBilling: () => mockUseOrganizationBilling(),
+  useCurrentOrganizationAccessState: () => mockUseOrganizationAccess(),
 }))
 
 vi.mock('@/components/ui/select', () => ({
@@ -105,25 +104,18 @@ describe('SSO access guard', () => {
         },
       },
     })
-    mockUseOrganizationBilling.mockReturnValue({
-      data: {
-        billingEnabled: true,
-        subscriptionTier: {
-          ownerType: 'organization',
-          canConfigureSso: true,
-        },
-      },
-    })
+    mockUseOrganizationAccess.mockReturnValue({ ssoOrganizations: [{ id: 'org-1', name: 'Team' }] })
   })
 
-  it.each([null, 'A'])(
+  it.each([null, 'A', 'ineligible'])(
     'A20 explicitly activates B for SSO and refreshes providers (previous: %s)',
     async (previous) => {
-      const teams = ['A', 'B'].map((id) => ({
+      const teams = ['A', 'B', 'ineligible'].map((id) => ({
         id,
         name: id,
         members: [{ role: 'owner', user: { email: 'member@example.com' } }],
       }))
+      mockUseOrganizationAccess.mockReturnValue({ ssoOrganizations: teams.slice(0, 2) })
       let current = previous
       const refetch = vi.fn().mockResolvedValue(undefined)
       mockUseSession.mockReturnValue({
@@ -170,11 +162,13 @@ describe('SSO access guard', () => {
         )
         expect(verification.setActive).not.toHaveBeenCalled()
         const select = node.querySelector('select')!
+        expect([...select.options].map((option) => option.value)).toEqual(['A', 'B'])
         await act(async () => {
           select.value = 'B'
           select.dispatchEvent(new Event('change', { bubbles: true }))
         })
         expect(verification.setActive).not.toHaveBeenCalled()
+        expect(node.textContent).not.toContain('provider-A')
         const activate = [...node.querySelectorAll('button')].find(
           (button) => button.textContent === 'Use for SSO'
         )!
@@ -184,7 +178,7 @@ describe('SSO access guard', () => {
         expect(invalidate).toHaveBeenCalledWith({ queryKey: ['organizations'] })
         expect(node.textContent).toContain('provider-B')
         expect(node.textContent).not.toContain('provider-A')
-        expect(fetch).toHaveBeenCalledTimes(previous ? 2 : 1)
+        expect(fetch).toHaveBeenCalledTimes(previous === 'A' ? 2 : 1)
       } finally {
         await act(async () => root.unmount())
         queryClient.clear()
@@ -193,125 +187,40 @@ describe('SSO access guard', () => {
     }
   )
 
-  it('blocks non-admin org members from the self-hosted org SSO surface', async () => {
-    const { SSO } = await import('./sso')
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <SSO />
-      </QueryClientProvider>
-    )
+  it.each(['ineligible', 'loading', 'error'])(
+    'offers no activation or configuration controls when access is %s',
+    async (state) => {
+      mockUseOrganizationAccess.mockReturnValue({
+        ssoOrganizations: [],
+        isPending: state === 'loading',
+        error: state === 'error' ? new Error('Access lookup failed') : null,
+      })
+      const fetch = vi.fn()
+      vi.stubGlobal('fetch', fetch)
+      const node = document.createElement('div')
+      const root = createRoot(node)
+      const queryClient = new QueryClient()
+      const { SSO } = await import('./sso')
+      try {
+        await act(async () =>
+          root.render(
+            <QueryClientProvider client={queryClient}>
+              <SSO />
+            </QueryClientProvider>
+          )
+        )
+        expect(node.querySelector('button, select, input, form')).toBeNull()
+        expect(node.innerHTML === '').toBe(state === 'ineligible')
+        expect(fetch).not.toHaveBeenCalled()
+        expect(verification.setActive).not.toHaveBeenCalled()
+      } finally {
+        await act(async () => root.unmount())
+        queryClient.clear()
+        vi.unstubAllGlobals()
+      }
+    }
+  )
 
-    expect(markup).toContain(
-      'Only organization owners and admins can configure Single Sign-On settings.'
-    )
-    expect(markup).not.toContain('Only the user who configured SSO can manage these settings.')
-  })
-
-  it('requires an active organization instead of falling back to personal SSO management', async () => {
-    mockUseOrganizations.mockReturnValue({
-      data: {
-        activeOrganization: null,
-      },
-    })
-
-    const { SSO } = await import('./sso')
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <SSO />
-      </QueryClientProvider>
-    )
-
-    expect(markup).toContain('You must be part of an organization to configure Single Sign-On.')
-    expect(markup).not.toContain('Only the user who configured SSO can manage these settings.')
-  })
-
-  it('blocks org admins when the current billing tier cannot configure SSO', async () => {
-    mockUseSession.mockReturnValue({
-      data: {
-        user: {
-          id: 'user-1',
-          email: 'admin@example.com',
-        },
-      },
-    })
-    mockUseOrganizations.mockReturnValue({
-      data: {
-        activeOrganization: {
-          id: 'org-1',
-          members: [
-            {
-              role: 'admin',
-              user: {
-                email: 'admin@example.com',
-              },
-            },
-          ],
-        },
-      },
-    })
-    mockUseOrganizationBilling.mockReturnValue({
-      data: {
-        billingEnabled: true,
-        subscriptionTier: {
-          ownerType: 'organization',
-          canConfigureSso: false,
-        },
-      },
-    })
-
-    const { SSO } = await import('./sso')
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <SSO />
-      </QueryClientProvider>
-    )
-
-    expect(markup).toContain('Single Sign-On is not enabled for this billing tier.')
-  })
-
-  it('keeps org-admin SSO settings available when billing is disabled', async () => {
-    mockUseSession.mockReturnValue({
-      data: {
-        user: {
-          id: 'user-1',
-          email: 'admin@example.com',
-        },
-      },
-    })
-    mockUseOrganizations.mockReturnValue({
-      data: {
-        activeOrganization: {
-          id: 'org-1',
-          members: [
-            {
-              role: 'admin',
-              user: {
-                email: 'admin@example.com',
-              },
-            },
-          ],
-        },
-      },
-    })
-    mockUseOrganizationBilling.mockReturnValue({
-      data: {
-        billingEnabled: false,
-        subscriptionTier: null,
-      },
-    })
-
-    const { SSO } = await import('./sso')
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={new QueryClient()}>
-        <SSO />
-      </QueryClientProvider>
-    )
-
-    expect(markup).not.toContain('Single Sign-On is not enabled for this billing tier.')
-    expect(markup).not.toContain(
-      'Only organization owners and admins can configure Single Sign-On settings.'
-    )
-  })
   it('lets an owner retrieve the TXT value for every pending domain and verify the connection', async () => {
     mockUseOrganizations.mockReturnValue({
       data: {

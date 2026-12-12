@@ -11,21 +11,3 @@ export function isOrganizationSsoEnabled(
 ) {
   return !billingEnabled || (tier?.ownerType === 'organization' && canTierConfigureSso(tier))
 }
-
-export function getOrganizationAccessState(input: {
-  billingEnabled: boolean
-  hasOrganization: boolean
-  isOrganizationAdmin: boolean
-  organizationTier?: OrganizationAccessTier | null
-}) {
-  const canConfigureSso =
-    input.hasOrganization &&
-    input.isOrganizationAdmin &&
-    isOrganizationSsoEnabled(input.billingEnabled, input.organizationTier)
-
-  return {
-    canOpenTeamSettings: true,
-    canManageOrganization: input.hasOrganization && input.isOrganizationAdmin,
-    canConfigureSso,
-  }
-}

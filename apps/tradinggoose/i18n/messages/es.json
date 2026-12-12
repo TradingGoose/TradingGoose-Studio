@@ -1913,6 +1913,7 @@
           "failed": "No se pudo guardar el nombre de usuario."
         },
         "profilePicture": "Foto de perfil",
+        "uploadingImage": "Subiendo imagen…",
         "profilePictureAlt": "Foto de perfil",
         "dropImage": "Arrastre una imagen o haga clic para subir",
         "imageHint": "PNG o JPG, máximo 5 MB",
@@ -2252,8 +2253,6 @@
         },
         "selectTeam": "Seleccionar equipo",
         "actions": "Acciones del equipo",
-        "manageMembers": "Administrar miembros",
-        "manageWorkspaces": "Liberar espacios",
         "manageBilling": "Administrar facturación del equipo",
         "activateSso": "Usar para SSO",
         "tabs": {
@@ -2261,13 +2260,20 @@
           "workspaces": "Espacios",
           "billing": "Facturación"
         },
+        "empty": {
+          "title": "Todavía no tienes equipos",
+          "description": "Crea un equipo para colaborar y administrar espacios de trabajo compartidos."
+        },
         "profile": {
+          "uploading": "Subiendo logotipo…",
           "create": "Crear equipo",
           "edit": "Editar perfil del equipo",
           "save": "Guardar",
           "cancel": "Cancelar",
           "name": "Nombre visible del equipo",
-          "avatar": "Subir avatar del equipo",
+          "logo": "Logotipo del equipo",
+          "description": "Define el nombre visible y el slug único de tu equipo.",
+          "uploadFailed": "No se puede subir el logotipo del equipo.",
           "error": "No se pudo guardar el equipo",
           "slug": "Slug del equipo",
           "invalidSlug": "Usa solo letras minúsculas, números, guiones y guiones bajos en el slug del equipo.",

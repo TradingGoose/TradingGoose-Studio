@@ -311,6 +311,10 @@ describe('managed OAuth through the auth handler', () => {
 describe('Organization and SSO access', () => {
   beforeEach(() => {
     for (const table of Object.keys(tables)) tables[table] = []
+    vi.mocked(getBillingGateState).mockResolvedValue({
+      billingEnabled: false,
+      stripeConfigured: false,
+    })
   })
   afterEach(() => {
     vi.mocked(getOrganizationSubscription).mockReset()
@@ -361,6 +365,12 @@ describe('Organization and SSO access', () => {
 
   it('accepts 44-character provider IDs and rejects 45 on native SSO registration', async () => {
     const cookie = await signIn('sso-owner')
+    const created = await request(
+      '/organization/create',
+      { name: 'SSO team', slug: 'sso-team' },
+      cookie
+    )
+    const organization = await created.json()
     const issuer = 'https://idp.example.com'
     const providerId = 'a'.repeat(44)
     vi.stubGlobal('fetch', vi.fn())
@@ -382,8 +392,18 @@ describe('Organization and SSO access', () => {
         },
         cookie
       )
+    vi.mocked(getBillingGateState).mockResolvedValue({
+      billingEnabled: true,
+      stripeConfigured: true,
+    })
+    expect((await register(providerId)).status).toBe(403)
+    expect(tables.ssoProvider).toEqual([])
+    vi.mocked(getOrganizationSubscription, { partial: true, deep: true }).mockResolvedValue({
+      tier: { ownerType: 'organization', canConfigureSso: true },
+    })
     expect((await register(providerId)).status).toBe(200)
     expect(tables.ssoProvider[0].domain).toBe('example.com,example.org')
+    expect(tables.ssoProvider[0].organizationId).toBe(organization.id)
     expect((await register('empty-domains', ' , , ')).status).toBe(400)
     const rejected = await register(`${providerId}a`)
     expect(rejected.status).toBe(422)
@@ -409,9 +429,18 @@ describe('Organization and SSO access', () => {
       role: 'owner',
       createdAt: new Date(),
     })
-    for (const path of ['/sso/request-domain-verification', '/sso/verify-domain']) {
-      const call = () => request(path, { providerId: 'okta' }, cookie)
-      expect((await request(path, { providerId: 'okta' })).status).toBe(401)
+    for (const path of [
+      '/sso/get-provider',
+      '/sso/update-provider',
+      '/sso/delete-provider',
+      '/sso/request-domain-verification',
+      '/sso/verify-domain',
+    ]) {
+      const call = (session = cookie) =>
+        path === '/sso/get-provider'
+          ? request(`${path}?providerId=okta`, undefined, session)
+          : request(path, { providerId: 'okta', issuer: 'https://idp.example.test' }, session)
+      expect((await call('')).status).toBe(401)
       tables.session[0].activeOrganizationId = 'org-a'
       expect((await call()).status).toBe(404)
       tables.session[0].activeOrganizationId = 'org-b'
@@ -421,6 +450,8 @@ describe('Organization and SSO access', () => {
       })
       expect((await call()).status).toBe(403)
     }
+    expect(tables.ssoProvider).toHaveLength(1)
+    expect(tables.ssoProvider[0].issuer).toBeUndefined()
     expect(
       (await request('/sso/request-domain-verification', { providerId: 'okta' }, cookie)).status
     ).toBe(201)
