@@ -5071,7 +5071,7 @@ describe('Copilot background execution and native history', () => {
       })
     }
   )
-  it.each(['before worker start', 'during Studio readback'])(
+  it.each(['before worker start', 'during Studio readback', 'during replay delivery'])(
     'keeps an admitted workflow available to Stop after a readback is interrupted %s',
     async (interruption) => {
       setModel(workflowCall)
@@ -5086,6 +5086,19 @@ describe('Copilot background execution and native history', () => {
       const [job] = m.jobs.values()
       if (interruption === 'before worker start') {
         await finalizeCopilotJob(job.payload, 'Interrupted before readback')
+      } else if (interruption === 'during replay delivery') {
+        m.executionLog.mockResolvedValueOnce({
+          executionId: nativeToolCallId(target),
+          level: 'info',
+          startedAt: new Date(),
+          endedAt: new Date(),
+          totalDurationMs: 1,
+          executionData: { finalOutput: { done: true } },
+        })
+        const blobs = (await m.storage.getStore('blobs'))!
+        vi.spyOn(blobs, 'put').mockRejectedValueOnce(new Error('Replay storage write failed'))
+        await executeJob(job.id)
+        expect((await readCopilotJob(scope, run.threadId))?.status).toBe('failed')
       } else {
         const entered = deferred()
         const finish = deferred()
@@ -5218,6 +5231,71 @@ describe('Copilot background execution and native history', () => {
     })
     expect(m.route).not.toHaveBeenCalled()
   })
+  it.each(['private dispatch', 'approval', 'following approval'] as const)(
+    'recovers a %s after tool-display replay persistence fails',
+    async (failure) => {
+      m.triggerState.mockResolvedValue({ mode: 'trigger' })
+      const approval = failure !== 'private dispatch'
+      const following = failure === 'following approval'
+      const search = { tool: 'search_online', args: { query: 'test' } }
+      setModel(
+        ...(following ? [search] : []),
+        approval
+          ? { tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Changed' } }
+          : search,
+        { text: 'Continued after replay failure' }
+      )
+      m.route.mockResolvedValue({
+        results: [],
+        query: 'test',
+        type: 'search',
+        totalResults: 0,
+        source: 'exa',
+      })
+      const blobs = (await m.storage.getStore('blobs'))!
+      const put = blobs.put.bind(blobs)
+      const failedWrite = following ? 4 : 2
+      let writes = 0
+      vi.spyOn(blobs, 'put').mockImplementation(async (entry) => {
+        if (++writes === failedWrite) throw new Error('Replay storage write failed')
+        await put(entry)
+      })
+      const { result } = await message({ accessLevel: approval ? 'limited' : 'full' })
+      expect(result).toMatchObject({ status: 'failed', error: { code: 'GENERATION_FAILED' } })
+      if (result.status !== 'failed' || !('pending' in result))
+        throw new Error(JSON.stringify(result))
+      expect(writes).toBe(failedWrite)
+      const { threadId, runId } = result
+      restart()
+      if (approval) {
+        expect(result.pending).toMatchObject([
+          { stage: 'approval', target: { toolName: 'rename_workflow', runId } },
+        ])
+        expect(await pending(threadId)).toEqual(result.pending)
+        expect(
+          (await command({ command: 'tool.decline', target: result.pending[0].target })).result
+        ).toMatchObject({ status: 'success', text: 'Continued after replay failure' })
+      } else {
+        expect(result.pending).toEqual([])
+        const next = await message({ threadId })
+        expect(next.response.status).toBe(202)
+        expect(next.result).toMatchObject({
+          status: 'success',
+          text: 'Continued after replay failure',
+        })
+        expect(
+          await (await m.storage.getStore('workflows'))!.getWorkflowRunById({ runId })
+        ).toBeNull()
+      }
+      expect(
+        (await m.agent.listSuspendedRuns({ threadId, ...nativeConversationIdentity(scope) })).runs
+      ).toEqual([])
+      expect(await threadClaims()).toHaveLength(0)
+      expect(m.route).toHaveBeenCalledTimes(following ? 1 : 0)
+      expect(m.contacts).toHaveLength(following ? 3 : 2)
+    }
+  )
+
   it.each(['private dispatch', 'following approval'] as const)(
     'recovers a real %s after its first discovery read fails',
     async (failure) => {

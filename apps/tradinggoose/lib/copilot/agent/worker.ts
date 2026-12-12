@@ -91,7 +91,6 @@ async function* streamCopilotJob(
   let ownership: Awaited<ReturnType<typeof claimCopilotThread>> | undefined
   let canSettleJob = false
   let nativeStarting = false
-  let privatePending = false
   let nativeOutput: { getFullOutput(): Promise<{ finishReason?: string }> } | undefined
   let requestContext: ReturnType<typeof createCopilotRequestContext> | undefined
   let cancellationRequest: Promise<void> | undefined
@@ -349,10 +348,6 @@ async function* streamCopilotJob(
           } else if (event) yield event
         }
         if (part.type === 'error') streamError = part.payload.error
-        // A native pause can persist even if the following discovery read fails.
-        if (part.type === 'tool-call-approval') privatePending = false
-        if (part.type === 'tool-call-suspended')
-          privatePending = isStudioDispatch(part.payload.suspendPayload)
       }
       const error = streamError ?? (await output.error)
       if (error) throw error
@@ -362,7 +357,6 @@ async function* streamCopilotJob(
       const { runs } = await agent.listSuspendedRuns({ threadId, resourceId })
       const suspended = runs.find((item) => item.runId === runId)
       if (!suspended) {
-        privatePending = false
         const result = await output.getFullOutput()
         await prepared.complete(result)
         getNativeFinalText(result)
@@ -373,12 +367,10 @@ async function* streamCopilotJob(
         (item) => !item.requiresApproval && isStudioDispatch(item.suspendPayload)
       )
       if (!call) {
-        privatePending = false
         if (madeModelRequest) await prepared.usage.verifyComplete()
         outcome = { status: 'suspended' }
         break
       }
-      privatePending = true
       if (!call.toolCallId || !call.toolName)
         throw new NativeTargetError('Suspended Copilot tool is unavailable', 409)
       await transferTool(
@@ -415,12 +407,29 @@ async function* streamCopilotJob(
       if (
         ownership &&
         run &&
-        (signal.aborted || ((privatePending || selected) && outcome.status === 'failed')) &&
+        (signal.aborted || outcome.status === 'failed') &&
         !ownership.signal.aborted &&
         !(await hasPendingWorkflowReadback(scope, threadId, await readCurrentJob()))
       ) {
-        await ownership.renew()
-        await ownership.run(() => deleteCopilotRunSnapshot(run!.runId))
+        let discard = signal.aborted || !!selected
+        if (!discard) {
+          // Replay delivery can fail before suspension chunks arrive; inspect the drained snapshot.
+          const { runs } = await (await getCopilotAgent()).listSuspendedRuns({
+            threadId,
+            ...nativeConversationIdentity(scope),
+          })
+          discard = runs.some(
+            (suspended) =>
+              suspended.runId === runId &&
+              suspended.toolCalls.every(
+                (call) => !call.requiresApproval && isStudioDispatch(call.suspendPayload)
+              )
+          )
+        }
+        if (discard) {
+          await ownership.renew()
+          await ownership.run(() => deleteCopilotRunSnapshot(run!.runId))
+        }
       }
     } finally {
       try {
