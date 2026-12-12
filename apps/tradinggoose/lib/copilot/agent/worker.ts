@@ -1,6 +1,7 @@
 import type { AgentExecutionOptions } from '@mastra/core/agent'
 import { publishAbortRequest } from '@mastra/core/agent/durable'
 import type { InputProcessor } from '@mastra/core/processors'
+import { realtimeStreams } from '@trigger.dev/core/v3'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import { COPILOT_CONTEXT_PART, type Scope, type Target } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
@@ -60,7 +61,7 @@ export async function executeCopilotJob(
   const cancellation = new AbortController()
   const output = streamCopilotJob(job, cancellation, abortSignal, mode)
   try {
-    if (mode === 'trigger') await copilotOutput.pipe(output).waitUntilComplete()
+    if (mode === 'trigger') await realtimeStreams.pipe(copilotOutput.id, output).wait()
     else
       for await (const _event of output) {
         /* Mastra delivers local output in-process. */
