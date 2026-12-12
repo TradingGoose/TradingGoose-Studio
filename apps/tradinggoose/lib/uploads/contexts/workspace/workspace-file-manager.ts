@@ -6,17 +6,14 @@
 import { db } from '@tradinggoose/db'
 import { workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import {
-  checkStorageQuota,
-  decrementStorageUsage,
-  incrementStorageUsage,
-} from '@/lib/billing/storage'
+import { checkStorageQuota, withWorkspaceStorage } from '@/lib/billing/storage'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
+  isWorkspaceFileKey,
   StorageAccessError,
 } from '@/lib/uploads/utils/file-utils'
 import type { UserFile } from '@/executor/types'
@@ -87,24 +84,23 @@ export async function uploadWorkspaceFile(
 
     logger.info(`Upload returned key: ${uploadResult.key}`)
 
-    await db.insert(workspaceFile).values({
-      id: fileId,
-      workspaceId,
-      name: fileName,
-      key: uploadResult.key, // This is what actually got stored in S3
-      size: fileBuffer.length,
-      type: contentType,
-      uploadedBy: userId,
-      uploadedAt: new Date(),
+    await withWorkspaceStorage([workspaceId], async (tx) => {
+      if (!(await checkWorkspaceAccess(workspaceId, userId, tx)).canWrite)
+        throw new StorageAccessError()
+      await tx.insert(workspaceFile).values({
+        id: fileId,
+        workspaceId,
+        name: fileName,
+        key: uploadResult.key, // This is what actually got stored in S3
+        size: fileBuffer.length,
+        type: contentType,
+        uploadedBy: userId,
+        uploadedAt: new Date(),
+      })
+    }).catch(async (error) => {
+      await deleteFile({ key: uploadResult.key, context: 'workspace' })
+      throw error
     })
-
-    logger.info(`Successfully uploaded workspace file: ${fileName} with key: ${uploadResult.key}`)
-
-    try {
-      await incrementStorageUsage(userId, fileBuffer.length, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
-    }
 
     const { getServePathPrefix } = await import('@/lib/uploads')
     const authorizedPath = `${getServePathPrefix()}${encodeURIComponent(uploadResult.key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId })}`
@@ -169,7 +165,7 @@ export async function listWorkspaceFiles(workspaceId: string): Promise<Workspace
     }))
   } catch (error) {
     logger.error(`Failed to list workspace files for ${workspaceId}:`, error)
-    return []
+    throw error
   }
 }
 
@@ -214,30 +210,29 @@ export async function deleteWorkspaceFile(
     throw new StorageAccessError()
   logger.info(`Deleting workspace file: ${fileId}`)
 
-  try {
-    const fileRecord = await getWorkspaceFile(workspaceId, fileId)
-    if (!fileRecord || fileRecord.workspaceId !== workspaceId || fileRecord.id !== fileId)
+  const fileRecord = await withWorkspaceStorage([workspaceId], async (tx) => {
+    if (!(await checkWorkspaceAccess(workspaceId, actorUserId, tx)).canWrite)
       throw new StorageAccessError()
-
-    await deleteFile({ key: fileRecord.key, context: 'workspace' })
-
-    await db
+    const [deleted] = await tx
       .delete(workspaceFile)
       .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
+      .returning()
+    return deleted
+  })
+  if (!fileRecord) return
+  logger.info('Workspace file logical deletion committed', { workspaceId, fileId })
 
-    try {
-      await decrementStorageUsage(fileRecord.uploadedBy, fileRecord.size, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
-    }
-
-    logger.info(`Successfully deleted workspace file: ${fileRecord.name}`)
+  try {
+    await deleteFile({ key: fileRecord.key, context: 'workspace' })
   } catch (error) {
-    logger.error(`Failed to delete workspace file ${fileId}:`, error)
-    if (error instanceof StorageAccessError) throw error
-    throw new Error(
-      `Failed to delete file: ${error instanceof Error ? error.message : 'Unknown error'}`
-    )
+    // shortcut: cleanup is best-effort; durable retries require a separate accepted contract.
+    logger.error('Workspace file cleanup failed after logical deletion', {
+      workspaceId,
+      fileId,
+      key: fileRecord.key,
+      context: 'workspace',
+      error,
+    })
   }
 }
 
@@ -247,20 +242,24 @@ export async function resolveAuthorizedWorkspaceFileReference(
   actorUserId: string | undefined
 ): Promise<WorkspaceFileRecord | null> {
   assertStorageReferenceAccess(reference)
-  const url = new URL(reference, 'https://storage-reference.invalid')
-  if (/^https?:/.test(reference) && !url.pathname.startsWith('/api/files/serve/')) return null
+  const url =
+    /^https?:\/\//i.test(reference) || reference.startsWith('/api/files/serve/')
+      ? new URL(reference, 'https://storage-reference.invalid')
+      : null
   const key = extractStorageKey(reference)
+  if (/^https?:/i.test(key)) return null
   const [file] = await db.select().from(workspaceFile).where(eq(workspaceFile.key, key)).limit(1)
   if (!file) {
-    if (url.searchParams.get('context') === 'workspace') throw new StorageAccessError()
+    if (isWorkspaceFileKey(key) || url?.searchParams.get('context') === 'workspace')
+      throw new StorageAccessError()
     return null
   }
   if (!actorUserId || !(await checkWorkspaceAccess(file.workspaceId, actorUserId)).hasAccess)
     throw new StorageAccessError()
   if (
-    (url.searchParams.has('workspaceId') &&
+    (url?.searchParams.has('workspaceId') &&
       url.searchParams.get('workspaceId') !== file.workspaceId) ||
-    (url.searchParams.has('fileId') && url.searchParams.get('fileId') !== file.id)
+    (url?.searchParams.has('fileId') && url.searchParams.get('fileId') !== file.id)
   )
     throw new StorageAccessError()
   return { ...file, path: reference }

@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { permissions, workspace } from '@tradinggoose/db/schema'
-import { desc, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, sql } from 'drizzle-orm'
 import { provisionDashboardLayoutForWorkspaceUserInTx } from '@/lib/dashboard-layouts/operations'
 import { buildWorkspaceAccessScope, type PermissionType } from '@/lib/permissions/utils'
 import { toWorkspaceApiRecord } from '@/lib/workspaces/billing-owner'
@@ -13,7 +13,7 @@ export async function getUserWorkspaces({ userId }: { userId: string }) {
   const userWorkspaces = await db
     .select({
       workspace: workspace,
-      permissionType: permissions.permissionType,
+      permissionType: workspaceAccess.permissionType,
     })
     .from(workspace)
     .leftJoin(permissions, workspaceAccess.permissionJoin)
@@ -21,7 +21,7 @@ export async function getUserWorkspaces({ userId }: { userId: string }) {
     .orderBy(desc(workspace.createdAt))
 
   return userWorkspaces.map(({ workspace: workspaceDetails, permissionType }) => {
-    const resolvedPermissionType = workspaceDetails.ownerId === userId ? 'admin' : permissionType
+    const resolvedPermissionType = permissionType
     if (!resolvedPermissionType) {
       throw new Error(`Expected workspace permission for ${workspaceDetails.id}`)
     }
@@ -46,7 +46,7 @@ export async function createDefaultWorkspaceForUser(userId: string, userName?: s
     const [existingWorkspace] = await tx
       .select()
       .from(workspace)
-      .where(eq(workspace.ownerId, userId))
+      .where(and(eq(workspace.ownerId, userId), eq(workspace.billingOwnerType, 'user')))
       .orderBy(desc(workspace.createdAt))
       .limit(1)
 

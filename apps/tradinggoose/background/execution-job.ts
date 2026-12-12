@@ -22,7 +22,7 @@ export function createBackgroundExecutionTask(
     run: async (
       payload: Pick<
         PendingExecutionTaskPayload,
-        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType'
+        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType' | 'source'
       >,
       { signal }
     ) => {
@@ -34,25 +34,29 @@ export function createBackgroundExecutionTask(
           { pendingExecutionId: payload.pendingExecutionId, executionType },
           signal
         )
-      if (executionType !== 'workflow') return execute()
-      const { withPendingWorkflowExecution } = await import('@/lib/execution/pending-execution')
-      return withPendingWorkflowExecution(payload.pendingExecutionId, execute)
+      const { withPendingWorkflowExecution, isWorkflowPendingExecution } = await import(
+        '@/lib/execution/pending-execution'
+      )
+      return isWorkflowPendingExecution({ executionType, source: payload.source })
+        ? withPendingWorkflowExecution(payload.pendingExecutionId, execute)
+        : execute()
     },
     onCancel:
-      executionType === 'workflow'
-        ? async ({ payload, ctx, runPromise }) => {
-            await runPromise.catch(() => undefined)
-            const { requestCancelledWorkflowSettlement } = await import(
+      executionType === 'document'
+        ? undefined
+        : async ({ payload, ctx, runPromise }) => {
+            const { isWorkflowPendingExecution, requestCancelledWorkflowSettlement } = await import(
               '@/lib/execution/pending-execution'
             )
+            if (!isWorkflowPendingExecution({ executionType, source: payload.source })) return
+            await runPromise.catch(() => undefined)
             await requestCancelledWorkflowSettlement(
               payload.pendingExecutionId,
               payload,
               Math.max(0, Date.now() - ctx.attempt.startedAt.getTime()),
               ctx.run.id
             )
-          }
-        : undefined,
+          },
   })
 }
 

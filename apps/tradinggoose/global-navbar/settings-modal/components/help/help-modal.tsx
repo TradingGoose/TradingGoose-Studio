@@ -313,7 +313,7 @@ export function HelpModal({ open, onOpenChange }: HelpModalProps) {
       open={open}
       onOpenChange={onOpenChange}
       title={tTitles('help')}
-      contentClassName='flex h-[75vh] flex-col p-0'
+      contentClassName='flex flex-col overflow-hidden p-0'
     >
       <form onSubmit={handleSubmit(onSubmit)} className='flex min-h-0 flex-1 flex-col'>
         <div

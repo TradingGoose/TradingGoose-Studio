@@ -102,10 +102,9 @@ export function GlobalNavbar({
   const activeNavItem = React.useMemo(() => navMain.find((item) => item.isActive), [navMain])
   const isAuthenticated = Boolean(sessionData?.user?.id)
   const shouldShowSkeleton = isSessionLoading
-  const { billingEnabled, canConfigureSso, canOpenTeamSettings } =
-    useCurrentOrganizationAccessState({
-      enabled: isAuthenticated && !isSessionLoading,
-    })
+  const { billingEnabled, canOpenSso } = useCurrentOrganizationAccessState({
+    enabled: isAuthenticated && !isSessionLoading,
+  })
   const [activeSettingsSection, setActiveSettingsSection] =
     React.useState<SettingsSection>('account')
   const [isSettingsModalOpen, setIsSettingsModalOpen] = React.useState(false)
@@ -133,15 +132,12 @@ export function GlobalNavbar({
       if (section === 'subscription' && !billingEnabled) {
         return 'account'
       }
-      if (section === 'team' && !canOpenTeamSettings) {
-        return 'account'
-      }
-      if (section === 'sso' && !canConfigureSso) {
+      if (section === 'sso' && !canOpenSso) {
         return 'account'
       }
       return section
     },
-    [billingEnabled, canConfigureSso, canOpenTeamSettings]
+    [billingEnabled, canOpenSso]
   )
 
   const openSettings = React.useCallback(
@@ -290,8 +286,7 @@ export function GlobalNavbar({
                 userAvatarVersion={userAvatarVersion}
                 onOpenSettings={openSettings}
                 billingEnabled={billingEnabled}
-                canOpenTeamSettings={canOpenTeamSettings}
-                canConfigureSso={canConfigureSso}
+                canOpenSso={canOpenSso}
                 canAccessSystemAdmin={isSystemAdmin && navigationMode !== 'admin'}
                 sidebarTrigger
               />

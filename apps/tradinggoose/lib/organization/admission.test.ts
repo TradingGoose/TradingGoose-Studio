@@ -3,11 +3,9 @@ import { betterAuth } from 'better-auth'
 import { organization } from 'better-auth/plugins'
 import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
-import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { authDatabase } from '@/lib/auth/database'
 import { ssoAdmission } from '@/lib/sso/options'
-import { PUT as accept } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
 const { transaction, seats, tables } = vi.hoisted(() => ({
@@ -18,6 +16,7 @@ const { transaction, seats, tables } = vi.hoisted(() => ({
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
   db: { transaction },
+  organizationAdmissionDb: { transaction },
 }))
 vi.mock('better-auth/adapters/drizzle', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')
@@ -27,7 +26,7 @@ vi.mock('@/lib/billing/validation/seat-management', () => ({ validateSeatAvailab
 vi.mock('@/lib/sso/management', () => ({
   requireOrganizationSsoEnabled: async () => ({ billingEnabled: true }),
 }))
-vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'user' } }) }))
+vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
 
 const execute = vi.fn<(statement: SQL) => Promise<void>>()
 const auth = betterAuth({
@@ -68,7 +67,7 @@ it('awaits the user and organization locks in order before admitting the writer'
   expect(write).toHaveBeenCalledExactlyOnceWith({ execute })
 })
 
-it('reuses membership in the same organization and refuses a different organization', async () => {
+it('A11 reuses membership in the same team while allowing a second team', async () => {
   const { adapter } = await auth.$context
   const join = (organizationId: string) =>
     adapter.create({
@@ -77,9 +76,9 @@ it('reuses membership in the same organization and refuses a different organizat
     })
   const member = await join('first')
   await expect(join('first')).resolves.toEqual(member)
-  await expect(join('second')).rejects.toMatchObject({ status: 'FORBIDDEN' })
-  expect(tables.member).toHaveLength(1)
-  expect(seats).toHaveBeenCalledOnce()
+  await expect(join('second')).resolves.toMatchObject({ organizationId: 'second' })
+  expect(tables.member).toHaveLength(2)
+  expect(seats).toHaveBeenCalledTimes(2)
 })
 
 it('preserves a pending invitation and refuses native provisioning when the last seat is occupied', async () => {
@@ -105,40 +104,4 @@ it('preserves a pending invitation and refuses native provisioning when the last
   seats.mockResolvedValue({ canInvite: false, reason: 'No available seats' })
   await expect(provision()).rejects.toMatchObject({ status: 'FORBIDDEN' })
   expect(tables.member).toHaveLength(0)
-})
-
-it('converts a reserved seat to membership once when acceptance is retried', async () => {
-  const invite = { id: 'invite', email: 'guest@example.com', role: 'admin', status: 'pending' }
-  const where = vi
-    .fn()
-    .mockReturnValueOnce({ for: async () => [invite] })
-    .mockResolvedValueOnce([{ email: invite.email }])
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([])
-    .mockReturnValueOnce({ for: async () => [{ ...invite, status: 'accepted' }] })
-  const values = vi.fn(() => ({ onConflictDoNothing: vi.fn() }))
-  const set = vi.fn(() => ({ where: vi.fn() }))
-  transaction.mockImplementation((callback) =>
-    callback({
-      execute,
-      select: () => ({ from: () => ({ where }) }),
-      insert: () => ({ values }),
-      update: () => ({ set }),
-    })
-  )
-  const confirm = () =>
-    accept(
-      new NextRequest('http://localhost/api/invitation', {
-        method: 'PUT',
-        body: JSON.stringify({ status: 'accepted' }),
-      }),
-      { params: Promise.resolve({ id: 'org', invitationId: invite.id }) }
-    )
-  expect((await confirm()).status).toBe(200)
-  expect((await confirm()).status).toBe(400)
-  expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'accepted' })
-  expect(values.mock.calls).toEqual([
-    [expect.objectContaining({ userId: 'user', organizationId: 'org', role: 'admin' })],
-    [{ userId: 'user', organizationId: 'org' }],
-  ])
 })

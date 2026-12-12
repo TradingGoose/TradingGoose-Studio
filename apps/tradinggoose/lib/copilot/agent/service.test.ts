@@ -156,6 +156,7 @@ vi.mock('next/server', async (original) => ({
 vi.mock('@/lib/copilot/process-contents', () => ({ processContextsServer: m.contexts }))
 vi.mock('@/lib/permissions/utils', () => ({
   checkWorkspaceAccess: (...args: unknown[]) => m.access(...args),
+  getUserEntityPermissions: vi.fn().mockResolvedValue('admin'),
 }))
 vi.mock('@/lib/billing/model-usage', () => ({
   beginWorkflowModelUsage: async () => false,

@@ -1,17 +1,28 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronDown, Copy, Eye, EyeOff } from 'lucide-react'
+import { useTranslations } from 'next-intl'
 import { Alert, AlertDescription, Button, Input, Label } from '@/components/ui'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getOrganizationAccessState } from '@/lib/organization/access'
-import { getUserRole } from '@/lib/organization/helpers'
 import { normalizeSsoDomains } from '@/lib/sso/domains'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { cn } from '@/lib/utils'
-import { useOrganizationBilling, useOrganizations } from '@/hooks/queries/organization'
+import {
+  organizationKeys,
+  useCurrentOrganizationAccessState,
+  useOrganizations,
+} from '@/hooks/queries/organization'
 
 const logger = createLogger('SSO')
 
@@ -93,11 +104,78 @@ const initialForm = {
 }
 
 export function SSO() {
-  const { data: session } = useSession()
-  const { data: organizationsData } = useOrganizations()
-  const activeOrganization = organizationsData?.activeOrganization
-  const activeOrganizationId = activeOrganization?.id
-  const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId || '')
+  const { data } = useOrganizations()
+  const { ssoOrganizations, isPending, error: accessError } = useCurrentOrganizationAccessState()
+  const session = useSession()
+  const queryClient = useQueryClient()
+  const copy = useTranslations('workspace.settingsModal.team')
+  const [selectedId, setSelectedId] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const activeId = data?.activeOrganization?.id ?? ''
+  const targetId =
+    ssoOrganizations.find((org) => org.id === (selectedId || activeId))?.id ??
+    ssoOrganizations[0]?.id ??
+    ''
+  async function activate() {
+    if (!targetId || pending || targetId === activeId) return
+    setPending(true)
+    setError(null)
+    try {
+      const result = await client.organization.setActive({ organizationId: targetId })
+      if (result.error) throw new Error(result.error.message)
+      await Promise.all([
+        session.refetch(),
+        queryClient.invalidateQueries({ queryKey: organizationKeys.all }),
+      ])
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : copy('errors.actionFailed'))
+    } finally {
+      setPending(false)
+    }
+  }
+  if (!ssoOrganizations.length) {
+    if (isPending) return <SsoSkeleton />
+    if (!accessError) return null
+    return (
+      <div className='p-6'>
+        <Alert>
+          <AlertDescription>{copy('errors.loadFailed')}</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
+  return (
+    <div>
+      <div className='flex gap-2 px-6 pt-4'>
+        <Select value={targetId} onValueChange={(id) => setSelectedId(id ?? '')} disabled={pending}>
+          <SelectTrigger aria-label={copy('selectTeam')}>
+            <SelectValue>
+              {ssoOrganizations.find((org) => org.id === targetId)?.name ?? copy('selectTeam')}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {ssoOrganizations.map((org) => (
+              <SelectItem key={org.id} value={org.id}>
+                {org.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          onClick={() => void activate()}
+          disabled={pending || !targetId || targetId === activeId}
+        >
+          {copy('activateSso')}
+        </Button>
+      </div>
+      {error && <p role='alert'>{error}</p>}
+      {!pending && targetId === activeId && <ActiveSSO key={activeId} />}
+    </div>
+  )
+}
+
+function ActiveSSO() {
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [providerLoadError, setProviderLoadError] = useState<string | null>(null)
@@ -125,32 +203,10 @@ export function SSO() {
   })
   const [showErrors, setShowErrors] = useState(false)
 
-  const userEmail = session?.user?.email
-  const userRole = getUserRole(activeOrganization, userEmail)
-  const isOwner = userRole === 'owner'
-  const isAdmin = userRole === 'admin'
-  const organizationAccess = getOrganizationAccessState({
-    billingEnabled:
-      organizationBillingData?.billingEnabled ??
-      organizationsData?.billingData?.data?.billingEnabled ??
-      true,
-    hasOrganization: Boolean(activeOrganizationId),
-    isOrganizationAdmin: isOwner || isAdmin,
-    organizationTier: organizationBillingData?.subscriptionTier,
-  })
-  const shouldFetchProviders = Boolean(activeOrganizationId && organizationAccess.canConfigureSso)
-
   useEffect(() => {
     let cancelled = false
 
     const fetchProviders = async () => {
-      if (!shouldFetchProviders) {
-        setProviders([])
-        setProviderLoadError(null)
-        setIsLoadingProviders(false)
-        return
-      }
-
       try {
         setIsLoadingProviders(true)
         const response = await fetch('/api/auth/sso/providers')
@@ -189,41 +245,7 @@ export function SSO() {
     return () => {
       cancelled = true
     }
-  }, [activeOrganizationId, shouldFetchProviders])
-
-  if (!activeOrganization) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>
-            You must be part of an organization to configure Single Sign-On.
-          </AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
-
-  if (!organizationAccess.canManageOrganization) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>
-            Only organization owners and admins can configure Single Sign-On settings.
-          </AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
-
-  if (!organizationAccess.canConfigureSso) {
-    return (
-      <div className='flex h-full items-center justify-center p-6'>
-        <Alert>
-          <AlertDescription>Single Sign-On is not enabled for this billing tier.</AlertDescription>
-        </Alert>
-      </div>
-    )
-  }
+  }, [])
 
   const validateProviderId = (value: string): string[] => {
     const out: string[] = []
@@ -489,7 +511,7 @@ export function SSO() {
 
   if (providerLoadError) {
     return (
-      <div className='flex h-full items-center justify-center p-6'>
+      <div className='p-6'>
         <Alert variant='destructive'>
           <AlertDescription>{providerLoadError}</AlertDescription>
         </Alert>
@@ -501,8 +523,8 @@ export function SSO() {
   const showStatus = hasProviders && !showConfigForm
 
   return (
-    <div className='flex h-full flex-col'>
-      <div className='flex-1 overflow-y-auto px-6 pt-4 pb-4'>
+    <div className='flex flex-col'>
+      <div className='px-6 pt-4 pb-4'>
         <div className='space-y-6'>
           {error && (
             <Alert variant='destructive' className='rounded-sm'>
@@ -1050,8 +1072,8 @@ export function SSO() {
 
 function SsoSkeleton() {
   return (
-    <div className='flex h-full flex-col'>
-      <div className='flex-1 overflow-y-auto px-6 pt-4 pb-4'>
+    <div className='flex flex-col'>
+      <div className='px-6 pt-4 pb-4'>
         <div className='space-y-4'>
           {/* Provider type toggle */}
           <div className='space-y-1'>

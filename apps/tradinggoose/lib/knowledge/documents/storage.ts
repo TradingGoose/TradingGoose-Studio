@@ -61,7 +61,7 @@ export async function copyKnowledgeDocumentFile({
 export async function deleteKnowledgeDocumentFiles(fileUrls: string[]) {
   const keys = new Set(
     fileUrls
-      .filter((fileUrl) => fileUrl.includes('/api/files/serve/'))
+      .filter((fileUrl) => !fileUrl.startsWith('data:') && fileUrl.includes('/api/files/serve/'))
       .map((fileUrl) => extractStorageKey(fileUrl))
   )
 

@@ -1,4 +1,3 @@
-import { Building2, UserRound } from 'lucide-react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -8,7 +7,6 @@ import { formatLocalizedNumber } from '@/i18n/formatters'
 interface WorkspaceBillingProps {
   billedWorkspaces: OrganizationWorkspaceRecord[]
   availableWorkspaces: OrganizationWorkspaceRecord[]
-  canManage: boolean
   hasOrganizationBilling: boolean
   isLoading: boolean
   isPending: boolean
@@ -54,17 +52,6 @@ function WorkspaceRow(props: {
       <div className='min-w-0 space-y-1'>
         <div className='flex items-center gap-2'>
           <span className='truncate font-medium text-sm'>{workspace.name}</span>
-          {workspace.billingOwner.type === 'organization' ? (
-            <span className='inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-[11px] text-blue-700'>
-              <Building2 className='h-3 w-3' />
-              {copy('organization')}
-            </span>
-          ) : (
-            <span className='inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground'>
-              <UserRound className='h-3 w-3' />
-              {copy('ownerBilling')}
-            </span>
-          )}
         </div>
         <p className='truncate text-muted-foreground text-xs'>
           {workspace.ownerName || workspace.ownerId}
@@ -89,7 +76,6 @@ function WorkspaceRow(props: {
 export function WorkspaceBilling({
   billedWorkspaces,
   availableWorkspaces,
-  canManage,
   hasOrganizationBilling,
   isLoading,
   isPending,
@@ -100,10 +86,6 @@ export function WorkspaceBilling({
 }: WorkspaceBillingProps) {
   const copy = useTranslations('workspace.settingsModal.team.billing')
   const locale = useLocale()
-  if (!canManage) {
-    return null
-  }
-
   if (isLoading) {
     return <WorkspaceBillingSkeleton />
   }

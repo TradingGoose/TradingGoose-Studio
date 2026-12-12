@@ -34,9 +34,6 @@ export function authDatabase(options: BetterAuthOptions): DBAdapter {
           select: input.select,
         })
         if (sameOrganization) return sameOrganization
-        if (await writer.findOne({ model: 'member', where, select: ['id'] })) {
-          throw new APIError('FORBIDDEN', { message: 'Already a member of an organization' })
-        }
 
         const source = (await hasRequestState()) ? await ssoAdmission.get() : null
         const provisioning =

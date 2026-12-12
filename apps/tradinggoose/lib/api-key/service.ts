@@ -5,6 +5,7 @@ import { and, eq, inArray, like, type SQL } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { env } from '@/lib/env'
 import { createLogger } from '@/lib/logs/console/logger'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 
 const logger = createLogger('ApiKeyService')
 const API_KEY_SECRET_PATTERN = /^[A-Za-z0-9_-]{32}$/
@@ -55,7 +56,10 @@ export async function resolveApiKeyForDeployment(
   if (!key || (key.expiresAt && key.expiresAt < new Date())) return null
   if (
     (key.type === 'personal' && key.userId === userId) ||
-    (key.type === 'workspace' && workspaceId && key.workspaceId === workspaceId)
+    (key.type === 'workspace' &&
+      workspaceId &&
+      key.workspaceId === workspaceId &&
+      (await checkWorkspaceAccess(workspaceId, key.userId)).canWrite)
   ) {
     return { id: key.id, name: key.name, type: key.type as ApiKeyType }
   }

@@ -31,7 +31,9 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
+  member: { role: 'member.role', organizationId: 'member.organizationId', userId: 'member.userId' },
   permissions: {
+    permissionType: 'permissions.permissionType',
     entityType: 'permissions.entityType',
     entityId: 'permissions.entityId',
     userId: 'permissions.userId',
@@ -53,10 +55,14 @@ vi.mock('@tradinggoose/db/schema', () => ({
   workspace: {
     id: 'workspace.id',
     ownerId: 'workspace.ownerId',
+    billingOwnerType: 'workspace.billingOwnerType',
+    billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
   },
 }))
 
 vi.mock('drizzle-orm', () => ({
+  sql: vi.fn((strings, ...values) => ({ strings, values, type: 'sql' })),
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   and: vi.fn((...conditions: unknown[]) => ({ conditions, type: 'and' })),
   eq: mocks.eq,
   or: vi.fn((...conditions: unknown[]) => ({ conditions, type: 'or' })),
@@ -114,6 +120,8 @@ describe('v1 execution route', () => {
       expect.objectContaining({
         id: 'workspace.id',
         ownerId: 'workspace.ownerId',
+        billingOwnerType: 'workspace.billingOwnerType',
+        billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
       }),
       {
         field: 'workspace.id',
@@ -125,7 +133,7 @@ describe('v1 execution route', () => {
       'permissions.entityId',
       'workflowExecutionLogs.workspaceId'
     )
-    expect(mocks.eq).toHaveBeenCalledWith('workspace.ownerId', 'user-1')
+    expect(mocks.eq).not.toHaveBeenCalledWith('workspace.ownerId', 'user-1')
     expect(mocks.eq).toHaveBeenCalledWith('workflowExecutionSnapshots.workspaceId', 'workspace-1')
     expect(await response.json()).toMatchObject({
       workflowId: 'deleted-workflow-1',

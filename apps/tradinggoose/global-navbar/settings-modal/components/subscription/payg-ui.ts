@@ -1,8 +1,3 @@
-export type PaygActivationErrorPayload = {
-  error?: string
-  code?: string | null
-}
-
 export type PersonalPaygPrimaryAction =
   | 'resolve_payment'
   | 'add_payment_method'
@@ -11,7 +6,6 @@ export type PersonalPaygPrimaryAction =
   | 'manage_billing'
 
 export type PersonalPaygUiState = {
-  badgeText: string
   primaryAction: PersonalPaygPrimaryAction
   showBadge: boolean
   showUsageLimitControl: boolean
@@ -39,34 +33,22 @@ export function getPersonalPaygUiState(params: {
 
   if (needsPaymentResolution) {
     return {
-      badgeText: 'Resolve Payment',
       primaryAction: 'resolve_payment',
       showBadge,
       showUsageLimitControl: false,
     }
   }
 
-  if (!params.hasPaymentMethodOnFile) {
-    return {
-      badgeText: 'Add Payment Method',
-      primaryAction: 'add_payment_method',
-      showBadge,
-      showUsageLimitControl: false,
-    }
+  if (!params.hasStripeSubscription && params.hasStripeMonthlyPriceId) {
+    return { primaryAction: 'activate_payg', showBadge, showUsageLimitControl: false }
   }
 
-  if (!params.hasStripeSubscription) {
-    return {
-      badgeText: 'Activate PAYG',
-      primaryAction: 'activate_payg',
-      showBadge,
-      showUsageLimitControl: false,
-    }
+  if (!params.hasPaymentMethodOnFile) {
+    return { primaryAction: 'add_payment_method', showBadge, showUsageLimitControl: false }
   }
 
   if (params.canEditUsageLimit) {
     return {
-      badgeText: 'Increase Limit',
       primaryAction: 'increase_limit',
       showBadge,
       showUsageLimitControl: true,
@@ -74,18 +56,8 @@ export function getPersonalPaygUiState(params: {
   }
 
   return {
-    badgeText: 'Manage Billing',
     primaryAction: 'manage_billing',
     showBadge,
     showUsageLimitControl: false,
   }
-}
-
-export function shouldOpenBillingPortalForPaygActivationError(
-  status: number,
-  payload: PaygActivationErrorPayload | null | undefined
-): boolean {
-  return (
-    status === 402 || (status === 409 && payload?.error === 'No default payment method on file')
-  )
 }

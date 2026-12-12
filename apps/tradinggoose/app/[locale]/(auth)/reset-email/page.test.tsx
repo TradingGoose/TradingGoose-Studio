@@ -4,8 +4,7 @@ import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getOrganizationAccessState } from '@/lib/organization/access'
-import { getUserRole } from '@/lib/organization/helpers'
+import { getUserRole } from '@/lib/organization/utils'
 import { PostHogAnalytics } from '@/lib/posthog'
 import { organizationKeys } from '@/hooks/queries/organization'
 import { getClientMessages, getPublicCopy } from '@/i18n/public-copy'
@@ -218,13 +217,6 @@ describe('localized account email change', () => {
       expect(container.querySelector('[role="status"]')).toHaveTextContent(newEmail)
       const role = getUserRole(observer.getCurrentResult().data, auth.user!.email)
       expect(role).toBe('owner')
-      expect(
-        getOrganizationAccessState({
-          billingEnabled: false,
-          hasOrganization: true,
-          isOrganizationAdmin: role === 'owner',
-        })
-      ).toMatchObject({ canManageOrganization: true, canConfigureSso: true })
     } finally {
       unsubscribe()
     }

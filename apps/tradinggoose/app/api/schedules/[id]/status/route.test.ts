@@ -19,6 +19,9 @@ const mockSchedule = {
 
 beforeEach(() => {
   vi.resetModules()
+  vi.doMock('@/lib/permissions/utils', () => ({
+    getUserEntityPermissions: vi.fn().mockResolvedValue('admin'),
+  }))
 
   vi.doMock('@/lib/logs/console/logger', () => ({
     createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
@@ -109,8 +112,10 @@ describe('Schedule Status API Route', () => {
     expect(data).toHaveProperty('error', 'Workflow not found')
   })
 
-  it('returns 403 when user is not owner of workflow', async () => {
-    mockScheduleStatusDb({ workflow: [{ userId: 'another-user' }] })
+  it('returns 403 without current workspace permission', async () => {
+    mockScheduleStatusDb({ workflow: [{ userId: 'user-id', workspaceId: 'workspace-id' }] })
+    const { getUserEntityPermissions } = await import('@/lib/permissions/utils')
+    vi.mocked(getUserEntityPermissions).mockResolvedValue(null)
 
     vi.doMock('@/lib/auth', () => ({
       getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),

@@ -69,6 +69,25 @@ describe('knowledge document storage', () => {
     )
   })
 
+  it('D2 inline deletion performs no object-storage I/O and inline copy remains unsupported', async () => {
+    await deleteKnowledgeDocumentFiles([
+      'data:text/plain;base64,aGVsbG8=',
+      'data:text/plain,/api/files/serve/not-an-object',
+    ])
+    expect(deleteFile).not.toHaveBeenCalled()
+    await expect(
+      copyKnowledgeDocumentFile({
+        sourceFileUrl: 'data:text/plain;base64,aGVsbG8=',
+        targetWorkspaceId: 'ws',
+        targetKnowledgeBaseId: 'kb',
+        filename: 'text.txt',
+        mimeType: 'text/plain',
+      })
+    ).rejects.toThrow('owned storage file')
+    expect(downloadFile).not.toHaveBeenCalled()
+    expect(uploadFile).not.toHaveBeenCalled()
+  })
+
   it('deletes unique owned internal document files without throwing on storage errors', async () => {
     vi.mocked(deleteFile).mockRejectedValueOnce(new Error('missing blob'))
 

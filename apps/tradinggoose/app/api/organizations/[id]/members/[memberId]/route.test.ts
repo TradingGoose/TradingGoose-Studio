@@ -1,124 +1,55 @@
-/**
- * @vitest-environment node
- */
+/** @vitest-environment node */
 import { NextRequest } from 'next/server'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, vi } from 'vitest'
 
-describe('Organization member DELETE route', () => {
-  const selectResults: any[][] = []
-  const deleteMock = vi.fn()
-  const selectMock = vi.fn(() => ({
-    from: vi.fn(() => ({
-      where: vi.fn(() => ({
-        limit: vi.fn(() => selectResults.shift() ?? []),
-      })),
-    })),
-  }))
-  const mockAssertWorkspaceOwnerCanLeaveBillingOrganization = vi.fn()
+const f = vi.hoisted(() => ({ change: vi.fn() }))
+vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'owner' } }) }))
+vi.mock('@/lib/organization/membership', () => ({
+  changeOrganizationMember: f.change,
+  MembershipError: class extends Error {
+    constructor(
+      message: string,
+      public status: number
+    ) {
+      super(message)
+    }
+  },
+}))
 
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-    selectResults.length = 0
+import { DELETE, PUT } from './route'
 
-    vi.doMock('@tradinggoose/db', () => ({
-      db: {
-        select: selectMock,
-        delete: deleteMock,
-        transaction: vi.fn(),
-      },
-      member: {
-        id: 'member.id',
-        userId: 'member.userId',
-        organizationId: 'member.organizationId',
-        role: 'member.role',
-        createdAt: 'member.createdAt',
-      },
-      subscription: {
-        referenceId: 'subscription.referenceId',
-        status: 'subscription.status',
-        cancelAtPeriodEnd: 'subscription.cancelAtPeriodEnd',
-        stripeSubscriptionId: 'subscription.stripeSubscriptionId',
-      },
-      user: {
-        id: 'user.id',
-        name: 'user.name',
-        email: 'user.email',
-      },
-      userStats: {
-        userId: 'userStats.userId',
-        currentPeriodCost: 'userStats.currentPeriodCost',
-        customUsageLimit: 'userStats.customUsageLimit',
-        customUsageLimitUpdatedAt: 'userStats.customUsageLimitUpdatedAt',
-        lastPeriodCost: 'userStats.lastPeriodCost',
-      },
-    }))
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({
-        user: {
-          id: 'user-1',
-          email: 'admin@example.com',
-          name: 'Admin',
-        },
+beforeEach(() => {
+  f.change.mockReset().mockResolvedValue({ userId: 'retained-owner', role: null })
+})
+const params = { params: Promise.resolve({ id: 'team', memberId: 'retained-owner' }) }
+it('A6 forwards retained owner removal using the custom user ID contract', async () => {
+  const response = await DELETE(
+    new NextRequest('http://localhost/api/member', { method: 'DELETE' }),
+    params
+  )
+  expect(response.status).toBe(200)
+  expect(f.change).toHaveBeenCalledExactlyOnceWith({
+    organizationId: 'team',
+    actorUserId: 'owner',
+    userId: 'retained-owner',
+    role: null,
+  })
+})
+it('A12 allows the owner role at the boundary and rejects unknown roles', async () => {
+  const put = (role: string) =>
+    PUT(
+      new NextRequest('http://localhost/api/member', {
+        method: 'PUT',
+        body: JSON.stringify({ role }),
       }),
-    }))
-
-    vi.doMock('@/lib/billing/core/usage', () => ({
-      getUserUsageData: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/billing/stripe-client', () => ({
-      requireStripeClient: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/billing/tiers', () => ({
-      hydrateSubscriptionsWithTiers: vi.fn(),
-      isIndividualPaidSubscription: vi.fn(),
-      isOrganizationSubscription: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn(() => ({
-        debug: vi.fn(),
-        error: vi.fn(),
-        info: vi.fn(),
-        warn: vi.fn(),
-      })),
-    }))
-
-    vi.doMock('@/lib/workspaces/billing-owner', () => ({
-      assertWorkspaceOwnerCanLeaveBillingOrganization:
-        mockAssertWorkspaceOwnerCanLeaveBillingOrganization,
-    }))
-  })
-
-  afterEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it('blocks removing a workspace owner who still has workspaces billed to the organization', async () => {
-    mockAssertWorkspaceOwnerCanLeaveBillingOrganization.mockRejectedValue(
-      new Error('Workspace owner must reassign billing before leaving the organization')
+      params
     )
-    selectResults.push([{ id: 'member-1', role: 'owner' }], [{ id: 'target-1', role: 'member' }])
-
-    const { DELETE } = await import('./route')
-    const response = await DELETE(
-      new NextRequest('http://localhost/api/organizations/org-1/members/user-2', {
-        method: 'DELETE',
-      }),
-      { params: Promise.resolve({ id: 'org-1', memberId: 'user-2' }) }
-    )
-
-    expect(response.status).toBe(409)
-    expect(await response.json()).toEqual({
-      error: 'Workspace owner must reassign billing before leaving the organization',
-    })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertWorkspaceOwnerCanLeaveBillingOrganization).toHaveBeenCalledWith({
-      organizationId: 'org-1',
-      workspaceOwnerId: 'user-2',
-    })
-  })
+  expect((await put('owner')).status).toBe(200)
+  expect((await put('super-admin')).status).toBe(400)
+  expect(f.change).toHaveBeenCalledOnce()
+})
+it('preserves lifecycle authorization status from the shared transaction', async () => {
+  const { MembershipError } = await import('@/lib/organization/membership')
+  f.change.mockRejectedValue(new MembershipError('Team must retain an owner', 409))
+  expect((await DELETE(new NextRequest('http://localhost/api/member'), params)).status).toBe(409)
 })

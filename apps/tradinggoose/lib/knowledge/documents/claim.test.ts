@@ -1,5 +1,11 @@
 import { db } from '@tradinggoose/db'
-import { document, embedding, pendingExecution, systemSettings } from '@tradinggoose/db/schema'
+import {
+  document,
+  embedding,
+  pendingExecution,
+  systemSettings,
+  workspace,
+} from '@tradinggoose/db/schema'
 import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -35,7 +41,9 @@ vi.mock('@tradinggoose/db', () => ({
 
 const selection = {
   from: vi.fn().mockReturnThis(),
+  innerJoin: vi.fn().mockReturnThis(),
   where: vi.fn().mockReturnThis(),
+  limit: vi.fn().mockReturnThis(),
   orderBy: vi.fn().mockReturnThis(),
   for: vi.fn(),
 }
@@ -78,7 +86,9 @@ it('returns saved state when optional Redis read coordination fails', async () =
 })
 
 it('atomically fails an expired queued document before reserving its retry', async () => {
-  selection.for.mockResolvedValueOnce([{ ...doc, processingStatus: 'pending' }])
+  selection.for
+    .mockResolvedValueOnce([{ ...doc, processingStatus: 'pending' }])
+    .mockResolvedValueOnce([{ id: 'space' }])
   await db.transaction(async (store) => {
     await failLockedDocument(store, marker as Parameters<typeof failLockedDocument>[1], 'Expired')
     expect(mutation.set).toHaveBeenCalledWith(
@@ -346,23 +356,38 @@ it.each([
       const draft = structuredClone(visible)
       const result = await run({
         select: () => ({
-          from: (table: unknown) => ({
-            where: (scope: SQL) => ({
-              for: (lock: string) => {
-                expect(lock).toBe('update')
-                if (table === document) return [{ ...doc, processingStatus: draft.status }]
-                expect(table).toBe(pendingExecution)
-                const { params } = dialect.sqlToQuery(scope)
-                const owner = draft.owner
-                return owner &&
-                  params.includes(owner.id) &&
-                  (!owner.payload.localDocumentNonce ||
-                    params.includes(owner.payload.localDocumentNonce))
-                  ? [owner]
-                  : []
-              },
-            }),
-          }),
+          from: (table: unknown) => {
+            if (table === workspace) {
+              const parent = {
+                innerJoin: () => parent,
+                where: () => parent,
+                limit: () => parent,
+                for: (lock: string, options: { of: unknown }) => {
+                  expect(lock).toBe('key share')
+                  expect(options.of).toBe(workspace)
+                  return [{ id: 'space' }]
+                },
+              }
+              return parent
+            }
+            return {
+              where: (scope: SQL) => ({
+                for: (lock: string) => {
+                  expect(lock).toBe('update')
+                  if (table === document) return [{ ...doc, processingStatus: draft.status }]
+                  expect(table).toBe(pendingExecution)
+                  const { params } = dialect.sqlToQuery(scope)
+                  const owner = draft.owner
+                  return owner &&
+                    params.includes(owner.id) &&
+                    (!owner.payload.localDocumentNonce ||
+                      params.includes(owner.payload.localDocumentNonce))
+                    ? [owner]
+                    : []
+                },
+              }),
+            }
+          },
         }),
         update: (table: unknown) => ({
           set: ({ processingStatus }: { processingStatus: string }) => ({

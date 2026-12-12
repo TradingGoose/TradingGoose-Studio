@@ -51,18 +51,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.json({ error: 'Workflow not found' }, { status: 404 })
     }
 
-    // Check authorization - either the user owns the workflow or has workspace permissions
-    let isAuthorized = workflowRecord.userId === session.user.id
-
-    // If not authorized by ownership and the workflow belongs to a workspace, check workspace permissions
-    if (!isAuthorized && workflowRecord.workspaceId) {
-      const userPermission = await getUserEntityPermissions(
-        session.user.id,
-        'workspace',
-        workflowRecord.workspaceId
-      )
-      isAuthorized = userPermission !== null
-    }
+    const permission = workflowRecord.workspaceId
+      ? await getUserEntityPermissions(session.user.id, 'workspace', workflowRecord.workspaceId)
+      : null
+    const isAuthorized = permission !== null
 
     if (!isAuthorized) {
       logger.warn(`[${requestId}] User not authorized to view this schedule: ${scheduleId}`)

@@ -35,9 +35,6 @@ const { tables, resolveDefinitions, registerClient, origin } = vi.hoisted(() => 
 
 vi.mock('@/lib/billing/core/organization', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/billing/core/organization')>()),
-  hasOrganizationMembership: vi.fn(async (userId: string) =>
-    tables.member.some((row) => row.userId === userId)
-  ),
   isOrganizationOwnerOrAdmin: vi.fn(async () => true),
 }))
 vi.mock('@/lib/billing/validation/seat-management', async (original) => ({
@@ -314,6 +311,10 @@ describe('managed OAuth through the auth handler', () => {
 describe('Organization and SSO access', () => {
   beforeEach(() => {
     for (const table of Object.keys(tables)) tables[table] = []
+    vi.mocked(getBillingGateState).mockResolvedValue({
+      billingEnabled: false,
+      stripeConfigured: false,
+    })
   })
   afterEach(() => {
     vi.mocked(getOrganizationSubscription).mockReset()
@@ -322,7 +323,7 @@ describe('Organization and SSO access', () => {
     vi.unstubAllGlobals()
   })
 
-  it('refuses organization creation after another membership is admitted and creates its owner together otherwise', async () => {
+  it('A10 creates another organization and its owner without removing existing membership', async () => {
     vi.mocked(getBillingGateState).mockResolvedValue({
       billingEnabled: true,
       stripeConfigured: true,
@@ -332,14 +333,12 @@ describe('Organization and SSO access', () => {
     expect((await create()).status).toBe(401)
     const cookie = await signIn('candidate')
     tables.member.push({ userId: 'candidate', organizationId: 'first' })
-    expect((await create(cookie)).status).toBe(403)
-    expect(tables.organization).toHaveLength(0)
-    tables.member.length = 0
     const created = await create(cookie)
     expect(created.status).toBe(200)
     const { id } = await created.json()
     expect(tables.organization).toMatchObject([{ id, slug: 'example' }])
     expect(tables.member).toMatchObject([
+      { userId: 'candidate', organizationId: 'first' },
       { organizationId: id, userId: 'candidate', role: 'owner' },
     ])
   })
@@ -366,6 +365,12 @@ describe('Organization and SSO access', () => {
 
   it('accepts 44-character provider IDs and rejects 45 on native SSO registration', async () => {
     const cookie = await signIn('sso-owner')
+    const created = await request(
+      '/organization/create',
+      { name: 'SSO team', slug: 'sso-team' },
+      cookie
+    )
+    const organization = await created.json()
     const issuer = 'https://idp.example.com'
     const providerId = 'a'.repeat(44)
     vi.stubGlobal('fetch', vi.fn())
@@ -387,8 +392,18 @@ describe('Organization and SSO access', () => {
         },
         cookie
       )
+    vi.mocked(getBillingGateState).mockResolvedValue({
+      billingEnabled: true,
+      stripeConfigured: true,
+    })
+    expect((await register(providerId)).status).toBe(403)
+    expect(tables.ssoProvider).toEqual([])
+    vi.mocked(getOrganizationSubscription, { partial: true, deep: true }).mockResolvedValue({
+      tier: { ownerType: 'organization', canConfigureSso: true },
+    })
     expect((await register(providerId)).status).toBe(200)
     expect(tables.ssoProvider[0].domain).toBe('example.com,example.org')
+    expect(tables.ssoProvider[0].organizationId).toBe(organization.id)
     expect((await register('empty-domains', ' , , ')).status).toBe(400)
     const rejected = await register(`${providerId}a`)
     expect(rejected.status).toBe(422)
@@ -414,9 +429,18 @@ describe('Organization and SSO access', () => {
       role: 'owner',
       createdAt: new Date(),
     })
-    for (const path of ['/sso/request-domain-verification', '/sso/verify-domain']) {
-      const call = () => request(path, { providerId: 'okta' }, cookie)
-      expect((await request(path, { providerId: 'okta' })).status).toBe(401)
+    for (const path of [
+      '/sso/get-provider',
+      '/sso/update-provider',
+      '/sso/delete-provider',
+      '/sso/request-domain-verification',
+      '/sso/verify-domain',
+    ]) {
+      const call = (session = cookie) =>
+        path === '/sso/get-provider'
+          ? request(`${path}?providerId=okta`, undefined, session)
+          : request(path, { providerId: 'okta', issuer: 'https://idp.example.test' }, session)
+      expect((await call('')).status).toBe(401)
       tables.session[0].activeOrganizationId = 'org-a'
       expect((await call()).status).toBe(404)
       tables.session[0].activeOrganizationId = 'org-b'
@@ -426,6 +450,8 @@ describe('Organization and SSO access', () => {
       })
       expect((await call()).status).toBe(403)
     }
+    expect(tables.ssoProvider).toHaveLength(1)
+    expect(tables.ssoProvider[0].issuer).toBeUndefined()
     expect(
       (await request('/sso/request-domain-verification', { providerId: 'okta' }, cookie)).status
     ).toBe(201)
@@ -498,15 +524,17 @@ describe('Organization and SSO access', () => {
       expect(callback.headers.get('location')).toBe('/workspace')
       const session = await request('/get-session', undefined, cookies(callback))
       expect((await session.json()).user.id).toBe(userId)
-      if (scenario !== 'eligible') {
+      if (scenario === 'ineligible' || scenario === 'full') {
         expect(tables.member).toEqual(previousMembers)
         return
       }
-      expect(seats).toHaveBeenCalledWith(organizationId, 1, expect.anything())
+      if (scenario !== 'member elsewhere without billing')
+        expect(seats).toHaveBeenCalledWith(organizationId, 1, expect.anything())
       expect(tables.member).toEqual([
+        ...previousMembers,
         expect.objectContaining({ userId, organizationId, role: 'member' }),
       ])
-      const membership = { ...tables.member[0] }
+      const memberships = [...tables.member]
       seats
         .mockClear()
         .mockResolvedValue({ canInvite: false, currentSeats: 2, availableSeats: 0, maxSeats: 2 })
@@ -514,7 +542,7 @@ describe('Organization and SSO access', () => {
       expect(repeat.status).toBe(302)
       const returningSession = await request('/get-session', undefined, cookies(repeat))
       expect((await returningSession.json()).user.id).toBe(userId)
-      expect(tables.member).toEqual([membership])
+      expect(tables.member).toEqual(memberships)
       expect(seats).not.toHaveBeenCalled()
     }
   )

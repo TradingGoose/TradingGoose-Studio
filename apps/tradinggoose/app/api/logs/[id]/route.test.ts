@@ -42,7 +42,9 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
+  member: { role: 'member.role', organizationId: 'member.organizationId', userId: 'member.userId' },
   permissions: {
+    permissionType: 'permissions.permissionType',
     entityType: 'permissions.entityType',
     entityId: 'permissions.entityId',
     userId: 'permissions.userId',
@@ -80,10 +82,14 @@ vi.mock('@tradinggoose/db/schema', () => ({
   workspace: {
     id: 'workspace.id',
     ownerId: 'workspace.ownerId',
+    billingOwnerType: 'workspace.billingOwnerType',
+    billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
   },
 }))
 
 vi.mock('drizzle-orm', () => ({
+  sql: vi.fn((strings, ...values) => ({ strings, values, type: 'sql' })),
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   and: vi.fn((...conditions: unknown[]) => ({ conditions, type: 'and' })),
   eq: vi.fn((field: unknown, value: unknown) => ({ field, type: 'eq', value })),
   or: vi.fn((...conditions: unknown[]) => ({ conditions, type: 'or' })),
@@ -159,6 +165,8 @@ const expectLogAnchoredWorkflowFolderJoin = () => {
     expect.objectContaining({
       id: 'workspace.id',
       ownerId: 'workspace.ownerId',
+      billingOwnerType: 'workspace.billingOwnerType',
+      billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
     }),
     {
       field: 'workspace.id',

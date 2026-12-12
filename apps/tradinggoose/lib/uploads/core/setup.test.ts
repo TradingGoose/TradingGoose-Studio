@@ -57,21 +57,25 @@ describe('uploads setup', () => {
     await expect(loadSetup(env)).rejects.toThrow(message)
   })
 
-  it('keeps the implicit priority order when STORAGE_PROVIDER is unset', async () => {
-    const setup = await loadSetup({
-      AZURE_STORAGE_CONTAINER_NAME: 'azure-container',
-      AZURE_CONNECTION_STRING:
-        'DefaultEndpointsProtocol=https;AccountName=testaccount;AccountKey=testkey;EndpointSuffix=core.windows.net',
-      S3_BUCKET_NAME: 'test-bucket',
-      AWS_REGION: 'us-east-1',
-      VERCEL_BLOB_READ_WRITE_TOKEN: 'vercel-token',
-    })
+  it.each([undefined, '', 'local', 's3', 'azure', 'vercel'])(
+    'uses only the configured provider, defaulting to local: %s',
+    async (provider) => {
+      const setup = await loadSetup({
+        STORAGE_PROVIDER: provider,
+        AZURE_STORAGE_CONTAINER_NAME: 'azure-container',
+        AZURE_CONNECTION_STRING:
+          'DefaultEndpointsProtocol=https;AccountName=testaccount;AccountKey=testkey;EndpointSuffix=core.windows.net',
+        S3_BUCKET_NAME: 'test-bucket',
+        AWS_REGION: 'us-east-1',
+        VERCEL_BLOB_READ_WRITE_TOKEN: 'vercel-token',
+      })
 
-    expect(setup.STORAGE_PROVIDER).toBe('azure')
-    expect(setup.getStorageProvider()).toBe('azure')
-    expect(setup.USE_AZURE_STORAGE).toBe(true)
-    expect(setup.USE_S3_STORAGE).toBe(false)
-    expect(setup.USE_VERCEL_STORAGE).toBe(false)
-    expect(setup.USE_LOCAL_STORAGE).toBe(false)
-  })
+      const expected = provider || 'local'
+      expect(setup.getStorageProvider()).toBe(expected)
+      expect(setup.USE_AZURE_STORAGE).toBe(expected === 'azure')
+      expect(setup.USE_S3_STORAGE).toBe(expected === 's3')
+      expect(setup.USE_VERCEL_STORAGE).toBe(expected === 'vercel')
+      expect(setup.USE_LOCAL_STORAGE).toBe(expected === 'local')
+    }
+  )
 })

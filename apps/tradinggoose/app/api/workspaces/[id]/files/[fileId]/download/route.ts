@@ -46,7 +46,8 @@ export async function POST(
     const downloadUrl = await StorageService.generatePresignedDownloadUrl(
       fileRecord.key,
       'workspace',
-      5 * 60
+      5 * 60,
+      session.user.id
     )
 
     const deliveryUrl = new URL(downloadUrl, request.url)

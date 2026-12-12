@@ -57,7 +57,11 @@ describe('syncSubscriptionBillingTierFromStripeSubscription', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    selectResults = [[tier], [{ referenceId: 'org_team' }], [{ id: 'org_team' }]]
+    selectResults = [
+      [tier],
+      [{ referenceId: 'org_team' }],
+      [{ id: 'org_team', stripeCustomerId: 'customer_signed' }],
+    ]
     select.mockImplementation(() => ({
       from: () => ({
         where: () => ({ limit: vi.fn().mockResolvedValue(selectResults.shift() ?? []) }),
@@ -124,6 +128,26 @@ describe('syncSubscriptionBillingTierFromStripeSubscription', () => {
     ).rejects.toThrow('has no recurring price')
 
     expect(select).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+  })
+
+  it('rejects multiple recurring items for the same tier instead of choosing arbitrary quantity or dates', async () => {
+    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
+    const value = {
+      id: 'sub_stripe',
+      items: {
+        data: [
+          { price: { id: 'price_monthly', recurring: {} } },
+          { price: { id: 'price_yearly', recurring: {} } },
+        ],
+      },
+    } as never
+    await expect(
+      syncSubscriptionBillingTierFromStripeSubscription({
+        subscriptionId: 'sub_local',
+        stripeSubscription: value,
+      })
+    ).rejects.toThrow('one tier price item')
     expect(update).not.toHaveBeenCalled()
   })
 

@@ -70,8 +70,7 @@ function renderUserMenu(
   options: {
     billingEnabled?: boolean
     canAccessSystemAdmin?: boolean
-    canConfigureSso?: boolean
-    canOpenTeamSettings?: boolean
+    canOpenSso?: boolean
     sidebarTrigger?: boolean
   } = {}
 ) {
@@ -83,8 +82,7 @@ function renderUserMenu(
       onOpenSettings={mockOpenSettings}
       billingEnabled={options.billingEnabled ?? false}
       canAccessSystemAdmin={options.canAccessSystemAdmin}
-      canConfigureSso={options.canConfigureSso ?? false}
-      canOpenTeamSettings={options.canOpenTeamSettings ?? false}
+      canOpenSso={options.canOpenSso ?? false}
       sidebarTrigger={options.sidebarTrigger}
     />
   )
@@ -269,8 +267,8 @@ describe('UserMenu language selector', () => {
 
   it.each([
     ['billing', { billingEnabled: true }, [userMenuCopy.subscription, userMenuCopy.manageBilling]],
-    ['team', { billingEnabled: false, canOpenTeamSettings: true }, [userMenuCopy.teamManagement]],
-    ['SSO', { billingEnabled: false, canConfigureSso: true }, [userMenuCopy.singleSignOn]],
+    ['team', { billingEnabled: false }, []],
+    ['SSO', { billingEnabled: false, canOpenSso: true }, [userMenuCopy.singleSignOn]],
   ] as const)('shows only enabled %s capabilities', async (_name, options, visibleLabels) => {
     await act(async () => {
       renderUserMenu(root, 'en', options)
@@ -284,10 +282,10 @@ describe('UserMenu language selector', () => {
     const menuText = Array.from(document.body.querySelectorAll('[role="menuitem"]')).map(
       (item) => item.textContent
     )
+    expect(menuText).toContain(userMenuCopy.teamManagement)
     const capabilityLabels = [
       userMenuCopy.subscription,
       userMenuCopy.manageBilling,
-      userMenuCopy.teamManagement,
       userMenuCopy.singleSignOn,
     ]
     for (const label of capabilityLabels) {

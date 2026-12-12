@@ -45,7 +45,7 @@ describe('Schedule Configuration API Route', () => {
                     {
                       id: 'workflow-id',
                       userId: 'user-id',
-                      workspaceId: null, // User owns the workflow directly
+                      workspaceId: 'workspace-id',
                     },
                   ]
                 }

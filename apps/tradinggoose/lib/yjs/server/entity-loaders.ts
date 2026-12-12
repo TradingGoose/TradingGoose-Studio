@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import {
   customTools,
+  document,
   knowledgeBase,
   layoutMaps,
   mcpServers,
@@ -10,6 +11,7 @@ import {
   workflow,
 } from '@tradinggoose/db/schema'
 import { and, asc, eq, isNull, type SQL, sql } from 'drizzle-orm'
+import { withWorkspaceStorage } from '@/lib/billing/storage'
 import type { ReviewEntityKind } from '@/lib/copilot/review-sessions/types'
 import {
   listDashboardLayouts,
@@ -126,8 +128,9 @@ export async function deleteSavedEntity(
 ): Promise<boolean> {
   if ((await resolveEntityWorkspaceId(entityKind, entityId)) !== workspaceId) return false
 
+  let documentFileUrls: string[] = []
   const deleted = await runYjsDrainFencedTransaction({ sessionIds: [entityId] }, async (tx) => {
-    await lockSavedEntityList(tx, entityKind, workspaceId)
+    if (entityKind !== 'knowledge_base') await lockSavedEntityList(tx, entityKind, workspaceId)
     if (entityKind !== 'knowledge_base') {
       const members = await readEntityListMembersFromDb(entityKind, workspaceId, null, tx)
       if (!members.some((member) => member.id === entityId)) return false
@@ -142,20 +145,42 @@ export async function deleteSavedEntity(
         .returning({ id: watchlistTable.id })
       return Boolean(row)
     }
-    if (entityKind === 'knowledge_base') {
-      const now = new Date()
-      const [row] = await tx
-        .update(knowledgeBase)
-        .set({ deletedAt: now, updatedAt: now })
-        .where(
-          entityCondition(entityKind, [
-            eq(knowledgeBase.id, entityId),
-            eq(knowledgeBase.workspaceId, workspaceId),
-          ])
-        )
-        .returning({ id: knowledgeBase.id })
-      return Boolean(row)
-    }
+    if (entityKind === 'knowledge_base')
+      return withWorkspaceStorage(
+        [workspaceId],
+        async () => {
+          await lockSavedEntityList(tx, entityKind, workspaceId)
+          const now = new Date()
+          const [row] = await tx
+            .update(knowledgeBase)
+            .set({ deletedAt: now, updatedAt: now })
+            .where(
+              entityCondition(entityKind, [
+                eq(knowledgeBase.id, entityId),
+                eq(knowledgeBase.workspaceId, workspaceId),
+              ])
+            )
+            .returning({ id: knowledgeBase.id })
+          if (row) {
+            const targets = await tx
+              .select({
+                id: document.id,
+                knowledgeBaseId: document.knowledgeBaseId,
+                fileUrl: document.fileUrl,
+                fileSize: document.fileSize,
+              })
+              .from(document)
+              .where(eq(document.knowledgeBaseId, row.id))
+            const { deleteDocumentRecordsInTransaction } = await import(
+              '@/lib/knowledge/documents/service'
+            )
+            const cleanup = await deleteDocumentRecordsInTransaction(targets, tx)
+            documentFileUrls = cleanup.fileUrls
+          }
+          return Boolean(row)
+        },
+        tx
+      )
     const { table } = ENTITY_TABLES[entityKind]
     const [row] = await tx
       .delete(table)
@@ -165,7 +190,13 @@ export async function deleteSavedEntity(
       .returning({ id: table.id })
     return Boolean(row)
   })
-  if (deleted) await refreshEntityListSession(entityKind, workspaceId)
+  if (deleted) {
+    if (entityKind === 'knowledge_base') {
+      const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
+      await deleteKnowledgeDocumentFiles(documentFileUrls)
+    }
+    await refreshEntityListSession(entityKind, workspaceId)
+  }
   return deleted
 }
 

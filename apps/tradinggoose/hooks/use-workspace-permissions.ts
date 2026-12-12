@@ -6,6 +6,7 @@ import { createWithEqualityFn as create } from 'zustand/traditional'
 import { isSessionRecoveryAuthError } from '@/lib/auth/auth-error-copy'
 import { handleAuthError, isAuthErrorStatus } from '@/lib/auth/auth-error-handler'
 import { createLogger } from '@/lib/logs/console/logger'
+import type { WorkspacePermissionSource } from '@/lib/permissions/utils'
 import { usePathname } from '@/i18n/navigation'
 import { API_ENDPOINTS } from '@/stores/constants'
 
@@ -19,6 +20,7 @@ export interface WorkspaceUser {
   name: string | null
   image: string | null
   permissionType: PermissionType
+  permissionSource: WorkspacePermissionSource
 }
 
 export interface WorkspacePermissions {

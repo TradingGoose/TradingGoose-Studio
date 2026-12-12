@@ -5,6 +5,7 @@ import { resolveAuthorizedWorkspaceFileReference } from '@/lib/uploads/contexts/
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
+  isWorkspaceFileKey,
   StorageAccessError,
 } from '@/lib/uploads/utils/file-utils'
 import type { UserFile } from '@/executor/types'
@@ -99,7 +100,7 @@ function inferContextFromKey(key: string): StorageContext {
 
   // Workspace files: UUID-like ID followed by timestamp pattern
   // Pattern: {uuid}/{timestamp}-{random}-{filename}
-  if (key.match(/^[a-f0-9-]{36}\/\d+-[a-z0-9]+-/)) {
+  if (isWorkspaceFileKey(key)) {
     return 'workspace'
   }
 

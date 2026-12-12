@@ -11,17 +11,20 @@ function normalizeEmail(email: string) {
   return email.trim().toLowerCase()
 }
 
-export async function resolveEmailLocale({
-  userId,
-  email,
-  fallbackLocale,
-}: {
-  userId?: string | null
-  email?: string | null
-  fallbackLocale?: string | null
-}): Promise<LocaleCode> {
+export async function resolveEmailLocale(
+  {
+    userId,
+    email,
+    fallbackLocale,
+  }: {
+    userId?: string | null
+    email?: string | null
+    fallbackLocale?: string | null
+  },
+  store: Pick<typeof db, 'select'> = db
+): Promise<LocaleCode> {
   if (userId) {
-    const rows = await db
+    const rows = await store
       .select({ preferredLocale: settings.preferredLocale })
       .from(settings)
       .where(eq(settings.userId, userId))
@@ -35,7 +38,7 @@ export async function resolveEmailLocale({
 
   const normalizedEmail = email ? normalizeEmail(email) : ''
   if (normalizedEmail) {
-    const userRows = await db
+    const userRows = await store
       .select({ preferredLocale: settings.preferredLocale })
       .from(user)
       .leftJoin(settings, eq(settings.userId, user.id))
@@ -50,7 +53,7 @@ export async function resolveEmailLocale({
       return normalizeEmailLocale(fallbackLocale)
     }
 
-    const waitlistRows = await db
+    const waitlistRows = await store
       .select({ preferredLocale: waitlist.preferredLocale })
       .from(waitlist)
       .where(eq(waitlist.email, normalizedEmail))

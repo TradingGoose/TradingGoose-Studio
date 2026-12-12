@@ -175,7 +175,7 @@ export async function enforceServerExecutionRateLimit(params: {
     billingContext.subscription,
     triggerType,
     params.isAsync,
-    toRateLimitBillingScope(billingContext, params.actorUserId)
+    toRateLimitBillingScope(billingContext)
   )
 
   if (!rateLimitCheck.allowed) {

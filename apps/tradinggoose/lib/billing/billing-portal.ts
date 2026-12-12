@@ -1,11 +1,18 @@
 'use client'
 
-export async function openBillingPortal(): Promise<void> {
+export async function openBillingPortal(
+  organizationId?: string,
+  signal?: AbortSignal
+): Promise<void> {
   const response = await fetch('/api/billing/portal', {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(organizationId ? { organizationId } : {}),
+    signal,
   })
 
   const data = await response.json()
+  if (signal?.aborted) return
 
   if (!response.ok || !data?.url) {
     throw new Error(data?.error || 'Failed to start billing portal')

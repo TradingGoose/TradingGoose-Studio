@@ -52,18 +52,10 @@ export async function DELETE(
 
     const workflowRecord = schedules[0].workflow
 
-    // Check authorization - either the user owns the workflow or has write/admin workspace permissions
-    let isAuthorized = workflowRecord.userId === session.user.id
-
-    // If not authorized by ownership and the workflow belongs to a workspace, check workspace permissions
-    if (!isAuthorized && workflowRecord.workspaceId) {
-      const userPermission = await getUserEntityPermissions(
-        session.user.id,
-        'workspace',
-        workflowRecord.workspaceId
-      )
-      isAuthorized = userPermission === 'write' || userPermission === 'admin'
-    }
+    const permission = workflowRecord.workspaceId
+      ? await getUserEntityPermissions(session.user.id, 'workspace', workflowRecord.workspaceId)
+      : null
+    const isAuthorized = permission === 'write' || permission === 'admin'
 
     if (!isAuthorized) {
       logger.warn(`[${requestId}] Unauthorized schedule deletion attempt for schedule: ${id}`)
@@ -117,7 +109,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     const [workflowRecord] = await db
-      .select({ userId: workflow.userId })
+      .select({ workspaceId: workflow.workspaceId })
       .from(workflow)
       .where(eq(workflow.id, schedule.workflowId))
       .limit(1)
@@ -127,7 +119,10 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ error: 'Workflow not found' }, { status: 404 })
     }
 
-    if (workflowRecord.userId !== session.user.id) {
+    const permission = workflowRecord.workspaceId
+      ? await getUserEntityPermissions(session.user.id, 'workspace', workflowRecord.workspaceId)
+      : null
+    if (permission !== 'write' && permission !== 'admin') {
       logger.warn(`[${requestId}] User not authorized to modify this schedule: ${scheduleId}`)
       return NextResponse.json({ error: 'Not authorized to modify this schedule' }, { status: 403 })
     }

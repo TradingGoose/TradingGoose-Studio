@@ -29,7 +29,6 @@ export default function Invite() {
   const [isNewUser, setIsNewUser] = useState(false)
   const [token, setToken] = useState<string | null>(null)
   const [invitationType, setInvitationType] = useState<'organization' | 'workspace'>('workspace')
-  const [currentOrgName, setCurrentOrgName] = useState<string | null>(null)
   const fallbackInvitationName =
     invitationType === 'organization'
       ? inviteCopy.defaultOrganizationName
@@ -86,19 +85,6 @@ export default function Invite() {
 
           if (data) {
             setInvitationType('organization')
-
-            // Check if user is already in an organization BEFORE showing the invitation
-            const activeOrgResponse = await client.organization
-              .getFullOrganization()
-              .catch(() => ({ data: null }))
-
-            if (activeOrgResponse?.data) {
-              // User is already in an organization
-              setCurrentOrgName(activeOrgResponse.data.name)
-              setError('already-in-organization')
-              setIsLoading(false)
-              return
-            }
 
             setInvitationDetails({
               type: 'organization',
@@ -188,12 +174,7 @@ export default function Invite() {
         // Reset accepted state on error
         setAccepted(false)
 
-        // Check if it's a 409 conflict (already in an organization)
-        if (err.status === 409) {
-          setError('already-in-organization')
-        } else {
-          setError(getInviteErrorCode(err.message || 'server-error'))
-        }
+        setError(getInviteErrorCode(err.message || 'server-error'))
 
         setIsAccepting(false)
       }
@@ -271,40 +252,6 @@ export default function Invite() {
   if (error) {
     const errorReason = searchParams.get('error')
     const isExpiredError = errorReason === 'expired'
-    const isAlreadyInOrg = error === 'already-in-organization'
-
-    // Special handling for already in organization
-    if (isAlreadyInOrg) {
-      return (
-        <InviteLayout>
-          <InviteStatusCard
-            type='warning'
-            title={inviteCopy.warning.title}
-            description={
-              currentOrgName
-                ? formatTemplate(inviteCopy.warning.currentOrgWithName, {
-                    name: currentOrgName,
-                  })
-                : inviteCopy.warning.currentOrg
-            }
-            icon='users'
-            actions={[
-              {
-                label: inviteCopy.warning.manageTeamSettings,
-                onClick: () => router.push('/workspace'),
-                variant: 'default' as const,
-              },
-              {
-                label: copy.auth.common.returnHome,
-                onClick: () => router.push('/'),
-                variant: 'ghost' as const,
-              },
-            ]}
-          />
-        </InviteLayout>
-      )
-    }
-
     const inviteFailureCopy = inviteErrors[error] ?? inviteErrors.unknown
 
     return (

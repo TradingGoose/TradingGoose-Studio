@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => {
   dbChain.where = vi.fn(() => dbChain)
   dbChain.limit = vi.fn(() => Promise.resolve(dbRowsQueue.shift() ?? []))
   return {
+    access: vi.fn(),
     execute,
     start,
     complete,
@@ -40,6 +41,7 @@ const mocks = vi.hoisted(() => {
   }
 })
 
+vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: mocks.access }))
 vi.mock('@tradinggoose/db', () => ({ db: { select: mocks.dbSelect } }))
 vi.mock('@tradinggoose/db/schema', () => ({ workflow: {} }))
 vi.mock('drizzle-orm', () => ({ eq: vi.fn() }))
@@ -150,6 +152,7 @@ const baseRunParams = {
 describe('runPreparedWorkflowExecution', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.access.mockResolvedValue({ canWrite: true })
     mocks.dbRowsQueue.length = 0
     mocks.start.mockResolvedValue('workflow-log-1')
     mocks.execute.mockResolvedValue({
@@ -561,6 +564,24 @@ describe('runPreparedWorkflowExecution', () => {
     expect(mocks.cancelPendingExecutionDescendants).toHaveBeenCalledExactlyOnceWith('execution-1')
   })
 
+  it.each([false, true])(
+    'A17 rejects a revoked actor before reading personal or saved environment (resume: %s)',
+    async (resumed) => {
+      mocks.access.mockResolvedValueOnce({ canWrite: false })
+      const { result } = await runPreparedWorkflowExecution({
+        ...runParams,
+        ...(resumed ? { resume: { snapshot, pausePoints: [pausePoint] } } : {}),
+      })
+      expect(result).toMatchObject({
+        success: false,
+        error: 'Execution actor no longer has workspace access',
+      })
+      expect(mocks.getPersonalAndWorkspaceEnv).not.toHaveBeenCalled()
+      expect(mocks.decryptSecret).not.toHaveBeenCalled()
+      expect(mocks.executorConstructor).not.toHaveBeenCalled()
+    }
+  )
+
   it('persists active duration without changing trace timestamps across an approval wait', async () => {
     const {
       checkpoint: _checkpoint,
@@ -795,6 +816,7 @@ describe('runPreparedWorkflowExecution', () => {
 describe('loadWorkflowExecutionBlueprint', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.access.mockResolvedValue({ canWrite: true })
     mocks.dbRowsQueue.length = 0
   })
 

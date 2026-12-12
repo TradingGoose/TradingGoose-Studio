@@ -101,8 +101,7 @@ vi.mock('@/lib/auth-client', () => ({
 vi.mock('@/hooks/queries/organization', () => ({
   useCurrentOrganizationAccessState: () => ({
     billingEnabled: false,
-    canConfigureSso: false,
-    canOpenTeamSettings: false,
+    canOpenSso: false,
   }),
 }))
 

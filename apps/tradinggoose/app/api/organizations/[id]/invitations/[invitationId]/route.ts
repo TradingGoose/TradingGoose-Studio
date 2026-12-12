@@ -7,13 +7,20 @@ import {
   organizationMemberBillingLedger,
   user,
   type WorkspaceInvitationStatus,
+  workspace,
   workspaceInvitation,
 } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
+import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
+import {
+  manageOrganizationInvitation,
+  OrganizationInvitationError,
+} from '@/lib/organization/invitations'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 
 const logger = createLogger('OrganizationInvitation')
@@ -92,6 +99,20 @@ export async function PUT(
       )
     }
 
+    if (status === 'cancelled') {
+      const cancelled = await manageOrganizationInvitation({
+        invitationId,
+        organizationId,
+        userId: session.user.id,
+        action: 'cancel',
+      })
+      return NextResponse.json({
+        success: true,
+        message: 'Invitation cancelled successfully',
+        invitation: cancelled,
+      })
+    }
+
     const result = await withOrganizationAdmission(
       { organizationId, userId: status === 'accepted' ? session.user.id : undefined },
       async (tx) => {
@@ -108,11 +129,14 @@ export async function PUT(
           return NextResponse.json({ error: 'Invitation not found' }, { status: 404 })
         }
 
-        if (orgInvitation.status !== 'pending') {
+        if (
+          orgInvitation.status !== 'pending' ||
+          (status === 'accepted' && orgInvitation.expiresAt <= new Date())
+        ) {
           return NextResponse.json({ error: 'Invitation already processed' }, { status: 400 })
         }
 
-        if (status === 'accepted') {
+        if (status === 'accepted' || status === 'rejected') {
           const userData = await tx
             .select()
             .from(user)
@@ -130,64 +154,61 @@ export async function PUT(
           }
         }
 
-        if (status === 'cancelled') {
-          const isAdmin = await tx
-            .select()
-            .from(member)
-            .where(
-              and(
-                eq(member.organizationId, organizationId),
-                eq(member.userId, session.user.id),
-                eq(member.role, 'admin')
-              )
-            )
-            .then((rows) => rows.length > 0)
-
-          if (!isAdmin) {
-            return NextResponse.json(
-              { error: 'Only organization admins can cancel invitations' },
-              { status: 403 }
-            )
-          }
-        }
-
-        // Enforce: user can only be part of a single organization
+        // Membership in other teams does not affect this invitation.
         if (status === 'accepted') {
-          // Check if user is already a member of ANY organization
+          // Check for membership in this organization.
           const existingOrgMemberships = await tx
             .select({ organizationId: member.organizationId })
             .from(member)
-            .where(eq(member.userId, session.user.id))
-
-          if (existingOrgMemberships.length > 0) {
-            // Check if already a member of THIS specific organization
-            const alreadyMemberOfThisOrg = existingOrgMemberships.some(
-              (m) => m.organizationId === organizationId
+            .where(
+              and(eq(member.userId, session.user.id), eq(member.organizationId, organizationId))
             )
 
-            if (alreadyMemberOfThisOrg) {
-              return NextResponse.json(
-                { error: 'You are already a member of this organization' },
-                { status: 400 }
-              )
-            }
-
-            // Member of a different organization
-            // Mark the invitation as rejected since they can't accept it
-            await tx
-              .update(invitation)
-              .set({
-                status: 'rejected',
-              })
-              .where(eq(invitation.id, invitationId))
-
+          if (existingOrgMemberships.length > 0)
             return NextResponse.json(
-              {
-                error:
-                  'You are already a member of an organization. Leave your current organization before accepting a new invitation.',
-              },
-              { status: 409 }
+              { error: 'You are already a member of this organization' },
+              { status: 400 }
             )
+        }
+
+        if (status === 'accepted' && (await isBillingEnabledForRuntime())) {
+          // The pending invitation already reserves this seat.
+          const seats = await validateSeatAvailability(organizationId, 0, tx)
+          if (!seats.canInvite || seats.currentSeats > seats.maxSeats)
+            return NextResponse.json(
+              { error: seats.reason || 'No available seats' },
+              { status: 400 }
+            )
+        }
+
+        const linkedWorkspaceInvitations = await tx
+          .select()
+          .from(workspaceInvitation)
+          .where(
+            and(
+              eq(workspaceInvitation.orgInvitationId, invitationId),
+              eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus)
+            )
+          )
+
+        if (status === 'accepted') {
+          for (const linked of [...linkedWorkspaceInvitations].sort((a, b) =>
+            a.workspaceId.localeCompare(b.workspaceId)
+          )) {
+            const [targetWorkspace] = await tx
+              .select()
+              .from(workspace)
+              .where(eq(workspace.id, linked.workspaceId))
+              .for('update')
+            if (
+              !targetWorkspace ||
+              targetWorkspace.billingOwnerType !== 'organization' ||
+              targetWorkspace.billingOwnerOrganizationId !== organizationId
+            )
+              return NextResponse.json(
+                { error: 'Workspace does not belong to this team' },
+                { status: 409 }
+              )
           }
         }
 
@@ -210,16 +231,6 @@ export async function PUT(
             })
             .onConflictDoNothing()
 
-          const linkedWorkspaceInvitations = await tx
-            .select()
-            .from(workspaceInvitation)
-            .where(
-              and(
-                eq(workspaceInvitation.orgInvitationId, invitationId),
-                eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus)
-              )
-            )
-
           for (const wsInvitation of linkedWorkspaceInvitations) {
             await tx
               .update(workspaceInvitation)
@@ -235,11 +246,6 @@ export async function PUT(
               permissionType: wsInvitation.permissions || 'read',
             })
           }
-        } else if (status === 'cancelled') {
-          await tx
-            .update(workspaceInvitation)
-            .set({ status: 'cancelled' as WorkspaceInvitationStatus })
-            .where(eq(workspaceInvitation.orgInvitationId, invitationId))
         }
         return orgInvitation
       }
@@ -259,6 +265,8 @@ export async function PUT(
       invitation: { ...orgInvitation, status },
     })
   } catch (error) {
+    if (error instanceof OrganizationInvitationError)
+      return NextResponse.json({ error: error.message }, { status: error.status })
     logger.error(`Error updating organization invitation:`, error)
     return NextResponse.json({ error: 'Failed to update invitation' }, { status: 500 })
   }

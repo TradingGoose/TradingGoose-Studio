@@ -329,17 +329,11 @@ async function generateAzurePresignedUrl(
   key: string,
   contentType: string,
   metadata: Record<string, string>,
-  config: {
-    containerName?: string
-    accountName?: string
-    accountKey?: string
-    connectionString?: string
-  },
+  config: { containerName?: string },
   expirationSeconds: number
 ): Promise<PresignedUrlResponse> {
   const { getAzureServiceClient } = await import('../providers/azure/azure-client')
-  const { BlobSASPermissions, generateBlobSASQueryParameters, StorageSharedKeyCredential } =
-    await import('@azure/storage-blob')
+  const { BlobSASPermissions, StorageSharedKeyCredential } = await import('@azure/storage-blob')
 
   if (!config.containerName) {
     throw new Error('Azure configuration missing container name')
@@ -348,33 +342,17 @@ async function generateAzurePresignedUrl(
   const azureServiceClient = getAzureServiceClient()
   const containerClient = azureServiceClient.getContainerClient(config.containerName)
   const blobClient = containerClient.getBlockBlobClient(key)
+  if (!(blobClient.credential instanceof StorageSharedKeyCredential)) return { url: '', key }
 
   const startsOn = new Date()
   const expiresOn = new Date(startsOn.getTime() + expirationSeconds * 1000)
 
-  let sasToken: string
-
-  if (config.accountName && config.accountKey) {
-    const sharedKeyCredential = new StorageSharedKeyCredential(
-      config.accountName,
-      config.accountKey
-    )
-    sasToken = generateBlobSASQueryParameters(
-      {
-        containerName: config.containerName,
-        blobName: key,
-        permissions: BlobSASPermissions.parse('w'), // write permission for upload
-        startsOn,
-        expiresOn,
-      },
-      sharedKeyCredential
-    ).toString()
-  } else {
-    throw new Error('Azure SAS generation requires accountName and accountKey')
-  }
-
   return {
-    url: `${blobClient.url}?${sasToken}`,
+    url: await blobClient.generateSasUrl({
+      permissions: BlobSASPermissions.parse('w'),
+      startsOn,
+      expiresOn,
+    }),
     key,
     uploadHeaders: {
       'x-ms-blob-type': 'BlockBlob',
@@ -396,7 +374,8 @@ async function generateAzurePresignedUrl(
 export async function generatePresignedDownloadUrl(
   key: string,
   context: StorageContext,
-  expirationSeconds = 3600
+  expirationSeconds = 3600,
+  actorUserId?: string
 ): Promise<string> {
   logger.info(`Generating presigned download URL for ${context}: ${key}`)
 
@@ -430,7 +409,13 @@ export async function generatePresignedDownloadUrl(
 
   if (USE_VERCEL_STORAGE) {
     const { getDownloadUrlWithConfig } = await import('../providers/vercel/vercel-client')
-    return getDownloadUrlWithConfig(key, createVercelConfig(config), expirationSeconds, context)
+    return getDownloadUrlWithConfig(
+      key,
+      createVercelConfig(config),
+      expirationSeconds,
+      context,
+      actorUserId
+    )
   }
 
   return `/api/files/serve/${encodeURIComponent(key)}`

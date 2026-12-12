@@ -12,6 +12,15 @@ vi.mock('@trigger.dev/sdk', () => ({
   defineConfig: (config: unknown) => config,
 }))
 vi.mock('@/lib/execution/pending-execution', () => ({
+  isWorkflowPendingExecution: ({
+    executionType,
+    source,
+  }: {
+    executionType: string
+    source?: string
+  }) =>
+    ['workflow', 'webhook', 'schedule'].includes(executionType) ||
+    (executionType === 'monitor' && source === 'monitor:portfolio'),
   withPendingWorkflowExecution: (_id: string, execute: () => Promise<unknown>) => execute(),
 }))
 vi.mock('@/lib/copilot/agent/worker', () => {

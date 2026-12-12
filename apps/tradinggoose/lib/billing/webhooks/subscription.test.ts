@@ -40,7 +40,6 @@ const {
   mockSyncSubscriptionBillingTierFromStripeSubscription: vi.fn(),
 }))
 
-let otherActiveSubscriptions: Array<Record<string, unknown>> = []
 let updateCalls: Array<Record<string, unknown>> = []
 
 vi.mock('@tradinggoose/db', () => ({
@@ -54,7 +53,9 @@ vi.mock('@tradinggoose/db/schema', () => ({
     stripeSubscriptionId: 'subscription.stripeSubscriptionId',
     status: 'subscription.status',
     id: 'subscription.id',
+    billingTierId: 'subscription.billingTierId',
   },
+  systemBillingTier: { id: 'tier.id', isDefault: 'tier.isDefault' },
 }))
 
 vi.mock('drizzle-orm', () => ({
@@ -108,6 +109,7 @@ vi.mock('@/lib/logs/console/logger', () => ({
 function createSelectQueryMock(result: unknown, terminal: 'where' | 'limit' = 'where') {
   const query = {
     from: vi.fn(() => query),
+    innerJoin: vi.fn(() => query),
     where: vi.fn(() => (terminal === 'where' ? Promise.resolve(result) : query)),
     limit: vi.fn(() => Promise.resolve(result)),
   }
@@ -193,84 +195,6 @@ function createDefaultSubscription(
     },
   }
 }
-
-describe('handleSubscriptionCreated', () => {
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-
-    updateCalls = []
-    otherActiveSubscriptions = []
-    mockDb.select.mockImplementation(() => createSelectQueryMock(otherActiveSubscriptions))
-    mockDb.transaction.mockImplementation(async (callback) => callback(mockDb))
-    mockDb.update.mockImplementation(() => createUpdateQueryMock())
-    mockCalculateSubscriptionOverage.mockResolvedValue(0)
-    mockGetBilledOverageForSubscription.mockResolvedValue(0)
-    mockRequireStripeClient.mockReturnValue({})
-    mockIsPaidBillingTier.mockReturnValue(false)
-  })
-
-  it('consumes onboarding allowance inline for a personal free/default -> subscribed transition', async () => {
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-  })
-
-  it('does not consume onboarding allowance for organization subscriptions', async () => {
-    mockIsPaidBillingTier.mockReturnValue(true)
-
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'organization',
-      referenceId: 'org-1',
-      status: 'active',
-      tier: {
-        displayName: 'Team',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).toHaveBeenCalledWith(
-      {
-        referenceId: 'org-1',
-        tier: expect.objectContaining({ displayName: 'Team' }),
-      },
-      mockDb
-    )
-  })
-
-  it('does nothing when the user was not previously on the free/default path', async () => {
-    otherActiveSubscriptions = [{ id: 'sub_existing' }]
-
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-  })
-})
 
 describe('handleStripeSubscriptionDeleted', () => {
   beforeEach(() => {
@@ -579,4 +503,142 @@ describe('handleStripeSubscriptionDeleted', () => {
       })
     )
   })
+})
+
+describe('L9 final usage invoice payment method', () => {
+  const card = 'pm_subscription_only'
+  function stripeFixture(method: string | { id: string; customer: string } | null) {
+    const stripe = {
+      subscriptions: {
+        retrieve: vi.fn(async () => ({
+          id: 'sub_stripe_123',
+          customer: 'cus_owner',
+          default_payment_method: method,
+          ended_at: 1700000000,
+          canceled_at: 1700000000,
+        })),
+      },
+      customers: { retrieve: vi.fn(), update: vi.fn() },
+      invoices: {
+        create: vi.fn(async (_params: any, _options: any) => ({ id: 'in_final', status: 'draft' })),
+        finalizeInvoice: vi.fn(async (_id: string) => ({ id: 'in_final', status: 'open' })),
+      },
+      invoiceItems: { create: vi.fn(async (_params: any, _options: any) => ({ id: 'ii_final' })) },
+    }
+    mockRequireStripeClient.mockReturnValue(stripe)
+    return stripe
+  }
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    updateCalls = []
+    mockDb.transaction.mockImplementation(async (write) => write(mockDb))
+    mockDb.update.mockImplementation(() => createUpdateQueryMock())
+    mockCalculateSubscriptionOverage.mockResolvedValue(12)
+    mockGetBilledOverageForSubscription.mockResolvedValue(4)
+    mockResetUsageForSubscription.mockResolvedValue(undefined)
+    mockSyncSubscriptionBillingTierFromStripeSubscription.mockResolvedValue(undefined)
+    mockEnsureDefaultUserSubscription.mockResolvedValue(createDefaultSubscription())
+    mockResetUserDefaultUsageToOnboardingAllowanceBalance.mockResolvedValue(undefined)
+  })
+
+  it.each(
+    (['user', 'organization'] as const).flatMap((referenceType) =>
+      [card, { id: card, customer: 'cus_owner' }, null].map((method) => ({ referenceType, method }))
+    )
+  )(
+    'L9.1 final $referenceType invoice selects $method before settling usage',
+    async ({ referenceType, method }) => {
+      const stripe = stripeFixture(method)
+      const subscription = createDefaultSubscription({
+        referenceType,
+        stripeSubscriptionId: 'sub_stripe_123',
+        status: 'canceled',
+      })
+      const { handleSubscriptionDeleted } = await import('./subscription')
+      await handleSubscriptionDeleted(subscription as any)
+      const [invoice, options] = stripe.invoices.create.mock.calls[0]
+      expect(invoice).toMatchObject({
+        customer: 'cus_owner',
+        collection_method: 'charge_automatically',
+        auto_advance: true,
+      })
+      expect(invoice).not.toHaveProperty('subscription')
+      if (method) expect(invoice.default_payment_method).toBe(card)
+      else expect(invoice).not.toHaveProperty('default_payment_method')
+      expect(options).toEqual({
+        idempotencyKey: 'final-overage-invoice:cus_owner:sub_stripe_123:2023-11',
+      })
+      expect(stripe.invoiceItems.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          customer: 'cus_owner',
+          invoice: 'in_final',
+          amount: 800,
+          metadata: expect.objectContaining({
+            usage: '8.00',
+            totalOverage: '12.00',
+            billedOverage: '4.00',
+          }),
+        }),
+        { idempotencyKey: 'final-overage-item:cus_owner:sub_stripe_123:2023-11' }
+      )
+      expect(stripe.invoices.finalizeInvoice).toHaveBeenCalledExactlyOnceWith('in_final')
+      expect(stripe.invoices.finalizeInvoice.mock.invocationCallOrder[0]).toBeLessThan(
+        mockResetUsageForSubscription.mock.invocationCallOrder[0]
+      )
+      expect(mockResetUsageForSubscription).toHaveBeenCalledWith(subscription)
+      // A repeated Stripe idempotency key returns the already finalized invoice.
+      stripe.invoices.create.mockResolvedValue({ id: 'in_final', status: 'open' })
+      await handleSubscriptionDeleted(subscription as any)
+      expect(stripe.invoices.create.mock.calls[1]).toEqual(stripe.invoices.create.mock.calls[0])
+      expect(stripe.invoiceItems.create.mock.calls[1]).toEqual(
+        stripe.invoiceItems.create.mock.calls[0]
+      )
+      expect(stripe.invoices.finalizeInvoice).toHaveBeenCalledOnce()
+      expect(stripe.customers.retrieve).not.toHaveBeenCalled()
+      expect(stripe.customers.update).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['retrieve', 'invoice', 'item', 'finalize'] as const)(
+    'L9.2 %s failure propagates without settlement and retains entitlement restoration',
+    async (failure) => {
+      const stripe = stripeFixture(card)
+      const subscription = createDefaultSubscription({
+        stripeSubscriptionId: 'sub_stripe_123',
+        status: 'canceled',
+      })
+      mockGetSubscriptionByStripeSubscriptionId.mockResolvedValue(subscription)
+      const error = new Error(`${failure} failed`)
+      const boundary = {
+        retrieve: stripe.subscriptions.retrieve,
+        invoice: stripe.invoices.create,
+        item: stripe.invoiceItems.create,
+        finalize: stripe.invoices.finalizeInvoice,
+      }[failure]
+      boundary.mockRejectedValueOnce(error)
+      const { handleStripeSubscriptionDeleted } = await import('./subscription')
+      await expect(
+        handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
+      ).rejects.toBe(error)
+      expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
+      expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledExactlyOnceWith('user-1', mockDb)
+      expect(updateCalls).toContainEqual({ stripeSubscriptionId: 'sub_stripe_123' })
+      expect(stripe.customers.update).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([12, 20])(
+    'L9.3 billed overage %s leaves no final charge or payment-method lookup',
+    async (billed) => {
+      mockGetBilledOverageForSubscription.mockResolvedValue(billed)
+      const stripe = stripeFixture(card)
+      const subscription = createDefaultSubscription({ stripeSubscriptionId: 'sub_stripe_123' })
+      const { handleSubscriptionDeleted } = await import('./subscription')
+      await handleSubscriptionDeleted(subscription as any)
+      expect(stripe.subscriptions.retrieve).not.toHaveBeenCalled()
+      expect(stripe.invoices.create).not.toHaveBeenCalled()
+      expect(mockResetUsageForSubscription).toHaveBeenCalledWith(subscription)
+    }
+  )
 })

@@ -62,20 +62,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       logger.warn(`[${requestId}] Generic webhook read blocked for monitor webhook: ${id}`)
       return NextResponse.json({ error: 'Webhook not found' }, { status: 404 })
     }
-    let hasAccess = false
-    if (webhookData.workflow.userId === session.user.id) {
-      hasAccess = true
-    }
-    if (!hasAccess && webhookData.workflow.workspaceId) {
-      const userPermission = await getUserEntityPermissions(
-        session.user.id,
-        'workspace',
-        webhookData.workflow.workspaceId
-      )
-      if (userPermission !== null) {
-        hasAccess = true
-      }
-    }
+    const permission = webhookData.workflow.workspaceId
+      ? await getUserEntityPermissions(
+          session.user.id,
+          'workspace',
+          webhookData.workflow.workspaceId
+        )
+      : null
+    const hasAccess = permission !== null
     if (!hasAccess) {
       logger.warn(`[${requestId}] User ${session.user.id} denied access to webhook: ${id}`)
       return NextResponse.json({ error: 'Access denied' }, { status: 403 })
@@ -128,20 +122,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       logger.warn(`[${requestId}] Generic webhook update blocked for monitor webhook: ${id}`)
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
-    let canModify = false
-    if (webhookData.workflow.userId === session.user.id) {
-      canModify = true
-    }
-    if (!canModify && webhookData.workflow.workspaceId) {
-      const userPermission = await getUserEntityPermissions(
-        session.user.id,
-        'workspace',
-        webhookData.workflow.workspaceId
-      )
-      if (userPermission === 'write' || userPermission === 'admin') {
-        canModify = true
-      }
-    }
+    const permission = webhookData.workflow.workspaceId
+      ? await getUserEntityPermissions(
+          session.user.id,
+          'workspace',
+          webhookData.workflow.workspaceId
+        )
+      : null
+    const canModify = permission === 'write' || permission === 'admin'
     if (!canModify) {
       logger.warn(
         `[${requestId}] User ${session.user.id} denied permission to modify webhook: ${id}`
@@ -260,20 +248,14 @@ export async function DELETE(
       logger.warn(`[${requestId}] Generic webhook delete blocked for monitor webhook: ${id}`)
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
-    let canDelete = false
-    if (webhookData.workflow.userId === session.user.id) {
-      canDelete = true
-    }
-    if (!canDelete && webhookData.workflow.workspaceId) {
-      const userPermission = await getUserEntityPermissions(
-        session.user.id,
-        'workspace',
-        webhookData.workflow.workspaceId
-      )
-      if (userPermission === 'write' || userPermission === 'admin') {
-        canDelete = true
-      }
-    }
+    const permission = webhookData.workflow.workspaceId
+      ? await getUserEntityPermissions(
+          session.user.id,
+          'workspace',
+          webhookData.workflow.workspaceId
+        )
+      : null
+    const canDelete = permission === 'write' || permission === 'admin'
     if (!canDelete) {
       logger.warn(
         `[${requestId}] User ${session.user.id} denied permission to delete webhook: ${id}`

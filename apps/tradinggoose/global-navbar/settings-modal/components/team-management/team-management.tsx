@@ -1,14 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { UsersRound } from 'lucide-react'
 import { useLocale, useTranslations } from 'next-intl'
+import { flushSync } from 'react-dom'
 import { Button, Input, Skeleton } from '@/components/ui'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useSession } from '@/lib/auth-client'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { BillingTierSummary } from '@/lib/billing/types'
 import { createLogger } from '@/lib/logs/console/logger'
-import { generateSlug, getUsedSeats, getUserRole, isAdminOrOwner } from '@/lib/organization'
-import { getOrganizationAccessState } from '@/lib/organization/access'
+import { calculateSeatUsage, getUserRole } from '@/lib/organization/utils'
 import { useSubscriptionUpgrade } from '@/lib/subscription/upgrade'
 import {
   organizationMutationOptions,
@@ -20,17 +44,15 @@ import {
 } from '@/hooks/queries/organization'
 import { usePrivateTierAccessForm } from '@/hooks/queries/private-tier-access'
 import { usePublicBillingCatalog } from '@/hooks/queries/public-billing-catalog'
-import { useSubscriptionData } from '@/hooks/queries/subscription'
-import { useAdminWorkspaces } from '@/hooks/queries/workspace'
 import { formatUsd } from '@/i18n/formatters'
 import type { LocaleCode } from '@/i18n/utils'
+import { PlanCard } from '../subscription/components'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
 } from '../subscription/subscription-permissions'
 import {
   MemberInvitationCard,
-  NoOrganizationView,
   RemoveMemberDialog,
   TeamMembers,
   TeamSeats,
@@ -38,6 +60,7 @@ import {
   TeamUsage,
   WorkspaceBilling,
 } from './components'
+import { TeamProfile } from './team-profile'
 
 const logger = createLogger('TeamManagement')
 
@@ -69,32 +92,107 @@ type TeamSubscriptionData = {
 }
 
 export function TeamManagement() {
+  const { data, isPending, error } = useOrganizations()
+  const { data: session } = useSession()
+  const copy = useTranslations('workspace.settingsModal.team')
+  const [selectedId, setSelectedId] = useState('')
+  const [creating, setCreating] = useState(false)
+  const createButtonRef = useRef<HTMLButtonElement>(null)
+  const organizations = data?.organizations ?? []
+  const selected =
+    organizations.find((org) => org.id === selectedId)?.id ?? organizations[0]?.id ?? ''
+  if (!creating && (isPending || error))
+    return (
+      <div className='p-6'>
+        {error ? (
+          <p role='alert'>{copy('errors.loadFailed')}</p>
+        ) : (
+          <Skeleton className='h-48 w-full' role='status' aria-label={copy('loading')} />
+        )}
+      </div>
+    )
+  const createButton = (
+    <Button ref={createButtonRef} onClick={() => setCreating(true)} disabled={creating}>
+      {copy('profile.create')}
+    </Button>
+  )
+  if (!selected && !creating)
+    return (
+      <Empty className='min-h-72'>
+        <EmptyHeader>
+          <EmptyMedia variant='icon'>
+            <UsersRound aria-hidden='true' />
+          </EmptyMedia>
+          <EmptyTitle>{copy('empty.title')}</EmptyTitle>
+          <EmptyDescription>{copy('empty.description')}</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>{createButton}</EmptyContent>
+      </Empty>
+    )
+  return (
+    <div className='flex flex-col'>
+      <div className='flex gap-2 px-6 pt-4'>
+        <Select
+          value={selected}
+          onValueChange={(id) => setSelectedId(id ?? '')}
+          disabled={creating || !selected}
+        >
+          <SelectTrigger aria-label={copy('selectTeam')}>
+            <SelectValue>
+              {organizations.find((org) => org.id === selected)?.name ?? copy('selectTeam')}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {organizations.map((org) => (
+              <SelectItem key={org.id} value={org.id}>
+                {org.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {createButton}
+      </div>
+      {creating ? (
+        <TeamProfile
+          suggestedName={copy('defaultTeamName', { name: session?.user?.name ?? '' })}
+          onClose={() => {
+            flushSync(() => setCreating(false))
+            createButtonRef.current?.focus()
+          }}
+          onCreated={setSelectedId}
+        />
+      ) : (
+        <SelectedTeam key={selected} organizationId={selected} />
+      )}
+    </div>
+  )
+}
+
+function SelectedTeam({ organizationId }: { organizationId: string }) {
+  const billingController = useRef<AbortController | null>(null)
+  const actionsButtonRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    billingController.current = controller
+    return () => controller.abort()
+  }, [organizationId])
   const { data: session } = useSession()
   const { handleUpgrade } = useSubscriptionUpgrade()
   const locale = useLocale() as LocaleCode
   const copy = useTranslations('workspace.settingsModal.team')
-  const roles = useTranslations('workspace.switcher.roles')
   const privateAccessCopy = useTranslations('workspace.settingsModal.subscription.privateAccess')
   const queryClient = useQueryClient()
 
   const { data: organizationsData } = useOrganizations()
-  const activeOrganization = organizationsData?.activeOrganization
-  const {
-    data: organization,
-    isLoading,
-    error: orgError,
-  } = useOrganization(activeOrganization?.id || '')
-  const displayOrganization = organization || activeOrganization || null
-  const activeOrgId = displayOrganization?.id
+  const { data: organization, isLoading, error: orgError } = useOrganization(organizationId)
+  const displayOrganization = organization?.id === organizationId ? organization : null
+  const activeOrgId = organizationId
+  const [tab, setTab] = useState('billing')
+  const [editing, setEditing] = useState(false)
   const userRole = getUserRole(displayOrganization, session?.user?.email)
-  const adminOrOwner = isAdminOrOwner(displayOrganization, session?.user?.email)
+  const adminOrOwner = userRole === 'owner' || userRole === 'admin'
   const isOrganizationOwner = userRole === 'owner'
 
-  const {
-    data: userSubscriptionData,
-    isLoading: isLoadingPersonalSubscription,
-    error: subscriptionError,
-  } = useSubscriptionData()
   const {
     data: organizationBillingData,
     isLoading: isLoadingOrganizationBilling,
@@ -115,7 +213,7 @@ export function TeamManagement() {
   const inviteMutation = useMutation(organizationMutationOptions.inviteMember(queryClient, locale))
   const removeMemberMutation = useMutation(organizationMutationOptions.removeMember(queryClient))
   const updateSeatsMutation = useMutation(organizationMutationOptions.updateSeats(queryClient))
-  const createOrgMutation = useMutation(organizationMutationOptions.createOrganization(queryClient))
+  const roleMutation = useMutation(organizationMutationOptions.updateRole(queryClient))
   const assignWorkspaceToOrganizationMutation = useMutation(
     organizationMutationOptions.assignWorkspace(queryClient)
   )
@@ -125,12 +223,10 @@ export function TeamManagement() {
   const releaseWorkspaceFromOrganizationMutation = useMutation(
     organizationMutationOptions.releaseWorkspace(queryClient)
   )
-  const { data: adminWorkspaces = [], refetch: refetchAdminWorkspaces } = useAdminWorkspaces(
-    session?.user?.id
-  )
   const {
     data: organizationBillingWorkspaces = [],
     isLoading: isLoadingOrganizationBillingWorkspaces,
+    refetch: refetchOrganizationWorkspaces,
   } = useOrganizationBillingWorkspaces(activeOrgId || '', Boolean(activeOrgId && adminOrOwner))
   const {
     data: availableOrganizationBillingWorkspaces = [],
@@ -150,11 +246,8 @@ export function TeamManagement() {
     open: boolean
     memberId: string
     memberName: string
-    shouldReduceSeats: boolean
     isSelfRemoval?: boolean
-  }>({ open: false, memberId: '', memberName: '', shouldReduceSeats: false })
-  const [orgName, setOrgName] = useState('')
-  const [orgSlug, setOrgSlug] = useState('')
+  }>({ open: false, memberId: '', memberName: '' })
   const [seatSelection, setSeatSelection] = useState<{
     tier: PublicBillingTierDisplay
     organizationId: string
@@ -170,7 +263,7 @@ export function TeamManagement() {
     inviteMutation.isPending ||
     removeMemberMutation.isPending ||
     updateSeatsMutation.isPending ||
-    createOrgMutation.isPending ||
+    roleMutation.isPending ||
     assignWorkspaceToOrganizationMutation.isPending ||
     cancelInvitationMutation.isPending ||
     releaseWorkspaceFromOrganizationMutation.isPending
@@ -186,7 +279,7 @@ export function TeamManagement() {
         await operation()
         return true
       } catch (cause) {
-        logger.error('Organization action failed', { action, error: cause })
+        logger.error('Organization action failed', { action }, cause)
         setActionError({ action, message: copy('errors.actionFailed') })
         return false
       } finally {
@@ -197,7 +290,6 @@ export function TeamManagement() {
     [isPending, copy]
   )
 
-  const personalBillingPayload = (userSubscriptionData as any)?.data ?? userSubscriptionData
   const organizationBillingPayload =
     organizationBillingData?.organizationId === activeOrgId ? organizationBillingData : null
   const organizationBillingPending =
@@ -250,14 +342,19 @@ export function TeamManagement() {
         billingBlocked: organizationBillingPayload.billingBlocked,
       }
     : null
-  const billingPayload = displayOrganization ? organizationSubscriptionData : personalBillingPayload
-  const subscriptionData = billingPayload as TeamSubscriptionData | null
+  const subscriptionData = organizationSubscriptionData
   const currentTier = subscriptionData?.tier ?? null
   const billingEnabled =
     organizationBillingPayload?.billingEnabled ??
-    personalBillingPayload?.billingEnabled ??
     organizationsData?.billingData?.data?.billingEnabled ??
     true
+  const canOpenBillingPortal = Boolean(
+    billingEnabled &&
+      isOrganizationOwner &&
+      displayOrganization &&
+      'stripeCustomerId' in displayOrganization &&
+      displayOrganization.stripeCustomerId
+  )
   const availableOrganizationTiers = mergeAccessibleBillingTiers(
     publicBillingCatalog?.publicTiers,
     privateTierAccess.data?.privateTiers
@@ -279,17 +376,12 @@ export function TeamManagement() {
     enterprisePlaceholder: publicBillingCatalog?.enterprisePlaceholder ?? null,
   })
   const organizationPlanTiers = organizationPlanSurface.visiblePlanTiers
-  const organizationAccess = getOrganizationAccessState({
-    billingEnabled,
-    hasOrganization: Boolean(displayOrganization),
-    isOrganizationAdmin: adminOrOwner,
-    organizationTier: organizationSubscriptionTier,
-  })
-  const isLoadingSubscription = displayOrganization
-    ? organizationBillingPending
-    : isLoadingPersonalSubscription
+  const visibleTab = tab === 'workspaces' && !adminOrOwner ? 'members' : tab
+  const isLoadingSubscription = organizationBillingPending
   const isAdjustableSeatTier =
-    currentTier?.ownerType === 'organization' && currentTier.seatMode === 'adjustable'
+    billingEnabled &&
+    currentTier?.ownerType === 'organization' &&
+    currentTier.seatMode === 'adjustable'
   const seatPriceUsd = currentTier?.monthlyPriceUsd ?? 0
   const organizationPlanCatalogPending =
     isLoadingPublicBillingCatalog || privateTierAccess.isLoading
@@ -305,46 +397,11 @@ export function TeamManagement() {
     billingEnabled && adminOrOwner && !organizationBillingPending && organizationBillingError
   )
 
-  const usedSeats = getUsedSeats(displayOrganization)
-  const canInviteMembers = Boolean(currentTier?.ownerType === 'organization')
-  const seatLimited = canInviteMembers
+  const usedSeats = calculateSeatUsage(displayOrganization)
+  const hasOrganizationBilling = !billingEnabled || Boolean(organizationSubscriptionTier)
+  const seatLimited = billingEnabled && hasOrganizationBilling
   const inviteUnavailableMessage =
-    displayOrganization && !canInviteMembers ? copy('inviteUnavailableMessage') : null
-
-  useEffect(() => {
-    if (session?.user?.name && !orgName) {
-      const defaultName = copy('defaultTeamName', { name: session.user.name })
-      setOrgName(defaultName)
-      setOrgSlug(generateSlug(defaultName) || 'team')
-    }
-  }, [session?.user?.name, orgName, copy])
-
-  useEffect(() => {
-    if (session?.user?.id && activeOrgId && adminOrOwner) {
-      void refetchAdminWorkspaces()
-    }
-  }, [session?.user?.id, activeOrgId, adminOrOwner, refetchAdminWorkspaces])
-
-  const handleOrgNameChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const newName = e.target.value
-    setOrgName(newName)
-    setOrgSlug(generateSlug(newName))
-  }, [])
-
-  const handleCreateOrganization = useCallback(async () => {
-    if (!session?.user || !orgName.trim()) return
-
-    const succeeded = await runAction('create', () =>
-      createOrgMutation.mutateAsync({
-        name: orgName.trim(),
-        slug: orgSlug.trim(),
-      })
-    )
-    if (succeeded) {
-      setOrgName('')
-      setOrgSlug('')
-    }
-  }, [session?.user?.id, orgName, orgSlug, createOrgMutation, runAction])
+    displayOrganization && !hasOrganizationBilling ? copy('inviteUnavailableMessage') : null
 
   const handleInviteMember = useCallback(async () => {
     if (!session?.user || !activeOrgId || !inviteEmail.trim()) return
@@ -406,36 +463,30 @@ export function TeamManagement() {
         open: true,
         memberId: member.user.id,
         memberName: displayName,
-        shouldReduceSeats: false,
         isSelfRemoval: isLeavingSelf,
       })
     },
     [session?.user, activeOrgId, copy]
   )
 
-  const confirmRemoveMember = useCallback(
-    async (shouldReduceSeats = false) => {
-      const { memberId } = removeMemberDialog
-      if (!session?.user || !activeOrgId || !memberId) return
+  const confirmRemoveMember = useCallback(async () => {
+    const { memberId } = removeMemberDialog
+    if (!session?.user || !activeOrgId || !memberId) return
 
-      const succeeded = await runAction('remove', () =>
-        removeMemberMutation.mutateAsync({
-          memberId,
-          orgId: activeOrgId,
-          shouldReduceSeats,
-        })
-      )
-      if (succeeded) {
-        setRemoveMemberDialog({
-          open: false,
-          memberId: '',
-          memberName: '',
-          shouldReduceSeats: false,
-        })
-      }
-    },
-    [removeMemberDialog.memberId, session?.user?.id, activeOrgId, removeMemberMutation, runAction]
-  )
+    const succeeded = await runAction('remove', () =>
+      removeMemberMutation.mutateAsync({
+        memberId,
+        orgId: activeOrgId,
+      })
+    )
+    if (succeeded) {
+      setRemoveMemberDialog({
+        open: false,
+        memberId: '',
+        memberName: '',
+      })
+    }
+  }, [removeMemberDialog.memberId, session?.user?.id, activeOrgId, removeMemberMutation, runAction])
 
   const handleReduceSeats = useCallback(async () => {
     if (!session?.user || !activeOrgId || !subscriptionData) return
@@ -541,280 +592,279 @@ export function TeamManagement() {
       return
     }
     const succeeded = await runAction(`subscribe:${tier.id}`, () =>
-      handleUpgrade(tier, { organizationId: activeOrgId, seats })
+      handleUpgrade(tier, {
+        organizationId: activeOrgId,
+        seats,
+        signal: billingController.current?.signal,
+      })
     )
     if (succeeded) setSeatSelection(null)
   }
 
-  const queryError = orgError || organizationBillingError || subscriptionError
-  const queryFailure = queryError ? copy('errors.loadFailed') : null
   const actionFailure = (action: string) =>
     actionError?.action === action ? actionError.message : null
-  if (isLoading && !displayOrganization) {
+  const handleOpenBillingPortal = () =>
+    runAction('portal', () => openBillingPortal(organizationId, billingController.current?.signal))
+  if (!displayOrganization)
     return (
-      <div className='px-6 pt-4 pb-4'>
-        <div className='space-y-4'>
-          <Skeleton className='h-4 w-full' />
+      <div className='p-6'>
+        {orgError ? (
+          <p role='alert'>{copy('errors.loadFailed')}</p>
+        ) : (
           <Skeleton className='h-20 w-full' />
-          <Skeleton className='h-4 w-3/4' />
-        </div>
+        )}
       </div>
     )
-  }
-
-  if (!displayOrganization) {
+  if (editing)
     return (
-      <NoOrganizationView
-        canCreateOrganization={organizationAccess.canCreateOrganization}
-        orgName={orgName}
-        orgSlug={orgSlug}
-        setOrgSlug={setOrgSlug}
-        onOrgNameChange={handleOrgNameChange}
-        onCreateOrganization={handleCreateOrganization}
-        isCreatingOrg={createOrgMutation.isPending}
-        error={queryFailure || actionFailure('create')}
+      <TeamProfile
+        organization={displayOrganization}
+        suggestedName=''
+        onClose={() => {
+          flushSync(() => setEditing(false))
+          actionsButtonRef.current?.focus()
+        }}
       />
     )
-  }
 
   return (
-    <div className='flex h-full flex-col px-6 pt-4 pb-4'>
-      <div className='flex flex-1 flex-col gap-6 overflow-y-auto'>
-        {/* Team Usage Overview */}
-        <TeamUsage isOrganizationOwner={isOrganizationOwner} />
-
-        {/* Organization billing information */}
-        {currentTier?.ownerType === 'organization' && (
-          <div className='rounded-sm border bg-blue-50/50 p-4 shadow-xs dark:bg-blue-950/20'>
-            <div className='space-y-3'>
-              <h4 className='font-medium text-sm'>{copy('howBillingWorks')}</h4>
-              <ul className='ml-4 list-disc space-y-2 text-muted-foreground text-xs'>
-                <li>
-                  {copy('billingHowWorksSeatCost', {
-                    seats: subscriptionData?.seats || 0,
-                    amount: formatUsd(locale, (subscriptionData?.seats || 0) * seatPriceUsd),
-                  })}
-                </li>
-                <li>{copy('billingHowWorksUsageTracked')}</li>
-                <li>{copy('billingHowWorksIncreaseLimit')}</li>
-                <li>{copy('billingHowWorksOverage')}</li>
-              </ul>
-            </div>
-          </div>
-        )}
-
-        {canShowOrganizationPlans ? (
-          <div className='space-y-3 rounded-sm border bg-background p-4 shadow-xs'>
-            <div>
-              <h4 className='font-medium text-sm'>{copy('plans.title')}</h4>
-              <p className='mt-1 text-muted-foreground text-xs'>{copy('plans.description')}</p>
-            </div>
-
-            <label htmlFor='organization-private-tier-access-code' className='font-medium text-sm'>
-              {privateAccessCopy('label')}
-            </label>
-            <form className='flex gap-2' onSubmit={handlePrivateTierAccess}>
-              <Input
-                id='organization-private-tier-access-code'
-                className='min-w-0 flex-1'
-                value={accessCode}
-                placeholder={privateAccessCopy('placeholder')}
-                autoComplete='off'
-                onChange={(event) => onPrivateTierAccessCodeChange(event.target.value)}
-              />
-              <Button
-                type='submit'
-                disabled={!accessCode.trim() || privateTierAccessMutation.isPending}
-              >
-                {privateAccessCopy('validate')}
-              </Button>
-            </form>
-            {privateAccessErrorCode ? (
-              <p role='alert' className='text-destructive text-xs'>
-                {privateAccessCopy(`errors.${privateAccessErrorCode}`)}
-              </p>
-            ) : privateTierAccessMutation.isSuccess ? (
-              <p role='status' className='text-muted-foreground text-xs'>
-                {privateAccessCopy('success')}
-              </p>
-            ) : null}
-
-            {organizationPlanTiers.length > 0 ? (
-              <div className='flex flex-wrap gap-2'>
-                {organizationPlanTiers.map((tier) => {
-                  const isCurrentTier = tier.id === organizationPlanSurface.currentTier?.id
-                  const planLabel = (
-                    <>
-                      {tier.displayName} ·{' '}
-                      {formatUsd(locale, tier.monthlyPriceUsd ?? tier.yearlyPriceUsd ?? 0)}
-                      {tier.monthlyPriceUsd !== null
-                        ? copy('plans.monthly')
-                        : tier.yearlyPriceUsd !== null
-                          ? copy('plans.yearly')
-                          : null}
-                      {isCurrentTier ? ` · ${copy('plans.current')}` : null}
-                    </>
-                  )
-
-                  return isCurrentTier ? (
-                    <div
-                      key={tier.id}
-                      aria-current='true'
-                      className='inline-flex h-10 items-center justify-center rounded-md border border-primary bg-primary/10 px-4 py-2 font-medium text-primary text-sm'
-                    >
-                      {planLabel}
-                    </div>
-                  ) : (
-                    <Button
-                      key={tier.id}
-                      variant='outline'
-                      disabled={
-                        isPending ||
-                        !activeOrgId ||
-                        !organizationPlanSurface.canManageOrganizationPlan
-                      }
-                      onClick={() => void purchaseTier(tier)}
-                    >
-                      {planLabel}
-                    </Button>
-                  )
-                })}
-              </div>
-            ) : privateTierAccess.isError ? null : (
-              <p className='text-muted-foreground text-xs'>{copy('plans.empty')}</p>
+    <div className='flex flex-col px-6 pt-4 pb-4'>
+      <div className='mb-4 flex flex-wrap items-center justify-between gap-2'>
+        <Tabs
+          className='max-w-full'
+          value={visibleTab}
+          onValueChange={(value) => setTab(String(value))}
+        >
+          <TabsList className='flex-wrap'>
+            <TabsTrigger value='members'>{copy('tabs.members')}</TabsTrigger>
+            {adminOrOwner && (
+              <TabsTrigger value='workspaces'>{copy('tabs.workspaces')}</TabsTrigger>
             )}
-            {actionError?.action.startsWith('subscribe:') ? (
-              <p role='alert' className='text-destructive text-xs'>
-                {actionError.message}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-
-        {showOrganizationBillingError ? (
-          <p role='alert' className='text-destructive text-xs'>
-            {copy('errors.loadOrganizationBilling')}
-          </p>
-        ) : null}
-
-        <WorkspaceBilling
-          billedWorkspaces={organizationBillingWorkspaces}
-          availableWorkspaces={availableOrganizationBillingWorkspaces}
-          canManage={adminOrOwner}
-          hasOrganizationBilling={Boolean(currentTier?.ownerType === 'organization')}
-          isLoading={
-            isLoadingOrganizationBillingWorkspaces ||
-            isLoadingAvailableOrganizationBillingWorkspaces
-          }
-          isPending={isPending}
-          pendingAction={pendingAction}
-          error={
-            pendingAction?.startsWith('assign:') || pendingAction?.startsWith('release:')
-              ? null
-              : actionError?.action.startsWith('assign:') ||
-                  actionError?.action.startsWith('release:')
-                ? actionError.message
-                : null
-          }
-          onAssignWorkspace={handleAssignWorkspaceBilling}
-          onReleaseWorkspace={handleReleaseWorkspaceBilling}
-        />
-
-        {/* Team Seats Overview */}
-        {isOrganizationOwner && isAdjustableSeatTier && (
-          <TeamSeatsOverview
-            subscriptionData={subscriptionData}
-            isLoadingSubscription={isLoadingSubscription}
-            usedSeats={usedSeats.used}
-            isLoading={isLoading}
-            actionsDisabled={isPending}
-            isReducing={pendingAction === 'reduce-seats'}
-            error={actionFailure('reduce-seats')}
-            onReduceSeats={handleReduceSeats}
-            onAddSeatDialog={handleAddSeatDialog}
-          />
-        )}
-
-        {/* Team Members */}
-        <TeamMembers
-          organization={displayOrganization}
-          currentUserEmail={session?.user?.email ?? ''}
-          isAdminOrOwner={adminOrOwner}
-          actionsDisabled={isPending}
-          pendingInvitationId={
-            pendingAction?.startsWith('cancel:') ? pendingAction.slice('cancel:'.length) : null
-          }
-          error={actionError?.action.startsWith('cancel:') ? actionError.message : null}
-          onRemoveMember={handleRemoveMember}
-          onCancelInvitation={async (invitationId: string) => {
-            if (!displayOrganization?.id) return
-            await runAction(`cancel:${invitationId}`, () =>
-              cancelInvitationMutation.mutateAsync({
-                invitationId,
-                orgId: displayOrganization.id,
-              })
-            )
-          }}
-        />
-
-        {/* Single Organization Notice */}
+            <TabsTrigger value='billing'>{copy('tabs.billing')}</TabsTrigger>
+          </TabsList>
+        </Tabs>
         {adminOrOwner && (
-          <div className='mt-4 rounded-lg bg-muted/50 p-3'>
-            <p className='text-muted-foreground text-xs'>{copy('usageNoteBody')}</p>
-          </div>
-        )}
-
-        {/* Member Invitation Card */}
-        {adminOrOwner && (
-          <MemberInvitationCard
-            inviteEmail={inviteEmail}
-            setInviteEmail={setInviteEmail}
-            isInviting={inviteMutation.isPending}
-            actionsDisabled={isPending}
-            error={actionFailure('invite')}
-            showWorkspaceInvite={showWorkspaceInvite}
-            setShowWorkspaceInvite={setShowWorkspaceInvite}
-            selectedWorkspaces={selectedWorkspaces}
-            userWorkspaces={adminWorkspaces}
-            onInviteMember={handleInviteMember}
-            onLoadUserWorkspaces={async () => {
-              await refetchAdminWorkspaces()
-            }}
-            onWorkspaceToggle={handleWorkspaceToggle}
-            invitedWorkspaceCount={invitedWorkspaceCount}
-            canInviteMembers={canInviteMembers}
-            inviteUnavailableMessage={inviteUnavailableMessage}
-            seatLimited={seatLimited}
-            availableSeats={Math.max(0, (subscriptionData?.seats || 0) - usedSeats.used)}
-          />
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button ref={actionsButtonRef} variant='outline' aria-label={copy('actions')}>
+                  {copy('actions')}
+                </Button>
+              }
+            />
+            <DropdownMenuContent>
+              {canOpenBillingPortal && (
+                <DropdownMenuItem
+                  disabled={isPending}
+                  onClick={() => void handleOpenBillingPortal()}
+                >
+                  {copy('manageBilling')}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onClick={() => setEditing(true)}>
+                {copy('profile.edit')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
       </div>
+      <div className='flex flex-col gap-6'>
+        {visibleTab === 'billing' && (
+          <>
+            {/* Team Usage Overview */}
+            <TeamUsage
+              organizationId={organizationId}
+              isOrganizationOwner={isOrganizationOwner}
+              onResolvePayment={
+                canOpenBillingPortal ? () => void handleOpenBillingPortal() : undefined
+              }
+            />
 
-      {/* Team Information Section - pinned to bottom of modal */}
-      <div className='mt-6 flex-shrink-0 border-t pt-6'>
-        <div className='space-y-3 text-xs'>
-          <div className='flex justify-between'>
-            <span className='text-muted-foreground'>{copy('teamId')}</span>
-            <span className='font-mono'>{displayOrganization.id}</span>
-          </div>
-          <div className='flex justify-between'>
-            <span className='text-muted-foreground'>{copy('created')}</span>
-            <span>{new Date(displayOrganization.createdAt).toLocaleDateString(locale)}</span>
-          </div>
-          <div className='flex justify-between'>
-            <span className='text-muted-foreground'>{copy('yourRole')}</span>
-            <span className='font-medium'>
-              {roles(userRole === 'owner' || userRole === 'admin' ? userRole : 'member')}
-            </span>
-          </div>
-        </div>
+            {canShowOrganizationPlans ? (
+              <div className='space-y-3 rounded-sm border bg-background p-4 shadow-xs'>
+                <div>
+                  <h4 className='font-medium text-sm'>{copy('plans.title')}</h4>
+                  <p className='mt-1 text-muted-foreground text-xs'>{copy('plans.description')}</p>
+                </div>
+
+                <label
+                  htmlFor='organization-private-tier-access-code'
+                  className='font-medium text-sm'
+                >
+                  {privateAccessCopy('label')}
+                </label>
+                <form className='flex gap-2' onSubmit={handlePrivateTierAccess}>
+                  <Input
+                    id='organization-private-tier-access-code'
+                    className='min-w-0 flex-1'
+                    value={accessCode}
+                    placeholder={privateAccessCopy('placeholder')}
+                    autoComplete='off'
+                    onChange={(event) => onPrivateTierAccessCodeChange(event.target.value)}
+                  />
+                  <Button
+                    type='submit'
+                    disabled={!accessCode.trim() || privateTierAccessMutation.isPending}
+                  >
+                    {privateAccessCopy('validate')}
+                  </Button>
+                </form>
+                {privateAccessErrorCode ? (
+                  <p role='alert' className='text-destructive text-xs'>
+                    {privateAccessCopy(`errors.${privateAccessErrorCode}`)}
+                  </p>
+                ) : privateTierAccessMutation.isSuccess ? (
+                  <p role='status' className='text-muted-foreground text-xs'>
+                    {privateAccessCopy('success')}
+                  </p>
+                ) : null}
+
+                {organizationPlanTiers.length > 0 ? (
+                  <div className='flex flex-wrap gap-2'>
+                    {organizationPlanTiers.map((tier) => (
+                      <PlanCard
+                        key={tier.id}
+                        name={tier.displayName}
+                        price={formatUsd(locale, tier.monthlyPriceUsd ?? tier.yearlyPriceUsd ?? 0)}
+                        priceSubtext={copy(
+                          tier.monthlyPriceUsd !== null ? 'plans.monthly' : 'plans.yearly'
+                        )}
+                        features={tier.pricingFeatures}
+                        isCurrent={tier.id === organizationPlanSurface.currentTier?.id}
+                        buttonText={
+                          tier.id === organizationPlanSurface.currentTier?.id
+                            ? copy('plans.current')
+                            : copy('plans.choose')
+                        }
+                        buttonDisabled={
+                          isPending || !organizationPlanSurface.canManageOrganizationPlan
+                        }
+                        onButtonClick={() => void purchaseTier(tier)}
+                      />
+                    ))}
+                  </div>
+                ) : privateTierAccess.isError ? null : (
+                  <p className='text-muted-foreground text-xs'>{copy('plans.empty')}</p>
+                )}
+                {actionError?.action.startsWith('subscribe:') ? (
+                  <p role='alert' className='text-destructive text-xs'>
+                    {actionError.message}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+
+            {showOrganizationBillingError ? (
+              <p role='alert' className='text-destructive text-xs'>
+                {copy('errors.loadOrganizationBilling')}
+              </p>
+            ) : null}
+
+            {/* Team Seats Overview */}
+            {isOrganizationOwner && isAdjustableSeatTier && (
+              <TeamSeatsOverview
+                subscriptionData={subscriptionData}
+                isLoadingSubscription={isLoadingSubscription}
+                usedSeats={usedSeats.used}
+                isLoading={isLoading}
+                actionsDisabled={isPending}
+                isReducing={pendingAction === 'reduce-seats'}
+                error={actionFailure('reduce-seats')}
+                onReduceSeats={handleReduceSeats}
+                onAddSeatDialog={handleAddSeatDialog}
+              />
+            )}
+          </>
+        )}
+        {visibleTab === 'members' && (
+          <>
+            <TeamMembers
+              organization={displayOrganization}
+              currentUserEmail={session?.user?.email ?? ''}
+              isAdminOrOwner={adminOrOwner}
+              actionsDisabled={isPending}
+              pendingInvitationId={
+                pendingAction?.startsWith('cancel:') ? pendingAction.slice('cancel:'.length) : null
+              }
+              error={
+                actionFailure('role') ||
+                (actionError?.action.startsWith('cancel:') ? actionError.message : null)
+              }
+              onChangeRole={(userId, role) =>
+                runAction('role', () =>
+                  roleMutation.mutateAsync({ orgId: organizationId, userId, role })
+                )
+              }
+              onRemoveMember={handleRemoveMember}
+              onCancelInvitation={async (invitationId: string) => {
+                if (!displayOrganization?.id) return
+                await runAction(`cancel:${invitationId}`, () =>
+                  cancelInvitationMutation.mutateAsync({
+                    invitationId,
+                    orgId: displayOrganization.id,
+                  })
+                )
+              }}
+            />
+            {/* Member Invitation Card */}
+            {adminOrOwner && (
+              <MemberInvitationCard
+                inviteEmail={inviteEmail}
+                setInviteEmail={setInviteEmail}
+                isInviting={inviteMutation.isPending}
+                actionsDisabled={isPending}
+                error={actionFailure('invite')}
+                showWorkspaceInvite={showWorkspaceInvite}
+                setShowWorkspaceInvite={setShowWorkspaceInvite}
+                selectedWorkspaces={selectedWorkspaces}
+                userWorkspaces={organizationBillingWorkspaces}
+                onInviteMember={handleInviteMember}
+                onLoadUserWorkspaces={async () => {
+                  await refetchOrganizationWorkspaces()
+                }}
+                onWorkspaceToggle={handleWorkspaceToggle}
+                invitedWorkspaceCount={invitedWorkspaceCount}
+                canInviteMembers={hasOrganizationBilling}
+                inviteUnavailableMessage={inviteUnavailableMessage}
+                seatLimited={seatLimited}
+                availableSeats={Math.max(0, (subscriptionData?.seats || 0) - usedSeats.used)}
+              />
+            )}
+          </>
+        )}
+        {visibleTab === 'workspaces' && (
+          <WorkspaceBilling
+            billedWorkspaces={organizationBillingWorkspaces}
+            availableWorkspaces={availableOrganizationBillingWorkspaces}
+            hasOrganizationBilling={hasOrganizationBilling}
+            isLoading={
+              isLoadingOrganizationBillingWorkspaces ||
+              isLoadingAvailableOrganizationBillingWorkspaces
+            }
+            isPending={isPending}
+            pendingAction={pendingAction}
+            error={
+              pendingAction?.startsWith('assign:') || pendingAction?.startsWith('release:')
+                ? null
+                : actionError?.action.startsWith('assign:') ||
+                    actionError?.action.startsWith('release:')
+                  ? actionError.message
+                  : null
+            }
+            onAssignWorkspace={handleAssignWorkspaceBilling}
+            onReleaseWorkspace={handleReleaseWorkspaceBilling}
+          />
+        )}
+        {actionError && (
+          <p role='alert' className='text-destructive text-sm'>
+            {actionError.message}
+          </p>
+        )}
       </div>
 
       <RemoveMemberDialog
         open={removeMemberDialog.open}
         memberName={removeMemberDialog.memberName}
-        shouldReduceSeats={removeMemberDialog.shouldReduceSeats}
-        canReduceSeats={isAdjustableSeatTier}
         isSelfRemoval={removeMemberDialog.isSelfRemoval}
         isPending={pendingAction === 'remove' || removeMemberMutation.isPending}
         error={actionFailure('remove')}
@@ -823,22 +873,12 @@ export function TeamManagement() {
             setRemoveMemberDialog((prev) => (prev.open ? { ...prev, open: false } : prev))
           }
         }}
-        onShouldReduceSeatsChange={(shouldReduce: boolean) =>
-          setRemoveMemberDialog((prev) =>
-            prev.shouldReduceSeats === shouldReduce
-              ? prev
-              : { ...prev, shouldReduceSeats: shouldReduce }
-          )
-        }
-        onConfirmRemove={(shouldReduceSeats: boolean) =>
-          confirmRemoveMember(isAdjustableSeatTier ? shouldReduceSeats : false)
-        }
+        onConfirmRemove={confirmRemoveMember}
         onCancel={() =>
           setRemoveMemberDialog({
             open: false,
             memberId: '',
             memberName: '',
-            shouldReduceSeats: false,
             isSelfRemoval: false,
           })
         }

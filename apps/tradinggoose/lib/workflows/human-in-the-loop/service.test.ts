@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
+  member: { userId: 'userId', organizationId: 'organizationId', role: 'role' },
   workflow: { id: 'id', workspaceId: 'workspaceId' },
   workspace: { id: 'id', ownerId: 'ownerId' },
   permissions: {
@@ -140,7 +141,7 @@ vi.mock('@/lib/execution/workflow-execution-events', () => ({
 }))
 vi.mock('@/lib/utils-server', () => ({
   encryptSecret: async (value: string) => ({ encrypted: `encrypted:${value}` }),
-  decryptSecret: async (value: string) => ({ decrypted: value.slice('encrypted:'.length) }),
+  decryptSecret: vi.fn(async (value: string) => ({ decrypted: value.slice('encrypted:'.length) })),
 }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://studio.test' }))
 vi.mock('@/lib/logs/execution/logger', () => ({
@@ -151,7 +152,13 @@ vi.mock('@/lib/logs/execution/logger', () => ({
 }))
 
 import { db } from '@tradinggoose/db'
-import { permissions, workflow, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
+import {
+  member,
+  permissions,
+  workflow,
+  workflowExecutionLogs,
+  workspace,
+} from '@tradinggoose/db/schema'
 import { createPublicExecutionResult } from '@/lib/workflows/execution-result'
 import {
   claimWorkflowCheckpoint,
@@ -224,7 +231,9 @@ describe('durable workflow checkpoint lifecycle', () => {
     state.children = []
     state.authorizationRows.clear()
     state.authorizationRows.set(workflow, [{ id: 'workflow', workspaceId: 'workspace' }])
-    state.authorizationRows.set(workspace, [{ id: 'workspace', ownerId: 'original' }])
+    state.authorizationRows.set(workspace, [
+      { id: 'workspace', billingOwnerType: 'user', ownerId: 'original' },
+    ])
     state.authorizationRows.set(permissions, [])
     state.lock = Promise.resolve()
     state.admitted = []
@@ -451,13 +460,43 @@ describe('durable workflow checkpoint lifecycle', () => {
     expect((await submit('first', { approved: false }, 2)).status).toBe('queued')
   })
 
+  it('A17 denies a departed retained owner checkpoint before decrypting the saved environment', async () => {
+    await save()
+    await submit()
+    state.authorizationRows.set(workspace, [
+      {
+        id: 'workspace',
+        ownerId: 'original',
+        billingOwnerType: 'organization',
+        billingOwnerOrganizationId: 'team',
+      },
+    ])
+    state.authorizationRows.set(member, [{ userId: 'B', organizationId: 'team', role: 'owner' }])
+    state.authorizationRows.set(permissions, [
+      {
+        userId: 'original',
+        entityType: 'workspace',
+        entityId: 'workspace',
+        permissionType: 'admin',
+      },
+    ])
+    const { decryptSecret } = await import('@/lib/utils-server')
+    vi.mocked(decryptSecret).mockClear()
+    await expect(claim()).rejects.toThrow('no longer has workflow access')
+    expect(decryptSecret).not.toHaveBeenCalled()
+  })
+
   it.each(['owner', 'write', 'read', 'none'])(
     'authorizes %s access on the claim connection without borrowing from an exhausted pool',
     async (permission) => {
       await save()
       await submit()
       state.authorizationRows.set(workspace, [
-        { id: 'workspace', ownerId: permission === 'owner' ? 'original' : 'other' },
+        {
+          id: 'workspace',
+          billingOwnerType: 'user',
+          ownerId: permission === 'owner' ? 'original' : 'other',
+        },
       ])
       if (permission === 'read' || permission === 'write') {
         state.authorizationRows.set(permissions, [

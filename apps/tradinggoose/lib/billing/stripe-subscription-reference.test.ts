@@ -8,74 +8,176 @@ import { testUtils } from 'better-auth/plugins'
 import { afterEach, expect, it, vi } from 'vitest'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
 
-it('checks out the selected organization seats using the user Stripe customer', async () => {
-  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
-  const { auth: appAuth } = await import('@/lib/auth')
-  customer.create.mockResolvedValue({ id: 'customer-1' })
-  checkoutCreate.mockResolvedValue({
-    id: 'checkout-1',
-    url: 'https://checkout.stripe.test/session',
-  })
-
-  const auth = betterAuth({
-    ...appAuth.options,
-    database: undefined,
-    secret: 'test-secret-that-is-long-enough-for-better-auth',
-    plugins: [...appAuth.options.plugins, testUtils()],
-  })
-  const context = await auth.$context
-  const testUser = context.test.createUser({ id: 'user-1' })
-  await context.test.saveUser(testUser)
-  const { headers } = await context.test.login({ userId: testUser.id })
-
-  await expect(
-    auth.api.upgradeSubscription({
-      headers,
-      body: {
-        plan: 'team',
-        referenceId: 'organization-1',
-        seats: 7,
-        successUrl: '/billing/success',
-        cancelUrl: '/billing',
-        disableRedirect: true,
+it.each(['stored', 'metadata', 'new'] as const)(
+  'A1 native organization Customer: %s; A2 another owner and canceled re-subscription reuse it',
+  async (mode) => {
+    vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
+    const { auth: appAuth } = await import('@/lib/auth')
+    customer.create.mockResolvedValue({ id: 'cus_team' })
+    customer.retrieve.mockResolvedValue({ id: 'cus_team', deleted: false })
+    customer.search.mockResolvedValue({
+      data:
+        mode === 'metadata'
+          ? [
+              {
+                id: 'cus_team',
+                metadata: { organizationId: 'organization-1', customerType: 'organization' },
+              },
+            ]
+          : [],
+    })
+    checkoutCreate.mockResolvedValue({
+      id: 'checkout-1',
+      url: 'https://checkout.stripe.test/session',
+    })
+    const auth = betterAuth({
+      ...appAuth.options,
+      database: undefined,
+      secret: 'test-secret-that-is-long-enough-for-better-auth',
+      plugins: [...appAuth.options.plugins, testUtils()],
+    })
+    const context = await auth.$context
+    for (const id of ['user-1', 'user-2']) {
+      await context.test.saveUser(context.test.createUser({ id }))
+      await context.adapter.update({
+        model: 'user',
+        where: [{ field: 'id', value: id }],
+        update: { stripeCustomerId: `cus_personal_${id}` },
+      })
+      await context.adapter.create({
+        model: 'member',
+        forceAllowId: true,
+        data: {
+          id: `member-${id}`,
+          userId: id,
+          organizationId: 'organization-1',
+          role: 'owner',
+          createdAt: new Date(),
+        },
+      })
+    }
+    await context.adapter.create({
+      model: 'organization',
+      forceAllowId: true,
+      data: {
+        id: 'organization-1',
+        name: 'Team',
+        slug: 'team',
+        createdAt: new Date(),
+        ...(mode === 'stored' ? { stripeCustomerId: 'cus_team' } : {}),
       },
     })
-  ).resolves.toMatchObject({
-    url: 'https://checkout.stripe.test/session',
-    redirect: false,
-  })
-
-  await expect(
-    context.adapter.findOne({
-      model: 'user',
-      where: [{ field: 'id', value: testUser.id }],
+    const purchase = async (
+      id: string,
+      customerType: 'user' | 'organization',
+      referenceId: string
+    ) =>
+      auth.api.upgradeSubscription({
+        headers: (await context.test.login({ userId: id })).headers,
+        body: {
+          plan: 'team',
+          referenceId,
+          customerType,
+          seats: 7,
+          successUrl: '/billing/success',
+          cancelUrl: '/billing',
+          disableRedirect: true,
+        },
+      })
+    await expect(purchase('user-1', 'organization', 'organization-1')).resolves.toMatchObject({
+      url: 'https://checkout.stripe.test/session',
+      redirect: false,
     })
-  ).resolves.toMatchObject({ stripeCustomerId: 'customer-1' })
-  await expect(
-    context.adapter.findOne({
+    expect(customer.create).toHaveBeenCalledTimes(mode === 'new' ? 1 : 0)
+    expect(customer.search).toHaveBeenCalledTimes(mode === 'stored' ? 0 : 1)
+    if (mode === 'new')
+      expect(customer.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metadata: expect.objectContaining({
+            customerType: 'organization',
+            organizationId: 'organization-1',
+          }),
+        })
+      )
+    expect(
+      await context.adapter.findOne({
+        model: 'organization',
+        where: [{ field: 'id', value: 'organization-1' }],
+      })
+    ).toMatchObject({ stripeCustomerId: 'cus_team' })
+    expect(
+      await context.adapter.findOne({
+        model: 'subscription',
+        where: [{ field: 'referenceId', value: 'organization-1' }],
+      })
+    ).toMatchObject({ stripeCustomerId: 'cus_team', seats: 7 })
+    expect(checkoutCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customer: 'cus_team',
+        client_reference_id: 'organization-1',
+        line_items: [{ price: 'price-team', quantity: 7 }],
+        allow_promotion_codes: true,
+      }),
+      undefined
+    )
+    await context.adapter.delete({
+      model: 'member',
+      where: [{ field: 'id', value: 'member-user-1' }],
+    })
+    if (mode === 'stored') {
+      const headers = (await context.test.login({ userId: 'user-2' })).headers
+      await auth.api.updateOrganization({
+        headers,
+        body: { organizationId: 'organization-1', data: { name: 'Renamed team' } },
+      })
+      expect(customer.update).toHaveBeenCalledWith('cus_team', { name: 'Renamed team' })
+      await context.adapter.updateMany({
+        model: 'subscription',
+        where: [{ field: 'referenceId', value: 'organization-1' }],
+        update: { status: 'active', stripeSubscriptionId: 'sub_team', cancelAtPeriodEnd: true },
+      })
+      subscriptions.retrieve.mockResolvedValue({
+        id: 'sub_team',
+        status: 'active',
+        customer: 'cus_team',
+        cancel_at_period_end: true,
+      })
+      subscriptions.update.mockResolvedValue({
+        id: 'sub_team',
+        status: 'active',
+        customer: 'cus_team',
+        cancel_at_period_end: false,
+      })
+      await auth.api.restoreSubscription({
+        headers,
+        body: { referenceId: 'organization-1', customerType: 'organization' },
+      })
+      expect(subscriptions.update).toHaveBeenCalledWith('sub_team', { cancel_at_period_end: false })
+      expect(
+        await context.adapter.findOne({
+          model: 'subscription',
+          where: [{ field: 'referenceId', value: 'organization-1' }],
+        })
+      ).toMatchObject({ stripeCustomerId: 'cus_team', cancelAtPeriodEnd: false })
+    }
+    await context.adapter.updateMany({
       model: 'subscription',
       where: [{ field: 'referenceId', value: 'organization-1' }],
+      update: { status: 'canceled' },
     })
-  ).resolves.toMatchObject({
-    referenceId: 'organization-1',
-    stripeCustomerId: 'customer-1',
-    seats: 7,
-  })
-  expect(customer.create).toHaveBeenCalledWith(
-    expect.objectContaining({
-      metadata: expect.objectContaining({ customerType: 'user', userId: testUser.id }),
+    await purchase('user-2', 'organization', 'organization-1')
+    expect(checkoutCreate.mock.lastCall?.[0]).toMatchObject({ customer: 'cus_team' })
+    expect(customer.create).toHaveBeenCalledTimes(mode === 'new' ? 1 : 0)
+    await expect(purchase('user-2', 'user', 'organization-1')).rejects.toThrow()
+    await purchase('user-2', 'user', 'user-2')
+    expect(checkoutCreate.mock.lastCall?.[0]).toMatchObject({
+      customer: 'cus_personal_user-2',
+      client_reference_id: 'user-2',
     })
-  )
-  expect(checkoutCreate).toHaveBeenCalledWith(
-    expect.objectContaining({
-      customer: 'customer-1',
-      client_reference_id: 'organization-1',
-      line_items: [{ price: 'price-team', quantity: 7 }],
-      allow_promotion_codes: true,
-    }),
-    undefined
-  )
-})
+    customer.search.mockResolvedValue({ data: [] })
+  },
+  30_000
+)
 
 const accountMail = vi.hoisted(() =>
   vi.fn(async (_message: { to: string; text: string; subject: string }) => ({ success: true }))
@@ -87,10 +189,17 @@ const customer = vi.hoisted(() => ({
   update: vi.fn(),
 }))
 const checkoutCreate = vi.hoisted(() => vi.fn())
+const subscriptions = vi.hoisted(() => ({
+  list: vi.fn().mockResolvedValue({ data: [] }),
+  retrieve: vi.fn(),
+  update: vi.fn(),
+}))
 
 vi.mock('@/lib/billing/authorization', () => ({
-  authorizeSubscriptionReference: (_userId: string, { referenceId }: { referenceId: string }) =>
-    referenceId === 'organization-1',
+  authorizeSubscriptionReference: (
+    userId: string,
+    { referenceId, referenceType }: { referenceId: string; referenceType: string }
+  ) => (referenceType === 'user' ? referenceId === userId : referenceId === 'organization-1'),
 }))
 vi.mock('@/lib/billing/plans', () => ({
   getBetterAuthPlansConfig: () => [{ name: 'team', priceId: 'price-team' }],
@@ -107,7 +216,7 @@ vi.mock('@/lib/email/locale', () => ({ resolveEmailLocale: vi.fn().mockResolvedV
 vi.mock('@/lib/system-services/stripe-runtime', () => ({
   createStripeClientProxy: () => ({
     customers: customer,
-    subscriptions: { list: vi.fn().mockResolvedValue({ data: [] }) },
+    subscriptions,
     checkout: { sessions: { create: checkoutCreate } },
   }),
   hasStripeSecretKey: () => false,

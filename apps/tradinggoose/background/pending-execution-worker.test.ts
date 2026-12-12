@@ -204,6 +204,7 @@ const supervisorPayload = (row: PendingExecutionClaim, executionMaxDuration?: nu
   billingScopeId: row.billingScopeId,
   billingScopeType: row.billingScopeType,
   executionType: row.executionType,
+  source: row.source,
   executionMaxDuration,
 })
 const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number) =>
@@ -213,39 +214,45 @@ const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number
   })
 
 describe('pending execution worker', () => {
-  it('acknowledges a cancelled supervisor before child dispatch while its owner read is held', async () => {
-    const row = processingRow()
-    const payload = supervisorPayload(row)
-    const controller = new AbortController()
-    let release!: (value: typeof row) => void
-    const held = new Promise<typeof row>((resolve) => {
-      release = resolve
-    })
-    const read = vi.fn(() => held)
-    mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
-    const runPromise = supervisor.run(payload, { ctx: supervisorCtx, signal: controller.signal })
-    try {
-      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
-      expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
-      controller.abort()
-      const hook = supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise })
-      await vi.waitFor(() =>
-        expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
-          row.id,
-          payload,
-          expect.any(Number),
-          supervisorCtx.run.id,
-          'stopped-supervisor:1'
+  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
+    'O2 acknowledges a cancelled %s supervisor before child dispatch while its owner read is held',
+    async (executionType) => {
+      const row = processingRow({
+        executionType,
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+      })
+      const payload = supervisorPayload(row)
+      const controller = new AbortController()
+      let release!: (value: typeof row) => void
+      const held = new Promise<typeof row>((resolve) => {
+        release = resolve
+      })
+      const read = vi.fn(() => held)
+      mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
+      const runPromise = supervisor.run(payload, { ctx: supervisorCtx, signal: controller.signal })
+      try {
+        await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
+        expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+        controller.abort()
+        const hook = supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise })
+        await vi.waitFor(() =>
+          expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
+            row.id,
+            payload,
+            expect.any(Number),
+            supervisorCtx.run.id,
+            'stopped-supervisor:1'
+          )
         )
-      )
-      await hook
-      await expect(runPromise).resolves.toMatchObject({ skipped: 'cancelled_before_dispatch' })
-    } finally {
-      release(row)
-      await runPromise
-      expect(mocks.triggerAndWait).not.toHaveBeenCalled()
+        await hook
+        await expect(runPromise).resolves.toMatchObject({ skipped: 'cancelled_before_dispatch' })
+      } finally {
+        release(row)
+        await runPromise
+        expect(mocks.triggerAndWait).not.toHaveBeenCalled()
+      }
     }
-  })
+  )
 
   it('keeps an unconfirmed child admission out of the supervisor cancellation receipt', async () => {
     const row = processingRow()
@@ -368,19 +375,25 @@ describe('pending execution worker', () => {
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
   })
 
-  it('retains an aborted workflow for the cancellation hook to retire and wake its scope', async () => {
-    const row = processingRow()
-    const controller = new AbortController()
-    mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
-    mocks.executeBackgroundExecution.mockImplementationOnce(async () => controller.abort())
-    await executePendingExecutionRun(
-      { pendingExecutionId: row.id, executionType: 'workflow' },
-      controller.signal
-    )
-    expect(mocks.reconcileWorkflowCheckpointChildren).toHaveBeenCalledWith(row.id)
-    expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
-    expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
-  })
+  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
+    'O2 retains an aborted %s for the cancellation hook to retire and wake its scope',
+    async (executionType) => {
+      const row = processingRow({
+        executionType,
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+      })
+      const controller = new AbortController()
+      mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
+      mocks.executeBackgroundExecution.mockImplementationOnce(async () => controller.abort())
+      await executePendingExecutionRun(
+        { pendingExecutionId: row.id, executionType },
+        controller.signal
+      )
+      expect(mocks.reconcileWorkflowCheckpointChildren).toHaveBeenCalledWith(row.id)
+      expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+      expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
+    }
+  )
 
   it.each(['document', 'monitor'] as const)(
     'passes cancellation to %s without loading workflow checkpoint state',
@@ -465,6 +478,7 @@ describe('pending execution worker', () => {
         pendingExecutionId: row.id,
         billingScopeId: row.billingScopeId,
         billingScopeType: row.billingScopeType,
+        source: row.source,
       },
       { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: 2_147_483_647 }
     )
@@ -517,6 +531,7 @@ describe('pending execution worker', () => {
         pendingExecutionId: 'pending-workflow-1',
         billingScopeId: 'scope-1',
         billingScopeType: 'user',
+        source: 'workflow_api',
       },
       { idempotencyKey: 'workflow-execution:pending-workflow-1', maxDuration: 45 }
     )
@@ -606,6 +621,7 @@ describe('pending execution worker', () => {
           pendingExecutionId: row.id,
           billingScopeId: row.billingScopeId,
           billingScopeType: row.billingScopeType,
+          source: row.source,
         },
         { idempotencyKey: `knowledge-process-document:${row.id}`, maxDuration }
       )

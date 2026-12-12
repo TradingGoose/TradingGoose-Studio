@@ -76,6 +76,7 @@ describe('useUserPermissions', () => {
               name: 'Member',
               image: null,
               permissionType: 'write',
+              permissionSource: 'workspace',
             },
           ],
           total: 1,

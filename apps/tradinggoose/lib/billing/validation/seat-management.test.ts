@@ -6,20 +6,20 @@ import type { OrganizationTransaction } from '@/lib/organization/admission'
 
 describe('validateSeatAvailability', () => {
   const selectMock = vi.fn()
-  const updateMock = vi.fn()
   const getOrganizationSubscriptionMock = vi.fn()
+  const billingEnabled = vi.fn()
 
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
     selectMock.mockReset()
-    updateMock.mockReset()
     getOrganizationSubscriptionMock.mockReset()
+    billingEnabled.mockResolvedValue(true)
+    vi.doMock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: billingEnabled }))
 
     vi.doMock('@tradinggoose/db', () => ({
       db: {
         select: selectMock,
-        update: updateMock,
       },
     }))
 
@@ -29,7 +29,6 @@ describe('validateSeatAvailability', () => {
         organizationId: 'member.organizationId',
       },
       organization: {},
-      subscription: {},
       user: {},
       userStats: {},
     }))
@@ -69,6 +68,21 @@ describe('validateSeatAvailability', () => {
       availableSeats: 0,
     })
     expect(selectMock).not.toHaveBeenCalled()
+  })
+
+  it('B2 skips paid subscription and capacity prerequisites when runtime billing is disabled', async () => {
+    billingEnabled.mockResolvedValue(false)
+    selectMock
+      .mockReturnValueOnce({ from: () => ({ where: async () => [{ count: 4 }] }) })
+      .mockReturnValueOnce({ from: () => ({ where: async () => [{ count: 2 }] }) })
+    const { validateSeatAvailability } = await import('./seat-management')
+    await expect(validateSeatAvailability('org-1', 10)).resolves.toEqual({
+      canInvite: true,
+      currentSeats: 6,
+      maxSeats: Number.MAX_SAFE_INTEGER,
+      availableSeats: Number.MAX_SAFE_INTEGER - 6,
+    })
+    expect(getOrganizationSubscriptionMock).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -142,36 +156,6 @@ describe('validateSeatAvailability', () => {
       maxSeats: 3,
       availableSeats: 0,
     })
-  })
-
-  it('prevents reducing seats below the occupied seat count', async () => {
-    getOrganizationSubscriptionMock.mockResolvedValue({
-      id: 'sub-1',
-      seats: 3,
-      tier: {
-        ownerType: 'organization',
-        seatMode: 'adjustable',
-        seatCount: 1,
-      },
-    })
-
-    const memberCountChain: any = {
-      from: vi.fn(() => memberCountChain),
-      where: vi.fn(() => Promise.resolve([{ count: 1 }])),
-    }
-    const invitationCountChain: any = {
-      from: vi.fn(() => invitationCountChain),
-      where: vi.fn(() => Promise.resolve([{ count: 2 }])),
-    }
-    selectMock.mockReturnValueOnce(memberCountChain).mockReturnValueOnce(invitationCountChain)
-
-    const { updateOrganizationSeats } = await import('./seat-management')
-
-    await expect(updateOrganizationSeats('org-1', 2, 'user-1')).resolves.toEqual({
-      success: false,
-      error: 'Cannot reduce seats below current occupied seat count (3)',
-    })
-    expect(updateMock).not.toHaveBeenCalled()
   })
 
   it('reports pending invitations in organization seat info', async () => {

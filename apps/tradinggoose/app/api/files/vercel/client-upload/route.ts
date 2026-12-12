@@ -5,7 +5,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import { getStorageConfig } from '@/lib/uploads'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
-import { verifyVercelUploadToken } from '@/lib/uploads/providers/vercel/upload-token'
+import { verifyUploadToken } from '@/lib/uploads/core/upload-token'
 import { resolveUploadContext, validateUploadRequest } from '@/lib/uploads/utils/validation'
 
 const logger = createLogger('VercelClientUploadAPI')
@@ -76,10 +76,10 @@ export async function POST(request: Request) {
 
         const parsedPayload = parseClientUploadPayload(clientPayload)
         const authorizedUpload = parsedPayload.clientUploadAuthorization
-          ? await verifyVercelUploadToken(parsedPayload.clientUploadAuthorization)
+          ? await verifyUploadToken(parsedPayload.clientUploadAuthorization)
           : null
 
-        if (!authorizedUpload) {
+        if (!authorizedUpload || authorizedUpload.provider !== 'vercel') {
           throw new ClientUploadValidationError('Valid client upload authorization is required')
         }
 

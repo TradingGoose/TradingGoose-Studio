@@ -1,8 +1,16 @@
 import { type NextRequest, NextResponse } from 'next/server'
-import { checkHybridAuth } from '@/lib/auth/hybrid'
-import { getPersonalBillingSnapshot } from '@/lib/billing/core/subscription'
+import { AuthType, checkHybridAuth } from '@/lib/auth/hybrid'
+import {
+  getActiveSubscriptionForReference,
+  getPersonalBillingSnapshot,
+} from '@/lib/billing/core/subscription'
+import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import { getUserStorageLimit, getUserStorageUsage } from '@/lib/billing/storage'
+import { getStorageLimit, getStorageUsage } from '@/lib/billing/storage/tracking'
+import { toBillingTierSummary } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
+import { serializeWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
 import { createErrorResponse } from '@/app/api/workflows/utils'
 import { ExecutionLimiter } from '@/services/queue'
 
@@ -15,6 +23,40 @@ export async function GET(request: NextRequest) {
       return createErrorResponse('Authentication required', 401)
     }
     const authenticatedUserId = auth.userId
+    const workspaceId = request.nextUrl.searchParams.get('workspaceId')
+    if (workspaceId !== null) {
+      if (
+        auth.authType === AuthType.API_KEY &&
+        auth.apiKeyType === 'workspace' &&
+        (!auth.workspaceId || auth.workspaceId !== workspaceId)
+      ) {
+        return createErrorResponse('Workspace API key cannot access the requested workspace', 403)
+      }
+      const access = await checkWorkspaceAccess(workspaceId, authenticatedUserId)
+      if (!access.hasAccess || !access.workspace) return createErrorResponse('Access denied', 403)
+      const owner = serializeWorkspaceBillingOwner(access.workspace)
+      const billingEnabled = await isBillingEnabledForRuntime()
+      const [usedBytes, limitBytes, subscription] = billingEnabled
+        ? await Promise.all([
+            getStorageUsage(owner),
+            getStorageLimit(owner),
+            getActiveSubscriptionForReference(
+              owner.type === 'organization'
+                ? { referenceType: 'organization', referenceId: owner.organizationId }
+                : { referenceType: 'user', referenceId: owner.userId }
+            ),
+          ])
+        : ([0, Number.MAX_SAFE_INTEGER, null] as const)
+      return NextResponse.json({
+        success: true,
+        usage: { tier: toBillingTierSummary(subscription?.tier ?? null) },
+        storage: {
+          usedBytes,
+          limitBytes,
+          percentUsed: limitBytes > 0 ? (usedBytes / limitBytes) * 100 : 0,
+        },
+      })
+    }
 
     // Rate limit info (sync + async), mirroring /users/me/rate-limit
     const billingSnapshot = await getPersonalBillingSnapshot(authenticatedUserId)
