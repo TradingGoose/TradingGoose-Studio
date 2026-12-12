@@ -156,16 +156,22 @@ describe('/api/billing/portal route', () => {
     }
   )
 
-  it('returns 404 when no personal user record can be resolved', async () => {
-    mockGetStoredStripeUserCustomerId.mockResolvedValueOnce(null)
+  it.each(['personal', 'team'])(
+    'returns 404 when the %s has no canonical Customer',
+    async (context) => {
+      if (context === 'team') {
+        authorize.mockResolvedValueOnce(true)
+        team.mockResolvedValueOnce([{ stripeCustomerId: null }])
+      } else mockGetStoredStripeUserCustomerId.mockResolvedValueOnce(null)
 
-    const response = await postPortal()
-    const payload = await response.json()
+      const response = await postPortal(context === 'team' ? { organizationId: 'team' } : {})
+      const payload = await response.json()
 
-    expect(response.status).toBe(404)
-    expect(payload.error).toBe('Billing customer not found')
-    expect(mockStripeBillingPortalSessionsCreate).not.toHaveBeenCalled()
-  })
+      expect(response.status).toBe(404)
+      expect(payload.error).toBe('Billing customer not found')
+      expect(mockStripeBillingPortalSessionsCreate).not.toHaveBeenCalled()
+    }
+  )
 
   it('returns 500 when canonical personal Customer lookup fails', async () => {
     mockGetStoredStripeUserCustomerId.mockRejectedValueOnce(new Error('Database unavailable'))
