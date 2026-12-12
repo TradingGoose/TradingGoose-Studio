@@ -13,6 +13,7 @@ import type { CopilotAccessLevel } from '@/lib/copilot/access-policy'
 import type {
   CopilotRequest,
   CopilotToolContext,
+  HistoryResponse,
   SafeError,
   Scope,
   WorkflowObservation,
@@ -41,6 +42,7 @@ export interface CopilotJobState {
   id: string
   runId: string
   triggerRunId?: string
+  replayHistory?: Pick<HistoryResponse, 'items' | 'hasMore'>
   admissionGeneration?: number
   studioGeneration?: number | null
   status?: 'success' | 'suspended' | 'failed' | 'aborted'

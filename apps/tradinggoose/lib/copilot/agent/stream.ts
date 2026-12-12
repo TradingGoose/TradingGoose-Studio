@@ -12,7 +12,9 @@ import { isToolId, ToolArgSchemas } from '@/lib/copilot/registry'
 import { type NativeHistoryMessage, projectNativeMessage } from '@/lib/mastra/messages'
 import { getAgentMemory } from '@/lib/mastra/runtime'
 
-export type CopilotStreamEvent = Exclude<CopilotThreadEvent, { type: 'thread.status' }>
+export type CopilotStreamEvent =
+  | Exclude<CopilotThreadEvent, { type: 'thread.status' | 'thread.history' }>
+  | { type: 'thread.history'; jobId: string }
 export const copilotOutput = streams.define<CopilotStreamEvent>({ id: 'copilot-output' })
 export const copilotStop = streams.input<{ runId: string }>({ id: 'copilot-stop' })
 export const HISTORY_PAGE_SIZE = 40
@@ -54,7 +56,9 @@ export async function readCopilotHistoryPage(
   )
 }
 
-export function projectCopilotChunk<T>(part: ChunkType<T>): CopilotStreamEvent | undefined {
+export function projectCopilotChunk<T>(
+  part: ChunkType<T>
+): Exclude<CopilotStreamEvent, { type: 'thread.history' }> | undefined {
   if (
     part.type === 'start' ||
     (part.type === 'step-start' && typeof part.payload.messageId === 'string')

@@ -65,7 +65,6 @@ import {
 } from './receipts'
 import { assertCopilotThreadReady, deleteCopilotThread, readCopilotThreadRun } from './state'
 import {
-  type CopilotStreamEvent,
   copilotOutput,
   copilotStop,
   HISTORY_PAGE_SIZE,
@@ -186,9 +185,23 @@ async function* readThreadOutput(
   threadId: string,
   job: CopilotJobState | undefined,
   signal: AbortSignal
-): AsyncGenerator<CopilotStreamEvent> {
+): AsyncGenerator<Exclude<CopilotThreadEvent, { type: 'thread.status' }>> {
   if (job?.triggerRunId) {
-    yield* await copilotOutput.read(job.triggerRunId, { signal })
+    for await (const event of await copilotOutput.read(job.triggerRunId, { signal })) {
+      if (event.type !== 'thread.history') {
+        yield event
+        continue
+      }
+      const current = await readCopilotJob(scope, threadId)
+      if (current?.id !== job.id) return
+      if (event.jobId !== job.id || !current.replayHistory)
+        throw new NativeTargetError('Copilot replay history is unavailable', 409)
+      yield {
+        type: 'thread.history',
+        activeRunId: job.runId,
+        result: { status: 'history', threadId, pending: [], ...current.replayHistory },
+      }
+    }
     return
   }
   const subscription = await (await getCopilotAgent()).subscribeToThread({
@@ -212,7 +225,7 @@ async function* readThreadOutput(
             ...projectHistoryPage(part.payload.messages, part.payload.hasMore),
           },
         }
-      } else if (part.runId === subscription.activeRunId()) {
+      } else {
         const event = projectCopilotChunk(part)
         if (event) yield event
       }
@@ -229,6 +242,7 @@ async function* observeThread(
   signal: AbortSignal
 ): AsyncGenerator<CopilotThreadEvent> {
   let job = await readCopilotJob(scope, threadId)
+  const settledJobId = job?.status ? job.id : undefined
   const local = !job || job.admissionGeneration !== undefined
   const transport = new AbortController()
   const source =
@@ -237,6 +251,7 @@ async function* observeThread(
       : undefined
   let next = source?.next()
   void next?.catch(() => {})
+  let awaitingInitialHistory = !!source
   let reportedJobId: string | undefined
   const detach = () => transport.abort()
   signal.addEventListener('abort', detach, { once: true })
@@ -252,9 +267,11 @@ async function* observeThread(
   }
   const history = async (
     page?: Pick<HistoryResponse, 'items' | 'hasMore'>
-  ): Promise<CopilotThreadEvent> => {
+  ): Promise<CopilotThreadEvent | undefined> => {
     const owner = await readCopilotThreadOwnership(scope, threadId)
     const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
+    // The run may settle while ownership and liveness reads are in flight.
+    if (!(await updateJob())) return
     return {
       type: 'thread.history',
       result: {
@@ -271,7 +288,11 @@ async function* observeThread(
     }
   }
   try {
-    if (!local) yield await history()
+    if (!local) {
+      const snapshot = await history()
+      if (!snapshot) return
+      yield snapshot
+    }
     while (!signal.aborted) {
       let timer: ReturnType<typeof setTimeout> | undefined
       const tick = new Promise<undefined>((resolve) => {
@@ -281,6 +302,8 @@ async function* observeThread(
         clearTimeout(timer)
       )
       if (signal.aborted) return
+      // The source baseline must precede terminal history, even when the job finishes first.
+      if (!received && awaitingInitialHistory) continue
       if (!received || received.done) {
         // The existing browser observer reconnects to the current saved task.
         if (!(await updateJob())) return
@@ -316,10 +339,14 @@ async function* observeThread(
       }
       const event = received.value
       if (event.type === 'thread.history') {
-        yield await history(event.result)
+        const snapshot = await history(event.result)
+        if (!snapshot) return
+        awaitingInitialHistory = false
+        yield snapshot
       } else {
         if (event.type === 'thread.started' && !(await updateJob())) return
-        if (job && event.runId === job.runId && reportedJobId !== job.id) yield event
+        if (job && job.id !== settledJobId && event.runId === job.runId && reportedJobId !== job.id)
+          yield event
       }
       next = source!.next()
       void next.catch(() => {})

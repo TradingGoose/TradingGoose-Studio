@@ -533,6 +533,16 @@ describe('canonical browser conversation transport', () => {
       observer.emit({
         type: 'thread.output',
         runId,
+        event: {
+          type: 'tool.result',
+          toolCallId: 'resumed-call',
+          toolName: 'sleep',
+          result: { success: true, seconds: 1 },
+        },
+      })
+      observer.emit({
+        type: 'thread.output',
+        runId,
         event: { type: 'text.delta', text: ' live output' },
       })
       await vi.waitFor(() =>
@@ -541,6 +551,11 @@ describe('canonical browser conversation transport', () => {
           content: saved ? 'First part live output' : ' live output',
         })
       )
+      expect(store().getState().error).toBeNull()
+      expect(
+        store().getState().toolCallsById[nativeToolCallId({ runId, toolCallId: 'resumed-call' })]
+          .result
+      ).toEqual({ success: true, seconds: 1 })
       expect(
         store()
           .getState()

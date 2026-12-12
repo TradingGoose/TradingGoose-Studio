@@ -292,18 +292,12 @@ async function* streamCopilotJob(
     }
     await studio.call('active', { fence: ownership!.fence }, signal)
     await assertOwnership()
-    // Replay starts from this invocation's saved history, before any new model output.
-    if (mode === 'trigger')
-      yield {
-        type: 'thread.history',
-        activeRunId: runId,
-        result: {
-          status: 'history',
-          threadId,
-          ...(await readCopilotHistoryPage(scope, threadId)),
-          pending: [],
-        },
-      }
+    if (mode === 'trigger') {
+      // Pin the replay baseline in storage; images/history exceed Trigger's per-record limit.
+      const replayHistory = await readCopilotHistoryPage(scope, threadId)
+      await ownership!.run(() => saveCopilotJob(scope, threadId, jobId, { replayHistory }))
+      yield { type: 'thread.history', jobId }
+    }
     nativeStarting = true
     let output = await ownership!.run(() =>
       request.command === 'message'
@@ -333,8 +327,13 @@ async function* streamCopilotJob(
       nativeStarting = false
       nativeOutput = output
       let streamError: unknown
+      let needsStart = true
       for await (const part of output.fullStream) {
         if (mode === 'trigger') {
+          // Mastra's thread subscription also prepends identity to raw resumed output.
+          if (needsStart && part.type !== 'start')
+            yield { type: 'thread.started', runId: output.runId, messageId: output.messageId }
+          needsStart = false
           const event = projectCopilotChunk(part)
           if (event) yield event
         }
