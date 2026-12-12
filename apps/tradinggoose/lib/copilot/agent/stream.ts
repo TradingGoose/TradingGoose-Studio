@@ -12,8 +12,8 @@ import { NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeConversationIdentity } from '@/lib/copilot/native/identity'
 import { isToolId, ToolArgSchemas } from '@/lib/copilot/registry'
 import { type NativeHistoryMessage, projectNativeMessage } from '@/lib/mastra/messages'
-import { getAgentMemory, getNativeBlobStore } from '@/lib/mastra/runtime'
-import { readCopilotJob, saveCopilotJob } from './ownership'
+import { getAgentMemory, updateNativeThread } from '@/lib/mastra/runtime'
+import { readCopilotJob } from './ownership'
 
 export type CopilotStreamEvent =
   | Extract<CopilotThreadEvent, { type: 'thread.started' }>
@@ -44,14 +44,13 @@ export async function saveCopilotReplay(
     event,
   })
   const hash = createHash('sha256').update(content).digest('hex')
-  const blobs = await getNativeBlobStore()
-  await blobs.put({ hash, content, size: Buffer.byteLength(content), createdAt: new Date() })
-  try {
-    await saveCopilotJob(scope, threadId, jobId, { replay: [...(job.replay ?? []), hash] })
-  } catch (error) {
-    await blobs.delete(hash)
-    throw error
-  }
+  await updateNativeThread(
+    {
+      id: threadId,
+      metadata: { copilotJob: { ...job, replay: [...(job.replay ?? []), hash] } },
+    },
+    (blobs) => blobs.put({ hash, content, size: Buffer.byteLength(content), createdAt: new Date() })
+  )
   return { type: 'thread.replay', jobId, hash } as const
 }
 

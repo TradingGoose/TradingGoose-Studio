@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import type { Mastra } from '@mastra/core/mastra'
 import type { PostgresStore } from '@mastra/pg'
@@ -278,6 +279,74 @@ it('keeps shared storage available when Copilot registration fails', async () =>
   expect(await runtime.getCopilotAgent()).toBe(mastra.getAgent('copilot'))
   expect(fixture.poolCreated).toHaveBeenCalledOnce()
 })
+
+it.each([
+  { operation: 'put', failure: undefined },
+  { operation: 'put', failure: 'reference' },
+  { operation: 'put', failure: 'payload' },
+  { operation: 'delete', failure: undefined },
+  { operation: 'delete', failure: 'payload' },
+] as const)(
+  'atomically updates native thread metadata and blob $operation (failure: $failure)',
+  async ({ operation, failure }) => {
+    await runtime.getMastra()
+    const memory = await runtime.getNativeMemoryStore()
+    const { RunFenceConflictError, setRunFenceContext } = await import('@mastra/core/storage')
+    const fence = { runId: 'claim', generation: 1, ownerId: 'owner' }
+    const rejected = new RunFenceConflictError(fence, 'updateThread')
+    const thread = {
+      id: 'thread',
+      resourceId: 'resource',
+      title: '',
+      metadata: {},
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }
+    const query = vi.fn(async (sql: string) => {
+      if (failure === 'reference' && sql.includes('FOR SHARE')) throw rejected
+      if (failure === 'payload' && sql.includes('mastra_skill_blobs'))
+        throw new Error('Blob write failed')
+      return { rows: sql.includes('FOR SHARE') ? [fence] : [thread], rowCount: 1 }
+    })
+    fixture.connect.mockClear().mockResolvedValueOnce({ query, release: fixture.release })
+    fixture.query.mockClear()
+    const write = vi.fn(
+      async (blobs: Pick<InstanceType<typeof postgres.BlobsPG>, 'put' | 'delete'>) => {
+        if (operation === 'put')
+          await blobs.put({ hash: 'hash', content: 'payload', size: 7, createdAt: new Date() })
+        else await blobs.delete('hash')
+      }
+    )
+    const context = new AsyncLocalStorage<
+      import('@mastra/core/storage').RunFenceScope | undefined
+    >()
+    const updating = setRunFenceContext({
+      current: () => context.getStore(),
+      run: (scope, operation) => context.run(scope, operation),
+    }).run({ fenceFor: (store) => (store === memory ? fence : undefined) }, () =>
+      runtime.updateNativeThread(
+        { id: 'thread', metadata: { copilotJob: { replay: ['hash'] } } },
+        write
+      )
+    )
+    if (failure === 'reference') await expect(updating).rejects.toBe(rejected)
+    else if (failure) await expect(updating).rejects.toThrow()
+    else await updating
+    const statements = query.mock.calls.map(([sql]) => sql)
+    expect(statements[0]).toBe('BEGIN')
+    expect(statements[1]).toContain('FOR SHARE')
+    expect(statements.at(-1)).toBe(failure ? 'ROLLBACK' : 'COMMIT')
+    expect(write).toHaveBeenCalledTimes(failure === 'reference' ? 0 : 1)
+    if (failure !== 'reference') {
+      const update = statements.findIndex((sql) => sql.startsWith('UPDATE'))
+      const blob = statements.findIndex((sql) => sql.includes('mastra_skill_blobs'))
+      expect(update).toBeGreaterThan(0)
+      expect(blob).toBeGreaterThan(update)
+    }
+    expect(fixture.query).not.toHaveBeenCalled()
+    expect(fixture.connect).toHaveBeenCalledOnce()
+  }
+)
 it('requires the Studio database before constructing storage', async () => {
   vi.stubEnv('DATABASE_URL', '')
   await expect(runtime.getMastra()).rejects.toThrow('DATABASE_URL is required')

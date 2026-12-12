@@ -4,10 +4,11 @@ import {
   matchesRunFence,
   type RunFence,
   RunFenceConflictError,
+  resolveRunFence,
   TABLE_MEMORY_RUN_FENCES,
 } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
-import { MemoryPG, PoolAdapter, PostgresStore, type TxClient } from '@mastra/pg'
+import { BlobsPG, MemoryPG, PoolAdapter, PostgresStore, type TxClient } from '@mastra/pg'
 import type { createCopilotAgent } from '@/lib/copilot/agent/agent'
 
 async function createRuntime() {
@@ -58,6 +59,27 @@ export async function getCopilotAgent() {
 
 export async function getAgentMemory() {
   return (await getRuntime()).memory
+}
+
+/** Commit replay payloads and their fenced metadata together on the native pool. */
+export async function updateNativeThread(
+  update: Parameters<MemoryPG['updateThread']>[0],
+  writeBlobs: (blobs: Pick<BlobsPG, 'put' | 'delete'>) => Promise<unknown>
+) {
+  const { storage } = await getRuntime()
+  const client = new PoolAdapter(storage.pool)
+  client.tx = (write) =>
+    storage.db.tx(async (transaction) => {
+      const result = await write(transaction)
+      client.none = transaction.none.bind(transaction)
+      client.query = transaction.query.bind(transaction)
+      await writeBlobs(new BlobsPG({ client, schemaName: 'mastra' }))
+      return result
+    })
+  return new MemoryPG({ client, schemaName: 'mastra' }).updateThread({
+    ...update,
+    fence: resolveRunFence(await getNativeMemoryStore(), update.fence),
+  })
 }
 
 /** Mastra excludes deleteThread from fencing; use its fenced-write transaction pattern. */

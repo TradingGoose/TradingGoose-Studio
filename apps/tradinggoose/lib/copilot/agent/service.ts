@@ -37,6 +37,7 @@ import {
   getMastra,
   getNativeBlobStore,
   getNativeMemoryStore,
+  updateNativeThread,
 } from '@/lib/mastra/runtime'
 import { getTriggerExecutionState } from '@/lib/trigger/settings'
 import { SSE_HEADERS } from '@/lib/utils'
@@ -350,6 +351,10 @@ async function* observeThread(
       if (event.type === 'thread.history') {
         const snapshot = await history(event.result)
         if (!snapshot) return
+        if (job?.status && job.id !== settledJobId) {
+          next = undefined
+          continue
+        }
         awaitingInitialHistory = false
         yield snapshot
       } else {
@@ -664,14 +669,15 @@ async function dispatchCopilotCommand(
       assertCopilotAcceptingWork()
       if (thread) {
         const previous = thread.metadata?.copilotJob as CopilotJobState | undefined
-        await store.updateThread({
-          id: threadId,
-          metadata: { ...thread.metadata, copilotJob: job },
-        })
-        if (previous?.replay?.length) {
-          const blobs = await getNativeBlobStore()
-          await Promise.all(previous.replay.map((hash) => blobs.delete(hash)))
-        }
+        await updateNativeThread(
+          {
+            id: threadId,
+            metadata: { ...thread.metadata, copilotJob: job },
+          },
+          async (blobs) => {
+            for (const hash of previous?.replay ?? []) await blobs.delete(hash)
+          }
+        )
       } else {
         await memory.createThread({
           threadId,
