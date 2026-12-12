@@ -68,7 +68,7 @@ import {
 } from './receipts'
 import { executeCopilotCommand, finalizeCopilotJob } from './service'
 import { readCopilotThreadRun } from './state'
-import { type CopilotStreamEvent, copilotOutput, copilotStop } from './stream'
+import { type CopilotStreamEvent, copilotOutput, copilotStop, saveCopilotReplay } from './stream'
 import { executeCopilotJob } from './worker'
 import { createCopilotWorkerClient } from './worker-client'
 import { COPILOT_CANCELLATION_POLL_INTERVAL } from './worker-contract'
@@ -119,6 +119,7 @@ vi.mock('@/lib/mastra/runtime', () => ({
   getAgentMemory: async () => m.memory,
   getNativeMemoryStore: async () => m.storage.getStore('memory'),
   getNativeWorkflowsStore: async () => m.storage.getStore('workflows'),
+  getNativeBlobStore: async () => m.storage.getStore('blobs'),
   deleteNativeThread: vi.fn(
     async (
       threadId: string,
@@ -129,9 +130,14 @@ vi.mock('@/lib/mastra/runtime', () => ({
     ) => {
       await m.memory.deleteThread(threadId)
       await cleanup({
-        none: async (_query, values) => {
-          for (const [id, row] of m.receipts)
-            if (row.identifier === values?.[0]) m.receipts.delete(id)
+        none: async (query, values) => {
+          if (query.includes('mastra_skill_blobs')) {
+            const blobs = (await m.storage.getStore('blobs'))!
+            for (const hash of values?.[0] as string[]) await blobs.delete(hash)
+          } else {
+            for (const [id, row] of m.receipts)
+              if (row.identifier === values?.[0]) m.receipts.delete(id)
+          }
           return null
         },
       })
@@ -1859,11 +1865,16 @@ describe('Copilot background execution and native history', () => {
         `trigger-${first.runId}`,
         expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
+      const job = (await readCopilotJob(scope, threadId))!
       expect(triggerFrames.get(`trigger-${first.runId}`)?.[0]).toEqual({
-        type: 'thread.history',
+        type: 'thread.replay',
         jobId: first.runId,
+        hash: job.replay![0],
       })
-      const baseline = (await readCopilotJob(scope, threadId))!.replayHistory!
+      const blobs = (await m.storage.getStore('blobs'))!
+      const baseline: HistoryResponse = JSON.parse((await blobs.get(job.replay![0]))!.content).event
+        .result
+      expect(Buffer.byteLength(JSON.stringify(job))).toBeLessThan(4096)
       expect(baseline.items.map((item) => item.id)).toEqual([
         ...history.map((item) => item.id),
         first.messageId,
@@ -3226,6 +3237,140 @@ describe('Copilot background execution and native history', () => {
     }
   )
 
+  it('does not fetch a replay blob outside the authorized current job', async () => {
+    const refs: Array<Extract<CopilotStreamEvent, { type: 'thread.replay' }>> = []
+    for (const threadId of ['owned', 'foreign']) {
+      const owner = threadId === 'owned' ? scope : { ...scope, actorUserId: 'another-actor' }
+      await m.memory.createThread({
+        threadId,
+        ...nativeConversationIdentity(owner),
+        metadata: { copilotJob: { id: 'job', runId: 'run', triggerRunId: `trigger-${threadId}` } },
+      })
+      refs.push(
+        await saveCopilotReplay(owner, threadId, 'job', {
+          type: 'thread.output',
+          runId: 'run',
+          event: { type: 'text.delta', text: 'Same value' },
+        })
+      )
+    }
+    expect(refs[0].hash).not.toBe(refs[1].hash)
+    const blobs = (await m.storage.getStore('blobs'))!
+    const get = vi.spyOn(blobs, 'get')
+    vi.mocked(copilotOutput.read).mockResolvedValueOnce(
+      webStreams.ReadableStream.from([refs[1]]) as Awaited<ReturnType<typeof copilotOutput.read>>
+    )
+    const response = await executeCopilotCommand(
+      { command: 'thread.observe', threadId: 'owned', workspaceId: scope.workspaceId },
+      scope.actorUserId
+    )
+    await expect(response.text()).rejects.toThrow('Copilot replay payload is unavailable')
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('removes only the unpublished blob when its fenced reference write is rejected', async () => {
+    const threadId = crypto.randomUUID()
+    await m.memory.createThread({
+      threadId,
+      ...nativeConversationIdentity(scope),
+      metadata: { copilotJob: { id: 'job', runId: 'run' } },
+    })
+    const claim = await claimCopilotThread(scope, threadId, 'run', 'job')
+    const blobs = (await m.storage.getStore('blobs'))!
+    const put = vi.spyOn(blobs, 'put')
+    const event = { type: 'thread.started', runId: 'run', messageId: 'assistant' } as const
+    try {
+      const first = await claim.run(() => saveCopilotReplay(scope, threadId, 'job', event))
+      vi.spyOn((await m.storage.getStore('memory'))!, 'updateThread').mockRejectedValueOnce(
+        new RunFenceConflictError(claim.fence, 'updateThread')
+      )
+      await expect(
+        claim.run(() => saveCopilotReplay(scope, threadId, 'job', event))
+      ).rejects.toBeInstanceOf(RunFenceConflictError)
+      expect(await blobs.has(put.mock.calls[1][0].hash)).toBe(false)
+      expect(await blobs.has(first.hash)).toBe(true)
+      expect((await readCopilotJob(scope, threadId))?.replay).toEqual([first.hash])
+    } finally {
+      await claim.release()
+    }
+  })
+
+  it('reclaims replaced-job and deleted-thread blobs without removing another thread replay', async () => {
+    m.triggerState.mockResolvedValue({ mode: 'trigger' })
+    setModel({ text: 'First answer' }, { text: 'Another answer' }, { text: 'Next answer' })
+    const first = (await message()).result
+    const other = (await message()).result
+    if (first.status !== 'success' || other.status !== 'success') throw new Error('Turns failed')
+    const oldRefs = (await readCopilotJob(scope, first.threadId))!.replay!
+    const otherRefs = (await readCopilotJob(scope, other.threadId))!.replay!
+    const blobs = (await m.storage.getStore('blobs'))!
+    expect((await blobs.getMany(oldRefs)).size).toBe(oldRefs.length)
+    expect((await message({ threadId: first.threadId })).result.status).toBe('success')
+    const nextRefs = (await readCopilotJob(scope, first.threadId))!.replay!
+    expect((await blobs.getMany(oldRefs)).size).toBe(0)
+    expect((await blobs.getMany(nextRefs)).size).toBe(nextRefs.length)
+    expect(
+      (await command({ command: 'thread.delete', threadId: first.threadId })).result
+    ).toMatchObject({ status: 'updated', operation: 'thread.delete' })
+    expect((await blobs.getMany(nextRefs)).size).toBe(0)
+    expect((await blobs.getMany(otherRefs)).size).toBe(otherRefs.length)
+    expect((await readNativeThreadHistory(scope, other.threadId)).length).toBeGreaterThan(0)
+  })
+
+  it('stores replay payloads independently while lifecycle and sidebar metadata stay small', async () => {
+    m.triggerState.mockResolvedValue({ mode: 'trigger' })
+    const results = Array.from({ length: 3 }, (_, index) => ({
+      type: 'doc',
+      content: `Document ${index}: ${'x'.repeat(1_048_576)}`,
+    }))
+    setModel(
+      {
+        tools: results.map((_, index) => ({
+          tool: 'read_gdrive_file',
+          toolCallId: `file-${index}`,
+          args: {
+            workspaceId: scope.workspaceId,
+            credentialId: 'credential',
+            fileId: String(index),
+            type: 'doc',
+          },
+        })),
+      },
+      { text: 'Read all three files' }
+    )
+    m.route.mockImplementation(async (_name, args) => results[Number(args.fileId)])
+    const blobs = (await m.storage.getStore('blobs'))!
+    const put = vi.spyOn(blobs, 'put')
+    const memory = (await m.storage.getStore('memory'))!
+    const update = memory.updateThread.bind(memory)
+    const metadataBytes: number[] = []
+    vi.spyOn(memory, 'updateThread').mockImplementation(async (value) => {
+      if (value.metadata) metadataBytes.push(Buffer.byteLength(JSON.stringify(value.metadata)))
+      return update(value)
+    })
+    const { result } = await message({ accessLevel: 'full' })
+    expect(result).toMatchObject({ status: 'success', text: 'Read all three files' })
+    if (result.status !== 'success') throw new Error(JSON.stringify(result))
+    expect(Math.max(...metadataBytes)).toBeLessThan(4096)
+    expect(put).toHaveBeenCalledTimes(7)
+    const payloads = put.mock.calls.map(([entry]) => entry.content)
+    for (const result of results)
+      expect(payloads.filter((content) => content.includes(result.content))).toHaveLength(1)
+    expect(put.mock.calls.reduce((total, [entry]) => total + entry.size, 0)).toBeLessThan(
+      3 * 1_048_576 + 8192
+    )
+    const get = vi.spyOn(blobs, 'get')
+    const job = await readCopilotJob(scope, result.threadId)
+    const threads = await memory.listThreads({
+      filter: nativeConversationIdentity(scope),
+      perPage: false,
+    })
+    expect(Buffer.byteLength(JSON.stringify(job))).toBeLessThan(4096)
+    expect(Buffer.byteLength(JSON.stringify(threads))).toBeLessThan(4096)
+    expect(get).not.toHaveBeenCalled()
+    expect(m.route).toHaveBeenCalledTimes(3)
+  })
+
   it('delivers large tool arguments to the authorized browser and native history intact', async () => {
     m.triggerState.mockResolvedValue({ mode: 'trigger' })
     const args = { url: 'https://example.com', method: 'POST', body: 'x'.repeat(1_048_576) }
@@ -3282,15 +3427,13 @@ describe('Copilot background execution and native history', () => {
         ]),
       })
       const job = (await readCopilotJob(scope, threadId))!
-      expect(job.replayToolEvents?.map((event) => event.type)).toEqual([
-        'tool.display',
-        'tool.result',
-      ])
+      expect(job.replay).toHaveLength(3)
       expect(
-        triggerFrames.get(job.triggerRunId!)?.filter((frame) => frame.type === 'thread.tool-event')
+        triggerFrames.get(job.triggerRunId!)?.filter((frame) => frame.type === 'thread.replay')
       ).toEqual([
-        { type: 'thread.tool-event', jobId: job.id, index: 0 },
-        { type: 'thread.tool-event', jobId: job.id, index: 1 },
+        { type: 'thread.replay', jobId: job.id, hash: job.replay![0] },
+        { type: 'thread.replay', jobId: job.id, hash: job.replay![1] },
+        { type: 'thread.replay', jobId: job.id, hash: job.replay![2] },
       ])
       expect(
         (await readNativeThreadHistory(scope, threadId))
@@ -3364,10 +3507,11 @@ describe('Copilot background execution and native history', () => {
           content
         )
         const frames = triggerFrames.get(`trigger-${accepted.runId}`)!
+        const job = (await readCopilotJob(scope, accepted.threadId))!
         expect(frames).toContainEqual({
-          type: 'thread.tool-event',
+          type: 'thread.replay',
           jobId: accepted.runId,
-          index: 1,
+          hash: job.replay![2],
         })
         expect(frames.every((frame) => Buffer.byteLength(JSON.stringify(frame)) < 1_047_552)).toBe(
           true
@@ -4137,18 +4281,21 @@ describe('Copilot background execution and native history', () => {
       const frames = triggerFrames.get(job.triggerRunId!)!
       expect(frames[1]).toMatchObject({ type: 'thread.started', runId: initial.runId })
       expect(frames[2]).toMatchObject({
-        type: 'thread.tool-event',
+        type: 'thread.replay',
         jobId: job.id,
-        index: 0,
+        hash: job.replay![1],
       })
-      expect(job.replayToolEvents?.[0]).toMatchObject({
-        type: 'tool.result',
-        toolCallId: initial.pending[0].target.toolCallId,
+      const blobs = (await m.storage.getStore('blobs'))!
+      expect(JSON.parse((await blobs.get(job.replay![1]))!.content).event).toMatchObject({
+        type: 'thread.output',
+        event: { type: 'tool.result', toolCallId: initial.pending[0].target.toolCallId },
       })
       expect(resumedMessageId).toBeTruthy()
       expect(frames[1]).toHaveProperty('messageId', resumedMessageId)
+      const baseline: HistoryResponse = JSON.parse((await blobs.get(job.replay![0]))!.content).event
+        .result
       expect(
-        job.replayHistory!.items.some((item) =>
+        baseline.items.some((item) =>
           item.parts.some((part) => part.type === 'text' && part.text === 'Continued answer')
         )
       ).toBe(false)
@@ -5298,12 +5445,15 @@ describe('Copilot background execution and native history', () => {
   })
 
   it('returns HTTP 409 for stale deletion without changing native history or receipts', async () => {
+    m.triggerState.mockResolvedValue({ mode: 'trigger' })
     setModel({ tool: 'rename_workflow', args: { entityId: 'workflow', name: 'Renamed' } })
     const initial = suspended((await message({ accessLevel: 'limited' })).result)
     await command({ command: 'cancel', threadId: initial.threadId, runId: initial.runId })
     const memory = (await m.storage.getStore('memory'))!
     const history = await memory.listMessages({ threadId: initial.threadId, perPage: false })
     const receipts = new Map(m.receipts)
+    const refs = (await readCopilotJob(scope, initial.threadId))!.replay!
+    const blobs = (await m.storage.getStore('blobs'))!
     expect(receipts.size).toBeGreaterThan(0)
     vi.mocked(runtime.deleteNativeThread).mockImplementationOnce(async (_threadId, fence) => {
       throw new RunFenceConflictError(fence, 'deleteThread')
@@ -5317,6 +5467,7 @@ describe('Copilot background execution and native history', () => {
       history
     )
     expect(m.receipts).toEqual(receipts)
+    expect((await blobs.getMany(refs)).size).toBe(refs.length)
     expect(await threadClaims()).toHaveLength(0)
   })
 

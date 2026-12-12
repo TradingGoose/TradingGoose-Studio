@@ -15,7 +15,11 @@ async function createRuntime() {
   if (!connectionString) throw new Error('DATABASE_URL is required for the shared Studio database')
   const storage = new PostgresStore({ id: 'studio', connectionString, schemaName: 'mastra' })
   // Keep native pinned initialization and deadlock retries for only the domains Studio uses.
-  storage.stores = { memory: storage.stores.memory, workflows: storage.stores.workflows }
+  storage.stores = {
+    memory: storage.stores.memory,
+    workflows: storage.stores.workflows,
+    blobs: storage.stores.blobs,
+  }
   try {
     await storage.init()
     const memory = new Memory({ storage })
@@ -98,5 +102,11 @@ export async function getNativeMemoryStore() {
 export async function getNativeWorkflowsStore() {
   const store = await (await getRuntime()).storage.getStore('workflows')
   if (!store) throw new Error('Agent state storage is unavailable')
+  return store
+}
+
+export async function getNativeBlobStore() {
+  const store = await (await getRuntime()).storage.getStore('blobs')
+  if (!store) throw new Error('Replay storage is unavailable')
   return store
 }

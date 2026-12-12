@@ -28,6 +28,7 @@ import {
   copilotStop,
   projectCopilotChunk,
   readCopilotHistoryPage,
+  saveCopilotReplay,
 } from './stream'
 import { createCopilotWorkerClient } from './worker-client'
 import {
@@ -97,7 +98,6 @@ async function* streamCopilotJob(
   let subscription: ReturnType<typeof copilotStop.on> | undefined
   let transferred = false
   let selected: { target: Target; response: CopilotWorkerToolResult } | undefined
-  const replayToolEvents: NonNullable<CopilotJobState['replayToolEvents']> = []
   const publishCancellation = () => {
     if (ownership?.signal.aborted) return
     cancellationRequest = studio.call('cancel', {})
@@ -295,9 +295,14 @@ async function* streamCopilotJob(
     await assertOwnership()
     if (mode === 'trigger') {
       // Pin the replay baseline in storage; images/history exceed Trigger's per-record limit.
-      const replayHistory = await readCopilotHistoryPage(scope, threadId)
-      await ownership!.run(() => saveCopilotJob(scope, threadId, jobId, { replayHistory }))
-      yield { type: 'thread.history', jobId }
+      const page = await readCopilotHistoryPage(scope, threadId)
+      yield await ownership!.run(() =>
+        saveCopilotReplay(scope, threadId, jobId, {
+          type: 'thread.history',
+          activeRunId: runId,
+          result: { status: 'history', threadId, pending: [], ...page },
+        })
+      )
     }
     nativeStarting = true
     let output = await ownership!.run(() =>
@@ -339,11 +344,7 @@ async function* streamCopilotJob(
           if (event?.type === 'thread.output') {
             const value = event.event
             if (value.type === 'tool.display' || value.type === 'tool.result') {
-              replayToolEvents.push(value)
-              await ownership!.run(() =>
-                saveCopilotJob(scope, threadId, jobId, { replayToolEvents })
-              )
-              yield { type: 'thread.tool-event', jobId, index: replayToolEvents.length - 1 }
+              yield await ownership!.run(() => saveCopilotReplay(scope, threadId, jobId, event))
             } else yield { ...event, event: value }
           } else if (event) yield event
         }

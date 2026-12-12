@@ -35,6 +35,7 @@ import {
   getAgentMemory,
   getCopilotAgent,
   getMastra,
+  getNativeBlobStore,
   getNativeMemoryStore,
 } from '@/lib/mastra/runtime'
 import { getTriggerExecutionState } from '@/lib/trigger/settings'
@@ -189,26 +190,20 @@ async function* readThreadOutput(
 ): AsyncGenerator<Exclude<CopilotThreadEvent, { type: 'thread.status' }>> {
   if (job?.triggerRunId) {
     for await (const event of await copilotOutput.read(job.triggerRunId, { signal })) {
-      if (event.type !== 'thread.history' && event.type !== 'thread.tool-event') {
+      if (event.type !== 'thread.replay') {
         yield event
         continue
       }
       const current = await readCopilotJob(scope, threadId)
       if (current?.id !== job.id) return
-      if (event.type === 'thread.tool-event') {
-        const toolEvent = current.replayToolEvents?.[event.index]
-        if (event.jobId !== job.id || !toolEvent)
-          throw new NativeTargetError('Copilot replay tool event is unavailable', 409)
-        yield { type: 'thread.output', runId: job.runId, event: toolEvent }
-        continue
+      if (event.jobId !== job.id || !current.replay?.includes(event.hash))
+        throw new NativeTargetError('Copilot replay payload is unavailable', 409)
+      const blob = await (await getNativeBlobStore()).get(event.hash)
+      if (!blob) {
+        if ((await readCopilotJob(scope, threadId))?.id !== job.id) return
+        throw new NativeTargetError('Copilot replay payload is unavailable', 409)
       }
-      if (event.jobId !== job.id || !current.replayHistory)
-        throw new NativeTargetError('Copilot replay history is unavailable', 409)
-      yield {
-        type: 'thread.history',
-        activeRunId: job.runId,
-        result: { status: 'history', threadId, pending: [], ...current.replayHistory },
-      }
+      yield JSON.parse(blob.content).event
     }
     return
   }
@@ -679,10 +674,15 @@ async function dispatchCopilotCommand(
           : await requireThread(scope, threadId, signal)
       assertCopilotAcceptingWork()
       if (thread) {
+        const previous = thread.metadata?.copilotJob as CopilotJobState | undefined
         await store.updateThread({
           id: threadId,
           metadata: { ...thread.metadata, copilotJob: job },
         })
+        if (previous?.replay?.length) {
+          const blobs = await getNativeBlobStore()
+          await Promise.all(previous.replay.map((hash) => blobs.delete(hash)))
+        }
       } else {
         await memory.createThread({
           threadId,

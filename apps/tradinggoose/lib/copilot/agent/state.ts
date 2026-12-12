@@ -1,3 +1,4 @@
+import { TABLE_SKILL_BLOBS } from '@mastra/core/storage'
 import type { Scope } from '@/lib/copilot/native/contract'
 import { NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeConversationIdentity } from '@/lib/copilot/native/identity'
@@ -55,11 +56,17 @@ export async function deleteCopilotThread(scope: Scope, threadId: string) {
   const claim = await claimCopilotThread(scope, threadId, crypto.randomUUID())
   try {
     await assertCopilotThreadReady(scope, threadId)
-    await deleteNativeThread(threadId, claim.fence, (transaction) =>
-      transaction.none('DELETE FROM "public"."verification" WHERE identifier = $1', [
+    const job = await readCopilotJob(scope, threadId)
+    await deleteNativeThread(threadId, claim.fence, async (transaction) => {
+      if (job?.replay?.length)
+        await transaction.none(
+          `DELETE FROM "mastra"."${TABLE_SKILL_BLOBS}" WHERE hash = ANY($1::text[])`,
+          [job.replay]
+        )
+      await transaction.none('DELETE FROM "public"."verification" WHERE identifier = $1', [
         claim.fence.runId,
       ])
-    )
+    })
   } finally {
     await claim.release()
   }

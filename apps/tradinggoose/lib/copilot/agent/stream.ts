@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { MastraDBMessage } from '@mastra/core/agent/message-list'
 import type { ChunkType } from '@mastra/core/stream'
 import { streams } from '@trigger.dev/sdk'
@@ -7,10 +8,12 @@ import type {
   Json,
   Scope,
 } from '@/lib/copilot/native/contract'
+import { NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeConversationIdentity } from '@/lib/copilot/native/identity'
 import { isToolId, ToolArgSchemas } from '@/lib/copilot/registry'
 import { type NativeHistoryMessage, projectNativeMessage } from '@/lib/mastra/messages'
-import { getAgentMemory } from '@/lib/mastra/runtime'
+import { getAgentMemory, getNativeBlobStore } from '@/lib/mastra/runtime'
+import { readCopilotJob, saveCopilotJob } from './ownership'
 
 export type CopilotStreamEvent =
   | Extract<CopilotThreadEvent, { type: 'thread.started' }>
@@ -19,11 +22,38 @@ export type CopilotStreamEvent =
       runId: string
       event: Exclude<CopilotOutputEvent, { type: 'tool.display' | 'tool.result' }>
     }
-  | { type: 'thread.history'; jobId: string }
-  | { type: 'thread.tool-event'; jobId: string; index: number }
+  | { type: 'thread.replay'; jobId: string; hash: string }
 export const copilotOutput = streams.define<CopilotStreamEvent>({ id: 'copilot-output' })
 export const copilotStop = streams.input<{ runId: string }>({ id: 'copilot-stop' })
 export const HISTORY_PAGE_SIZE = 40
+
+export async function saveCopilotReplay(
+  scope: Scope,
+  threadId: string,
+  jobId: string,
+  event: Exclude<CopilotThreadEvent, { type: 'thread.status' }>
+) {
+  const job = await readCopilotJob(scope, threadId)
+  if (job?.id !== jobId) throw new NativeTargetError('This Copilot turn has changed', 409)
+  // Scope content hashes to one job/event so cleanup never removes another job's payload.
+  const content = JSON.stringify({
+    ...nativeConversationIdentity(scope),
+    threadId,
+    jobId,
+    index: job.replay?.length ?? 0,
+    event,
+  })
+  const hash = createHash('sha256').update(content).digest('hex')
+  const blobs = await getNativeBlobStore()
+  await blobs.put({ hash, content, size: Buffer.byteLength(content), createdAt: new Date() })
+  try {
+    await saveCopilotJob(scope, threadId, jobId, { replay: [...(job.replay ?? []), hash] })
+  } catch (error) {
+    await blobs.delete(hash)
+    throw error
+  }
+  return { type: 'thread.replay', jobId, hash } as const
+}
 
 export function publicCopilotMessage(message: NativeHistoryMessage): NativeHistoryMessage {
   // Public pending calls and previews are projected from the authorized snapshot.

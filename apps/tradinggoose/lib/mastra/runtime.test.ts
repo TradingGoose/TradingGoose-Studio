@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const fixture = vi.hoisted(() => ({
   memoryInit: vi.fn(),
   workflowInit: vi.fn(),
+  blobInit: vi.fn(),
   end: vi.fn(),
   query: vi.fn(async () => ({ rows: [] as unknown[] })),
   release: vi.fn(),
@@ -41,11 +42,13 @@ beforeEach(async () => {
   vi.clearAllMocks()
   fixture.memoryInit.mockResolvedValue(undefined)
   fixture.workflowInit.mockResolvedValue(undefined)
+  fixture.blobInit.mockResolvedValue(undefined)
   fixture.end.mockResolvedValue(undefined)
   fixture.connect.mockResolvedValue({ query: fixture.query, release: fixture.release })
   postgres = await import('@mastra/pg')
   vi.spyOn(postgres.MemoryPG.prototype, 'init').mockImplementation(fixture.memoryInit)
   vi.spyOn(postgres.WorkflowsPG.prototype, 'init').mockImplementation(fixture.workflowInit)
+  vi.spyOn(postgres.BlobsPG.prototype, 'init').mockImplementation(fixture.blobInit)
   vi.stubEnv('DATABASE_URL', 'postgresql:///studio_test?user=studio')
   vi.stubEnv('REDIS_URL', '')
   const { Agent } = await import('@mastra/core/agent')
@@ -62,7 +65,7 @@ afterEach(async () => {
   vi.unstubAllEnvs()
 })
 
-it('initializes only native memory and workflow domains on one shared pool', async () => {
+it('initializes native memory, workflow and blob domains on one shared pool', async () => {
   const [first, second] = await Promise.all([runtime.getMastra(), runtime.getMastra()])
   const storage = first.getStorage() as PostgresStore
   const { BackgroundTasksInMemory } = await import('@mastra/core/storage')
@@ -84,14 +87,16 @@ it('initializes only native memory and workflow domains on one shared pool', asy
     Object.entries(storage.stores!)
       .filter(([, value]) => value)
       .map(([name]) => name)
-  ).toEqual(['memory', 'workflows', 'backgroundTasks'])
+  ).toEqual(['memory', 'workflows', 'blobs', 'backgroundTasks'])
   expect(storage.stores.backgroundTasks).toBeInstanceOf(BackgroundTasksInMemory)
   expect(fixture.memoryInit).toHaveBeenCalledOnce()
   expect(fixture.workflowInit).toHaveBeenCalledOnce()
+  expect(fixture.blobInit).toHaveBeenCalledOnce()
   expect(fixture.connect).toHaveBeenCalledOnce()
   expect(fixture.release).toHaveBeenCalledOnce()
   expect(await runtime.getNativeMemoryStore()).toBe(storage.stores.memory)
   expect(await runtime.getNativeWorkflowsStore()).toBe(storage.stores.workflows)
+  expect(await runtime.getNativeBlobStore()).toBe(storage.stores.blobs)
   expect(fixture.poolCreated).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ database: 'studio_test', user: 'studio' })
   )
@@ -123,7 +128,7 @@ it('saves a thread title without reading or rewriting the admitted Copilot job',
     expect.any(Array)
   )
 })
-it.each(['memoryInit', 'workflowInit'] as const)(
+it.each(['memoryInit', 'workflowInit', 'blobInit'] as const)(
   'recovers a wrapped PostgreSQL deadlock in %s through native initialization',
   async (domain) => {
     fixture[domain].mockRejectedValueOnce(
@@ -217,7 +222,7 @@ it.each([{ generation: 2, ownerId: 'owner' }, { generation: 1, ownerId: 'success
   }
 )
 it.each([false, true])(
-  'shares native thread deletion and receipt cleanup in one transaction (cleanup fails: %s)',
+  'shares native thread deletion and replay/receipt cleanup in one transaction (cleanup fails: %s)',
   async (fails) => {
     const mastra = await runtime.getMastra()
     const clearTopic = vi.spyOn(mastra.pubsub, 'clearTopic')
@@ -229,6 +234,9 @@ it.each([false, true])(
     fixture.connect.mockClear().mockResolvedValueOnce({ query, release: fixture.release })
     fixture.release.mockClear()
     const deletion = runtime.deleteNativeThread('thread', fence, async (tx) => {
+      await tx.none('DELETE FROM "mastra"."mastra_skill_blobs" WHERE hash = ANY($1::text[])', [
+        ['hash'],
+      ])
       await tx.none('DELETE FROM verification WHERE identifier = $1', ['claim'])
       if (fails) throw new Error('Cleanup unavailable')
     })
@@ -240,6 +248,7 @@ it.each([false, true])(
       expect.stringMatching(/DELETE FROM .*mastra_messages.*thread_id/),
       expect.stringContaining('FROM pg_tables'),
       expect.stringMatching(/DELETE FROM .*mastra_threads.*id/),
+      'DELETE FROM "mastra"."mastra_skill_blobs" WHERE hash = ANY($1::text[])',
       'DELETE FROM verification WHERE identifier = $1',
       fails ? 'ROLLBACK' : 'COMMIT',
     ])

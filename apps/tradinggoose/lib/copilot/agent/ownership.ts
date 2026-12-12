@@ -11,10 +11,8 @@ import {
 import { runs } from '@trigger.dev/sdk'
 import type { CopilotAccessLevel } from '@/lib/copilot/access-policy'
 import type {
-  CopilotOutputEvent,
   CopilotRequest,
   CopilotToolContext,
-  HistoryResponse,
   SafeError,
   Scope,
   WorkflowObservation,
@@ -43,8 +41,7 @@ export interface CopilotJobState {
   id: string
   runId: string
   triggerRunId?: string
-  replayHistory?: Pick<HistoryResponse, 'items' | 'hasMore'>
-  replayToolEvents?: Extract<CopilotOutputEvent, { type: 'tool.display' | 'tool.result' }>[]
+  replay?: string[]
   admissionGeneration?: number
   studioGeneration?: number | null
   status?: 'success' | 'suspended' | 'failed' | 'aborted'
