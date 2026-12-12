@@ -170,18 +170,6 @@ async function projectPendingJob(
   }
 }
 
-async function readHistoryPage(
-  scope: Scope,
-  threadId: string,
-  signal?: AbortSignal,
-  cursor?: { through?: string; page: number }
-) {
-  await requireThread(scope, threadId, signal)
-  const result = await readCopilotHistoryPage(scope, threadId, cursor)
-  signal?.throwIfAborted()
-  return result
-}
-
 async function* readThreadOutput(
   scope: Scope,
   threadId: string,
@@ -282,7 +270,7 @@ async function* observeThread(
       result: {
         status: 'history',
         threadId,
-        ...(page ?? (await readHistoryPage(scope, threadId, signal))),
+        ...(page ?? (await readCopilotHistoryPage(scope, threadId))),
         ...(await projectPendingJob(scope, threadId, job, signal)),
       },
       activeRunId,
@@ -336,7 +324,7 @@ async function* observeThread(
           const result: HistoryResponse = {
             status: 'history',
             threadId,
-            ...(await readHistoryPage(scope, threadId, signal)),
+            ...(await readCopilotHistoryPage(scope, threadId)),
             ...(await projectPendingJob(scope, threadId, settled, signal)),
           }
           if (awaitingInitialHistory) {
@@ -404,16 +392,15 @@ async function readCommand(
       })),
     }
   }
-  if (request.command === 'thread.page') {
-    return {
-      status: 'history.page',
-      threadId: request.threadId,
-      ...(await readHistoryPage(scope, request.threadId, signal, request)),
-    }
-  }
   if (!('threadId' in request) || !request.threadId || request.command === 'message') return
   await requireThread(scope, request.threadId, signal)
   switch (request.command) {
+    case 'thread.page':
+      return {
+        status: 'history.page',
+        threadId: request.threadId,
+        ...(await readCopilotHistoryPage(scope, request.threadId, request)),
+      }
     case 'thread.title':
       await store.updateThread({ id: request.threadId, title: request.title })
       return { status: 'updated', threadId: request.threadId, operation: 'thread.title' }
@@ -837,6 +824,7 @@ export async function executeCopilotCommand(
   const scope = await authorizeNativeConversationScope(actorUserId, request.workspaceId)
   try {
     const result = await readCommand(request, scope, signal)
+    signal?.throwIfAborted()
     if (result) return Response.json(result)
     if (request.command !== 'thread.observe')
       return Response.json(

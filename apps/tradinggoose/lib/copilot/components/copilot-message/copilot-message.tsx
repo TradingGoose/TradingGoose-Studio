@@ -322,27 +322,10 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
       }
     }, [message.content, isUser])
 
-    // Parse selectable options from message content.
-    // Parse during streaming to show options as they stream in
-    const parsedTags = useMemo(() => {
-      if (isUser) return null
-
-      if (message.content) {
-        const parsed = parseSpecialTags(message.content)
-        if (parsed.options) return parsed
-      }
-
-      if (isStreaming && message.contentBlocks && message.contentBlocks.length > 0) {
-        for (const block of message.contentBlocks) {
-          if (block.type === 'text' && block.content) {
-            const parsed = parseSpecialTags(block.content)
-            if (parsed.options) return parsed
-          }
-        }
-      }
-
-      return message.content ? parseSpecialTags(message.content) : null
-    }, [message.content, message.contentBlocks, isUser, isStreaming])
+    const parsedTags = useMemo(
+      () => (isUser ? null : parseSpecialTags(message.content)),
+      [message.content, isUser]
+    )
 
     const handleOptionSelect = useCallback(
       (_optionKey: string, optionText: string) => {
@@ -351,19 +334,12 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
       [copilotStoreApi, runtimeContext]
     )
 
-    const assistantSegments = useMemo(() => {
-      if (!message.contentBlocks || message.contentBlocks.length === 0) {
-        return null
-      }
-
-      return buildAssistantMessageSegments(message.contentBlocks)
-    }, [message.contentBlocks])
+    const assistantSegments = useMemo(
+      () => buildAssistantMessageSegments(message.contentBlocks),
+      [message.contentBlocks]
+    )
 
     const visibleAssistantSegments = useMemo(() => {
-      if (!assistantSegments) {
-        return null
-      }
-
       if (typingSegmentKeys.length === 0) {
         return assistantSegments
       }
@@ -393,10 +369,6 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
 
     // Memoize content blocks to avoid re-rendering unchanged blocks
     const memoizedContentBlocks = useMemo(() => {
-      if (!visibleAssistantSegments) {
-        return null
-      }
-
       return visibleAssistantSegments.map((segment, index) => {
         if (segment.type === 'text') {
           const block = segment.block

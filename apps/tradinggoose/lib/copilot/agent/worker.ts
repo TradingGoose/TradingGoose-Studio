@@ -331,7 +331,6 @@ async function* streamCopilotJob(
     for (;;) {
       nativeStarting = false
       nativeOutput = output
-      let streamError: unknown
       let needsStart = true
       for await (const part of output.fullStream) {
         if (mode === 'trigger') {
@@ -347,10 +346,8 @@ async function* streamCopilotJob(
             } else yield { ...event, event: value }
           } else if (event) yield event
         }
-        if (part.type === 'error') streamError = part.payload.error
       }
-      const error = streamError ?? (await output.error)
-      if (error) throw error
+      if (output.error) throw output.error
       nativeOutput = undefined
       signal.throwIfAborted()
       const { resourceId } = nativeConversationIdentity(run.scope)
