@@ -97,6 +97,7 @@ async function* streamCopilotJob(
   let subscription: ReturnType<typeof copilotStop.on> | undefined
   let transferred = false
   let selected: { target: Target; response: CopilotWorkerToolResult } | undefined
+  const replayToolResults: NonNullable<CopilotJobState['replayToolResults']> = {}
   const publishCancellation = () => {
     if (ownership?.signal.aborted) return
     cancellationRequest = studio.call('cancel', {})
@@ -335,7 +336,16 @@ async function* streamCopilotJob(
             yield { type: 'thread.started', runId: output.runId, messageId: output.messageId }
           needsStart = false
           const event = projectCopilotChunk(part)
-          if (event) yield event
+          if (event?.type === 'thread.output') {
+            const value = event.event
+            if (value.type === 'tool.result') {
+              replayToolResults[value.toolCallId] = value
+              await ownership!.run(() =>
+                saveCopilotJob(scope, threadId, jobId, { replayToolResults })
+              )
+              yield { type: 'thread.tool-result', jobId, toolCallId: value.toolCallId }
+            } else yield { ...event, event: value }
+          } else if (event) yield event
         }
         if (part.type === 'error') streamError = part.payload.error
         // A native pause can persist even if the following discovery read fails.

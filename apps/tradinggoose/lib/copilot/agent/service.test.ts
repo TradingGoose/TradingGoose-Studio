@@ -3,6 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import * as webStreams from 'node:stream/web'
+import * as timers from 'node:timers'
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from '@mastra/core/agent/durable'
 import { EventEmitterPubSub } from '@mastra/core/events'
 import { parseModelString } from '@mastra/core/llm'
@@ -77,6 +78,8 @@ const triggerContext = new AsyncLocalStorage<string>()
 const triggerFrames = new Map<string, CopilotStreamEvent[]>()
 const triggerCompleted = new Set<string>()
 const triggerEvents = new EventEmitter()
+
+vi.mock('node:timers', { spy: true })
 
 const m = vi.hoisted(() => ({
   mastra: undefined as unknown as Mastra,
@@ -1591,6 +1594,7 @@ describe('Copilot background execution and native history', () => {
         await new Promise((resolve) => setTimeout(resolve, 2 * COPILOT_CANCELLATION_POLL_INTERVAL))
         const earlyStatus = events.some((event) => event.type === 'thread.status')
         release.resolve()
+        if (pause === 'source history') await observing
         await vi.waitFor(
           () => {
             expect(events.filter((event) => event.type === 'thread.history')).toHaveLength(
@@ -1600,7 +1604,7 @@ describe('Copilot background execution and native history', () => {
           },
           { timeout: 3 * COPILOT_CANCELLATION_POLL_INTERVAL }
         )
-        expect(earlyStatus).toBe(false)
+        expect(earlyStatus).toBe(pause === 'source history')
         expect(events.at(-1)).toMatchObject({
           type: 'thread.status',
           status: 'success',
@@ -1622,7 +1626,12 @@ describe('Copilot background execution and native history', () => {
         const histories = events.filter((event) => event.type === 'thread.history')
         expect.soft(histories.at(-1)).toMatchObject({
           activeRunId: null,
-          result: { items: [expect.objectContaining({ role: 'user' })] },
+          result: {
+            items:
+              pause === 'source history'
+                ? expect.arrayContaining([expect.objectContaining({ role: 'assistant' })])
+                : [expect.objectContaining({ role: 'user' })],
+          },
         })
         for (const history of histories) expect.soft(history).not.toHaveProperty('interruptedRunId')
         const browser = getCopilotStore(
@@ -1672,6 +1681,79 @@ describe('Copilot background execution and native history', () => {
         await observing.catch((error) => {
           if (error.name !== 'AbortError') throw error
         })
+      }
+    }
+  )
+
+  it.each(['empty', 'local', 'trigger'] as const)(
+    "stops idle %s ownership polling while discovering another tab's job",
+    async (mode) => {
+      m.triggerState.mockResolvedValue({ mode: mode === 'empty' ? 'local' : mode })
+      setModel({ text: 'Earlier answer' })
+      const threadId = crypto.randomUUID()
+      await m.memory.createThread({ threadId, ...nativeConversationIdentity(scope) })
+      if (mode !== 'empty') await message({ threadId })
+      const browser = getCopilotStore(
+        buildCopilotWorkspaceChannelId({
+          authenticatedUserId: scope.actorUserId,
+          workspaceId: scope.workspaceId!,
+        })
+      )
+      const post = vi
+        .spyOn(nativeApi, 'postNativeCommand')
+        .mockImplementation((body, signal) =>
+          executeCopilotCommand(JSON.parse(body), scope.actorUserId, signal)
+        )
+      const ownership = await import('./ownership')
+      const jobs = vi.spyOn(ownership, 'readCopilotJob')
+      const owners = vi.spyOn(ownership, 'readCopilotThreadOwnership')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const timeout = vi.spyOn(timers, 'setTimeout').mockImplementation(globalThis.setTimeout)
+      const clear = vi.spyOn(timers, 'clearTimeout').mockImplementation(globalThis.clearTimeout)
+      try {
+        await browser.getState().selectChat({
+          threadId,
+          workspaceId: scope.workspaceId,
+          title: 'Existing conversation',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+        expect(browser.getState()).toMatchObject({ historyError: null, error: null })
+        expect(post).toHaveBeenCalledOnce()
+        await vi.advanceTimersByTimeAsync(1000)
+        jobs.mockClear()
+        owners.mockClear()
+        m.retrieveRun.mockClear()
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(jobs).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(jobs).toHaveBeenCalledTimes(1)
+        expect(owners).not.toHaveBeenCalled()
+        expect(m.retrieveRun).not.toHaveBeenCalled()
+
+        m.startJobs = false
+        setModel({ text: 'Answer from the other tab' })
+        const accepted = await admittedMessage({ threadId })
+        const running = executeJob(accepted.runId)
+        await vi.advanceTimersByTimeAsync(500)
+        await running
+        await vi.advanceTimersByTimeAsync(6500)
+        expect(browser.getState()).toMatchObject({
+          error: null,
+          isSendingMessage: false,
+          messages: expect.arrayContaining([
+            expect.objectContaining({ role: 'assistant', content: 'Answer from the other tab' }),
+          ]),
+        })
+        expect(m.contacts).toHaveLength(mode === 'empty' ? 1 : 2)
+      } finally {
+        resetCopilotStoreRegistry()
+        post.mockRestore()
+        jobs.mockRestore()
+        owners.mockRestore()
+        timeout.mockRestore()
+        clear.mockRestore()
+        vi.useRealTimers()
       }
     }
   )
@@ -3144,6 +3226,78 @@ describe('Copilot background execution and native history', () => {
     }
   )
 
+  it.each(['doc', 'sheet'] as const)(
+    'streams a large read_gdrive_file %s result before completion without a large Trigger record',
+    async (type) => {
+      m.triggerState.mockResolvedValue({ mode: 'trigger' })
+      m.startJobs = false
+      const content = 'large document content '.repeat(60_000)
+      const result = type === 'doc' ? { type, content } : { type, rows: [[content]] }
+      const finish = deferred()
+      setModel(
+        {
+          tool: 'read_gdrive_file',
+          args: {
+            workspaceId: scope.workspaceId,
+            credentialId: 'credential',
+            fileId: 'file',
+            type,
+          },
+        },
+        {
+          text: (async function* () {
+            await finish.promise
+            yield 'Read the complete file'
+          })(),
+        }
+      )
+      m.route.mockResolvedValueOnce(result)
+      const accepted = await admittedMessage({ accessLevel: 'full' })
+      const response = await executeCopilotCommand(
+        { command: 'thread.observe', workspaceId: scope.workspaceId, threadId: accepted.threadId },
+        scope.actorUserId
+      )
+      const observer = readEvents(response.body!)
+      expect((await observer.next()).value).toMatchObject({ type: 'thread.history' })
+      const running = executeJob(accepted.runId)
+      let receivedResult = false
+      try {
+        for await (const event of observer) {
+          if (event.type === 'thread.output' && event.event.type === 'tool.result') {
+            expect(event.event.result).toEqual(result)
+            expect((await readCopilotJob(scope, accepted.threadId))?.status).toBeUndefined()
+            receivedResult = true
+            finish.resolve()
+          }
+          if (event.type === 'thread.status') {
+            expect(event.status).toBe('success')
+            break
+          }
+        }
+        await running
+        expect(receivedResult).toBe(true)
+        expect(JSON.stringify(m.contacts.at(-1))).toContain(content)
+        expect(JSON.stringify(await readNativeThreadHistory(scope, accepted.threadId))).toContain(
+          content
+        )
+        const frames = triggerFrames.get(`trigger-${accepted.runId}`)!
+        expect(frames).toContainEqual({
+          type: 'thread.tool-result',
+          jobId: accepted.runId,
+          toolCallId: 'original-tool-call',
+        })
+        expect(frames.every((frame) => Buffer.byteLength(JSON.stringify(frame)) < 1_047_552)).toBe(
+          true
+        )
+        expect(m.route).toHaveBeenCalledOnce()
+      } finally {
+        finish.resolve()
+        await running
+        await observer.return(undefined)
+      }
+    }
+  )
+
   it('streams queued server-tool continuation through Trigger observation', async () => {
     m.triggerState.mockResolvedValue({ mode: 'trigger' })
     setModel(
@@ -3899,7 +4053,14 @@ describe('Copilot background execution and native history', () => {
       const job = (await readCopilotJob(scope, initial.threadId))!
       const frames = triggerFrames.get(job.triggerRunId!)!
       expect(frames[1]).toMatchObject({ type: 'thread.started', runId: initial.runId })
-      expect(frames[2]).toMatchObject({ type: 'thread.output', event: { type: 'tool.result' } })
+      expect(frames[2]).toMatchObject({
+        type: 'thread.tool-result',
+        jobId: job.id,
+        toolCallId: initial.pending[0].target.toolCallId,
+      })
+      expect(job.replayToolResults?.[initial.pending[0].target.toolCallId]).toMatchObject({
+        type: 'tool.result',
+      })
       expect(resumedMessageId).toBeTruthy()
       expect(frames[1]).toHaveProperty('messageId', resumedMessageId)
       expect(

@@ -79,6 +79,7 @@ import {
 } from './worker-contract'
 
 const CANCELLATION_TIMEOUT = 30_000
+const JOB_DISCOVERY_INTERVAL = 5_000
 
 async function requireThread(scope: Scope, threadId: string, signal?: AbortSignal) {
   const thread = await readNativeThread(scope, threadId, signal)
@@ -188,12 +189,19 @@ async function* readThreadOutput(
 ): AsyncGenerator<Exclude<CopilotThreadEvent, { type: 'thread.status' }>> {
   if (job?.triggerRunId) {
     for await (const event of await copilotOutput.read(job.triggerRunId, { signal })) {
-      if (event.type !== 'thread.history') {
+      if (event.type !== 'thread.history' && event.type !== 'thread.tool-result') {
         yield event
         continue
       }
       const current = await readCopilotJob(scope, threadId)
       if (current?.id !== job.id) return
+      if (event.type === 'thread.tool-result') {
+        const result = current.replayToolResults?.[event.toolCallId]
+        if (event.jobId !== job.id || !result)
+          throw new NativeTargetError('Copilot replay tool result is unavailable', 409)
+        yield { type: 'thread.output', runId: job.runId, event: result }
+        continue
+      }
       if (event.jobId !== job.id || !current.replayHistory)
         throw new NativeTargetError('Copilot replay history is unavailable', 409)
       yield {
@@ -253,6 +261,7 @@ async function* observeThread(
   void next?.catch(() => {})
   let awaitingInitialHistory = !!source
   let reportedJobId: string | undefined
+  let watchingJob = !!job
   const detach = () => transport.abort()
   signal.addEventListener('abort', detach, { once: true })
   const updateJob = async () => {
@@ -272,6 +281,7 @@ async function* observeThread(
     const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
     // The run may settle while ownership and liveness reads are in flight.
     if (!(await updateJob())) return
+    watchingJob = !!activeRunId || (!!job && job.id !== reportedJobId)
     return {
       type: 'thread.history',
       result: {
@@ -296,19 +306,26 @@ async function* observeThread(
     while (!signal.aborted) {
       let timer: ReturnType<typeof setTimeout> | undefined
       const tick = new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), COPILOT_CANCELLATION_POLL_INTERVAL)
+        timer = setTimeout(
+          () => resolve(undefined),
+          watchingJob ? COPILOT_CANCELLATION_POLL_INTERVAL : JOB_DISCOVERY_INTERVAL
+        )
       })
       const received = await Promise.race([...(next ? [next] : []), tick]).finally(() =>
         clearTimeout(timer)
       )
       if (signal.aborted) return
-      // The source baseline must precede terminal history, even when the job finishes first.
-      if (!received && awaitingInitialHistory) continue
       if (!received || received.done) {
         // The existing browser observer reconnects to the current saved task.
+        const previousJobId = job?.id
         if (!(await updateJob())) return
+        if (!watchingJob && job?.id === previousJobId) {
+          if (received?.done) return
+          continue
+        }
         const owner = await readCopilotThreadOwnership(scope, threadId)
-        if (!(await activeCopilotRunId(job, owner)) && job && reportedJobId !== job.id) {
+        watchingJob = !!(await activeCopilotRunId(job, owner))
+        if (!watchingJob && job && reportedJobId !== job.id) {
           if (!job.status) {
             await interruptCopilotJob(
               scope,
@@ -321,18 +338,25 @@ async function* observeThread(
           if (settled?.id !== job.id || !settled.status) continue
           job = settled
           reportedJobId = settled.id
+          const result: HistoryResponse = {
+            status: 'history',
+            threadId,
+            ...(await readHistoryPage(scope, threadId, signal)),
+            ...(await projectPendingJob(scope, threadId, settled, signal)),
+          }
+          if (awaitingInitialHistory) {
+            // Replace the pending baseline with settled history; discard all late source output.
+            detach()
+            yield { type: 'thread.history', activeRunId: null, result }
+          }
           yield {
             type: 'thread.status',
             runId: settled.runId,
             status: settled.status,
-            history: {
-              status: 'history',
-              threadId,
-              ...(await readHistoryPage(scope, threadId, signal)),
-              ...(await projectPendingJob(scope, threadId, settled, signal)),
-            },
+            history: result,
             ...(settled.error ? { error: settled.error } : {}),
           }
+          if (awaitingInitialHistory) return
         }
         if (received?.done) return
         continue
@@ -344,7 +368,10 @@ async function* observeThread(
         awaitingInitialHistory = false
         yield snapshot
       } else {
-        if (event.type === 'thread.started' && !(await updateJob())) return
+        if (event.type === 'thread.started') {
+          if (!(await updateJob())) return
+          watchingJob = !!job && job.id !== reportedJobId
+        }
         if (job && job.id !== settledJobId && event.runId === job.runId && reportedJobId !== job.id)
           yield event
       }
@@ -354,7 +381,8 @@ async function* observeThread(
   } finally {
     signal.removeEventListener('abort', detach)
     detach()
-    await source?.return(undefined).catch(() => {})
+    // A pending source read must not hold the browser's completed response open.
+    void source?.return(undefined).catch(() => {})
   }
 }
 
