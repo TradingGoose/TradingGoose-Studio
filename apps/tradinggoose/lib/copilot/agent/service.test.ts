@@ -2,8 +2,11 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
+import { createRequire } from 'node:module'
+import { dirname, resolve } from 'node:path'
 import * as webStreams from 'node:stream/web'
 import * as timers from 'node:timers'
+import { pathToFileURL } from 'node:url'
 import { AGENT_CONTROL_TOPIC, AgentControlEventTypes } from '@mastra/core/agent/durable'
 import { EventEmitterPubSub } from '@mastra/core/events'
 import { parseModelString } from '@mastra/core/llm'
@@ -1555,6 +1558,70 @@ describe('Copilot background execution and native history', () => {
       await events.return(undefined)
     }
   })
+
+  it.each(['esm', 'commonjs'])(
+    'drains native work after the real Trigger %s wrapper rejects transport',
+    async (format) => {
+      m.triggerState.mockResolvedValue({ mode: 'trigger' })
+      m.startJobs = false
+      const sdkRequire = createRequire(createRequire(import.meta.url).resolve('@trigger.dev/sdk'))
+      const load = async (name: string) => {
+        const root = dirname(sdkRequire.resolve(`${name}/package.json`))
+        const entry = resolve(root, `dist/${format}/v3/index.js`)
+        return format === 'esm' ? import(pathToFileURL(entry).href) : sdkRequire(entry)
+      }
+      const { streams } = await load('@trigger.dev/sdk')
+      const { realtimeStreams } = await load('@trigger.dev/core')
+      const writing = deferred()
+      const drain = deferred()
+      const failure = new Error('Trigger transport failed')
+      setModel({ text: 'Drained native output' })
+      const accepted = await admittedMessage()
+      const memory = (await m.storage.getStore('memory'))!
+      const save = memory.saveMessages.bind(memory)
+      vi.spyOn(memory, 'saveMessages').mockImplementation(async (args) => {
+        if (args.messages.some((message) => message.role === 'assistant')) {
+          writing.resolve()
+          await drain.promise
+        }
+        return save(args)
+      })
+      const pipe = vi.spyOn(realtimeStreams, 'pipe').mockImplementation((_key, source) => {
+        const sending = (async () => {
+          const iterator = (source as AsyncIterable<CopilotStreamEvent>)[Symbol.asyncIterator]()
+          for (;;) {
+            const next = await iterator.next()
+            if (next.done) return {}
+            if (next.value.type === 'thread.started') {
+              await writing.promise
+              throw failure
+            }
+          }
+        })()
+        return { stream: new ReadableStream(), wait: () => sending }
+      })
+      onTestFinished(() => pipe.mockRestore())
+      vi.mocked(copilotOutput.pipe).mockImplementation((source) =>
+        streams.pipe(copilotOutput.id, source, { target: `trigger-${accepted.runId}` })
+      )
+      const caught = vi.fn()
+      const execution = executeCopilotJob(m.jobs.get(accepted.runId)!.payload).catch(caught)
+      try {
+        await writing.promise
+        await vi.waitFor(() => expect((m.contacts[0] as any).abortSignal.aborted).toBe(true))
+        expect(caught).not.toHaveBeenCalled()
+        expect(await readCopilotThreadRun(scope, accepted.threadId)).toBe(accepted.runId)
+        drain.resolve()
+        await execution
+        expect(caught).toHaveBeenCalledExactlyOnceWith(failure)
+        expect(await readCopilotThreadRun(scope, accepted.threadId)).toBeUndefined()
+        expect(await threadClaims()).toHaveLength(0)
+      } finally {
+        drain.resolve()
+        await execution
+      }
+    }
+  )
 
   it.each([
     { mode: 'local', pause: 'source history' },

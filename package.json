@@ -80,5 +80,8 @@
     "*.{js,jsx,ts,tsx,json,css,scss}": [
       "biome check --write --no-errors-on-unmatched --files-ignore-unknown=true"
     ]
+  },
+  "patchedDependencies": {
+    "@trigger.dev/sdk@4.8.10": "patches/@trigger.dev%2Fsdk@4.8.10.patch"
   }
 }
