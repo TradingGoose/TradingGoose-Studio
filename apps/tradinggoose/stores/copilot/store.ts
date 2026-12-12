@@ -67,7 +67,6 @@ import {
   applyNativeCancellation,
   applyNativeEvent,
   displayNativePending,
-  replaceNativeText,
   samePendingOrigin,
   settleDisplayOnlyTools,
 } from './streaming'
@@ -257,13 +256,6 @@ function createCopilotStoreInstance(channelId: string) {
             refreshBillingUsage()
           }
         })()
-      }
-      const assistantForCommand = () => {
-        const last = get().messages.at(-1)
-        if (last?.role === 'assistant') return last.id
-        const message = createStreamingMessage()
-        set((state) => ({ messages: [...state.messages, message] }))
-        return message.id
       }
       const verifyPending = (pending: Pending) => {
         if (!get().currentChat || pending.target.threadId !== get().currentChat!.threadId)
@@ -578,7 +570,7 @@ function createCopilotStoreInstance(channelId: string) {
                     error: null,
                     messages: assistant
                       ? state.messages
-                      : [...state.messages, createStreamingMessage(messageId)],
+                      : [...state.messages, createStreamingMessage(event.messageId)],
                   }))
                   continue
                 }
@@ -646,7 +638,7 @@ function createCopilotStoreInstance(channelId: string) {
       }
       const invoke = async (
         command: CopilotRequest,
-        messageId = assistantForCommand(),
+        inputMessageId?: string,
         body = serializeCopilotRequest(command),
         onAccepted?: () => void
       ): Promise<boolean> => {
@@ -696,9 +688,7 @@ function createCopilotStoreInstance(channelId: string) {
             let messages = state.messages
             if (command.command === 'message') {
               if (!result.messageId) throw new Error('Native input message identity is unavailable')
-              const index = command.messageId
-                ? messages.findIndex((message) => message.id === command.messageId)
-                : messages.findIndex((message) => message.id === messageId) - 1
+              const index = messages.findIndex((message) => message.id === inputMessageId)
               if (index < 0 || messages[index]?.role !== 'user')
                 throw new Error('Native response input message is unavailable')
               if (command.messageId && typeof command.input.content !== 'string')
@@ -730,16 +720,8 @@ function createCopilotStoreInstance(channelId: string) {
           return success && ownsChat(chat, id)
         } catch (error) {
           if (id === epoch) {
-            const message = fail(error)
-            set((state) => settleDisplayOnlyTools(state, messageId, ClientToolCallState.error))
-            set((state) => ({
-              isSendingMessage: false,
-              messages: state.messages.map((item) =>
-                item.id === messageId
-                  ? { ...replaceNativeText(item, item.content || message), isError: true }
-                  : item
-              ),
-            }))
+            fail(error)
+            set({ isSendingMessage: false })
           }
           return false
         } finally {
@@ -1285,15 +1267,14 @@ function createCopilotStoreInstance(channelId: string) {
                   }
                 : null
             const user = createUserMessage(message, options.images, contexts, options.messageId)
-            const assistant = createStreamingMessage()
             set((state) => ({
-              ...(!editing ? { messages: [...state.messages, user, assistant] } : {}),
+              ...(!editing ? { messages: [...state.messages, user] } : {}),
               isSendingMessage: true,
               error: null,
               currentRunId: null,
             }))
             if (id !== epoch) return false
-            const success = await invoke(command, assistant.id, body, options.onAccepted)
+            const success = await invoke(command, user.id, body, options.onAccepted)
             return success && id === epoch
           } catch (error) {
             if (id === epoch) fail(error)

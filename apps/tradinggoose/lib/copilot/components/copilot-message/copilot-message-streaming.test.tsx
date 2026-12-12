@@ -149,7 +149,7 @@ it('shows the active wait indicator without allocating rows for empty saved repl
       parts: [{ type: 'text', text: '' }],
     },
   ])
-  const current = createStreamingMessage()
+  const current = createStreamingMessage('native-assistant')
   flushSync(() => store.setState({ messages: [...saved, current], isSendingMessage: true }))
   expect(container.children).toHaveLength(1)
   expect(container.querySelector('.animate-bounce')).toBeTruthy()
@@ -171,7 +171,7 @@ it('shows the active wait indicator without allocating rows for empty saved repl
 })
 
 it('lets Markdown lay out streamed paragraphs and lists while preserving explicit breaks and code', () => {
-  const current = createStreamingMessage()
+  const current = createStreamingMessage('native-assistant')
   const text = 'First.  \nNext line.\n\n- One\n- Two\n\n```txt\n  indented\n```'
   flushSync(() =>
     getCopilotStore(channelId).setState({

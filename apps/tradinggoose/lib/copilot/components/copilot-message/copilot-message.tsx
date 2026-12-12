@@ -218,24 +218,7 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
       }
 
       // If a stream is in progress, abort it first
-      if (isCopilotBusy(state)) {
-        if (!(await abortMessage())) {
-          setEditBlockedReason(
-            copilotStoreApi.getState().error || 'The current response could not be stopped.'
-          )
-          return false
-        }
-      }
-
-      // Proceed with the edit
-      return performEdit(editedMessage, images, contexts)
-    }
-
-    const performEdit = async (
-      editedMessage: string,
-      images?: ImagePart[],
-      contexts?: ChatContext[]
-    ) => {
+      if (isCopilotBusy(state) && !(await abortMessage())) return false
       if (
         images?.length ||
         message.contentBlocks?.some((block) => block.type === 'file') ||
@@ -247,24 +230,17 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
         )
         return false
       }
-      try {
-        const completed = await copilotStoreApi.getState().sendMessage(editedMessage, {
-          messageId: message.id,
-          contexts,
-          runtimeContext,
-        })
-        if (!completed)
-          throw new Error(
-            copilotStoreApi.getState().error || 'Copilot regeneration did not complete'
-          )
+      const completed = await copilotStoreApi.getState().sendMessage(editedMessage, {
+        messageId: message.id,
+        contexts,
+        runtimeContext,
+      })
+      if (completed) {
         setIsEditMode(false)
         setEditBlockedReason(null)
         onEditModeChange(message.id, false)
-        return true
-      } catch (error) {
-        setEditBlockedReason(error instanceof Error ? error.message : 'Native history edit failed')
-        return false
       }
+      return completed
     }
 
     useEffect(() => {
@@ -602,8 +578,6 @@ const CopilotMessage: FC<CopilotMessageProps> = memo(
       return (
         <div
           className={`w-full max-w-full overflow-hidden pb-2 pl-[2px] transition-opacity duration-200 ${isDimmed ? 'opacity-40' : 'opacity-100'}`}
-          role={message.isError ? 'alert' : undefined}
-          aria-atomic={message.isError ? 'true' : undefined}
         >
           <div className='max-w-full space-y-1.5 transition-all duration-200 ease-in-out'>
             {/* Content blocks in chronological order */}

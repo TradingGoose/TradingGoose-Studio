@@ -12,7 +12,6 @@ const fixture = vi.hoisted(() => ({
   connect: vi.fn(),
   poolCreated: vi.fn(),
   createAgent: vi.fn(),
-  pubsubCreated: vi.fn(),
 }))
 vi.mock('pg', async (importOriginal) => {
   const { EventEmitter } = await import('node:events')
@@ -28,17 +27,6 @@ vi.mock('pg', async (importOriginal) => {
   }
   const pg = { Pool, defaults, escapeIdentifier }
   return { ...pg, default: pg }
-})
-vi.mock('@mastra/redis-streams', async () => {
-  const { EventEmitterPubSub } = await import('@mastra/core/events')
-  return {
-    RedisStreamsPubSub: class extends EventEmitterPubSub {
-      constructor(options: unknown) {
-        super()
-        fixture.pubsubCreated(options)
-      }
-    },
-  }
 })
 vi.mock('@/lib/copilot/agent/agent', () => ({ createCopilotAgent: fixture.createAgent }))
 
@@ -109,7 +97,6 @@ it('initializes only native memory and workflow domains on one shared pool', asy
   )
   expect(fixture.end).not.toHaveBeenCalled()
   expect(first.recoveryConfig).toMatchObject({ workflows: 'off', durableAgents: 'off' })
-  expect(fixture.pubsubCreated).not.toHaveBeenCalled()
 })
 it('saves a thread title without reading or rewriting the admitted Copilot job', async () => {
   const memory = await runtime.getNativeMemoryStore()
@@ -151,14 +138,15 @@ it.each(['memoryInit', 'workflowInit'] as const)(
     expect(fixture.end).not.toHaveBeenCalled()
   }
 )
-it('shares configured Redis transport and the active runtime across module reloads', async () => {
+it('keeps native in-process transport and the active runtime across module reloads', async () => {
   const url = 'redis://localhost:6379'
   vi.stubEnv('REDIS_URL', url)
   const mastra = await runtime.getMastra()
   vi.resetModules()
   const reloaded = await import('./runtime')
   expect(await reloaded.getMastra()).toBe(mastra)
-  expect(fixture.pubsubCreated).toHaveBeenCalledExactlyOnceWith({ url })
+  const { EventEmitterPubSub } = await import('@mastra/core/events')
+  expect(mastra.pubsub).toBeInstanceOf(EventEmitterPubSub)
   expect(mastra.pubsub).toBeDefined()
   expect(fixture.poolCreated).toHaveBeenCalledOnce()
   expect(fixture.createAgent).not.toHaveBeenCalled()

@@ -139,7 +139,7 @@ export function createUserMessage(
   }
 }
 
-export function createStreamingMessage(id = crypto.randomUUID()): CopilotMessage {
+export function createStreamingMessage(id: string): CopilotMessage {
   return {
     id,
     role: 'assistant',

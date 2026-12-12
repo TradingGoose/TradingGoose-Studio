@@ -36,29 +36,13 @@ function settleTools(
 
 /** Display events never authorize work. Settle only their obsolete visual activity. */
 export function settleDisplayOnlyTools(
-  state: CopilotStore,
-  messageId?: string,
-  terminalState = ClientToolCallState.aborted
+  state: CopilotStore
 ): Pick<CopilotStore, 'messages' | 'toolCallsById'> {
-  const ids = new Set(
-    messageId
-      ? state.messages.flatMap((message) =>
-          message.id === messageId
-            ? (message.contentBlocks ?? []).flatMap((block) =>
-                block.type === 'tool_call' ? [block.toolCall.id] : []
-              )
-            : []
-        )
-      : Object.keys(state.toolCallsById)
-  )
   return settleTools(
     state,
     (call) =>
-      ids.has(call.id) &&
-      !call.pending &&
-      call.result === undefined &&
-      call.state === ClientToolCallState.generating,
-    terminalState
+      !call.pending && call.result === undefined && call.state === ClientToolCallState.generating,
+    ClientToolCallState.aborted
   )
 }
 
@@ -92,13 +76,6 @@ export function appendNativeText(message: CopilotMessage, type: 'text' | 'thinki
     contentBlocks: blocks,
   }
 }
-export function replaceNativeText(message: CopilotMessage, text: string) {
-  if (message.content === text) return message
-  const retained = (message.contentBlocks ?? []).filter((block) => block.type !== 'text')
-  const output: ContentBlock = { type: 'text', content: text, timestamp: Date.now() }
-  return { ...message, content: text, contentBlocks: [...retained, output] }
-}
-
 export const samePendingOrigin = (left: Pending | undefined, right: Pending) =>
   !!left &&
   (['target', 'originalArgs', 'context'] as const).every(

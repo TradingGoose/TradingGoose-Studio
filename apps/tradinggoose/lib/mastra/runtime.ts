@@ -8,7 +8,6 @@ import {
 } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
 import { MemoryPG, PoolAdapter, PostgresStore, type TxClient } from '@mastra/pg'
-import { RedisStreamsPubSub } from '@mastra/redis-streams'
 import type { createCopilotAgent } from '@/lib/copilot/agent/agent'
 
 async function createRuntime() {
@@ -22,9 +21,6 @@ async function createRuntime() {
     const memory = new Memory({ storage })
     const mastra = new Mastra<{ copilot: ReturnType<typeof createCopilotAgent> }>({
       storage,
-      ...(process.env.REDIS_URL
-        ? { pubsub: new RedisStreamsPubSub({ url: process.env.REDIS_URL }) }
-        : {}),
       recovery: { workflows: 'off' },
     })
     return { storage, memory, mastra }

@@ -22,8 +22,16 @@ import {
   saveCopilotJob,
   waitForCopilotRunRelease,
 } from './ownership'
+import {
+  type CopilotStreamEvent,
+  copilotOutput,
+  copilotStop,
+  projectCopilotChunk,
+  readCopilotHistoryPage,
+} from './stream'
 import { createCopilotWorkerClient } from './worker-client'
 import {
+  type CopilotJob,
   CopilotJobSchema,
   CopilotSuspendSchema,
   type CopilotWorkerToolInput,
@@ -48,13 +56,32 @@ export async function executeCopilotJob(
   mode: 'trigger' | 'local' = 'trigger'
 ) {
   const job = CopilotJobSchema.parse(value)
+  const cancellation = new AbortController()
+  const output = streamCopilotJob(job, cancellation, abortSignal, mode)
+  try {
+    if (mode === 'trigger') await copilotOutput.pipe(output).waitUntilComplete()
+    else
+      for await (const _event of output) {
+        /* Mastra delivers local output in-process. */
+      }
+  } catch (error) {
+    cancellation.abort(error)
+    throw error
+  } finally {
+    await output.return()
+  }
+}
+
+async function* streamCopilotJob(
+  job: CopilotJob,
+  cancellation: AbortController,
+  abortSignal: AbortSignal | undefined,
+  mode: 'trigger' | 'local'
+): AsyncGenerator<CopilotStreamEvent, void> {
   const { request, actorUserId, threadId, runId, jobId, messageId } = job
   const studio = createCopilotWorkerClient(job, mode)
   const scope: Scope = { actorUserId, workspaceId: request.workspaceId }
-  const cancellation = new AbortController()
-  const abort = () => cancellation.abort(abortSignal?.reason)
-  abortSignal?.addEventListener('abort', abort, { once: true })
-  if (abortSignal?.aborted) abort()
+  const signal = AbortSignal.any([cancellation.signal, ...(abortSignal ? [abortSignal] : [])])
   let outcome: Pick<CopilotJobState, 'status' | 'error' | 'workflowObservation'> = {
     status: 'failed',
   }
@@ -67,6 +94,7 @@ export async function executeCopilotJob(
   let nativeOutput: { getFullOutput(): Promise<{ finishReason?: string }> } | undefined
   let requestContext: ReturnType<typeof createCopilotRequestContext> | undefined
   let cancellationRequest: Promise<void> | undefined
+  let subscription: ReturnType<typeof copilotStop.on> | undefined
   let transferred = false
   let selected: { target: Target; response: CopilotWorkerToolResult } | undefined
   const publishCancellation = () => {
@@ -76,9 +104,9 @@ export async function executeCopilotJob(
     void cancellationRequest.catch(() => undefined)
   }
   const assertOwnership = async () => {
-    cancellation.signal.throwIfAborted()
+    signal.throwIfAborted()
     await ownership!.renew()
-    cancellation.signal.throwIfAborted()
+    signal.throwIfAborted()
   }
   const readCurrentJob = async () => {
     const current = await readCopilotJob(scope, threadId)
@@ -91,14 +119,13 @@ export async function executeCopilotJob(
     if (currentJob.status) return
     const { admissionGeneration } = currentJob
     if (admissionGeneration === undefined)
-      await waitForCopilotRunRelease(scope, threadId, runId, cancellation.signal)
+      await waitForCopilotRunRelease(scope, threadId, runId, signal)
     ownership = await claimCopilotThread(scope, threadId, runId, jobId, admissionGeneration)
     // Admission can settle the job while this worker waits for its claim.
     if ((await ownership.run(readCurrentJob)).status) return
     canSettleJob = true
-    cancellation.signal.addEventListener('abort', publishCancellation, { once: true })
-    if (cancellation.signal.aborted) publishCancellation()
-    const signal = cancellation.signal
+    signal.addEventListener('abort', publishCancellation, { once: true })
+    if (signal.aborted) publishCancellation()
     const watchOwner = (current: NonNullable<typeof ownership>) =>
       current.signal.addEventListener('abort', () => cancellation.abort(current.signal.reason), {
         once: true,
@@ -156,6 +183,11 @@ export async function executeCopilotJob(
       if (!(await transferTool(request.target, 'result'))) return
     }
     const preparedRun = await studio.call('prepare', { fence: ownership.fence }, signal)
+    // Preparation observes the durable Stop receipt; keep its response until it drains.
+    if (mode === 'trigger')
+      subscription = copilotStop.on(({ runId: stoppedRunId }) => {
+        if (stoppedRunId === runId) cancellation.abort(new CopilotRunCancelled())
+      })
     run = preparedRun.run
     const { pending, contexts } = preparedRun
     apiKey = preparedRun.model.apiKey
@@ -260,6 +292,18 @@ export async function executeCopilotJob(
     }
     await studio.call('active', { fence: ownership!.fence }, signal)
     await assertOwnership()
+    // Replay starts from this invocation's saved history, before any new model output.
+    if (mode === 'trigger')
+      yield {
+        type: 'thread.history',
+        activeRunId: runId,
+        result: {
+          status: 'history',
+          threadId,
+          ...(await readCopilotHistoryPage(scope, threadId)),
+          pending: [],
+        },
+      }
     nativeStarting = true
     let output = await ownership!.run(() =>
       request.command === 'message'
@@ -290,6 +334,10 @@ export async function executeCopilotJob(
       nativeOutput = output
       let streamError: unknown
       for await (const part of output.fullStream) {
+        if (mode === 'trigger') {
+          const event = projectCopilotChunk(part)
+          if (event) yield event
+        }
         if (part.type === 'error') streamError = part.payload.error
         // A native pause can persist even if the following discovery read fails.
         if (part.type === 'tool-call-approval') privatePending = false
@@ -335,13 +383,11 @@ export async function executeCopilotJob(
   } catch (error) {
     if (error instanceof CopilotRunCancelled) cancellation.abort(error)
     const failure = copilotFailure(error, apiKey).error
-    outcome = cancellation.signal.aborted
-      ? { status: 'aborted' }
-      : { status: 'failed', error: failure }
+    outcome = signal.aborted ? { status: 'aborted' } : { status: 'failed', error: failure }
     if (transferred) {
       // Studio can still own an interrupted effect. Only its successor may settle this job.
       await cancellationRequest
-      if (cancellation.signal.aborted)
+      if (signal.aborted)
         await waitForCopilotRunRelease(scope, threadId, runId, new AbortController().signal)
       await studio.call('finalize', { message: failure.message })
     } else if (!ownership || !canSettleJob) throw error
@@ -359,8 +405,7 @@ export async function executeCopilotJob(
       if (
         ownership &&
         run &&
-        (cancellation.signal.aborted ||
-          ((privatePending || selected) && outcome.status === 'failed')) &&
+        (signal.aborted || ((privatePending || selected) && outcome.status === 'failed')) &&
         !ownership.signal.aborted &&
         !(await hasPendingWorkflowReadback(scope, threadId, await readCurrentJob()))
       ) {
@@ -374,8 +419,8 @@ export async function executeCopilotJob(
         }
       } finally {
         await ownership?.release()
-        cancellation.signal.removeEventListener('abort', publishCancellation)
-        abortSignal?.removeEventListener('abort', abort)
+        signal.removeEventListener('abort', publishCancellation)
+        subscription?.off()
       }
     }
   }
