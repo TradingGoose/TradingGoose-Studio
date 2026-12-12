@@ -189,17 +189,17 @@ async function* readThreadOutput(
 ): AsyncGenerator<Exclude<CopilotThreadEvent, { type: 'thread.status' }>> {
   if (job?.triggerRunId) {
     for await (const event of await copilotOutput.read(job.triggerRunId, { signal })) {
-      if (event.type !== 'thread.history' && event.type !== 'thread.tool-result') {
+      if (event.type !== 'thread.history' && event.type !== 'thread.tool-event') {
         yield event
         continue
       }
       const current = await readCopilotJob(scope, threadId)
       if (current?.id !== job.id) return
-      if (event.type === 'thread.tool-result') {
-        const result = current.replayToolResults?.[event.toolCallId]
-        if (event.jobId !== job.id || !result)
-          throw new NativeTargetError('Copilot replay tool result is unavailable', 409)
-        yield { type: 'thread.output', runId: job.runId, event: result }
+      if (event.type === 'thread.tool-event') {
+        const toolEvent = current.replayToolEvents?.[event.index]
+        if (event.jobId !== job.id || !toolEvent)
+          throw new NativeTargetError('Copilot replay tool event is unavailable', 409)
+        yield { type: 'thread.output', runId: job.runId, event: toolEvent }
         continue
       }
       if (event.jobId !== job.id || !current.replayHistory)

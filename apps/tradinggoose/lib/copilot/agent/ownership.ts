@@ -44,7 +44,7 @@ export interface CopilotJobState {
   runId: string
   triggerRunId?: string
   replayHistory?: Pick<HistoryResponse, 'items' | 'hasMore'>
-  replayToolResults?: Record<string, Extract<CopilotOutputEvent, { type: 'tool.result' }>>
+  replayToolEvents?: Extract<CopilotOutputEvent, { type: 'tool.display' | 'tool.result' }>[]
   admissionGeneration?: number
   studioGeneration?: number | null
   status?: 'success' | 'suspended' | 'failed' | 'aborted'

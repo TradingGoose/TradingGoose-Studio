@@ -3226,6 +3226,89 @@ describe('Copilot background execution and native history', () => {
     }
   )
 
+  it('delivers large tool arguments to the authorized browser and native history intact', async () => {
+    m.triggerState.mockResolvedValue({ mode: 'trigger' })
+    const args = { url: 'https://example.com', method: 'POST', body: 'x'.repeat(1_048_576) }
+    setModel({ tool: 'make_api_request', args }, { text: 'Request completed' })
+    const finish = deferred()
+    m.route.mockImplementationOnce(async () => {
+      await finish.promise
+      return { status: 200, data: 'Accepted' }
+    })
+    const threadId = crypto.randomUUID()
+    await m.memory.createThread({ threadId, ...nativeConversationIdentity(scope) })
+    const browser = getCopilotStore(
+      buildCopilotWorkspaceChannelId({
+        authenticatedUserId: scope.actorUserId,
+        workspaceId: scope.workspaceId!,
+      })
+    )
+    browser.setState({
+      selectedModel: 'configured/model',
+      accessLevel: 'full',
+      currentChat: {
+        threadId,
+        workspaceId: scope.workspaceId,
+        title: 'Existing conversation',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    })
+    const post = vi
+      .spyOn(nativeApi, 'postNativeCommand')
+      .mockImplementation((body, signal) =>
+        executeCopilotCommand(JSON.parse(body), scope.actorUserId, signal)
+      )
+    const sending = browser.getState().sendMessage('Send the full request')
+    try {
+      await vi.waitFor(() =>
+        expect(
+          Object.values(browser.getState().toolCallsById).some(
+            (call) => call.name === 'make_api_request' && call.params?.body === args.body
+          )
+        ).toBe(true)
+      )
+      expect(browser.getState()).toMatchObject({ isSendingMessage: true, error: null })
+      await vi.waitFor(() =>
+        expect(m.route).toHaveBeenCalledWith('make_api_request', args, expect.anything())
+      )
+      finish.resolve()
+      expect(await sending).toBe(true)
+      expect(browser.getState()).toMatchObject({
+        error: null,
+        isSendingMessage: false,
+        messages: expect.arrayContaining([
+          expect.objectContaining({ role: 'assistant', content: 'Request completed' }),
+        ]),
+      })
+      const job = (await readCopilotJob(scope, threadId))!
+      expect(job.replayToolEvents?.map((event) => event.type)).toEqual([
+        'tool.display',
+        'tool.result',
+      ])
+      expect(
+        triggerFrames.get(job.triggerRunId!)?.filter((frame) => frame.type === 'thread.tool-event')
+      ).toEqual([
+        { type: 'thread.tool-event', jobId: job.id, index: 0 },
+        { type: 'thread.tool-event', jobId: job.id, index: 1 },
+      ])
+      expect(
+        (await readNativeThreadHistory(scope, threadId))
+          .flatMap((message) => message.parts)
+          .some(
+            (part) => part.type === 'tool-invocation' && part.toolInvocation.args.body === args.body
+          )
+      ).toBe(true)
+      expect(JSON.stringify(m.contacts.at(-1))).toContain(args.body)
+      expect(m.route).toHaveBeenCalledOnce()
+    } finally {
+      finish.resolve()
+      await sending
+      resetCopilotStoreRegistry()
+      post.mockRestore()
+    }
+  })
+
   it.each(['doc', 'sheet'] as const)(
     'streams a large read_gdrive_file %s result before completion without a large Trigger record',
     async (type) => {
@@ -3282,9 +3365,9 @@ describe('Copilot background execution and native history', () => {
         )
         const frames = triggerFrames.get(`trigger-${accepted.runId}`)!
         expect(frames).toContainEqual({
-          type: 'thread.tool-result',
+          type: 'thread.tool-event',
           jobId: accepted.runId,
-          toolCallId: 'original-tool-call',
+          index: 1,
         })
         expect(frames.every((frame) => Buffer.byteLength(JSON.stringify(frame)) < 1_047_552)).toBe(
           true
@@ -4054,12 +4137,13 @@ describe('Copilot background execution and native history', () => {
       const frames = triggerFrames.get(job.triggerRunId!)!
       expect(frames[1]).toMatchObject({ type: 'thread.started', runId: initial.runId })
       expect(frames[2]).toMatchObject({
-        type: 'thread.tool-result',
+        type: 'thread.tool-event',
         jobId: job.id,
-        toolCallId: initial.pending[0].target.toolCallId,
+        index: 0,
       })
-      expect(job.replayToolResults?.[initial.pending[0].target.toolCallId]).toMatchObject({
+      expect(job.replayToolEvents?.[0]).toMatchObject({
         type: 'tool.result',
+        toolCallId: initial.pending[0].target.toolCallId,
       })
       expect(resumedMessageId).toBeTruthy()
       expect(frames[1]).toHaveProperty('messageId', resumedMessageId)

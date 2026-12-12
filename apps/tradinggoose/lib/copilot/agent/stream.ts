@@ -17,10 +17,10 @@ export type CopilotStreamEvent =
   | {
       type: 'thread.output'
       runId: string
-      event: Exclude<CopilotOutputEvent, { type: 'tool.result' }>
+      event: Exclude<CopilotOutputEvent, { type: 'tool.display' | 'tool.result' }>
     }
   | { type: 'thread.history'; jobId: string }
-  | { type: 'thread.tool-result'; jobId: string; toolCallId: string }
+  | { type: 'thread.tool-event'; jobId: string; index: number }
 export const copilotOutput = streams.define<CopilotStreamEvent>({ id: 'copilot-output' })
 export const copilotStop = streams.input<{ runId: string }>({ id: 'copilot-stop' })
 export const HISTORY_PAGE_SIZE = 40

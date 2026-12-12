@@ -97,7 +97,7 @@ async function* streamCopilotJob(
   let subscription: ReturnType<typeof copilotStop.on> | undefined
   let transferred = false
   let selected: { target: Target; response: CopilotWorkerToolResult } | undefined
-  const replayToolResults: NonNullable<CopilotJobState['replayToolResults']> = {}
+  const replayToolEvents: NonNullable<CopilotJobState['replayToolEvents']> = []
   const publishCancellation = () => {
     if (ownership?.signal.aborted) return
     cancellationRequest = studio.call('cancel', {})
@@ -338,12 +338,12 @@ async function* streamCopilotJob(
           const event = projectCopilotChunk(part)
           if (event?.type === 'thread.output') {
             const value = event.event
-            if (value.type === 'tool.result') {
-              replayToolResults[value.toolCallId] = value
+            if (value.type === 'tool.display' || value.type === 'tool.result') {
+              replayToolEvents.push(value)
               await ownership!.run(() =>
-                saveCopilotJob(scope, threadId, jobId, { replayToolResults })
+                saveCopilotJob(scope, threadId, jobId, { replayToolEvents })
               )
-              yield { type: 'thread.tool-result', jobId, toolCallId: value.toolCallId }
+              yield { type: 'thread.tool-event', jobId, index: replayToolEvents.length - 1 }
             } else yield { ...event, event: value }
           } else if (event) yield event
         }
