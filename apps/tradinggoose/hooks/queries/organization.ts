@@ -1,7 +1,7 @@
-import { mutationOptions, type QueryClient, useQuery } from '@tanstack/react-query'
+import { mutationOptions, type QueryClient, useQueries, useQuery } from '@tanstack/react-query'
 import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getOrganizationAccessState } from '@/lib/organization/access'
+import { isOrganizationSsoEnabled } from '@/lib/organization/access'
 import type { LocaleCode } from '@/i18n/utils'
 
 const logger = createLogger('OrganizationQueries')
@@ -85,38 +85,49 @@ async function fetchOrganizationBilling(orgId: string) {
     : null
 }
 
-export function useOrganizationBilling(orgId: string) {
-  return useQuery({
+function organizationBillingOptions(orgId: string) {
+  return {
     queryKey: organizationKeys.billing(orgId),
     queryFn: () => fetchOrganizationBilling(orgId),
     enabled: !!orgId,
     retry: false,
     staleTime: 30 * 1000,
-  })
+  }
+}
+
+export function useOrganizationBilling(orgId: string) {
+  return useQuery(organizationBillingOptions(orgId))
 }
 
 export function useCurrentOrganizationAccessState(options?: { enabled?: boolean }) {
-  const { data: organizationsData } = useOrganizations(options)
-  const activeOrganizationId = organizationsData?.activeOrganization?.id ?? ''
-  const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId)
-  const activeOrganizationBilling =
-    organizationBillingData?.organizationId === activeOrganizationId
-      ? organizationBillingData
-      : null
-  const organizationRole = activeOrganizationBilling?.userRole
-  const billingEnabled = organizationsData
-    ? (organizationsData.billingData?.data?.billingEnabled ?? true)
+  const organizationsQuery = useOrganizations(options)
+  const organizations = organizationsQuery.data?.organizations ?? []
+  const billingQueries = useQueries({
+    queries:
+      options?.enabled === false
+        ? []
+        : organizations.map((org) => organizationBillingOptions(org.id)),
+  })
+  const ssoOrganizations = organizations.filter((org, index) => {
+    const query = billingQueries[index]
+    const billing = query?.data
+    return (
+      !query?.isError &&
+      billing?.organizationId === org.id &&
+      (billing.userRole === 'owner' || billing.userRole === 'admin') &&
+      isOrganizationSsoEnabled(billing.billingEnabled ?? true, billing.subscriptionTier)
+    )
+  })
+  const billingEnabled = organizationsQuery.data
+    ? (organizationsQuery.data.billingData?.data?.billingEnabled ?? true)
     : false
 
   return {
     billingEnabled,
-    canOpenSso: Boolean(organizationsData?.organizations.length),
-    ...getOrganizationAccessState({
-      billingEnabled,
-      hasOrganization: Boolean(activeOrganizationId),
-      isOrganizationAdmin: organizationRole === 'owner' || organizationRole === 'admin',
-      organizationTier: activeOrganizationBilling?.subscriptionTier,
-    }),
+    canOpenSso: ssoOrganizations.length > 0,
+    ssoOrganizations,
+    isPending: organizationsQuery.isPending || billingQueries.some((query) => query.isPending),
+    error: organizationsQuery.error || billingQueries.find((query) => query.isError)?.error,
   }
 }
 
@@ -187,6 +198,7 @@ interface CreateOrganizationParams {
   name: string
   slug: string
   logo?: string
+  authorization?: string | null
 }
 
 interface AssignWorkspaceToOrganizationParams {
@@ -354,15 +366,20 @@ export const organizationMutationOptions = {
         name,
         slug,
         logo,
+        authorization,
       }: {
         organizationId: string
         name: string
         slug: string
         logo: string
+        authorization?: string | null
       }) => {
         const response = await fetch(`/api/organizations/${organizationId}`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authorization && { 'x-profile-upload': authorization }),
+          },
           body: JSON.stringify({ name, slug, logo }),
         })
         if (!response.ok) {
@@ -410,13 +427,11 @@ export const organizationMutationOptions = {
 
   createOrganization(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ name, slug, logo }: CreateOrganizationParams) => {
-        const result = await client.organization.create({
-          name,
-          slug,
-          logo,
-          keepCurrentActiveOrganization: true,
-        })
+      mutationFn: async ({ name, slug, logo, authorization }: CreateOrganizationParams) => {
+        const result = await client.organization.create(
+          { name, slug, logo, keepCurrentActiveOrganization: true },
+          { headers: authorization ? { 'x-profile-upload': authorization } : undefined }
+        )
 
         if (result.error) {
           throw Object.assign(new Error(result.error.message || 'Failed to create organization'), {

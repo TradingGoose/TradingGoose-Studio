@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import {
   organizationKeys,
   organizationMutationOptions,
+  useCurrentOrganizationAccessState,
   useOrganization,
   useOrganizationBilling,
   useOrganizationBillingWorkspaces,
@@ -31,6 +32,86 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
+
+it.each([
+  [true, 'owner', true, true],
+  [true, 'admin', true, true],
+  [true, 'member', true, false],
+  [true, 'owner', false, false],
+  [true, 'admin', false, false],
+  [false, 'owner', false, true],
+  [false, 'admin', false, true],
+  [false, 'member', true, false],
+] as const)(
+  'SSO navigation and selection share team access (billing=%s, role=%s, tier=%s)',
+  async (billingEnabled, role, canConfigureSso, allowed) => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(organizationKeys.lists(), {
+      organizations: [{ id: 'A' }, { id: 'B' }],
+      activeOrganization: null,
+      billingData: { data: { billingEnabled } },
+    })
+    const pending = deferred<Response>()
+    const fetch = vi.fn(async (url: string) =>
+      url.endsWith('id=A')
+        ? Response.json({ data: { organizationId: 'A', billingEnabled }, userRole: 'member' })
+        : pending.promise
+    )
+    vi.stubGlobal('fetch', fetch)
+    const node = document.createElement('div')
+    const root = createRoot(node)
+    function Access() {
+      const access = useCurrentOrganizationAccessState()
+      useOrganizationBilling('B')
+      return (
+        <output>
+          {JSON.stringify({
+            open: access.canOpenSso,
+            teams: access.ssoOrganizations.map((org) => org.id),
+          })}
+        </output>
+      )
+    }
+    try {
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Access />
+          </QueryClientProvider>
+        )
+      )
+      expect(JSON.parse(node.textContent!)).toEqual({ open: false, teams: [] })
+      await act(async () =>
+        pending.resolve(
+          Response.json({
+            data: {
+              organizationId: 'B',
+              billingEnabled,
+              subscriptionTier: { ownerType: 'organization', canConfigureSso },
+            },
+            userRole: role,
+          })
+        )
+      )
+      await vi.waitFor(() =>
+        expect(JSON.parse(node.textContent!)).toEqual({
+          open: allowed,
+          teams: allowed ? ['B'] : [],
+        })
+      )
+      expect(fetch).toHaveBeenCalledTimes(2)
+      await act(async () => queryClient.setQueryData(organizationKeys.billing('B'), null))
+      await vi.waitFor(() =>
+        expect(JSON.parse(node.textContent!)).toEqual({ open: false, teams: [] })
+      )
+      expect(client.setActive).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => root.unmount())
+      queryClient.clear()
+    }
+  }
+)
 
 it('A9 delayed team A details, billing and workspaces never render under B; mutation completion stays A-scoped', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

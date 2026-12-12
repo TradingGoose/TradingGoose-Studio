@@ -32,17 +32,6 @@ const reactActEnvironment = globalThis as typeof globalThis & {
 }
 const previousActEnvironment = reactActEnvironment.IS_REACT_ACT_ENVIRONMENT
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
-vi.mock('next/image', () => ({
-  default: ({
-    alt,
-    fill: _fill,
-    priority: _priority,
-    ...props
-  }: React.ImgHTMLAttributes<HTMLImageElement> & { fill?: boolean; priority?: boolean }) => (
-    <img alt={alt ?? ''} {...props} />
-  ),
-}))
-
 vi.mock('@vercel/blob/client', () => ({
   upload: vi.fn(),
 }))
@@ -170,6 +159,7 @@ describe('AccountSettings localization', () => {
     container.remove()
     delete document.documentElement.dataset.telemetryDisabled
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
   afterAll(() => {
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
@@ -189,6 +179,108 @@ describe('AccountSettings localization', () => {
     expect(container.textContent).toContain(copy.telemetry.tooltipBody)
     expect(container.textContent).toContain(copy.telemetry.body)
   })
+
+  it('loads the saved authenticated avatar on each opening through the real Image loader', async () => {
+    const image = '/api/files/serve/saved.png?context=profile-pictures'
+    vi.mocked(fetch).mockImplementation(async () => Response.json({ user: { name: 'Ada', image } }))
+    for (let opened = 0; opened < 2; opened++) {
+      await act(async () => {
+        renderAccountSettings(root, 'en')
+        await flush()
+      })
+      expect(container.querySelector('img')!.getAttribute('src')).toMatch(
+        /^\/api\/files\/serve\/saved.png\?context=profile-pictures&v=/
+      )
+      expect(container.querySelector('img')).not.toHaveAttribute('srcset')
+      await act(async () => root.render(null))
+    }
+  })
+
+  it.each(['picker', 'drop', 'failed-save', 'disconnected-save'])(
+    'keeps the account preview and controls usable through %s',
+    async (method) => {
+      vi.stubGlobal(
+        'URL',
+        class extends URL {
+          static createObjectURL = vi.fn(() => 'blob:account-preview')
+          static revokeObjectURL = vi.fn()
+        }
+      )
+      const copy = getPublicCopy('en').workspace.settingsModal.account
+      await act(async () => {
+        renderAccountSettings(root, 'en')
+        await flush()
+      })
+      const previousImage = container.querySelector('img')!.getAttribute('src')
+      let finish!: (response: Response) => void
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(
+          Response.json({
+            storageProvider: 's3',
+            clientUploadAuthorization: 'account-upload',
+            directUploadSupported: true,
+            presignedUrl: 'https://storage.example/avatar',
+            fileInfo: { path: '/api/files/serve/avatar.png?context=profile-pictures' },
+          })
+        )
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve
+          })
+        )
+        .mockImplementationOnce(async () => {
+          if (method === 'disconnected-save') throw new TypeError('Connection lost')
+          return new Response(null, { status: method === 'failed-save' ? 500 : 200 })
+        })
+      const file = container.querySelector<HTMLInputElement>('input[type=file]')!
+      await act(async () => {
+        Object.defineProperty(file, 'files', {
+          value: [new File(['avatar'], 'avatar.png', { type: 'image/png' })],
+        })
+        if (method !== 'drop') file.dispatchEvent(new Event('change', { bubbles: true }))
+        else {
+          const event = new Event('drop', { bubbles: true })
+          Object.defineProperty(event, 'dataTransfer', { value: { files: file.files } })
+          container.querySelector('button[aria-label="Profile Picture"]')!.dispatchEvent(event)
+        }
+        await flush()
+      })
+      expect(file).toBeDisabled()
+      expect(container.querySelector('img')).toHaveAttribute('src', 'blob:account-preview')
+      expect(container.querySelector('svg.animate-spin')).toBeTruthy()
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+      await act(async () => click(findButtonByText(container, copy.editName)))
+      expect(container.querySelector('#displayName')).not.toBeDisabled()
+      await act(async () => {
+        finish(new Response())
+        await flush()
+      })
+      expect(fetch).toHaveBeenCalledWith(
+        '/api/users/me/profile',
+        expect.objectContaining({
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'x-profile-upload': 'account-upload' },
+          body: JSON.stringify({ image: '/api/files/serve/avatar.png?context=profile-pictures' }),
+        })
+      )
+      if (method === 'failed-save' || method === 'disconnected-save') {
+        expect(container.querySelector('img')).toHaveAttribute('src', previousImage)
+        expect(container).toHaveTextContent(
+          method === 'failed-save' ? copy.status.profilePictureUpdateError : 'Connection lost'
+        )
+      } else
+        expect(container.querySelector('img')?.getAttribute('src')).toContain(
+          '/api/files/serve/avatar.png?context=profile-pictures'
+        )
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:account-preview')
+      expect(file).not.toBeDisabled()
+      await act(async () => root.render(null))
+      expect(fetch).not.toHaveBeenCalledWith(
+        '/api/files/upload',
+        expect.objectContaining({ method: 'DELETE' })
+      )
+    }
+  )
 
   it('forces the telemetry switch off when disabled by the deployment', async () => {
     document.documentElement.dataset.telemetryDisabled = '1'

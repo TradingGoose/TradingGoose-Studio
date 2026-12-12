@@ -19,12 +19,28 @@ const f = vi.hoisted(() => ({
   auth: null as any,
   headers: new Headers(),
   tables: {} as Record<string, any[]>,
-  requests: [] as Array<{ path: string; body: any; status?: number; response?: any }>,
+  requests: [] as Array<{
+    path: string
+    body: any
+    authorization: string | null
+    status?: number
+    response?: any
+  }>,
   race: false,
   checkResponse: null as Response | null,
   holdCheck: null as Promise<void> | null,
-  upload: null as null | ((url: string) => void),
+  upload: vi.fn<() => Promise<Response>>(),
+  blobUpload: vi.fn(),
+  provider: 's3',
+  directUploadSupported: true,
+  presignStatus: 200,
+  authorization: 'mock-authorization',
+  cleanup: vi.fn(),
+  holdSave: null as Promise<void> | null,
+  disconnectSave: false,
+  pendingSave: null as Promise<Response> | null,
 }))
+vi.mock('@vercel/blob/client', () => ({ upload: f.blobUpload }))
 vi.mock('@/lib/auth-client', async () => {
   const { createAuthClient } = await import('better-auth/react')
   const { organizationClient } = await import('better-auth/client/plugins')
@@ -38,7 +54,11 @@ vi.mock('@/lib/auth-client', async () => {
 })
 vi.mock('@/lib/auth', () => ({
   getSession: () => f.auth.api.getSession({ headers: f.headers }),
-  auth: { api: { updateOrganization: (input: unknown) => f.auth.api.updateOrganization(input) } },
+  auth: {
+    api: {
+      updateOrganization: (input: unknown) => f.auth.api.updateOrganization(input),
+    },
+  },
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -51,32 +71,25 @@ vi.mock('@tradinggoose/db', () => ({
     }),
   },
   member: { organizationId: 'member.organizationId', userId: 'member.userId' },
-  organization: {},
+  organization: { id: 'organization.id', logo: 'organization.logo' },
+}))
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: (target: { organizationId: string }, run: (tx: unknown) => unknown) =>
+    run({
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: () => f.tables.organization.filter((row) => row.id === target.organizationId),
+          }),
+        }),
+      }),
+    }),
 }))
 vi.mock('@/lib/billing/validation/seat-management', () => ({
   getOrganizationSeatAnalytics: vi.fn(),
   getOrganizationSeatInfo: vi.fn(),
 }))
 vi.mock('@/lib/workspaces/billing-owner', () => ({ assertOrganizationCanBeDeleted: vi.fn() }))
-vi.mock('../hooks/use-profile-picture-upload', () => ({
-  useProfilePictureUpload: (options: { currentImage: string; onUpload: (url: string) => void }) => {
-    f.upload = options.onUpload
-    return {
-      previewUrl: options.currentImage,
-      isUploading: false,
-      fileInputRef: { current: null },
-      handleThumbnailClick: vi.fn(),
-      handleFileChange: vi.fn(),
-    }
-  },
-}))
-vi.mock('@/components/ui/dialog', () => ({
-  Dialog: ({ children }: any) => <div>{children}</div>,
-  DialogContent: ({ children }: any) => <div>{children}</div>,
-  DialogFooter: ({ children }: any) => <div>{children}</div>,
-  DialogTitle: ({ children }: any) => <h2>{children}</h2>,
-}))
-
 let node: HTMLDivElement
 let root: Root
 let cache: QueryClient
@@ -92,6 +105,16 @@ async function change(field: 'name' | 'slug', value: string) {
       value
     )
     input(field).dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+async function chooseLogo() {
+  await act(async () => {
+    const file = node.querySelector<HTMLInputElement>('input[type=file]')!
+    Object.defineProperty(file, 'files', {
+      configurable: true,
+      value: [new File(['logo'], 'logo.png', { type: 'image/png' })],
+    })
+    file.dispatchEvent(new Event('change', { bubbles: true }))
   })
 }
 async function render(editing = false, locale: LocaleCode = 'en') {
@@ -123,6 +146,24 @@ async function save(requestCount = 2) {
 beforeEach(async () => {
   vi.clearAllMocks()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal(
+    'URL',
+    class extends URL {
+      static createObjectURL = vi.fn(() => 'blob:team-preview')
+      static revokeObjectURL = vi.fn()
+    }
+  )
+  f.upload.mockReset().mockResolvedValue(new Response())
+  f.blobUpload.mockReset().mockImplementation(async () => {
+    if (!(await f.upload()).ok) throw new Error('Upload failed')
+  })
+  f.provider = 's3'
+  f.directUploadSupported = true
+  f.presignStatus = 200
+  f.authorization = 'mock-authorization'
+  f.holdSave = null
+  f.disconnectSave = false
+  f.pendingSave = null
   f.tables = {
     user: [{ id: 'u', email: 'owner@example.test', name: 'Owner', emailVerified: true }],
     session: [],
@@ -154,38 +195,75 @@ beforeEach(async () => {
   f.race = false
   f.checkResponse = null
   f.holdCheck = null
-  vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
-    const request = new NextRequest(new URL(String(url), 'http://localhost:3000'), {
-      ...init,
-      signal: init?.signal ?? undefined,
-      headers: {
-        ...Object.fromEntries(new Headers(init?.headers)),
-        ...Object.fromEntries(f.headers),
-      },
-    })
-    const path = new URL(request.url).pathname
-    const entry: (typeof f.requests)[number] = { path, body: await request.clone().json() }
-    f.requests.push(entry)
-    const checking = path.endsWith('/organization/check-slug')
-    if (checking && f.holdCheck) await f.holdCheck
-    const response =
-      checking && f.checkResponse
-        ? f.checkResponse
-        : path === '/api/organizations/B'
-          ? await PUT(request, { params: Promise.resolve({ id: 'B' }) })
-          : await f.auth.handler(request)
-    entry.status = response.status
-    entry.response = await response.clone().json()
-    if (checking && response.ok && f.race) {
-      f.tables.organization.push({
-        id: 'race',
-        name: 'Concurrent team',
-        slug: entry.body.slug,
-        createdAt: new Date(),
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url) === '/api/files/upload' && init?.method === 'DELETE') {
+        f.cleanup(JSON.parse(init.body as string).clientUploadAuthorization)
+        return new Response(null, { status: 204 })
+      }
+      if (String(url) === '/api/files/presigned?type=profile-pictures')
+        return Response.json(
+          {
+            storageProvider: f.provider,
+            directUploadSupported: f.directUploadSupported,
+            presignedUrl: 'https://storage.example/logo',
+            blobAccess: 'private',
+            clientUploadAuthorization: f.authorization,
+            uploadHeaders: f.provider === 'azure' ? { 'x-ms-blob-type': 'BlockBlob' } : {},
+            fileInfo: { key: 'team-logo.png', path: '/uploaded-team.png' },
+          },
+          { status: f.presignStatus }
+        )
+      if (
+        String(url) === 'https://storage.example/logo' ||
+        String(url) === '/api/files/upload?type=profile-pictures'
+      )
+        return f.upload()
+      const request = new NextRequest(new URL(String(url), 'http://localhost:3000'), {
+        ...init,
+        signal: init?.signal ?? undefined,
+        headers: {
+          ...Object.fromEntries(new Headers(init?.headers)),
+          ...Object.fromEntries(f.headers),
+        },
       })
-    }
-    return response
-  })
+      const path = new URL(request.url).pathname
+      const entry: (typeof f.requests)[number] = {
+        path,
+        body: await request.clone().json(),
+        authorization: request.headers.get('x-profile-upload'),
+      }
+      f.requests.push(entry)
+      const checking = path.endsWith('/organization/check-slug')
+      if (checking && f.holdCheck) await f.holdCheck
+      const responseTask = (async () => {
+        if (!checking && f.holdSave) await f.holdSave
+        const response =
+          checking && f.checkResponse
+            ? f.checkResponse
+            : path === '/api/organizations/B'
+              ? await PUT(request, { params: Promise.resolve({ id: 'B' }) })
+              : await f.auth.handler(request)
+        entry.status = response.status
+        entry.response = await response.clone().json()
+        if (checking && response.ok && f.race) {
+          f.tables.organization.push({
+            id: 'race',
+            name: 'Concurrent team',
+            slug: entry.body.slug,
+            createdAt: new Date(),
+          })
+        }
+        return response
+      })()
+      if (!checking) {
+        f.pendingSave = responseTask
+        if (f.disconnectSave) throw new TypeError('Connection lost while the server keeps saving')
+      }
+      return responseTask
+    })
+  )
   cache = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -200,23 +278,191 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it.each([false, true])(
-  'A10 keeps an uploaded team avatar as a draft (editing=%s)',
-  async (editing) => {
+it.each(['', 's3/', 'azure/', 'vercel/'])(
+  'reopens the saved %slogo through the real Image loader',
+  async (provider) => {
+    const logo = `/api/files/serve/${provider}saved.png?context=profile-pictures`
+    f.tables.organization.find((org) => org.id === 'B').logo = logo
+    for (let opened = 0; opened < 2; opened++) {
+      await render(true)
+      expect(node.querySelector('img')).toHaveAttribute('src', logo)
+      expect(node.querySelector('img')).not.toHaveAttribute('srcset')
+      await act(async () => root.render(null))
+    }
+  }
+)
+
+it.each(
+  ['local', 's3', 'azure', 'vercel'].flatMap((provider) =>
+    (provider === 'azure' ? [false, true] : [provider === 's3']).flatMap((direct) =>
+      [false, true].flatMap((editing) =>
+        ['save', 'cancel', 'failure'].map((outcome) => ({ provider, direct, editing, outcome }))
+      )
+    )
+  )
+)(
+  'A10 real logo upload keeps drafts isolated: $provider, direct=$direct, editing=$editing, $outcome',
+  async ({ provider, direct, editing, outcome }) => {
+    f.provider = provider
+    f.directUploadSupported = direct
     const teams = structuredClone(f.tables.organization)
     const users = structuredClone(f.tables.user)
+    let finish!: (response: Response) => void
+    f.upload.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      })
+    )
     await render(editing)
+    expect(node).toHaveTextContent('Team logo')
+    expect(node).not.toHaveTextContent('Profile Picture')
+    expect(decodeURIComponent(node.querySelector('img')!.getAttribute('src')!)).toContain(
+      editing ? '/team.png' : '/profile/avatar.png'
+    )
     if (!editing) await change('slug', 'new-team')
-    await act(async () => f.upload!('/uploaded-team.png'))
+    await chooseLogo()
+    await vi.waitFor(() => expect(f.upload).toHaveBeenCalledOnce())
+    if (provider === 'vercel') {
+      expect(f.blobUpload).toHaveBeenCalledWith(
+        'team-logo.png',
+        expect.any(File),
+        expect.objectContaining({
+          access: 'private',
+          handleUploadUrl: '/api/files/vercel/client-upload?type=profile-pictures',
+          clientPayload: JSON.stringify({
+            clientUploadAuthorization: 'mock-authorization',
+            contentType: 'image/png',
+            fileName: 'logo.png',
+            fileSize: 4,
+            pathname: 'team-logo.png',
+          }),
+        })
+      )
+    } else {
+      expect(fetch).toHaveBeenLastCalledWith(
+        direct ? 'https://storage.example/logo' : '/api/files/upload?type=profile-pictures',
+        expect.objectContaining({
+          method: direct ? 'PUT' : 'POST',
+          body: expect.any(direct ? File : FormData),
+          ...(provider === 'azure' && direct
+            ? { headers: expect.objectContaining({ 'x-ms-blob-type': 'BlockBlob' }) }
+            : {}),
+        })
+      )
+    }
+    expect(node.querySelector('[role=status]')).toHaveTextContent('Uploading logo…')
+    expect(node.querySelector('img')).toHaveAttribute('src', 'blob:team-preview')
+    expect(node.querySelector('button[aria-busy=true] svg')).toBeTruthy()
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+    expect(input('name')).not.toBeDisabled()
+    expect(input('slug')).not.toBeDisabled()
+    const cancel = [...node.querySelectorAll('button')].find((b) => b.textContent === 'Cancel')!
+    expect(cancel).not.toBeDisabled()
+    expect(submit()).toBeDisabled()
+    await change('name', 'Edited while uploading')
     expect(f.requests).toEqual([])
     expect(f.tables.organization).toEqual(teams)
-    await save(editing ? 1 : 2)
-    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
-    expect(f.requests.at(-1)?.body.logo).toBe('/uploaded-team.png')
-    expect(
-      f.tables.organization.find((team) => team.slug === (editing ? 'team-b' : 'new-team')).logo
-    ).toBe('/uploaded-team.png')
+    if (outcome === 'cancel') {
+      await act(async () => {
+        cancel.click()
+        root.render(null)
+      })
+      expect(close).toHaveBeenCalledOnce()
+    }
+    await act(async () =>
+      finish(
+        Response.json(
+          { path: '/uploaded-team.png', clientUploadAuthorization: f.authorization },
+          { status: outcome === 'failure' ? 500 : 200 }
+        )
+      )
+    )
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:team-preview')
+    expect(node.querySelector('button[aria-busy=true]')).toBeNull()
+    if (outcome === 'save') {
+      await save(editing ? 1 : 2)
+      expect(f.requests.at(-1)?.authorization).toBe(f.authorization)
+      expect(f.requests.at(-1)?.body).toMatchObject({
+        logo: '/uploaded-team.png',
+        name: 'Edited while uploading',
+      })
+      expect(
+        f.tables.organization.find((team) => team.slug === (editing ? 'team-b' : 'new-team')).logo
+      ).toBe('/uploaded-team.png')
+    } else {
+      if (outcome === 'cancel') {
+        expect(f.cleanup).toHaveBeenCalledExactlyOnceWith('mock-authorization')
+        await render(editing)
+      } else {
+        expect(node.querySelector('[role=alert]')).toHaveTextContent('Unable to upload team logo.')
+        expect(input('name')).toHaveValue('Edited while uploading')
+        expect(submit()).not.toBeDisabled()
+      }
+      expect(f.requests).toEqual([])
+      expect(f.tables.organization).toEqual(teams)
+    }
     expect(f.tables.user).toEqual(users)
+  }
+)
+
+it('cleans superseded and canceled drafts, retaining the previous draft after a failed reupload', async () => {
+  await render()
+  await chooseLogo()
+  f.authorization = 'second-upload'
+  await chooseLogo()
+  expect(f.cleanup).toHaveBeenCalledExactlyOnceWith('mock-authorization')
+  f.upload.mockRejectedValueOnce(new Error('Upload failed'))
+  await chooseLogo()
+  expect(f.cleanup).toHaveBeenCalledOnce()
+  await act(async () => root.render(null))
+  expect(f.cleanup.mock.calls).toEqual([['mock-authorization'], ['second-upload']])
+  expect(f.requests).toEqual([])
+})
+
+it.each(
+  [false, true].flatMap((editing) => [false, true].map((disconnect) => ({ editing, disconnect })))
+)(
+  'unmount preserves a submitted logo while native saving continues: editing=$editing, disconnect=$disconnect',
+  async ({ editing, disconnect }) => {
+    await render(editing)
+    if (!editing) await change('slug', 'new-team')
+    await chooseLogo()
+    let finish!: () => void
+    f.holdSave = new Promise((resolve) => {
+      finish = resolve
+    })
+    f.disconnectSave = disconnect
+    await act(async () => {
+      submit().click()
+      await vi.waitFor(() => expect(f.pendingSave).not.toBeNull())
+    })
+    if (disconnect) expect(node.querySelector('[role=alert]')).toBeTruthy()
+    await act(async () => root.render(null))
+    expect(f.cleanup).not.toHaveBeenCalled()
+    await act(async () => {
+      finish()
+      expect((await f.pendingSave)!.status).toBe(200)
+    })
+    expect(
+      f.tables.organization.find((row) => row.slug === (editing ? 'team-b' : 'new-team')).logo
+    ).toBe('/uploaded-team.png')
+    expect(f.cleanup).not.toHaveBeenCalled()
+  }
+)
+
+it.each([401, 500])(
+  'presign rejection %s settles loading without another upload path',
+  async (status) => {
+    f.presignStatus = status
+    await render()
+    await chooseLogo()
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(f.upload).not.toHaveBeenCalled()
+    expect(f.blobUpload).not.toHaveBeenCalled()
+    expect(node.querySelector('button[aria-busy=true]')).toBeNull()
+    expect(node.querySelector('[role=alert]')).toHaveTextContent('Unable to upload team logo.')
+    expect(input('name')).not.toBeDisabled()
+    expect(f.requests).toEqual([])
   }
 )
 

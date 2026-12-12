@@ -85,6 +85,10 @@ import {
   hasStripeSecretKey,
 } from '@/lib/system-services/stripe-runtime'
 import { getResolvedSystemSettings } from '@/lib/system-settings/service'
+import {
+  organizationProfileImageHooks,
+  validateNativeProfileImage,
+} from '@/lib/uploads/contexts/profile-images'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { createDefaultWorkspaceForUser } from '@/lib/workspaces/service'
 import { localizeUrl } from '@/i18n/utils'
@@ -478,6 +482,7 @@ function stripePlugin(
 
 function organizationPlugin() {
   return organization({
+    organizationHooks: organizationProfileImageHooks(),
     // Set a fixed membership limit of 50, but the actual limit will be enforced in the invitation flow
     membershipLimit: 50,
     sendInvitationEmail: async (data: any) => {
@@ -557,6 +562,7 @@ export const auth = betterAuth({
     user: {
       create: {
         before: async (user) => {
+          await validateNativeProfileImage(user)
           const eligibility = await getRegistrationEligibility(user.email)
           if (eligibility.allowed) {
             return
@@ -605,6 +611,7 @@ export const auth = betterAuth({
           }
         },
       },
+      update: { before: validateNativeProfileImage },
     },
     account: {
       create: {
@@ -804,17 +811,31 @@ export const auth = betterAuth({
       if (ctx.path === '/sso/register') {
         assertSsoProviderIdAllowed(ctx.body?.providerId)
         const domain = requireSsoRegistrationDomains(ctx.body?.domain)
-        return { context: { ...ctx, body: { ...ctx.body, domain } } }
+        const organizationId = await requireSsoOrganization(
+          await getAuthoritativeSessionFromCtx(ctx)
+        )
+        if (ctx.body?.organizationId && ctx.body.organizationId !== organizationId) {
+          throw new APIError('FORBIDDEN', { message: 'Active organization required' })
+        }
+        return { context: { ...ctx, body: { ...ctx.body, domain, organizationId } } }
       }
 
-      if (ctx.path === '/sso/request-domain-verification' || ctx.path === '/sso/verify-domain') {
+      if (
+        [
+          '/sso/get-provider',
+          '/sso/update-provider',
+          '/sso/delete-provider',
+          '/sso/request-domain-verification',
+          '/sso/verify-domain',
+        ].includes(ctx.path)
+      ) {
         const organizationId = await requireSsoOrganization(
           await getAuthoritativeSessionFromCtx(ctx)
         )
         const provider = await ctx.context.adapter.findOne({
           model: 'ssoProvider',
           where: [
-            { field: 'providerId', value: ctx.body?.providerId },
+            { field: 'providerId', value: ctx.body?.providerId ?? ctx.query?.providerId },
             { field: 'organizationId', value: organizationId },
           ],
         })

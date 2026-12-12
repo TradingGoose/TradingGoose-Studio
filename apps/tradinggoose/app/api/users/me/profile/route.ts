@@ -1,10 +1,15 @@
 import { db } from '@tradinggoose/db'
 import { user } from '@tradinggoose/db/schema'
+import { APIError } from 'better-auth/api'
 import { eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
+import {
+  assertProfileImageUpload,
+  removeUnusedProfileImage,
+} from '@/lib/uploads/contexts/profile-images'
 import { generateRequestId } from '@/lib/utils'
 
 const logger = createLogger('UpdateUserProfileAPI')
@@ -53,15 +58,27 @@ export async function PATCH(request: NextRequest) {
     if (validatedData.name !== undefined) updateData.name = validatedData.name
     if (validatedData.image !== undefined) updateData.image = validatedData.image
 
-    const [updatedUser] = await db
-      .update(user)
-      .set(updateData)
-      .where(eq(user.id, userId))
-      .returning()
+    const { updatedUser, previousImage } = await db.transaction(async (tx) => {
+      const [previous] = await tx
+        .select({ image: user.image })
+        .from(user)
+        .where(eq(user.id, userId))
+        .limit(1)
+        .for('update')
+      await assertProfileImageUpload(validatedData.image, previous?.image, userId, request.headers)
+      const [updatedUser] = await tx
+        .update(user)
+        .set(updateData)
+        .where(eq(user.id, userId))
+        .returning()
+      return { updatedUser, previousImage: previous?.image }
+    })
 
     if (!updatedUser) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 })
     }
+    if (validatedData.image !== undefined && previousImage !== updatedUser.image)
+      await removeUnusedProfileImage(previousImage)
 
     logger.info(`[${requestId}] User profile updated`, {
       userId,
@@ -78,6 +95,8 @@ export async function PATCH(request: NextRequest) {
       },
     })
   } catch (error: any) {
+    if (error instanceof APIError)
+      return NextResponse.json({ error: error.message }, { status: error.statusCode })
     if (error instanceof z.ZodError) {
       logger.warn(`[${requestId}] Invalid profile data`, {
         errors: error.issues,

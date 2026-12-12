@@ -10,6 +10,7 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { validateSlug } from '@/lib/organization/utils'
+import { removeUnusedProfileImage } from '@/lib/uploads/contexts/profile-images'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 
 const logger = createLogger('OrganizationAPI')
@@ -164,13 +165,29 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       if (logo !== undefined) updateData.logo = logo || null
 
       // Native update also synchronizes the canonical Customer name.
-      const updatedOrg = await auth.api.updateOrganization({
-        headers: request.headers,
-        body: { organizationId, data: updateData },
-      })
+      const { updatedOrg, previousLogo } = await withOrganizationAdmission(
+        { organizationId },
+        async (tx) => {
+          const [previous] =
+            logo !== undefined
+              ? await tx
+                  .select({ logo: organization.logo })
+                  .from(organization)
+                  .where(eq(organization.id, organizationId))
+                  .limit(1)
+              : []
+          const updatedOrg = await auth.api.updateOrganization({
+            headers: request.headers,
+            body: { organizationId, data: updateData },
+          })
+          return { updatedOrg, previousLogo: previous?.logo }
+        }
+      )
 
       if (!updatedOrg)
         return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
+      if (logo !== undefined && previousLogo !== updatedOrg.logo)
+        await removeUnusedProfileImage(previousLogo)
 
       logger.info('Organization settings updated', {
         organizationId,

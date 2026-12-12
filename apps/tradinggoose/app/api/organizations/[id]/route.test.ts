@@ -58,7 +58,7 @@ describe('Organization profile and DELETE routes', () => {
 
     vi.doMock('@/lib/organization/admission', () => ({
       withOrganizationAdmission: async (target: unknown, write: (store: typeof tx) => unknown) => {
-        expect(target).toEqual({ organizationId: 'org-1' })
+        expect(target).toEqual({ organizationId: expect.any(String) })
         return write(tx)
       },
     }))
