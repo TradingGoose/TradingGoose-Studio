@@ -260,10 +260,12 @@ async function* observeThread(
   const history = async (
     page?: Pick<HistoryResponse, 'items' | 'hasMore'>
   ): Promise<CopilotThreadEvent | undefined> => {
+    const observedJobId = job?.id
     const owner = await readCopilotThreadOwnership(scope, threadId)
     const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
     // The run may settle while ownership and liveness reads are in flight.
     if (!(await updateJob())) return
+    if (job?.id !== observedJobId) return history(page)
     watchingJob = !!activeRunId || (!!job && job.id !== reportedJobId)
     return {
       type: 'thread.history',

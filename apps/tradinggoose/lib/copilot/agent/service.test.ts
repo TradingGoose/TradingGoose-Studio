@@ -1623,6 +1623,57 @@ describe('Copilot background execution and native history', () => {
     }
   )
 
+  it.each(['empty', 'completed'])(
+    'rechecks idle %s history when another tab admits a local turn during ownership reads',
+    async (initial) => {
+      const threadId = crypto.randomUUID()
+      await m.memory.createThread({ threadId, ...nativeConversationIdentity(scope) })
+      setModel({ text: 'Earlier answer' })
+      if (initial === 'completed') await message({ threadId })
+      m.startJobs = false
+      setModel({ text: 'Answer from the newly admitted turn' })
+      const captured = deferred()
+      const release = deferred()
+      const readOwnership = readCopilotThreadOwnership
+      const owner = vi
+        .spyOn(await import('./ownership'), 'readCopilotThreadOwnership')
+        .mockImplementationOnce(async (...args) => {
+          const idle = await readOwnership(...args)
+          captured.resolve()
+          await release.promise
+          return idle
+        })
+      onTestFinished(() => owner.mockRestore())
+      const { browser, chat } = mockBrowser(threadId)
+      const selecting = browser.getState().selectChat(chat)
+      try {
+        await captured.promise
+        const accepted = await admittedMessage({ threadId })
+        release.resolve()
+        await selecting
+        expect(browser.getState()).toMatchObject({
+          currentRunId: accepted.runId,
+          isSendingMessage: true,
+          error: null,
+          historyError: null,
+        })
+        await executeJob(accepted.runId)
+        await vi.waitFor(() =>
+          expect(browser.getState()).toMatchObject({
+            isSendingMessage: false,
+            error: null,
+            messages: expect.arrayContaining([
+              expect.objectContaining({ content: 'Answer from the newly admitted turn' }),
+            ]),
+          })
+        )
+      } finally {
+        release.resolve()
+        await selecting
+      }
+    }
+  )
+
   it.each([
     { mode: 'local', pause: 'source history' },
     { mode: 'trigger', pause: 'source history' },
