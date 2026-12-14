@@ -30,7 +30,7 @@ vi.mock('@/lib/sso/management', () => ({
 }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'user' } }) }))
 
-const execute = vi.fn<(statement: SQL) => Promise<void>>()
+const execute = vi.fn<(statement: SQL) => Promise<{ acquired: boolean }[]>>()
 const auth = betterAuth({
   baseURL: 'http://localhost:3000',
   secret: 'organization-admission-test-fixture-secret',
@@ -41,31 +41,27 @@ const auth = betterAuth({
 beforeEach(() => {
   tables.member.length = 0
   tables.invitation.length = 0
-  execute.mockReset().mockResolvedValue(undefined)
+  execute.mockReset().mockResolvedValue([{ acquired: true }])
   transaction.mockReset().mockImplementation((write) => write({ execute }))
   seats.mockReset().mockResolvedValue({ canInvite: true })
 })
 
-it('awaits the user and organization locks in order before admitting the writer', async () => {
-  let release!: () => void
-  const lock = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  execute.mockResolvedValueOnce(undefined).mockReturnValueOnce(lock)
+it('reacquires the user lock before the team lock and runs the writer once after contention', async () => {
+  execute.mockResolvedValueOnce([{ acquired: true }]).mockResolvedValueOnce([{ acquired: false }])
   const write = vi.fn(async () => 'admitted')
-  const result = withOrganizationAdmission({ userId: 'user', organizationId: 'org' }, write)
-  await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2))
+  await expect(
+    withOrganizationAdmission({ userId: 'user', organizationId: 'org' }, write)
+  ).resolves.toBe('admitted')
+  expect(transaction).toHaveBeenCalledTimes(2)
   const queries = execute.mock.calls.map(([statement]) => new PgDialect().sqlToQuery(statement))
   expect(queries.map(({ sql }) => sql)).toEqual(
-    Array(2).fill('select pg_advisory_xact_lock($1, hashtext($2))')
+    Array(4).fill('select pg_try_advisory_xact_lock($1, hashtext($2)) as acquired')
   )
+  expect(queries.slice(2)).toEqual(queries.slice(0, 2))
   const [userLock, orgLock] = queries.map(({ params }) => params)
   expect(userLock[1]).toBe('user')
   expect(orgLock[1]).toBe('org')
   expect(userLock[0]).not.toBe(orgLock[0])
-  expect(write).not.toHaveBeenCalled()
-  release()
-  await expect(result).resolves.toBe('admitted')
   expect(write).toHaveBeenCalledExactlyOnceWith({ execute })
 })
 

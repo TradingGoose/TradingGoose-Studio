@@ -37,7 +37,7 @@ vi.mock('@/components/emails/render-email', () => ({
 }))
 
 it.each(['retrieve', 'update'] as const)(
-  'admits unrelated invitations during ten slow seat requests at Stripe %s',
+  'admits an unrelated invite while two teams wait on ten slow seat requests at Stripe %s',
   async (phase) => {
     vi.clearAllMocks()
     quantities.clear()
@@ -51,15 +51,16 @@ it.each(['retrieve', 'update'] as const)(
         release = resolve
       })
       open.add(done)
-      let id: string
+      let id = ''
       try {
         return await run({
           execute: (statement: SQL) => {
-            const { params } = new PgDialect().sqlToQuery(statement)
+            const { sql, params } = new PgDialect().sqlToQuery(statement)
+            expect(sql).toContain('pg_try_advisory_xact_lock')
             id = String(params[1])
-            const previous = locks.get(id)
+            if (locks.has(id)) return [{ acquired: false }]
             locks.set(id, done)
-            return previous
+            return [{ acquired: true }]
           },
           select: (fields?: { count?: unknown }) => {
             const query = {
@@ -76,6 +77,7 @@ it.each(['retrieve', 'update'] as const)(
           insert: () => ({ values: insert }),
         })
       } finally {
+        if (locks.get(id) === done) locks.delete(id)
         open.delete(done)
         release()
       }
@@ -114,8 +116,11 @@ it.each(['retrieve', 'update'] as const)(
       )
     const changes = Array.from({ length: 10 }, (_, i) => resize(String(i)))
     await setImmediate()
-    const same = send('0')
+    const same = [send('0'), send('2')]
+    await setImmediate()
     try {
+      expect(open.size).toBe(8)
+      expect(insert).not.toHaveBeenCalled()
       expect(await Promise.race([send('other'), setImmediate()])).toMatchObject({ status: 200 })
       expect(insert).toHaveBeenCalledExactlyOnceWith([
         expect.objectContaining({ organizationId: 'other' }),
@@ -125,7 +130,7 @@ it.each(['retrieve', 'update'] as const)(
     } finally {
       resume()
     }
-    expect((await same).status).toBe(400)
+    expect((await Promise.all(same)).map((response) => response.status)).toEqual([400, 400])
     const results = await Promise.all(changes)
     expect(results.filter((r) => !r.ok)).toMatchObject([{ status: 400 }])
     expect(quantities.size).toBe(9)
@@ -135,5 +140,6 @@ it.each(['retrieve', 'update'] as const)(
     expect(await belowOccupancy.json()).toMatchObject({ occupiedSeats: 2 })
     expect(subscriptions.retrieve).toHaveBeenCalledTimes(10)
     expect(open.size).toBe(0)
+    expect(locks.size).toBe(0)
   }
 )
