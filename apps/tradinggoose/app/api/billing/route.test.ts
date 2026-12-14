@@ -115,6 +115,7 @@ describe('/api/billing route', () => {
     ['subscription', 'pm_subscription', null, 'cus_123', true],
     ['expanded subscription', { id: 'pm_subscription' }, null, 'cus_123', true],
     ['customer fallback', null, 'pm_customer', 'cus_123', true],
+    ['Customer after lookup failure', null, 'pm_customer', new Error('Missing subscription'), true],
     ['missing', null, null, 'cus_123', false],
     ['unrelated Customer', 'pm_foreign', null, 'cus_other', false],
   ])(
@@ -125,10 +126,13 @@ describe('/api/billing route', () => {
         stripeSubscriptionId: 'sub_personal',
         tier: { hasStripeMonthlyPriceId: true },
       })
-      mockStripeSubscriptionsRetrieve.mockResolvedValue({
-        customer: subscriptionCustomer,
-        default_payment_method: subscriptionMethod,
-      })
+      if (subscriptionCustomer instanceof Error)
+        mockStripeSubscriptionsRetrieve.mockRejectedValueOnce(subscriptionCustomer)
+      else
+        mockStripeSubscriptionsRetrieve.mockResolvedValue({
+          customer: subscriptionCustomer,
+          default_payment_method: subscriptionMethod,
+        })
       mockStripeCustomersRetrieve.mockResolvedValue({
         id: 'cus_123',
         invoice_settings: { default_payment_method: customerMethod },

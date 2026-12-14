@@ -7,7 +7,7 @@ import {
   user,
   userStats,
 } from '@tradinggoose/db/schema'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { getBillingTierPricing, getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import {
@@ -88,16 +88,18 @@ export async function getOrganizationMemberBillingLedger(organizationId: string,
   return row ? { currentPeriodCost: Number(row.currentPeriodCost) } : null
 }
 
-async function getOrganizationMemberBillingLedgers(organizationId: string) {
-  const rows = await db
+function getOrganizationMemberBillingLedgers(organizationId: string) {
+  return db
     .select({
       userId: organizationMemberBillingLedger.userId,
+      userName: user.name,
+      userEmail: user.email,
       currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost,
       lastActive: organizationMemberBillingLedger.lastActive,
     })
     .from(organizationMemberBillingLedger)
+    .innerJoin(user, eq(organizationMemberBillingLedger.userId, user.id))
     .where(eq(organizationMemberBillingLedger.organizationId, organizationId))
-  return rows.map((row) => ({ ...row, currentPeriodCost: Number(row.currentPeriodCost) }))
 }
 
 export interface MemberUsageData {
@@ -174,38 +176,28 @@ export async function getOrganizationBillingData(organizationId: string) {
       .where(eq(member.organizationId, organizationId))
 
     const memberIds = new Set(memberRows.map((row) => row.userId))
-    const memberLedgers =
-      !subscription || subscription.tier.usageScope === 'individual'
-        ? await getOrganizationMemberBillingLedgers(organizationId)
-        : []
-    const memberLedgerByUserId = new Map(memberLedgers.map((ledger) => [ledger.userId, ledger]))
-    const otherActorIds = memberLedgers
-      .filter((ledger) => !memberIds.has(ledger.userId))
-      .map((ledger) => ledger.userId)
-    if (otherActorIds.length) {
-      const actors = await db
-        .select({ userId: user.id, userName: user.name, userEmail: user.email })
-        .from(user)
-        .where(inArray(user.id, otherActorIds))
-      memberRows.push(
-        ...actors.map((actor) => ({
-          ...actor,
-          role: null,
-          joinedAt: null,
-          lastActive: memberLedgerByUserId.get(actor.userId)!.lastActive,
-        }))
-      )
-    }
-
     const active = billingEnabled ? subscription : null
     const individual = active?.tier.usageScope === 'individual'
+    const memberLedgers =
+      !active || individual ? await getOrganizationMemberBillingLedgers(organizationId) : []
+    const usageByUserId = new Map<string, number>()
+    let memberUsage = 0
+    for (const { currentPeriodCost, ...actor } of memberLedgers) {
+      const cost = Number(currentPeriodCost)
+      memberUsage += cost
+      usageByUserId.set(actor.userId, cost)
+      if (!memberIds.has(actor.userId) && subscription?.tier.usageScope !== 'pooled') {
+        memberRows.push({ ...actor, role: null, joinedAt: null })
+      }
+    }
+
     const usageLimit = !billingEnabled
       ? Number.MAX_SAFE_INTEGER
       : individual
         ? getTierUsageAllowanceUsd(active.tier)
         : 0
     const members: MemberUsageData[] = memberRows.map((row) => {
-      const currentUsage = memberLedgerByUserId.get(row.userId)?.currentPeriodCost ?? 0
+      const currentUsage = usageByUserId.get(row.userId) ?? 0
       return {
         ...row,
         currentUsage,
@@ -216,9 +208,7 @@ export async function getOrganizationBillingData(organizationId: string) {
       }
     })
     const totalCurrentUsage =
-      individual || (!active && memberLedgers.length)
-        ? memberLedgers.reduce((sum, ledger) => sum + ledger.currentPeriodCost, 0)
-        : billingLedger.currentPeriodCost
+      individual || memberLedgers.length ? memberUsage : billingLedger.currentPeriodCost
     const minimumUsageLimit = active ? getOrganizationMinimumUsageLimitUsd(active) : 0
     const totalUsageLimit = !active
       ? usageLimit
@@ -240,7 +230,7 @@ export async function getOrganizationBillingData(organizationId: string) {
       totalUsageLimit,
       warningThresholdPercent: active ? usageWarningThresholdPercent : 0,
       minimumUsageLimit,
-      averageUsagePerMember: members.length ? roundCurrency(totalCurrentUsage / members.length) : 0,
+      averageUsagePerMember: memberIds.size ? roundCurrency(totalCurrentUsage / memberIds.size) : 0,
       billingPeriodStart: active?.periodStart ?? null,
       billingPeriodEnd: active?.periodEnd ?? null,
       members: members.sort((a, b) => b.currentUsage - a.currentUsage),

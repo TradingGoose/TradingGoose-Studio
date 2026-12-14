@@ -2,15 +2,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { jsonRoute } from '@/app/api/__test-utils__/utils'
 import { DELETE, PUT } from './route'
 
-const { tx, limit, updateProfile, canDelete } = vi.hoisted(() => {
-  const limit = vi.fn()
-  const tx = {
-    select: vi.fn(() => ({ from: () => ({ where: () => ({ limit }) }) })),
-    delete: vi.fn(),
+const { db, tx, updateProfile, canDelete } = vi.hoisted(() => {
+  const reader = () => {
+    const limit = vi.fn().mockResolvedValue([])
+    return { limit, select: vi.fn(() => ({ from: () => ({ where: () => ({ limit }) }) })) }
   }
-  return { tx, limit, updateProfile: vi.fn(), canDelete: vi.fn() }
+  return {
+    db: reader(),
+    tx: { ...reader(), delete: vi.fn() },
+    updateProfile: vi.fn(),
+    canDelete: vi.fn(),
+  }
 })
-vi.mock('@tradinggoose/db', async () => ({ ...(await import('@tradinggoose/db/schema')), db: tx }))
+vi.mock('@tradinggoose/db', async () => ({ ...(await import('@tradinggoose/db/schema')), db }))
 vi.mock('@/lib/auth', () => ({
   createProfileAuth: () => ({ api: { updateOrganization: updateProfile } }),
   getSession: async () => ({ user: { id: 'user-1' } }),
@@ -28,12 +32,11 @@ describe('Organization profile and DELETE routes', () => {
   const request = jsonRoute({ PUT, DELETE }, { id: 'org-B' })
   beforeEach(() => {
     vi.clearAllMocks()
-    limit.mockReset().mockResolvedValue([])
   })
   it.each(['owner', 'admin'])(
     'A10 %s updates the explicit team through native profile sync without changing its slug',
     async (role) => {
-      limit.mockResolvedValueOnce([{ role }])
+      db.limit.mockResolvedValueOnce([{ role }])
       updateProfile.mockResolvedValueOnce({
         id: 'org-B',
         name: 'New name',
@@ -52,27 +55,27 @@ describe('Organization profile and DELETE routes', () => {
   it.each(['absent', 'member'])(
     'A10 rejects team profile edits without current owner/admin membership: %j',
     async (role) => {
-      limit.mockResolvedValueOnce(role === 'absent' ? [] : [{ role }])
+      db.limit.mockResolvedValueOnce(role === 'absent' ? [] : [{ role }])
       await request('PUT', 403, { name: 'New name' })
       expect(updateProfile).not.toHaveBeenCalled()
     }
   )
 
   it('S4 trims the explicit slug once before native profile update', async () => {
-    limit.mockResolvedValueOnce([{ role: 'admin' }])
+    db.limit.mockResolvedValueOnce([{ role: 'admin' }])
     updateProfile.mockResolvedValueOnce({ id: 'org-B', name: 'New name', slug: 'chosen_team-2' })
     await request('PUT', 200, { name: ' New name ', slug: ' chosen_team-2 ' })
     expect(updateProfile).toHaveBeenCalledExactlyOnceWith({
       headers: expect.any(Headers),
       body: { organizationId: 'org-B', data: { name: 'New name', slug: 'chosen_team-2' } },
     })
-    expect(tx.select).toHaveBeenCalledOnce()
+    expect(db.select).toHaveBeenCalledOnce()
   })
 
   it.each(['', 'UPPER', 'invalid slug'])(
     'S1 rejects invalid profile slug %j before native update',
     async (slug) => {
-      limit.mockResolvedValueOnce([{ role: 'owner' }])
+      db.limit.mockResolvedValueOnce([{ role: 'owner' }])
       await request('PUT', 400, { slug })
       expect(updateProfile).not.toHaveBeenCalled()
     }
@@ -89,9 +92,11 @@ describe('Organization profile and DELETE routes', () => {
     ],
   ])('blocks deleting an organization while %s', async (_, error) => {
     canDelete.mockRejectedValueOnce(new Error(error))
-    limit.mockResolvedValueOnce([{ id: 'member-1', role: 'owner' }])
+    tx.limit.mockResolvedValueOnce([{ id: 'member-1', role: 'owner' }])
     expect(await request('DELETE', 409)).toEqual({ error })
+    expect(tx.select).toHaveBeenCalledOnce()
+    expect(db.select).not.toHaveBeenCalled()
     expect(tx.delete).not.toHaveBeenCalled()
-    expect(canDelete).toHaveBeenCalledWith('org-B', tx)
+    expect(canDelete).toHaveBeenCalledExactlyOnceWith('org-B', tx)
   })
 })

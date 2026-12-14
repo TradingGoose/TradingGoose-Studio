@@ -42,15 +42,22 @@ async function getPersonalHasPaymentMethodOnFile(params: {
   try {
     const stripe = requireStripeClient()
     if (params.stripeSubscriptionId) {
-      const subscription = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
-      const customerId =
-        typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id
-      const method = subscription.default_payment_method
-      if (
-        customerId === params.stripeCustomerId &&
-        (typeof method === 'string' ? method : method?.id)
-      )
-        return true
+      try {
+        const { customer, default_payment_method: method } = await stripe.subscriptions.retrieve(
+          params.stripeSubscriptionId
+        )
+        const customerId = typeof customer === 'string' ? customer : customer.id
+        if (
+          customerId === params.stripeCustomerId &&
+          (typeof method === 'string' ? method : method?.id)
+        )
+          return true
+      } catch (error) {
+        logger.warn('Failed to resolve subscription payment method', {
+          userId: params.userId,
+          error,
+        })
+      }
     }
     const customer = await stripe.customers.retrieve(params.stripeCustomerId)
 
