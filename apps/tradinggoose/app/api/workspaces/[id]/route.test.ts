@@ -10,7 +10,7 @@ const {
   mockGetSession,
   mockGetUserEntityPermissions,
   mockGetWorkspaceById,
-  mockResolveWorkspaceBillingOwnerUpdate,
+  mockUpdateWorkspaceBillingOwner,
   mockToWorkspaceApiRecord,
   mockUpdateWhere,
   mockLogger,
@@ -18,7 +18,7 @@ const {
   mockGetSession: vi.fn(),
   mockGetUserEntityPermissions: vi.fn(),
   mockGetWorkspaceById: vi.fn(),
-  mockResolveWorkspaceBillingOwnerUpdate: vi.fn(),
+  mockUpdateWorkspaceBillingOwner: vi.fn(),
   mockToWorkspaceApiRecord: vi.fn((workspace) => workspace),
   mockUpdateWhere: vi.fn(),
   mockLogger: {
@@ -42,7 +42,7 @@ const drainHarness = vi.hoisted(() => ({
 }))
 
 const mockUpdateSet = vi.fn(() => ({
-  where: mockUpdateWhere,
+  where: () => ({ returning: mockUpdateWhere }),
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -125,8 +125,7 @@ vi.mock('@/lib/workspaces/billing-owner', () => {
         organizationId: z.string().trim().min(1),
       }),
     ]),
-    resolveWorkspaceBillingOwnerUpdate: (...args: unknown[]) =>
-      mockResolveWorkspaceBillingOwnerUpdate(...args),
+    updateWorkspaceBillingOwner: (...args: unknown[]) => mockUpdateWorkspaceBillingOwner(...args),
     toWorkspaceApiRecord: (workspace: unknown) => mockToWorkspaceApiRecord(workspace),
   }
 })
@@ -182,7 +181,7 @@ describe('Workspace by id route', () => {
     })
     mockGetUserEntityPermissions.mockResolvedValue('admin')
     mockGetWorkspaceById.mockResolvedValue({ id: 'workspace-1', ownerId: 'user-1' })
-    mockResolveWorkspaceBillingOwnerUpdate.mockReset()
+    mockUpdateWorkspaceBillingOwner.mockReset()
     mockUpdateWhere.mockReset()
     mockUpdateSet.mockClear()
     drainHarness.events.length = 0
@@ -368,6 +367,34 @@ describe('Workspace by id route', () => {
     expect(await response.json()).toEqual({ error: 'Failed to update workspace' })
   })
 
+  it('passes release and edits to the same authority change and returns the remaining grant', async () => {
+    mockGetWorkspaceById.mockResolvedValue({
+      ownerId: 'original',
+      billingOwnerOrganizationId: 'team',
+    })
+    mockGetUserEntityPermissions.mockResolvedValueOnce('admin').mockResolvedValueOnce('read')
+    mockUpdateWorkspaceBillingOwner.mockResolvedValue({ id: 'workspace-1', name: 'Returned' })
+    const { PATCH } = await import('./route')
+    const billingOwner = { type: 'user', userId: 'original' }
+    const result = await PATCH(
+      new NextRequest('http://localhost/workspace', {
+        method: 'PATCH',
+        body: JSON.stringify({ billingOwner, name: 'Returned' }),
+      }),
+      { params: Promise.resolve({ id: 'workspace-1' }) }
+    )
+    expect(mockUpdateWorkspaceBillingOwner).toHaveBeenCalledExactlyOnceWith({
+      actingUserId: 'user-1',
+      workspaceId: 'workspace-1',
+      workspaceOwnerId: 'original',
+      sourceOrganizationId: 'team',
+      billingOwner,
+      updates: { name: 'Returned' },
+    })
+    expect(mockUpdateSet).not.toHaveBeenCalled()
+    expect(await result.json()).toMatchObject({ workspace: { permissions: 'read' } })
+  })
+
   it('keeps billing owner validation errors as 400 responses', async () => {
     const { WorkspaceBillingOwnerUpdateError } = await import('@/lib/workspaces/billing-owner')
 
@@ -375,7 +402,7 @@ describe('Workspace by id route', () => {
       id: 'workspace-1',
       ownerId: 'owner-1',
     })
-    mockResolveWorkspaceBillingOwnerUpdate.mockRejectedValue(
+    mockUpdateWorkspaceBillingOwner.mockRejectedValue(
       new WorkspaceBillingOwnerUpdateError('Workspace billing owner user must have admin access')
     )
 

@@ -9,10 +9,8 @@ import {
   getManageableWorkspaces,
   hasWorkspaceAdminAccess,
 } from '@/lib/permissions/utils'
-import {
-  resolveWorkspaceBillingOwnerUpdate,
-  toWorkspaceApiRecord,
-} from '@/lib/workspaces/billing-owner'
+import { toWorkspaceApiRecord, updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
+import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 
 const logger = createLogger('OrganizationWorkspacesAPI')
 
@@ -283,7 +281,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
 
-    const billingOwnerUpdate = await resolveWorkspaceBillingOwnerUpdate({
+    const updatedWorkspace = await updateWorkspaceBillingOwner({
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
@@ -294,25 +292,13 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       },
     })
 
-    await db
-      .update(workspace)
-      .set({
-        ...billingOwnerUpdate,
-        updatedAt: new Date(),
-      })
-      .where(eq(workspace.id, workspaceId))
-
-    const updatedWorkspace = await db
-      .select()
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .limit(1)
-
     return NextResponse.json({
       success: true,
-      workspace: toWorkspaceApiRecord(updatedWorkspace[0]),
+      workspace: toWorkspaceApiRecord(updatedWorkspace),
     })
   } catch (error) {
+    const realtimeResponse = createSavedEntityErrorResponse(error)
+    if (realtimeResponse) return realtimeResponse
     logger.error('Failed to assign organization billing ownership to workspace', { error })
 
     if (error instanceof z.ZodError) {
@@ -377,7 +363,7 @@ export async function DELETE(
       )
     }
 
-    const billingOwnerUpdate = await resolveWorkspaceBillingOwnerUpdate({
+    const updatedWorkspace = await updateWorkspaceBillingOwner({
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
@@ -388,25 +374,13 @@ export async function DELETE(
       },
     })
 
-    await db
-      .update(workspace)
-      .set({
-        ...billingOwnerUpdate,
-        updatedAt: new Date(),
-      })
-      .where(eq(workspace.id, workspaceId))
-
-    const updatedWorkspace = await db
-      .select()
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .limit(1)
-
     return NextResponse.json({
       success: true,
-      workspace: toWorkspaceApiRecord(updatedWorkspace[0]),
+      workspace: toWorkspaceApiRecord(updatedWorkspace),
     })
   } catch (error) {
+    const realtimeResponse = createSavedEntityErrorResponse(error)
+    if (realtimeResponse) return realtimeResponse
     logger.error('Failed to release organization billing ownership from workspace', { error })
 
     if (error instanceof z.ZodError) {

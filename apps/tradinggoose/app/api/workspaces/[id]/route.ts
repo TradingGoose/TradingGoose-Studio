@@ -23,8 +23,8 @@ import {
 } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
 import {
-  resolveWorkspaceBillingOwnerUpdate,
   toWorkspaceApiRecord,
+  updateWorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
   workspaceBillingOwnerSchema,
 } from '@/lib/workspaces/billing-owner'
@@ -99,42 +99,22 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
 
-    const updateData: Record<string, unknown> = {}
-
-    if (name !== undefined) {
-      updateData.name = name
-    }
-
-    if (allowPersonalApiKeys !== undefined) {
-      updateData.allowPersonalApiKeys = allowPersonalApiKeys
-    }
-
-    if (billingOwner !== undefined) {
-      Object.assign(
-        updateData,
-        await resolveWorkspaceBillingOwnerUpdate({
+    const updatedWorkspace = billingOwner
+      ? await updateWorkspaceBillingOwner({
           actingUserId: session.user.id,
           workspaceId,
           workspaceOwnerId: existingWorkspace.ownerId,
           sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
           billingOwner,
+          updates: { name, allowPersonalApiKeys },
         })
-      )
-    }
-
-    if (Object.keys(updateData).length === 0) {
-      return NextResponse.json({ error: 'No valid updates provided' }, { status: 400 })
-    }
-
-    await db
-      .update(workspace)
-      .set({
-        ...updateData,
-        updatedAt: new Date(),
-      })
-      .where(eq(workspace.id, workspaceId))
-
-    const updatedWorkspace = await getWorkspaceById(workspaceId)
+      : (
+          await db
+            .update(workspace)
+            .set({ name, allowPersonalApiKeys, updatedAt: new Date() })
+            .where(eq(workspace.id, workspaceId))
+            .returning()
+        )[0]
     if (!updatedWorkspace) {
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
@@ -142,10 +122,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     return NextResponse.json({
       workspace: {
         ...toWorkspaceApiRecord(updatedWorkspace),
-        permissions: userPermission,
+        permissions: billingOwner
+          ? await getUserEntityPermissions(session.user.id, 'workspace', workspaceId)
+          : userPermission,
       },
     })
   } catch (error) {
+    const realtimeResponse = createSavedEntityErrorResponse(error)
+    if (realtimeResponse) return realtimeResponse
     logger.error('Error updating workspace:', error)
     if (error instanceof z.ZodError) {
       return NextResponse.json(

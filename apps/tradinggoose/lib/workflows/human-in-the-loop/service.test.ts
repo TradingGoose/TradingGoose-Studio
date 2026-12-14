@@ -18,7 +18,12 @@ const state = vi.hoisted(() => ({
 
 vi.mock('@tradinggoose/db/schema', () => ({
   workflow: { id: 'id', workspaceId: 'workspaceId' },
-  workspace: { id: 'id', ownerId: 'ownerId' },
+  workspace: {
+    id: 'id',
+    ownerId: 'ownerId',
+    billingOwnerType: 'billingOwnerType',
+    billingOwnerOrganizationId: 'billingOwnerOrganizationId',
+  },
   permissions: {
     permissionType: 'permissionType',
     userId: 'userId',
@@ -208,6 +213,12 @@ const submit = (pausePointId = 'first', input: unknown = { approved: true }, rev
   })
 const claim = () =>
   claimWorkflowCheckpoint({ executionId: 'execution', revision: 1, jobId: 'execution:resume:1' })
+const personalWorkspace = {
+  id: 'workspace',
+  ownerId: 'original',
+  billingOwnerType: 'user',
+  billingOwnerOrganizationId: null,
+}
 
 describe('durable workflow checkpoint lifecycle', () => {
   beforeEach(() => {
@@ -224,7 +235,7 @@ describe('durable workflow checkpoint lifecycle', () => {
     state.children = []
     state.authorizationRows.clear()
     state.authorizationRows.set(workflow, [{ id: 'workflow', workspaceId: 'workspace' }])
-    state.authorizationRows.set(workspace, [{ id: 'workspace', ownerId: 'original' }])
+    state.authorizationRows.set(workspace, [personalWorkspace])
     state.authorizationRows.set(permissions, [])
     state.lock = Promise.resolve()
     state.admitted = []
@@ -457,7 +468,7 @@ describe('durable workflow checkpoint lifecycle', () => {
       await save()
       await submit()
       state.authorizationRows.set(workspace, [
-        { id: 'workspace', ownerId: permission === 'owner' ? 'original' : 'other' },
+        permission === 'owner' ? personalWorkspace : { ...personalWorkspace, ownerId: 'other' },
       ])
       if (permission === 'read' || permission === 'write') {
         state.authorizationRows.set(permissions, [
