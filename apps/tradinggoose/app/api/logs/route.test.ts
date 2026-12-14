@@ -38,6 +38,8 @@ describe('logs route', () => {
     const response = await list('limit=25&offset=50')
 
     expect(response.status).toBe(200)
+    expectWorkspaceJoin(true, 0)
+    expectWorkspaceJoin(true, 1)
     expect(query.limit).toHaveBeenCalledWith(25)
     expect(query.offset).toHaveBeenCalledWith(50)
 
@@ -91,7 +93,6 @@ describe('logs route', () => {
     const response = await list(`folderName=${folderName}`)
 
     expect(response.status).toBe(200)
-    expectWorkspaceJoin()
     expect(whereSql()).toContain('ILIKE "%Alpha, Inc.%"')
     expect(whereSql()).not.toMatch(/%Alpha%|%Inc\.%/)
   })

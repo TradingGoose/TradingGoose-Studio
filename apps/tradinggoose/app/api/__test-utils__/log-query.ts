@@ -112,22 +112,24 @@ export function whereSql(condition = query.where.mock.lastCall![0]) {
     .replace(/\s+/g, ' ')
 }
 
-export function expectWorkspaceJoin(withFolder = true) {
-  expect(query.from.mock.calls[0][0]).toBe(workflowExecutionLogs)
-  expect(query.leftJoin.mock.calls[0][0]).toBe(workflow)
-  if (withFolder) expect(query.leftJoin.mock.calls[1][0]).toBe(workflowFolder)
-  expect(query.leftJoin.mock.invocationCallOrder[withFolder ? 1 : 0]).toBeLessThan(
-    query.innerJoin.mock.invocationCallOrder[0]
+export function expectWorkspaceJoin(withFolder = true, index = 0) {
+  const first = index * (withFolder ? 3 : 2)
+  const last = withFolder ? first + 1 : first
+  expect(query.from.mock.calls[index][0]).toBe(workflowExecutionLogs)
+  expect(query.leftJoin.mock.calls[first][0]).toBe(workflow)
+  if (withFolder) expect(query.leftJoin.mock.calls[last][0]).toBe(workflowFolder)
+  expect(query.leftJoin.mock.invocationCallOrder[last]).toBeLessThan(
+    query.innerJoin.mock.invocationCallOrder[index]
   )
-  const [permissionTable, permission] = query.leftJoin.mock.calls[withFolder ? 2 : 1]
+  const [permissionTable, permission] = query.leftJoin.mock.calls[last + 1]
   expect(permissionTable).toBe(permissions)
   expect(dialect.sqlToQuery(permission).sql).toContain(
     '"permissions"."entity_id" = "workflow_execution_logs"."workspace_id"'
   )
-  const filter = whereSql(query.where.mock.calls[0][0])
-  expect(filter).toContain('else "permissions"."permission_type" end')
+  const filter = whereSql(query.where.mock.calls[index][0])
+  expect(filter).toContain('else "permissions"."permission_type" end is not null')
   expect(filter.replace(/case .*? end/gi, '')).not.toContain('"workspace"."owner_id"')
-  const [table, join] = query.innerJoin.mock.calls[0]
+  const [table, join] = query.innerJoin.mock.calls[index]
   expect(table).toBe(workspace)
   expect(dialect.sqlToQuery(join).sql).toBe(
     '"workspace"."id" = "workflow_execution_logs"."workspace_id"'
