@@ -190,11 +190,7 @@ export async function cancelPendingWorkflowExecution(
             executionData: { ...cancelledData, checkpoint: { ...checkpoint, activeJobId: null } },
           })
           .where(eq(workflowExecutionLogs.id, current.id))
-        return {
-          active: false,
-          pendingExecutionId: row?.status === 'pending' ? row.id : cancellationOwnerId,
-          queued: row?.status === 'pending' ? row : undefined,
-        }
+        return { active: false, pendingExecutionId: cancellationOwnerId }
       })
       if (decision === 'not_found') return { status: 'not_found' }
       if (decision === 'finished')

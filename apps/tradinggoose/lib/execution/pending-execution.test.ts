@@ -2707,6 +2707,30 @@ describe('cancelPendingWorkflowExecution', () => {
     }
   )
 
+  it('finalizes the newer pause when a queued resume retires before Stop locks the log', async () => {
+    const resume = createPendingRow({
+      id: 'paused-1:resume:1',
+      source: 'human_in_the_loop',
+      payload: { resumeExecutionId: 'paused-1' },
+    })
+    selectLimitMock
+      .mockResolvedValueOnce([resume])
+      .mockResolvedValueOnce([checkpoint({ activeJobId: resume.id })])
+    const paused = checkpoint({ revision: 2 })
+    paused.executionData.pause.revision = 2
+    txSelectLimitMock.mockResolvedValueOnce([paused])
+    await expect(cancelPendingWorkflowExecution(scopedCancellation)).resolves.toEqual({
+      status: 'cancelling',
+    })
+    expect(updateReturningMock).not.toHaveBeenCalled()
+    expect(terminalizeWorkflowExecutionMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: paused.executionId }),
+      0,
+      'Workflow execution was cancelled'
+    )
+    expect(cancelPendingExecutionDescendantsMock).toHaveBeenCalledWith(paused.executionId)
+  })
+
   it.each([false, true])(
     'finalizes a durable pause without a queue row (descendant cancellation: %s)',
     async (descendantCancellation) => {
