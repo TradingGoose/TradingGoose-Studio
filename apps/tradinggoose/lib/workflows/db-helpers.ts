@@ -947,6 +947,8 @@ export async function saveWorkflowYjsDocToDb(
   }
 }
 
+export class InvalidDeploymentKeyError extends Error {}
+
 export async function lockWorkflowDeployment(
   tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
   workflowId: string,
@@ -959,7 +961,7 @@ export async function lockWorkflowDeployment(
     .select({ id: workspace.id })
     .from(workspace)
     .where(eq(workspace.id, initial.workspaceId))
-    .for('update')
+    .for('no key update')
   const [current] = await tx.select().from(workflow).where(eq(workflow.id, workflowId))
   if (
     !parent ||
@@ -969,7 +971,7 @@ export async function lockWorkflowDeployment(
   )
     throw new Error('Workspace admin access required')
   if (!(await resolveApiKeyForDeployment(pinnedApiKeyId, actorUserId, parent.id, tx)))
-    throw new Error('Select a valid API key before deploying.')
+    throw new InvalidDeploymentKeyError('Select a valid API key before deploying.')
   return current
 }
 
@@ -991,6 +993,7 @@ export async function deployWorkflow(params: {
   deployedAt?: Date
   currentState?: any
   error?: string
+  needsApiKey?: true
 }> {
   const {
     workflowId,
@@ -1122,6 +1125,8 @@ export async function deployWorkflow(params: {
       currentState,
     }
   } catch (error) {
+    if (error instanceof InvalidDeploymentKeyError)
+      return { success: false, error: error.message, needsApiKey: true }
     logger.error(`Error deploying workflow ${workflowId}:`, error)
     if (isWorkflowRealtimeRequiredError(error)) {
       throw error

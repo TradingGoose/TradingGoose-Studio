@@ -48,8 +48,8 @@ vi.mock('@/lib/logs/console/logger', () => ({
   }),
 }))
 
-function mockApiKeyRows(rows: unknown[]) {
-  mockDbSelect.mockReturnValue({
+function mockApiKeyRows(rows: unknown[], select = mockDbSelect) {
+  select.mockReturnValue({
     from: vi.fn(() => ({
       where: vi.fn(() => ({
         limit: vi.fn().mockResolvedValue(rows),
@@ -87,19 +87,23 @@ describe('API key service', () => {
 
   it('A17 rejects a workspace key whose pinned creator has departed', async () => {
     const { resolveApiKeyForDeployment } = await import('./service')
-    const { db } = await import('@tradinggoose/db')
-    const connection = { select: db.select }
-    mockApiKeyRows([
-      {
-        id: 'key',
-        type: 'workspace',
-        userId: 'departed-A',
-        workspaceId: 'workspace',
-        expiresAt: null,
-      },
-    ])
+    const connection = { select: vi.fn() }
+    mockApiKeyRows(
+      [
+        {
+          id: 'key',
+          type: 'workspace',
+          userId: 'departed-A',
+          workspaceId: 'workspace',
+          expiresAt: null,
+        },
+      ],
+      connection.select
+    )
     access.mockResolvedValueOnce({ canWrite: false })
     expect(await resolveApiKeyForDeployment('key', 'current-B', 'workspace', connection)).toBeNull()
+    expect(connection.select).toHaveBeenCalledOnce()
+    expect(mockDbSelect).not.toHaveBeenCalled()
     expect(access).toHaveBeenCalledWith('workspace', 'departed-A', connection)
   })
 

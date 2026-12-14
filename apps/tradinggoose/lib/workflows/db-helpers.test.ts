@@ -16,6 +16,7 @@ import {
   setVariables,
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
 import { AgentBlock } from '@/blocks/blocks/agent'
 import { LoopBlock } from '@/blocks/blocks/loop'
 import { getBlock } from '@/blocks/registry'
@@ -909,12 +910,62 @@ describe('Database Helpers', () => {
   })
 
   describe('deployWorkflow', () => {
-    it.each(['actor denied', 'key denied', 'allowed'])(
+    const lock = vi.fn()
+    const select = () => ({
+      from: (table: unknown) => ({
+        where: () => {
+          if (table === workspace) return { for: lock }
+          if (table === mockWorkflowTable) return [{ workspaceId: 'space' }]
+          return [{ maxVersion: 2 }]
+        },
+      }),
+    })
+    beforeEach(() => {
+      lock.mockResolvedValue([{ id: 'space' }])
+    })
+
+    it.each(['deploy', 'activate'])(
+      'distinguishes late key rejection from %s errors',
+      async (route) => {
+        vi.doMock('@/lib/workflows/utils', () => ({
+          validateWorkflowPermissions: async () => ({
+            session: { user: { id: 'deployer-1' } },
+            workflow: { workspaceId: 'space', pinnedApiKeyId: 'key' },
+          }),
+        }))
+        vi.doMock('@/app/api/monitors/reconcile', () => ({ notifyMonitorsReconcile: vi.fn() }))
+        vi.doMock('@/app/api/monitors/shared', () => ({
+          pauseMonitorsMissingDeployedTrigger: vi.fn(),
+        }))
+        const { POST } = await (route === 'deploy'
+          ? import('@/app/api/workflows/[id]/deploy/route')
+          : import('@/app/api/workflows/[id]/deployments/[version]/activate/route'))
+        const request = jsonRoute({ POST }, { id: mockWorkflowId, version: '1' })
+        const tx = { select, update: vi.fn(), insert: vi.fn() }
+        mockDb.transaction.mockImplementation((write) => write(tx))
+        mockReadBootstrappedReviewTargetSnapshot.mockResolvedValue(
+          buildWorkflowSnapshotResponseFromState(mockWorkflowState)
+        )
+        mockDeploymentAccess.mockResolvedValue(true)
+        mockDeploymentKey.mockResolvedValueOnce({ id: 'key' }).mockResolvedValueOnce(null)
+        const refused = await request('POST', 400)
+        expect(refused.error).toBe('Select a valid API key before deploying.')
+        if (route === 'deploy') expect(refused.needsApiKey).toBe(true)
+        expect(mockDeploymentKey).toHaveBeenLastCalledWith('key', 'deployer-1', 'space', tx)
+        mockDeploymentKey
+          .mockResolvedValueOnce({ id: 'key' })
+          .mockRejectedValueOnce(new Error('db offline'))
+        expect((await request('POST', 500)).error).toBe('db offline')
+        expect(tx.update).not.toHaveBeenCalled()
+        expect(tx.insert).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each(['actor denied', 'allowed'])(
       'checks the actor and pinned key under the workspace lock (%s)',
       async (access) => {
         mockDeploymentAccess.mockResolvedValue(access !== 'actor denied')
-        mockDeploymentKey.mockResolvedValue(access === 'key denied' ? null : { id: 'key' })
-        const lock = vi.fn().mockResolvedValue([{ id: 'space' }])
+        mockDeploymentKey.mockResolvedValue({ id: 'key' })
         const savedVariables = {
           'var-db': {
             id: 'var-db',
@@ -949,15 +1000,7 @@ describe('Database Helpers', () => {
         const updateCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
         const insertCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
         const tx = {
-          select: () => ({
-            from: (table: unknown) => ({
-              where: () => {
-                if (table === workspace) return { for: lock }
-                if (table === mockWorkflowTable) return [{ workspaceId: 'space' }]
-                return [{ maxVersion: 2 }]
-              },
-            }),
-          }),
+          select,
           update: vi.fn((table) => ({
             set: vi.fn((data: Record<string, unknown>) => ({
               where: vi.fn().mockImplementation(async () => {
@@ -981,7 +1024,7 @@ describe('Database Helpers', () => {
           pinnedApiKeyId: 'key',
           workflowOwnerId: 'owner-1',
         })
-        expect(lock).toHaveBeenCalledExactlyOnceWith('update')
+        expect(lock).toHaveBeenCalledExactlyOnceWith('no key update')
         expect(lock).toHaveBeenCalledBefore(mockDeploymentAccess)
         expect(mockDeploymentAccess).toHaveBeenCalledExactlyOnceWith('deployer-1', 'space', tx)
         if (access === 'actor denied') {
@@ -1153,6 +1196,9 @@ describe('Database Helpers', () => {
       mockNoConflictingBlockIds()
       expect((await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, state)).success).toBe(
         true
+      )
+      expect(savedBlocks).toContainEqual(
+        expect.objectContaining({ id: 'original', advancedMode, isWide })
       )
       mockNormalizedRows(savedBlocks)
       const loaded = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)

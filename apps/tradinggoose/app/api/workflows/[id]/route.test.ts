@@ -12,6 +12,7 @@ const f = vi.hoisted(() => ({
   fence: vi.fn(),
   remove: vi.fn(),
   memories: vi.fn(),
+  workspaceLock: vi.fn(),
   lock: vi.fn(),
   rename: vi.fn(),
   error: vi.fn(),
@@ -45,7 +46,11 @@ vi.mock('@/lib/workflows/utils', async (original) => ({
   readWorkflowById: f.read,
   readWorkflowAccessContext: f.access,
 }))
-const tx = { update: f.update, delete: () => ({ where: f.remove }) }
+const tx = {
+  select: () => ({ from: () => ({ where: () => ({ for: f.workspaceLock }) }) }),
+  update: f.update,
+  delete: () => ({ where: f.remove }),
+}
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
   db: { transaction: (write: (db: typeof tx) => unknown) => write(tx) },
@@ -62,6 +67,7 @@ describe('Workflow By ID API Route', () => {
   const access = (workflowData: unknown, overrides: Record<string, unknown> = {}) => ({
     workflow: workflowData,
     workspaceOwnerId: null,
+    workspaceBillingOwnerType: 'user',
     workspacePermission: 'write',
     isOwner: true,
     isWorkspaceOwner: false,
@@ -83,6 +89,7 @@ describe('Workflow By ID API Route', () => {
     f.update.mockReturnValue({ set: f.set })
     f.set.mockReturnValue({ where: () => ({ returning: f.returning }) })
     f.fence.mockImplementation((_target, mutate) => mutate(tx))
+    f.workspaceLock.mockResolvedValue([{ id: workflow.workspaceId }])
     f.remove.mockResolvedValue([{ id: workflow.id }])
     f.rename.mockResolvedValue({
       name: 'Updated Workflow',
@@ -200,6 +207,24 @@ describe('Workflow By ID API Route', () => {
       expect(f.lock).not.toHaveBeenCalled()
       expect(f.refresh).not.toHaveBeenCalled()
     })
+    it.each([
+      { workspaceBillingOwnerType: 'organization', workspacePermission: 'read' },
+      { workspaceBillingOwnerType: 'user', workspacePermission: null },
+    ])('rechecks deletion after the drain under the workspace lock: %j', async (current) => {
+      f.access
+        .mockResolvedValueOnce(access(workflow, { workspacePermission: 'read' }))
+        .mockResolvedValueOnce(access(workflow, current))
+      await request('DELETE', 403)
+      expect(f.workspaceLock).toHaveBeenCalledExactlyOnceWith('no key update')
+      expect(f.access).toHaveBeenLastCalledWith(workflow.id, 'user-123', tx)
+      expect(f.workspaceLock.mock.invocationCallOrder[0]).toBeLessThan(
+        f.access.mock.invocationCallOrder[1]!
+      )
+      expect(f.lock).not.toHaveBeenCalled()
+      expect(f.remove).not.toHaveBeenCalled()
+      expect(f.memories).not.toHaveBeenCalled()
+      expect(f.refresh).not.toHaveBeenCalled()
+    })
     it.each(
       ['user', 'organization'].flatMap((billingOwnerType) => [
         {
@@ -215,7 +240,7 @@ describe('Workflow By ID API Route', () => {
     )(
       'DELETE authority: $billingOwnerType $permission creator=$creator -> $status',
       async ({ billingOwnerType, permission, creator, status }) => {
-        f.access.mockResolvedValueOnce({
+        f.access.mockResolvedValue({
           workflow: {
             id: 'workflow-123',
             userId: creator ? 'user-123' : 'other-user',
