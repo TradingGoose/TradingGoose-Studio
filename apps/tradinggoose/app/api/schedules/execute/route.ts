@@ -86,7 +86,6 @@ export async function GET(request: NextRequest) {
           const pendingExecutionId = `schedule_execution:${schedule.id}:${schedule.nextRunAt!.toISOString()}`
           const payload = {
             executionId: pendingExecutionId,
-            userId: actorUserId,
             scheduleId: schedule.id,
             workflowId: schedule.workflowId,
             blockId: schedule.blockId,

@@ -59,23 +59,28 @@ import { copilotExecutionTask } from './tasks/copilot-execution'
 // Resolve the shared classification graph outside test deadlines.
 await import('@/lib/execution/pending-execution')
 
-const documentPayload = {
-  knowledgeBaseId: 'knowledge-base-1',
-  documentId: 'document-1',
+const documentJob = {
+  id: 'document-job-1',
+  executionType: 'document' as const,
   userId: 'user-1',
-  workspaceId: 'workspace-1',
-  docData: {
-    filename: 'document.pdf',
-    fileUrl: 'https://example.com/document.pdf',
-    fileSize: 100,
-    mimeType: 'application/pdf',
+  payload: {
+    knowledgeBaseId: 'knowledge-base-1',
+    documentId: 'document-1',
+    userId: 'user-1',
+    workspaceId: 'workspace-1',
+    docData: {
+      filename: 'document.pdf',
+      fileUrl: 'https://example.com/document.pdf',
+      fileSize: 100,
+      mimeType: 'application/pdf',
+    },
+    processingOptions: {
+      chunkSize: 512,
+      minCharactersPerChunk: 24,
+      chunkOverlap: 100,
+    },
+    requestId: 'request-1',
   },
-  processingOptions: {
-    chunkSize: 512,
-    minCharactersPerChunk: 24,
-    chunkOverlap: 100,
-  },
-  requestId: 'request-1',
 }
 
 describe('background execution job', () => {
@@ -93,16 +98,9 @@ describe('background execution job', () => {
     const payload = { pendingExecutionId: 'document-job-1', executionType: 'document' }
     await task.run({ pendingExecutionId: payload.pendingExecutionId }, { signal })
     expect(mocks.executePendingExecutionRun).toHaveBeenCalledWith(payload, signal)
-    await executeBackgroundExecution(
-      { id: 'document-job-1', executionType: 'document', payload: documentPayload },
-      signal
-    )
+    await executeBackgroundExecution(documentJob, signal)
 
-    expect(mocks.executeDocumentProcessingJob).toHaveBeenCalledWith(
-      { id: payload.pendingExecutionId, executionType: 'document', payload: documentPayload },
-      signal,
-      undefined
-    )
+    expect(mocks.executeDocumentProcessingJob).toHaveBeenCalledWith(documentJob, signal, undefined)
   })
 
   it('runs Copilot directly with its cancellation signal', async () => {
@@ -203,13 +201,20 @@ describe('background execution job', () => {
     const error = new Error('Document parsing failed')
     mocks.executeDocumentProcessingJob.mockRejectedValueOnce(error)
 
+    await expect(executeBackgroundExecution(documentJob)).rejects.toThrow(error.message)
+  })
+
+  it('rejects a schedule without an admitted actor even when the payload names a user', async () => {
+    mocks.isScheduleExecutionPayload.mockReturnValue(true)
     await expect(
       executeBackgroundExecution({
-        id: 'document-job-1',
-        executionType: 'document',
-        payload: documentPayload,
+        id: 'queued-job',
+        executionType: 'schedule',
+        userId: '',
+        payload: { userId: 'other' },
       })
-    ).rejects.toThrow(error.message)
+    ).rejects.toThrow('Invalid schedule pending payload')
+    expect(mocks.executeScheduleJob).not.toHaveBeenCalled()
   })
 
   it.each(['workflow', 'webhook', 'schedule', 'monitor'] as const)(
@@ -220,14 +225,21 @@ describe('background execution job', () => {
       mocks.isWorkflowExecutionPayload.mockReturnValue(true)
       mocks.isWebhookExecutionPayload.mockReturnValue(true)
       mocks.isScheduleExecutionPayload.mockReturnValue(true)
-      await executeBackgroundExecution({ id: 'queued-job', executionType, payload }, signal)
+      await executeBackgroundExecution(
+        { id: 'queued-job', userId: 'actor', executionType, payload },
+        signal
+      )
       const runner = {
         workflow: mocks.executeWorkflowJob,
         webhook: mocks.executeWebhookJob,
         schedule: mocks.executeScheduleJob,
         monitor: mocks.executeMonitorJob,
       }[executionType]
-      expect(runner).toHaveBeenCalledWith({ ...payload, executionId: 'queued-job' }, signal)
+      expect(runner).toHaveBeenCalledWith(
+        { ...payload, executionId: 'queued-job' },
+        ...(executionType === 'schedule' ? ['actor'] : []),
+        signal
+      )
     }
   )
 })

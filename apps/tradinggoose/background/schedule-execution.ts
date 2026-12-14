@@ -12,7 +12,6 @@ const MAX_CONSECUTIVE_FAILURES = 3
 export type ScheduleExecutionPayload = {
   scheduleId: string
   workflowId: string
-  userId: string
   executionId: string
   blockId: string
   cronExpression: string
@@ -30,7 +29,6 @@ export function isScheduleExecutionPayload(value: unknown): value is ScheduleExe
   return (
     typeof candidate.scheduleId === 'string' &&
     typeof candidate.workflowId === 'string' &&
-    typeof candidate.userId === 'string' &&
     typeof candidate.blockId === 'string' &&
     typeof candidate.executionId === 'string' &&
     typeof candidate.cronExpression === 'string' &&
@@ -75,7 +73,11 @@ export async function settleScheduleOccurrence(
     )
 }
 
-export async function executeScheduleJob(payload: ScheduleExecutionPayload, signal?: AbortSignal) {
+export async function executeScheduleJob(
+  payload: ScheduleExecutionPayload,
+  actorUserId: string,
+  signal?: AbortSignal
+) {
   const executionId = payload.executionId
   const requestId = executionId.slice(0, 8)
 
@@ -128,7 +130,7 @@ export async function executeScheduleJob(payload: ScheduleExecutionPayload, sign
     const { result, dispatchFailureReason } = await runPreparedWorkflowExecution({
       signal,
       blueprint,
-      actorUserId: payload.userId,
+      actorUserId,
       requestId,
       executionId,
       triggerType: 'schedule',

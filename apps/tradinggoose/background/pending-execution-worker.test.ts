@@ -32,7 +32,7 @@ const mocks = vi.hoisted(() => ({
   readWorkflowCheckpointSnapshot: vi.fn(),
   recoverWorkflowCheckpointSegment: vi.fn(),
   reconcileWorkflowCheckpointChildren: vi.fn(),
-  settleScheduleOccurrence: vi.fn(),
+  scheduleWrite: vi.fn(),
 }))
 
 vi.mock('@trigger.dev/sdk', () => ({
@@ -52,7 +52,7 @@ vi.mock('@trigger.dev/sdk', () => ({
 }))
 
 vi.mock('@tradinggoose/db', async () => {
-  const { pendingExecution } = await import('@tradinggoose/db/schema')
+  const { pendingExecution, workflowSchedule } = await import('@tradinggoose/db/schema')
   const store = {
     select: () => ({
       from: (table: unknown) => ({
@@ -62,9 +62,16 @@ vi.mock('@tradinggoose/db', async () => {
         }),
       }),
     }),
-    update: () => ({ set: () => ({ where: vi.fn() }) }),
+    update: (table: unknown) => ({
+      set: (values: unknown) => ({
+        where: () => (table === workflowSchedule ? mocks.scheduleWrite(values) : undefined),
+      }),
+    }),
   }
-  return { db: { ...store, transaction: (run: (tx: typeof store) => unknown) => run(store) } }
+  return {
+    workflowSchedule,
+    db: { ...store, transaction: (run: (tx: typeof store) => unknown) => run(store) },
+  }
 })
 vi.mock('@/lib/auth/workflow-scope', () => ({ authorizeWorkflowScope: mocks.authorize }))
 vi.mock('@/lib/permissions/utils', () => ({
@@ -122,10 +129,6 @@ vi.mock('@/lib/knowledge/documents/claim', () => ({
 
 vi.mock('./execution-job', () => ({
   executeBackgroundExecution: mocks.executeBackgroundExecution,
-}))
-vi.mock('./schedule-execution', () => ({
-  isScheduleExecutionPayload: () => true,
-  settleScheduleOccurrence: mocks.settleScheduleOccurrence,
 }))
 
 import {
@@ -706,7 +709,7 @@ describe('pending execution worker', () => {
       }
     })
     mocks.recoverWorkflowCheckpointSegment.mockResolvedValue(true)
-    mocks.settleScheduleOccurrence
+    mocks.scheduleWrite
       .mockRejectedValueOnce(new Error('Schedule write failed'))
       .mockRejectedValueOnce(new Error('Schedule still unavailable'))
       .mockResolvedValueOnce(undefined)
@@ -716,9 +719,14 @@ describe('pending execution worker', () => {
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
 
     await expect(runSupervisor(row)).resolves.toMatchObject({ success: true })
-    expect(mocks.settleScheduleOccurrence).toHaveBeenCalledTimes(3)
-    expect(mocks.settleScheduleOccurrence).toHaveBeenLastCalledWith(row.payload, 'success')
-    expect(mocks.settleScheduleOccurrence.mock.invocationCallOrder[2]).toBeLessThan(
+    expect(mocks.recoverWorkflowCheckpointSegment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ executionId: row.id, userId: row.userId })
+    )
+    expect(mocks.scheduleWrite).toHaveBeenCalledTimes(3)
+    expect(mocks.scheduleWrite).toHaveBeenLastCalledWith(
+      expect.objectContaining({ lastRanAt: new Date('2026-09-16T12:00:00Z'), failedCount: 0 })
+    )
+    expect(mocks.scheduleWrite.mock.invocationCallOrder[2]).toBeLessThan(
       mocks.settlePendingExecutionOwner.mock.invocationCallOrder[0]
     )
     expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()

@@ -1,16 +1,7 @@
 import { type TaskOptions, task } from '@trigger.dev/sdk'
 import { backgroundTaskIds } from '@/lib/execution/background-execution'
-import type {
-  PendingExecutionPayload,
-  PendingExecutionType,
-} from '@/lib/execution/pending-execution'
+import type { PendingExecutionClaim, PendingExecutionType } from '@/lib/execution/pending-execution'
 import type { PendingExecutionTaskPayload } from './pending-execution-worker'
-
-type BackgroundExecutionJob = {
-  id: string
-  executionType: PendingExecutionType
-  payload: PendingExecutionPayload
-}
 
 export function createBackgroundExecutionTask(
   executionType: PendingExecutionType,
@@ -61,7 +52,7 @@ export function createBackgroundExecutionTask(
 }
 
 export async function executeBackgroundExecution(
-  job: BackgroundExecutionJob,
+  job: Pick<PendingExecutionClaim, 'id' | 'executionType' | 'userId' | 'payload'>,
   signal?: AbortSignal,
   localDocumentNonce?: string
 ) {
@@ -86,8 +77,9 @@ export async function executeBackgroundExecution(
       const { executeScheduleJob, isScheduleExecutionPayload } = await import(
         './schedule-execution'
       )
-      if (!isScheduleExecutionPayload(payload)) throw new Error('Invalid schedule pending payload')
-      await executeScheduleJob(payload, signal)
+      if (!job.userId || !isScheduleExecutionPayload(payload))
+        throw new Error('Invalid schedule pending payload')
+      await executeScheduleJob(payload, job.userId, signal)
       break
     }
     case 'monitor': {

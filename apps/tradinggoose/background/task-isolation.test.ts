@@ -38,7 +38,12 @@ vi.mock('./pending-execution-worker', () => {
       executionType: import('@/lib/execution/pending-execution').PendingExecutionType
     }) => {
       const { executeBackgroundExecution } = await import('./execution-job')
-      return executeBackgroundExecution({ id: pendingExecutionId, executionType, payload: {} })
+      return executeBackgroundExecution({
+        id: pendingExecutionId,
+        executionType,
+        userId: 'actor',
+        payload: {},
+      })
     },
   }
 })

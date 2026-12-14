@@ -171,17 +171,13 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     expect(queued).toMatchObject({
       userId: 'A',
       orderingKey: 'schedule:schedule',
-      payload: { userId: 'A', utcOffset: -240 },
+      payload: { utcOffset: -240 },
     })
     expect(queued.pendingExecutionId).toBe('schedule_execution:schedule:2026-12-09T12:00:00.000Z')
     f.pinnedActor = 'B'
     f.authorized = status !== 'revoked'
     f.limited = status === 'allowance exhausted'
-    await executeBackgroundExecution({
-      id: queued.pendingExecutionId,
-      executionType: 'schedule',
-      payload: queued.payload,
-    } as any)
+    await executeBackgroundExecution({ ...queued, id: queued.pendingExecutionId })
     expect(f.pin).toHaveBeenCalledOnce() // Dispatch never resolves the replacement key.
     expect(f.usage).toHaveBeenCalledWith({ userId: 'A', workflowId: 'wf', workspaceId: 'ws' })
     expect(f.start).toHaveBeenCalledWith(
@@ -219,13 +215,14 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     vi.setSystemTime(f.occurrence)
     expect((await GET(req())).status).toBe(200)
     const next = f.enqueue.mock.calls[1][0]
-    expect(next).toMatchObject({ userId: 'B', payload: { userId: 'B', utcOffset: -240 } })
+    expect(next).toMatchObject({ userId: 'B', payload: { utcOffset: -240 } })
     expect(next.pendingExecutionId).not.toBe(queued.pendingExecutionId)
     await executeBackgroundExecution({
+      ...next,
       id: next.pendingExecutionId,
-      executionType: 'schedule',
-      payload: next.payload,
-    } as any)
+      payload: { ...next.payload, userId: 'A' },
+    })
+    expect(f.pin).toHaveBeenCalledTimes(2)
     expect(f.env).toHaveBeenLastCalledWith('B', 'ws')
     expect(f.start).toHaveBeenLastCalledWith(expect.objectContaining({ userId: 'B' }))
   }
