@@ -30,7 +30,7 @@ describe('/api/files/presigned', () => {
     )
   }
 
-  it.each(['s3', 'azure', 'vercel'] as const)(
+  it.each(['s3', 'vercel'] as const)(
     'binds a %s profile upload receipt to its actor, provider and object',
     async (storageProvider) => {
       setupFileApiMocks({ cloudEnabled: true, storageProvider })
@@ -40,6 +40,10 @@ describe('/api/files/presigned', () => {
       )
       expect(response.status).toBe(200)
       const data = await response.json()
+      expect(data.fileInfo.key).toMatch(/^profile-pictures\/user-123\/[^/]+\.png$/)
+      expect(data.fileInfo.path).toBe(
+        `/api/files/serve/${storageProvider}/${encodeURIComponent(data.fileInfo.key)}?context=general`
+      )
       const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
       expect(await verifyUploadToken(data.clientUploadAuthorization)).toMatchObject({
         provider: storageProvider,
@@ -50,6 +54,19 @@ describe('/api/files/presigned', () => {
       })
     }
   )
+
+  it.each([
+    ['profile-pictures', 5 * 1024 * 1024, 200],
+    ['profile-pictures', 5 * 1024 * 1024 + 1, 400],
+    ['general', 100 * 1024 * 1024, 200],
+  ] as const)('enforces the upload limit for %s at %s bytes', async (purpose, fileSize, status) => {
+    setupFileApiMocks({ cloudEnabled: true, storageProvider: 's3' })
+    const response = await presign(
+      body({ fileSize, fileName: 'photo.webp', contentType: 'image/webp' }),
+      purpose
+    )
+    expect(response.status).toBe(status)
+  })
 
   it('returns local upload metadata when cloud storage is disabled', async () => {
     setupFileApiMocks({ cloudEnabled: false, storageProvider: 's3' })

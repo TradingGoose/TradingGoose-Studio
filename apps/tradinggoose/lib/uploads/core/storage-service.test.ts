@@ -64,9 +64,18 @@ describe('storage-service', () => {
       expect(JSON.stringify(data)).not.toContain(accountKey)
       expect(JSON.stringify(data)).not.toContain('server-only-credential')
       expect(data.storageProvider).toBe('azure')
-      expect(data.directUploadSupported).toBe(mode !== 'connection-sas')
+      expect(data.directUploadSupported).toBe(false)
+      expect(data.presignedUrl).toBe('')
+      const general = await POST(
+        new NextRequest('http://localhost/api/files/presigned?type=general', {
+          method: 'POST',
+          body: JSON.stringify({ fileName: 'avatar.png', contentType: 'image/png', fileSize: 4 }),
+        })
+      )
+      const direct = await general.json()
+      expect(direct.directUploadSupported).toBe(mode !== 'connection-sas')
       if (mode === 'connection-sas') {
-        expect(data.presignedUrl).toBe('')
+        expect(direct.presignedUrl).toBe('')
         const image = await uploadFile({
           file: Buffer.from('logo'),
           fileName: 'avatar.png',
@@ -78,12 +87,12 @@ describe('storage-service', () => {
         expect(upload).toHaveBeenCalledOnce()
         expect(upload.mock.contexts[0]).toHaveProperty('url', expect.stringContaining(sas))
       } else {
-        const url = new URL(data.presignedUrl)
-        expect(url.pathname).toBe(`/profile-pictures/${data.fileInfo.key}`)
+        const url = new URL(direct.presignedUrl)
+        expect(url.pathname).toBe(`/profile-pictures/${direct.fileInfo.key}`)
         expect(url.searchParams.get('sp')).toBe('w')
         expect(url.searchParams.get('sr')).toBe('b')
         expect(url.searchParams.get('sig')).toBeTruthy()
-        expect(data.uploadHeaders['x-ms-blob-type']).toBe('BlockBlob')
+        expect(direct.uploadHeaders['x-ms-blob-type']).toBe('BlockBlob')
         expect(upload).not.toHaveBeenCalled()
       }
     }
@@ -108,7 +117,7 @@ describe('storage-service', () => {
       vi.doMock('./config-resolver', () => ({ getStorageConfig }))
       const { getProfileImageSize } = await import('./storage-service')
       expect(await getProfileImageSize('avatar.png')).toBe(4)
-      expect(getStorageConfig).toHaveBeenCalledWith('profile-pictures')
+      expect(getStorageConfig).toHaveBeenCalledWith('general')
       if (provider === 'local') expect(stat).toHaveBeenCalledWith('/uploads/avatar.png')
       if (provider === 'vercel')
         expect(head).toHaveBeenCalledWith('avatar.png', { token: 'profile-token' })

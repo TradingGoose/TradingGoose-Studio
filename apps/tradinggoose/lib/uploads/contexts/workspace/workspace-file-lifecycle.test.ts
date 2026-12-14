@@ -183,7 +183,11 @@ beforeEach(() => {
     canWrite: id === workspaceId && f.allowed.includes(actor),
   }))
   f.hybrid.mockImplementation(async () => ({ success: !!f.actor, userId: f.actor }))
-  f.read.mockImplementation(async () => ({ statusCode: 200, stream: new Response('content').body }))
+  f.read.mockImplementation(async () => ({
+    statusCode: 200,
+    stream: new Response('content').body,
+    blob: { size: 7 },
+  }))
   f.s3.mockResolvedValue('https://provider.example/s3?native=token')
   f.azure.mockResolvedValue('https://provider.example/azure?native=token')
   f.s3Read.mockResolvedValue(Buffer.from('content'))
@@ -574,7 +578,7 @@ it.each(['report%25.txt', 'report%2e.txt', 'a%2E%252eb.txt'])(
       signal: new AbortController().signal,
     })
     expect(bytes.toString()).toBe('content')
-    expect(f.s3Read).toHaveBeenCalledExactlyOnceWith(file.key, expect.any(Object))
+    expect(f.s3Read).toHaveBeenCalledExactlyOnceWith(file.key, expect.any(Object), undefined)
   }
 )
 
@@ -648,7 +652,8 @@ it.each(
     expect(extractStorageKey(reference)).toBe(exact)
     for (const filePath of [exact, reference]) {
       await expectParsedContent(filePath)
-      expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object))
+      if (provider === 'vercel') expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object))
+      else expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object), undefined)
     }
     const url = await issue('Mistral', reference)
     if (provider === 'vercel') {

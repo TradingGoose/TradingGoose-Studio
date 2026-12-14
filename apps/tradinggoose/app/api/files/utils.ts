@@ -8,6 +8,7 @@ import {
   StorageAccessError,
   sanitizeFileKey,
 } from '@/lib/uploads/utils/file-utils'
+import { INLINE_IMAGE_TYPES } from '@/lib/uploads/utils/validation'
 
 const logger = createLogger('FilesUtils')
 
@@ -59,6 +60,7 @@ export const contentTypeMap: Record<string, string> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
+  webp: 'image/webp',
   // Archive formats
   zip: 'application/zip',
   // Folder format
@@ -122,10 +124,7 @@ export function findLocalFile(filename: string): string | null {
 }
 
 const SAFE_INLINE_TYPES = new Set([
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/gif',
+  ...INLINE_IMAGE_TYPES,
   'application/pdf',
   'text/plain',
   'text/csv',

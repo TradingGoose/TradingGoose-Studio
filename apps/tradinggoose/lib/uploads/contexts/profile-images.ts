@@ -6,12 +6,16 @@ import { APIError } from 'better-auth/api'
 import type { OrganizationOptions } from 'better-auth/plugins/organization'
 import { eq, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
+import {
+  getUploadStorageContext,
+  profilePictureOwner,
+} from '@/lib/uploads/contexts/profile-pictures'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { getServePathPrefix } from '@/lib/uploads/core/storage-client'
 import { deleteFile, getProfileImageSize } from '@/lib/uploads/core/storage-service'
 import { verifyUploadToken } from '@/lib/uploads/core/upload-token'
 import { assertStorageReferenceAccess, StorageAccessError } from '@/lib/uploads/utils/file-utils'
-import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
+import { MAX_PROFILE_PICTURE_SIZE } from '@/lib/uploads/utils/validation'
 import { getBaseUrl } from '@/lib/urls/utils'
 
 const logger = createLogger('ProfileImages')
@@ -21,8 +25,10 @@ export const profileImageWrite = new AsyncLocalStorage<{
   previousLogo?: string | null
 }>()
 
+const profileStorage = getUploadStorageContext('profile-pictures')
+
 export function profileImagePath(key: string) {
-  return `${getServePathPrefix()}${encodeURIComponent(key)}?context=profile-pictures`
+  return `${getServePathPrefix()}${encodeURIComponent(key)}?context=${profileStorage}`
 }
 
 function profileKey(image?: string | null) {
@@ -38,12 +44,11 @@ function profileKey(image?: string | null) {
     const prefix = getServePathPrefix()
     const context = url.searchParams.get('context')
     const key = decodeURIComponent(pathname.slice(prefix.length).replace(/\/$/, ''))
-    assertStorageReferenceAccess(key, 'profile-pictures')
+    assertStorageReferenceAccess(key, profileStorage)
     if (
       !pathname.startsWith(prefix) ||
-      !key ||
-      key.includes('/') ||
-      (context !== null && context !== 'profile-pictures')
+      !profilePictureOwner(key) ||
+      (context !== null && context !== profileStorage)
     )
       throw new StorageAccessError()
     return key
@@ -72,11 +77,12 @@ export async function assertProfileImageUpload(
     !tx ||
     !receipt ||
     receipt.userId !== userId ||
+    profilePictureOwner(key) !== userId ||
     receipt.provider !== getStorageProvider() ||
     receipt.context !== 'profile-pictures' ||
     !Number.isSafeInteger(receipt.size) ||
     receipt.size <= 0 ||
-    receipt.size > MAX_FILE_SIZE ||
+    receipt.size > MAX_PROFILE_PICTURE_SIZE ||
     key !== receipt.pathname
   ) {
     throw new APIError('FORBIDDEN', { message: 'Upload this image before using it in a profile' })
@@ -133,10 +139,10 @@ export function organizationProfileImageHooks(): NonNullable<
   return { beforeCreateOrganization: validate, beforeUpdateOrganization: validate }
 }
 
-export async function removeUnusedProfileImage(image: string | null | undefined) {
+export async function removeUnusedProfileImage(image: string | null | undefined, ownerId?: string) {
   try {
     const key = profileKey(image)
-    if (!key) return
+    if (!key || (ownerId && profilePictureOwner(key) !== ownerId)) return
     await db.transaction(async (tx) => {
       await lockImage(tx, key)
       for (const column of [user.image, organization.logo]) {
@@ -150,7 +156,7 @@ export async function removeUnusedProfileImage(image: string | null | undefined)
           )
         if (rows.some(({ image }) => profileKey(image) === key)) return
       }
-      await deleteFile({ key, context: 'profile-pictures' })
+      await deleteFile({ key, context: profileStorage })
     })
   } catch (error) {
     logger.warn('Unable to clean up an unused profile image', { image, error })

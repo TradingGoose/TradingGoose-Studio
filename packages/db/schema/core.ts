@@ -14,7 +14,10 @@ export const user = pgTable('user', {
   id: text('id').primaryKey(),
   name: text('display_name').notNull(),
   username: text('username').unique(),
-  about: text('about'),
+  profile: json('profile')
+    .$type<{ about: string | null; profileLinks: string[] }>()
+    .notNull()
+    .default({ about: null, profileLinks: [] }),
   email: text('email').notNull().unique(),
   emailVerified: boolean('email_verified').notNull(),
   image: text('image'),

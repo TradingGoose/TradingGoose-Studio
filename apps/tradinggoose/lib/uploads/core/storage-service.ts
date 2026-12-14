@@ -1,5 +1,9 @@
 import { validateDownloadUrl } from '@ai-sdk/provider-utils'
 import { createLogger } from '@/lib/logs/console/logger'
+import {
+  buildProfilePictureKey,
+  getUploadStorageContext,
+} from '@/lib/uploads/contexts/profile-pictures'
 import { USE_AZURE_STORAGE, USE_S3_STORAGE, USE_VERCEL_STORAGE } from '@/lib/uploads/core/setup'
 import { StorageAccessError, sanitizeFileKey } from '@/lib/uploads/utils/file-utils'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -35,6 +39,7 @@ export interface UploadFileOptions {
 export interface DownloadFileOptions {
   key: string
   context?: StorageContext
+  maxBytes?: number
 }
 
 export interface DeleteFileOptions {
@@ -141,7 +146,7 @@ export async function uploadFile(options: UploadFileOptions): Promise<FileInfo> 
 }
 
 export async function getProfileImageSize(key: string) {
-  const config = getStorageConfig('profile-pictures')
+  const config = getStorageConfig(getUploadStorageContext('profile-pictures'))
   if (USE_AZURE_STORAGE) {
     const { getAzureServiceClient } = await import('../providers/azure/azure-client')
     const container = getAzureServiceClient().getContainerClient(config.containerName!)
@@ -168,7 +173,7 @@ export async function getProfileImageSize(key: string) {
  * Download a file from the configured storage provider
  */
 export async function downloadFile(options: DownloadFileOptions): Promise<Buffer> {
-  const { key, context } = options
+  const { key, context, maxBytes } = options
 
   logger.info(`Downloading file: ${key}${context ? ` (context: ${context})` : ''}`)
 
@@ -183,12 +188,12 @@ export async function downloadFile(options: DownloadFileOptions): Promise<Buffer
         accountKey: config.accountKey,
         connectionString: config.connectionString,
       }
-      return downloadFromAzure(key, azureConfig)
+      return downloadFromAzure(key, azureConfig, maxBytes)
     }
 
     if (USE_VERCEL_STORAGE) {
       const { downloadFromVercel } = await import('../providers/vercel/vercel-client')
-      return downloadFromVercel(key, createVercelConfig(config))
+      return downloadFromVercel(key, createVercelConfig(config), maxBytes)
     }
 
     if (USE_S3_STORAGE) {
@@ -197,12 +202,12 @@ export async function downloadFile(options: DownloadFileOptions): Promise<Buffer
         bucket: config.bucket!,
         region: config.region!,
       }
-      return downloadFromS3(key, s3Config)
+      return downloadFromS3(key, s3Config, maxBytes)
     }
   }
 
   const { downloadFile: defaultDownload } = await import('./storage-client')
-  return defaultDownload(key)
+  return defaultDownload(key, maxBytes)
 }
 
 /**
@@ -272,12 +277,18 @@ export async function generatePresignedUploadUrl(
     ...(userId && { userid: userId }),
   }
 
-  const config = getStorageConfig(context)
+  const config = getStorageConfig(getUploadStorageContext(context))
 
-  const timestamp = Date.now()
-  const uniqueId = Math.random().toString(36).substring(2, 9)
-  const safeFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_')
-  const key = `${timestamp}-${uniqueId}-${safeFileName}`
+  let key: string
+  if (context === 'profile-pictures') {
+    if (!userId) throw new Error('Profile uploads require a user ID')
+    key = buildProfilePictureKey(userId, contentType)
+  } else {
+    const timestamp = Date.now()
+    const uniqueId = Math.random().toString(36).substring(2, 9)
+    const safeFileName = fileName.replace(/[^a-zA-Z0-9.-]/g, '_')
+    key = `${timestamp}-${uniqueId}-${safeFileName}`
+  }
 
   if (USE_S3_STORAGE) {
     return generateS3PresignedUrl(

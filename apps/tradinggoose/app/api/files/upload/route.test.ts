@@ -80,6 +80,24 @@ describe('File Upload API Route', () => {
     expect((await import('@/lib/uploads')).StorageService.uploadFile).toHaveBeenCalled()
   })
 
+  it.each([
+    ['image/webp', 5 * 1024 * 1024, 200],
+    ['image/webp', 5 * 1024 * 1024 + 1, 400],
+    ['image/svg+xml', 64, 400],
+  ] as const)(
+    'validates multipart profile uploads of %s at %i bytes',
+    async (type, size, status) => {
+      setupFileApiMocks({ cloudEnabled: true, storageProvider: 'azure' })
+      const response = await postUpload({
+        type: 'profile-pictures',
+        files: [new File([new Uint8Array(size)], 'photo', { type })],
+      })
+      expect(response.status).toBe(status)
+      const storage = await import('@/lib/uploads/core/storage-service')
+      expect(storage.uploadFile).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
+    }
+  )
+
   it('should upload knowledge-base files through the requested storage context', async () => {
     setupFileApiMocks({
       cloudEnabled: true,
@@ -118,7 +136,7 @@ describe('File Upload API Route', () => {
     })
     expect(response.status).toBe(200)
     const data = await response.json()
-    expect(data.path).toBe(`/api/files/serve/${data.key}?context=profile-pictures`)
+    expect(data.path).toBe(`/api/files/serve/${data.key}?context=general`)
     const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
     expect(await verifyUploadToken(data.clientUploadAuthorization)).toMatchObject({
       provider: 'local',

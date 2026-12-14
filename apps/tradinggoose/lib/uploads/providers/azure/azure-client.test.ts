@@ -65,8 +65,11 @@ it.each([
 it('downloads the selected object', async () => {
   const { downloadFromAzure } = await import('./azure-client')
   const file = Buffer.from('downloaded content')
-  f.download.mockResolvedValueOnce({ readableStreamBody: Readable.from([file]) })
-  expect(await downloadFromAzure('file-key')).toEqual(file)
+  f.download.mockResolvedValueOnce({
+    readableStreamBody: Readable.from([file]),
+    contentLength: file.length,
+  })
+  expect(await downloadFromAzure('file-key', undefined, file.length)).toEqual(file)
   expect(f.blob).toHaveBeenCalledWith('file-key')
   expect(f.download).toHaveBeenCalledOnce()
 })
@@ -99,4 +102,12 @@ it.each([
 ])('sanitizes metadata %s to %s', async (input, expected) => {
   const { sanitizeFilenameForMetadata } = await import('./azure-client')
   expect(sanitizeFilenameForMetadata(input)).toBe(expected)
+})
+
+it('bounds the actual bytes when the download length is missing', async () => {
+  const { downloadFromAzure } = await import('./azure-client')
+  const stream = Readable.from([Buffer.alloc(3), Buffer.alloc(3)])
+  f.download.mockResolvedValueOnce({ readableStreamBody: stream })
+  await expect(downloadFromAzure('photo.png', undefined, 5)).rejects.toThrow('maximum size')
+  expect(stream.destroyed).toBe(true)
 })
