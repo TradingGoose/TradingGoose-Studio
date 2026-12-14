@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { Organization } from '@/lib/organization'
-import type { WorkspaceSettingsResponse } from '@/hooks/queries/workspace'
+import { useOrganizationBilling } from '@/hooks/queries/organization'
+import type { WorkspaceBillingOwner } from '@/hooks/queries/workspace'
 import { getClientMessages } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
 import { UsageHeader } from './shared/usage-header'
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   billing: null as Record<string, unknown> | null,
   refetch: vi.fn(),
   mutate: vi.fn(),
+  release: vi.fn(),
 }))
 
 vi.mock('@/lib/auth-client', () => ({
@@ -44,7 +46,7 @@ vi.mock('@/hooks/queries/organization', () => {
   return {
     useOrganizations: () => ({ data: { activeOrganization: mocks.organization } }),
     useOrganization: () => ({ data: mocks.organization, isLoading: false }),
-    useOrganizationBilling: () => ({ data: mocks.billing, isLoading: false }),
+    useOrganizationBilling: vi.fn(() => ({ data: mocks.billing, isLoading: false })),
     useOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
     useAvailableOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
     organizationMutationOptions: {
@@ -54,7 +56,7 @@ vi.mock('@/hooks/queries/organization', () => {
       createOrganization: mutation,
       assignWorkspace: mutation,
       cancelInvitation: mutation,
-      releaseWorkspace: mutation,
+      releaseWorkspace: () => ({ mutationFn: mocks.release }),
     },
   }
 })
@@ -139,26 +141,45 @@ describe('settings localization', () => {
     })
   }
 
+  function billingEditor(
+    billingOwner: WorkspaceBillingOwner = { type: 'organization', organizationId: 'org-1' }
+  ) {
+    return (
+      <WorkspaceBillingOwnerEditor
+        isLoading={false}
+        workspaceSettings={{
+          settings: {
+            workspace: { id: 'ws', ownerId: 'creator', billingOwner, permissions: 'admin' },
+          },
+          permissions: {
+            currentUserPermission: 'admin',
+            users: ['Ana', 'Bert'].map((name, index) => ({
+              userId: `user-${index + 1}`,
+              name,
+              email: `${name}@example.com`,
+              permissionType: 'admin',
+            })),
+          },
+        }}
+      />
+    )
+  }
+
+  async function chooseBillingOption(expected: string[], index: number) {
+    await act(async () => container.querySelector<HTMLElement>('[role="combobox"]')!.click())
+    const options = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+    expect(options.map((option) => option.textContent)).toEqual(expected)
+    await act(async () => {
+      options[index].dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }))
+      options[index].click()
+    })
+  }
+
   it.each([
     ['es', 'Propietario de facturación', 'Organización'],
     ['zh', '账单所有者', '组织'],
   ] as const)('translates the billing owner editor in %s', async (locale, title, organization) => {
-    const workspaceSettings: WorkspaceSettingsResponse = {
-      settings: {
-        workspace: {
-          id: 'workspace-1',
-          ownerId: 'user-1',
-          billingOwner: { type: 'organization', organizationId: 'org-1' },
-          permissions: 'admin',
-        },
-      },
-      permissions: { users: [], currentUserPermission: 'admin' },
-    }
-
-    await render(
-      locale,
-      <WorkspaceBillingOwnerEditor isLoading={false} workspaceSettings={workspaceSettings} />
-    )
+    await render(locale, billingEditor())
 
     expect(container.querySelector('h4')?.textContent).toBe(title)
     expect(container.querySelector('[role="combobox"]')?.textContent).toBe(organization)
@@ -166,6 +187,69 @@ describe('settings localization', () => {
     expect(container.querySelector('label')).toBeNull()
     expect(container.textContent).not.toContain('Choose which admin account')
     expect(container.textContent).not.toContain('User billing must point')
+  })
+
+  it.each([
+    [
+      'admin',
+      [{ userId: 'creator', userName: 'Chris', role: 'member' }],
+      'Return to owner billing · Chris',
+    ],
+    ['owner', [], 'Return to owner billing'],
+  ] as const)(
+    'lets the billing team %s return only to the original creator',
+    async (userRole, members, action) => {
+      mocks.organization = { id: 'other', name: 'Other team', slug: 'other', createdAt: new Date() }
+      mocks.billing = {
+        organizationId: 'org-1',
+        organizationName: 'Design',
+        userRole,
+        members,
+      }
+      await render('en', billingEditor())
+      expect(useOrganizationBilling).toHaveBeenCalledWith('org-1')
+      await chooseBillingOption(['Design', action], 1)
+      expect(mocks.release.mock.calls[0]?.[0]).toEqual({
+        workspaceId: 'ws',
+        organizationId: 'org-1',
+      })
+      expect(mocks.mutate).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    ['org-1', 'member'],
+    ['other', 'owner'],
+  ])(
+    'does not allow a workspace admin to release with role %s/%s',
+    async (organizationId, userRole) => {
+      mocks.billing = { organizationId, userRole }
+      await render('en', billingEditor())
+      expect(container.querySelector('[role="combobox"]')).toBeDisabled()
+    }
+  )
+
+  it('keeps personal admin reassignment on workspace settings', async () => {
+    await render('en', billingEditor({ type: 'user', userId: 'user-1' }))
+    await chooseBillingOption(['Ana', 'Bert'], 1)
+    expect(mocks.mutate.mock.calls[0]?.[0]).toEqual({
+      workspaceId: 'ws',
+      billingOwner: { type: 'user', userId: 'user-2' },
+    })
+    expect(mocks.release).not.toHaveBeenCalled()
+  })
+
+  it('assigns a personal workspace to the active team with a team tier', async () => {
+    mocks.organization = { id: 'team', name: 'Design', slug: 'design', createdAt: new Date() }
+    mocks.billing = {
+      organizationId: 'team',
+      userRole: 'admin',
+      subscriptionTier: { ownerType: 'organization' },
+    }
+    await render('en', billingEditor({ type: 'user', userId: 'user-1' }))
+    await chooseBillingOption(['Ana', 'Bert', 'Design'], 2)
+    expect(mocks.mutate.mock.calls[0]?.[0]).toEqual({ workspaceId: 'ws', organizationId: 'team' })
+    expect(mocks.release).not.toHaveBeenCalled()
   })
 
   it.each(['owner', 'admin', 'member'])(

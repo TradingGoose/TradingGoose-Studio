@@ -12,23 +12,16 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useSession } from '@/lib/auth-client'
+import type { MemberUsageData } from '@/lib/billing/core/organization'
 import { createLogger } from '@/lib/logs/console/logger'
 import {
   organizationMutationOptions,
   useOrganizationBilling,
   useOrganizations,
 } from '@/hooks/queries/organization'
-import {
-  type WorkspaceBillingOwner,
-  type WorkspaceSettingsResponse,
-  workspaceMutationOptions,
-} from '@/hooks/queries/workspace'
+import { type WorkspaceSettingsResponse, workspaceMutationOptions } from '@/hooks/queries/workspace'
 
 const logger = createLogger('WorkspaceBillingOwnerEditor')
-
-function getBillingOwnerValue(billingOwner: WorkspaceBillingOwner): string {
-  return billingOwner.type === 'organization' ? 'organization' : `user:${billingOwner.userId}`
-}
 
 interface WorkspaceBillingOwnerEditorProps {
   isLoading: boolean
@@ -40,65 +33,86 @@ export function WorkspaceBillingOwnerEditor({
   workspaceSettings,
 }: WorkspaceBillingOwnerEditorProps) {
   const copy = useTranslations('workspace.settingsModal.subscription.billingOwner')
+  const teamCopy = useTranslations('workspace.settingsModal.team.billing')
   const { data: session } = useSession()
-  const { data: organizationsData } = useOrganizations()
+  const workspace = workspaceSettings?.settings?.workspace
+  const teamId =
+    workspace?.billingOwner.type === 'organization' ? workspace.billingOwner.organizationId : null
+  const { data: organizations } = useOrganizations({ enabled: !teamId })
+  const activeOrganization = organizations?.activeOrganization
+  const organizationId = teamId ?? activeOrganization?.id ?? ''
+  const { data, isError, isPlaceholderData } = useOrganizationBilling(organizationId)
+  const billing =
+    !isError && !isPlaceholderData && data?.organizationId === organizationId ? data : null
   const [error, setError] = useState<string | null>(null)
   const changeLockRef = useRef(false)
   const queryClient = useQueryClient()
   const updateWorkspaceSettings = useMutation(workspaceMutationOptions.updateSettings(queryClient))
 
-  const workspace = workspaceSettings?.settings?.workspace
-  const currentValue = workspace ? getBillingOwnerValue(workspace.billingOwner) : ''
-  const admins =
-    workspaceSettings?.permissions?.users?.filter((user) => user.permissionType === 'admin') ?? []
-  const activeOrganization = organizationsData?.activeOrganization ?? null
-  const { data: organizationBilling } = useOrganizationBilling(activeOrganization?.id || '')
-  const currentOwnerUser = admins.find((admin) => `user:${admin.userId}` === currentValue) ?? null
-  const assignWorkspaceToOrganization = useMutation(
-    organizationMutationOptions.assignWorkspace(queryClient)
+  const changeOrganizationBilling = useMutation(
+    teamId
+      ? organizationMutationOptions.releaseWorkspace(queryClient)
+      : organizationMutationOptions.assignWorkspace(queryClient)
   )
-  const isPending = updateWorkspaceSettings.isPending || assignWorkspaceToOrganization.isPending
-  const canAssignOrganizationBilling = Boolean(
-    organizationBilling?.organizationId === activeOrganization?.id &&
-      organizationBilling?.subscriptionTier?.ownerType === 'organization'
-  )
+  const isPending = updateWorkspaceSettings.isPending || changeOrganizationBilling.isPending
 
-  if (!workspace || workspace.permissions !== 'admin' || !session?.user?.id) {
-    return null
+  if (!workspace || workspace.permissions !== 'admin' || !session?.user?.id) return null
+
+  const owner = workspace.billingOwner
+  const canRelease = billing?.userRole === 'owner' || billing?.userRole === 'admin'
+  const currentValue = owner.type === 'organization' ? 'organization' : `user:${owner.userId}`
+  const items: { value: string; label: string; disabled?: boolean }[] = []
+  if (owner.type === 'organization') {
+    items.push({ value: currentValue, label: billing?.organizationName || copy('organization') })
+    if (canRelease) {
+      const creator = billing.members?.find(
+        (member: MemberUsageData) => member.userId === workspace.ownerId
+      )
+      items.push({
+        value: `user:${workspace.ownerId}`,
+        label: creator?.userName
+          ? `${teamCopy('returnToOwner')} · ${creator.userName}`
+          : teamCopy('returnToOwner'),
+      })
+    }
+  } else {
+    for (const user of workspaceSettings?.permissions?.users ?? []) {
+      if (user.permissionType === 'admin')
+        items.push({ value: `user:${user.userId}`, label: user.name || user.email || user.userId })
+    }
+    if (!items.some((item) => item.value === currentValue))
+      items.push({ value: currentValue, label: owner.userId, disabled: true })
+    if (activeOrganization?.id)
+      items.push({
+        value: 'organization',
+        label: activeOrganization.name || copy('organization'),
+        disabled: billing?.subscriptionTier?.ownerType !== 'organization',
+      })
   }
 
   const handleChange = async (value: string) => {
     if (value === currentValue || changeLockRef.current || isPending) return
+    if (!items.some((item) => item.value === value && !item.disabled)) {
+      setError(
+        copy(
+          value === 'organization' && !organizationId ? 'noActiveOrganization' : 'invalidSelection'
+        )
+      )
+      return
+    }
 
     changeLockRef.current = true
     setError(null)
 
     try {
-      if (value === 'organization') {
-        if (!activeOrganization?.id) {
-          setError(copy('noActiveOrganization'))
-          return
-        }
-
-        await assignWorkspaceToOrganization.mutateAsync({
-          workspaceId: workspace.id,
-          organizationId: activeOrganization.id,
-        })
-        return
-      }
-
-      const userId = value.slice('user:'.length)
-      if (!value.startsWith('user:') || !userId) {
-        setError(copy('invalidSelection'))
+      if (teamId || value === 'organization') {
+        await changeOrganizationBilling.mutateAsync({ workspaceId: workspace.id, organizationId })
         return
       }
 
       await updateWorkspaceSettings.mutateAsync({
         workspaceId: workspace.id,
-        billingOwner: {
-          type: 'user',
-          userId,
-        },
+        billingOwner: { type: 'user', userId: value.slice('user:'.length) },
       })
     } catch (cause) {
       logger.error('Failed to update workspace billing owner', {
@@ -117,7 +131,7 @@ export function WorkspaceBillingOwnerEditor({
         <h4 id='workspace-billing-owner-title' className='font-medium text-sm'>
           {copy('title')}
         </h4>
-        <p className='text-muted-foreground text-xs'>{copy('description')}</p>
+        {!teamId && <p className='text-muted-foreground text-xs'>{copy('description')}</p>}
       </div>
 
       {error ? (
@@ -130,24 +144,11 @@ export function WorkspaceBillingOwnerEditor({
       <div className='space-y-2'>
         <Select
           value={currentValue}
-          items={[
-            ...admins.map((admin) => ({
-              value: `user:${admin.userId}`,
-              label: admin.name || admin.email || admin.userId,
-            })),
-            ...(workspace.billingOwner.type === 'user' && !currentOwnerUser
-              ? [{ value: currentValue, label: workspace.billingOwner.userId }]
-              : []),
-            ...(activeOrganization?.id
-              ? [{ value: 'organization', label: activeOrganization.name || copy('organization') }]
-              : workspace.billingOwner.type === 'organization'
-                ? [{ value: 'organization', label: copy('organization') }]
-                : []),
-          ]}
+          items={items}
           onValueChange={(value) => {
             if (value !== null) void handleChange(value)
           }}
-          disabled={isLoading || isPending}
+          disabled={isLoading || isPending || (owner.type === 'organization' && !canRelease)}
         >
           <SelectTrigger
             id='workspace-billing-owner'
@@ -158,25 +159,11 @@ export function WorkspaceBillingOwnerEditor({
             <SelectValue placeholder={copy('selectPlaceholder')} />
           </SelectTrigger>
           <SelectContent>
-            {admins.map((admin) => (
-              <SelectItem key={admin.userId} value={`user:${admin.userId}`}>
-                {admin.name || admin.email || admin.userId}
+            {items.map(({ value, label, disabled }) => (
+              <SelectItem key={value} value={value} disabled={disabled}>
+                {label}
               </SelectItem>
             ))}
-            {workspace.billingOwner.type === 'user' && !currentOwnerUser ? (
-              <SelectItem value={currentValue} disabled>
-                {workspace.billingOwner.userId}
-              </SelectItem>
-            ) : null}
-            {activeOrganization?.id ? (
-              <SelectItem value='organization' disabled={!canAssignOrganizationBilling}>
-                {activeOrganization.name || copy('organization')}
-              </SelectItem>
-            ) : workspace.billingOwner.type === 'organization' ? (
-              <SelectItem value='organization' disabled>
-                {copy('organization')}
-              </SelectItem>
-            ) : null}
           </SelectContent>
         </Select>
         {isPending ? (
@@ -184,7 +171,7 @@ export function WorkspaceBillingOwnerEditor({
             {copy('updating')}
           </p>
         ) : null}
-        <p className='text-muted-foreground text-xs'>{copy('billingNotice')}</p>
+        {!teamId && <p className='text-muted-foreground text-xs'>{copy('billingNotice')}</p>}
       </div>
     </div>
   )
