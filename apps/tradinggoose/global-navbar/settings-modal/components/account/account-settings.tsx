@@ -1,13 +1,11 @@
 'use client'
 
-import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, Check, Info, Loader2, Pencil, X } from 'lucide-react'
-import Image from 'next/image'
+import { Check, Info, Loader2, Pencil, X } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { useSaveUsername } from '@/components/auth/username-form'
 import { VerifyCurrentEmail } from '@/components/auth/verify-current-email'
-import { AgentIcon } from '@/components/icons/icons'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -26,9 +24,9 @@ import { sendTelemetry } from '@/lib/telemetry/client'
 import { useProfilePictureUpload } from '@/global-navbar/settings-modal/components/hooks/use-profile-picture-upload'
 import { setTelemetryEnabled } from '@/hooks/queries/general-settings'
 import { useGeneralStore } from '@/stores/settings/general/store'
+import { DEFAULT_AVATAR_SRC, ProfileImageUpload } from '../shared/profile-image-upload'
 
 const logger = createLogger('AccountSettings')
-const DEFAULT_AVATAR_SRC = '/profile/avatar.png'
 
 const toEpochMillis = (value: string | Date | null | undefined): number | null => {
   if (!value) return null
@@ -94,7 +92,6 @@ function ProfileNameField({
       <Label htmlFor={id}>{t(username ? 'username.label' : 'displayName')}</Label>
       {editing ? (
         <form
-          className=''
           onSubmit={save}
           aria-busy={busy}
           onBlur={(event) => {
@@ -249,15 +246,14 @@ export function AccountSettings() {
   const [displayName, setDisplayName] = useState('')
   const email = session?.user?.email ?? ''
   const [profilePictureError, setProfilePictureError] = useState<string | null>(null)
-  const [isDragActive, setIsDragActive] = useState(false)
   const [userImage, setUserImage] = useState<string | null>(null)
   const [avatarVersion, setAvatarVersion] = useState<number | null>(null)
 
-  const updateUserImage = async (imageUrl: string | null) => {
+  const updateUserImage = async (imageUrl: string | null, authorization: string) => {
     try {
       const response = await fetch('/api/users/me/profile', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-profile-upload': authorization },
         body: JSON.stringify({ image: imageUrl }),
       })
 
@@ -290,24 +286,20 @@ export function AccountSettings() {
     }
   }
 
-  const { previewUrl, fileInputRef, handleThumbnailClick, handleFileChange, isUploading } =
-    useProfilePictureUpload({
-      messages: {
-        fileTooLarge: (fileName) =>
-          tAccount('status.profilePictureFileTooLarge', { name: fileName }),
-        unsupportedFormat: (fileName) =>
-          tAccount('status.profilePictureUnsupportedFormat', { name: fileName }),
-        uploadFailed: tAccount('status.unableToUpdateProfilePicture'),
-      },
-      currentImage: userImage,
-      onUpload: async (url) => {
-        await updateUserImage(url)
-        setProfilePictureError(null)
-      },
-      onError: (error) => {
-        setProfilePictureError(error)
-      },
-    })
+  const upload = useProfilePictureUpload({
+    messages: {
+      fileTooLarge: (fileName) => tAccount('status.profilePictureFileTooLarge', { name: fileName }),
+      unsupportedFormat: (fileName) =>
+        tAccount('status.profilePictureUnsupportedFormat', { name: fileName }),
+      uploadFailed: tAccount('status.unableToUpdateProfilePicture'),
+    },
+    currentImage: userImage,
+    onUpload: async (url, authorization) => {
+      await upload.persist(() => updateUserImage(url, authorization))
+      setProfilePictureError(null)
+    },
+    onError: setProfilePictureError,
+  })
 
   useEffect(() => {
     const fetchProfile = async () => {
@@ -399,34 +391,7 @@ export function AccountSettings() {
     setVerification(await requestEmailChangeLink(userId))
   }
 
-  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    event.stopPropagation()
-    setIsDragActive(true)
-  }
-
-  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    event.stopPropagation()
-    const nextTarget = event.relatedTarget as Node | null
-    if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
-      setIsDragActive(false)
-    }
-  }
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    event.stopPropagation()
-    setIsDragActive(false)
-
-    if (event.dataTransfer.files?.length) {
-      const syntheticEvent = {
-        target: { files: event.dataTransfer.files },
-      } as unknown as ChangeEvent<HTMLInputElement>
-      void handleFileChange(syntheticEvent)
-    }
-  }
-
+  const { previewUrl } = upload
   const avatarSrc = useMemo(() => {
     // Keep showing the local preview (blob URL) while uploading.
     if (previewUrl?.startsWith('blob:')) return previewUrl
@@ -446,69 +411,21 @@ export function AccountSettings() {
   return (
     <div className='bg-background py-6 [container-type:inline-size] sm:px-6'>
       <div className='grid grid-cols-1 gap-6 p-6 [@container(min-width:40rem)]:grid-cols-[280px_minmax(0,1fr)]'>
-        <Card className='border-none shadow-none'>
-          <CardHeader className='pb-4'>
-            <CardTitle className='font-semibold text-base'>{tAccount('profilePicture')}</CardTitle>
-          </CardHeader>
-          <CardContent className='space-y-4'>
-            <div
-              className={`group relative flex flex-col items-center justify-center gap-4 rounded-md border-2 border-dashed px-4 py-6 text-center transition-all ${
-                isDragActive
-                  ? 'border-primary bg-primary/10'
-                  : 'border-muted-foreground/35 bg-card hover:border-primary/40 hover:bg-muted/70'
-              }`}
-              onClick={handleThumbnailClick}
-              onDragOver={handleDragOver}
-              onDragLeave={handleDragLeave}
-              onDrop={handleDrop}
-            >
-              <Input
-                type='file'
-                accept='image/png,image/jpeg,image/jpg'
-                className='hidden'
-                ref={fileInputRef}
-                onChange={handleFileChange}
-                disabled={isUploading}
-              />
-              <div className='relative flex h-24 w-24 items-center justify-center overflow-hidden rounded-md border bg-muted shadow-sm'>
-                {avatarSrc ? (
-                  <Image
-                    src={avatarSrc}
-                    alt={displayName || session?.user?.name || tAccount('profilePictureAlt')}
-                    width={96}
-                    height={96}
-                    className='h-full w-full object-cover'
-                  />
-                ) : (
-                  <AgentIcon className='h-10 w-10 text-muted-foreground' />
-                )}
-                {isUploading && (
-                  <div className='absolute inset-0 flex items-center justify-center rounded-md bg-black/40 text-white'>
-                    <Loader2 className='h-5 w-5 animate-spin' />
-                  </div>
-                )}
-              </div>
-              <div className='space-y-1'>
-                <p className='font-medium text-sm'>{tAccount('dropImage')}</p>
-                <p className='text-muted-foreground text-xs'>{tAccount('imageHint')}</p>
-              </div>
-            </div>
-
-            {profilePictureError && (
-              <div className='flex items-start gap-2 rounded-sm border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive text-xs'>
-                <AlertCircle className='mt-0.5 h-4 w-4 flex-none' />
-                <span>{profilePictureError}</span>
-              </div>
-            )}
-          </CardContent>
-        </Card>
+        <ProfileImageUpload
+          label={tAccount('profilePicture')}
+          uploadingLabel={tAccount('uploadingImage')}
+          src={avatarSrc}
+          alt={displayName || session?.user?.name || tAccount('profilePictureAlt')}
+          upload={upload}
+          error={profilePictureError}
+        />
         <Card className='border-none shadow-none'>
           <CardHeader className='space-y-1 pb-5'>
             <CardTitle className='font-semibold text-lg'>{tAccount('profileDetails')}</CardTitle>
             <p className='text-muted-foreground text-sm'>{tAccount('profileDetailsDescription')}</p>
           </CardHeader>
           <CardContent className='space-y-5'>
-            <div className='grid grid-cols-2 gap-4'>
+            <div className='grid grid-cols-1 items-end gap-4 sm:grid-cols-2'>
               <ProfileNameField id='displayName' value={displayName} onSave={saveDisplayName} />
               <ProfileNameField
                 id='username'

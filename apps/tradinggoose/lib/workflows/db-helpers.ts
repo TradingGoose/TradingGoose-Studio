@@ -5,13 +5,16 @@ import {
   workflowDeploymentVersion,
   workflowEdges,
   workflowSubflows,
+  workspace,
 } from '@tradinggoose/db'
 import type { Edge } from '@xyflow/react'
 import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import * as Y from 'yjs'
+import { resolveApiKeyForDeployment } from '@/lib/api-key/service'
 import { reconcilePublishedChatsForDeploymentTx } from '@/lib/chat/published-deployment'
 import { createLogger } from '@/lib/logs/console/logger'
+import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
 import { inferWorkflowDirectionFromState } from '@/lib/workflows/workflow-direction'
 import {
   beginRealtimeMutationTransaction,
@@ -944,13 +947,39 @@ export async function saveWorkflowYjsDocToDb(
   }
 }
 
+export async function lockWorkflowDeployment(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  workflowId: string,
+  actorUserId: string,
+  pinnedApiKeyId: string
+) {
+  const [initial] = await tx.select().from(workflow).where(eq(workflow.id, workflowId))
+  if (!initial?.workspaceId) throw new Error('Workflow not found')
+  const [parent] = await tx
+    .select({ id: workspace.id })
+    .from(workspace)
+    .where(eq(workspace.id, initial.workspaceId))
+    .for('update')
+  const [current] = await tx.select().from(workflow).where(eq(workflow.id, workflowId))
+  if (
+    !parent ||
+    !current ||
+    current.workspaceId !== parent.id ||
+    !(await hasWorkspaceAdminAccess(actorUserId, parent.id, tx))
+  )
+    throw new Error('Workspace admin access required')
+  if (!(await resolveApiKeyForDeployment(pinnedApiKeyId, actorUserId, parent.id, tx)))
+    throw new Error('Select a valid API key before deploying.')
+  return current
+}
+
 /**
  * Deploy a workflow by creating a new deployment version
  */
 export async function deployWorkflow(params: {
   workflowId: string
   deployedBy: string // User ID of the person deploying
-  pinnedApiKeyId?: string
+  pinnedApiKeyId: string
   includeDeployedState?: boolean
   workflowName?: string
   workflowOwnerId?: string
@@ -983,6 +1012,7 @@ export async function deployWorkflow(params: {
     const now = new Date()
 
     const deploymentRecord = await db.transaction(async (tx) => {
+      await lockWorkflowDeployment(tx, workflowId, deployedBy, pinnedApiKeyId)
       // Get next version number
       const [{ maxVersion }] = await tx
         .select({ maxVersion: sql`COALESCE(MAX("version"), 0)` })

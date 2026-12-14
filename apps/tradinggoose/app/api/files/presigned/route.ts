@@ -5,7 +5,7 @@ import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { getStorageConfig } from '@/lib/uploads/core/config-resolver'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { generatePresignedUploadUrl, hasCloudStorage } from '@/lib/uploads/core/storage-service'
-import { createVercelUploadToken } from '@/lib/uploads/providers/vercel/upload-token'
+import { createUploadToken } from '@/lib/uploads/core/upload-token'
 import { resolveUploadContext, validateUploadRequest } from '@/lib/uploads/utils/validation'
 import { createErrorResponse } from '@/app/api/files/utils'
 
@@ -116,18 +116,20 @@ export async function POST(request: NextRequest) {
     const storageConfig = getStorageConfig(uploadType)
     const requiresClientUpload = storageProvider === 'vercel'
     const finalPath = `/api/files/serve/${storageProvider}/${encodeURIComponent(presignedUrlResponse.key)}?context=${uploadType}`
-    const clientUploadAuthorization = requiresClientUpload
-      ? await createVercelUploadToken(
-          {
-            pathname: presignedUrlResponse.key,
-            context: uploadType,
-            contentType,
-            size: fileSize,
-            userId: sessionUserId,
-          },
-          3600
-        )
-      : undefined
+    const clientUploadAuthorization =
+      requiresClientUpload || uploadType === 'profile-pictures'
+        ? await createUploadToken(
+            {
+              provider: storageProvider,
+              pathname: presignedUrlResponse.key,
+              context: uploadType,
+              contentType,
+              size: fileSize,
+              userId: sessionUserId,
+            },
+            3600
+          )
+        : undefined
 
     return NextResponse.json({
       fileName,
@@ -145,7 +147,7 @@ export async function POST(request: NextRequest) {
       requiresClientUpload,
       context: uploadType,
       uploadHeaders: presignedUrlResponse.uploadHeaders,
-      directUploadSupported: !requiresClientUpload,
+      directUploadSupported: Boolean(presignedUrlResponse.url),
     })
   } catch (error) {
     logger.error('Error generating presigned URL:', error)

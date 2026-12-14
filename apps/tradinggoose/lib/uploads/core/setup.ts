@@ -18,46 +18,24 @@ const hasAzureConfig = !!(
 // Check if Vercel Blob is configured
 const hasVercelConfig = !!(env.VERCEL_BLOB_READ_WRITE_TOKEN || env.BLOB_READ_WRITE_TOKEN)
 
-function normalizeRequestedStorageProvider(value: string | undefined): StorageProvider | null {
-  switch (value?.toLowerCase()) {
-    case 'local':
-      return 'local'
-    case 's3':
-      return 's3'
-    case 'azure':
-      return 'azure'
-    case 'vercel':
-      return 'vercel'
-    default:
-      return null
-  }
-}
-
 function resolveStorageProvider(): StorageProvider {
-  const requestedProvider = normalizeRequestedStorageProvider(env.STORAGE_PROVIDER)
-
-  if (requestedProvider === 'local') return 'local'
-  if (requestedProvider === 'azure') {
+  if (env.STORAGE_PROVIDER === 'azure') {
     if (hasAzureConfig) return 'azure'
     throw new Error(
       'STORAGE_PROVIDER=azure requires AZURE_STORAGE_CONTAINER_NAME and either AZURE_CONNECTION_STRING or AZURE_ACCOUNT_NAME + AZURE_ACCOUNT_KEY.'
     )
   }
-  if (requestedProvider === 's3') {
+  if (env.STORAGE_PROVIDER === 's3') {
     if (hasS3Config) return 's3'
     throw new Error('STORAGE_PROVIDER=s3 requires S3_BUCKET_NAME and AWS_REGION.')
   }
-  if (requestedProvider === 'vercel') {
+  if (env.STORAGE_PROVIDER === 'vercel') {
     if (hasVercelConfig) return 'vercel'
     throw new Error(
       'STORAGE_PROVIDER=vercel requires BLOB_READ_WRITE_TOKEN or VERCEL_BLOB_READ_WRITE_TOKEN.'
     )
   }
 
-  // Preserve existing implicit preference order for current deployments.
-  if (hasAzureConfig) return 'azure'
-  if (hasS3Config) return 's3'
-  if (hasVercelConfig) return 'vercel'
   return 'local'
 }
 

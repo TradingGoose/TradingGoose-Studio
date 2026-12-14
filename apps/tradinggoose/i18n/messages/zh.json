@@ -1900,6 +1900,7 @@
           "failed": "无法保存用户名。"
         },
         "profilePicture": "个人头像",
+        "uploadingImage": "正在上传图片…",
         "profilePictureAlt": "个人头像",
         "dropImage": "拖放图片或点击上传",
         "imageHint": "PNG 或 JPG 格式，最大 5MB",

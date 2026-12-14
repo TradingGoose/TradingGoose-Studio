@@ -1,9 +1,3 @@
-/**
- * Tests for knowledge base documents API route
- *
- * @vitest-environment node
- */
-
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { recoverInterruptedDocumentsOnRead } from '@/lib/knowledge/documents/claim'
 import {
@@ -11,17 +5,11 @@ import {
   enqueueDocumentProcessingJobs,
   getDocuments,
 } from '@/lib/knowledge/documents/service'
-import {
-  createMockRequest,
-  mockAuth,
-  mockConsoleLogger,
-  mockDrizzleOrm,
-  mockKnowledgeSchemas,
-} from '@/app/api/__test-utils__/utils'
+import { knowledgeBase, mockDocument } from '@/app/api/__test-utils__/knowledge'
+import { jsonRoute, mockAuth, mockConsoleLogger } from '@/app/api/__test-utils__/utils'
 import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
 
 vi.mock('@tradinggoose/db', () => ({ db: {} }))
-mockKnowledgeSchemas()
 vi.mock('@/lib/knowledge/documents/claim', () => ({
   recoverInterruptedDocumentsOnRead: vi.fn(async () => 0),
 }))
@@ -42,74 +30,31 @@ vi.mock('@/lib/knowledge/documents/service', () => ({
   getDocuments: vi.fn(),
   createDocumentRecords: vi.fn(),
   enqueueDocumentProcessingJobs: vi.fn(),
-  bulkDocumentOperation: vi.fn(),
 }))
 
-vi.mock('@/lib/trigger/settings', () => ({
-  TriggerExecutionUnavailableError: class TriggerExecutionUnavailableError extends Error {
-    constructor(
-      message: string,
-      public statusCode = 503
-    ) {
-      super(message)
-      this.name = 'TriggerExecutionUnavailableError'
-    }
-  },
-}))
-
-mockDrizzleOrm()
 mockConsoleLogger()
 
-const mockAuth$ = mockAuth()
+const auth = mockAuth()
 const { GET, POST } = await import('./route')
-const knowledgeBase = {
-  id: 'kb-123',
-  userId: 'user-123',
-  workspaceId: 'workspace-123',
-  embeddingModel: 'text-embedding-3-small',
-}
 
 describe('Knowledge Base Documents API Route', () => {
-  const mockDocument = {
-    id: 'doc-123',
-    knowledgeBaseId: 'kb-123',
+  const validDocumentData = {
     filename: 'test-document.pdf',
     fileUrl: 'https://example.com/test-document.pdf',
     fileSize: 1024,
     mimeType: 'application/pdf',
-    chunkCount: 5,
-    tokenCount: 100,
-    characterCount: 500,
-    processingStatus: 'completed' as const,
-    processingStartedAt: new Date(),
-    processingCompletedAt: new Date(),
-    processingError: null,
-    enabled: true,
-    uploadedAt: new Date(),
-    tag1: null,
-    tag2: null,
-    tag3: null,
-    tag4: null,
-    tag5: null,
-    tag6: null,
-    tag7: null,
-    deletedAt: null,
   }
-
-  beforeEach(() => vi.clearAllMocks())
+  const request = jsonRoute({ GET, POST }, { id: 'kb-123' })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    auth.mockAuthenticatedUser()
+    vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: true, knowledgeBase })
+  })
 
   describe('GET /api/knowledge/[id]/documents', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
-
     it.each(['completed', 'processing'] as const)(
       'returns saved %s documents for an authorized read',
       async (processingStatus) => {
-        mockAuth$.mockAuthenticatedUser()
-        vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-          hasAccess: true,
-          knowledgeBase,
-        })
-
         vi.mocked(recoverInterruptedDocumentsOnRead).mockResolvedValueOnce(0)
         vi.mocked(getDocuments).mockResolvedValue({
           documents: [{ ...mockDocument, processingStatus }],
@@ -120,12 +65,7 @@ describe('Knowledge Base Documents API Route', () => {
             hasMore: false,
           },
         })
-
-        const req = createMockRequest('GET')
-        const response = await GET(req, { params: mockParams })
-        const data = await response.json()
-
-        expect(response.status).toBe(200)
+        const data = await request('GET', 200)
         expect(data.success).toBe(true)
         expect(data.data.documents).toHaveLength(1)
         expect(data.data.documents[0]).toMatchObject({
@@ -149,12 +89,6 @@ describe('Knowledge Base Documents API Route', () => {
     )
 
     it('should include disabled documents when requested', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
       vi.mocked(getDocuments).mockResolvedValue({
         documents: [mockDocument],
         pagination: {
@@ -168,8 +102,7 @@ describe('Knowledge Base Documents API Route', () => {
       const url = 'http://localhost:3000/api/knowledge/kb-123/documents?includeDisabled=true'
       const req = new Request(url, { method: 'GET' }) as any
 
-      const response = await GET(req, { params: mockParams })
-
+      const response = await GET(req, { params: Promise.resolve({ id: 'kb-123' }) })
       expect(response.status).toBe(200)
       expect(vi.mocked(getDocuments)).toHaveBeenCalledWith(
         'kb-123',
@@ -184,115 +117,45 @@ describe('Knowledge Base Documents API Route', () => {
     })
 
     it('should return unauthorized for unauthenticated user', async () => {
-      mockAuth$.mockUnauthenticated()
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      auth.mockUnauthenticated()
+      expect((await request('GET', 401)).error).toBe('Unauthorized')
     })
 
     it('should return not found for non-existent knowledge base', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: false,
-        notFound: true,
-      })
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(data.error).toBe('Knowledge base not found')
+      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: false, notFound: true })
+      expect((await request('GET', 404)).error).toBe('Knowledge base not found')
     })
 
     it('should return unauthorized for knowledge base without access', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: false })
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      expect((await request('GET', 401)).error).toBe('Unauthorized')
       expect(recoverInterruptedDocumentsOnRead).not.toHaveBeenCalled()
     })
 
     it('should handle database errors', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
       vi.mocked(getDocuments).mockRejectedValue(new Error('Database error'))
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(500)
-      expect(data.error).toBe('Failed to fetch documents')
+      expect((await request('GET', 500)).error).toBe('Failed to fetch documents')
     })
 
     it('returns an error when authorized read recovery fails', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase: { ...knowledgeBase, embeddingModel: 'test' },
-      })
       vi.mocked(recoverInterruptedDocumentsOnRead).mockRejectedValueOnce(
         new Error('Document recovery failed')
       )
-      const response = await GET(createMockRequest('GET'), { params: mockParams })
-      expect(response.status).toBe(500)
-      expect(await response.json()).toEqual({ error: 'Failed to fetch documents' })
+      expect(await request('GET', 500)).toEqual({ error: 'Failed to fetch documents' })
       expect(getDocuments).not.toHaveBeenCalled()
     })
   })
 
   describe('POST /api/knowledge/[id]/documents - Single Document', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
-    const validDocumentData = {
-      filename: 'test-document.pdf',
-      fileUrl: 'https://example.com/test-document.pdf',
-      fileSize: 1024,
-      mimeType: 'application/pdf',
-    }
-
     it('should create single document successfully', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
       const createdDocument = {
+        ...validDocumentData,
         documentId: 'doc-123',
-        filename: validDocumentData.filename,
-        fileUrl: validDocumentData.fileUrl,
-        fileSize: validDocumentData.fileSize,
-        mimeType: validDocumentData.mimeType,
         uploadedAt: new Date(),
-        tag1: null,
-        tag2: null,
-        tag3: null,
-        tag4: null,
-        tag5: null,
-        tag6: null,
-        tag7: null,
       }
       vi.mocked(createDocumentRecords).mockResolvedValue([createdDocument])
       vi.mocked(enqueueDocumentProcessingJobs).mockResolvedValue(['pending-document-1'])
-
-      const req = createMockRequest('POST', validDocumentData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('POST', 200, validDocumentData)
       expect(data.success).toBe(true)
       expect(data.data.filename).toBe(validDocumentData.filename)
       expect(data.data.fileUrl).toBe(validDocumentData.fileUrl)
@@ -308,31 +171,19 @@ describe('Knowledge Base Documents API Route', () => {
     })
 
     it('should validate single document data', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
       const invalidData = {
         filename: '', // Invalid: empty filename
         fileUrl: 'invalid-url', // Invalid: not a valid URL
         fileSize: 0, // Invalid: size must be > 0
         mimeType: '', // Invalid: empty mime type
       }
-
-      const req = createMockRequest('POST', invalidData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
+      const data = await request('POST', 400, invalidData)
       expect(data.error).toBe('Invalid request data')
       expect(data.details).toBeDefined()
     })
   })
 
   describe('POST /api/knowledge/[id]/documents - Bulk Documents', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
     const validBulkData = {
       bulk: true,
       documents: [
@@ -357,37 +208,14 @@ describe('Knowledge Base Documents API Route', () => {
     }
 
     it('should create bulk documents successfully', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
-      const createdDocuments = [
-        {
-          documentId: 'doc-1',
-          filename: 'doc1.pdf',
-          fileUrl: 'https://example.com/doc1.pdf',
-          fileSize: 1024,
-          mimeType: 'application/pdf',
-        },
-        {
-          documentId: 'doc-2',
-          filename: 'doc2.pdf',
-          fileUrl: 'https://example.com/doc2.pdf',
-          fileSize: 2048,
-          mimeType: 'application/pdf',
-        },
-      ]
+      const createdDocuments = validBulkData.documents.map((doc, i) => ({
+        ...doc,
+        documentId: `doc-${i + 1}`,
+      }))
 
       vi.mocked(createDocumentRecords).mockResolvedValue(createdDocuments)
       vi.mocked(enqueueDocumentProcessingJobs).mockResolvedValue(['pending-doc-1', 'pending-doc-2'])
-
-      const req = createMockRequest('POST', validBulkData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('POST', 200, validBulkData)
       expect(data.success).toBe(true)
       expect(data.data.total).toBe(2)
       expect(data.data.documentsCreated).toHaveLength(2)
@@ -403,12 +231,6 @@ describe('Knowledge Base Documents API Route', () => {
     })
 
     it('should validate bulk document data', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
       const invalidBulkData = {
         bulk: true,
         documents: [
@@ -425,106 +247,40 @@ describe('Knowledge Base Documents API Route', () => {
           chunkOverlap: 1000, // Invalid: too large
         },
       }
-
-      const req = createMockRequest('POST', invalidBulkData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
+      const data = await request('POST', 400, invalidBulkData)
       expect(data.error).toBe('Invalid request data')
       expect(data.details).toBeDefined()
     })
 
     it('should handle processing errors gracefully', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
-
-      const createdDocuments = [
-        {
-          documentId: 'doc-1',
-          filename: 'doc1.pdf',
-          fileUrl: 'https://example.com/doc1.pdf',
-          fileSize: 1024,
-          mimeType: 'application/pdf',
-        },
-      ]
+      const createdDocuments = [{ ...validBulkData.documents[0], documentId: 'doc-1' }]
 
       vi.mocked(createDocumentRecords).mockResolvedValue(createdDocuments)
       vi.mocked(enqueueDocumentProcessingJobs).mockResolvedValue(['pending-doc-1'])
-
-      const req = createMockRequest('POST', validBulkData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('POST', 200, validBulkData)
       expect(data.success).toBe(true)
     })
   })
 
   describe('POST /api/knowledge/[id]/documents - Authentication & Authorization', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123' })
-    const validDocumentData = {
-      filename: 'test-document.pdf',
-      fileUrl: 'https://example.com/test-document.pdf',
-      fileSize: 1024,
-      mimeType: 'application/pdf',
-    }
-
     it('should return unauthorized for unauthenticated user', async () => {
-      mockAuth$.mockUnauthenticated()
-
-      const req = createMockRequest('POST', validDocumentData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      auth.mockUnauthenticated()
+      expect((await request('POST', 401, validDocumentData)).error).toBe('Unauthorized')
     })
 
     it('should return not found for non-existent knowledge base', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: false,
-        notFound: true,
-      })
-
-      const req = createMockRequest('POST', validDocumentData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(data.error).toBe('Knowledge base not found')
+      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: false, notFound: true })
+      expect((await request('POST', 404, validDocumentData)).error).toBe('Knowledge base not found')
     })
 
     it('should return unauthorized for knowledge base without access', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: false })
-
-      const req = createMockRequest('POST', validDocumentData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      expect((await request('POST', 401, validDocumentData)).error).toBe('Unauthorized')
     })
 
     it('should handle database errors during creation', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({
-        hasAccess: true,
-        knowledgeBase,
-      })
       vi.mocked(createDocumentRecords).mockRejectedValue(new Error('Database error'))
-
-      const req = createMockRequest('POST', validDocumentData)
-      const response = await POST(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(500)
-      expect(data.error).toBe('Database error')
+      expect((await request('POST', 500, validDocumentData)).error).toBe('Database error')
     })
   })
 })

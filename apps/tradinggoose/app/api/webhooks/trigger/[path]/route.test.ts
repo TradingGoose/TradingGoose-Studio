@@ -1,12 +1,14 @@
 // @vitest-environment node
 import { NextResponse } from 'next/server'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  createMockRequest,
-  globalMockData,
-  mockExecutionDependencies,
-} from '@/app/api/__test-utils__/utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMockRequest } from '@/app/api/__test-utils__/utils'
 
+let webhook: Record<string, unknown> | undefined
+const workflow = {
+  id: 'test-workflow-id',
+  userId: 'test-user-id',
+  pinnedApiKeyId: 'test-pinned-api-key-id',
+}
 const closeRedisConnectionMock = vi.fn().mockResolvedValue(undefined)
 const acquireLockMock = vi.fn().mockResolvedValue(true)
 const handleWhatsAppVerificationMock = vi.fn().mockResolvedValue(null)
@@ -38,23 +40,25 @@ vi.mock('@/lib/webhooks/utils', () => ({
   verifyProviderWebhook: vi.fn().mockReturnValue(null),
 }))
 
-vi.mock('drizzle-orm/postgres-js', () => ({
-  drizzle: vi.fn().mockReturnValue({}),
-}))
-
-vi.mock('postgres', () => vi.fn().mockReturnValue({}))
-
 describe('Webhook Trigger API Route', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
     vi.doUnmock('@/lib/webhooks/processor')
 
-    globalMockData.webhooks.length = 0
-    globalMockData.workflows.length = 0
-    globalMockData.schedules.length = 0
+    webhook = undefined
 
-    mockExecutionDependencies()
+    vi.doMock('@tradinggoose/db', async () => {
+      const query = {
+        from: () => query,
+        where: () => query,
+        innerJoin: () => query,
+        limit: () => {
+          return webhook ? [{ webhook, workflow }] : []
+        },
+      }
+      return { ...(await import('@tradinggoose/db/schema')), db: { select: () => query } }
+    })
     vi.doMock('@/lib/trigger/settings', () => ({
       TriggerExecutionUnavailableError: class TriggerExecutionUnavailableError extends Error {
         constructor(
@@ -66,12 +70,6 @@ describe('Webhook Trigger API Route', () => {
         }
       },
     }))
-
-    globalMockData.workflows.push({
-      id: 'test-workflow-id',
-      userId: 'test-user-id',
-      pinnedApiKeyId: 'test-pinned-api-key-id',
-    })
 
     vi.doMock('@/lib/api-key/service', () => ({
       getApiKeyOwnerUserId: vi
@@ -113,15 +111,7 @@ describe('Webhook Trigger API Route', () => {
       billingScopeId: 'billing-scope-1',
     })
 
-    if ((global as any).crypto?.randomUUID) {
-      vi.spyOn(crypto, 'randomUUID').mockRestore()
-    }
-
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('mock-uuid-12345')
-  })
-
-  afterEach(() => {
-    vi.clearAllMocks()
   })
 
   const found = (provider: string, triggerId?: string) => ({
@@ -186,7 +176,7 @@ describe('Webhook Trigger API Route', () => {
         checkServerSideUsageLimits: vi.fn().mockResolvedValue({ isExceeded: false }),
       }))
 
-      globalMockData.webhooks.push({
+      webhook = {
         id: webhookId,
         provider: 'microsoftteams',
         path: 'teams-chat-path',
@@ -194,7 +184,7 @@ describe('Webhook Trigger API Route', () => {
         providerConfig: { triggerId: 'microsoftteams_chat_subscription' },
         workflowId: 'test-workflow-id',
         blockId: 'teams-chat-trigger-id',
-      })
+      }
     })
 
     it('queues a notification batch owned by the stored subscription', async () => {
@@ -272,390 +262,109 @@ describe('Webhook Trigger API Route', () => {
       }))
     })
 
-    /**
-     * Test generic webhook without authentication (default behavior)
-     */
-    it('should process generic webhook without authentication', { timeout: 10_000 }, async () => {
-      // Configure mock data
-      globalMockData.webhooks.push({
+    async function post(
+      providerConfig: { requireAuth: boolean; token?: string; secretHeaderName?: string },
+      headers: Record<string, string> = {}
+    ) {
+      webhook = {
         id: 'generic-webhook-id',
         provider: 'generic',
         path: 'test-path',
         isActive: true,
-        providerConfig: { requireAuth: false },
-        workflowId: 'test-workflow-id',
+        providerConfig,
+        workflowId: workflow.id,
         blockId: 'generic-trigger-id',
         rateLimitCount: 100,
         rateLimitPeriod: 60,
-      })
-      globalMockData.workflows.push({
-        id: 'test-workflow-id',
-        userId: 'test-user-id',
-        pinnedApiKeyId: 'test-pinned-api-key-id',
-      })
+      }
+      const req = createMockRequest(
+        'POST',
+        { event: 'test', id: 'test-123' },
+        { 'Content-Type': 'application/json', ...headers }
+      )
+      if (headers.Authorization)
+        Object.defineProperty(req, 'url', {
+          value: 'http://localhost:3000/api/webhooks/trigger/test-path?validationToken=collision',
+        })
+      const { POST } = await import('./route')
+      return POST(req, { params: Promise.resolve({ path: 'test-path' }) })
+    }
 
-      const req = createMockRequest('POST', { event: 'test', id: 'test-123' })
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      // Should succeed (200 OK with webhook processed message)
+    it('should process generic webhook without authentication', { timeout: 10_000 }, async () => {
+      const response = await post({ requireAuth: false })
       expect(response.status).toBe(200)
-
-      const data = await response.json()
-      expect(data.message).toBe('Webhook processed')
+      expect((await response.json()).message).toBe('Webhook processed')
     })
 
     it('returns 503 when execution admission fails', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: false },
-        workflowId: 'test-workflow-id',
-        blockId: 'generic-trigger-id',
-      })
       enqueuePendingExecutionMock.mockRejectedValueOnce(new Error('Trigger admission failed'))
-
-      const req = createMockRequest('POST', { event: 'test', id: 'test-123' })
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params: Promise.resolve({ path: 'test-path' }) })
-
+      const response = await post({ requireAuth: false })
       expect(response.status).toBe(503)
       await expect(response.json()).resolves.toEqual({ message: 'Internal server error' })
     })
 
-    /**
-     * Test generic webhook with Bearer token authentication (no custom header)
-     */
     it('should authenticate with Bearer token when no custom header is configured', async () => {
-      // Configure mock data with Bearer token
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: true, token: 'test-token-123' },
-        workflowId: 'test-workflow-id',
-        blockId: 'generic-trigger-id',
-      })
-      globalMockData.workflows.push({
-        id: 'test-workflow-id',
-        userId: 'test-user-id',
-        pinnedApiKeyId: 'test-pinned-api-key-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer test-token-123',
-      }
-      const req = createMockRequest('POST', { event: 'bearer.test' }, headers)
-      Object.defineProperty(req, 'url', {
-        value: 'http://localhost:3000/api/webhooks/trigger/test-path?validationToken=collision',
-      })
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
+      const response = await post(
+        { requireAuth: true, token: 'test-token-123' },
+        { Authorization: 'Bearer test-token-123' }
+      )
       expect(response.status).toBe(200)
       expect(enqueuePendingExecutionMock).toHaveBeenCalledOnce()
     })
 
-    /**
-     * Test generic webhook with custom header authentication
-     */
     it('should authenticate with custom header when configured', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: {
-          requireAuth: true,
-          token: 'secret-token-456',
-          secretHeaderName: 'X-Custom-Auth',
-        },
-        workflowId: 'test-workflow-id',
-        blockId: 'generic-trigger-id',
-      })
-      globalMockData.workflows.push({
-        id: 'test-workflow-id',
-        userId: 'test-user-id',
-        pinnedApiKeyId: 'test-pinned-api-key-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-Custom-Auth': 'secret-token-456',
-      }
-      const req = createMockRequest('POST', { event: 'custom.header.test' }, headers)
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
+      const response = await post(
+        { requireAuth: true, token: 'secret-token-456', secretHeaderName: 'X-Custom-Auth' },
+        { 'X-Custom-Auth': 'secret-token-456' }
+      )
       expect(response.status).toBe(200)
     })
 
-    /**
-     * Test case insensitive Bearer token authentication
-     */
     it('should handle case insensitive Bearer token authentication', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: true, token: 'case-test-token' },
-        workflowId: 'test-workflow-id',
-        blockId: 'generic-trigger-id',
-      })
-      globalMockData.workflows.push({
-        id: 'test-workflow-id',
-        userId: 'test-user-id',
-        pinnedApiKeyId: 'test-pinned-api-key-id',
-      })
-
-      const testCases = [
-        'Bearer case-test-token',
-        'bearer case-test-token',
-        'BEARER case-test-token',
-        'BeArEr case-test-token',
-      ]
-
-      for (const authHeader of testCases) {
-        const headers = {
-          'Content-Type': 'application/json',
-          Authorization: authHeader,
-        }
-        const req = createMockRequest('POST', { event: 'case.test' }, headers)
-        const params = Promise.resolve({ path: 'test-path' })
-
-        const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-        const response = await POST(req, { params })
-
+      for (const scheme of ['Bearer', 'bearer', 'BEARER', 'BeArEr']) {
+        const response = await post(
+          { requireAuth: true, token: 'case-test-token' },
+          { Authorization: `${scheme} case-test-token` }
+        )
         expect(response.status).toBe(200)
       }
     })
 
-    /**
-     * Test case insensitive custom header authentication
-     */
     it('should handle case insensitive custom header authentication', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: {
-          requireAuth: true,
-          token: 'custom-token-789',
-          secretHeaderName: 'X-Secret-Key',
-        },
-        workflowId: 'test-workflow-id',
-        blockId: 'generic-trigger-id',
-      })
-      globalMockData.workflows.push({
-        id: 'test-workflow-id',
-        userId: 'test-user-id',
-        pinnedApiKeyId: 'test-pinned-api-key-id',
-      })
-
-      const testCases = ['X-Secret-Key', 'x-secret-key', 'X-SECRET-KEY', 'x-Secret-Key']
-
-      for (const headerName of testCases) {
-        const headers = {
-          'Content-Type': 'application/json',
-          [headerName]: 'custom-token-789',
-        }
-        const req = createMockRequest('POST', { event: 'custom.case.test' }, headers)
-        const params = Promise.resolve({ path: 'test-path' })
-
-        const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-        const response = await POST(req, { params })
-
+      for (const header of ['X-Secret-Key', 'x-secret-key', 'X-SECRET-KEY', 'x-Secret-Key']) {
+        const response = await post(
+          { requireAuth: true, token: 'custom-token-789', secretHeaderName: 'X-Secret-Key' },
+          { [header]: 'custom-token-789' }
+        )
         expect(response.status).toBe(200)
       }
     })
 
-    /**
-     * Test rejection of wrong Bearer token
-     */
-    it('should reject wrong Bearer token', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: true, token: 'correct-token' },
-        workflowId: 'test-workflow-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer wrong-token',
+    it.each([
+      ['wrong Bearer token', undefined, { Authorization: 'Bearer wrong-token' }],
+      ['wrong custom header token', 'X-Auth-Key', { 'X-Auth-Key': 'wrong-token' }],
+      ['missing authentication when required', undefined, {}],
+      [
+        'Bearer token when custom header is configured',
+        'X-Only-Header',
+        { Authorization: 'Bearer correct-token' },
+      ],
+      ['wrong custom header name', 'X-Expected-Header', { 'X-Wrong-Header': 'correct-token' }],
+    ] satisfies [string, string | undefined, Record<string, string>][])(
+      'should reject %s',
+      async (_, secretHeaderName, headers) => {
+        const response = await post(
+          { requireAuth: true, token: 'correct-token', secretHeaderName },
+          headers
+        )
+        expect(response.status).toBe(401)
+        expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
+        expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
       }
-      const req = createMockRequest('POST', { event: 'wrong.token.test' }, headers)
-      Object.defineProperty(req, 'url', {
-        value: 'http://localhost:3000/api/webhooks/trigger/test-path?validationToken=collision',
-      })
-      const params = Promise.resolve({ path: 'test-path' })
+    )
 
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      expect(response.status).toBe(401)
-      expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
-      expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Test rejection of wrong custom header token
-     */
-    it('should reject wrong custom header token', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: {
-          requireAuth: true,
-          token: 'correct-custom-token',
-          secretHeaderName: 'X-Auth-Key',
-        },
-        workflowId: 'test-workflow-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-Auth-Key': 'wrong-custom-token',
-      }
-      const req = createMockRequest('POST', { event: 'wrong.custom.test' }, headers)
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      expect(response.status).toBe(401)
-      expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
-      expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Test rejection of missing authentication
-     */
-    it('should reject missing authentication when required', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: true, token: 'required-token' },
-        workflowId: 'test-workflow-id',
-      })
-
-      const req = createMockRequest('POST', { event: 'no.auth.test' })
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      expect(response.status).toBe(401)
-      expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
-      expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Test exclusivity - Bearer token should be rejected when custom header is configured
-     */
-    it('should reject Bearer token when custom header is configured', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: {
-          requireAuth: true,
-          token: 'exclusive-token',
-          secretHeaderName: 'X-Only-Header',
-        },
-        workflowId: 'test-workflow-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer exclusive-token', // Correct token but wrong header type
-      }
-      const req = createMockRequest('POST', { event: 'exclusivity.test' }, headers)
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      expect(response.status).toBe(401)
-      expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
-      expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Test wrong custom header name is rejected
-     */
-    it('should reject wrong custom header name', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: {
-          requireAuth: true,
-          token: 'correct-token',
-          secretHeaderName: 'X-Expected-Header',
-        },
-        workflowId: 'test-workflow-id',
-      })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-Wrong-Header': 'correct-token', // Correct token but wrong header name
-      }
-      const req = createMockRequest('POST', { event: 'wrong.header.name.test' }, headers)
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
-      expect(response.status).toBe(401)
-      expect(await response.text()).toContain('Unauthorized - Invalid authentication token')
-      expect(enqueuePendingExecutionMock).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Test authentication required but no token configured
-     */
     it('should reject when auth is required but no token is configured', async () => {
-      globalMockData.webhooks.push({
-        id: 'generic-webhook-id',
-        provider: 'generic',
-        path: 'test-path',
-        isActive: true,
-        providerConfig: { requireAuth: true },
-        workflowId: 'test-workflow-id',
-      })
-      globalMockData.workflows.push({ id: 'test-workflow-id', userId: 'test-user-id' })
-
-      const headers = {
-        'Content-Type': 'application/json',
-        Authorization: 'Bearer any-token',
-      }
-      const req = createMockRequest('POST', { event: 'no.token.config.test' }, headers)
-      const params = Promise.resolve({ path: 'test-path' })
-
-      const { POST } = await import('@/app/api/webhooks/trigger/[path]/route')
-      const response = await POST(req, { params })
-
+      const response = await post({ requireAuth: true }, { Authorization: 'Bearer any-token' })
       expect(response.status).toBe(401)
       expect(await response.text()).toContain(
         'Unauthorized - Authentication required but not configured'

@@ -97,6 +97,7 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@tradinggoose/db/schema', () => ({
+  member: { role: 'member.role', organizationId: 'member.organizationId', userId: 'member.userId' },
   docsEmbeddings: {
     chunkId: 'docsEmbeddings.chunkId',
     chunkText: 'docsEmbeddings.chunkText',
@@ -107,6 +108,7 @@ vi.mock('@tradinggoose/db/schema', () => ({
     embedding: 'docsEmbeddings.embedding',
   },
   permissions: {
+    permissionType: 'permissions.permissionType',
     entityType: 'permissions.entityType',
     entityId: 'permissions.entityId',
     userId: 'permissions.userId',
@@ -128,10 +130,13 @@ vi.mock('@tradinggoose/db/schema', () => ({
   workspace: {
     id: 'workspace.id',
     ownerId: 'workspace.ownerId',
+    billingOwnerType: 'workspace.billingOwnerType',
+    billingOwnerOrganizationId: 'workspace.billingOwnerOrganizationId',
   },
 }))
 
 vi.mock('drizzle-orm', () => ({
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   and: mockAnd,
   eq: mockEq,
   or: mockOr,

@@ -1913,6 +1913,7 @@
           "failed": "Unable to save username."
         },
         "profilePicture": "Profile Picture",
+        "uploadingImage": "Uploading image…",
         "profilePictureAlt": "Profile picture",
         "dropImage": "Drop an image or click to upload",
         "imageHint": "PNG or JPG, max 5MB",

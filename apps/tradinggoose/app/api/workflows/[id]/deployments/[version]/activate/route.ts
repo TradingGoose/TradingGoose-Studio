@@ -5,6 +5,7 @@ import { resolveApiKeyForDeployment } from '@/lib/api-key/service'
 import { reconcilePublishedChatsForDeploymentTx } from '@/lib/chat/published-deployment'
 import { createLogger } from '@/lib/logs/console/logger'
 import { generateRequestId } from '@/lib/utils'
+import { lockWorkflowDeployment } from '@/lib/workflows/db-helpers'
 import { validateWorkflowPermissions } from '@/lib/workflows/utils'
 import { notifyMonitorsReconcile } from '@/app/api/monitors/reconcile'
 import { pauseMonitorsMissingDeployedTrigger } from '@/app/api/monitors/shared'
@@ -57,6 +58,7 @@ export async function POST(
     const now = new Date()
 
     await db.transaction(async (tx) => {
+      await lockWorkflowDeployment(tx, id, actorUserId, matchedKey.id)
       await tx
         .update(workflowDeploymentVersion)
         .set({ isActive: false })

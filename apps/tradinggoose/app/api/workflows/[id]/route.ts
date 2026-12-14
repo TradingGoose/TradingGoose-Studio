@@ -226,7 +226,9 @@ export async function DELETE(
     }
 
     if (
-      !accessContext.isOwner &&
+      (!accessContext.isOwner ||
+        (accessContext.workspaceBillingOwnerType === 'organization' &&
+          !hasWorkflowWriteAccess(accessContext))) &&
       !accessContext.isWorkspaceOwner &&
       accessContext.workspacePermission !== 'admin'
     ) {

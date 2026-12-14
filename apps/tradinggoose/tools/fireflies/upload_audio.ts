@@ -99,7 +99,13 @@ export const firefliesUploadAudioTool: ToolConfig<
             import('@/lib/uploads/core/storage-service'),
           ])
         const file = await resolveAuthorizedWorkspaceFileReference(url, params._context?.userId)
-        if (file) url = await generatePresignedDownloadUrl(file.key, 'workspace', 24 * 60 * 60)
+        if (file)
+          url = await generatePresignedDownloadUrl(
+            file.key,
+            'workspace',
+            24 * 60 * 60,
+            params._context?.userId
+          )
       }
 
       if (!url.startsWith('https://')) {
