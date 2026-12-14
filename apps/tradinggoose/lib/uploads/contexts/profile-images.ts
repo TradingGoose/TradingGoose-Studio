@@ -8,9 +8,10 @@ import { eq, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getStorageProvider } from '@/lib/uploads/core/setup'
 import { getServePathPrefix } from '@/lib/uploads/core/storage-client'
-import { deleteFile, downloadFile } from '@/lib/uploads/core/storage-service'
+import { deleteFile, getProfileImageSize } from '@/lib/uploads/core/storage-service'
 import { verifyUploadToken } from '@/lib/uploads/core/upload-token'
-import { assertStorageReferenceAccess, extractStorageKey } from '@/lib/uploads/utils/file-utils'
+import { assertStorageReferenceAccess, StorageAccessError } from '@/lib/uploads/utils/file-utils'
+import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
 import { getBaseUrl } from '@/lib/urls/utils'
 
 const logger = createLogger('ProfileImages')
@@ -25,23 +26,28 @@ export function profileImagePath(key: string) {
 }
 
 function profileKey(image?: string | null) {
-  if (!image?.includes('/api/files/serve/')) return
+  if (image === undefined || image === null) return
+  if (typeof image !== 'string')
+    throw new APIError('BAD_REQUEST', { message: 'Invalid profile image' })
   const origin = getBaseUrl()
-  const url = new URL(image, origin)
-  if (url.origin !== origin || !url.pathname.startsWith('/api/files/serve/')) return
-  assertStorageReferenceAccess(image, 'profile-pictures')
-  const prefix = getServePathPrefix()
-  const key = extractStorageKey(url.pathname)
-  const context = url.searchParams.get('context')
-  if (
-    !key ||
-    key.includes('/') ||
-    !url.pathname.startsWith(prefix) ||
-    url.pathname.slice(prefix.length).includes('/') ||
-    (context !== null && context !== 'profile-pictures')
-  )
+  try {
+    const url = new URL(image, origin)
+    if (url.origin !== origin || !url.pathname.startsWith('/api/files/serve/')) return
+    const prefix = getServePathPrefix()
+    const context = url.searchParams.get('context')
+    const key = decodeURIComponent(url.pathname.slice(prefix.length))
+    assertStorageReferenceAccess(key, 'profile-pictures')
+    if (
+      !url.pathname.startsWith(prefix) ||
+      !key ||
+      key.includes('/') ||
+      (context !== null && context !== 'profile-pictures')
+    )
+      throw new StorageAccessError()
+    return key
+  } catch {
     throw new APIError('FORBIDDEN', { message: 'Invalid profile image' })
-  return key
+  }
 }
 
 function lockImage(tx: Transaction, key: string) {
@@ -66,15 +72,18 @@ export async function assertProfileImageUpload(
     receipt.userId !== userId ||
     receipt.provider !== getStorageProvider() ||
     receipt.context !== 'profile-pictures' ||
+    !Number.isSafeInteger(receipt.size) ||
+    receipt.size <= 0 ||
+    receipt.size > MAX_FILE_SIZE ||
     key !== receipt.pathname
   ) {
     throw new APIError('FORBIDDEN', { message: 'Upload this image before using it in a profile' })
   }
   await lockImage(tx, key)
   // Cleanup can win the lock before a valid receipt is submitted.
-  await downloadFile({ key, context: 'profile-pictures' }).catch(() => {
+  const size = await getProfileImageSize(key).catch(() => undefined)
+  if (size !== receipt.size)
     throw new APIError('CONFLICT', { message: 'Upload the profile image again' })
-  })
 }
 
 export async function prepareUserImage(
@@ -129,13 +138,15 @@ export async function removeUnusedProfileImage(image: string | null | undefined)
     await db.transaction(async (tx) => {
       await lockImage(tx, key)
       for (const column of [user.image, organization.logo]) {
+        // URL parsing treats backslashes as slashes and strips tabs and line breaks.
+        const path = sql`translate(${column}, ${'\\\t\n\r'}, '/')`
         const rows = await tx
           .select({ image: column })
           .from(column.table)
           .where(
-            sql`strpos(${column}, '/api/files/serve/') > 0 and (strpos(${column}, ${key}) > 0 or strpos(${column}, '%') > 0)`
+            sql`strpos(${path}, 'serve/') > 0 and (strpos(${path}, ${key}) > 0 or strpos(${column}, '%') > 0)`
           )
-        if (rows.some(({ image }) => image && extractStorageKey(image) === key)) return
+        if (rows.some(({ image }) => profileKey(image) === key)) return
       }
       await deleteFile({ key, context: 'profile-pictures' })
     })

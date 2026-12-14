@@ -35,6 +35,7 @@ const f = vi.hoisted(() => ({
   allowed: ['issuer'],
   listError: false,
   provider: 'vercel',
+  appUrl: 'https://studio.example',
   read: vi.fn(),
   put: vi.fn(),
   access: vi.fn(),
@@ -90,7 +91,7 @@ vi.mock('@/lib/billing/storage', () => ({
 }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'b3-test-only-secret' },
-  getEnv: (name: string) => (name === 'NEXT_PUBLIC_APP_URL' ? 'https://studio.example' : undefined),
+  getEnv: (name: string) => (name === 'NEXT_PUBLIC_APP_URL' ? f.appUrl : undefined),
 }))
 vi.mock('@/lib/uploads/core/setup', () => ({
   get USE_S3_STORAGE() {
@@ -156,6 +157,7 @@ beforeEach(() => {
   f.actor = 'issuer'
   f.allowed = ['issuer']
   f.provider = 'vercel'
+  f.appUrl = 'https://studio.example'
   f.listError = false
   f.rows = [
     {
@@ -225,8 +227,13 @@ async function issue(issuer: string, reference = issuer === 'generic' ? key : fi
   expect(result.status).toBe(200)
   return (await result.json()).downloadUrl as string
 }
+async function expectParsedContent(filePath: string) {
+  const response = await parse(request('/api/files/parse', { filePath }))
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({ success: true, output: { content: 'content' } })
+}
 it('B3.8 authorized live raw parse and genuine general-file fallbacks remain usable', async () => {
-  expect((await parse(request('/api/files/parse', { filePath: key }))).status).toBe(200)
+  await expectParsedContent(key)
   expect(f.read).toHaveBeenCalledWith(key, { access: 'private', token: 'mock-blob-token' })
   const general = await download(
     request('/api/files/download', { key: 'general.txt', context: 'general' })
@@ -235,10 +242,7 @@ it('B3.8 authorized live raw parse and genuine general-file fallbacks remain usa
   f.actor = null
   expect((await get(url)).status).toBe(200)
   f.actor = 'issuer'
-  expect(
-    (await parse(request('/api/files/parse', { filePath: '/api/files/serve/vercel/general.txt' })))
-      .status
-  ).toBe(200)
+  await expectParsedContent('/api/files/serve/vercel/general.txt')
   expect(
     (
       await mistral(
@@ -339,6 +343,36 @@ it.each(['s3', 'azure'])(
 const proxy = (reference: string) =>
   `https://studio.example/api/files/serve/vercel/${encodeURIComponent(reference)}`
 const blobUrl = `https://store.private.blob.vercel-storage.com/${key}`
+it.each([
+  'http://localhost:3000',
+  'https://localhost',
+  'https://127.0.0.1',
+  'http://studio.example',
+])(
+  'explains external delivery configuration for %s without changing browser access',
+  async (origin) => {
+    f.appUrl = origin
+    const filePath = `https://store.public.blob.vercel-storage.com/${key}`
+    await expect(issue('Fireflies', filePath)).rejects.toThrow(/public HTTPS/)
+    const response = await mistral(
+      request('/api/tools/mistral/parse', { apiKey: 'mock', filePath })
+    )
+    expect(response.status).toBe(500)
+    expect((await response.json()).error).toMatch(/public HTTPS/)
+    expect(f.external).not.toHaveBeenCalled()
+    expect((await get(await issue('generic'))).status).toBe(200)
+  }
+)
+it('serves the original workspace filename safely in a signed response', async () => {
+  f.rows[0].name = 'a\n"résumé".txt'
+  const url = await issue('generic')
+  f.actor = null
+  const response = await get(url)
+  expect(response.status).toBe(200)
+  expect(response.headers.get('Content-Disposition')).toContain(
+    "filename*=UTF-8''a%0A%22r%C3%A9sum%C3%A9%22.txt"
+  )
+})
 const references = [
   ['raw', key],
   ['omitted context', filePath],
@@ -506,12 +540,20 @@ it.each(['folder/../private', 'folder/%252e%252e/private', 'folder/%255cprivate'
   }
 )
 
+it('signs the exact literal percent key returned by general S3 uploads', async () => {
+  f.provider = 's3'
+  const key = '1730000000000-report%25.txt'
+  await issue('generic', key)
+  expect(f.s3).toHaveBeenCalledWith(key, expect.any(Object), 300)
+})
+
 const filenames = [
   'report#1.txt',
   'report?1.txt',
   'report%1.txt',
   'report%zz.txt',
   'report%23.txt',
+  'report%25.txt',
   'report?workspaceId=other#1%zz.txt',
 ]
 it.each(filenames)(
@@ -529,7 +571,7 @@ it.each(filenames)(
     ]) {
       expect(extractStorageKey(reference)).toBe(exact)
       expect(() => assertStorageReferenceAccess(reference)).not.toThrow()
-      expect((await parse(request('/api/files/parse', { filePath: reference }))).status).toBe(200)
+      await expectParsedContent(reference)
       expect(f.read).toHaveBeenLastCalledWith(exact, {
         access: 'private',
         token: 'mock-blob-token',
@@ -573,7 +615,7 @@ it.each(
     const read = provider === 's3' ? f.s3Read : provider === 'azure' ? f.azureRead : f.read
     expect(extractStorageKey(reference)).toBe(exact)
     for (const filePath of [exact, reference]) {
-      expect((await parse(request('/api/files/parse', { filePath }))).status).toBe(200)
+      await expectParsedContent(filePath)
       expect(read).toHaveBeenLastCalledWith(exact, expect.any(Object))
     }
     const url = await issue('Mistral', reference)
@@ -595,6 +637,8 @@ it.each(
   }
 )
 it.each([
+  `${'/api/files/serve/'.repeat(20)}general.txt`,
+  proxy('a'.repeat(16 * 1024)),
   '/api/files/serve/vercel/broken%zz',
   proxy('/api/files/serve/vercel/broken%zz'),
   'https://store.private.blob.vercel-storage.com/broken%zz',
@@ -602,7 +646,7 @@ it.each([
   '/api/files/serve/vercel/%252fprivate',
   '/api/files/serve/vercel/folder%5Cprivate',
   '/api/files/serve/vercel/folder%00private',
-])('F1 rejects malformed or dangerous encoded layer %s before providers', async (reference) => {
+])('F1 rejects malformed or dangerous encoded layer %# before providers', async (reference) => {
   expect(() => assertStorageReferenceAccess(reference)).toThrow('denied')
   expect((await parse(request('/api/files/parse', { filePath: reference }))).status).toBe(403)
   expect((await download(request('/api/files/download', { key: reference }))).status).toBe(403)
@@ -624,7 +668,7 @@ it('keeps execution files downloadable when the workflow UUID starts with decima
     urls.push((await result.json()).downloadUrl)
   }
   const filePath = proxy(file.key)
-  expect((await parse(request('/api/files/parse', { filePath }))).status).toBe(200)
+  await expectParsedContent(filePath)
   urls.push(await issue('Mistral', filePath))
   const bytes = await downloadFileFromStorage(file, 'request', createLogger('test'), {
     actorUserId: 'issuer',

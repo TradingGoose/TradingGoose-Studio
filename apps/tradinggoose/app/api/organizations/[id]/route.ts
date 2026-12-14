@@ -175,7 +175,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       const updateData: any = { updatedAt: new Date() }
       if (name !== undefined) updateData.name = name.trim()
       if (slug !== undefined) updateData.slug = slug.trim()
-      if (logo !== undefined) updateData.logo = logo || null
+      if (logo !== undefined) updateData.logo = logo === '' ? null : logo
 
       const { updatedOrg, previousLogo } = await db.transaction(async (tx) => {
         const [previous] =

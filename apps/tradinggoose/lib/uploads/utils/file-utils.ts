@@ -8,17 +8,22 @@ import {
 // The explicit package entry avoids Bun's built-in undici shim, which ignores connector hooks.
 import { Agent, fetch as undiciFetch } from 'undici/index.js'
 
+const MAX_REFERENCE_LENGTH = 16 * 1024
+const MAX_PROXY_DEPTH = 5
+
 /**
  * Extract storage key from a file path
  * Unwrap application proxies and native Blob URLs to the same stored pathname.
  */
 export function extractStorageKey(filePath: string): string {
+  if (filePath.length > MAX_REFERENCE_LENGTH) throw new StorageAccessError()
   let path = filePath
-  while (true) {
+  for (let depth = 0; ; depth++) {
     const proxy = path.match(
       /^(?:https?:\/\/[^/]+)?\/api\/files\/serve\/(?:(?:s3|azure|vercel)\/)?(.*)$/i
     )
     if (proxy) {
+      if (depth >= MAX_PROXY_DEPTH) throw new StorageAccessError()
       path = decodeURIComponent(proxy[1].split(/[?#]/)[0])
       continue
     }
@@ -61,7 +66,7 @@ const FILE_CONTEXTS = new Set([
   'workspace',
   'profile-pictures',
 ])
-const ENCODED_PATH_CONTROL = /%(?:2f|5c|00|2e|25)/i
+const ENCODED_PATH_CONTROL = /%(?:25)*(?:2f|5c|00|2e)/i
 
 export class StorageAccessError extends Error {
   readonly status = 403

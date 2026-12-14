@@ -11,6 +11,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { env } from '@/lib/env'
 import { createUploadToken } from '@/lib/uploads/core/upload-token'
+import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
 import { DELETE } from '@/app/api/files/upload/route'
 import { PUT } from '@/app/api/organizations/[id]/route'
 import { PATCH } from '@/app/api/users/me/profile/route'
@@ -27,7 +28,7 @@ const f = vi.hoisted(() => ({
   actor: 'u' as string | null,
   rows: [] as unknown[][],
   commit: vi.fn(),
-  read: vi.fn(),
+  size: vi.fn(),
   advisory: vi.fn(),
   failSave: false,
   failCommit: false,
@@ -86,7 +87,7 @@ vi.mock('@/lib/uploads/core/storage-client', () => ({
 }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({
   deleteFile: f.remove,
-  downloadFile: f.read,
+  getProfileImageSize: f.size,
 }))
 vi.mock('@/lib/billing/validation/seat-management', () => ({}))
 vi.mock('@/lib/workspaces/billing-owner', () => ({}))
@@ -100,7 +101,7 @@ beforeEach(() => {
   f.failSave = false
   f.failCommit = false
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
-  f.read.mockReset().mockResolvedValue(Buffer.alloc(4))
+  f.size.mockReset().mockResolvedValue(4)
   f.advisory.mockReset()
   f.newImage = profileImagePath('new.png')
   f.remove.mockReset()
@@ -130,6 +131,48 @@ const removeDraft = (receipt: string) =>
     })
   )
 
+function saveProfile(owner: string, image: unknown, receipt?: string) {
+  const request = new NextRequest('http://localhost/profile', {
+    method: owner === 'account' ? 'PATCH' : 'PUT',
+    headers: receipt ? { 'x-profile-upload': receipt } : {},
+    body: JSON.stringify({ image, logo: image }),
+  })
+  return owner === 'account'
+    ? PATCH(request)
+    : PUT(request, { params: Promise.resolve({ id: 'team' }) })
+}
+
+it.each(['account', 'team'])(
+  '%s checks normalized references and stored bytes before saving',
+  async (owner) => {
+    f.provider = 'azure'
+    const image = profileImagePath('new.png')
+    const alias = image.replace('serve/', 'ser\tve\\').replace('new', 'n%65w')
+    const receipt = await uploadReceipt({ provider: 'azure' })
+    const save = (value: unknown, token?: string) => {
+      if (owner === 'team') f.rows.push([{ role: 'admin' }])
+      return saveProfile(owner, value, token)
+    }
+    for (const invalid of [{}, false, 0]) expect((await save(invalid)).status).toBe(400)
+    for (const invalid of [
+      'http://[',
+      alias,
+      image.replace('new.png', '%2e%2e%2fsecret'),
+      image.replace('new.png', '%xy'),
+    ]) {
+      expect((await save(invalid)).status).toBe(403)
+    }
+    const oversized = await uploadReceipt({ provider: 'azure', size: MAX_FILE_SIZE + 1 })
+    expect((await save(image, oversized)).status).toBe(403)
+    expect(f.size).not.toHaveBeenCalled()
+    f.size.mockResolvedValueOnce(MAX_FILE_SIZE + 1)
+    expect((await save(image, receipt)).status).toBe(409)
+    expect(f.advisory).toHaveBeenCalledBefore(f.size)
+    expect(f.commit).not.toHaveBeenCalled()
+    expect((await save(alias, receipt)).status).toBe(200)
+  }
+)
+
 it.each(
   ['account', 'team'].flatMap((owner) =>
     ['saved', 'unchanged', 'save-failed', 'commit-failed', 'shared', 'cleanup-failed'].map(
@@ -147,15 +190,7 @@ it.each(
     f.failSave = outcome === 'save-failed'
     f.failCommit = outcome === 'commit-failed'
     if (outcome === 'cleanup-failed') f.remove.mockRejectedValueOnce(new Error('Cleanup failed'))
-    const request = new NextRequest('http://localhost/profile', {
-      method: owner === 'account' ? 'PATCH' : 'PUT',
-      headers: { 'x-profile-upload': await uploadReceipt() },
-      body: JSON.stringify({ image: f.newImage, logo: f.newImage }),
-    })
-    const response =
-      owner === 'account'
-        ? await PATCH(request)
-        : await PUT(request, { params: Promise.resolve({ id: 'team' }) })
+    const response = await saveProfile(owner, f.newImage, await uploadReceipt())
     expect(response.status).toBe(f.failSave || f.failCommit ? 500 : 200)
     if (owner === 'account') expect(f.lock).toHaveBeenCalledWith('no key update')
     if (outcome === 'saved' || outcome === 'cleanup-failed') {
@@ -178,9 +213,13 @@ it.each(
     f.provider = provider
     const receipt = await uploadReceipt({ provider, pathname: 'draft.png' })
     vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(Date.now() + elapsed)
-    f.rows.push([], [{ image: `http://localhost:3000${profileImagePath('draft.png')}&v=2` }])
+    const alias = profileImagePath('draft.png')
+      .replace('serve', 'ser\tve')
+      .replace('draft', 'dra\nft')
+    f.rows.push([], [{ image: `http://localhost:3000${alias}&v=2` }])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).not.toHaveBeenCalled()
+    f.rows.push([{ image: `https://example.com${profileImagePath('draft.png')}` }])
     expect((await removeDraft(receipt)).status).toBe(204)
     expect(f.remove).toHaveBeenCalledExactlyOnceWith({
       key: 'draft.png',
@@ -303,7 +342,7 @@ it.each(['save', 'cleanup'])('keeps team logo binding consistent when %s wins', 
       return release
     })
     .mockReturnValueOnce(held)
-  f.remove.mockImplementation(() => f.read.mockRejectedValue(new Error('Deleted')))
+  f.remove.mockImplementation(() => f.size.mockRejectedValue(new Error('Deleted')))
   const saveFirst = first === 'save'
   if (saveFirst)
     f.commit.mockImplementationOnce(() => f.rows.push([], [{ image: tables.organization[0].logo }]))
@@ -344,6 +383,9 @@ it.each(
     if (entry !== 'native-create') expect((await save(previous)).status).toBe(200)
     const absolute = `http://localhost:3000${f.newImage}`
     expect((await save(absolute)).status).toBe(403)
+    expect((await save(absolute.replace('serve', 'ser\tve'))).status).toBe(403)
+    f.size.mockResolvedValueOnce(5)
+    expect((await save(f.newImage, receipt)).status).toBe(409)
     expect((await save(elapsed ? absolute : f.newImage, receipt)).status).toBe(200)
     expect((await save('https://example.test/avatar.png')).status).toBe(200)
   }

@@ -72,37 +72,14 @@ export async function POST(request: NextRequest) {
     if (!workspaceFile) assertStorageReferenceAccess(validatedData.filePath)
     let fileUrl = validatedData.filePath
 
-    // Check if it's an internal workspace file path
-    if (workspaceFile) {
-      fileUrl = await StorageService.generatePresignedDownloadUrl(
-        workspaceFile.key,
-        'workspace',
+    if (workspaceFile || fileUrl.includes('/api/files/serve/')) {
+      const key = workspaceFile?.key ?? extractStorageKey(fileUrl)
+      fileUrl = await StorageService.generateExternalDownloadUrl(
+        key,
+        workspaceFile ? 'workspace' : inferContextFromKey(key),
         5 * 60,
-        authResult.userId
+        workspaceFile ? authResult.userId : undefined
       )
-    } else if (validatedData.filePath?.includes('/api/files/serve/')) {
-      try {
-        const storageKey = extractStorageKey(validatedData.filePath)
-
-        // Infer context from key pattern
-        const context = inferContextFromKey(storageKey)
-
-        // Generate 5-minute presigned URL for external API access
-        fileUrl = await StorageService.generatePresignedDownloadUrl(storageKey, context, 5 * 60)
-        logger.info(`[${requestId}] Generated presigned URL for ${context} file`)
-      } catch (error) {
-        logger.error(`[${requestId}] Failed to generate presigned URL:`, error)
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              error instanceof StorageAccessError
-                ? error.message
-                : 'Failed to generate file access URL',
-          },
-          { status: error instanceof StorageAccessError ? error.status : 500 }
-        )
-      }
     } else if (validatedData.filePath?.startsWith('/')) {
       // Convert relative path to absolute URL
       const baseUrl = getBaseUrl()

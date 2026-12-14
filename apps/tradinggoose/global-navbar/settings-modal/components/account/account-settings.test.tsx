@@ -160,6 +160,7 @@ describe('AccountSettings localization', () => {
     delete document.documentElement.dataset.telemetryDisabled
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
   afterAll(() => {
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
@@ -442,6 +443,7 @@ describe('AccountSettings localization', () => {
   })
 
   it('localizes display name validation, profile image validation, and password reset status in zh', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
     const copy = getPublicCopy('zh').workspace.settingsModal.account
     await act(async () => {
       renderAccountSettings(root, 'zh')

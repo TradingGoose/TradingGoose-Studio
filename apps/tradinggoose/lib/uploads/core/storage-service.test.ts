@@ -45,6 +45,9 @@ describe('storage-service', () => {
       vi.doUnmock('@/lib/uploads/providers/azure/azure-client')
       const { BlockBlobClient } = await import('@azure/storage-blob')
       const upload = vi.spyOn(BlockBlobClient.prototype, 'upload').mockResolvedValue({} as any)
+      const properties = vi
+        .spyOn(BlockBlobClient.prototype, 'getProperties')
+        .mockResolvedValue({ contentLength: 4 } as any)
       const { POST } = await import('@/app/api/files/presigned/route')
       const response = await POST(
         new NextRequest('http://localhost/api/files/presigned?type=profile-pictures', {
@@ -54,13 +57,16 @@ describe('storage-service', () => {
       )
       expect(response.status).toBe(200)
       const data = await response.json()
+      const { uploadFile, getProfileImageSize } = await import('./storage-service')
+      expect(await getProfileImageSize('avatar.png')).toBe(4)
+      expect(properties.mock.contexts[0]).toHaveProperty('name', 'avatar.png')
+      expect(properties.mock.contexts[0]).toHaveProperty('containerName', config.containerName)
       expect(JSON.stringify(data)).not.toContain(accountKey)
       expect(JSON.stringify(data)).not.toContain('server-only-credential')
       expect(data.storageProvider).toBe('azure')
       expect(data.directUploadSupported).toBe(mode !== 'connection-sas')
       if (mode === 'connection-sas') {
         expect(data.presignedUrl).toBe('')
-        const { uploadFile } = await import('./storage-service')
         const image = await uploadFile({
           file: Buffer.from('logo'),
           fileName: 'avatar.png',
@@ -79,6 +85,37 @@ describe('storage-service', () => {
         expect(url.searchParams.get('sig')).toBeTruthy()
         expect(data.uploadHeaders['x-ms-blob-type']).toBe('BlockBlob')
         expect(upload).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it.each(['local', 's3', 'vercel'])(
+    'reads only %s metadata to bind a profile image',
+    async (provider) => {
+      const stat = vi.fn().mockResolvedValue({ size: 4, isFile: () => true })
+      const head = vi.fn().mockResolvedValue({ size: 4 })
+      const send = vi.fn().mockResolvedValue({ ContentLength: 4 })
+      vi.doMock('fs/promises', () => ({ stat }))
+      vi.doMock('./setup.server', () => ({ UPLOAD_DIR_SERVER: '/uploads' }))
+      vi.doMock('@vercel/blob', () => ({ head }))
+      vi.doMock('../providers/s3/s3-client', () => ({ getS3Client: () => ({ send }) }))
+      vi.doMock('./setup', () => ({
+        USE_AZURE_STORAGE: false,
+        USE_S3_STORAGE: provider === 's3',
+        USE_VERCEL_STORAGE: provider === 'vercel',
+      }))
+      const getStorageConfig = vi.fn(() => ({ bucket: 'profiles', token: 'profile-token' }))
+      vi.doMock('./config-resolver', () => ({ getStorageConfig }))
+      const { getProfileImageSize } = await import('./storage-service')
+      expect(await getProfileImageSize('avatar.png')).toBe(4)
+      expect(getStorageConfig).toHaveBeenCalledWith('profile-pictures')
+      if (provider === 'local') expect(stat).toHaveBeenCalledWith('/uploads/avatar.png')
+      if (provider === 'vercel')
+        expect(head).toHaveBeenCalledWith('avatar.png', { token: 'profile-token' })
+      if (provider === 's3') {
+        const { HeadObjectCommand } = await import('@aws-sdk/client-s3')
+        expect(send.mock.calls[0][0]).toBeInstanceOf(HeadObjectCommand)
+        expect(send.mock.calls[0][0].input).toEqual({ Bucket: 'profiles', Key: 'avatar.png' })
       }
     }
   )
