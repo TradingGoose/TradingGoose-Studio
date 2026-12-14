@@ -12,6 +12,7 @@ import {
   getPrimaryPublicUserUpgradeTier,
   getTierBasePrice,
   getTierUsageAllowanceUsd,
+  type SubscriptionWithTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
 import type { UsageData, UsageLimitInfo } from '@/lib/billing/types'
@@ -145,13 +146,20 @@ export async function resetUserDefaultUsageToOnboardingAllowanceBalance(
 /**
  * Get comprehensive usage data for a user
  */
-export async function getUserUsageData(userId: string): Promise<UsageData> {
+export async function getUserUsageData(
+  userId: string,
+  admitted?: {
+    subscription: SubscriptionWithTier
+    currentUsage?: number
+    onboardingAllowanceUsd?: number
+  }
+): Promise<UsageData> {
   try {
     const [{ billingEnabled, usageWarningThresholdPercent }, userStatsData, subscription] =
       await Promise.all([
         getResolvedBillingSettings(),
         db.select().from(userStats).where(eq(userStats.userId, userId)).limit(1),
-        getEffectiveSubscription(userId),
+        admitted?.subscription ?? getEffectiveSubscription(userId),
       ])
 
     if (userStatsData.length === 0) {
@@ -165,10 +173,9 @@ export async function getUserUsageData(userId: string): Promise<UsageData> {
     }
 
     const stats = userStatsData[0]
-    const unbilledUsage = Number.parseFloat(stats.totalCost?.toString() ?? '0')
     if (!billingEnabled) {
       return {
-        currentUsage: unbilledUsage,
+        currentUsage: Number(stats.totalCost),
         limit: Number.MAX_SAFE_INTEGER,
         percentUsed: 0,
         isWarning: false,
@@ -183,15 +190,17 @@ export async function getUserUsageData(userId: string): Promise<UsageData> {
       throw new Error(`No active personal subscription found for billed user ${userId}`)
     }
 
-    const currentUsage = Number.parseFloat(
-      stats.currentPeriodCost?.toString() ?? stats.totalCost?.toString() ?? '0'
-    )
+    const currentUsage = admitted?.currentUsage ?? Number(stats.currentPeriodCost)
     const lastPeriodCost = Number.parseFloat(stats.lastPeriodCost?.toString() ?? '0')
-    const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
-      subscription,
-      grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
-    })
-    const limit = getConfiguredPersonalUsageLimit(stats.customUsageLimit, minimumLimit)
+    const limit =
+      admitted?.onboardingAllowanceUsd ??
+      getConfiguredPersonalUsageLimit(
+        stats.customUsageLimit,
+        getSubscribedPersonalUsageMinimumLimit({
+          subscription,
+          grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
+        })
+      )
 
     const percentUsed = limit > 0 ? Math.min((currentUsage / limit) * 100, 100) : 0
     const isWarning = percentUsed >= usageWarningThresholdPercent
@@ -316,9 +325,7 @@ export async function updateUserUsageLimit(
     // Get current usage to validate against
 
     if (userStatsRecord.length > 0) {
-      const currentUsage = Number.parseFloat(
-        userStatsRecord[0].currentPeriodCost?.toString() || userStatsRecord[0].totalCost.toString()
-      )
+      const currentUsage = Number(userStatsRecord[0].currentPeriodCost)
 
       // Validate new limit is not below current usage
       if (newLimit < currentUsage) {

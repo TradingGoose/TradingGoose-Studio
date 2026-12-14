@@ -76,7 +76,10 @@ import {
   setSystemOAuthClientIdForRequest,
 } from '@/lib/oauth/system-managed-config'
 import { getOrganizationAccessState } from '@/lib/organization/access'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import {
+  type OrganizationTransaction,
+  withOrganizationAdmission,
+} from '@/lib/organization/admission'
 import { getRegistrationEligibility, markWaitlistEntrySignedUp } from '@/lib/registration/service'
 import {
   REGISTRATION_DISABLED_REASON,
@@ -457,6 +460,13 @@ async function createStripeCustomerForSignedUpUser(user: {
 
 function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
   return organization({
+    schema: {
+      organization: {
+        additionalFields: {
+          updatedAt: { type: 'date', input: false, required: false, onUpdate: () => new Date() },
+        },
+      },
+    },
     allowUserToCreateOrganization: async (user) => {
       const [{ billingEnabled }, hasOrganization] = await Promise.all([
         getBillingGateState(store),
@@ -1085,20 +1095,25 @@ export const auth = betterAuth({
   },
 })
 
+export function createProfileAuth(tx: OrganizationTransaction) {
+  return betterAuth({
+    ...auth.options,
+    database: nativeAuthDatabase(tx),
+    plugins: auth.options.plugins.map((plugin) =>
+      plugin.id === 'organization' ? organizationPlugin(tx) : plugin
+    ),
+  })
+}
+
 // The organization plugin creates the organization and its first owner in separate calls.
 export async function handleProfileWriteWithAuth(request: Request) {
   const session = await getSession(request.headers)
   if (!session?.user.id) return Response.json({ message: 'Unauthorized' }, { status: 401 })
   try {
     return await withOrganizationAdmission({ userId: session.user.id }, async (tx) => {
-      const scoped = betterAuth({
-        ...auth.options,
-        database: nativeAuthDatabase(tx),
-        plugins: auth.options.plugins.map((plugin) =>
-          plugin.id === 'organization' ? organizationPlugin(tx) : plugin
-        ),
-      })
-      const response = await profileImageWrite.run({ tx }, () => scoped.handler(request))
+      const response = await profileImageWrite.run({ tx }, () =>
+        createProfileAuth(tx).handler(request)
+      )
       if (!response.ok) throw response
       return response
     })

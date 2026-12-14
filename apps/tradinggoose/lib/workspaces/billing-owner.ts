@@ -3,6 +3,7 @@ import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
+import type { OrganizationTransaction } from '@/lib/organization/admission'
 import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
 
 type WorkspaceBillingOwnerColumns = Pick<
@@ -90,8 +91,11 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
   }
 }
 
-async function hasOrganizationBilledWorkspaces(organizationId: string): Promise<boolean> {
-  const rows = await db
+async function hasOrganizationBilledWorkspaces(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const rows = await tx
     .select({ id: workspace.id })
     .from(workspace)
     .where(
@@ -124,8 +128,11 @@ async function hasWorkspaceOwnedByBillingOrganization(args: {
   return rows.length > 0
 }
 
-async function hasBlockingOrganizationSubscription(organizationId: string): Promise<boolean> {
-  const rows = await db
+async function hasBlockingOrganizationSubscription(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const rows = await tx
     .select({ id: subscription.id })
     .from(subscription)
     .where(
@@ -153,12 +160,15 @@ export async function assertWorkspaceOwnerCanLeaveBillingOrganization(args: {
   }
 }
 
-export async function assertOrganizationCanBeDeleted(organizationId: string): Promise<void> {
-  if (await hasOrganizationBilledWorkspaces(organizationId)) {
+export async function assertOrganizationCanBeDeleted(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<void> {
+  if (await hasOrganizationBilledWorkspaces(organizationId, tx)) {
     throw new Error('Cannot delete an organization while workspaces are billed to it')
   }
 
-  if (await hasBlockingOrganizationSubscription(organizationId)) {
+  if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
     throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
 }

@@ -96,7 +96,9 @@ export async function getBillingGateState(store: Pick<typeof db, 'select'> = db)
   }
 }
 
-export async function isBillingEnabledForRuntime(): Promise<boolean> {
-  const { billingEnabled } = await getBillingGateState()
+export async function isBillingEnabledForRuntime(
+  store: Pick<typeof db, 'select'> = db
+): Promise<boolean> {
+  const { billingEnabled } = await getBillingGateState(store)
   return billingEnabled
 }

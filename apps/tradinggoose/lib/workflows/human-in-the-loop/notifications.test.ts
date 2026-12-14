@@ -91,6 +91,7 @@ describe('Durable approval notifications', () => {
     expect(mocks.execute).toHaveBeenCalledWith(
       'notify',
       {
+        _context: { toolExecutionId: 'approval' },
         message: 'Review Ada at https://studio.example/resume/workflow/execution',
         endpoint: 'https://studio.example/api/resume/workflow/execution',
         reviewer: 'member',
@@ -197,7 +198,10 @@ describe('Durable approval notifications', () => {
     await dispatchWorkflowPauseNotifications(snapshot(), [
       point({ message: '<loop.index>: <loop.currentItem>' }),
     ])
-    expect(mocks.execute.mock.calls[0][1]).toEqual({ message: '1: second' })
+    expect(mocks.execute.mock.calls[0][1]).toEqual({
+      message: '1: second',
+      _context: { toolExecutionId: 'approval:loop:2' },
+    })
   })
 
   it('isolates failed notifications without changing the checkpoint or skipping later notifications', async () => {

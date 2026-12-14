@@ -3,6 +3,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 import { workflowPauseLinks } from '@/lib/workflows/human-in-the-loop/links'
 import type { WorkflowPausePoint } from '@/lib/workflows/human-in-the-loop/types'
 import { type ExecutorCheckpoint, restoreExecutionContext } from '@/executor/checkpoint'
+import { withBlockToolExecutionContext } from '@/executor/handlers/tool-execution-context'
 import { InputResolver } from '@/executor/resolver/resolver'
 import { executeTool } from '@/tools'
 
@@ -39,7 +40,12 @@ export async function dispatchWorkflowPauseNotifications(
             resolver.resolveInputValue(key, value, block, context),
           ])
         )
-        const result = await executeTool(notification.toolId, params, false, context)
+        const result = await executeTool(
+          notification.toolId,
+          withBlockToolExecutionContext(params, block, context),
+          false,
+          context
+        )
         if (!result.success) throw new Error(result.error ?? 'Notification failed')
       } catch (error) {
         logger.error('Approval notification failed; the workflow remains paused', {

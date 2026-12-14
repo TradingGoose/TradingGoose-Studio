@@ -8,9 +8,10 @@ export const pendingExecutionTask = task({
   retry: { maxAttempts: 10 },
   run: async (payload: PendingExecutionTaskPayload, { ctx, signal }) => {
     const { executePendingExecution } = await import('../pending-execution-worker')
+    const { isWorkflowPendingExecution } = await import('@/lib/execution/pending-execution')
     return executePendingExecution(
       payload,
-      payload.executionType === 'workflow'
+      isWorkflowPendingExecution(payload)
         ? { attempt: `${ctx.run.id}:${ctx.attempt.number}`, signal }
         : undefined
     )
@@ -29,7 +30,8 @@ export const pendingExecutionTask = task({
         await recoverTriggerDocumentOwner(row, ctx.run.id)
       return
     }
-    if (payload.executionType !== 'workflow') return
+    const { isWorkflowPendingExecution } = await import('@/lib/execution/pending-execution')
+    if (!isWorkflowPendingExecution(payload)) return
     const result = await runPromise.catch(() => undefined)
     if (result?.skipped !== 'cancelled_before_dispatch') return
     const { requestCancelledWorkflowSettlement } = await import('@/lib/execution/pending-execution')

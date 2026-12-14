@@ -373,8 +373,10 @@ export async function getActiveStripeBillingTiers(
     .orderBy(asc(systemBillingTier.displayOrder))
 }
 
-export async function getResolvableStripeBillingTiers(): Promise<BillingTierRecord[]> {
-  return db
+export async function getResolvableStripeBillingTiers(
+  store: Pick<typeof db, 'select'> = db
+): Promise<BillingTierRecord[]> {
+  return store
     .select()
     .from(systemBillingTier)
     .where(

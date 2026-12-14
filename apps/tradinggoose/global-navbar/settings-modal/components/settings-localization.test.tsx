@@ -16,6 +16,7 @@ import { WorkspaceBillingOwnerEditor } from './subscription/components/workspace
 import { MemberInvitationCard } from './team-management/components/member-invitation-card/member-invitation-card'
 import { NoOrganizationView } from './team-management/components/no-organization-view/no-organization-view'
 import { TeamSeatsOverview } from './team-management/components/team-seats-overview/team-seats-overview'
+import { TeamUsage } from './team-management/components/team-usage/team-usage'
 import { TeamManagement } from './team-management/team-management'
 
 vi.unmock('next-intl')
@@ -117,6 +118,8 @@ describe('settings localization', () => {
   afterEach(async () => {
     await act(async () => root.unmount())
     queryClient.clear()
+    vi.unstubAllGlobals()
+    window.history.replaceState({}, '', '/')
     container.remove()
     expect(onIntlError).not.toHaveBeenCalled()
   })
@@ -164,6 +167,49 @@ describe('settings localization', () => {
     expect(container.textContent).not.toContain('Choose which admin account')
     expect(container.textContent).not.toContain('User billing must point')
   })
+
+  it.each(['owner', 'admin', 'member'])(
+    'shows individual ledger attribution as read-only usage for %s',
+    async (userRole) => {
+      mocks.billing = {
+        organizationId: 'A',
+        billingEnabled: true,
+        userRole,
+        subscriptionTier: { ...EMPTY_BILLING_TIER_SUMMARY, usageScope: 'individual' },
+        totalSeats: 1,
+        totalCurrentUsage: 6,
+        totalUsageLimit: 20,
+        members: ['Current actor', 'Grant-only actor', 'Former actor'].map((userName, i) => ({
+          userId: `actor-${i}`,
+          userName,
+          userEmail: `actor-${i}@example.com`,
+          currentUsage: i + 1,
+          role: i === 0 ? 'owner' : null,
+        })),
+      }
+      await render(
+        'en',
+        <TeamUsage organizationId='A' isOrganizationOwner={userRole === 'owner'} />
+      )
+      const rows = [...container.querySelectorAll('dl > div')]
+      expect(rows).toHaveLength(userRole === 'member' ? 0 : 3)
+      rows.forEach((row, i) => {
+        expect(row.textContent).toContain(['Current actor', 'Grant-only actor', 'Former actor'][i])
+        expect(row.textContent).toContain(`$${i + 1}.00`)
+        expect(row.querySelector('button, select, [role="combobox"]')).toBeNull()
+      })
+      expect(container.textContent).toContain('1 seat')
+      await render('en', <TeamUsage organizationId='B' isOrganizationOwner />)
+      expect(container.querySelector('dl')).toBeNull()
+      mocks.billing = {
+        ...mocks.billing,
+        subscriptionTier: { ...EMPTY_BILLING_TIER_SUMMARY, usageScope: 'pooled' },
+      }
+      await render('en', <TeamUsage organizationId='A' isOrganizationOwner />)
+      expect(container.querySelector('dl')).toBeNull()
+      expect(container.textContent).not.toContain('Grant-only actor')
+    }
+  )
 
   it.each([
     ['en', 'How this team billing works', 'Owner'],

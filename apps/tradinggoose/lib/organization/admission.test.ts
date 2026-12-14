@@ -17,7 +17,8 @@ const { transaction, seats, tables } = vi.hoisted(() => ({
 }))
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
-  db: { transaction },
+  db: {},
+  organizationAdmissionDb: { transaction },
 }))
 vi.mock('better-auth/adapters/drizzle', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')

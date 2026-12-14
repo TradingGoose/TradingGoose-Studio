@@ -181,9 +181,9 @@ describe('workspace billing owner helpers', () => {
     selectResults.push([{ id: 'workspace-1' }])
     const { assertOrganizationCanBeDeleted } = await import('./billing-owner')
 
-    await expect(assertOrganizationCanBeDeleted('org-1')).rejects.toThrow(
-      'Cannot delete an organization while workspaces are billed to it'
-    )
+    await expect(
+      assertOrganizationCanBeDeleted('org-1', { select: selectMock } as any)
+    ).rejects.toThrow('Cannot delete an organization while workspaces are billed to it')
   })
 
   it('blocks deleting an organization while it still has a billing subscription', async () => {
@@ -191,9 +191,9 @@ describe('workspace billing owner helpers', () => {
     selectResults.push([{ id: 'subscription-1' }])
     const { assertOrganizationCanBeDeleted } = await import('./billing-owner')
 
-    await expect(assertOrganizationCanBeDeleted('org-1')).rejects.toThrow(
-      'Cannot delete an organization while it still has a billing subscription'
-    )
+    await expect(
+      assertOrganizationCanBeDeleted('org-1', { select: selectMock } as any)
+    ).rejects.toThrow('Cannot delete an organization while it still has a billing subscription')
   })
 
   it('blocks downgrading the workspace billing owner away from admin', async () => {

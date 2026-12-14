@@ -6,16 +6,42 @@
  * This file contains unit tests for the knowledge base utility functions,
  * including access checks, document processing, and embedding generation.
  */
-import { document, embedding, knowledgeBase } from '@tradinggoose/db/schema'
+import { document, embedding, knowledgeBase, pendingExecution } from '@tradinggoose/db/schema'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockWorkspaceAccess = vi.hoisted(() => vi.fn())
+const native = vi.hoisted(() => ({ embed: vi.fn(), charge: vi.fn() }))
+vi.mock('@mastra/core/llm', () => ({
+  ModelRouterEmbeddingModel: class {
+    specificationVersion = 'v2'
+    provider = 'fixture'
+    modelId = 'embedding'
+    maxEmbeddingsPerCall = 1
+    supportsParallelCalls = false
+    doEmbed(values: unknown) {
+      return native.embed(values)
+    }
+  },
+}))
+vi.mock('@/lib/mastra/connections', () => ({ resolveConfiguredModel: async () => 'fixture' }))
+vi.mock('@/lib/mastra/registry', () => ({
+  assertListedEmbeddingModel: async () => ({ maxInputTokens: 8191 }),
+}))
+vi.mock('@/lib/mastra/pricing', () => ({
+  calculateNativeCost: async () => ({ total: 1, status: 'reported' }),
+}))
+vi.mock('@/lib/billing/model-usage', () => ({
+  assertModelUsageAllowed: async () => {},
+  beginWorkflowModelUsage: async () => {},
+  recordModelUsage: native.charge,
+}))
 
 vi.mock('drizzle-orm', () => ({
   and: (...args: any[]) => args,
   asc: (...args: any[]) => args,
   desc: (...args: any[]) => args,
   eq: (...args: any[]) => args,
+  ne: (...args: any[]) => args,
   inArray: (...args: any[]) => args,
   isNull: (column: unknown) => [column, null],
   sql: (strings: TemplateStringsArray, ...expr: any[]) => ({ strings, expr }),
@@ -67,10 +93,12 @@ const dbOps: {
 const kbRows: any[] = []
 const docRows: any[] = []
 const chunkRows: any[] = []
+const attemptRows: any[] = []
 const rowsByTable = new Map<unknown, any[]>([
   [knowledgeBase, kbRows],
   [document, docRows],
   [embedding, chunkRows],
+  [pendingExecution, attemptRows],
 ])
 const selectWhere = vi.fn()
 
@@ -90,7 +118,11 @@ vi.mock('@tradinggoose/db', () => ({
       from: (table: unknown) => ({
         where: (condition: unknown) => {
           selectWhere(table, condition, fields)
-          return { limit: (n: number) => rowsByTable.get(table)!.slice(0, n) }
+          return {
+            limit: (n: number) => rowsByTable.get(table)!.slice(0, n),
+            then: (resolve: (rows: any[]) => unknown) =>
+              Promise.resolve(rowsByTable.get(table)!).then(resolve),
+          }
         },
       }),
     }),
@@ -164,6 +196,56 @@ describe('Knowledge Utils', () => {
   })
 
   describe('processDocumentAsync', () => {
+    it.each([false, true])(
+      'stops real embedding requests for a retired document attempt (initially stale=%s)',
+      async (stale) => {
+        kbRows.push({
+          id: 'kb1',
+          workspaceId: 'workspace-1',
+          embeddingModel: 'openai/text-embedding-3-small',
+        })
+        docRows.push({ id: 'doc1', deletedAt: null, processingStatus: 'processing' })
+        if (!stale) attemptRows.push({ id: attempt.id })
+        const { generateEmbeddings } = await import('@/lib/embeddings/utils')
+        const realEmbeddings =
+          await vi.importActual<typeof import('@/lib/embeddings/utils')>('@/lib/embeddings/utils')
+        const { checkDocumentAttempt } = await import('@/lib/knowledge/documents/claim')
+        const realAttempt = await vi.importActual<typeof import('@/lib/knowledge/documents/claim')>(
+          '@/lib/knowledge/documents/claim'
+        )
+        vi.mocked(generateEmbeddings).mockImplementationOnce(realEmbeddings.generateEmbeddings)
+        vi.mocked(checkDocumentAttempt).mockImplementation(realAttempt.checkDocumentAttempt)
+        native.charge.mockImplementation(async (_scope, _usage, cost) => cost)
+        native.embed.mockImplementation(async () => {
+          attemptRows.length = 0
+          docRows[0].processingStatus = 'failed'
+          return { embeddings: [[1]], usage: { tokens: 5 } }
+        })
+        try {
+          await expect(processDocumentAsync(payload, attempt)).rejects.toMatchObject({
+            message: 'Document processing attempt is no longer active',
+            embeddingUsage: { status: stale ? 'unavailable' : 'partial', batches: stale ? 0 : 1 },
+            completedEmbeddings: stale ? [] : [[1]],
+          })
+          expect(native.embed).toHaveBeenCalledTimes(stale ? 0 : 1)
+          expect(native.charge).toHaveBeenCalledTimes(stale ? 0 : 1)
+          if (!stale)
+            expect(native.charge).toHaveBeenCalledWith(
+              expect.objectContaining({ actorUserId: 'actor-1' }),
+              { inputTokens: 5, totalTokens: 5 },
+              { total: 1, status: 'reported' },
+              expect.any(String)
+            )
+          expect(dbOps.insertRecords).toEqual([])
+          expect(dbOps.updatePayloads.map((value) => value.processingStatus)).toEqual([
+            'processing',
+          ])
+        } finally {
+          vi.mocked(checkDocumentAttempt).mockReset()
+        }
+      }
+    )
+
     it('does not insert completed embeddings after native cancellation', async () => {
       kbRows.push({ id: 'kb1', workspaceId: 'workspace-1', embeddingModel: 'kb-embedding-model' })
       docRows.push({ id: 'doc1', deletedAt: null, processingStatus: 'processing' })

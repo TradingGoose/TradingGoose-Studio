@@ -36,6 +36,7 @@ export function waitForBackgroundExecution(
     taskId,
     {
       pendingExecutionId: job.id,
+      source: job.source,
       billingScopeId: job.billingScopeId,
       billingScopeType: job.billingScopeType,
     },

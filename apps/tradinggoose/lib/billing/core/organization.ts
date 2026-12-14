@@ -7,7 +7,7 @@ import {
   user,
   userStats,
 } from '@tradinggoose/db/schema'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { getBillingTierPricing, getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import {
@@ -16,7 +16,6 @@ import {
   getTierUsageAllowanceUsd,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
-import type { BillingTierSummary } from '@/lib/billing/types'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -26,163 +25,45 @@ function roundCurrency(value: number): number {
   return Math.round(value * 100) / 100
 }
 
-function parseLedgerNumber(value: string | number | null | undefined): number {
-  if (value === null || value === undefined) {
-    return 0
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) ? parsed : 0
-}
-
-export interface OrganizationBillingLedgerSnapshot {
-  organizationId: string
-  totalManualExecutions: number
-  totalApiCalls: number
-  totalWebhookTriggers: number
-  totalScheduledExecutions: number
-  totalChatExecutions: number
-  totalTokensUsed: number
-  totalCost: number
-  currentPeriodCost: number
-  lastPeriodCost: number
-  billedOverageThisPeriod: number
-  totalCopilotCost: number
-  currentPeriodCopilotCost: number
-  lastPeriodCopilotCost: number
-  totalCopilotTokens: number
-  totalCopilotCalls: number
-  billingBlocked: boolean
-  lastActive: Date
-  createdAt: Date
-  updatedAt: Date
-}
-
-export interface OrganizationMemberBillingLedgerSnapshot {
-  organizationId: string
-  userId: string
-  totalManualExecutions: number
-  totalApiCalls: number
-  totalWebhookTriggers: number
-  totalScheduledExecutions: number
-  totalChatExecutions: number
-  totalTokensUsed: number
-  totalCost: number
-  currentPeriodCost: number
-  lastPeriodCost: number
-  totalCopilotCost: number
-  currentPeriodCopilotCost: number
-  lastPeriodCopilotCost: number
-  totalCopilotTokens: number
-  totalCopilotCalls: number
-  lastActive: Date
-  createdAt: Date
-  updatedAt: Date
-}
-
-export async function getOrganizationBillingLedger(
-  organizationId: string
-): Promise<OrganizationBillingLedgerSnapshot | null> {
-  const organizationRows = await db
+export async function getOrganizationBillingLedger(organizationId: string) {
+  const [team] = await db
     .select({ id: organization.id })
     .from(organization)
     .where(eq(organization.id, organizationId))
     .limit(1)
+  if (!team) return null
 
-  if (organizationRows.length === 0) {
-    return null
-  }
-
-  const ledgerRows = await db
-    .select()
-    .from(organizationBillingLedger)
-    .where(eq(organizationBillingLedger.organizationId, organizationId))
-    .limit(1)
-
-  if (ledgerRows.length === 0) {
-    await db
-      .insert(organizationBillingLedger)
-      .values({
-        organizationId,
-      })
-      .onConflictDoNothing({
-        target: [organizationBillingLedger.organizationId],
-      })
-
-    const seededRows = await db
+  const read = () =>
+    db
       .select()
       .from(organizationBillingLedger)
       .where(eq(organizationBillingLedger.organizationId, organizationId))
       .limit(1)
-
-    if (seededRows.length === 0) {
-      return null
-    }
-
-    return mapOrganizationBillingLedgerRow(seededRows[0])
-  }
-
-  return mapOrganizationBillingLedgerRow(ledgerRows[0])
-}
-
-function mapOrganizationBillingLedgerRow(
-  row: typeof organizationBillingLedger.$inferSelect
-): OrganizationBillingLedgerSnapshot {
-  return {
-    organizationId: row.organizationId,
-    totalManualExecutions: row.totalManualExecutions,
-    totalApiCalls: row.totalApiCalls,
-    totalWebhookTriggers: row.totalWebhookTriggers,
-    totalScheduledExecutions: row.totalScheduledExecutions,
-    totalChatExecutions: row.totalChatExecutions,
-    totalTokensUsed: row.totalTokensUsed,
-    totalCost: parseLedgerNumber(row.totalCost),
-    currentPeriodCost: parseLedgerNumber(row.currentPeriodCost),
-    lastPeriodCost: parseLedgerNumber(row.lastPeriodCost),
-    billedOverageThisPeriod: parseLedgerNumber(row.billedOverageThisPeriod),
-    totalCopilotCost: parseLedgerNumber(row.totalCopilotCost),
-    currentPeriodCopilotCost: parseLedgerNumber(row.currentPeriodCopilotCost),
-    lastPeriodCopilotCost: parseLedgerNumber(row.lastPeriodCopilotCost),
-    totalCopilotTokens: row.totalCopilotTokens,
-    totalCopilotCalls: row.totalCopilotCalls,
-    billingBlocked: row.billingBlocked,
-    lastActive: row.lastActive,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  }
-}
-
-export async function getOrganizationMemberBillingLedger(
-  organizationId: string,
-  userId: string
-): Promise<OrganizationMemberBillingLedgerSnapshot | null> {
-  const ledgerRows = await db
-    .select()
-    .from(organizationMemberBillingLedger)
-    .where(
-      and(
-        eq(organizationMemberBillingLedger.organizationId, organizationId),
-        eq(organizationMemberBillingLedger.userId, userId)
-      )
-    )
-    .limit(1)
-
-  if (ledgerRows.length === 0) {
+  let [row] = await read()
+  if (!row) {
     await db
-      .insert(organizationMemberBillingLedger)
-      .values({
-        organizationId,
-        userId,
-      })
-      .onConflictDoNothing({
-        target: [
-          organizationMemberBillingLedger.organizationId,
-          organizationMemberBillingLedger.userId,
-        ],
-      })
+      .insert(organizationBillingLedger)
+      .values({ organizationId })
+      .onConflictDoNothing({ target: [organizationBillingLedger.organizationId] })
+    ;[row] = await read()
+  }
+  if (!row) return null
+  return {
+    currentPeriodCost: Number(row.currentPeriodCost),
+    lastPeriodCost: Number(row.lastPeriodCost),
+    billedOverageThisPeriod: Number(row.billedOverageThisPeriod),
+    currentPeriodCopilotCost: Number(row.currentPeriodCopilotCost),
+    lastPeriodCopilotCost: Number(row.lastPeriodCopilotCost),
+    totalCost: Number(row.totalCost),
+    totalCopilotCost: Number(row.totalCopilotCost),
+    billingBlocked: row.billingBlocked,
+  }
+}
 
-    const seededRows = await db
-      .select()
+export async function getOrganizationMemberBillingLedger(organizationId: string, userId: string) {
+  const read = () =>
+    db
+      .select({ currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost })
       .from(organizationMemberBillingLedger)
       .where(
         and(
@@ -191,85 +72,35 @@ export async function getOrganizationMemberBillingLedger(
         )
       )
       .limit(1)
-
-    if (seededRows.length === 0) {
-      return null
-    }
-
-    return mapOrganizationMemberBillingLedgerRow(seededRows[0])
+  let [row] = await read()
+  if (!row) {
+    await db
+      .insert(organizationMemberBillingLedger)
+      .values({ organizationId, userId })
+      .onConflictDoNothing({
+        target: [
+          organizationMemberBillingLedger.organizationId,
+          organizationMemberBillingLedger.userId,
+        ],
+      })
+    ;[row] = await read()
   }
-
-  return mapOrganizationMemberBillingLedgerRow(ledgerRows[0])
+  return row ? { currentPeriodCost: Number(row.currentPeriodCost) } : null
 }
 
-export async function getOrganizationMemberBillingLedgers(
-  organizationId: string
-): Promise<OrganizationMemberBillingLedgerSnapshot[]> {
+async function getOrganizationMemberBillingLedgers(organizationId: string) {
   const rows = await db
-    .select()
+    .select({
+      userId: organizationMemberBillingLedger.userId,
+      currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost,
+      lastActive: organizationMemberBillingLedger.lastActive,
+    })
     .from(organizationMemberBillingLedger)
     .where(eq(organizationMemberBillingLedger.organizationId, organizationId))
-
-  return rows.map(mapOrganizationMemberBillingLedgerRow)
+  return rows.map((row) => ({ ...row, currentPeriodCost: Number(row.currentPeriodCost) }))
 }
 
-function mapOrganizationMemberBillingLedgerRow(
-  row: typeof organizationMemberBillingLedger.$inferSelect
-): OrganizationMemberBillingLedgerSnapshot {
-  return {
-    organizationId: row.organizationId,
-    userId: row.userId,
-    totalManualExecutions: row.totalManualExecutions,
-    totalApiCalls: row.totalApiCalls,
-    totalWebhookTriggers: row.totalWebhookTriggers,
-    totalScheduledExecutions: row.totalScheduledExecutions,
-    totalChatExecutions: row.totalChatExecutions,
-    totalTokensUsed: row.totalTokensUsed,
-    totalCost: parseLedgerNumber(row.totalCost),
-    currentPeriodCost: parseLedgerNumber(row.currentPeriodCost),
-    lastPeriodCost: parseLedgerNumber(row.lastPeriodCost),
-    totalCopilotCost: parseLedgerNumber(row.totalCopilotCost),
-    currentPeriodCopilotCost: parseLedgerNumber(row.currentPeriodCopilotCost),
-    lastPeriodCopilotCost: parseLedgerNumber(row.lastPeriodCopilotCost),
-    totalCopilotTokens: row.totalCopilotTokens,
-    totalCopilotCalls: row.totalCopilotCalls,
-    lastActive: row.lastActive,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  }
-}
-
-interface OrganizationUsageData {
-  organizationId: string
-  organizationName: string
-  subscriptionTier: BillingTierSummary | null
-  subscriptionStatus: string | null
-  seatPriceUsd: number
-  seatCount: number | null
-  seatMaximum: number | null
-  seatMode: 'fixed' | 'adjustable' | null
-  totalSeats: number
-  usedSeats: number
-  seatsCount: number
-  totalCurrentUsage: number
-  totalUsageLimit: number
-  warningThresholdPercent: number
-  minimumUsageLimit: number
-  averageUsagePerMember: number
-  billingPeriodStart: Date | null
-  billingPeriodEnd: Date | null
-  currentPeriodCost: number
-  lastPeriodCost: number
-  billedOverageThisPeriod: number
-  currentPeriodCopilotCost: number
-  lastPeriodCopilotCost: number
-  totalCost: number
-  totalCopilotCost: number
-  billingBlocked: boolean
-  members: MemberUsageData[]
-}
-
-interface MemberUsageData {
+export interface MemberUsageData {
   userId: string
   userName: string
   userEmail: string
@@ -277,8 +108,8 @@ interface MemberUsageData {
   usageLimit: number
   percentUsed: number
   isOverLimit: boolean
-  role: string
-  joinedAt: Date
+  role: string | null
+  joinedAt: Date | null
   lastActive: Date | null
 }
 
@@ -291,9 +122,7 @@ export function getOrganizationMinimumUsageLimitUsd(
 /**
  * Get comprehensive organization billing and usage data
  */
-export async function getOrganizationBillingData(
-  organizationId: string
-): Promise<OrganizationUsageData | null> {
+export async function getOrganizationBillingData(organizationId: string) {
   try {
     // Get organization info
     const orgRecord = await db
@@ -327,7 +156,10 @@ export async function getOrganizationBillingData(
       return null
     }
 
-    const memberRows = await db
+    const memberRows: Pick<
+      MemberUsageData,
+      'userId' | 'userName' | 'userEmail' | 'role' | 'joinedAt' | 'lastActive'
+    >[] = await db
       .select({
         userId: member.userId,
         userName: user.name,
@@ -341,157 +173,85 @@ export async function getOrganizationBillingData(
       .leftJoin(userStats, eq(member.userId, userStats.userId))
       .where(eq(member.organizationId, organizationId))
 
-    if (!billingEnabled || !subscription) {
-      const memberLedgers = await getOrganizationMemberBillingLedgers(organizationId)
-      const memberLedgerByUserId = new Map(memberLedgers.map((ledger) => [ledger.userId, ledger]))
-      const usageLimit = billingEnabled ? 0 : Number.MAX_SAFE_INTEGER
-      const members: MemberUsageData[] = memberRows.map((memberRecord) => {
-        const currentUsage = memberLedgerByUserId.get(memberRecord.userId)?.currentPeriodCost ?? 0
-        return {
-          userId: memberRecord.userId,
-          userName: memberRecord.userName,
-          userEmail: memberRecord.userEmail,
-          currentUsage,
-          usageLimit,
-          percentUsed: 0,
-          isOverLimit: currentUsage > usageLimit,
-          role: memberRecord.role,
-          joinedAt: memberRecord.joinedAt,
-          lastActive: memberRecord.lastActive,
-        }
-      })
-      const totalCurrentUsage =
-        memberLedgers.length > 0
-          ? memberLedgers.reduce((total, ledger) => total + ledger.currentPeriodCost, 0)
-          : billingLedger.currentPeriodCost
-      const averageUsagePerMember = members.length > 0 ? totalCurrentUsage / members.length : 0
-
-      return {
-        organizationId,
-        organizationName: organizationData.name || '',
-        subscriptionTier: null,
-        subscriptionStatus: null,
-        seatPriceUsd: 0,
-        seatCount: null,
-        seatMaximum: null,
-        seatMode: null,
-        totalSeats: members.length,
-        usedSeats,
-        seatsCount: members.length,
-        totalCurrentUsage: roundCurrency(totalCurrentUsage),
-        totalUsageLimit: billingEnabled ? 0 : Number.MAX_SAFE_INTEGER,
-        warningThresholdPercent: 0,
-        minimumUsageLimit: 0,
-        averageUsagePerMember: roundCurrency(averageUsagePerMember),
-        billingPeriodStart: null,
-        billingPeriodEnd: null,
-        members: members.sort((a, b) => b.currentUsage - a.currentUsage),
-        currentPeriodCost: roundCurrency(billingLedger.currentPeriodCost),
-        lastPeriodCost: roundCurrency(billingLedger.lastPeriodCost),
-        billedOverageThisPeriod: 0,
-        currentPeriodCopilotCost: roundCurrency(billingLedger.currentPeriodCopilotCost),
-        lastPeriodCopilotCost: roundCurrency(billingLedger.lastPeriodCopilotCost),
-        totalCost: roundCurrency(billingLedger.totalCost),
-        totalCopilotCost: roundCurrency(billingLedger.totalCopilotCost),
-        billingBlocked: false,
-      }
-    }
-
+    const memberIds = new Set(memberRows.map((row) => row.userId))
     const memberLedgers =
-      subscription.tier.usageScope === 'individual'
+      !subscription || subscription.tier.usageScope === 'individual'
         ? await getOrganizationMemberBillingLedgers(organizationId)
         : []
     const memberLedgerByUserId = new Map(memberLedgers.map((ledger) => [ledger.userId, ledger]))
-
-    // Process member data
-    const members: MemberUsageData[] = memberRows.map((memberRecord) => {
-      const memberLedger = memberLedgerByUserId.get(memberRecord.userId)
-      const currentUsage =
-        subscription.tier.usageScope === 'individual' ? (memberLedger?.currentPeriodCost ?? 0) : 0
-      const usageLimit =
-        subscription.tier.usageScope === 'individual'
-          ? getTierUsageAllowanceUsd(subscription.tier)
-          : 0
-      const percentUsed = usageLimit > 0 ? (currentUsage / usageLimit) * 100 : 0
-
-      return {
-        userId: memberRecord.userId,
-        userName: memberRecord.userName,
-        userEmail: memberRecord.userEmail,
-        currentUsage,
-        usageLimit,
-        percentUsed: Math.round(percentUsed * 100) / 100,
-        isOverLimit: currentUsage > usageLimit,
-        role: memberRecord.role,
-        joinedAt: memberRecord.joinedAt,
-        lastActive: memberRecord.lastActive,
-      }
-    })
-    const totalMemberUsageLimit = members.reduce((total, memberRecord) => {
-      return total + memberRecord.usageLimit
-    }, 0)
-
-    // Calculate aggregated statistics
-    const totalCurrentUsage =
-      subscription.tier.usageScope === 'individual'
-        ? memberLedgers.reduce((total, ledger) => total + ledger.currentPeriodCost, 0)
-        : billingLedger.currentPeriodCost
-    const totalCopilotCost = billingLedger.currentPeriodCopilotCost
-    const totalLastPeriodCopilotCost = billingLedger.lastPeriodCopilotCost
-
-    const { basePrice: recurringPrice } = getBillingTierPricing(subscription.tier)
-    // Use Stripe subscription seats as source of truth
-    // Ensure we always have at least 1 seat (protect against 0 or falsy values)
-    const licensedSeats = Math.max(subscription.seats || subscription.tier.seatCount || 1, 1)
-
-    const minimumUsageLimit = getOrganizationMinimumUsageLimitUsd(subscription)
-    let totalUsageLimit: number
-
-    if (subscription.tier.usageScope === 'pooled') {
-      const configuredLimit = organizationData.orgUsageLimit
-        ? Number.parseFloat(organizationData.orgUsageLimit)
-        : null
-
-      totalUsageLimit =
-        configuredLimit !== null ? Math.max(configuredLimit, minimumUsageLimit) : minimumUsageLimit
-    } else {
-      totalUsageLimit = totalMemberUsageLimit
+    const otherActorIds = memberLedgers
+      .filter((ledger) => !memberIds.has(ledger.userId))
+      .map((ledger) => ledger.userId)
+    if (otherActorIds.length) {
+      const actors = await db
+        .select({ userId: user.id, userName: user.name, userEmail: user.email })
+        .from(user)
+        .where(inArray(user.id, otherActorIds))
+      memberRows.push(
+        ...actors.map((actor) => ({
+          ...actor,
+          role: null,
+          joinedAt: null,
+          lastActive: memberLedgerByUserId.get(actor.userId)!.lastActive,
+        }))
+      )
     }
 
-    const averageUsagePerMember = members.length > 0 ? totalCurrentUsage / members.length : 0
-
-    // Billing period comes from the organization's subscription
-    const billingPeriodStart = subscription.periodStart || null
-    const billingPeriodEnd = subscription.periodEnd || null
-
+    const active = billingEnabled ? subscription : null
+    const individual = active?.tier.usageScope === 'individual'
+    const usageLimit = !billingEnabled
+      ? Number.MAX_SAFE_INTEGER
+      : individual
+        ? getTierUsageAllowanceUsd(active.tier)
+        : 0
+    const members: MemberUsageData[] = memberRows.map((row) => {
+      const currentUsage = memberLedgerByUserId.get(row.userId)?.currentPeriodCost ?? 0
+      return {
+        ...row,
+        currentUsage,
+        usageLimit,
+        percentUsed:
+          individual && usageLimit > 0 ? roundCurrency((currentUsage / usageLimit) * 100) : 0,
+        isOverLimit: currentUsage > usageLimit,
+      }
+    })
+    const totalCurrentUsage =
+      individual || (!active && memberLedgers.length)
+        ? memberLedgers.reduce((sum, ledger) => sum + ledger.currentPeriodCost, 0)
+        : billingLedger.currentPeriodCost
+    const minimumUsageLimit = active ? getOrganizationMinimumUsageLimitUsd(active) : 0
+    const totalUsageLimit = !active
+      ? usageLimit
+      : individual
+        ? roundCurrency(memberIds.size * usageLimit)
+        : roundCurrency(Math.max(Number(organizationData.orgUsageLimit ?? 0), minimumUsageLimit))
     return {
       organizationId,
-      organizationName: organizationData.name || '',
-      subscriptionTier: toBillingTierSummary(subscription.tier),
-      subscriptionStatus: subscription.status || 'inactive',
-      seatPriceUsd: roundCurrency(recurringPrice),
-      seatCount: subscription.tier.seatCount ?? null,
-      seatMaximum: subscription.tier.seatMaximum ?? null,
-      seatMode: subscription.tier.seatMode,
-      totalSeats: licensedSeats,
+      organizationName: organizationData.name,
+      subscriptionTier: active ? toBillingTierSummary(active.tier) : null,
+      subscriptionStatus: active?.status ?? null,
+      seatPriceUsd: active ? roundCurrency(getBillingTierPricing(active.tier).basePrice) : 0,
+      seatCount: active?.tier.seatCount ?? null,
+      seatMaximum: active?.tier.seatMaximum ?? null,
+      seatMode: active?.tier.seatMode ?? null,
+      totalSeats: active ? Math.max(active.seats ?? active.tier.seatCount ?? 1, 1) : memberIds.size,
       usedSeats,
-      seatsCount: licensedSeats,
       totalCurrentUsage: roundCurrency(totalCurrentUsage),
-      totalUsageLimit: roundCurrency(totalUsageLimit),
-      warningThresholdPercent: usageWarningThresholdPercent,
+      totalUsageLimit,
+      warningThresholdPercent: active ? usageWarningThresholdPercent : 0,
       minimumUsageLimit,
-      averageUsagePerMember: roundCurrency(averageUsagePerMember),
-      billingPeriodStart,
-      billingPeriodEnd,
-      members: members.sort((a, b) => b.currentUsage - a.currentUsage), // Sort by usage desc
+      averageUsagePerMember: members.length ? roundCurrency(totalCurrentUsage / members.length) : 0,
+      billingPeriodStart: active?.periodStart ?? null,
+      billingPeriodEnd: active?.periodEnd ?? null,
+      members: members.sort((a, b) => b.currentUsage - a.currentUsage),
       currentPeriodCost: roundCurrency(billingLedger.currentPeriodCost),
       lastPeriodCost: roundCurrency(billingLedger.lastPeriodCost),
-      billedOverageThisPeriod: roundCurrency(billingLedger.billedOverageThisPeriod),
-      currentPeriodCopilotCost: roundCurrency(totalCopilotCost),
-      lastPeriodCopilotCost: roundCurrency(totalLastPeriodCopilotCost),
+      billedOverageThisPeriod: active ? roundCurrency(billingLedger.billedOverageThisPeriod) : 0,
+      currentPeriodCopilotCost: roundCurrency(billingLedger.currentPeriodCopilotCost),
+      lastPeriodCopilotCost: roundCurrency(billingLedger.lastPeriodCopilotCost),
       totalCost: roundCurrency(billingLedger.totalCost),
       totalCopilotCost: roundCurrency(billingLedger.totalCopilotCost),
-      billingBlocked: billingLedger.billingBlocked,
+      billingBlocked: active ? billingLedger.billingBlocked : false,
     }
   } catch (error) {
     logger.error('Failed to get organization billing data', { organizationId, error })

@@ -55,6 +55,17 @@ beforeEach(() => {
 })
 
 describe('native embeddings', () => {
+  it('rechecks the request scope after awaited admission and before provider contact', async () => {
+    const beforeRequest = vi.fn().mockRejectedValue(new Error('Attempt retired'))
+    await expect(generateEmbeddings(['one'], { ...scope, beforeRequest })).rejects.toMatchObject({
+      message: 'Attempt retired',
+      embeddingUsage: { status: 'unavailable', batches: 0 },
+    })
+    expect(mocks.begin).toHaveBeenCalledBefore(beforeRequest)
+    expect(mocks.embed).not.toHaveBeenCalled()
+    expect(mocks.accept).not.toHaveBeenCalled()
+  })
+
   it('records distinct provider contacts when callers reuse a run label', async () => {
     mocks.embed.mockResolvedValue({ embeddings: [[1]], usage: { tokens: 1 } })
     await generateEmbeddings(['one'], scope)

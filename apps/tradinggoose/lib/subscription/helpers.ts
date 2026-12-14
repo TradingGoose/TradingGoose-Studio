@@ -39,7 +39,6 @@ export function getSubscriptionStatus(
     isFree: !isPaid,
     status: subscriptionData?.status ?? null,
     seats: subscriptionData?.seats ?? null,
-    metadata: subscriptionData?.metadata ?? null,
     tier,
   }
 }

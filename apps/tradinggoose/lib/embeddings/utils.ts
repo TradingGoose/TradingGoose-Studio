@@ -38,6 +38,7 @@ export interface EmbeddingScope {
   workflowId?: string | null
   executionId?: string
   signal?: AbortSignal
+  beforeRequest?: () => Promise<void>
   /** Server-issued and persisted by a background caller; never a client request field. */
   runId?: string
 }
@@ -116,6 +117,8 @@ export async function generateEmbeddings(
         await assertModelUsageAllowed(usageScope)
         const attemptId = `${usageScope.runId}:embedding:${invocationId}:${batchCount}`
         await beginWorkflowModelUsage(usageScope, attemptId)
+        await scope.beforeRequest?.()
+        scope.signal?.throwIfAborted()
         awaitingUsage = true
         const result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
         const tokens = Number.isFinite(result.usage.tokens) ? result.usage.tokens : undefined

@@ -1,8 +1,7 @@
 import { useRef } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useActiveOrganization } from '@/lib/auth-client'
-import { openBillingPortal } from '@/lib/billing/billing-portal'
+import type { MemberUsageData } from '@/lib/billing/core/organization'
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
 import {
@@ -13,20 +12,21 @@ import { useOrganizationBilling } from '@/hooks/queries/organization'
 import { formatUsd } from '@/i18n/formatters'
 
 interface TeamUsageProps {
+  organizationId: string
   isOrganizationOwner: boolean
 }
 
-export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
+export function TeamUsage({ organizationId, isOrganizationOwner }: TeamUsageProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
-  const { data: activeOrg } = useActiveOrganization()
   const {
     data: billingData,
     isLoading: isLoadingOrgBilling,
     error,
-  } = useOrganizationBilling(activeOrg?.id || '')
+  } = useOrganizationBilling(organizationId)
 
-  const organizationBillingPayload = (billingData as any)?.data ?? billingData
+  const organizationBillingPayload =
+    billingData?.organizationId === organizationId ? billingData : null
 
   const usageLimitRef = useRef<UsageLimitRef | null>(null)
 
@@ -59,64 +59,75 @@ export function TeamUsage({ isOrganizationOwner }: TeamUsageProps) {
     )
   }
 
-  if (!organizationBillingPayload) {
+  if (!organizationBillingPayload || organizationBillingPayload.billingEnabled === false) {
     return null
   }
 
-  const currentUsage = organizationBillingPayload.totalCurrentUsage || 0
-  const currentCap =
-    organizationBillingPayload.totalUsageLimit || organizationBillingPayload.minimumUsageLimit || 0
-  const minimumUsageLimit = organizationBillingPayload.minimumUsageLimit || 0
-  const seatsCount = organizationBillingPayload.seatsCount || 1
+  const {
+    totalCurrentUsage: currentUsage,
+    totalUsageLimit: currentCap,
+    minimumUsageLimit,
+    totalSeats,
+    warningThresholdPercent,
+  } = organizationBillingPayload
   const percentUsed =
     currentCap > 0 ? Math.round(Math.min((currentUsage / currentCap) * 100, 100)) : 0
-  const warningThresholdPercent =
-    typeof organizationBillingPayload.warningThresholdPercent === 'number'
-      ? organizationBillingPayload.warningThresholdPercent
-      : 100
   const status: 'ok' | 'warning' | 'exceeded' =
     percentUsed >= 100 ? 'exceeded' : percentUsed >= warningThresholdPercent ? 'warning' : 'ok'
 
   const title =
     organizationBillingPayload.subscriptionTier?.displayName || copy('titles.organizationUsage')
   const canEditUsageLimit = canTierEditUsageLimit(organizationBillingPayload.subscriptionTier)
-  const handleOpenBillingPortal = () =>
-    openBillingPortal().catch(() => alert(copy('errors.openBillingPortal')))
 
   return (
-    <UsageHeader
-      title={title}
-      gradientTitle
-      showBadge={!!(isOrganizationOwner && activeOrg?.id && canEditUsageLimit)}
-      badgeText={canEditUsageLimit ? copy('titles.increaseLimit') : undefined}
-      onBadgeClick={() => {
-        if (canEditUsageLimit) usageLimitRef.current?.startEdit()
-      }}
-      seatsText={copy('seatsText', { count: seatsCount })}
-      current={currentUsage}
-      limit={currentCap}
-      isBlocked={Boolean(organizationBillingPayload?.billingBlocked)}
-      status={status}
-      percentUsed={percentUsed}
-      onResolvePayment={isOrganizationOwner ? handleOpenBillingPortal : undefined}
-      rightContent={
-        isOrganizationOwner && activeOrg?.id && canEditUsageLimit ? (
-          <UsageLimit
-            ref={usageLimitRef}
-            currentLimit={currentCap}
-            currentUsage={currentUsage}
-            canEdit={isOrganizationOwner && canEditUsageLimit}
-            minimumLimit={minimumUsageLimit}
-            context='organization'
-            organizationId={activeOrg.id}
-          />
-        ) : (
-          <span className='text-muted-foreground text-xs tabular-nums'>
-            {formatUsd(locale, currentCap, { maximumFractionDigits: 0 })}
-          </span>
-        )
-      }
-      progressValue={percentUsed}
-    />
+    <>
+      <UsageHeader
+        title={title}
+        gradientTitle
+        showBadge={!!(isOrganizationOwner && organizationId && canEditUsageLimit)}
+        badgeText={canEditUsageLimit ? copy('titles.increaseLimit') : undefined}
+        onBadgeClick={() => {
+          if (canEditUsageLimit) usageLimitRef.current?.startEdit()
+        }}
+        seatsText={copy('seatsText', { count: totalSeats })}
+        current={currentUsage}
+        limit={currentCap}
+        isBlocked={Boolean(organizationBillingPayload?.billingBlocked)}
+        status={status}
+        percentUsed={percentUsed}
+        rightContent={
+          isOrganizationOwner && organizationId && canEditUsageLimit ? (
+            <UsageLimit
+              ref={usageLimitRef}
+              currentLimit={currentCap}
+              currentUsage={currentUsage}
+              canEdit={isOrganizationOwner && canEditUsageLimit}
+              minimumLimit={minimumUsageLimit}
+              context='organization'
+              organizationId={organizationId}
+            />
+          ) : (
+            <span className='text-muted-foreground text-xs tabular-nums'>
+              {formatUsd(locale, currentCap, { maximumFractionDigits: 0 })}
+            </span>
+          )
+        }
+        progressValue={percentUsed}
+      />
+      {organizationBillingPayload.subscriptionTier?.usageScope === 'individual' &&
+        ['owner', 'admin'].includes(organizationBillingPayload.userRole) && (
+          <dl aria-label={copy('titles.organizationUsage')} className='space-y-3'>
+            {organizationBillingPayload.members.map((actor: MemberUsageData) => (
+              <div key={actor.userId} className='flex items-center justify-between gap-3 text-sm'>
+                <dt className='min-w-0'>
+                  <div className='truncate font-medium'>{actor.userName}</div>
+                  <div className='truncate text-muted-foreground text-xs'>{actor.userEmail}</div>
+                </dt>
+                <dd className='tabular-nums'>{formatUsd(locale, actor.currentUsage)}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+    </>
   )
 }

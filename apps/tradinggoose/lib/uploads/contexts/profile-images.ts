@@ -56,7 +56,7 @@ function lockImage(tx: Transaction, key: string) {
   return tx.execute(sql`select pg_advisory_xact_lock(1910620203, hashtext(${key}))`)
 }
 
-export async function assertProfileImageUpload(
+async function assertProfileImageUpload(
   image: string | null | undefined,
   previous: string | null | undefined,
   userId: string,

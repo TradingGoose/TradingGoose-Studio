@@ -32,6 +32,7 @@ async function getOrganizationMemberRole(organizationId: string, userId: string)
 async function getPersonalHasPaymentMethodOnFile(params: {
   stripeConfigured: boolean
   stripeCustomerId: string | null | undefined
+  stripeSubscriptionId: string | null | undefined
   userId: string
 }) {
   if (!params.stripeConfigured || !params.stripeCustomerId) {
@@ -40,6 +41,17 @@ async function getPersonalHasPaymentMethodOnFile(params: {
 
   try {
     const stripe = requireStripeClient()
+    if (params.stripeSubscriptionId) {
+      const subscription = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
+      const customerId =
+        typeof subscription.customer === 'string' ? subscription.customer : subscription.customer.id
+      const method = subscription.default_payment_method
+      if (
+        customerId === params.stripeCustomerId &&
+        (typeof method === 'string' ? method : method?.id)
+      )
+        return true
+    }
     const customer = await stripe.customers.retrieve(params.stripeCustomerId)
 
     if (isDeletedStripeCustomer(customer)) {
@@ -59,8 +71,12 @@ async function getPersonalHasPaymentMethodOnFile(params: {
 
 function toOrganizationBillingPayload(
   rawBillingData: OrganizationBillingPayload,
-  billingEnabled: boolean
+  billingEnabled: boolean,
+  userRole: string
 ) {
+  const members = ['owner', 'admin'].includes(userRole)
+    ? rawBillingData.members
+    : rawBillingData.members.filter((row) => row.role !== null)
   return {
     organizationId: rawBillingData.organizationId,
     organizationName: rawBillingData.organizationName,
@@ -73,7 +89,6 @@ function toOrganizationBillingPayload(
     seatMode: rawBillingData.seatMode,
     totalSeats: rawBillingData.totalSeats,
     usedSeats: rawBillingData.usedSeats,
-    seatsCount: rawBillingData.seatsCount,
     totalCurrentUsage: rawBillingData.totalCurrentUsage,
     totalUsageLimit: rawBillingData.totalUsageLimit,
     warningThresholdPercent: rawBillingData.warningThresholdPercent,
@@ -81,9 +96,9 @@ function toOrganizationBillingPayload(
     averageUsagePerMember: rawBillingData.averageUsagePerMember,
     billingPeriodStart: rawBillingData.billingPeriodStart?.toISOString() || null,
     billingPeriodEnd: rawBillingData.billingPeriodEnd?.toISOString() || null,
-    members: rawBillingData.members.map((member) => ({
+    members: members.map((member) => ({
       ...member,
-      joinedAt: member.joinedAt.toISOString(),
+      joinedAt: member.joinedAt?.toISOString() ?? null,
       lastActive: member.lastActive?.toISOString() || null,
     })),
     billingBlocked: rawBillingData.billingBlocked,
@@ -146,6 +161,7 @@ export async function GET(request: NextRequest) {
           ? await getPersonalHasPaymentMethodOnFile({
               stripeConfigured: billingGate.stripeConfigured,
               stripeCustomerId: userRows[0]?.stripeCustomerId ?? null,
+              stripeSubscriptionId: summary.stripeSubscriptionId,
               userId: session.user.id,
             })
           : false
@@ -176,7 +192,11 @@ export async function GET(request: NextRequest) {
         )
       }
 
-      billingData = toOrganizationBillingPayload(rawBillingData, billingGate.billingEnabled)
+      billingData = toOrganizationBillingPayload(
+        rawBillingData,
+        billingGate.billingEnabled,
+        userRole
+      )
 
       return NextResponse.json({
         success: true,
