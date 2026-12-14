@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 import { createHmac } from 'node:crypto'
+import { S3Client } from '@aws-sdk/client-s3'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -10,7 +11,10 @@ import {
   createVercelDownloadToken,
   verifyVercelDownloadToken,
 } from '@/lib/uploads/providers/vercel/download-token'
-import { downloadFileFromStorage } from '@/lib/uploads/utils/file-processing'
+import {
+  downloadFileFromStorage,
+  processSingleFileToUserFile,
+} from '@/lib/uploads/utils/file-processing'
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
@@ -19,6 +23,7 @@ import {
 import { POST as download } from '@/app/api/files/download/route'
 import { POST as parse } from '@/app/api/files/parse/route'
 import { GET as serve } from '@/app/api/files/serve/[...path]/route'
+import { POST as upload } from '@/app/api/files/upload/route'
 import { POST as mistral } from '@/app/api/tools/mistral/parse/route'
 import { POST as workspaceDownload } from '@/app/api/workspaces/[id]/files/[fileId]/download/route'
 import { GET as list } from '@/app/api/workspaces/[id]/files/route'
@@ -103,6 +108,7 @@ vi.mock('@/lib/uploads/core/setup', () => ({
   get USE_VERCEL_STORAGE() {
     return f.provider === 'vercel'
   },
+  S3_CONFIG: { region: 'mock-region' },
   S3_EXECUTION_FILES_CONFIG: {},
   AZURE_EXECUTION_FILES_CONFIG: {},
   VERCEL_BLOB_CONFIG: { token: 'mock-blob-token', access: 'private' },
@@ -124,7 +130,8 @@ vi.mock('@/lib/uploads', async () => ({
   getServePathPrefix: () => '/api/files/serve/vercel/',
 }))
 vi.mock('@vercel/blob', () => ({ get: f.read, put: f.put, del: vi.fn() }))
-vi.mock('@/lib/uploads/providers/s3/s3-client', () => ({
+vi.mock('@/lib/uploads/providers/s3/s3-client', async (original) => ({
+  ...(await original<typeof import('@/lib/uploads/providers/s3/s3-client')>()),
   getPresignedUrlWithConfig: f.s3,
   downloadFromS3: f.s3Read,
 }))
@@ -186,6 +193,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', f.external)
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -533,19 +541,42 @@ it('E1 preserves genuine external/general aliases, S3/Azure extraction and works
     ).toBe(403)
   expect(f.read).not.toHaveBeenCalled()
 })
-it.each(['folder/../private', 'folder/%252e%252e/private', 'folder/%255cprivate', '%2fprivate'])(
-  'E1 preserves invalid terminal-path rejection through nested proxies: %s',
-  (path) => {
-    expect(() => assertStorageReferenceAccess(proxy(proxy(path)))).toThrow('denied')
+it.each([
+  'folder/../private',
+  'folder/%2e/private',
+  'folder/.%2E/private',
+  'folder/%252e%252e/private',
+  'folder/%255cprivate',
+  '%2fprivate',
+])('E1 preserves invalid terminal-path rejection through nested proxies: %s', (path) => {
+  expect(() => assertStorageReferenceAccess(proxy(proxy(path)))).toThrow('denied')
+})
+
+it.each(['report%25.txt', 'report%2e.txt', 'a%2E%252eb.txt'])(
+  'downloads and attaches the exact general S3 upload key for %s',
+  async (name) => {
+    f.provider = 's3'
+    const send = vi.spyOn(S3Client.prototype, 'send').mockResolvedValue(undefined)
+    const body = new FormData()
+    body.set('file', new File(['content'], name, { type: 'text/plain' }))
+    const response = await upload(
+      new NextRequest('https://studio.example/api/files/upload', { method: 'POST', body })
+    )
+    expect(response.status).toBe(200)
+    const logger = createLogger('test')
+    const file = processSingleFileToUserFile(await response.json(), 'request', logger)
+    expect(file.key).toContain(`-${name}`)
+    expect(send.mock.calls[0][0]).toMatchObject({ input: { Key: file.key } })
+    await issue('generic', file.key)
+    expect(f.s3).toHaveBeenLastCalledWith(file.key, expect.any(Object), 300)
+    const bytes = await downloadFileFromStorage(file, 'request', logger, {
+      actorUserId: 'issuer',
+      signal: new AbortController().signal,
+    })
+    expect(bytes.toString()).toBe('content')
+    expect(f.s3Read).toHaveBeenCalledExactlyOnceWith(file.key, expect.any(Object))
   }
 )
-
-it('signs the exact literal percent key returned by general S3 uploads', async () => {
-  f.provider = 's3'
-  const key = '1730000000000-report%25.txt'
-  await issue('generic', key)
-  expect(f.s3).toHaveBeenCalledWith(key, expect.any(Object), 300)
-})
 
 const filenames = [
   'report#1.txt',
@@ -554,6 +585,7 @@ const filenames = [
   'report%zz.txt',
   'report%23.txt',
   'report%25.txt',
+  'report%2e.txt',
   'report?workspaceId=other#1%zz.txt',
 ]
 it.each(filenames)(
@@ -642,6 +674,7 @@ it.each([
   '/api/files/serve/vercel/broken%zz',
   proxy('/api/files/serve/vercel/broken%zz'),
   'https://store.private.blob.vercel-storage.com/broken%zz',
+  'https://storage.example/folder/%252e%252e?download=1',
   '/api/files/serve/vercel/folder%2F..%2Fprivate',
   '/api/files/serve/vercel/%252fprivate',
   '/api/files/serve/vercel/folder%5Cprivate',

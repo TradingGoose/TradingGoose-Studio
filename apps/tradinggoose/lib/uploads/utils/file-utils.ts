@@ -83,8 +83,9 @@ export function assertStorageReferenceAccess(value: unknown, context?: unknown):
   let key: string
   try {
     key = extractStorageKey(value)
-    // External URLs are still encoded; terminal object keys are already decoded data.
+    // Inspect encoded dots in terminal keys for traversal without decoding the stored filename.
     if (/^https?:\/\//i.test(key)) key = decodeURIComponent(key)
+    else key = key.replace(/%(?:25)*2e/gi, '.')
   } catch {
     throw new StorageAccessError()
   }
