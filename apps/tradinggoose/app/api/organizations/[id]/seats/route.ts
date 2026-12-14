@@ -9,7 +9,7 @@ import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/setti
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { getSeatOccupancy } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { withSeatUpdate } from '@/lib/organization/admission'
 
 const logger = createLogger('OrganizationSeatsAPI')
 
@@ -45,7 +45,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     const { seats: newSeatCount } = validation.data
 
-    return await withOrganizationAdmission({ organizationId }, async (tx) => {
+    return await withSeatUpdate(organizationId, async (tx) => {
       const memberEntry = await tx
         .select()
         .from(member)
