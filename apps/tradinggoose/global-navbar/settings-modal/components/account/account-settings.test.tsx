@@ -276,10 +276,18 @@ describe('AccountSettings localization', () => {
       expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:account-preview')
       expect(file).not.toBeDisabled()
       await act(async () => root.render(null))
-      expect(fetch).not.toHaveBeenCalledWith(
-        '/api/files/upload',
-        expect.objectContaining({ method: 'DELETE' })
-      )
+      const cleanup = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'DELETE')
+      if (method === 'failed-save' || method === 'disconnected-save') {
+        expect(cleanup).toEqual([
+          [
+            '/api/files/upload',
+            expect.objectContaining({
+              body: JSON.stringify({ clientUploadAuthorization: 'account-upload' }),
+              keepalive: true,
+            }),
+          ],
+        ])
+      } else expect(cleanup).toHaveLength(0)
     }
   )
 

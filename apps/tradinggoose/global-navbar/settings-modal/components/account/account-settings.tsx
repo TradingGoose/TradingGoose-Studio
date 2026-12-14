@@ -295,7 +295,7 @@ export function AccountSettings() {
     },
     currentImage: userImage,
     onUpload: async (url, authorization) => {
-      await upload.persist(() => updateUserImage(url, authorization))
+      await updateUserImage(url, authorization)
       setProfilePictureError(null)
     },
     onError: setProfilePictureError,

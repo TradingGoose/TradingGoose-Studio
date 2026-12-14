@@ -19,7 +19,19 @@ interface UseProfilePictureUploadProps {
   currentImage?: string | null
 }
 
-type UploadReceipt = { authorization: string; submitted: boolean }
+async function release(authorization: string) {
+  try {
+    const response = await fetch('/api/files/upload', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientUploadAuthorization: authorization }),
+      keepalive: true,
+    })
+    if (!response.ok) throw new Error('Image cleanup failed')
+  } catch (error) {
+    logger.warn('Unable to clean up an uploaded image', error)
+  }
+}
 
 export function useProfilePictureUpload({
   messages,
@@ -29,36 +41,9 @@ export function useProfilePictureUpload({
 }: UseProfilePictureUploadProps) {
   const previewRef = useRef<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const receiptRef = useRef<UploadReceipt | null>(null)
   const mounted = useRef(true)
   const [previewUrl, setPreviewUrl] = useState<string | null>(currentImage || null)
   const [isUploading, setIsUploading] = useState(false)
-
-  const release = useCallback(async (receipt: UploadReceipt | null) => {
-    if (!receipt || receipt.submitted) return
-    try {
-      const response = await fetch('/api/files/upload', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ clientUploadAuthorization: receipt.authorization }),
-        keepalive: true,
-      })
-      if (!response.ok) throw new Error('Image cleanup failed')
-    } catch (error) {
-      logger.warn('Unable to clean up an uploaded image', error)
-    }
-  }, [])
-
-  const persist = useCallback(
-    async <T>(save: (authorization: string | null) => T | Promise<T>): Promise<T> => {
-      if (!mounted.current) throw new DOMException('Profile closed', 'AbortError')
-      const receipt = receiptRef.current
-      // A rejected client request does not prove that the server stopped saving.
-      if (receipt) receipt.submitted = true
-      return save(receipt?.authorization ?? null)
-    },
-    []
-  )
 
   useEffect(() => {
     if (previewRef.current && previewRef.current !== currentImage) {
@@ -153,28 +138,20 @@ export function useProfilePictureUpload({
       previewRef.current = newPreviewUrl
 
       setIsUploading(true)
-      let receipt: UploadReceipt | null = null
+      let authorization: string | undefined
       try {
         const uploaded = await uploadFileToServer(file)
-        receipt = { authorization: uploaded.authorization, submitted: false }
-        void release(receiptRef.current)
-        receiptRef.current = receipt
-        if (!mounted.current) {
-          receiptRef.current = null
-          await release(receipt)
-          return
-        }
+        authorization = uploaded.authorization
+        if (!mounted.current) return await release(authorization)
 
         URL.revokeObjectURL(newPreviewUrl)
         previewRef.current = null
         setPreviewUrl(uploaded.url)
 
-        await onUpload(uploaded.url, uploaded.authorization)
+        await onUpload(uploaded.url, authorization)
       } catch (error) {
-        if (receipt) {
-          if (receiptRef.current === receipt) receiptRef.current = null
-          void release(receipt)
-        }
+        // The server checks committed references under the same key lock as profile writes.
+        if (authorization) void release(authorization)
         const errorMessage = error instanceof Error ? error.message : messages.uploadFailed
         onError?.(errorMessage)
 
@@ -186,26 +163,23 @@ export function useProfilePictureUpload({
         if (fileInputRef.current) fileInputRef.current.value = ''
       }
     },
-    [onUpload, onError, uploadFileToServer, messages, currentImage, release]
+    [onUpload, onError, uploadFileToServer, messages, currentImage]
   )
 
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
-      void release(receiptRef.current)
-      receiptRef.current = null
       if (previewRef.current) {
         URL.revokeObjectURL(previewRef.current)
       }
     }
-  }, [release])
+  }, [])
 
   return {
     previewUrl,
     fileInputRef,
     handleFile,
     isUploading,
-    persist,
   }
 }
