@@ -91,6 +91,11 @@ import {
   hasStripeSecretKey,
 } from '@/lib/system-services/stripe-runtime'
 import { getResolvedSystemSettings } from '@/lib/system-settings/service'
+import {
+  organizationProfileImageHooks,
+  profileImageWrite,
+  validateNativeProfileImage,
+} from '@/lib/uploads/contexts/profile-images'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { createDefaultWorkspaceForUser } from '@/lib/workspaces/service'
 import { localizeUrl } from '@/i18n/utils'
@@ -464,6 +469,7 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
         isOrganizationAdmin: false,
       }).canCreateOrganization
     },
+    organizationHooks: organizationProfileImageHooks(),
     // Set a fixed membership limit of 50, but the actual limit will be enforced in the invitation flow
     membershipLimit: 50,
     sendInvitationEmail: async (data: any) => {
@@ -541,6 +547,7 @@ export const auth = betterAuth({
     user: {
       create: {
         before: async (user) => {
+          await validateNativeProfileImage(user)
           const eligibility = await getRegistrationEligibility(user.email)
           if (eligibility.allowed) {
             return
@@ -600,6 +607,7 @@ export const auth = betterAuth({
           }
         },
       },
+      update: { before: validateNativeProfileImage },
     },
     account: {
       create: {
@@ -1078,7 +1086,7 @@ export const auth = betterAuth({
 })
 
 // The organization plugin creates the organization and its first owner in separate calls.
-export async function createOrganizationWithAuth(request: Request) {
+export async function handleProfileWriteWithAuth(request: Request) {
   const session = await getSession(request.headers)
   if (!session?.user.id) return Response.json({ message: 'Unauthorized' }, { status: 401 })
   try {
@@ -1090,7 +1098,7 @@ export async function createOrganizationWithAuth(request: Request) {
           plugin.id === 'organization' ? organizationPlugin(tx) : plugin
         ),
       })
-      const response = await scoped.handler(request)
+      const response = await profileImageWrite.run({ tx }, () => scoped.handler(request))
       if (!response.ok) throw response
       return response
     })

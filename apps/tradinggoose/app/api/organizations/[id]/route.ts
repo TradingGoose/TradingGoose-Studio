@@ -1,4 +1,5 @@
 import { db, member, organization } from '@tradinggoose/db'
+import { APIError } from 'better-auth/api'
 import { and, eq, ne } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
@@ -7,6 +8,10 @@ import {
   getOrganizationSeatInfo,
 } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
+import {
+  assertProfileImageUpload,
+  removeUnusedProfileImage,
+} from '@/lib/uploads/contexts/profile-images'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 
 const logger = createLogger('OrganizationAPI')
@@ -170,19 +175,38 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       const updateData: any = { updatedAt: new Date() }
       if (name !== undefined) updateData.name = name.trim()
       if (slug !== undefined) updateData.slug = slug.trim()
-      if (logo !== undefined) updateData.logo = logo || null
+      if (logo !== undefined) updateData.logo = logo === '' ? null : logo
 
-      // Update organization
-      const updatedOrg = await db
-        .update(organization)
-        .set(updateData)
-        .where(eq(organization.id, organizationId))
-        .returning()
-
+      const { updatedOrg, previousLogo } = await db.transaction(async (tx) => {
+        const [previous] =
+          logo === undefined
+            ? []
+            : await tx
+                .select({ logo: organization.logo })
+                .from(organization)
+                .where(eq(organization.id, organizationId))
+                .limit(1)
+                .for('update')
+        await assertProfileImageUpload(
+          updateData.logo,
+          previous?.logo,
+          session.user.id,
+          request.headers,
+          tx
+        )
+        const updatedOrg = await tx
+          .update(organization)
+          .set(updateData)
+          .where(eq(organization.id, organizationId))
+          .returning()
+        return { updatedOrg, previousLogo: previous?.logo }
+      })
       if (updatedOrg.length === 0) {
         return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
       }
 
+      if (logo !== undefined && previousLogo !== updatedOrg[0].logo)
+        await removeUnusedProfileImage(previousLogo)
       logger.info('Organization settings updated', {
         organizationId,
         updatedBy: session.user.id,
@@ -204,6 +228,8 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     return NextResponse.json({ error: 'No valid fields provided for update' }, { status: 400 })
   } catch (error) {
+    if (error instanceof APIError)
+      return NextResponse.json({ error: error.message }, { status: error.statusCode })
     logger.error('Failed to update organization', {
       organizationId: (await params).id,
       error,

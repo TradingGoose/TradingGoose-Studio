@@ -5,6 +5,7 @@ import { resolveApiKeyForDeployment } from '@/lib/api-key/service'
 import { reconcilePublishedChatsForDeploymentTx } from '@/lib/chat/published-deployment'
 import { createLogger } from '@/lib/logs/console/logger'
 import { generateRequestId } from '@/lib/utils'
+import { InvalidDeploymentKeyError, lockWorkflowDeployment } from '@/lib/workflows/db-helpers'
 import { validateWorkflowPermissions } from '@/lib/workflows/utils'
 import { notifyMonitorsReconcile } from '@/app/api/monitors/reconcile'
 import { pauseMonitorsMissingDeployedTrigger } from '@/app/api/monitors/shared'
@@ -57,6 +58,7 @@ export async function POST(
     const now = new Date()
 
     await db.transaction(async (tx) => {
+      await lockWorkflowDeployment(tx, id, actorUserId, matchedKey.id)
       await tx
         .update(workflowDeploymentVersion)
         .set({ isActive: false })
@@ -110,6 +112,7 @@ export async function POST(
 
     return createSuccessResponse({ success: true, deployedAt: now })
   } catch (error: any) {
+    if (error instanceof InvalidDeploymentKeyError) return createErrorResponse(error.message, 400)
     logger.error(`[${requestId}] Error activating deployment for workflow: ${id}`, error)
     const errorMessage = error.message || 'Failed to activate deployment'
     const status = errorMessage.includes('identifier') ? 400 : 500

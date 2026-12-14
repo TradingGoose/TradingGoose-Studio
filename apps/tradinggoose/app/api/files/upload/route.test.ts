@@ -1,3 +1,5 @@
+import '@/app/api/__test-utils__/upload-signing'
+
 import { NextRequest } from 'next/server'
 /**
  * Tests for file upload API route
@@ -31,7 +33,7 @@ function createUploadRequest({
 }: {
   files?: File[]
   fields?: Record<string, string>
-  type?: 'general' | 'knowledge-base'
+  type?: 'general' | 'knowledge-base' | 'profile-pictures'
 } = {}) {
   const formData = new FormData()
   for (const file of files) formData.append('file', file)
@@ -106,6 +108,25 @@ describe('File Upload API Route', () => {
         preserveKey: true,
       })
     )
+  })
+
+  it('returns an actor-bound cleanup receipt for a local profile image', async () => {
+    setupFileApiMocks({ cloudEnabled: false, storageProvider: 'local' })
+    const response = await postUpload({
+      type: 'profile-pictures',
+      files: [createMockFile('avatar.png', 'image/png', 'logo')],
+    })
+    expect(response.status).toBe(200)
+    const data = await response.json()
+    expect(data.path).toBe(`/api/files/serve/${data.key}?context=profile-pictures`)
+    const { verifyUploadToken } = await import('@/lib/uploads/core/upload-token')
+    expect(await verifyUploadToken(data.clientUploadAuthorization)).toMatchObject({
+      provider: 'local',
+      context: 'profile-pictures',
+      pathname: data.key,
+      userId: 'user-123',
+      size: 4,
+    })
   })
 
   it('should handle multiple file uploads', async () => {

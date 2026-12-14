@@ -1,6 +1,8 @@
+import '@/app/api/__test-utils__/upload-signing'
+
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createVercelUploadToken } from '@/lib/uploads/providers/vercel/upload-token'
+import { createUploadToken } from '@/lib/uploads/core/upload-token'
 import { setupFileApiMocks } from '@/app/api/__test-utils__/utils'
 
 /**
@@ -30,9 +32,24 @@ const createTokenRequest = (
   })
 
 describe('/api/files/vercel/client-upload', () => {
-  beforeEach(() => {
+  let capturedTokenOptions: Record<string, unknown> | undefined
+  let auth: ReturnType<typeof setupFileApiMocks>['auth']
+  beforeEach(async () => {
     vi.clearAllMocks()
     vi.resetModules()
+    capturedTokenOptions = undefined
+    auth = setupFileApiMocks({ cloudEnabled: true, storageProvider: 'vercel' }).auth
+    const { handleUpload } = await import('@vercel/blob/client')
+    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
+      if (body.type !== 'blob.generate-client-token')
+        throw new Error('Expected client token request')
+      capturedTokenOptions = await onBeforeGenerateToken(
+        body.payload.pathname,
+        body.payload.clientPayload,
+        body.payload.multipart
+      )
+      return { type: 'blob.generate-client-token', clientToken: 'client-token' }
+    })
   })
 
   afterEach(() => {
@@ -40,39 +57,22 @@ describe('/api/files/vercel/client-upload', () => {
     vi.restoreAllMocks()
   })
 
-  const createAuthorization = (overrides: Partial<Parameters<typeof createVercelUploadToken>[0]>) =>
-    createVercelUploadToken(
+  const createAuthorization = (overrides: Partial<Parameters<typeof createUploadToken>[0]>) =>
+    createUploadToken(
       {
         pathname: 'kb/1712345678-report.pdf',
         context: 'knowledge-base',
         contentType: 'application/pdf',
         size: 2048,
         userId: 'user-123',
+        provider: 'vercel',
         ...overrides,
       },
       3600
     )
 
   it('still requires an authenticated session to generate a client upload token', async () => {
-    setupFileApiMocks({
-      authenticated: false,
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
-
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
+    auth.mockUnauthenticated()
 
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const request = createTokenRequest('knowledge-base', {
@@ -94,32 +94,6 @@ describe('/api/files/vercel/client-upload', () => {
   })
 
   it('binds generated Vercel upload tokens to the declared content type and file size', async () => {
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    const handleUploadMock = vi.mocked(handleUpload)
-    let capturedTokenOptions: Record<string, unknown> | undefined
-
-    handleUploadMock.mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      capturedTokenOptions = await onBeforeGenerateToken(
-        body.payload.pathname,
-        body.payload.clientPayload,
-        body.payload.multipart
-      )
-
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
-
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const authorization = await createAuthorization({})
     const request = createTokenRequest('knowledge-base', {
@@ -150,86 +124,53 @@ describe('/api/files/vercel/client-upload', () => {
     expect(capturedTokenOptions).not.toHaveProperty('callbackUrl')
   })
 
-  it('bounds generated Vercel client tokens to the upload authorization expiry', async () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-04-19T00:00:00.000Z'))
+  it.each(['knowledge-base', 'profile-pictures'] as const)(
+    'enforces Vercel %s upload expiry',
+    async (context) => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-04-19T00:00:00.000Z'))
 
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    const handleUploadMock = vi.mocked(handleUpload)
-    let capturedTokenOptions: Record<string, unknown> | undefined
-
-    handleUploadMock.mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      capturedTokenOptions = await onBeforeGenerateToken(
-        body.payload.pathname,
-        body.payload.clientPayload,
-        body.payload.multipart
+      const { POST } = await import('@/app/api/files/vercel/client-upload/route')
+      const pathname = context === 'profile-pictures' ? 'avatar.png' : 'kb/1712345678-report.pdf'
+      const contentType = context === 'profile-pictures' ? 'image/png' : 'application/pdf'
+      const authorization = await createUploadToken(
+        {
+          pathname,
+          context,
+          contentType,
+          size: 2048,
+          userId: 'user-123',
+          provider: 'vercel',
+        },
+        120
       )
+      const request = createTokenRequest(context, {
+        pathname,
+        clientPayload: JSON.stringify({
+          clientUploadAuthorization: authorization,
+          pathname,
+          fileName: pathname,
+          contentType,
+          fileSize: 2048,
+        }),
+      })
 
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
+      const response = await POST(request.clone())
 
-    const { POST } = await import('@/app/api/files/vercel/client-upload/route')
-    const authorization = await createVercelUploadToken(
-      {
-        pathname: 'kb/1712345678-report.pdf',
-        context: 'knowledge-base',
-        contentType: 'application/pdf',
-        size: 2048,
-        userId: 'user-123',
-      },
-      120
-    )
-    const request = createTokenRequest('knowledge-base', {
-      pathname: 'kb/1712345678-report.pdf',
-      clientPayload: JSON.stringify({
-        clientUploadAuthorization: authorization,
-        pathname: 'kb/1712345678-report.pdf',
-        fileName: 'report.pdf',
-        contentType: 'application/pdf',
-        fileSize: 2048,
-      }),
-    })
-
-    const response = await POST(request)
-
-    expect(response.status).toBe(200)
-    expect(capturedTokenOptions).toMatchObject({
-      validUntil: Date.parse('2026-04-19T00:02:00.000Z'),
-    })
-  })
+      expect(response.status).toBe(200)
+      expect(capturedTokenOptions).toMatchObject({
+        validUntil: Date.parse('2026-04-19T00:02:00.000Z'),
+      })
+      capturedTokenOptions = undefined
+      vi.setSystemTime(new Date('2026-04-19T00:02:00.000Z'))
+      const expired = await POST(request)
+      expect(expired.status).toBe(400)
+      expect((await expired.json()).error).toBe('Valid client upload authorization is required')
+      expect(capturedTokenOptions).toBeUndefined()
+    }
+  )
 
   it('rejects oversized uploads before generating a client token', async () => {
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
-
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
-
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const authorization = await createAuthorization({ size: 101 * 1024 * 1024 })
     const request = createTokenRequest('knowledge-base', {
@@ -251,7 +192,6 @@ describe('/api/files/vercel/client-upload', () => {
   })
 
   it('rejects Copilot object uploads', async () => {
-    setupFileApiMocks({ cloudEnabled: true, storageProvider: 'vercel' })
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const response = await POST(
       createTokenRequest('copilot', { pathname: 'image.png', clientPayload: null })
@@ -263,36 +203,18 @@ describe('/api/files/vercel/client-upload', () => {
   })
 
   it('rejects non-image profile picture uploads before generating a client token', async () => {
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
-
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
-
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const request = createTokenRequest('profile-pictures', {
       pathname: '1712345678-avatar.txt',
       clientPayload: JSON.stringify({
-        clientUploadAuthorization: await createVercelUploadToken(
+        clientUploadAuthorization: await createUploadToken(
           {
             pathname: '1712345678-avatar.txt',
             context: 'profile-pictures',
             contentType: 'text/plain',
             size: 1024,
             userId: 'user-123',
+            provider: 'vercel',
           },
           3600
         ),
@@ -313,25 +235,6 @@ describe('/api/files/vercel/client-upload', () => {
   })
 
   it('rejects uploads whose pathname does not match the server authorization', async () => {
-    setupFileApiMocks({
-      cloudEnabled: true,
-      storageProvider: 'vercel',
-    })
-
-    const { handleUpload } = await import('@vercel/blob/client')
-    vi.mocked(handleUpload).mockImplementation(async ({ body, onBeforeGenerateToken }) => {
-      if (body.type !== 'blob.generate-client-token') {
-        throw new Error('Expected client token generation request')
-      }
-
-      await onBeforeGenerateToken(body.payload.pathname, body.payload.clientPayload, false)
-
-      return {
-        type: 'blob.generate-client-token',
-        clientToken: 'client-token',
-      }
-    })
-
     const { POST } = await import('@/app/api/files/vercel/client-upload/route')
     const request = createTokenRequest('knowledge-base', {
       pathname: 'kb/1712345678-other.pdf',

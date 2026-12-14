@@ -39,39 +39,27 @@ vi.mock('@tradinggoose/db', () => ({
   },
 }))
 
-vi.mock('@tradinggoose/db/schema', () => ({
-  pendingExecution: {
-    id: 'pendingExecution.id',
-    workflowId: 'pendingExecution.workflowId',
-    userId: 'pendingExecution.userId',
-    workspaceId: 'pendingExecution.workspaceId',
-    status: 'pendingExecution.status',
-    createdAt: 'pendingExecution.createdAt',
-    processingStartedAt: 'pendingExecution.processingStartedAt',
-    executionType: 'pendingExecution.executionType',
-  },
-  permissions: {
-    userId: 'permissions.userId',
-    entityType: 'permissions.entityType',
-    entityId: 'permissions.entityId',
-  },
-  workflowExecutionLogs: {
-    executionId: 'workflowExecutionLogs.executionId',
-    workspaceId: 'workflowExecutionLogs.workspaceId',
-    workflowSummary: 'workflowExecutionLogs.workflowSummary',
-    level: 'workflowExecutionLogs.level',
-    startedAt: 'workflowExecutionLogs.startedAt',
-    endedAt: 'workflowExecutionLogs.endedAt',
-    totalDurationMs: 'workflowExecutionLogs.totalDurationMs',
-    executionData: 'workflowExecutionLogs.executionData',
-  },
-  workspace: {
-    id: 'workspace.id',
-    ownerId: 'workspace.ownerId',
-  },
-}))
+vi.mock('@tradinggoose/db/schema', () => {
+  const table = (name: string, fields: string) =>
+    Object.fromEntries(fields.split(' ').map((field) => [field, `${name}.${field}`]))
+  return {
+    member: table('member', 'role organizationId userId'),
+    pendingExecution: table(
+      'pendingExecution',
+      'id workflowId userId workspaceId status createdAt processingStartedAt executionType'
+    ),
+    permissions: table('permissions', 'permissionType userId entityType entityId'),
+    workflowExecutionLogs: table(
+      'workflowExecutionLogs',
+      'executionId workspaceId workflowSummary level startedAt endedAt totalDurationMs executionData'
+    ),
+    workspace: table('workspace', 'id ownerId billingOwnerType billingOwnerOrganizationId'),
+  }
+})
 
 vi.mock('drizzle-orm', () => ({
+  sql: vi.fn((strings, ...values) => ({ strings, values, type: 'sql' })),
+  isNotNull: vi.fn((value) => ({ type: 'isNotNull', value })),
   eq: eqMock,
   and: andMock,
   or: orMock,
@@ -159,6 +147,8 @@ const mockCompletedWorkflowJob = (
 describe('GET /api/jobs/[jobId]', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    queryChain.where.mockReturnThis()
+    limitMock.mockReset()
     workspaceAccessMock.mockResolvedValue({ hasAccess: true })
     checkHybridAuthMock.mockResolvedValue({
       success: true,
@@ -239,6 +229,60 @@ describe('GET /api/jobs/[jobId]', () => {
     expect(eqMock).toHaveBeenCalledWith('pendingExecution.workspaceId', 'workspace-1')
     expect(eqMock).toHaveBeenCalledWith('workflowExecutionLogs.workspaceId', 'workspace-1')
   })
+
+  it.each([false, true])(
+    'requires current permission AND workspace key scope (SSE: %s)',
+    async (streaming) => {
+      const auth = {
+        success: true,
+        userId: 'user-1',
+        authType: 'api_key',
+        apiKeyType: 'workspace',
+        workspaceId: 'workspace-1',
+      }
+      checkHybridAuthMock.mockResolvedValue(auth)
+      // Someone else's personal workspace: this is the user's only access grant.
+      const grants = new Set(['user-1'])
+      const columns: Record<string, unknown> = {
+        'workflowExecutionLogs.executionId': 'job-1',
+        'workflowExecutionLogs.workspaceId': 'workspace-1',
+      }
+      const matches = (predicate: any): boolean => {
+        if (predicate.args) return predicate.args.every(matches)
+        if (predicate.type === 'isNotNull') return grants.has(auth.userId)
+        return columns[predicate.field] === predicate.value
+      }
+      queryChain.where.mockImplementation((predicate) => {
+        limitMock.mockResolvedValue(
+          matches(predicate)
+            ? [
+                {
+                  ...createWorkflowResult({}),
+                  workflowSummary: { id: 'workflow-1' },
+                },
+              ]
+            : []
+        )
+        return queryChain
+      })
+      openStreamMock.mockImplementation(async () => ({
+        ok: true,
+        stream: new Response('data: [DONE]\n\n').body,
+      }))
+      const read = streaming ? getJobStream : getJob
+      expect((await read()).status).toBe(200)
+      openStreamMock.mockClear()
+      grants.delete(auth.userId)
+      const revoked = await read()
+      expect(revoked.status).toBe(404)
+      expect(await revoked.json()).toEqual({ message: 'Task not found' })
+      expect(openStreamMock).not.toHaveBeenCalled()
+      grants.add(auth.userId)
+      auth.workspaceId = 'workspace-2'
+      expect((await read()).status).toBe(404)
+      expect(openStreamMock).not.toHaveBeenCalled()
+    }
+  )
 
   it('requires authentication', async () => {
     checkHybridAuthMock.mockResolvedValue({

@@ -7,7 +7,12 @@ import { isUsingCloudStorage } from '@/lib/uploads'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
 import { downloadFile } from '@/lib/uploads/core/storage-service'
 import { verifyVercelDownloadToken } from '@/lib/uploads/providers/vercel/download-token'
-import { assertStorageReferenceAccess } from '@/lib/uploads/utils/file-utils'
+import {
+  assertStorageReferenceAccess,
+  extractStorageKey,
+  isWorkspaceFileKey,
+  StorageAccessError,
+} from '@/lib/uploads/utils/file-utils'
 import {
   createErrorResponse,
   createFileResponse,
@@ -31,16 +36,13 @@ export async function GET(
 
     logger.info('File serve request:', { path })
 
-    assertStorageReferenceAccess(
-      path.join('/'),
-      request.nextUrl.searchParams.get('context') ?? undefined
-    )
     const fullPath = path.join('/')
     const isS3Path = path[0] === 's3'
     const isAzurePath = path[0] === 'azure'
     const isVercelPath = path[0] === 'vercel'
     const isCloudPath = isS3Path || isAzurePath || isVercelPath
     const cloudKey = isCloudPath ? path.slice(1).join('/') : fullPath
+    assertStorageReferenceAccess(cloudKey, request.nextUrl.searchParams.get('context') ?? undefined)
 
     const signedVercelAccess = isVercelPath
       ? await resolveSignedVercelAccess(request, cloudKey)
@@ -48,7 +50,9 @@ export async function GET(
     if (signedVercelAccess.authorized)
       assertStorageReferenceAccess(cloudKey, signedVercelAccess.context)
 
-    let userId: string | undefined
+    let userId: string | undefined = signedVercelAccess.authorized
+      ? signedVercelAccess.sub
+      : undefined
 
     if (!signedVercelAccess.authorized) {
       const authResult = await checkHybridAuth(request, { requireWorkflowId: false })
@@ -64,9 +68,10 @@ export async function GET(
     const { resolveAuthorizedWorkspaceFileReference } = await import(
       '@/lib/uploads/contexts/workspace'
     )
-    const file = signedVercelAccess.authorized
-      ? null
-      : await resolveAuthorizedWorkspaceFileReference(cloudKey, userId)
+    const reference = new URL(request.url)
+    if (signedVercelAccess.authorized && signedVercelAccess.context)
+      reference.searchParams.set('context', signedVercelAccess.context)
+    const file = await resolveAuthorizedWorkspaceFileReference(reference.toString(), userId)
     if (file) {
       const buffer = await downloadFile({ key: file.key, context: 'workspace' })
       return privateFileResponse({ buffer, contentType: file.type, filename: file.name })
@@ -95,21 +100,27 @@ export async function GET(
 async function resolveSignedVercelAccess(
   request: NextRequest,
   cloudKey: string
-): Promise<{ authorized: true; context?: StorageContext } | { authorized: false }> {
+): Promise<{ authorized: true; context?: StorageContext; sub?: string } | { authorized: false }> {
   const downloadToken = request.nextUrl.searchParams.get('downloadToken')
   if (!downloadToken) {
     return { authorized: false }
   }
 
   const tokenClaims = await verifyVercelDownloadToken(downloadToken)
-  if (!tokenClaims || tokenClaims.key !== cloudKey) {
+  const context = request.nextUrl.searchParams.get('context')
+  if (
+    !tokenClaims ||
+    tokenClaims.key !== extractStorageKey(cloudKey) ||
+    (context && context !== tokenClaims.context)
+  ) {
     logger.warn('Invalid signed Vercel download token', { key: cloudKey })
-    return { authorized: false }
+    throw new StorageAccessError()
   }
 
   return {
     authorized: true,
     context: tokenClaims.context,
+    sub: tokenClaims.sub,
   }
 }
 
@@ -148,7 +159,7 @@ function inferContextFromKey(key: string): StorageContext {
 
   // Workspace files: UUID-like ID followed by timestamp pattern
   // Pattern: {uuid}/{timestamp}-{random}-{filename}
-  if (key.match(/^[a-f0-9-]{36}\/\d+-[a-z0-9]+-/)) {
+  if (isWorkspaceFileKey(key)) {
     return 'workspace'
   }
 

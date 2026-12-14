@@ -4,11 +4,13 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { mockDbSelect, mockEnv } = vi.hoisted(() => ({
+const { mockDbSelect, mockEnv, access } = vi.hoisted(() => ({
   mockDbSelect: vi.fn(),
+  access: vi.fn(),
   mockEnv: { API_ENCRYPTION_KEY: 'a'.repeat(64) } as { API_ENCRYPTION_KEY?: string },
 }))
 
+vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: access }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
     select: (...args: unknown[]) => mockDbSelect(...args),
@@ -46,8 +48,8 @@ vi.mock('@/lib/logs/console/logger', () => ({
   }),
 }))
 
-function mockApiKeyRows(rows: unknown[]) {
-  mockDbSelect.mockReturnValue({
+function mockApiKeyRows(rows: unknown[], select = mockDbSelect) {
+  select.mockReturnValue({
     from: vi.fn(() => ({
       where: vi.fn(() => ({
         limit: vi.fn().mockResolvedValue(rows),
@@ -62,6 +64,7 @@ describe('API key service', () => {
     vi.clearAllMocks()
     mockEnv.API_ENCRYPTION_KEY = 'a'.repeat(64)
     mockApiKeyRows([])
+    access.mockResolvedValue({ canWrite: true })
   })
 
   it.each([
@@ -81,6 +84,28 @@ describe('API key service', () => {
       )
     }
   )
+
+  it('A17 rejects a workspace key whose pinned creator has departed', async () => {
+    const { resolveApiKeyForDeployment } = await import('./service')
+    const connection = { select: vi.fn() }
+    mockApiKeyRows(
+      [
+        {
+          id: 'key',
+          type: 'workspace',
+          userId: 'departed-A',
+          workspaceId: 'workspace',
+          expiresAt: null,
+        },
+      ],
+      connection.select
+    )
+    access.mockResolvedValueOnce({ canWrite: false })
+    expect(await resolveApiKeyForDeployment('key', 'current-B', 'workspace', connection)).toBeNull()
+    expect(connection.select).toHaveBeenCalledOnce()
+    expect(mockDbSelect).not.toHaveBeenCalled()
+    expect(access).toHaveBeenCalledWith('workspace', 'departed-A', connection)
+  })
 
   it('refuses missing or deleted deployment keys', async () => {
     const { resolveApiKeyForDeployment } = await import('./service')

@@ -1,6 +1,8 @@
+import { validateDownloadUrl } from '@ai-sdk/provider-utils'
 import { createLogger } from '@/lib/logs/console/logger'
 import { USE_AZURE_STORAGE, USE_S3_STORAGE, USE_VERCEL_STORAGE } from '@/lib/uploads/core/setup'
-import { sanitizeFileKey } from '@/lib/uploads/utils/file-utils'
+import { StorageAccessError, sanitizeFileKey } from '@/lib/uploads/utils/file-utils'
+import { getBaseUrl } from '@/lib/urls/utils'
 import { getStorageConfig, type StorageContext } from './config-resolver'
 import type { FileInfo } from './storage-client'
 
@@ -136,6 +138,30 @@ export async function uploadFile(options: UploadFileOptions): Promise<FileInfo> 
     size: file.length,
     type: contentType,
   }
+}
+
+export async function getProfileImageSize(key: string) {
+  const config = getStorageConfig('profile-pictures')
+  if (USE_AZURE_STORAGE) {
+    const { getAzureServiceClient } = await import('../providers/azure/azure-client')
+    const container = getAzureServiceClient().getContainerClient(config.containerName!)
+    return (await container.getBlockBlobClient(key).getProperties()).contentLength
+  }
+  if (USE_VERCEL_STORAGE) {
+    const { head } = await import('@vercel/blob')
+    return (await head(key, { token: createVercelConfig(config).token })).size
+  }
+  if (USE_S3_STORAGE) {
+    const { HeadObjectCommand } = await import('@aws-sdk/client-s3')
+    const { getS3Client } = await import('../providers/s3/s3-client')
+    const command = new HeadObjectCommand({ Bucket: config.bucket, Key: key })
+    return (await getS3Client().send(command)).ContentLength
+  }
+  const { stat } = await import('fs/promises')
+  const { join } = await import('path')
+  const { UPLOAD_DIR_SERVER } = await import('./setup.server')
+  const file = await stat(join(UPLOAD_DIR_SERVER, key))
+  return file.isFile() ? file.size : undefined
 }
 
 /**
@@ -329,17 +355,11 @@ async function generateAzurePresignedUrl(
   key: string,
   contentType: string,
   metadata: Record<string, string>,
-  config: {
-    containerName?: string
-    accountName?: string
-    accountKey?: string
-    connectionString?: string
-  },
+  config: { containerName?: string },
   expirationSeconds: number
 ): Promise<PresignedUrlResponse> {
   const { getAzureServiceClient } = await import('../providers/azure/azure-client')
-  const { BlobSASPermissions, generateBlobSASQueryParameters, StorageSharedKeyCredential } =
-    await import('@azure/storage-blob')
+  const { BlobSASPermissions, StorageSharedKeyCredential } = await import('@azure/storage-blob')
 
   if (!config.containerName) {
     throw new Error('Azure configuration missing container name')
@@ -348,33 +368,17 @@ async function generateAzurePresignedUrl(
   const azureServiceClient = getAzureServiceClient()
   const containerClient = azureServiceClient.getContainerClient(config.containerName)
   const blobClient = containerClient.getBlockBlobClient(key)
+  if (!(blobClient.credential instanceof StorageSharedKeyCredential)) return { url: '', key }
 
   const startsOn = new Date()
   const expiresOn = new Date(startsOn.getTime() + expirationSeconds * 1000)
 
-  let sasToken: string
-
-  if (config.accountName && config.accountKey) {
-    const sharedKeyCredential = new StorageSharedKeyCredential(
-      config.accountName,
-      config.accountKey
-    )
-    sasToken = generateBlobSASQueryParameters(
-      {
-        containerName: config.containerName,
-        blobName: key,
-        permissions: BlobSASPermissions.parse('w'), // write permission for upload
-        startsOn,
-        expiresOn,
-      },
-      sharedKeyCredential
-    ).toString()
-  } else {
-    throw new Error('Azure SAS generation requires accountName and accountKey')
-  }
-
   return {
-    url: `${blobClient.url}?${sasToken}`,
+    url: await blobClient.generateSasUrl({
+      permissions: BlobSASPermissions.parse('w'),
+      startsOn,
+      expiresOn,
+    }),
     key,
     uploadHeaders: {
       'x-ms-blob-type': 'BlockBlob',
@@ -396,7 +400,8 @@ async function generateAzurePresignedUrl(
 export async function generatePresignedDownloadUrl(
   key: string,
   context: StorageContext,
-  expirationSeconds = 3600
+  expirationSeconds = 3600,
+  actorUserId?: string
 ): Promise<string> {
   logger.info(`Generating presigned download URL for ${context}: ${key}`)
 
@@ -430,10 +435,42 @@ export async function generatePresignedDownloadUrl(
 
   if (USE_VERCEL_STORAGE) {
     const { getDownloadUrlWithConfig } = await import('../providers/vercel/vercel-client')
-    return getDownloadUrlWithConfig(key, createVercelConfig(config), expirationSeconds, context)
+    return getDownloadUrlWithConfig(
+      key,
+      createVercelConfig(config),
+      expirationSeconds,
+      context,
+      actorUserId
+    )
   }
 
   return `/api/files/serve/${encodeURIComponent(key)}`
+}
+
+/* External services fetch Vercel files from Studio, unlike direct provider URLs. */
+export function generateExternalDownloadUrl(
+  key: string,
+  context: StorageContext,
+  expirationSeconds: number,
+  actorUserId?: string
+) {
+  if (USE_VERCEL_STORAGE) {
+    try {
+      const origin = getBaseUrl()
+      validateDownloadUrl(origin)
+      if (!origin.startsWith('https://')) throw new Error('HTTPS required')
+    } catch (cause) {
+      throw new Error('External file delivery requires a public HTTPS NEXT_PUBLIC_APP_URL', {
+        cause,
+      })
+    }
+  }
+  return generatePresignedDownloadUrl(key, context, expirationSeconds, actorUserId).catch(
+    (cause) => {
+      if (context === 'workspace' || cause instanceof StorageAccessError) throw cause
+      throw new Error('Failed to generate file access URL', { cause })
+    }
+  )
 }
 
 /**

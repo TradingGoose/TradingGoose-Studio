@@ -6,7 +6,10 @@ import {
   buildKnowledgeStorageKey,
   withKnowledgeStorageContext,
 } from '@/lib/knowledge/documents/storage'
+import { profileImagePath, removeUnusedProfileImage } from '@/lib/uploads/contexts/profile-images'
 import type { StorageContext } from '@/lib/uploads/core/config-resolver'
+import { getStorageProvider } from '@/lib/uploads/core/setup'
+import { createUploadToken, verifyUploadToken } from '@/lib/uploads/core/upload-token'
 import { resolveUploadContext, validateUploadRequest } from '@/lib/uploads/utils/validation'
 import { hasWorkflowWriteAccess, readWorkflowAccessContext } from '@/lib/workflows/utils'
 import {
@@ -255,9 +258,11 @@ export async function POST(request: NextRequest) {
           ...(preserveUploadKey ? { preserveKey: true, customKey: uploadFileName } : {}),
         })
         const filePath =
-          uploadContext === 'knowledge-base'
-            ? withKnowledgeStorageContext(fileInfo.path)
-            : fileInfo.path
+          uploadContext === 'profile-pictures'
+            ? profileImagePath(fileInfo.key)
+            : uploadContext === 'knowledge-base'
+              ? withKnowledgeStorageContext(fileInfo.path)
+              : fileInfo.path
 
         let downloadUrl: string | undefined
         if (storageService.hasCloudStorage()) {
@@ -282,6 +287,21 @@ export async function POST(request: NextRequest) {
           uploadedAt: new Date().toISOString(),
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24 hours
           context: uploadContext,
+          ...(uploadContext === 'profile-pictures'
+            ? {
+                clientUploadAuthorization: await createUploadToken(
+                  {
+                    provider: getStorageProvider(),
+                    context: uploadContext,
+                    pathname: fileInfo.key,
+                    userId: session.user.id,
+                    contentType,
+                    size: buffer.length,
+                  },
+                  3600
+                ),
+              }
+            : {}),
         }
 
         logger.info(`Successfully uploaded: ${fileInfo.key}`)
@@ -300,6 +320,25 @@ export async function POST(request: NextRequest) {
     logger.error('Error in file upload:', error)
     return createErrorResponse(error instanceof Error ? error : new Error('File upload failed'))
   }
+}
+
+export async function DELETE(request: NextRequest) {
+  const session = await getSession()
+  if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  const body = await request.json().catch(() => null)
+  const receipt =
+    typeof body?.clientUploadAuthorization === 'string'
+      ? await verifyUploadToken(body.clientUploadAuthorization, { allowExpired: true })
+      : null
+  if (
+    !receipt ||
+    receipt.userId !== session.user.id ||
+    receipt.context !== 'profile-pictures' ||
+    receipt.provider !== getStorageProvider()
+  )
+    return NextResponse.json({ error: 'Invalid image upload authorization' }, { status: 403 })
+  await removeUnusedProfileImage(profileImagePath(receipt.pathname))
+  return new NextResponse(null, { status: 204 })
 }
 
 export async function OPTIONS() {

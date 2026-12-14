@@ -99,6 +99,13 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
+function invalidKeyResponse() {
+  return NextResponse.json(
+    { error: 'Select a valid API key before deploying.', needsApiKey: true },
+    { status: 400 }
+  )
+}
+
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const requestId = generateRequestId()
   const { id } = await params
@@ -133,12 +140,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       actorUserId,
       workflowData!.workspaceId
     )
-    if (!matchedKey) {
-      return NextResponse.json(
-        { error: 'Select a valid API key before deploying.', needsApiKey: true },
-        { status: 400 }
-      )
-    }
+    if (!matchedKey) return invalidKeyResponse()
 
     if (nativeContext !== undefined) {
       const { authorizeNativeWorkflowDeploymentEffect } = await import(
@@ -163,6 +165,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     })
 
     if (!deployResult.success) {
+      if (deployResult.needsApiKey) return invalidKeyResponse()
       const errorMessage = deployResult.error || 'Failed to deploy workflow'
       const status = errorMessage.includes('identifier') ? 400 : 500
       return createErrorResponse(errorMessage, status)

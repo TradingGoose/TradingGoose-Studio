@@ -1,228 +1,102 @@
-/**
- * Tests for Azure storage client
- *
- * @vitest-environment node
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+/** @vitest-environment node */
+import { Readable } from 'node:stream'
+import { beforeEach, expect, it, vi } from 'vitest'
 
-const mockUpload = vi.fn()
-const mockDownload = vi.fn()
-const mockDelete = vi.fn()
-const mockGetBlockBlobClient = vi.fn()
-const mockGetContainerClient = vi.fn()
-const mockFromConnectionString = vi.fn()
-const mockBlobServiceClient = vi.fn()
-const mockStorageSharedKeyCredential = vi.fn()
-const mockGenerateBlobSASQueryParameters = vi.fn()
-
+const f = vi.hoisted(() => ({
+  upload: vi.fn(),
+  download: vi.fn(),
+  remove: vi.fn(),
+  blob: vi.fn(),
+  container: vi.fn(),
+  connect: vi.fn(),
+  sign: vi.fn(),
+}))
 vi.mock('@azure/storage-blob', () => ({
-  BlobServiceClient: {
-    fromConnectionString: mockFromConnectionString,
-  },
-  StorageSharedKeyCredential: mockStorageSharedKeyCredential,
-  generateBlobSASQueryParameters: mockGenerateBlobSASQueryParameters,
-  BlobSASPermissions: {
-    parse: vi.fn().mockReturnValue('r'),
+  BlobServiceClient: { fromConnectionString: f.connect },
+  StorageSharedKeyCredential: vi.fn(function () {
+    void new.target
+  }),
+  generateBlobSASQueryParameters: f.sign,
+  BlobSASPermissions: { parse: () => 'r' },
+}))
+vi.mock('@/lib/uploads/core/setup', () => ({
+  AZURE_CONFIG: {
+    accountName: 'testaccount',
+    accountKey: 'testkey',
+    connectionString: 'connection-string',
+    containerName: 'testcontainer',
   },
 }))
-
-describe('Azure Storage Client', () => {
-  beforeEach(() => {
-    vi.resetAllMocks()
-    vi.resetModules()
-
-    mockGetBlockBlobClient.mockReturnValue({
-      upload: mockUpload,
-      download: mockDownload,
-      deleteIfExists: mockDelete,
-      url: 'https://test.blob.core.windows.net/container/test-file',
-    })
-
-    mockGetContainerClient.mockReturnValue({
-      getBlockBlobClient: mockGetBlockBlobClient,
-    })
-
-    mockFromConnectionString.mockReturnValue({
-      getContainerClient: mockGetContainerClient,
-    })
-
-    mockBlobServiceClient.mockReturnValue({
-      getContainerClient: mockGetContainerClient,
-    })
-
-    mockGenerateBlobSASQueryParameters.mockReturnValue({
-      toString: () => 'sv=2021-06-08&se=2023-01-01T00%3A00%3A00Z&sr=b&sp=r&sig=test',
-    })
-
-    vi.doMock('@/lib/env', () => ({
-      env: {
-        AZURE_ACCOUNT_NAME: 'testaccount',
-        AZURE_ACCOUNT_KEY: 'testkey',
-        AZURE_CONNECTION_STRING:
-          'DefaultEndpointsProtocol=https;AccountName=testaccount;AccountKey=testkey;EndpointSuffix=core.windows.net',
-        AZURE_STORAGE_CONTAINER_NAME: 'testcontainer',
-      },
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('@/lib/uploads/core/setup', () => ({
-      AZURE_CONFIG: {
-        accountName: 'testaccount',
-        accountKey: 'testkey',
-        connectionString:
-          'DefaultEndpointsProtocol=https;AccountName=testaccount;AccountKey=testkey;EndpointSuffix=core.windows.net',
-        containerName: 'testcontainer',
-      },
-    }))
+beforeEach(() => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  f.blob.mockReturnValue({
+    upload: f.upload,
+    download: f.download,
+    deleteIfExists: f.remove,
+    url: 'https://test.blob.core.windows.net/container/file',
   })
-
-  afterEach(() => {
-    vi.clearAllMocks()
+  f.container.mockReturnValue({ getBlockBlobClient: f.blob })
+  f.connect.mockReturnValue({ getContainerClient: f.container })
+  f.sign.mockReturnValue({ toString: () => 'sv=2021-06-08&sig=test' })
+})
+it.each([
+  undefined,
+  { containerName: 'customcontainer', accountName: 'customaccount', accountKey: 'customkey' },
+])('uploads with configuration %j', async (config) => {
+  const { uploadToAzure } = await import('./azure-client')
+  const file = Buffer.from('file content')
+  const result = config
+    ? await uploadToAzure(file, 'test-file.txt', 'text/plain', config)
+    : await uploadToAzure(file, 'test-file.txt', 'text/plain')
+  expect(f.container).toHaveBeenCalledWith(config?.containerName ?? 'testcontainer')
+  expect(f.upload).toHaveBeenCalledWith(file, file.length, {
+    blobHTTPHeaders: { blobContentType: 'text/plain' },
+    metadata: { originalName: 'test-file.txt', uploadedAt: expect.any(String) },
   })
-
-  describe('uploadToAzure', () => {
-    it('should upload a file to Azure storage', async () => {
-      const { uploadToAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-
-      const testBuffer = Buffer.from('test file content')
-      const fileName = 'test-file.txt'
-      const contentType = 'text/plain'
-
-      mockUpload.mockResolvedValueOnce({})
-
-      const result = await uploadToAzure(testBuffer, fileName, contentType)
-
-      expect(mockUpload).toHaveBeenCalledWith(testBuffer, testBuffer.length, {
-        blobHTTPHeaders: {
-          blobContentType: contentType,
-        },
-        metadata: {
-          originalName: encodeURIComponent(fileName),
-          uploadedAt: expect.any(String),
-        },
-      })
-
-      expect(result).toEqual({
-        path: expect.stringContaining('/api/files/serve/azure/'),
-        key: expect.stringContaining(fileName.replace(/\s+/g, '-')),
-        name: fileName,
-        size: testBuffer.length,
-        type: contentType,
-      })
-    })
-
-    it('should handle custom Azure configuration', async () => {
-      const { uploadToAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-
-      const testBuffer = Buffer.from('test file content')
-      const fileName = 'test-file.txt'
-      const contentType = 'text/plain'
-      const customConfig = {
-        containerName: 'customcontainer',
-        accountName: 'customaccount',
-        accountKey: 'customkey',
-      }
-
-      mockUpload.mockResolvedValueOnce({})
-
-      const result = await uploadToAzure(testBuffer, fileName, contentType, customConfig)
-
-      expect(mockGetContainerClient).toHaveBeenCalledWith('customcontainer')
-      expect(result.name).toBe(fileName)
-      expect(result.type).toBe(contentType)
-    })
+  expect(result).toEqual({
+    path: expect.stringContaining('/api/files/serve/azure/'),
+    key: expect.stringContaining('test-file.txt'),
+    name: 'test-file.txt',
+    size: file.length,
+    type: 'text/plain',
   })
-
-  describe('downloadFromAzure', () => {
-    it('should download a file from Azure storage', async () => {
-      const { downloadFromAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-
-      const testKey = 'test-file-key'
-      const testContent = Buffer.from('downloaded content')
-
-      const mockReadableStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'data') {
-            callback(testContent)
-          } else if (event === 'end') {
-            callback()
-          }
-        }),
-      }
-
-      mockDownload.mockResolvedValueOnce({
-        readableStreamBody: mockReadableStream,
-      })
-
-      const result = await downloadFromAzure(testKey)
-
-      expect(mockGetBlockBlobClient).toHaveBeenCalledWith(testKey)
-      expect(mockDownload).toHaveBeenCalled()
-      expect(result).toEqual(testContent)
-    })
-  })
-
-  describe('deleteFromAzure', () => {
-    it('should delete a file from Azure storage', async () => {
-      const { deleteFromAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-
-      const testKey = 'test-file-key'
-
-      mockDelete.mockResolvedValueOnce({})
-
-      await deleteFromAzure(testKey)
-
-      expect(mockGetBlockBlobClient).toHaveBeenCalledWith(testKey)
-      expect(mockDelete).toHaveBeenCalled()
-    })
-
-    it('accepts already deleted blobs and propagates storage failures for retry', async () => {
-      const { deleteFromAzure } = await import('@/lib/uploads/providers/azure/azure-client')
-      mockDelete.mockResolvedValueOnce({ succeeded: false })
-      await expect(deleteFromAzure('deleted-file')).resolves.toBeUndefined()
-      mockDelete.mockRejectedValueOnce(new Error('Network unavailable'))
-      await expect(deleteFromAzure('pending-file')).rejects.toThrow('Network unavailable')
-    })
-  })
-
-  describe('getPresignedUrl', () => {
-    it('should generate a presigned URL for Azure storage', async () => {
-      const { getPresignedUrl } = await import('@/lib/uploads/providers/azure/azure-client')
-
-      const testKey = 'test-file-key'
-      const expiresIn = 3600
-
-      const result = await getPresignedUrl(testKey, expiresIn)
-
-      expect(mockGetBlockBlobClient).toHaveBeenCalledWith(testKey)
-      expect(mockGenerateBlobSASQueryParameters).toHaveBeenCalled()
-      expect(result).toContain('https://test.blob.core.windows.net/container/test-file')
-      expect(result).toContain('sv=2021-06-08')
-    })
-  })
-
-  describe('sanitizeFilenameForMetadata', () => {
-    const testCases = [
-      { input: 'test file.txt', expected: 'test file.txt' },
-      { input: 'test"file.txt', expected: 'testfile.txt' },
-      { input: 'test\\file.txt', expected: 'testfile.txt' },
-      { input: 'test  file.txt', expected: 'test file.txt' },
-      { input: '', expected: 'file' },
-    ]
-
-    it.each(testCases)('should sanitize "$input" to "$expected"', async ({ input, expected }) => {
-      const { sanitizeFilenameForMetadata } = await import(
-        '@/lib/uploads/providers/azure/azure-client'
-      )
-      expect(sanitizeFilenameForMetadata(input)).toBe(expected)
-    })
-  })
+})
+it('downloads the selected object', async () => {
+  const { downloadFromAzure } = await import('./azure-client')
+  const file = Buffer.from('downloaded content')
+  f.download.mockResolvedValueOnce({ readableStreamBody: Readable.from([file]) })
+  expect(await downloadFromAzure('file-key')).toEqual(file)
+  expect(f.blob).toHaveBeenCalledWith('file-key')
+  expect(f.download).toHaveBeenCalledOnce()
+})
+it('deletes the selected object, accepts absence and propagates failure', async () => {
+  const { deleteFromAzure } = await import('./azure-client')
+  f.remove
+    .mockResolvedValueOnce({ succeeded: true })
+    .mockResolvedValueOnce({ succeeded: false })
+    .mockRejectedValueOnce(new Error('Network unavailable'))
+  await deleteFromAzure('file-key')
+  expect(f.blob).toHaveBeenCalledWith('file-key')
+  expect(f.remove).toHaveBeenCalledOnce()
+  await expect(deleteFromAzure('absent')).resolves.toBeUndefined()
+  await expect(deleteFromAzure('pending')).rejects.toThrow('Network unavailable')
+})
+it('signs the selected object', async () => {
+  const { getPresignedUrl } = await import('./azure-client')
+  expect(await getPresignedUrl('file-key', 3600)).toBe(
+    'https://test.blob.core.windows.net/container/file?sv=2021-06-08&sig=test'
+  )
+  expect(f.blob).toHaveBeenCalledWith('file-key')
+  expect(f.sign).toHaveBeenCalledOnce()
+})
+it.each([
+  ['test file.txt', 'test file.txt'],
+  ['test"file.txt', 'testfile.txt'],
+  ['test\\file.txt', 'testfile.txt'],
+  ['test  file.txt', 'test file.txt'],
+  ['', 'file'],
+])('sanitizes metadata %s to %s', async (input, expected) => {
+  const { sanitizeFilenameForMetadata } = await import('./azure-client')
+  expect(sanitizeFilenameForMetadata(input)).toBe(expected)
 })

@@ -1,7 +1,7 @@
 import { cache } from 'react'
 import { db } from '@tradinggoose/db'
 import { permissions, type permissionTypeEnum, user, workspace } from '@tradinggoose/db/schema'
-import { and, eq, or, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, isNotNull, type SQLWrapper, sql } from 'drizzle-orm'
 
 export type PermissionType = (typeof permissionTypeEnum.enumValues)[number]
 
@@ -83,6 +83,9 @@ export const getCachedWorkspaceAccess = cache(
 )
 
 export function buildWorkspaceAccessScope(userId: string, workspaceIdColumn: SQLWrapper) {
+  const permissionType = sql<PermissionType | null>`case
+    when ${workspace.ownerId} = ${userId} then 'admin'::permission_type
+    else ${permissions.permissionType} end`
   return {
     workspaceJoin: eq(workspace.id, workspaceIdColumn),
     permissionJoin: and(
@@ -90,7 +93,8 @@ export function buildWorkspaceAccessScope(userId: string, workspaceIdColumn: SQL
       eq(permissions.entityType, 'workspace'),
       eq(permissions.entityId, workspaceIdColumn)
     ),
-    accessFilter: or(eq(workspace.ownerId, userId), eq(permissions.userId, userId)),
+    accessFilter: isNotNull(permissionType),
+    permissionType,
   }
 }
 
@@ -116,10 +120,11 @@ export async function assertActiveWorkspaceAccess(
 export async function getUserEntityPermissions(
   userId: string,
   entityType: string,
-  entityId: string
+  entityId: string,
+  connection: Pick<typeof db, 'select'> = db
 ): Promise<PermissionType | null> {
   if (entityType === 'workspace') {
-    const activeWorkspace = await getWorkspaceById(entityId)
+    const activeWorkspace = await getWorkspaceById(entityId, connection)
     if (!activeWorkspace) {
       return null
     }
@@ -129,7 +134,7 @@ export async function getUserEntityPermissions(
     }
   }
 
-  const result = await db
+  const result = await connection
     .select({ permissionType: permissions.permissionType })
     .from(permissions)
     .where(
@@ -221,9 +226,10 @@ export async function getUsersWithPermissions(workspaceId: string): Promise<
  */
 export async function hasWorkspaceAdminAccess(
   userId: string,
-  workspaceId: string
+  workspaceId: string,
+  connection: Pick<typeof db, 'select'> = db
 ): Promise<boolean> {
-  return (await getUserEntityPermissions(userId, 'workspace', workspaceId)) === 'admin'
+  return (await getUserEntityPermissions(userId, 'workspace', workspaceId, connection)) === 'admin'
 }
 
 /**

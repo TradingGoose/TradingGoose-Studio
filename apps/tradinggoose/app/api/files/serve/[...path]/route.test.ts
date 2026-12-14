@@ -10,7 +10,7 @@ vi.mock('@/lib/uploads/contexts/workspace', () => ({
  * @vitest-environment node
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { setupApiTestMocks } from '@/app/api/__test-utils__/utils'
+import { setupFileApiMocks } from '@/app/api/__test-utils__/utils'
 
 const checkHybridAuthMock = vi.fn()
 
@@ -36,7 +36,7 @@ function createFileUtilsMock(
     }),
     createErrorResponse: vi.fn().mockImplementation((error) => {
       return new Response(JSON.stringify({ error: error.name, message: error.message }), {
-        status: error.name === 'FileNotFoundError' ? 404 : 500,
+        status: error.name === 'FileNotFoundError' ? 404 : (error.status ?? 500),
         headers: { 'Content-Type': 'application/json' },
       })
     }),
@@ -68,10 +68,7 @@ describe('File Serve API Route', () => {
       checkHybridAuth: checkHybridAuthMock,
     }))
 
-    setupApiTestMocks({
-      withFileSystem: true,
-      withUploadUtils: true,
-    })
+    setupFileApiMocks()
 
     vi.doMock('fs', () => ({
       existsSync: vi.fn().mockReturnValue(true),
@@ -181,7 +178,7 @@ describe('File Serve API Route', () => {
       createFileResponse: vi.fn(),
       createErrorResponse: vi.fn().mockImplementation((error) => {
         return new Response(JSON.stringify({ error: error.name, message: error.message }), {
-          status: error.name === 'FileNotFoundError' ? 404 : 500,
+          status: error.name === 'FileNotFoundError' ? 404 : (error.status ?? 500),
           headers: { 'Content-Type': 'application/json' },
         })
       }),
@@ -339,8 +336,8 @@ describe('File Serve API Route', () => {
 
       const response = await GET(req, { params: Promise.resolve(params) })
 
-      expect(response.status).toBe(401)
-      expect(checkHybridAuthMock).toHaveBeenCalledWith(req, { requireWorkflowId: false })
+      expect(response.status).toBe(403)
+      expect(checkHybridAuthMock).not.toHaveBeenCalled()
       expect(downloadFileMock).not.toHaveBeenCalled()
     })
   })

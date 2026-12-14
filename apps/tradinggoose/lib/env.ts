@@ -98,7 +98,7 @@ function safeCreateEnv() {
     CRON_SECRET: z.string().optional(),                  // Secret for authenticating cron job requests
 
     // Cloud Storage - AWS S3
-    STORAGE_PROVIDER: z.enum(['local', 's3', 'azure', 'vercel']).optional(),                  // Explicit storage provider override
+    STORAGE_PROVIDER: z.enum(['local', 's3', 'azure', 'vercel']).optional(),                  // Upload backend; defaults to local
     AWS_REGION: z.string().optional(),                  // AWS region for S3 buckets
     AWS_ACCESS_KEY_ID: z.string().optional(),                  // AWS access key ID
     AWS_SECRET_ACCESS_KEY: z.string().optional(),                  // AWS secret access key

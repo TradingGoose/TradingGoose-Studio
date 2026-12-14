@@ -1,5 +1,5 @@
 import { db } from '@tradinggoose/db'
-import { workflow } from '@tradinggoose/db/schema'
+import { workflow, workspace } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
@@ -23,6 +23,7 @@ import {
   hasWorkflowWriteAccess,
   readWorkflowAccessContext,
   readWorkflowById,
+  type WorkflowAccessContext,
 } from '@/lib/workflows/utils'
 import { lockSavedEntityList } from '@/lib/yjs/server/entity-loaders'
 import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
@@ -193,6 +194,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 }
 
+function canDeleteWorkflow(access: WorkflowAccessContext) {
+  return (
+    access.isWorkspaceOwner ||
+    access.workspacePermission === 'admin' ||
+    (access.isOwner &&
+      access.workspacePermission !== null &&
+      (access.workspaceBillingOwnerType === 'user' || hasWorkflowWriteAccess(access)))
+  )
+}
+
 export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -215,33 +226,29 @@ export async function DELETE(
       logger.warn(`[${requestId}] Workflow ${workflowId} not found for deletion`)
       return NextResponse.json({ error: 'Workflow not found' }, { status: 404 })
     }
-    const workflowData = accessContext.workflow
-
-    if (
-      !workflowData.workspaceId ||
-      (!accessContext.isWorkspaceOwner && accessContext.workspacePermission === null)
-    ) {
-      logger.warn(`[${requestId}] User ${userId} has no workspace access to workflow ${workflowId}`)
-      return NextResponse.json({ error: 'Access denied' }, { status: 403 })
-    }
-
-    if (
-      !accessContext.isOwner &&
-      !accessContext.isWorkspaceOwner &&
-      accessContext.workspacePermission !== 'admin'
-    ) {
+    const workspaceId = accessContext.workflow.workspaceId
+    if (!workspaceId || !canDeleteWorkflow(accessContext)) {
       logger.warn(
         `[${requestId}] User ${userId} denied permission to delete workflow ${workflowId}`
       )
       return NextResponse.json({ error: 'Access denied' }, { status: 403 })
     }
 
-    const workspaceId = workflowData.workspaceId
-    await runYjsDrainFencedTransaction({ sessionIds: [workflowId] }, async (tx) => {
+    const deleted = await runYjsDrainFencedTransaction({ sessionIds: [workflowId] }, async (tx) => {
+      const [parent] = await tx
+        .select({ id: workspace.id })
+        .from(workspace)
+        .where(eq(workspace.id, workspaceId))
+        .for('no key update')
+      if (!parent) return false
+      const current = await readWorkflowAccessContext(workflowId, userId, tx)
+      if (current?.workflow.workspaceId !== workspaceId || !canDeleteWorkflow(current)) return false
       await lockSavedEntityList(tx, 'workflow', workspaceId)
       await tx.delete(workflow).where(eq(workflow.id, workflowId))
       await deleteWorkflowMemories(workspaceId, workflowId)
+      return true
     })
+    if (!deleted) return NextResponse.json({ error: 'Access denied' }, { status: 403 })
 
     await refreshWorkflowList(workspaceId)
     const elapsed = Date.now() - startTime

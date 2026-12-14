@@ -1,242 +1,103 @@
-/**
- * @vitest-environment node
- */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-
-vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: vi.fn(),
-  },
-}))
-
-vi.mock('@tradinggoose/db/schema', () => ({
-  permissions: {
-    permissionType: 'permissions.permission_type',
-    userId: 'permissions.user_id',
-    entityType: 'permissions.entity_type',
-    entityId: 'permissions.entity_id',
-  },
-  workflow: {
-    id: 'workflow.id',
-    workspaceId: 'workflow.workspace_id',
-    userId: 'workflow.user_id',
-  },
-  workspace: {
-    id: 'workspace.id',
-    ownerId: 'workspace.owner_id',
-  },
-  layoutMaps: {
-    id: 'layout_maps.id',
-    workspaceId: 'layout_maps.workspace_id',
-    userId: 'layout_maps.user_id',
-  },
-}))
-
-vi.mock('drizzle-orm', () => ({
-  and: vi.fn((...conditions: unknown[]) => conditions),
-  eq: vi.fn((field: unknown, value: unknown) => ({ field, value })),
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: vi.fn(() => ({
-    warn: vi.fn(),
-    error: vi.fn(),
-    info: vi.fn(),
-    debug: vi.fn(),
-  })),
-}))
-
-vi.mock('@/lib/workflows/utils', () => ({
-  readWorkflowAccessContext: vi.fn(),
-}))
-
-vi.mock('@/lib/yjs/server/entity-loaders', () => ({
-  resolveEntityWorkspaceId: vi.fn(),
-}))
-
 import { db } from '@tradinggoose/db'
-import { buildDashboardWidgetDescriptor } from '@/lib/copilot/review-sessions/identity'
-import {
-  verifyReviewTargetAccess,
-  verifyWorkflowAccess,
-} from '@/lib/copilot/review-sessions/permissions'
-import { readWorkflowAccessContext } from '@/lib/workflows/utils'
-import { resolveEntityWorkspaceId } from '@/lib/yjs/server/entity-loaders'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildDashboardWidgetDescriptor } from './identity'
+import { verifyReviewTargetAccess, verifyWorkflowAccess } from './permissions'
 
-type MockChain = {
-  then: ReturnType<typeof vi.fn>
-  select: ReturnType<typeof vi.fn>
-  from: ReturnType<typeof vi.fn>
-  where: ReturnType<typeof vi.fn>
-  limit: ReturnType<typeof vi.fn>
-  leftJoin: ReturnType<typeof vi.fn>
+const { select, resolveWorkspace, workflowAccess } = vi.hoisted(() => ({
+  select: vi.fn(),
+  resolveWorkspace: vi.fn(),
+  workflowAccess: vi.fn(),
+}))
+vi.mock('@tradinggoose/db', () => ({ db: { select } }))
+vi.mock('@/lib/workflows/utils', () => ({ readWorkflowAccessContext: workflowAccess }))
+vi.mock('@/lib/yjs/server/entity-loaders', () => ({ resolveEntityWorkspaceId: resolveWorkspace }))
+
+const skill = { entityKind: 'skill', entityId: 'skill-1', workspaceId: 'workspace-1' } as const
+const layout = {
+  entityKind: 'dashboard_layout',
+  entityId: 'layout-1',
+  workspaceId: 'workspace-1',
+  ownerUserId: 'user-1',
+} as const
+const readable = {
+  hasAccess: true,
+  userPermission: 'read',
+  workspaceId: 'workspace-1',
+  isOwner: false,
 }
+const denied = { hasAccess: false, userPermission: null, workspaceId: null, isOwner: false }
 
-const mockDb = db as unknown as { select: ReturnType<typeof vi.fn> }
-const mockResolveEntityWorkspaceId = vi.mocked(resolveEntityWorkspaceId)
-const mockReadWorkflowAccessContext = vi.mocked(readWorkflowAccessContext)
-
-function createMockChain(finalResult: any): MockChain {
-  const chain: any = {}
-
-  chain.then = vi.fn().mockImplementation((resolve: (value: any) => any) => resolve(finalResult))
-  chain.select = vi.fn().mockReturnValue(chain)
-  chain.from = vi.fn().mockReturnValue(chain)
-  chain.where = vi.fn().mockReturnValue(chain)
-  chain.limit = vi.fn().mockReturnValue(chain)
-  chain.leftJoin = vi.fn().mockReturnValue(chain)
-
-  return chain
+function rows(...result: object[]) {
+  const query = {
+    from: () => query,
+    where: () => Object.assign(Promise.resolve(result), { limit: () => result }),
+  }
+  select.mockReturnValueOnce(query)
+}
+function grant(...types: string[]) {
+  rows({ ownerId: 'owner-1', billingOwnerType: 'user' })
+  rows(...types.map((permissionType) => ({ permissionType })))
 }
 
 describe('review target permissions', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resolveWorkspace.mockResolvedValue('workspace-1')
   })
-
   it('derives saved entity workspace from the canonical entity', async () => {
-    mockResolveEntityWorkspaceId.mockResolvedValueOnce('workspace-1')
-    mockDb.select.mockImplementationOnce(() => {
+    select.mockImplementationOnce(() => {
       throw new Error('database unavailable')
     })
-    await expect(
-      verifyReviewTargetAccess(
-        'collaborator-1',
-        { entityKind: 'skill', entityId: 'skill-1', workspaceId: 'workspace-1' },
-        'read'
-      )
-    ).rejects.toThrow('database unavailable')
-
-    mockResolveEntityWorkspaceId.mockResolvedValueOnce('workspace-1')
-    mockDb.select
-      .mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-      .mockReturnValueOnce(createMockChain([{ permissionType: 'read' }]))
-
-    const result = await verifyReviewTargetAccess(
-      'collaborator-1',
-      {
-        entityKind: 'skill',
-        entityId: 'skill-1',
-        workspaceId: 'workspace-1',
-      },
-      'read'
+    await expect(verifyReviewTargetAccess('collaborator-1', skill, 'read')).rejects.toThrow(
+      'database unavailable'
     )
-
-    expect(mockResolveEntityWorkspaceId).toHaveBeenCalledWith('skill', 'skill-1', undefined, db)
-    expect(result).toEqual({
-      hasAccess: true,
-      userPermission: 'read',
-      workspaceId: 'workspace-1',
-      isOwner: false,
-    })
+    grant('read')
+    expect(await verifyReviewTargetAccess('collaborator-1', skill, 'read')).toEqual(readable)
+    expect(resolveWorkspace).toHaveBeenCalledWith('skill', 'skill-1', undefined, db)
   })
-
   it('uses the highest workspace permission when review access rows are duplicated', async () => {
-    mockResolveEntityWorkspaceId.mockResolvedValueOnce('workspace-1')
-    mockDb.select
-      .mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-      .mockReturnValueOnce(
-        createMockChain([{ permissionType: 'read' }, { permissionType: 'write' }])
-      )
-
-    const result = await verifyReviewTargetAccess(
-      'collaborator-1',
-      {
-        entityKind: 'skill',
-        entityId: 'skill-1',
-        workspaceId: 'workspace-1',
-      },
-      'write'
-    )
-
-    expect(result).toEqual({
-      hasAccess: true,
+    grant('read', 'write')
+    expect(await verifyReviewTargetAccess('collaborator-1', skill, 'write')).toEqual({
+      ...readable,
       userPermission: 'write',
-      workspaceId: 'workspace-1',
-      isOwner: false,
     })
   })
-
-  it('allows dashboard layout write-mode targets with workspace read access', async () => {
-    mockDb.select
-      .mockReturnValueOnce(createMockChain([{ workspaceId: 'workspace-1', userId: 'user-1' }]))
-      .mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-      .mockReturnValueOnce(createMockChain([{ permissionType: 'read' }]))
-
-    const result = await verifyReviewTargetAccess(
-      'user-1',
-      {
-        entityKind: 'dashboard_layout',
-        entityId: 'layout-1',
-        workspaceId: 'workspace-1',
-        ownerUserId: 'user-1',
-      },
-      'write'
-    )
-
-    expect(result).toEqual({
-      hasAccess: true,
-      userPermission: 'read',
-      workspaceId: 'workspace-1',
-      isOwner: false,
-    })
-  })
-
-  it('authorizes a widget child through only its owning layout scope', async () => {
-    mockDb.select
-      .mockReturnValueOnce(createMockChain([{ workspaceId: 'workspace-1', userId: 'user-1' }]))
-      .mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-      .mockReturnValueOnce(createMockChain([{ permissionType: 'read' }]))
-
-    const result = await verifyReviewTargetAccess(
-      'user-1',
+  it.each([
+    ['allows dashboard layout write-mode targets with workspace read access', layout],
+    [
+      'authorizes a widget child through only its owning layout scope',
       buildDashboardWidgetDescriptor({
         layoutId: 'layout-1',
         identityId: 'widget-1',
         workspaceId: 'workspace-1',
         ownerUserId: 'user-1',
       }),
-      'write'
-    )
-
-    expect(result).toEqual({
-      hasAccess: true,
-      userPermission: 'read',
-      workspaceId: 'workspace-1',
-      isOwner: false,
-    })
+    ],
+  ] as const)('%s', async (_, target) => {
+    rows({ workspaceId: 'workspace-1', userId: 'user-1' })
+    grant('read')
+    expect(await verifyReviewTargetAccess('user-1', target, 'write')).toEqual(readable)
   })
-
   it('rejects saved entity targets when the supplied workspace does not match the entity', async () => {
-    mockResolveEntityWorkspaceId.mockResolvedValueOnce('workspace-actual')
-
-    const result = await verifyReviewTargetAccess(
-      'collaborator-1',
-      {
-        entityKind: 'skill',
-        entityId: 'skill-1',
-        workspaceId: 'workspace-supplied',
-      },
-      'read'
-    )
-
-    expect(mockDb.select).not.toHaveBeenCalled()
-    expect(result).toEqual({
-      hasAccess: false,
-      userPermission: null,
-      workspaceId: null,
-      isOwner: false,
-    })
+    resolveWorkspace.mockResolvedValueOnce('workspace-actual')
+    expect(
+      await verifyReviewTargetAccess(
+        'collaborator-1',
+        { ...skill, workspaceId: 'workspace-supplied' },
+        'read'
+      )
+    ).toEqual(denied)
+    expect(select).not.toHaveBeenCalled()
   })
-
   it('rejects workflow targets when the supplied workspace does not match the workflow', async () => {
-    mockReadWorkflowAccessContext.mockResolvedValueOnce({
+    workflowAccess.mockResolvedValueOnce({
       workflow: {
         id: 'workflow-1',
         userId: 'member-1',
         workspaceId: 'workspace-actual',
-      } as NonNullable<Awaited<ReturnType<typeof readWorkflowAccessContext>>>['workflow'],
+      },
       workspaceOwnerId: 'owner-1',
+      workspaceBillingOwnerType: 'user',
       workspacePermission: 'write',
       isOwner: false,
       isWorkspaceOwner: false,
@@ -248,67 +109,47 @@ describe('review target permissions', () => {
       'read'
     )
 
-    expect(result).toEqual({
-      hasAccess: false,
-      userPermission: null,
-      workspaceId: null,
-      isOwner: false,
-    })
+    expect(result).toEqual(denied)
   })
 
   it('refuses an entityless target without reading conversation or workspace rows', async () => {
     const result = await verifyReviewTargetAccess(
       'collaborator-1',
-      { entityKind: 'skill', entityId: null, workspaceId: 'workspace-1' },
+      { ...skill, entityId: null },
       'write'
     )
     expect(result.hasAccess).toBe(false)
-    expect(mockDb.select).not.toHaveBeenCalled()
-    expect(mockResolveEntityWorkspaceId).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
+    expect(resolveWorkspace).not.toHaveBeenCalled()
   })
 
   it('preserves read-only workspace permission for saved entity writes', async () => {
-    mockResolveEntityWorkspaceId.mockResolvedValueOnce('workspace-1')
-    mockDb.select
-      .mockReturnValueOnce(createMockChain([{ ownerId: 'owner-1' }]))
-      .mockReturnValueOnce(createMockChain([{ permissionType: 'read' }]))
-    await expect(
-      verifyReviewTargetAccess(
-        'collaborator-1',
-        { entityKind: 'skill', entityId: 'skill-1', workspaceId: 'workspace-1' },
-        'write'
-      )
-    ).resolves.toMatchObject({ hasAccess: false, userPermission: 'read' })
+    grant('read')
+    await expect(verifyReviewTargetAccess('collaborator-1', skill, 'write')).resolves.toMatchObject(
+      { hasAccess: false, userPermission: 'read' }
+    )
   })
 
   it('refuses another actor dashboard target before reading any entity or workspace', async () => {
     await expect(
-      verifyReviewTargetAccess(
-        'collaborator-1',
-        {
-          entityKind: 'dashboard_layout',
-          entityId: 'layout-1',
-          workspaceId: 'workspace-1',
-          ownerUserId: 'owner-1',
-        },
-        'read'
-      )
+      verifyReviewTargetAccess('collaborator-1', { ...layout, ownerUserId: 'owner-1' }, 'read')
     ).resolves.toMatchObject({ hasAccess: false })
-    expect(mockDb.select).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
   })
 
   it('treats canonical workspace owners as workflow admins without permission rows', async () => {
-    mockReadWorkflowAccessContext.mockRejectedValueOnce(new Error('database unavailable'))
+    workflowAccess.mockRejectedValueOnce(new Error('database unavailable'))
     await expect(verifyWorkflowAccess('owner-1', 'workflow-1', 'write')).rejects.toThrow(
       'database unavailable'
     )
-    mockReadWorkflowAccessContext.mockResolvedValueOnce({
+    workflowAccess.mockResolvedValueOnce({
       workflow: {
         id: 'workflow-1',
         userId: 'member-1',
         workspaceId: 'workspace-1',
-      } as NonNullable<Awaited<ReturnType<typeof readWorkflowAccessContext>>>['workflow'],
+      },
       workspaceOwnerId: 'owner-1',
+      workspaceBillingOwnerType: 'user',
       workspacePermission: null,
       isOwner: false,
       isWorkspaceOwner: true,
@@ -325,13 +166,14 @@ describe('review target permissions', () => {
   })
 
   it('does not let workflow ownership bypass workspace read permission', async () => {
-    mockReadWorkflowAccessContext.mockResolvedValueOnce({
+    workflowAccess.mockResolvedValueOnce({
       workflow: {
         id: 'workflow-1',
         userId: 'owner-1',
         workspaceId: 'workspace-1',
-      } as NonNullable<Awaited<ReturnType<typeof readWorkflowAccessContext>>>['workflow'],
+      },
       workspaceOwnerId: 'workspace-owner-1',
+      workspaceBillingOwnerType: 'user',
       workspacePermission: 'read',
       isOwner: true,
       isWorkspaceOwner: false,

@@ -159,15 +159,13 @@ function getSecureFileHeaders(filename: string, originalContentType: string) {
 }
 
 function encodeFilenameForHeader(filename: string): string {
-  const hasNonAscii = /[^\x00-\x7F]/.test(filename)
-
-  if (!hasNonAscii) {
-    return `filename="${filename}"`
-  }
-
-  const encodedFilename = encodeURIComponent(filename)
-  const asciiSafe = filename.replace(/[^\x00-\x7F]/g, '_')
-  return `filename="${asciiSafe}"; filename*=UTF-8''${encodedFilename}`
+  const ascii = filename.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  if (ascii === filename) return `filename="${ascii}"`
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  )
+  return `filename="${ascii}"; filename*=UTF-8''${encoded}`
 }
 
 export function createFileResponse(file: FileResponse): NextResponse {

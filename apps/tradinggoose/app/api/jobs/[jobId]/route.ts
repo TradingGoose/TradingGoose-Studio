@@ -114,10 +114,6 @@ export async function GET(
       auth.userId,
       workflowExecutionLogs.workspaceId
     )
-    const accessFilter =
-      workspaceKey && auth.workspaceId
-        ? eq(workflowExecutionLogs.workspaceId, auth.workspaceId)
-        : workspaceAccess.accessFilter
     const [logRow] = await db
       .select({
         workflowSummary: workflowExecutionLogs.workflowSummary,
@@ -130,7 +126,13 @@ export async function GET(
       .from(workflowExecutionLogs)
       .innerJoin(workspace, workspaceAccess.workspaceJoin)
       .leftJoin(permissions, workspaceAccess.permissionJoin)
-      .where(and(eq(workflowExecutionLogs.executionId, taskId), accessFilter))
+      .where(
+        and(
+          eq(workflowExecutionLogs.executionId, taskId),
+          workspaceAccess.accessFilter,
+          ...(workspaceKey ? [eq(workflowExecutionLogs.workspaceId, auth.workspaceId!)] : [])
+        )
+      )
       .limit(1)
 
     if (logRow) {

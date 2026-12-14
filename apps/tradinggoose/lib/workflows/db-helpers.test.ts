@@ -1,11 +1,12 @@
-/**
- * @vitest-environment node
- *
- * Database Helpers Unit Tests
- *
- * Tests for normalized table operations including loading, saving, and migrating
- * workflow data between JSON blob format and normalized database tables.
- */
+/** @vitest-environment node */
+import {
+  workflowBlocks as mockWorkflowBlocks,
+  workflowDeploymentVersion as mockWorkflowDeploymentVersion,
+  workflowEdges as mockWorkflowEdges,
+  workflowSubflows as mockWorkflowSubflows,
+  workflow as mockWorkflowTable,
+  workspace,
+} from '@tradinggoose/db/schema'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import { buildInitialSubBlockStates } from '@/lib/workflows/subblock-values'
@@ -15,6 +16,7 @@ import {
   setVariables,
   setWorkflowState,
 } from '@/lib/yjs/workflow-session'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
 import { AgentBlock } from '@/blocks/blocks/agent'
 import { LoopBlock } from '@/blocks/blocks/loop'
 import { getBlock } from '@/blocks/registry'
@@ -28,65 +30,10 @@ const mockDb = {
   transaction: vi.fn(),
 }
 
-const mockWorkflowTable = {
-  id: 'id',
-  name: 'name',
-  variables: 'variables',
-  lastSynced: 'lastSynced',
-  updatedAt: 'updatedAt',
-  isDeployed: 'isDeployed',
-  deployedAt: 'deployedAt',
-  userId: 'userId',
-}
-
-const mockWorkflowDeploymentVersion = {
-  id: 'id',
-  workflowId: 'workflowId',
-  version: 'version',
-  state: 'state',
-  isActive: 'isActive',
-  createdAt: 'createdAt',
-  createdBy: 'createdBy',
-  deployedBy: 'deployedBy',
-}
-
-const mockWorkflowBlocks = {
-  workflowId: 'workflowId',
-  id: 'id',
-  type: 'type',
-  name: 'name',
-  positionX: 'positionX',
-  positionY: 'positionY',
-  enabled: 'enabled',
-  horizontalHandles: 'horizontalHandles',
-  isWide: 'isWide',
-  height: 'height',
-  subBlocks: 'subBlocks',
-  outputs: 'outputs',
-  data: 'data',
-  parentId: 'parentId',
-  extent: 'extent',
-}
-
-const mockWorkflowEdges = {
-  workflowId: 'workflowId',
-  id: 'id',
-  sourceBlockId: 'sourceBlockId',
-  targetBlockId: 'targetBlockId',
-  sourceHandle: 'sourceHandle',
-  targetHandle: 'targetHandle',
-}
-
-const mockWorkflowSubflows = {
-  workflowId: 'workflowId',
-  id: 'id',
-  type: 'type',
-  config: 'config',
-}
-
 vi.doMock('@tradinggoose/db', () => ({
   db: mockDb,
   workflow: mockWorkflowTable,
+  workspace,
   workflowBlocks: mockWorkflowBlocks,
   workflowEdges: mockWorkflowEdges,
   workflowSubflows: mockWorkflowSubflows,
@@ -118,6 +65,10 @@ vi.doMock('@/lib/logs/console/logger', () => ({
   })),
 }))
 
+const mockDeploymentAccess = vi.fn()
+const mockDeploymentKey = vi.fn()
+vi.doMock('@/lib/permissions/utils', () => ({ hasWorkspaceAdminAccess: mockDeploymentAccess }))
+vi.doMock('@/lib/api-key/service', () => ({ resolveApiKeyForDeployment: mockDeploymentKey }))
 const mockReconcilePublishedChatsForDeploymentTx = vi.fn()
 const mockReadBootstrappedReviewTargetSnapshot = vi.fn()
 const mockRefreshEntityListSession = vi.fn()
@@ -341,6 +292,21 @@ const mockNoConflictingBlockIds = () => {
   })
 }
 
+function mockNormalizedRows(
+  blocks: unknown[] = [],
+  edges: unknown[] = [],
+  subflows: unknown[] = []
+) {
+  const rows = new Map<unknown, unknown[]>([
+    [mockWorkflowBlocks, blocks],
+    [mockWorkflowEdges, edges],
+    [mockWorkflowSubflows, subflows],
+  ])
+  mockDb.select.mockImplementation(() => ({
+    from: (table: unknown) => ({ where: async () => rows.get(table) ?? [] }),
+  }))
+}
+
 describe('Database Helpers', () => {
   let dbHelpers: typeof import('@/lib/workflows/db-helpers')
 
@@ -392,24 +358,7 @@ describe('Database Helpers', () => {
     it('should successfully load workflow data from normalized tables', async () => {
       vi.clearAllMocks()
 
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) {
-              return Promise.resolve(mockBlocksFromDb)
-            }
-            if (callCount === 2) {
-              return Promise.resolve(mockEdgesFromDb)
-            }
-            if (callCount === 3) {
-              return Promise.resolve(mockSubflowsFromDb)
-            }
-            return Promise.resolve([])
-          }),
-        }),
-      }))
+      mockNormalizedRows(mockBlocksFromDb, mockEdgesFromDb, mockSubflowsFromDb)
 
       const result = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
       expect(result).toBeDefined()
@@ -419,7 +368,6 @@ describe('Database Helpers', () => {
       expect(result?.loops).toBeDefined()
       expect(result?.parallels).toBeDefined()
 
-      // Verify blocks are transformed correctly
       expect(result?.blocks['block-1']).toEqual({
         id: 'block-1',
         type: 'input_trigger',
@@ -438,7 +386,6 @@ describe('Database Helpers', () => {
         triggerMode: false,
       })
 
-      // Verify edges are transformed correctly
       expect(result?.edges[0]).toEqual({
         id: 'edge-1',
         source: 'block-1',
@@ -449,7 +396,6 @@ describe('Database Helpers', () => {
         data: {},
       })
 
-      // Verify loops are transformed correctly
       expect(result?.loops['loop-1']).toEqual({
         id: 'loop-1',
         nodes: ['block-2'],
@@ -458,7 +404,6 @@ describe('Database Helpers', () => {
         forEachItems: '',
       })
 
-      // Verify parallels are transformed correctly
       expect(result?.parallels['parallel-1']).toEqual({
         id: 'parallel-1',
         nodes: ['block-3'],
@@ -469,7 +414,6 @@ describe('Database Helpers', () => {
     })
 
     it('should load an empty workflow state when no normalized rows are found', async () => {
-      // Mock empty results from all queries
       mockDb.select.mockReturnValue({
         from: vi.fn().mockReturnValue({
           where: vi.fn().mockResolvedValue([]),
@@ -487,19 +431,6 @@ describe('Database Helpers', () => {
       })
     })
 
-    it('should throw when database query fails', async () => {
-      // Mock database error
-      mockDb.select.mockReturnValue({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockRejectedValue(new Error('Database connection failed')),
-        }),
-      })
-
-      await expect(dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)).rejects.toThrow(
-        'Database connection failed'
-      )
-    })
-
     it('should handle unknown subflow types gracefully', async () => {
       const subflowsWithUnknownType = [
         {
@@ -510,27 +441,13 @@ describe('Database Helpers', () => {
         },
       ]
 
-      // Mock the database queries properly
-      let callCount = 0
-      mockDb.select.mockReturnValue({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve(mockBlocksFromDb) // blocks query
-            if (callCount === 2) return Promise.resolve(mockEdgesFromDb) // edges query
-            if (callCount === 3) return Promise.resolve(subflowsWithUnknownType) // subflows query
-            return Promise.resolve([])
-          }),
-        }),
-      })
+      mockNormalizedRows(mockBlocksFromDb, mockEdgesFromDb, subflowsWithUnknownType)
 
       const result = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
 
       expect(result).toBeDefined()
-      // The function should still return a result but with empty loops and parallels
       expect(result?.loops).toEqual({})
       expect(result?.parallels).toEqual({})
-      // Verify blocks and edges are still processed correctly
       expect(result?.blocks).toBeDefined()
       expect(result?.edges).toBeDefined()
     })
@@ -540,7 +457,6 @@ describe('Database Helpers', () => {
         {
           id: 'block-1',
           workflowId: mockWorkflowId,
-          // Missing required fields
           type: null,
           name: null,
           positionX: 0,
@@ -557,43 +473,23 @@ describe('Database Helpers', () => {
         },
       ]
 
-      // Mock the database queries properly
-      let callCount = 0
-      mockDb.select.mockReturnValue({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve(malformedBlocks) // blocks query
-            if (callCount === 2) return Promise.resolve([]) // edges query
-            if (callCount === 3) return Promise.resolve([]) // subflows query
-            return Promise.resolve([])
-          }),
-        }),
-      })
+      mockNormalizedRows(malformedBlocks)
 
       const result = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
 
       expect(result).toBeDefined()
       expect(result?.blocks['block-1']).toBeDefined()
-      // The function should handle null type and name gracefully
       expect(result?.blocks['block-1'].type).toBeNull()
       expect(result?.blocks['block-1'].name).toBeNull()
     })
 
-    it('should throw database connection errors', async () => {
-      const connectionError = new Error('Connection refused')
-      ;(connectionError as any).code = 'ECONNREFUSED'
-
-      // Mock database connection error
-      mockDb.select.mockReturnValue({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockRejectedValue(connectionError),
-        }),
-      })
-
-      await expect(dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)).rejects.toThrow(
-        'Connection refused'
-      )
+    it.each([
+      ['Database connection failed', undefined],
+      ['Connection refused', 'ECONNREFUSED'],
+    ])('propagates database read failure %s', async (message, code) => {
+      const error = Object.assign(new Error(message), { code })
+      mockDb.select.mockReturnValue({ from: () => ({ where: () => Promise.reject(error) }) })
+      await expect(dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)).rejects.toBe(error)
     })
   })
 
@@ -719,7 +615,6 @@ describe('Database Helpers', () => {
       expect(result.normalizedState).toEqual(mockWorkflowState)
       expect(capturedWorkflowUpdate).toEqual(expect.objectContaining({ variables }))
 
-      // Verify transaction was called
       expect(mockTransaction).toHaveBeenCalledTimes(1)
       expect(mockBeginRealtimeMutation).not.toHaveBeenCalled()
     })
@@ -749,33 +644,16 @@ describe('Database Helpers', () => {
       expect(result.success).toBe(true)
     })
 
-    it('should return error when transaction fails', async () => {
-      const mockTransaction = vi.fn().mockRejectedValue(new Error('Transaction failed'))
-      mockDb.transaction = mockTransaction
-
+    it.each([
+      ['Transaction failed', undefined],
+      ['Unique constraint violation', '23505'],
+    ])('reports transaction failure %s', async (message, code) => {
+      mockDb.transaction.mockRejectedValue(Object.assign(new Error(message), { code }))
       const result = await dbHelpers.saveWorkflowToNormalizedTables(
         mockWorkflowId,
         mockWorkflowState
       )
-
-      expect(result.success).toBe(false)
-      expect(result.error).toBe('Transaction failed')
-    })
-
-    it('should handle database constraint errors', async () => {
-      const constraintError = new Error('Unique constraint violation')
-      ;(constraintError as any).code = '23505'
-
-      const mockTransaction = vi.fn().mockRejectedValue(constraintError)
-      mockDb.transaction = mockTransaction
-
-      const result = await dbHelpers.saveWorkflowToNormalizedTables(
-        mockWorkflowId,
-        mockWorkflowState
-      )
-
-      expect(result.success).toBe(false)
-      expect(result.error).toBe('Unique constraint violation')
+      expect(result).toMatchObject({ success: false, error: message })
     })
 
     it('should properly format block data for database insertion', async () => {
@@ -787,7 +665,6 @@ describe('Database Helpers', () => {
         const tx = createMockTx({
           insert: vi.fn().mockReturnValue({
             values: vi.fn().mockImplementation((data) => {
-              // Capture the data based on which insert call it is
               if (data.length > 0) {
                 if (data[0].positionX !== undefined) {
                   capturedBlockInserts = data
@@ -930,103 +807,55 @@ describe('Database Helpers', () => {
       doc.destroy()
     })
 
-    it('should regenerate edge ids that conflict with another workflow', async () => {
-      let capturedEdgeInserts: any[] = []
-
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            const callCount = mockDb.select.mock.calls.length
-            if (callCount === 1) {
-              return Promise.resolve([])
-            }
-            if (callCount === 2) {
-              return Promise.resolve([{ id: 'edge-1' }])
-            }
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      mockDb.transaction = vi.fn().mockImplementation(async (callback) => {
-        const tx = createMockTx({
-          insert: vi.fn().mockReturnValue({
-            values: vi.fn().mockImplementation((data) => {
-              if (Array.isArray(data) && data[0]?.sourceBlockId !== undefined) {
-                capturedEdgeInserts = data
-              }
-              return Promise.resolve([])
-            }),
-          }),
+    it.each(['other workflow', 'same payload'])(
+      'replaces conflicting edge identities from %s',
+      async (source) => {
+        let capturedEdges: any[] = []
+        mockNormalizedRows([], source === 'other workflow' ? [{ id: 'edge-1' }] : [])
+        mockDb.transaction.mockImplementation((write) =>
+          write(
+            createMockTx({
+              insert: vi.fn((table) => ({
+                values: async (rows: any[]) => {
+                  if (table === mockWorkflowEdges) capturedEdges = rows
+                  return []
+                },
+              })),
+            })
+          )
+        )
+        const edges =
+          source === 'other workflow'
+            ? mockWorkflowState.edges
+            : [
+                { ...mockWorkflowState.edges[0], id: 'edge-duplicate' },
+                {
+                  id: 'edge-duplicate',
+                  source: 'block-2',
+                  target: 'block-1',
+                  sourceHandle: 'output',
+                  targetHandle: 'input',
+                },
+              ]
+        const result = await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, {
+          ...mockWorkflowState,
+          edges,
         })
-
-        return callback(tx)
-      })
-
-      const result = await dbHelpers.saveWorkflowToNormalizedTables(
-        mockWorkflowId,
-        mockWorkflowState
-      )
-
-      expect(result.success).toBe(true)
-      expect(result.normalizedState?.edges).toHaveLength(1)
-      expect(result.normalizedState?.edges[0].id).not.toBe('edge-1')
-      expect(result.normalizedState?.edges[0].source).toBe('block-1')
-      expect(result.normalizedState?.edges[0].target).toBe('block-2')
-      expect(capturedEdgeInserts).toHaveLength(1)
-      expect(capturedEdgeInserts[0].id).toBe(result.normalizedState?.edges[0].id)
-    })
-
-    it('should regenerate duplicate edge ids within a single save payload', async () => {
-      let capturedEdgeInserts: any[] = []
-      const stateWithDuplicateEdgeIds: WorkflowState = {
-        ...mockWorkflowState,
-        edges: [
-          {
-            id: 'edge-duplicate',
-            source: 'block-1',
-            target: 'block-2',
-            sourceHandle: 'output',
-            targetHandle: 'input',
-          },
-          {
-            id: 'edge-duplicate',
-            source: 'block-2',
-            target: 'block-1',
-            sourceHandle: 'output',
-            targetHandle: 'input',
-          },
-        ],
+        expect(result.success).toBe(true)
+        const normalized = result.normalizedState!.edges
+        expect(normalized).toHaveLength(edges.length)
+        expect(new Set(normalized.map((edge) => edge.id)).size).toBe(edges.length)
+        if (source === 'other workflow') expect(normalized[0].id).not.toBe('edge-1')
+        else {
+          expect(normalized[0].id).toBe('edge-duplicate')
+          expect(normalized[1].id).not.toBe('edge-duplicate')
+        }
+        expect(normalized.map(({ id: _id, ...edge }) => edge)).toEqual(
+          edges.map(({ id: _id, ...edge }) => edge)
+        )
+        expect(capturedEdges.map((edge) => edge.id)).toEqual(normalized.map((edge) => edge.id))
       }
-
-      mockDb.transaction = vi.fn().mockImplementation(async (callback) => {
-        const tx = createMockTx({
-          insert: vi.fn().mockReturnValue({
-            values: vi.fn().mockImplementation((data) => {
-              if (Array.isArray(data) && data[0]?.sourceBlockId !== undefined) {
-                capturedEdgeInserts = data
-              }
-              return Promise.resolve([])
-            }),
-          }),
-        })
-
-        return callback(tx)
-      })
-
-      const result = await dbHelpers.saveWorkflowToNormalizedTables(
-        mockWorkflowId,
-        stateWithDuplicateEdgeIds
-      )
-
-      expect(result.success).toBe(true)
-      const normalizedEdgeIds = result.normalizedState!.edges.map((edge) => edge.id)
-      expect(normalizedEdgeIds).toHaveLength(2)
-      expect(normalizedEdgeIds[0]).toBe('edge-duplicate')
-      expect(normalizedEdgeIds[1]).not.toBe('edge-duplicate')
-      expect(new Set(normalizedEdgeIds).size).toBe(2)
-      expect(capturedEdgeInserts.map((edge) => edge.id)).toEqual(normalizedEdgeIds)
-    })
+    )
   })
 
   describe('error handling and edge cases', () => {
@@ -1045,7 +874,6 @@ describe('Database Helpers', () => {
         deploymentStatuses: {},
       }
 
-      // Create 1000 blocks
       for (let i = 0; i < 1000; i++) {
         largeWorkflowState.blocks[`block-${i}`] = {
           id: `block-${i}`,
@@ -1058,7 +886,6 @@ describe('Database Helpers', () => {
         }
       }
 
-      // Create 999 edges to connect them
       for (let i = 0; i < 999; i++) {
         largeWorkflowState.edges.push({
           id: `edge-${i}`,
@@ -1083,106 +910,179 @@ describe('Database Helpers', () => {
   })
 
   describe('deployWorkflow', () => {
-    it('should deploy the current workflow state', async () => {
-      const savedVariables = {
-        'var-db': {
-          id: 'var-db',
-          name: 'Persisted variable',
-          type: 'plain',
-          value: 'latest',
+    const lock = vi.fn()
+    const select = () => ({
+      from: (table: unknown) => ({
+        where: () => {
+          if (table === workspace) return { for: lock }
+          if (table === mockWorkflowTable) return [{ workspaceId: 'space' }]
+          return [{ maxVersion: 2 }]
         },
-      }
-      const currentState = {
-        blocks: {
-          'block-1': {
-            id: 'block-1',
-            type: 'input_trigger',
-            name: 'Trigger Block',
-            position: { x: 100, y: 100 },
-            subBlocks: {},
-            outputs: {},
-            enabled: true,
-          },
-          'block-2': { ...mockWorkflowState.blocks['block-2'], data: {} },
-        },
-        edges: [{ id: 'edge-1', source: 'block-1', target: 'block-2' }],
-        loops: {},
-        parallels: {},
-        lastSaved: '2026-04-06T00:00:00.000Z',
-        isDeployed: false,
-      }
+      }),
+    })
+    beforeEach(() => {
+      lock.mockResolvedValue([{ id: 'space' }])
+    })
 
-      mockReadBootstrappedReviewTargetSnapshot.mockResolvedValue(
-        buildWorkflowSnapshotResponseFromState(currentState, savedVariables)
-      )
-      const updateCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
-      const insertCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
-      const tx = {
-        select: vi.fn().mockReturnValue({
-          from: vi.fn().mockReturnValue({
-            where: vi.fn().mockResolvedValue([{ maxVersion: 2 }]),
+    it.each(['deploy', 'activate'])(
+      'distinguishes late key rejection from %s errors',
+      async (route) => {
+        vi.doMock('@/lib/workflows/utils', () => ({
+          validateWorkflowPermissions: async () => ({
+            session: { user: { id: 'deployer-1' } },
+            workflow: { workspaceId: 'space', pinnedApiKeyId: 'key' },
           }),
-        }),
-        update: vi.fn((table) => ({
-          set: vi.fn((data: Record<string, unknown>) => ({
-            where: vi.fn().mockImplementation(async () => {
-              updateCalls.push({ table, data })
+        }))
+        vi.doMock('@/app/api/monitors/reconcile', () => ({ notifyMonitorsReconcile: vi.fn() }))
+        vi.doMock('@/app/api/monitors/shared', () => ({
+          pauseMonitorsMissingDeployedTrigger: vi.fn(),
+        }))
+        const { POST } = await (route === 'deploy'
+          ? import('@/app/api/workflows/[id]/deploy/route')
+          : import('@/app/api/workflows/[id]/deployments/[version]/activate/route'))
+        const request = jsonRoute({ POST }, { id: mockWorkflowId, version: '1' })
+        const tx = { select, update: vi.fn(), insert: vi.fn() }
+        mockDb.transaction.mockImplementation((write) => write(tx))
+        mockReadBootstrappedReviewTargetSnapshot.mockResolvedValue(
+          buildWorkflowSnapshotResponseFromState(mockWorkflowState)
+        )
+        mockDeploymentAccess.mockResolvedValue(true)
+        mockDeploymentKey.mockResolvedValueOnce({ id: 'key' }).mockResolvedValueOnce(null)
+        const refused = await request('POST', 400)
+        expect(refused.error).toBe('Select a valid API key before deploying.')
+        if (route === 'deploy') expect(refused.needsApiKey).toBe(true)
+        expect(mockDeploymentKey).toHaveBeenLastCalledWith('key', 'deployer-1', 'space', tx)
+        mockDeploymentKey
+          .mockResolvedValueOnce({ id: 'key' })
+          .mockRejectedValueOnce(new Error('db offline'))
+        expect((await request('POST', 500)).error).toBe('db offline')
+        expect(tx.update).not.toHaveBeenCalled()
+        expect(tx.insert).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each(['actor denied', 'allowed'])(
+      'checks the actor and pinned key under the workspace lock (%s)',
+      async (access) => {
+        mockDeploymentAccess.mockResolvedValue(access !== 'actor denied')
+        mockDeploymentKey.mockResolvedValue({ id: 'key' })
+        const savedVariables = {
+          'var-db': {
+            id: 'var-db',
+            name: 'Persisted variable',
+            type: 'plain',
+            value: 'latest',
+          },
+        }
+        const currentState = {
+          blocks: {
+            'block-1': {
+              id: 'block-1',
+              type: 'input_trigger',
+              name: 'Trigger Block',
+              position: { x: 100, y: 100 },
+              subBlocks: {},
+              outputs: {},
+              enabled: true,
+            },
+            'block-2': { ...mockWorkflowState.blocks['block-2'], data: {} },
+          },
+          edges: [{ id: 'edge-1', source: 'block-1', target: 'block-2' }],
+          loops: {},
+          parallels: {},
+          lastSaved: '2026-04-06T00:00:00.000Z',
+          isDeployed: false,
+        }
+
+        mockReadBootstrappedReviewTargetSnapshot.mockResolvedValue(
+          buildWorkflowSnapshotResponseFromState(currentState, savedVariables)
+        )
+        const updateCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
+        const insertCalls: Array<{ table: unknown; data: Record<string, unknown> }> = []
+        const tx = {
+          select,
+          update: vi.fn((table) => ({
+            set: vi.fn((data: Record<string, unknown>) => ({
+              where: vi.fn().mockImplementation(async () => {
+                updateCalls.push({ table, data })
+                return []
+              }),
+            })),
+          })),
+          insert: vi.fn((table) => ({
+            values: vi.fn().mockImplementation(async (data: Record<string, unknown>) => {
+              insertCalls.push({ table, data })
               return []
             }),
           })),
-        })),
-        insert: vi.fn((table) => ({
-          values: vi.fn().mockImplementation(async (data: Record<string, unknown>) => {
-            insertCalls.push({ table, data })
-            return []
-          }),
-        })),
-      }
+        }
 
-      mockDb.transaction.mockImplementation(async (callback) => callback(tx))
-      const result = await dbHelpers.deployWorkflow({
-        workflowId: mockWorkflowId,
-        deployedBy: 'deployer-1',
-        workflowOwnerId: 'owner-1',
-      })
-
-      expect(result.success).toBe(true)
-      expect(mockReadBootstrappedReviewTargetSnapshot).toHaveBeenCalled()
-      expect(result.currentState).toMatchObject({
-        blocks: expect.objectContaining({
-          'block-1': expect.objectContaining({ id: 'block-1' }),
-        }),
-        edges: expect.arrayContaining([expect.objectContaining({ id: 'edge-1' })]),
-        variables: savedVariables,
-      })
-
-      const deploymentInsert = insertCalls.find(
-        (call) => call.table === mockWorkflowDeploymentVersion
-      )
-      expect(deploymentInsert?.data.state).toMatchObject({
-        blocks: expect.objectContaining({
-          'block-1': expect.objectContaining({ id: 'block-1' }),
-        }),
-        variables: savedVariables,
-      })
-      expect(deploymentInsert?.data.state).not.toHaveProperty('source')
-
-      const workflowUpdate = updateCalls.find((call) => call.table === mockWorkflowTable)
-      expect(workflowUpdate?.data.variables).toEqual(savedVariables)
-
-      expect(mockReconcilePublishedChatsForDeploymentTx).toHaveBeenCalledWith(
-        expect.objectContaining({
+        mockDb.transaction.mockImplementation((callback) => callback(tx))
+        const result = await dbHelpers.deployWorkflow({
           workflowId: mockWorkflowId,
+          deployedBy: 'deployer-1',
+          pinnedApiKeyId: 'key',
           workflowOwnerId: 'owner-1',
-          state: expect.objectContaining({
-            blocks: expect.objectContaining({
-              'block-1': expect.objectContaining({ id: 'block-1' }),
-            }),
-            variables: savedVariables,
-          }),
         })
-      )
-    })
+        expect(lock).toHaveBeenCalledExactlyOnceWith('no key update')
+        expect(lock).toHaveBeenCalledBefore(mockDeploymentAccess)
+        expect(mockDeploymentAccess).toHaveBeenCalledExactlyOnceWith('deployer-1', 'space', tx)
+        if (access === 'actor denied') {
+          expect(mockDeploymentKey).not.toHaveBeenCalled()
+        } else {
+          expect(mockDeploymentAccess).toHaveBeenCalledBefore(mockDeploymentKey)
+          expect(mockDeploymentKey).toHaveBeenCalledExactlyOnceWith(
+            'key',
+            'deployer-1',
+            'space',
+            tx
+          )
+        }
+        if (access !== 'allowed') {
+          expect(result.success).toBe(false)
+          expect(tx.insert).not.toHaveBeenCalled()
+          expect(tx.update).not.toHaveBeenCalled()
+          expect(mockReconcilePublishedChatsForDeploymentTx).not.toHaveBeenCalled()
+          return
+        }
+        expect(result.success).toBe(true)
+        expect(mockReadBootstrappedReviewTargetSnapshot).toHaveBeenCalled()
+        expect(result.currentState).toMatchObject({
+          blocks: expect.objectContaining({
+            'block-1': expect.objectContaining({ id: 'block-1' }),
+          }),
+          edges: expect.arrayContaining([expect.objectContaining({ id: 'edge-1' })]),
+          variables: savedVariables,
+        })
+
+        const deploymentInsert = insertCalls.find(
+          (call) => call.table === mockWorkflowDeploymentVersion
+        )
+        expect(deploymentInsert?.data.state).toMatchObject({
+          blocks: expect.objectContaining({
+            'block-1': expect.objectContaining({ id: 'block-1' }),
+          }),
+          variables: savedVariables,
+        })
+        expect(deploymentInsert?.data.state).not.toHaveProperty('source')
+
+        const workflowUpdate = updateCalls.find((call) => call.table === mockWorkflowTable)
+        expect(workflowUpdate?.data.variables).toEqual(savedVariables)
+
+        expect(mockReconcilePublishedChatsForDeploymentTx).toHaveBeenCalledWith(
+          expect.objectContaining({
+            workflowId: mockWorkflowId,
+            workflowOwnerId: 'owner-1',
+            state: expect.objectContaining({
+              blocks: expect.objectContaining({
+                'block-1': expect.objectContaining({ id: 'block-1' }),
+              }),
+              variables: savedVariables,
+            }),
+          })
+        )
+      }
+    )
   })
 
   describe('requireWorkflowRealtimeState', () => {
@@ -1247,420 +1147,70 @@ describe('Database Helpers', () => {
     })
   })
 
-  describe('advancedMode persistence comparison with isWide', () => {
-    it('should load advancedMode property exactly like isWide from database', async () => {
-      const testBlocks = [
-        {
-          id: 'block-advanced-wide',
-          workflowId: mockWorkflowId,
-          type: 'agent',
-          name: 'Advanced Wide Block',
-          positionX: 100,
-          positionY: 100,
-          enabled: true,
-          horizontalHandles: true,
-          isWide: true,
-          advancedMode: true,
-          height: 200,
-          subBlocks: {},
-          outputs: {},
-          data: {},
-          parentId: null,
-          extent: null,
-        },
-        {
-          id: 'block-basic-narrow',
-          workflowId: mockWorkflowId,
-          type: 'agent',
-          name: 'Basic Narrow Block',
-          positionX: 200,
-          positionY: 100,
-          enabled: true,
-          horizontalHandles: true,
-          isWide: false,
-          advancedMode: false,
-          height: 150,
-          subBlocks: {},
-          outputs: {},
-          data: {},
-          parentId: null,
-          extent: null,
-        },
-        {
-          id: 'block-advanced-narrow',
-          workflowId: mockWorkflowId,
-          type: 'agent',
-          name: 'Advanced Narrow Block',
-          positionX: 300,
-          positionY: 100,
-          enabled: true,
-          horizontalHandles: true,
-          isWide: false,
-          advancedMode: true,
-          height: 180,
-          subBlocks: {},
-          outputs: {},
-          data: {},
-          parentId: null,
-          extent: null,
-        },
-      ]
-
-      vi.clearAllMocks()
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve(testBlocks)
-            if (callCount === 2) return Promise.resolve([])
-            if (callCount === 3) return Promise.resolve([])
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      const result = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
-
-      expect(result).toBeDefined()
-
-      // Test all combinations of isWide and advancedMode
-      const advancedWideBlock = result?.blocks['block-advanced-wide']
-      expect(advancedWideBlock?.isWide).toBe(true)
-      expect(advancedWideBlock?.advancedMode).toBe(true)
-
-      const basicNarrowBlock = result?.blocks['block-basic-narrow']
-      expect(basicNarrowBlock?.isWide).toBe(false)
-      expect(basicNarrowBlock?.advancedMode).toBe(false)
-
-      const advancedNarrowBlock = result?.blocks['block-advanced-narrow']
-      expect(advancedNarrowBlock?.isWide).toBe(false)
-      expect(advancedNarrowBlock?.advancedMode).toBe(true)
-    })
-
-    it('should handle default values for boolean fields consistently', async () => {
-      const blocksWithDefaultValues = [
-        {
-          id: 'block-with-defaults',
-          workflowId: mockWorkflowId,
-          type: 'agent',
-          name: 'Block with default values',
-          positionX: 100,
-          positionY: 100,
-          enabled: true,
-          horizontalHandles: true,
-          isWide: false, // Database default
-          advancedMode: false, // Database default
-          triggerMode: false, // Database default
-          height: 150,
-          subBlocks: {},
-          outputs: {},
-          data: {},
-          parentId: null,
-          extent: null,
-        },
-      ]
-
-      vi.clearAllMocks()
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve(blocksWithDefaultValues)
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      const result = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
-
-      expect(result).toBeDefined()
-
-      // All boolean fields should have their database default values
-      const defaultsBlock = result?.blocks['block-with-defaults']
-      expect(defaultsBlock?.isWide).toBe(false)
-      expect(defaultsBlock?.advancedMode).toBe(false)
-      expect(defaultsBlock?.triggerMode).toBe(false)
-    })
-  })
-
-  describe('end-to-end advancedMode persistence verification', () => {
-    it('should persist advancedMode through complete duplication and save cycle', async () => {
-      // Simulate the exact user workflow:
-      // 1. Create a block with advancedMode: true
-      // 2. Duplicate the block
-      // 3. Save workflow state (this was causing the bug)
-      // 4. Reload from database (simulate refresh)
-      // 5. Verify advancedMode is still true
-
-      const originalBlock = {
-        id: 'agent-original',
-        workflowId: mockWorkflowId,
-        type: 'agent',
-        name: 'Agent 1',
-        positionX: 100,
-        positionY: 100,
-        enabled: true,
-        horizontalHandles: true,
-        isWide: true,
-        advancedMode: true, // User sets this to advanced mode
-        height: 200,
-        subBlocks: {
-          systemPrompt: {
-            id: 'systemPrompt',
-            type: 'textarea',
-            value: 'You are a helpful assistant',
-          },
-          userPrompt: { id: 'userPrompt', type: 'textarea', value: 'Help the user' },
-          model: { id: 'model', type: 'select', value: 'gpt-4o' },
-        },
-        outputs: {},
-        data: {},
-        parentId: null,
-        extent: null,
-      }
-
-      const duplicatedBlock = {
-        id: 'agent-duplicate',
-        workflowId: mockWorkflowId,
-        type: 'agent',
-        name: 'Agent 2',
-        positionX: 200,
-        positionY: 100,
-        enabled: true,
-        horizontalHandles: true,
-        isWide: true,
-        advancedMode: true, // Should be copied from original
-        height: 200,
-        subBlocks: {
-          systemPrompt: {
-            id: 'systemPrompt',
-            type: 'textarea',
-            value: 'You are a helpful assistant',
-          },
-          userPrompt: { id: 'userPrompt', type: 'textarea', value: 'Help the user' },
-          model: { id: 'model', type: 'select', value: 'gpt-4o' },
-        },
-        outputs: {},
-        data: {},
-        parentId: null,
-        extent: null,
-      }
-
-      // Step 1 & 2: Mock loading both original and duplicated blocks from database
-      vi.clearAllMocks()
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve([originalBlock, duplicatedBlock])
-            if (callCount === 2) return Promise.resolve([]) // edges
-            if (callCount === 3) return Promise.resolve([]) // subflows
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      // Step 3: Load workflow state (simulates app loading after duplication)
-      const loadedState = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
-      expect(loadedState).toBeDefined()
-      expect(loadedState?.blocks['agent-original'].advancedMode).toBe(true)
-      expect(loadedState?.blocks['agent-duplicate'].advancedMode).toBe(true)
-
-      // Step 4: Test the critical saveWorkflowToNormalizedTables function
-      // This was the function that was dropping advancedMode!
-      const workflowState = {
-        blocks: loadedState!.blocks,
-        edges: loadedState!.edges,
-        loops: {},
-        parallels: {},
-        deploymentStatuses: {},
-      }
-
-      // Mock the transaction for save operation
-      const mockTransaction = vi.fn().mockImplementation(async (callback) => {
-        const mockTx = createMockTx({
-          insert: vi.fn().mockImplementation((_table) => ({
-            values: vi.fn().mockImplementation((values) => {
-              // Verify that advancedMode is included in the insert values
-              if (Array.isArray(values)) {
-                values.forEach((blockInsert) => {
-                  if (blockInsert.id === 'agent-original') {
-                    expect(blockInsert.advancedMode).toBe(true)
-                  }
-                  if (blockInsert.id === 'agent-duplicate') {
-                    expect(blockInsert.advancedMode).toBe(true)
-                  }
-                })
-              }
-              return Promise.resolve()
-            }),
-          })),
-        })
-        return await callback(mockTx)
-      })
-
-      mockDb.transaction = mockTransaction
-      mockNoConflictingBlockIds()
-
-      // Step 5: Save workflow state (this should preserve advancedMode)
-      const saveResult = await dbHelpers.saveWorkflowToNormalizedTables(
-        mockWorkflowId,
-        workflowState
-      )
-      expect(saveResult.success).toBe(true)
-
-      // Verify the database insert was called with the correct values
-      expect(mockTransaction).toHaveBeenCalled()
-    })
-
-    it('should handle mixed advancedMode states correctly', async () => {
-      // Test scenario: one block in advanced mode, one in basic mode
-      const basicBlock = {
-        id: 'agent-basic',
-        workflowId: mockWorkflowId,
-        type: 'agent',
-        name: 'Basic Agent',
-        positionX: 100,
-        positionY: 100,
-        enabled: true,
-        horizontalHandles: true,
-        isWide: false,
-        advancedMode: false, // Basic mode
-        height: 150,
-        subBlocks: { model: { id: 'model', type: 'select', value: 'gpt-4o' } },
-        outputs: {},
-        data: {},
-        parentId: null,
-        extent: null,
-      }
-
-      const advancedBlock = {
-        id: 'agent-advanced',
-        workflowId: mockWorkflowId,
-        type: 'agent',
-        name: 'Advanced Agent',
-        positionX: 200,
-        positionY: 100,
-        enabled: true,
-        horizontalHandles: true,
-        isWide: true,
-        advancedMode: true, // Advanced mode
-        height: 200,
-        subBlocks: {
-          systemPrompt: { id: 'systemPrompt', type: 'textarea', value: 'System prompt' },
-          userPrompt: { id: 'userPrompt', type: 'textarea', value: 'User prompt' },
-          model: { id: 'model', type: 'select', value: 'gpt-4o' },
-        },
-        outputs: {},
-        data: {},
-        parentId: null,
-        extent: null,
-      }
-
-      vi.clearAllMocks()
-
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) return Promise.resolve([basicBlock, advancedBlock])
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      const loadedState = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
-      expect(loadedState).toBeDefined()
-
-      // Verify mixed states are preserved
-      expect(loadedState?.blocks['agent-basic'].advancedMode).toBe(false)
-      expect(loadedState?.blocks['agent-advanced'].advancedMode).toBe(true)
-
-      // Verify other properties are also preserved correctly
-      expect(loadedState?.blocks['agent-basic'].isWide).toBe(false)
-      expect(loadedState?.blocks['agent-advanced'].isWide).toBe(true)
-    })
-
-    it('preserves advancedMode and block instance identity during workflow state round-trip', async () => {
-      // Test the complete round-trip: save to DB → load from DB
-      const testWorkflowState = {
-        blocks: {
-          'block-1': {
-            id: 'block-1',
-            type: 'agent',
-            name: 'Test Agent',
-            position: { x: 100, y: 100 },
-            subBlocks: {
-              systemPrompt: { id: 'systemPrompt', type: 'long-input' as const, value: 'System' },
-              model: { id: 'model', type: 'dropdown' as const, value: 'gpt-4o' },
-            },
-            outputs: {},
-            enabled: true,
-            horizontalHandles: true,
-            isWide: true,
-            advancedMode: true,
-            height: 200,
-            data: { instanceId: 'saved-block-instance' },
-          },
-        },
+  it.each([
+    [false, false],
+    [true, true],
+    [true, false],
+    [false, true],
+    [true, true, true],
+  ])(
+    'round-trips advancedMode=%s / isWide=%s with mixed duplicate=%s',
+    async (advancedMode, isWide, mixed = false) => {
+      const state: WorkflowState = {
+        ...mockWorkflowState,
         edges: [],
         loops: {},
         parallels: {},
-        deploymentStatuses: {},
+        blocks: Object.fromEntries(
+          ['original', 'duplicate'].map((id) => [
+            id,
+            {
+              ...mockWorkflowState.blocks['block-1'],
+              id,
+              type: 'agent',
+              advancedMode: mixed && id === 'duplicate' ? !advancedMode : advancedMode,
+              isWide: mixed && id === 'duplicate' ? !isWide : isWide,
+              triggerMode: false,
+              subBlocks: {
+                systemPrompt: { id: 'systemPrompt', type: 'long-input' as const, value: 'System' },
+                model: { id: 'model', type: 'dropdown' as const, value: 'gpt-4o' },
+              },
+              data: { instanceId: `instance-${id}` },
+            },
+          ])
+        ),
       }
-
-      // Mock successful save
-      let savedBlocks: Record<string, unknown>[] = []
-      const mockTransaction = vi.fn().mockImplementation(async (callback) => {
-        const mockTx = createMockTx({
-          insert: vi.fn((table) => ({
-            values: vi.fn(async (rows) => {
-              if (table === mockWorkflowBlocks) savedBlocks = rows
-              return []
-            }),
-          })),
-        })
-        return await callback(mockTx)
-      })
-
-      mockDb.transaction = mockTransaction
-      mockNoConflictingBlockIds()
-
-      // Save the state
-      const saveResult = await dbHelpers.saveWorkflowToNormalizedTables(
-        mockWorkflowId,
-        testWorkflowState
+      let savedBlocks: unknown[] = []
+      mockDb.transaction.mockImplementation((write) =>
+        write(
+          createMockTx({
+            insert: vi.fn((table) => ({
+              values: async (rows: unknown[]) => {
+                if (table === mockWorkflowBlocks) savedBlocks = rows
+                return []
+              },
+            })),
+          })
+        )
       )
-      expect(saveResult.success).toBe(true)
-
-      // Mock loading the saved state back
-      vi.clearAllMocks()
-      let callCount = 0
-      mockDb.select.mockImplementation(() => ({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockImplementation(() => {
-            callCount++
-            if (callCount === 1) {
-              return Promise.resolve(savedBlocks)
-            }
-            return Promise.resolve([])
-          }),
-        }),
-      }))
-
-      // Load the state back
-      const loadedState = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
-      expect(loadedState).toBeDefined()
-      expect(loadedState?.blocks['block-1'].advancedMode).toBe(true)
-      expect(loadedState?.blocks['block-1'].isWide).toBe(true)
-      expect(loadedState?.blocks['block-1'].data?.instanceId).toBe('saved-block-instance')
-    })
-  })
+      mockNoConflictingBlockIds()
+      expect((await dbHelpers.saveWorkflowToNormalizedTables(mockWorkflowId, state)).success).toBe(
+        true
+      )
+      expect(savedBlocks).toContainEqual(
+        expect.objectContaining({ id: 'original', advancedMode, isWide })
+      )
+      mockNormalizedRows(savedBlocks)
+      const loaded = await dbHelpers.loadWorkflowFromNormalizedTables(mockWorkflowId)
+      for (const id of ['original', 'duplicate']) {
+        expect(loaded?.blocks[id]).toMatchObject({
+          advancedMode: state.blocks[id].advancedMode,
+          isWide: state.blocks[id].isWide,
+          triggerMode: false,
+          data: { instanceId: `instance-${id}` },
+          subBlocks: state.blocks[id].subBlocks,
+        })
+      }
+    }
+  )
 })

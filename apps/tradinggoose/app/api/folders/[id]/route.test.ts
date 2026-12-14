@@ -9,8 +9,8 @@ import {
   createMockRequest,
   type MockUser,
   mockAuth,
+  mockConsoleLogger,
   mockLogger,
-  setupCommonApiMocks,
 } from '@/app/api/__test-utils__/utils'
 
 interface FolderDbMockOptions {
@@ -123,7 +123,7 @@ describe('Individual Folder API Route', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
-    setupCommonApiMocks()
+    mockConsoleLogger()
 
     mockGetUserEntityPermissions.mockResolvedValue('admin')
     mockRefreshWorkflowList.mockResolvedValue(undefined)

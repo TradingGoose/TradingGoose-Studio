@@ -1913,6 +1913,7 @@
           "failed": "No se pudo guardar el nombre de usuario."
         },
         "profilePicture": "Foto de perfil",
+        "uploadingImage": "Subiendo imagen…",
         "profilePictureAlt": "Foto de perfil",
         "dropImage": "Arrastre una imagen o haga clic para subir",
         "imageHint": "PNG o JPG, máximo 5 MB",

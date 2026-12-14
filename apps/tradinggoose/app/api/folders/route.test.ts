@@ -8,8 +8,8 @@ import {
   type CapturedFolderValues,
   createMockRequest,
   mockAuth,
+  mockConsoleLogger,
   mockLogger,
-  setupCommonApiMocks,
 } from '@/app/api/__test-utils__/utils'
 
 describe('Folders API Route', () => {
@@ -93,7 +93,7 @@ describe('Folders API Route', () => {
       randomUUID: vi.fn().mockReturnValue(mockUUID),
     })
 
-    setupCommonApiMocks()
+    mockConsoleLogger()
 
     mockSelect.mockReturnValue({ from: mockFrom })
     mockFrom.mockReturnValue({ where: mockWhere })

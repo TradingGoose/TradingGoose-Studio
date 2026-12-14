@@ -8,27 +8,34 @@ import {
 // The explicit package entry avoids Bun's built-in undici shim, which ignores connector hooks.
 import { Agent, fetch as undiciFetch } from 'undici/index.js'
 
+const MAX_REFERENCE_LENGTH = 16 * 1024
+const MAX_PROXY_DEPTH = 5
+
 /**
  * Extract storage key from a file path
- * Handles various path formats: /api/files/serve/xyz, /api/files/serve/s3/xyz, etc.
- * Strips query parameters from the path before extracting the key.
+ * Unwrap application proxies and native Blob URLs to the same stored pathname.
  */
 export function extractStorageKey(filePath: string): string {
-  const pathWithoutQuery = filePath.split('?')[0]
+  if (filePath.length > MAX_REFERENCE_LENGTH) throw new StorageAccessError()
+  let path = filePath
+  for (let depth = 0; ; depth++) {
+    const proxy = path.match(
+      /^(?:https?:\/\/[^/]+)?\/api\/files\/serve\/(?:(?:s3|azure|vercel)\/)?(.*)$/i
+    )
+    if (proxy) {
+      if (depth >= MAX_PROXY_DEPTH) throw new StorageAccessError()
+      path = decodeURIComponent(proxy[1].split(/[?#]/)[0])
+      continue
+    }
+    const blob = path.match(/^https?:\/\/[^/]+\/(.*)$/i)
+    if (blob && new URL(path).hostname.endsWith('.blob.vercel-storage.com'))
+      return decodeURIComponent(blob[1].split(/[?#]/)[0])
+    return path
+  }
+}
 
-  if (pathWithoutQuery.includes('/api/files/serve/s3/')) {
-    return decodeURIComponent(pathWithoutQuery.split('/api/files/serve/s3/')[1])
-  }
-  if (pathWithoutQuery.includes('/api/files/serve/azure/')) {
-    return decodeURIComponent(pathWithoutQuery.split('/api/files/serve/azure/')[1])
-  }
-  if (pathWithoutQuery.includes('/api/files/serve/vercel/')) {
-    return decodeURIComponent(pathWithoutQuery.split('/api/files/serve/vercel/')[1])
-  }
-  if (pathWithoutQuery.includes('/api/files/serve/')) {
-    return decodeURIComponent(pathWithoutQuery.split('/api/files/serve/')[1])
-  }
-  return pathWithoutQuery
+export function isWorkspaceFileKey(key: string): boolean {
+  return /^[a-f0-9-]{36}\/\d+-[a-z0-9]+-[^/]*$/.test(extractStorageKey(key))
 }
 
 export function sanitizeFileKey(key: string): string {
@@ -59,6 +66,7 @@ const FILE_CONTEXTS = new Set([
   'workspace',
   'profile-pictures',
 ])
+const ENCODED_PATH_CONTROL = /%(?:25)*(?:2f|5c|00|2e)/i
 
 export class StorageAccessError extends Error {
   readonly status = 403
@@ -72,18 +80,21 @@ export function assertStorageReferenceAccess(value: unknown, context?: unknown):
   if (context !== undefined && (typeof context !== 'string' || !FILE_CONTEXTS.has(context)))
     throw new StorageAccessError()
   if (typeof value !== 'string') throw new StorageAccessError()
-  let decoded: string
+  let key: string
   try {
-    decoded = decodeURIComponent(value)
+    key = extractStorageKey(value)
+    // Inspect encoded dots in terminal keys for traversal without decoding the stored filename.
+    if (/^https?:\/\//i.test(key)) key = decodeURIComponent(key)
+    else key = key.replace(/%(?:25)*2e/gi, '.')
   } catch {
     throw new StorageAccessError()
   }
   if (
-    decoded.includes(String.fromCharCode(0)) ||
-    decoded.includes(String.fromCharCode(92)) ||
-    /%(?:2f|5c|00|2e|25)/i.test(decoded) ||
-    decoded.toLowerCase().startsWith('file:') ||
-    decoded.split(/[/?#]/).some((part) => part === '.' || part === '..')
+    ENCODED_PATH_CONTROL.test(key) ||
+    key.includes(String.fromCharCode(0)) ||
+    key.includes(String.fromCharCode(92)) ||
+    key.toLowerCase().startsWith('file:') ||
+    key.split('/').some((part) => part === '.' || part === '..')
   )
     throw new StorageAccessError()
 }

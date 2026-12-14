@@ -1,366 +1,123 @@
-/**
- * Tests for S3 client functionality
- *
- * @vitest-environment node
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+/** @vitest-environment node */
+import { Readable } from 'node:stream'
+import { S3Client } from '@aws-sdk/client-s3'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-describe('S3 Client', () => {
-  const mockSend = vi.fn()
-  const mockS3Client = {
-    send: mockSend,
+const f = vi.hoisted(() => ({
+  send: vi.fn(),
+  put: vi.fn(),
+  get: vi.fn(),
+  remove: vi.fn(),
+  sign: vi.fn(),
+  env: {
+    AWS_ACCESS_KEY_ID: 'test-access-key' as string | undefined,
+    AWS_SECRET_ACCESS_KEY: 'test-secret-key' as string | undefined,
+  },
+}))
+vi.mock('@aws-sdk/client-s3', () => ({
+  S3Client: vi.fn(function () {
+    void new.target
+    return { send: f.send }
+  }),
+  PutObjectCommand: f.put,
+  GetObjectCommand: f.get,
+  DeleteObjectCommand: f.remove,
+}))
+vi.mock('@aws-sdk/s3-request-presigner', () => ({ getSignedUrl: f.sign }))
+vi.mock('@/lib/env', () => ({ env: f.env }))
+vi.mock('@/lib/uploads/core/setup', () => ({
+  S3_CONFIG: { bucket: 'test-bucket', region: 'test-region' },
+}))
+beforeEach(() => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  f.env.AWS_ACCESS_KEY_ID = 'test-access-key'
+  f.env.AWS_SECRET_ACCESS_KEY = 'test-secret-key'
+})
+afterEach(() => vi.restoreAllMocks())
+
+it.each([
+  ['test-file.txt', undefined],
+  ['test file with spaces.txt', 1000],
+] as const)('uploads %s with canonical metadata and size %s', async (name, size) => {
+  const { uploadToS3 } = await import('./s3-client')
+  const file = Buffer.from('test content')
+  const result = await uploadToS3(file, name, 'text/plain', size)
+  expect(f.put).toHaveBeenCalledWith({
+    Bucket: 'test-bucket',
+    Key: expect.stringContaining(name.replaceAll(' ', '-')),
+    Body: file,
+    ContentType: 'text/plain',
+    Metadata: { originalName: encodeURIComponent(name), uploadedAt: expect.any(String) },
+  })
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(expect.any(Object))
+  expect(result).toEqual({
+    path: expect.stringContaining('/api/files/serve/s3/'),
+    key: expect.stringContaining(name.replaceAll(' ', '-')),
+    name,
+    size: size ?? file.length,
+    type: 'text/plain',
+  })
+})
+it.each([undefined, 1800])('signs with expiration %s', async (expiresIn) => {
+  const { getPresignedUrl } = await import('./s3-client')
+  f.sign.mockResolvedValueOnce('https://example.com/signed')
+  expect(await getPresignedUrl('file.txt', expiresIn)).toBe('https://example.com/signed')
+  expect(f.get).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: 'file.txt' })
+  expect(f.sign).toHaveBeenCalledWith({ send: f.send }, expect.any(Object), {
+    expiresIn: expiresIn ?? 3600,
+  })
+})
+it('downloads all stream chunks', async () => {
+  const { downloadFromS3 } = await import('./s3-client')
+  f.send.mockResolvedValueOnce({
+    Body: Readable.from([Buffer.from('chunk1'), Buffer.from('chunk2')]),
+  })
+  expect(await downloadFromS3('file.txt')).toEqual(Buffer.from('chunk1chunk2'))
+  expect(f.get).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: 'file.txt' })
+  expect(f.send).toHaveBeenCalledOnce()
+})
+it('propagates stream failures', async () => {
+  const { downloadFromS3 } = await import('./s3-client')
+  const stream = new Readable({
+    read() {
+      this.destroy(new Error('Stream failed'))
+    },
+  })
+  f.send.mockResolvedValueOnce({ Body: stream })
+  await expect(downloadFromS3('file.txt')).rejects.toThrow('Stream failed')
+})
+it('deletes the exact object', async () => {
+  const { deleteFromS3 } = await import('./s3-client')
+  await deleteFromS3('file.txt')
+  expect(f.remove).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: 'file.txt' })
+  expect(f.send).toHaveBeenCalledOnce()
+})
+it.each(['uploadToS3', 'downloadFromS3', 'deleteFromS3', 'getPresignedUrl'] as const)(
+  'propagates %s provider failures',
+  async (operation) => {
+    const api = await import('./s3-client')
+    ;(operation === 'getPresignedUrl' ? f.sign : f.send).mockRejectedValueOnce(
+      new Error('Provider failed')
+    )
+    const result =
+      operation === 'uploadToS3'
+        ? api.uploadToS3(Buffer.from('file'), 'file.txt', 'text/plain')
+        : api[operation]('file.txt')
+    await expect(result).rejects.toThrow('Provider failed')
   }
-
-  const mockPutObjectCommand = vi.fn()
-  const mockGetObjectCommand = vi.fn()
-  const mockDeleteObjectCommand = vi.fn()
-  const mockGetSignedUrl = vi.fn()
-
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-
-    vi.doMock('@aws-sdk/client-s3', () => ({
-      S3Client: vi.fn(function () {
-        void new.target
-        return mockS3Client
-      }),
-      PutObjectCommand: mockPutObjectCommand,
-      GetObjectCommand: mockGetObjectCommand,
-      DeleteObjectCommand: mockDeleteObjectCommand,
-    }))
-
-    vi.doMock('@aws-sdk/s3-request-presigner', () => ({
-      getSignedUrl: mockGetSignedUrl,
-    }))
-
-    vi.doMock('@/lib/env', () => ({
-      env: {
-        S3_BUCKET_NAME: 'test-bucket',
-        AWS_REGION: 'test-region',
-        AWS_ACCESS_KEY_ID: 'test-access-key',
-        AWS_SECRET_ACCESS_KEY: 'test-secret-key',
-      },
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn().mockReturnValue({
-        debug: vi.fn(),
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-      }),
-    }))
-
-    vi.doMock('@/lib/uploads/setup', () => ({
-      S3_CONFIG: {
-        bucket: 'test-bucket',
-        region: 'test-region',
-      },
-    }))
-
-    vi.spyOn(Date, 'now').mockReturnValue(1672603200000)
-    vi.spyOn(Date.prototype, 'toISOString').mockReturnValue('2025-06-16T01:13:10.765Z')
-  })
-
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  describe('uploadToS3', () => {
-    it('should upload a file to S3 and return file info', async () => {
-      mockSend.mockResolvedValueOnce({})
-
-      const { uploadToS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const file = Buffer.from('test content')
-      const fileName = 'test-file.txt'
-      const contentType = 'text/plain'
-
-      const result = await uploadToS3(file, fileName, contentType)
-
-      expect(mockPutObjectCommand).toHaveBeenCalledWith({
-        Bucket: 'test-bucket',
-        Key: expect.stringContaining('test-file.txt'),
-        Body: file,
-        ContentType: 'text/plain',
-        Metadata: {
-          originalName: 'test-file.txt',
-          uploadedAt: expect.any(String),
-        },
-      })
-
-      expect(mockSend).toHaveBeenCalledWith(expect.any(Object))
-
-      expect(result).toEqual({
-        path: expect.stringContaining('/api/files/serve/s3/'),
-        key: expect.stringContaining('test-file.txt'),
-        name: 'test-file.txt',
-        size: file.length,
-        type: 'text/plain',
-      })
-    })
-
-    it('should handle spaces in filenames', async () => {
-      mockSend.mockResolvedValueOnce({})
-
-      const { uploadToS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const testFile = Buffer.from('test file content')
-      const fileName = 'test file with spaces.txt'
-      const contentType = 'text/plain'
-
-      const result = await uploadToS3(testFile, fileName, contentType)
-
-      expect(mockPutObjectCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          Key: expect.stringContaining('test-file-with-spaces.txt'),
-        })
-      )
-
-      expect(result.name).toBe(fileName)
-    })
-
-    it('should use provided size if available', async () => {
-      mockSend.mockResolvedValueOnce({})
-
-      const { uploadToS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const testFile = Buffer.from('test file content')
-      const fileName = 'test-file.txt'
-      const contentType = 'text/plain'
-      const providedSize = 1000
-
-      const result = await uploadToS3(testFile, fileName, contentType, providedSize)
-
-      expect(result.size).toBe(providedSize)
-    })
-
-    it('should handle upload errors', async () => {
-      const error = new Error('Upload failed')
-      mockSend.mockRejectedValueOnce(error)
-
-      const { uploadToS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const testFile = Buffer.from('test file content')
-      const fileName = 'test-file.txt'
-      const contentType = 'text/plain'
-
-      await expect(uploadToS3(testFile, fileName, contentType)).rejects.toThrow('Upload failed')
-    })
-  })
-
-  describe('getPresignedUrl', () => {
-    it('should generate a presigned URL for a file', async () => {
-      mockGetSignedUrl.mockResolvedValueOnce('https://example.com/presigned-url')
-
-      const { getPresignedUrl } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-      const expiresIn = 1800
-
-      const url = await getPresignedUrl(key, expiresIn)
-
-      expect(mockGetObjectCommand).toHaveBeenCalledWith({
-        Bucket: 'test-bucket',
-        Key: key,
-      })
-
-      expect(mockGetSignedUrl).toHaveBeenCalledWith(mockS3Client, expect.any(Object), { expiresIn })
-
-      expect(url).toBe('https://example.com/presigned-url')
-    })
-
-    it('should use default expiration if not provided', async () => {
-      mockGetSignedUrl.mockResolvedValueOnce('https://example.com/presigned-url')
-
-      const { getPresignedUrl } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await getPresignedUrl(key)
-
-      expect(mockGetSignedUrl).toHaveBeenCalledWith(
-        mockS3Client,
-        expect.any(Object),
-        { expiresIn: 3600 } // Default is 3600 seconds (1 hour)
-      )
-    })
-
-    it('should handle errors when generating presigned URL', async () => {
-      const error = new Error('Presigned URL generation failed')
-      mockGetSignedUrl.mockRejectedValueOnce(error)
-
-      const { getPresignedUrl } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await expect(getPresignedUrl(key)).rejects.toThrow('Presigned URL generation failed')
-    })
-  })
-
-  describe('downloadFromS3', () => {
-    it('should download a file from S3', async () => {
-      const mockStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'data') {
-            callback(Buffer.from('chunk1'))
-            callback(Buffer.from('chunk2'))
-          }
-          if (event === 'end') {
-            callback()
-          }
-          return mockStream
-        }),
-      }
-
-      mockSend.mockResolvedValueOnce({
-        Body: mockStream,
-        $metadata: { httpStatusCode: 200 },
-      })
-
-      const { downloadFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      const result = await downloadFromS3(key)
-
-      expect(mockGetObjectCommand).toHaveBeenCalledWith({
-        Bucket: 'test-bucket',
-        Key: key,
-      })
-
-      expect(mockSend).toHaveBeenCalledTimes(1)
-      expect(result).toBeInstanceOf(Buffer)
-      expect(result.toString()).toBe('chunk1chunk2')
-    })
-
-    it('should handle stream errors', async () => {
-      const mockStream = {
-        on: vi.fn((event, callback) => {
-          if (event === 'error') {
-            callback(new Error('Stream error'))
-          }
-          return mockStream
-        }),
-      }
-
-      mockSend.mockResolvedValueOnce({
-        Body: mockStream,
-        $metadata: { httpStatusCode: 200 },
-      })
-
-      const { downloadFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await expect(downloadFromS3(key)).rejects.toThrow('Stream error')
-    })
-
-    it('should handle S3 client errors', async () => {
-      const error = new Error('Download failed')
-      mockSend.mockRejectedValueOnce(error)
-
-      const { downloadFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await expect(downloadFromS3(key)).rejects.toThrow('Download failed')
-    })
-  })
-
-  describe('deleteFromS3', () => {
-    it('should delete a file from S3', async () => {
-      mockSend.mockResolvedValueOnce({})
-
-      const { deleteFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await deleteFromS3(key)
-
-      expect(mockDeleteObjectCommand).toHaveBeenCalledWith({
-        Bucket: 'test-bucket',
-        Key: key,
-      })
-
-      expect(mockSend).toHaveBeenCalledTimes(1)
-    })
-
-    it('should handle delete errors', async () => {
-      const error = new Error('Delete failed')
-      mockSend.mockRejectedValueOnce(error)
-
-      const { deleteFromS3 } = await import('@/lib/uploads/providers/s3/s3-client')
-
-      const key = 'test-file.txt'
-
-      await expect(deleteFromS3(key)).rejects.toThrow('Delete failed')
-    })
-  })
-
-  describe('s3Client initialization', () => {
-    it('should initialize with correct configuration when credentials are available', async () => {
-      vi.doMock('@/lib/env', () => ({
-        env: {
-          S3_BUCKET_NAME: 'test-bucket',
-          AWS_REGION: 'test-region',
-          AWS_ACCESS_KEY_ID: 'test-access-key',
-          AWS_SECRET_ACCESS_KEY: 'test-secret-key',
-        },
-      }))
-
-      vi.doMock('@/lib/uploads/setup', () => ({
-        S3_CONFIG: {
-          bucket: 'test-bucket',
-          region: 'test-region',
-        },
-      }))
-
-      vi.resetModules()
-      const { getS3Client } = await import('@/lib/uploads/providers/s3/s3-client')
-      const { S3Client } = await import('@aws-sdk/client-s3')
-
-      const client = getS3Client()
-
-      expect(client).toBeDefined()
-      expect(S3Client).toHaveBeenCalledWith({
-        region: 'test-region',
-        credentials: {
-          accessKeyId: 'test-access-key',
-          secretAccessKey: 'test-secret-key',
-        },
-      })
-    })
-
-    it('should initialize without credentials when env vars are not available', async () => {
-      vi.doMock('@/lib/env', () => ({
-        env: {
-          S3_BUCKET_NAME: 'test-bucket',
-          AWS_REGION: 'test-region',
-          AWS_ACCESS_KEY_ID: undefined,
-          AWS_SECRET_ACCESS_KEY: undefined,
-        },
-      }))
-
-      vi.doMock('@/lib/uploads/setup', () => ({
-        S3_CONFIG: {
-          bucket: 'test-bucket',
-          region: 'test-region',
-        },
-      }))
-
-      vi.resetModules()
-      const { getS3Client } = await import('@/lib/uploads/providers/s3/s3-client')
-      const { S3Client } = await import('@aws-sdk/client-s3')
-
-      const client = getS3Client()
-
-      expect(client).toBeDefined()
-      expect(S3Client).toHaveBeenCalledWith({
-        region: 'test-region',
-        credentials: undefined,
-      })
-    })
+)
+it.each([true, false])('initializes explicit credentials=%s once', async (explicit) => {
+  if (!explicit) {
+    f.env.AWS_ACCESS_KEY_ID = undefined
+    f.env.AWS_SECRET_ACCESS_KEY = undefined
+  }
+  const { getS3Client } = await import('./s3-client')
+  expect(getS3Client()).toBe(getS3Client())
+  expect(S3Client).toHaveBeenCalledExactlyOnceWith({
+    region: 'test-region',
+    credentials: explicit
+      ? { accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key' }
+      : undefined,
   })
 })

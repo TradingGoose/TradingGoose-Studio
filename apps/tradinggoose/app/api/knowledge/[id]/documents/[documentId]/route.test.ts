@@ -1,9 +1,3 @@
-/**
- * Tests for document by ID API route
- *
- * @vitest-environment node
- */
-
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { recoverInterruptedDocumentsOnRead } from '@/lib/knowledge/documents/claim'
 import {
@@ -11,20 +5,14 @@ import {
   retryDocumentProcessing,
   updateDocument,
 } from '@/lib/knowledge/documents/service'
-import {
-  createMockRequest,
-  mockAuth,
-  mockConsoleLogger,
-  mockDrizzleOrm,
-  mockKnowledgeSchemas,
-} from '@/app/api/__test-utils__/utils'
+import { knowledgeBase, mockDocument } from '@/app/api/__test-utils__/knowledge'
+import { jsonRoute, mockAuth, mockConsoleLogger } from '@/app/api/__test-utils__/utils'
 import { checkDocumentAccess } from '@/app/api/knowledge/utils'
 
 vi.mock('@tradinggoose/db', () => ({ db: {} }))
-mockKnowledgeSchemas()
 
 vi.mock('@/lib/knowledge/documents/claim', () => ({
-  recoverInterruptedDocuments: vi.fn(async () => 0),
+  recoverInterruptedDocuments: async () => 0,
   recoverInterruptedDocumentsOnRead: vi.fn(async () => 0),
 }))
 
@@ -39,54 +27,27 @@ vi.mock('@/lib/knowledge/documents/service', () => ({
   retryDocumentProcessing: vi.fn(),
 }))
 
-mockDrizzleOrm()
 mockConsoleLogger()
 
-const mockAuth$ = mockAuth()
+const auth = mockAuth()
 const { DELETE, GET, PUT } = await import('./route')
-const knowledgeBase = {
-  id: 'kb-123',
-  userId: 'user-123',
-  workspaceId: 'workspace-123',
-  embeddingModel: 'text-embedding-3-small',
-}
 
 describe('Document By ID API Route', () => {
-  const mockDocument = {
-    id: 'doc-123',
-    knowledgeBaseId: 'kb-123',
-    filename: 'test-document.pdf',
-    fileUrl: 'https://example.com/test-document.pdf',
-    fileSize: 1024,
-    mimeType: 'application/pdf',
-    chunkCount: 5,
-    tokenCount: 100,
-    characterCount: 500,
-    processingStatus: 'completed' as const,
-    processingStartedAt: new Date('2023-01-01T10:00:00Z'),
-    processingCompletedAt: new Date('2023-01-01T10:05:00Z'),
-    processingError: null,
-    enabled: true,
-    tag1: null,
-    tag2: null,
-    tag3: null,
-    tag4: null,
-    tag5: null,
-    tag6: null,
-    tag7: null,
-    uploadedAt: new Date('2023-01-01T09:00:00Z'),
-    deletedAt: null,
-  }
-
-  beforeEach(() => vi.clearAllMocks())
+  const request = jsonRoute({ GET, PUT, DELETE }, { id: 'kb-123', documentId: 'doc-123' })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    auth.mockAuthenticatedUser()
+    vi.mocked(checkDocumentAccess).mockResolvedValue({
+      hasAccess: true,
+      knowledgeBase,
+      document: mockDocument,
+    })
+  })
 
   describe('GET /api/knowledge/[id]/documents/[documentId]', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123', documentId: 'doc-123' })
-
     it.each(['completed', 'processing'] as const)(
       'returns the saved %s document for an authorized read',
       async (processingStatus) => {
-        mockAuth$.mockAuthenticatedUser()
         vi.mocked(checkDocumentAccess).mockResolvedValue({
           hasAccess: true,
           document: { ...mockDocument, processingStatus },
@@ -94,11 +55,7 @@ describe('Document By ID API Route', () => {
         })
 
         vi.mocked(recoverInterruptedDocumentsOnRead).mockResolvedValueOnce(0)
-        const req = createMockRequest('GET')
-        const response = await GET(req, { params: mockParams })
-        const data = await response.json()
-
-        expect(response.status).toBe(200)
+        const data = await request('GET', 200)
         expect(data.success).toBe(true)
         expect(data.data).toMatchObject({
           id: 'doc-123',
@@ -115,7 +72,6 @@ describe('Document By ID API Route', () => {
     )
 
     it('reloads the document after authorized recovery', async () => {
-      mockAuth$.mockAuthenticatedUser()
       const allowed = {
         hasAccess: true as const,
         knowledgeBase: { ...knowledgeBase, embeddingModel: 'test' },
@@ -131,67 +87,38 @@ describe('Document By ID API Route', () => {
           document: { ...mockDocument, processingStatus: 'failed' },
         })
       vi.mocked(recoverInterruptedDocumentsOnRead).mockResolvedValueOnce(1)
-      const response = await GET(createMockRequest('GET'), { params: mockParams })
-      expect((await response.json()).data.processingStatus).toBe('failed')
+      expect((await request('GET', 200)).data.processingStatus).toBe('failed')
       expect(recoverInterruptedDocumentsOnRead).toHaveBeenCalledExactlyOnceWith('kb-123', 'doc-123')
     })
     it('should return unauthorized for unauthenticated user', async () => {
-      mockAuth$.mockUnauthenticated()
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      auth.mockUnauthenticated()
+      expect((await request('GET', 401)).error).toBe('Unauthorized')
     })
 
     it('should return not found for non-existent document', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: false,
         notFound: true,
         reason: 'Document not found',
       })
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(data.error).toBe('Document not found')
+      expect((await request('GET', 404)).error).toBe('Document not found')
     })
 
     it('should return unauthorized for document without access', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: false,
         reason: 'Access denied',
       })
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      expect((await request('GET', 401)).error).toBe('Unauthorized')
       expect(recoverInterruptedDocumentsOnRead).not.toHaveBeenCalled()
     })
 
     it('should handle database errors', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockRejectedValue(new Error('Database error'))
-
-      const req = createMockRequest('GET')
-      const response = await GET(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(500)
-      expect(data.error).toBe('Failed to fetch document')
+      expect((await request('GET', 500)).error).toBe('Failed to fetch document')
     })
 
     it('returns an error when authorized read recovery fails', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: true,
         document: mockDocument,
@@ -200,15 +127,12 @@ describe('Document By ID API Route', () => {
       vi.mocked(recoverInterruptedDocumentsOnRead).mockRejectedValueOnce(
         new Error('Document recovery failed')
       )
-      const response = await GET(createMockRequest('GET'), { params: mockParams })
-      expect(response.status).toBe(500)
-      expect(await response.json()).toEqual({ error: 'Failed to fetch document' })
+      expect(await request('GET', 500)).toEqual({ error: 'Failed to fetch document' })
       expect(checkDocumentAccess).toHaveBeenCalledOnce()
     })
   })
 
   describe('PUT /api/knowledge/[id]/documents/[documentId] - Regular Updates', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123', documentId: 'doc-123' })
     const validUpdateData = {
       filename: 'updated-document.pdf',
       enabled: false,
@@ -217,25 +141,13 @@ describe('Document By ID API Route', () => {
     }
 
     it('should update document successfully', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: mockDocument,
-        knowledgeBase,
-      })
-
       const updatedDocument = {
         ...mockDocument,
         ...validUpdateData,
         deletedAt: null,
       }
       vi.mocked(updateDocument).mockResolvedValue(updatedDocument)
-
-      const req = createMockRequest('PUT', validUpdateData)
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('PUT', 200, validUpdateData)
       expect(data.success).toBe(true)
       expect(data.data.filename).toBe('updated-document.pdf')
       expect(data.data.enabled).toBe(false)
@@ -247,32 +159,18 @@ describe('Document By ID API Route', () => {
     })
 
     it('should validate update data', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: mockDocument,
-        knowledgeBase,
-      })
-
       const invalidData = {
         filename: '', // Invalid: empty filename
         chunkCount: -1, // Invalid: negative count
         processingStatus: 'invalid', // Invalid: not in enum
       }
-
-      const req = createMockRequest('PUT', invalidData)
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
+      const data = await request('PUT', 400, invalidData)
       expect(data.error).toBe('Invalid request data')
       expect(data.details).toBeDefined()
     })
   })
 
   describe('PUT /api/knowledge/[id]/documents/[documentId] - Retry Processing', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123', documentId: 'doc-123' })
-
     it('should retry processing successfully', async () => {
       const failedDocument = {
         ...mockDocument,
@@ -280,7 +178,6 @@ describe('Document By ID API Route', () => {
         processingError: 'Previous processing failed',
       }
 
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: true,
         document: failedDocument,
@@ -292,12 +189,7 @@ describe('Document By ID API Route', () => {
         status: 'pending',
         message: 'Document retry processing started',
       })
-
-      const req = createMockRequest('PUT', { retryProcessing: true })
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('PUT', 200, { retryProcessing: true })
       expect(data.success).toBe(true)
       expect(data.data.status).toBe('pending')
       expect(data.data.message).toBe('Document retry processing started')
@@ -316,155 +208,72 @@ describe('Document By ID API Route', () => {
     })
 
     it('should reject retry for non-failed document', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: { ...mockDocument, processingStatus: 'completed' },
-        knowledgeBase,
-      })
-
-      const req = createMockRequest('PUT', { retryProcessing: true })
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
-      expect(data.error).toBe('Document is not in failed state')
+      expect((await request('PUT', 400, { retryProcessing: true })).error).toBe(
+        'Document is not in failed state'
+      )
     })
   })
 
   describe('PUT /api/knowledge/[id]/documents/[documentId] - Authentication & Authorization', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123', documentId: 'doc-123' })
     const validUpdateData = { filename: 'updated-document.pdf' }
 
     it('should return unauthorized for unauthenticated user', async () => {
-      mockAuth$.mockUnauthenticated()
-
-      const req = createMockRequest('PUT', validUpdateData)
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      auth.mockUnauthenticated()
+      expect((await request('PUT', 401, validUpdateData)).error).toBe('Unauthorized')
     })
 
     it('should return not found for non-existent document', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: false,
         notFound: true,
         reason: 'Document not found',
       })
-
-      const req = createMockRequest('PUT', validUpdateData)
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(data.error).toBe('Document not found')
+      expect((await request('PUT', 404, validUpdateData)).error).toBe('Document not found')
     })
 
     it('should handle database errors during update', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: mockDocument,
-        knowledgeBase,
-      })
-
       vi.mocked(updateDocument).mockRejectedValue(new Error('Database error'))
-
-      const req = createMockRequest('PUT', validUpdateData)
-      const response = await PUT(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(500)
-      expect(data.error).toBe('Failed to update document')
+      expect((await request('PUT', 500, validUpdateData)).error).toBe('Failed to update document')
     })
   })
 
   describe('DELETE /api/knowledge/[id]/documents/[documentId]', () => {
-    const mockParams = Promise.resolve({ id: 'kb-123', documentId: 'doc-123' })
-
     it('should delete document successfully', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: mockDocument,
-        knowledgeBase,
-      })
-
       vi.mocked(deleteDocument).mockResolvedValue({
         success: true,
         message: 'Document deleted successfully',
       })
-
-      const req = createMockRequest('DELETE')
-      const response = await DELETE(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(200)
+      const data = await request('DELETE', 200)
       expect(data.success).toBe(true)
       expect(data.data.message).toBe('Document deleted successfully')
       expect(vi.mocked(deleteDocument)).toHaveBeenCalledWith('doc-123', expect.any(String))
     })
 
     it('should return unauthorized for unauthenticated user', async () => {
-      mockAuth$.mockUnauthenticated()
-
-      const req = createMockRequest('DELETE')
-      const response = await DELETE(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      auth.mockUnauthenticated()
+      expect((await request('DELETE', 401)).error).toBe('Unauthorized')
     })
 
     it('should return not found for non-existent document', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: false,
         notFound: true,
         reason: 'Document not found',
       })
-
-      const req = createMockRequest('DELETE')
-      const response = await DELETE(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(data.error).toBe('Document not found')
+      expect((await request('DELETE', 404)).error).toBe('Document not found')
     })
 
     it('should return unauthorized for document without access', async () => {
-      mockAuth$.mockAuthenticatedUser()
       vi.mocked(checkDocumentAccess).mockResolvedValue({
         hasAccess: false,
         reason: 'Access denied',
       })
-
-      const req = createMockRequest('DELETE')
-      const response = await DELETE(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(401)
-      expect(data.error).toBe('Unauthorized')
+      expect((await request('DELETE', 401)).error).toBe('Unauthorized')
     })
 
     it('should handle database errors during deletion', async () => {
-      mockAuth$.mockAuthenticatedUser()
-      vi.mocked(checkDocumentAccess).mockResolvedValue({
-        hasAccess: true,
-        document: mockDocument,
-        knowledgeBase,
-      })
       vi.mocked(deleteDocument).mockRejectedValue(new Error('Database error'))
-
-      const req = createMockRequest('DELETE')
-      const response = await DELETE(req, { params: mockParams })
-      const data = await response.json()
-
-      expect(response.status).toBe(500)
-      expect(data.error).toBe('Failed to delete document')
+      expect((await request('DELETE', 500)).error).toBe('Failed to delete document')
     })
   })
 })

@@ -1,0 +1,32 @@
+export const knowledgeBase = {
+  id: 'kb-123',
+  userId: 'user-123',
+  workspaceId: 'workspace-123',
+  embeddingModel: 'text-embedding-3-small',
+}
+
+export const mockDocument = {
+  id: 'doc-123',
+  knowledgeBaseId: 'kb-123',
+  filename: 'test-document.pdf',
+  fileUrl: 'https://example.com/test-document.pdf',
+  fileSize: 1024,
+  mimeType: 'application/pdf',
+  chunkCount: 5,
+  tokenCount: 100,
+  characterCount: 500,
+  processingStatus: 'completed' as const,
+  processingStartedAt: new Date('2023-01-01T10:00:00Z'),
+  processingCompletedAt: new Date('2023-01-01T10:05:00Z'),
+  processingError: null,
+  enabled: true,
+  tag1: null,
+  tag2: null,
+  tag3: null,
+  tag4: null,
+  tag5: null,
+  tag6: null,
+  tag7: null,
+  uploadedAt: new Date('2023-01-01T09:00:00Z'),
+  deletedAt: null,
+}

@@ -1,12 +1,25 @@
-/**
- * Integration tests for schedule status API route
- *
- * @vitest-environment node
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMockRequest, mockScheduleStatusDb } from '@/app/api/__test-utils__/utils'
+import { workflowSchedule } from '@tradinggoose/db/schema'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
+import { GET } from './route'
 
-// Common mocks
+const { session, permission, schedules, workflows } = vi.hoisted(() => ({
+  session: vi.fn(),
+  permission: vi.fn(),
+  schedules: vi.fn(),
+  workflows: vi.fn(),
+}))
+vi.mock('@/lib/auth', () => ({ getSession: session }))
+vi.mock('@/lib/permissions/utils', () => ({ getUserEntityPermissions: permission }))
+vi.mock('@tradinggoose/db', () => ({
+  db: {
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({ limit: table === workflowSchedule ? schedules : workflows }),
+      }),
+    }),
+  },
+}))
 const mockSchedule = {
   id: 'schedule-id',
   workflowId: 'workflow-id',
@@ -17,127 +30,44 @@ const mockSchedule = {
   nextRunAt: new Date('2024-01-02T00:00:00.000Z'),
 }
 
-beforeEach(() => {
-  vi.resetModules()
-
-  vi.doMock('@/lib/logs/console/logger', () => ({
-    createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
-  }))
-
-  vi.doMock('crypto', () => ({
-    randomUUID: vi.fn(() => 'test-uuid'),
-    default: { randomUUID: vi.fn(() => 'test-uuid') },
-  }))
-})
-
-afterEach(() => {
-  vi.clearAllMocks()
-})
-
 describe('Schedule Status API Route', () => {
+  const request = jsonRoute({ GET }, { id: mockSchedule.id })
+  beforeEach(() => {
+    session.mockResolvedValue({ user: { id: 'user-id' } })
+    permission.mockResolvedValue('admin')
+    schedules.mockResolvedValue([mockSchedule])
+    workflows.mockResolvedValue([{ userId: 'user-id', workspaceId: 'workspace-id' }])
+  })
   it('returns schedule status successfully', async () => {
-    mockScheduleStatusDb({}) // default mocks
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),
-    }))
-
-    const req = createMockRequest('GET')
-
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-
-    const res = await GET(req, { params: Promise.resolve({ id: 'schedule-id' }) })
-
-    expect(res.status).toBe(200)
-    const data = await res.json()
-
-    expect(data).toMatchObject({
+    expect(await request('GET', 200)).toMatchObject({
       status: 'active',
       failedCount: 0,
       nextRunAt: mockSchedule.nextRunAt.toISOString(),
       isDisabled: false,
     })
   })
-
   it('marks disabled schedules with isDisabled = true', async () => {
-    mockScheduleStatusDb({ schedule: [{ ...mockSchedule, status: 'disabled' }] })
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),
-    }))
-
-    const req = createMockRequest('GET')
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-    const res = await GET(req, { params: Promise.resolve({ id: 'schedule-id' }) })
-
-    expect(res.status).toBe(200)
-    const data = await res.json()
-    expect(data).toHaveProperty('status', 'disabled')
-    expect(data).toHaveProperty('isDisabled', true)
-    expect(data).toHaveProperty('lastFailedAt')
+    schedules.mockResolvedValue([{ ...mockSchedule, status: 'disabled' }])
+    expect(await request('GET', 200)).toMatchObject({
+      status: 'disabled',
+      isDisabled: true,
+      lastFailedAt: null,
+    })
   })
-
   it('returns 404 if schedule not found', async () => {
-    mockScheduleStatusDb({ schedule: [] })
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),
-    }))
-
-    const req = createMockRequest('GET')
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-    const res = await GET(req, { params: Promise.resolve({ id: 'missing-id' }) })
-
-    expect(res.status).toBe(404)
-    const data = await res.json()
-    expect(data).toHaveProperty('error', 'Schedule not found')
+    schedules.mockResolvedValue([])
+    expect((await request('GET', 404)).error).toBe('Schedule not found')
   })
-
   it('returns 404 if related workflow not found', async () => {
-    mockScheduleStatusDb({ workflow: [] })
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),
-    }))
-
-    const req = createMockRequest('GET')
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-    const res = await GET(req, { params: Promise.resolve({ id: 'schedule-id' }) })
-
-    expect(res.status).toBe(404)
-    const data = await res.json()
-    expect(data).toHaveProperty('error', 'Workflow not found')
+    workflows.mockResolvedValue([])
+    expect((await request('GET', 404)).error).toBe('Workflow not found')
   })
-
-  it('returns 403 when user is not owner of workflow', async () => {
-    mockScheduleStatusDb({ workflow: [{ userId: 'another-user' }] })
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({ user: { id: 'user-id' } }),
-    }))
-
-    const req = createMockRequest('GET')
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-    const res = await GET(req, { params: Promise.resolve({ id: 'schedule-id' }) })
-
-    expect(res.status).toBe(403)
-    const data = await res.json()
-    expect(data).toHaveProperty('error', 'Not authorized to view this schedule')
+  it('returns 403 without current workspace permission', async () => {
+    permission.mockResolvedValue(null)
+    expect((await request('GET', 403)).error).toBe('Not authorized to view this schedule')
   })
-
   it('returns 401 when user is not authenticated', async () => {
-    mockScheduleStatusDb({})
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue(null),
-    }))
-
-    const req = createMockRequest('GET')
-    const { GET } = await import('@/app/api/schedules/[id]/status/route')
-    const res = await GET(req, { params: Promise.resolve({ id: 'schedule-id' }) })
-
-    expect(res.status).toBe(401)
-    const data = await res.json()
-    expect(data).toHaveProperty('error', 'Unauthorized')
+    session.mockResolvedValue(null)
+    expect((await request('GET', 401)).error).toBe('Unauthorized')
   })
 })
