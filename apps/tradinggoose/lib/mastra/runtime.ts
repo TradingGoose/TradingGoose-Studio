@@ -4,11 +4,11 @@ import {
   matchesRunFence,
   type RunFence,
   RunFenceConflictError,
+  resolveRunFence,
   TABLE_MEMORY_RUN_FENCES,
 } from '@mastra/core/storage'
 import { Memory } from '@mastra/memory'
-import { MemoryPG, PoolAdapter, PostgresStore, type TxClient } from '@mastra/pg'
-import { RedisStreamsPubSub } from '@mastra/redis-streams'
+import { BlobsPG, MemoryPG, PoolAdapter, PostgresStore, type TxClient } from '@mastra/pg'
 import type { createCopilotAgent } from '@/lib/copilot/agent/agent'
 
 async function createRuntime() {
@@ -16,15 +16,16 @@ async function createRuntime() {
   if (!connectionString) throw new Error('DATABASE_URL is required for the shared Studio database')
   const storage = new PostgresStore({ id: 'studio', connectionString, schemaName: 'mastra' })
   // Keep native pinned initialization and deadlock retries for only the domains Studio uses.
-  storage.stores = { memory: storage.stores.memory, workflows: storage.stores.workflows }
+  storage.stores = {
+    memory: storage.stores.memory,
+    workflows: storage.stores.workflows,
+    blobs: storage.stores.blobs,
+  }
   try {
     await storage.init()
     const memory = new Memory({ storage })
     const mastra = new Mastra<{ copilot: ReturnType<typeof createCopilotAgent> }>({
       storage,
-      ...(process.env.REDIS_URL
-        ? { pubsub: new RedisStreamsPubSub({ url: process.env.REDIS_URL }) }
-        : {}),
       recovery: { workflows: 'off' },
     })
     return { storage, memory, mastra }
@@ -58,6 +59,27 @@ export async function getCopilotAgent() {
 
 export async function getAgentMemory() {
   return (await getRuntime()).memory
+}
+
+/** Commit replay payloads and their fenced metadata together on the native pool. */
+export async function updateNativeThread(
+  update: Parameters<MemoryPG['updateThread']>[0],
+  writeBlobs: (blobs: Pick<BlobsPG, 'put' | 'delete'>) => Promise<unknown>
+) {
+  const { storage } = await getRuntime()
+  const client = new PoolAdapter(storage.pool)
+  client.tx = (write) =>
+    storage.db.tx(async (transaction) => {
+      const result = await write(transaction)
+      client.none = transaction.none.bind(transaction)
+      client.query = transaction.query.bind(transaction)
+      await writeBlobs(new BlobsPG({ client, schemaName: 'mastra' }))
+      return result
+    })
+  return new MemoryPG({ client, schemaName: 'mastra' }).updateThread({
+    ...update,
+    fence: resolveRunFence(await getNativeMemoryStore(), update.fence),
+  })
 }
 
 /** Mastra excludes deleteThread from fencing; use its fenced-write transaction pattern. */
@@ -102,5 +124,11 @@ export async function getNativeMemoryStore() {
 export async function getNativeWorkflowsStore() {
   const store = await (await getRuntime()).storage.getStore('workflows')
   if (!store) throw new Error('Agent state storage is unavailable')
+  return store
+}
+
+export async function getNativeBlobStore() {
+  const store = await (await getRuntime()).storage.getStore('blobs')
+  if (!store) throw new Error('Replay storage is unavailable')
   return store
 }

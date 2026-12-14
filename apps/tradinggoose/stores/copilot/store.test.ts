@@ -422,7 +422,7 @@ describe('canonical browser conversation transport', () => {
     ])
   })
 
-  it('reconnects a lost admitted response, projects later output and never submits inference again', async () => {
+  it.each(['disconnect', 'EOF'])('reconnects %s without resubmitting', async (failure) => {
     setChat()
     const generation = outputStream([{ type: 'text.delta', text: 'Before disconnect' }])
     const observer = eventStream([
@@ -450,7 +450,8 @@ describe('canonical browser conversation transport', () => {
     await vi.waitFor(() =>
       expect(store().getState().messages.at(-1)?.content).toBe('Before disconnect')
     )
-    generation.fail(new Error('Connection lost'))
+    if (failure === 'EOF') generation.close()
+    else generation.fail(new Error('Connection lost'))
     await vi.waitFor(
       () => expect(store().getState().messages.at(-1)?.content).toBe('Replayed and live output'),
       { timeout: 2500 }
@@ -532,6 +533,16 @@ describe('canonical browser conversation transport', () => {
       observer.emit({
         type: 'thread.output',
         runId,
+        event: {
+          type: 'tool.result',
+          toolCallId: 'resumed-call',
+          toolName: 'sleep',
+          result: { success: true, seconds: 1 },
+        },
+      })
+      observer.emit({
+        type: 'thread.output',
+        runId,
         event: { type: 'text.delta', text: ' live output' },
       })
       await vi.waitFor(() =>
@@ -540,6 +551,11 @@ describe('canonical browser conversation transport', () => {
           content: saved ? 'First part live output' : ' live output',
         })
       )
+      expect(store().getState().error).toBeNull()
+      expect(
+        store().getState().toolCallsById[nativeToolCallId({ runId, toolCallId: 'resumed-call' })]
+          .result
+      ).toEqual({ success: true, seconds: 1 })
       expect(
         store()
           .getState()
@@ -962,6 +978,7 @@ describe('canonical browser conversation transport', () => {
     expect(titleRequests).toEqual([])
     expect(store().getState().draft.text).toBe('image prompt')
     expect(store().getState().error).toBe('Source access denied')
+    expect(store().getState().messages).toMatchObject([{ role: 'user' }])
   })
   it('sends image-only selection in original order as Studio source descriptors without a caption or title utility', async () => {
     const images = ['first', 'second'].map((id) => ({
@@ -2301,6 +2318,7 @@ describe('message acceptance', () => {
       expect(commands.some((request) => request.command === 'message')).toBe(true)
     )
     expect(onAccepted).not.toHaveBeenCalled()
+    expect(store().getState().messages).toMatchObject([{ role: 'user' }])
     admission.resolve(acceptObservation(stream.response))
     await vi.waitFor(() => expect(onAccepted).toHaveBeenCalledOnce())
     expect(
@@ -2317,7 +2335,8 @@ describe('message acceptance', () => {
       store()
         .getState()
         .messages.filter(({ role }) => role === 'assistant')
-    ).toHaveLength(1)
+        .map(({ id }) => id)
+    ).toEqual(['native-assistant'])
     stream.emit({
       type: 'thread.status',
       runId,

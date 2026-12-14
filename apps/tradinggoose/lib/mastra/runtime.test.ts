@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import type { Mastra } from '@mastra/core/mastra'
 import type { PostgresStore } from '@mastra/pg'
@@ -6,13 +7,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 const fixture = vi.hoisted(() => ({
   memoryInit: vi.fn(),
   workflowInit: vi.fn(),
+  blobInit: vi.fn(),
   end: vi.fn(),
   query: vi.fn(async () => ({ rows: [] as unknown[] })),
   release: vi.fn(),
   connect: vi.fn(),
   poolCreated: vi.fn(),
   createAgent: vi.fn(),
-  pubsubCreated: vi.fn(),
 }))
 vi.mock('pg', async (importOriginal) => {
   const { EventEmitter } = await import('node:events')
@@ -29,17 +30,6 @@ vi.mock('pg', async (importOriginal) => {
   const pg = { Pool, defaults, escapeIdentifier }
   return { ...pg, default: pg }
 })
-vi.mock('@mastra/redis-streams', async () => {
-  const { EventEmitterPubSub } = await import('@mastra/core/events')
-  return {
-    RedisStreamsPubSub: class extends EventEmitterPubSub {
-      constructor(options: unknown) {
-        super()
-        fixture.pubsubCreated(options)
-      }
-    },
-  }
-})
 vi.mock('@/lib/copilot/agent/agent', () => ({ createCopilotAgent: fixture.createAgent }))
 
 let runtime: typeof import('./runtime')
@@ -53,11 +43,13 @@ beforeEach(async () => {
   vi.clearAllMocks()
   fixture.memoryInit.mockResolvedValue(undefined)
   fixture.workflowInit.mockResolvedValue(undefined)
+  fixture.blobInit.mockResolvedValue(undefined)
   fixture.end.mockResolvedValue(undefined)
   fixture.connect.mockResolvedValue({ query: fixture.query, release: fixture.release })
   postgres = await import('@mastra/pg')
   vi.spyOn(postgres.MemoryPG.prototype, 'init').mockImplementation(fixture.memoryInit)
   vi.spyOn(postgres.WorkflowsPG.prototype, 'init').mockImplementation(fixture.workflowInit)
+  vi.spyOn(postgres.BlobsPG.prototype, 'init').mockImplementation(fixture.blobInit)
   vi.stubEnv('DATABASE_URL', 'postgresql:///studio_test?user=studio')
   vi.stubEnv('REDIS_URL', '')
   const { Agent } = await import('@mastra/core/agent')
@@ -74,7 +66,7 @@ afterEach(async () => {
   vi.unstubAllEnvs()
 })
 
-it('initializes only native memory and workflow domains on one shared pool', async () => {
+it('initializes native memory, workflow and blob domains on one shared pool', async () => {
   const [first, second] = await Promise.all([runtime.getMastra(), runtime.getMastra()])
   const storage = first.getStorage() as PostgresStore
   const { BackgroundTasksInMemory } = await import('@mastra/core/storage')
@@ -96,20 +88,21 @@ it('initializes only native memory and workflow domains on one shared pool', asy
     Object.entries(storage.stores!)
       .filter(([, value]) => value)
       .map(([name]) => name)
-  ).toEqual(['memory', 'workflows', 'backgroundTasks'])
+  ).toEqual(['memory', 'workflows', 'blobs', 'backgroundTasks'])
   expect(storage.stores.backgroundTasks).toBeInstanceOf(BackgroundTasksInMemory)
   expect(fixture.memoryInit).toHaveBeenCalledOnce()
   expect(fixture.workflowInit).toHaveBeenCalledOnce()
+  expect(fixture.blobInit).toHaveBeenCalledOnce()
   expect(fixture.connect).toHaveBeenCalledOnce()
   expect(fixture.release).toHaveBeenCalledOnce()
   expect(await runtime.getNativeMemoryStore()).toBe(storage.stores.memory)
   expect(await runtime.getNativeWorkflowsStore()).toBe(storage.stores.workflows)
+  expect(await runtime.getNativeBlobStore()).toBe(storage.stores.blobs)
   expect(fixture.poolCreated).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ database: 'studio_test', user: 'studio' })
   )
   expect(fixture.end).not.toHaveBeenCalled()
   expect(first.recoveryConfig).toMatchObject({ workflows: 'off', durableAgents: 'off' })
-  expect(fixture.pubsubCreated).not.toHaveBeenCalled()
 })
 it('saves a thread title without reading or rewriting the admitted Copilot job', async () => {
   const memory = await runtime.getNativeMemoryStore()
@@ -136,7 +129,7 @@ it('saves a thread title without reading or rewriting the admitted Copilot job',
     expect.any(Array)
   )
 })
-it.each(['memoryInit', 'workflowInit'] as const)(
+it.each(['memoryInit', 'workflowInit', 'blobInit'] as const)(
   'recovers a wrapped PostgreSQL deadlock in %s through native initialization',
   async (domain) => {
     fixture[domain].mockRejectedValueOnce(
@@ -151,14 +144,15 @@ it.each(['memoryInit', 'workflowInit'] as const)(
     expect(fixture.end).not.toHaveBeenCalled()
   }
 )
-it('shares configured Redis transport and the active runtime across module reloads', async () => {
+it('keeps native in-process transport and the active runtime across module reloads', async () => {
   const url = 'redis://localhost:6379'
   vi.stubEnv('REDIS_URL', url)
   const mastra = await runtime.getMastra()
   vi.resetModules()
   const reloaded = await import('./runtime')
   expect(await reloaded.getMastra()).toBe(mastra)
-  expect(fixture.pubsubCreated).toHaveBeenCalledExactlyOnceWith({ url })
+  const { EventEmitterPubSub } = await import('@mastra/core/events')
+  expect(mastra.pubsub).toBeInstanceOf(EventEmitterPubSub)
   expect(mastra.pubsub).toBeDefined()
   expect(fixture.poolCreated).toHaveBeenCalledOnce()
   expect(fixture.createAgent).not.toHaveBeenCalled()
@@ -229,7 +223,7 @@ it.each([{ generation: 2, ownerId: 'owner' }, { generation: 1, ownerId: 'success
   }
 )
 it.each([false, true])(
-  'shares native thread deletion and receipt cleanup in one transaction (cleanup fails: %s)',
+  'shares native thread deletion and replay/receipt cleanup in one transaction (cleanup fails: %s)',
   async (fails) => {
     const mastra = await runtime.getMastra()
     const clearTopic = vi.spyOn(mastra.pubsub, 'clearTopic')
@@ -241,6 +235,9 @@ it.each([false, true])(
     fixture.connect.mockClear().mockResolvedValueOnce({ query, release: fixture.release })
     fixture.release.mockClear()
     const deletion = runtime.deleteNativeThread('thread', fence, async (tx) => {
+      await tx.none('DELETE FROM "mastra"."mastra_skill_blobs" WHERE hash = ANY($1::text[])', [
+        ['hash'],
+      ])
       await tx.none('DELETE FROM verification WHERE identifier = $1', ['claim'])
       if (fails) throw new Error('Cleanup unavailable')
     })
@@ -252,6 +249,7 @@ it.each([false, true])(
       expect.stringMatching(/DELETE FROM .*mastra_messages.*thread_id/),
       expect.stringContaining('FROM pg_tables'),
       expect.stringMatching(/DELETE FROM .*mastra_threads.*id/),
+      'DELETE FROM "mastra"."mastra_skill_blobs" WHERE hash = ANY($1::text[])',
       'DELETE FROM verification WHERE identifier = $1',
       fails ? 'ROLLBACK' : 'COMMIT',
     ])
@@ -281,6 +279,74 @@ it('keeps shared storage available when Copilot registration fails', async () =>
   expect(await runtime.getCopilotAgent()).toBe(mastra.getAgent('copilot'))
   expect(fixture.poolCreated).toHaveBeenCalledOnce()
 })
+
+it.each([
+  { operation: 'put', failure: undefined },
+  { operation: 'put', failure: 'reference' },
+  { operation: 'put', failure: 'payload' },
+  { operation: 'delete', failure: undefined },
+  { operation: 'delete', failure: 'payload' },
+] as const)(
+  'atomically updates native thread metadata and blob $operation (failure: $failure)',
+  async ({ operation, failure }) => {
+    await runtime.getMastra()
+    const memory = await runtime.getNativeMemoryStore()
+    const { RunFenceConflictError, setRunFenceContext } = await import('@mastra/core/storage')
+    const fence = { runId: 'claim', generation: 1, ownerId: 'owner' }
+    const rejected = new RunFenceConflictError(fence, 'updateThread')
+    const thread = {
+      id: 'thread',
+      resourceId: 'resource',
+      title: '',
+      metadata: {},
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }
+    const query = vi.fn(async (sql: string) => {
+      if (failure === 'reference' && sql.includes('FOR SHARE')) throw rejected
+      if (failure === 'payload' && sql.includes('mastra_skill_blobs'))
+        throw new Error('Blob write failed')
+      return { rows: sql.includes('FOR SHARE') ? [fence] : [thread], rowCount: 1 }
+    })
+    fixture.connect.mockClear().mockResolvedValueOnce({ query, release: fixture.release })
+    fixture.query.mockClear()
+    const write = vi.fn(
+      async (blobs: Pick<InstanceType<typeof postgres.BlobsPG>, 'put' | 'delete'>) => {
+        if (operation === 'put')
+          await blobs.put({ hash: 'hash', content: 'payload', size: 7, createdAt: new Date() })
+        else await blobs.delete('hash')
+      }
+    )
+    const context = new AsyncLocalStorage<
+      import('@mastra/core/storage').RunFenceScope | undefined
+    >()
+    const updating = setRunFenceContext({
+      current: () => context.getStore(),
+      run: (scope, operation) => context.run(scope, operation),
+    }).run({ fenceFor: (store) => (store === memory ? fence : undefined) }, () =>
+      runtime.updateNativeThread(
+        { id: 'thread', metadata: { copilotJob: { replay: ['hash'] } } },
+        write
+      )
+    )
+    if (failure === 'reference') await expect(updating).rejects.toBe(rejected)
+    else if (failure) await expect(updating).rejects.toThrow()
+    else await updating
+    const statements = query.mock.calls.map(([sql]) => sql)
+    expect(statements[0]).toBe('BEGIN')
+    expect(statements[1]).toContain('FOR SHARE')
+    expect(statements.at(-1)).toBe(failure ? 'ROLLBACK' : 'COMMIT')
+    expect(write).toHaveBeenCalledTimes(failure === 'reference' ? 0 : 1)
+    if (failure !== 'reference') {
+      const update = statements.findIndex((sql) => sql.startsWith('UPDATE'))
+      const blob = statements.findIndex((sql) => sql.includes('mastra_skill_blobs'))
+      expect(update).toBeGreaterThan(0)
+      expect(blob).toBeGreaterThan(update)
+    }
+    expect(fixture.query).not.toHaveBeenCalled()
+    expect(fixture.connect).toHaveBeenCalledOnce()
+  }
+)
 it('requires the Studio database before constructing storage', async () => {
   vi.stubEnv('DATABASE_URL', '')
   await expect(runtime.getMastra()).rejects.toThrow('DATABASE_URL is required')

@@ -41,6 +41,7 @@ export interface CopilotJobState {
   id: string
   runId: string
   triggerRunId?: string
+  replay?: string[]
   admissionGeneration?: number
   studioGeneration?: number | null
   status?: 'success' | 'suspended' | 'failed' | 'aborted'

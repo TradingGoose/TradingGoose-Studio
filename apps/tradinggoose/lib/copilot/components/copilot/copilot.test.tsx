@@ -381,6 +381,8 @@ describe('Copilot auto-scroll', () => {
     expect(mockUserInputProps.isLoading).toBe(true)
     expect(mockUserInputProps.isAborting).toBe(false)
     expect(mockUserInputProps.onAbort).toBe(mockStoreState.abortMessage)
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+    expect(container.querySelector('[role="alert"]')).toHaveTextContent('Try Stop again')
   })
 
   it('keeps auto-scroll active when an in-flight programmatic scroll emits scroll events', async () => {

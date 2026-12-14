@@ -43,7 +43,6 @@ export interface CopilotMessage {
     | { type: 'file'; file: NativeImageFile; timestamp: number }
   >
   contexts?: ChatContext[]
-  isError?: boolean
   usage?: NativeUsage
   cost?: NativeCost
 }

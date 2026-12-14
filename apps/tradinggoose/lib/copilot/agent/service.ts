@@ -2,21 +2,19 @@ import { clearTimeout, setTimeout } from 'node:timers'
 import { setTimeout as delay } from 'node:timers/promises'
 import { publishAbortRequest } from '@mastra/core/agent/durable'
 import type { MastraDBMessage } from '@mastra/core/agent/message-list'
-import type { ChunkType } from '@mastra/core/stream'
+import { runs } from '@trigger.dev/sdk'
 import {
   COPILOT_CONTEXT_PART,
-  type CopilotOutputEvent,
   type CopilotRequest,
   type CopilotResponse,
   type CopilotThreadEvent,
   type CopilotToolContext,
   type HistoryResponse,
-  type Json,
   type Pending,
   type Scope,
 } from '@/lib/copilot/native/contract'
 import { NativeTargetError } from '@/lib/copilot/native/errors'
-import { publicCopilotMessage, readNativeThread } from '@/lib/copilot/native/history'
+import { readNativeThread } from '@/lib/copilot/native/history'
 import {
   nativeAdmissionId,
   nativeConversationIdentity,
@@ -32,13 +30,14 @@ import { getCopilotToolPolicy } from '@/lib/copilot/tool-policy'
 import { dispatchBackgroundExecution } from '@/lib/execution/background-execution'
 import type { PendingExecutionPayload } from '@/lib/execution/pending-execution'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
-import { projectNativeMessage } from '@/lib/mastra/messages'
 import { parseNativeToolArguments } from '@/lib/mastra/options'
 import {
   getAgentMemory,
   getCopilotAgent,
   getMastra,
+  getNativeBlobStore,
   getNativeMemoryStore,
+  updateNativeThread,
 } from '@/lib/mastra/runtime'
 import { getTriggerExecutionState } from '@/lib/trigger/settings'
 import { SSE_HEADERS } from '@/lib/utils'
@@ -68,12 +67,21 @@ import {
 } from './receipts'
 import { assertCopilotThreadReady, deleteCopilotThread, readCopilotThreadRun } from './state'
 import {
+  copilotOutput,
+  copilotStop,
+  HISTORY_PAGE_SIZE,
+  projectCopilotChunk,
+  projectHistoryPage,
+  readCopilotHistoryPage,
+} from './stream'
+import {
   COPILOT_CANCELLATION_POLL_INTERVAL,
   CopilotJobSchema,
   CopilotSuspendSchema,
 } from './worker-contract'
 
 const CANCELLATION_TIMEOUT = 30_000
+const JOB_DISCOVERY_INTERVAL = 5_000
 
 async function requireThread(scope: Scope, threadId: string, signal?: AbortSignal) {
   const thread = await readNativeThread(scope, threadId, signal)
@@ -136,49 +144,6 @@ function publicPending({ target, stage, originalArgs, context, preview }: Server
   return { target, stage, originalArgs, context, ...(preview ? { preview } : {}) }
 }
 
-/** Both the initial response and reconnects project the same native model events. */
-function projectChunk<T>(part: ChunkType<T>): CopilotOutputEvent | undefined {
-  if (part.type === 'text-delta' || part.type === 'reasoning-delta')
-    return {
-      type: part.type === 'text-delta' ? 'text.delta' : 'reasoning.delta',
-      text: part.payload.text,
-    }
-  if (part.type === 'tool-call') {
-    const args = isToolId(part.payload.toolName)
-      ? ToolArgSchemas[part.payload.toolName].safeParse(part.payload.args)
-      : undefined
-    return {
-      type: 'tool.display',
-      toolCallId: part.payload.toolCallId,
-      toolName: part.payload.toolName,
-      ...(args?.success ? { args: args.data } : {}),
-    }
-  }
-  if (part.type === 'tool-result')
-    return {
-      type: 'tool.result',
-      toolCallId: part.payload.toolCallId,
-      toolName: part.payload.toolName,
-      result: part.payload.isError
-        ? { error: 'This Studio tool did not complete successfully' }
-        : (part.payload.result as Json),
-      ...(part.payload.isError ? { isError: true } : {}),
-    }
-  if (part.type === 'tool-error' || part.type === 'tool-output-denied')
-    return {
-      type: 'tool.result',
-      toolCallId: part.payload.toolCallId,
-      toolName: part.payload.toolName,
-      result: {
-        error:
-          part.type === 'tool-error'
-            ? 'This Studio tool did not complete successfully'
-            : 'This tool call was declined',
-      },
-      ...(part.type === 'tool-error' ? { isError: true } : { denied: true }),
-    }
-}
-
 async function projectPendingJob(
   scope: Scope,
   threadId: string,
@@ -206,43 +171,31 @@ async function projectPendingJob(
   }
 }
 
-const HISTORY_PAGE_SIZE = 40
-
-function projectHistoryPage(messages: MastraDBMessage[], hasMore: boolean) {
-  return {
-    items: messages.map((message) => publicCopilotMessage(projectNativeMessage(message))),
-    hasMore,
-  }
-}
-
-async function readHistoryPage(
+async function* readThreadOutput(
   scope: Scope,
   threadId: string,
-  signal?: AbortSignal,
-  cursor?: { through?: string; page: number }
-) {
-  await requireThread(scope, threadId, signal)
-  const result = await (await getAgentMemory()).recall({
-    threadId,
-    resourceId: nativeConversationIdentity(scope).resourceId,
-    page: cursor?.page ?? 0,
-    perPage: HISTORY_PAGE_SIZE,
-    includeTotal: false,
-    orderBy: { field: 'createdAt', direction: 'DESC' },
-    ...(cursor?.through && { filter: { dateRange: { end: new Date(cursor.through) } } }),
-  })
-  signal?.throwIfAborted()
-  return projectHistoryPage(
-    result.messages.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
-    result.hasMore
-  )
-}
-
-async function* observeThread(
-  scope: Scope,
-  threadId: string,
+  job: CopilotJobState | undefined,
   signal: AbortSignal
-): AsyncGenerator<CopilotThreadEvent> {
+): AsyncGenerator<Exclude<CopilotThreadEvent, { type: 'thread.status' }>> {
+  if (job?.triggerRunId) {
+    for await (const event of await copilotOutput.read(job.triggerRunId, { signal })) {
+      if (event.type !== 'thread.replay') {
+        yield event
+        continue
+      }
+      const current = await readCopilotJob(scope, threadId)
+      if (current?.id !== job.id) return
+      if (event.jobId !== job.id || !current.replay?.includes(event.hash))
+        throw new NativeTargetError('Copilot replay payload is unavailable', 409)
+      const blob = await (await getNativeBlobStore()).get(event.hash)
+      if (!blob) {
+        if ((await readCopilotJob(scope, threadId))?.id !== job.id) return
+        throw new NativeTargetError('Copilot replay payload is unavailable', 409)
+      }
+      yield JSON.parse(blob.content).event
+    }
+    return
+  }
   const subscription = await (await getCopilotAgent()).subscribeToThread({
     ...nativeConversationIdentity(scope),
     threadId,
@@ -251,27 +204,114 @@ async function* observeThread(
   const detach = () => subscription.unsubscribe()
   signal.addEventListener('abort', detach, { once: true })
   try {
-    const iterator = subscription.stream[Symbol.asyncIterator]()
-    let next = iterator.next()
-    let watchingJob = false
-    let streamRunId: string | null = null
+    if (signal.aborted) return
+    for await (const part of subscription.stream) {
+      if (part.type === 'thread-history') {
+        yield {
+          type: 'thread.history',
+          activeRunId: part.payload.activeRunId,
+          result: {
+            status: 'history',
+            threadId,
+            pending: [],
+            ...projectHistoryPage(part.payload.messages, part.payload.hasMore),
+          },
+        }
+      } else {
+        const event = projectCopilotChunk(part)
+        if (event) yield event
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', detach)
+    detach()
+  }
+}
+
+async function* observeThread(
+  scope: Scope,
+  threadId: string,
+  signal: AbortSignal
+): AsyncGenerator<CopilotThreadEvent> {
+  let job = await readCopilotJob(scope, threadId)
+  const settledJobId = job?.status ? job.id : undefined
+  const local = !job || job.admissionGeneration !== undefined
+  const transport = new AbortController()
+  const source =
+    local || (job?.triggerRunId && !job.status)
+      ? readThreadOutput(scope, threadId, job, transport.signal)
+      : undefined
+  let next = source?.next()
+  void next?.catch(() => {})
+  let awaitingInitialHistory = !!source
+  let reportedJobId: string | undefined
+  let watchingJob = !!job
+  const detach = () => transport.abort()
+  signal.addEventListener('abort', detach, { once: true })
+  const updateJob = async () => {
+    const current = await readCopilotJob(scope, threadId)
+    if (
+      current?.triggerRunId !== job?.triggerRunId ||
+      (current?.id !== job?.id && (!local || current?.admissionGeneration === undefined))
+    )
+      return false
+    job = current
+    return true
+  }
+  const history = async (
+    page?: Pick<HistoryResponse, 'items' | 'hasMore'>
+  ): Promise<CopilotThreadEvent | undefined> => {
+    const observedJobId = job?.id
+    const owner = await readCopilotThreadOwnership(scope, threadId)
+    const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
+    // The run may settle while ownership and liveness reads are in flight.
+    if (!(await updateJob())) return
+    if (job?.id !== observedJobId) return history(page)
+    watchingJob = !!activeRunId || (!!job && job.id !== reportedJobId)
+    return {
+      type: 'thread.history',
+      result: {
+        status: 'history',
+        threadId,
+        ...(page ?? (await readCopilotHistoryPage(scope, threadId))),
+        ...(await projectPendingJob(scope, threadId, job, signal)),
+      },
+      activeRunId,
+      ...(job?.error ? { error: job.error } : {}),
+      ...(!activeRunId && !job?.status && (job || owner?.leaseExpiresAt)
+        ? { interruptedRunId: job?.runId ?? owner!.ownerId }
+        : {}),
+    }
+  }
+  try {
+    if (!local) {
+      const snapshot = await history()
+      if (!snapshot) return
+      yield snapshot
+    }
     while (!signal.aborted) {
-      let clearTick: (() => void) | undefined
-      const received = await (watchingJob
-        ? Promise.race([
-            next,
-            new Promise<undefined>((resolve) => {
-              const timer = setTimeout(resolve, COPILOT_CANCELLATION_POLL_INTERVAL)
-              clearTick = () => clearTimeout(timer)
-            }),
-          ]).finally(() => clearTick?.())
-        : next)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const tick = new Promise<undefined>((resolve) => {
+        timer = setTimeout(
+          () => resolve(undefined),
+          watchingJob ? COPILOT_CANCELLATION_POLL_INTERVAL : JOB_DISCOVERY_INTERVAL
+        )
+      })
+      const received = await Promise.race([...(next ? [next] : []), tick]).finally(() =>
+        clearTimeout(timer)
+      )
       if (signal.aborted) return
-      if (!received) {
-        const job = await readCopilotJob(scope, threadId)
+      if (!received || received.done) {
+        // The existing browser observer reconnects to the current saved task.
+        const previousJobId = job?.id
+        if (!(await updateJob())) return
+        if (!watchingJob && job?.id === previousJobId) {
+          if (received?.done) return
+          continue
+        }
         const owner = await readCopilotThreadOwnership(scope, threadId)
-        if (await activeCopilotRunId(job, owner)) continue
-        if (job) {
+        watchingJob = !!(await activeCopilotRunId(job, owner))
+        if (!watchingJob && job && reportedJobId !== job.id) {
           if (!job.status) {
             await interruptCopilotJob(
               scope,
@@ -282,66 +322,57 @@ async function* observeThread(
           }
           const settled = await readCopilotJob(scope, threadId)
           if (settled?.id !== job.id || !settled.status) continue
+          job = settled
+          reportedJobId = settled.id
+          const result: HistoryResponse = {
+            status: 'history',
+            threadId,
+            ...(await readCopilotHistoryPage(scope, threadId)),
+            ...(await projectPendingJob(scope, threadId, settled, signal)),
+          }
+          if (awaitingInitialHistory) {
+            // Replace the pending baseline with settled history; discard all late source output.
+            detach()
+            yield { type: 'thread.history', activeRunId: null, result }
+          }
           yield {
             type: 'thread.status',
             runId: settled.runId,
             status: settled.status,
-            history: {
-              status: 'history',
-              threadId,
-              ...(await readHistoryPage(scope, threadId, signal)),
-              ...(await projectPendingJob(scope, threadId, settled, signal)),
-            },
+            history: result,
             ...(settled.error ? { error: settled.error } : {}),
           }
+          if (awaitingInitialHistory) return
         }
-        watchingJob = false
-        streamRunId = null
+        if (received?.done) return
         continue
       }
-      if (received.done) return
-      const part = received.value
-      if (part.type === 'thread-history') {
-        const job = await readCopilotJob(scope, threadId)
-        const owner = await readCopilotThreadOwnership(scope, threadId)
-        const activeRunId = (await activeCopilotRunId(job, owner)) ?? null
-        streamRunId = job && !job.status ? job.runId : activeRunId
-        yield {
-          type: 'thread.history',
-          result: {
-            status: 'history',
-            threadId,
-            ...projectHistoryPage(part.payload.messages, part.payload.hasMore),
-            ...(await projectPendingJob(scope, threadId, job, signal)),
-          },
-          activeRunId,
-          ...(job?.error ? { error: job.error } : {}),
-          ...(!activeRunId && !job?.status && (job || owner?.leaseExpiresAt)
-            ? { interruptedRunId: job?.runId ?? owner!.ownerId }
-            : {}),
+      const event = received.value
+      if (event.type === 'thread.history') {
+        const snapshot = await history(event.result)
+        if (!snapshot) return
+        if (job?.status && job.id !== settledJobId) {
+          next = undefined
+          continue
         }
-        watchingJob = !!job || !!owner?.live
-      } else if (
-        part.type === 'start' ||
-        (part.type === 'step-start' && typeof part.payload.messageId === 'string')
-      ) {
-        watchingJob = true
-        // A thread subscription can replay starts and tools older than the saved history page.
-        streamRunId = subscription.activeRunId() ?? streamRunId
-        if (part.runId === streamRunId) {
-          if (typeof part.payload.messageId !== 'string')
-            throw new Error('Native response is missing its assistant message ID')
-          yield { type: 'thread.started', runId: part.runId, messageId: part.payload.messageId }
+        awaitingInitialHistory = false
+        yield snapshot
+      } else {
+        if (event.type === 'thread.started') {
+          if (!(await updateJob())) return
+          watchingJob = !!job && job.id !== reportedJobId
         }
-      } else if (part.runId === streamRunId) {
-        const event = projectChunk(part)
-        if (event) yield { type: 'thread.output', runId: part.runId, event }
+        if (job && job.id !== settledJobId && event.runId === job.runId && reportedJobId !== job.id)
+          yield event
       }
-      next = iterator.next()
+      next = source!.next()
+      void next.catch(() => {})
     }
   } finally {
     signal.removeEventListener('abort', detach)
     detach()
+    // A pending source read must not hold the browser's completed response open.
+    void source?.return(undefined).catch(() => {})
   }
 }
 
@@ -368,16 +399,15 @@ async function readCommand(
       })),
     }
   }
-  if (request.command === 'thread.page') {
-    return {
-      status: 'history.page',
-      threadId: request.threadId,
-      ...(await readHistoryPage(scope, request.threadId, signal, request)),
-    }
-  }
   if (!('threadId' in request) || !request.threadId || request.command === 'message') return
   await requireThread(scope, request.threadId, signal)
   switch (request.command) {
+    case 'thread.page':
+      return {
+        status: 'history.page',
+        threadId: request.threadId,
+        ...(await readCopilotHistoryPage(scope, request.threadId, request)),
+      }
     case 'thread.title':
       await store.updateThread({ id: request.threadId, title: request.title })
       return { status: 'updated', threadId: request.threadId, operation: 'thread.title' }
@@ -471,7 +501,16 @@ async function readCommand(
             await ownership?.renew()
             return drainWorkflows.length > 0
           })
-          await publishAbortRequest((await getMastra()).pubsub, run.runId)
+          const job = await readCopilotJob(scope, request.threadId)
+          if (job?.runId === run.runId && job.triggerRunId && !job.status) {
+            try {
+              await copilotStop.send(job.triggerRunId, { runId: run.runId })
+            } catch (error) {
+              if (!(await runs.retrieve(job.triggerRunId)).isCompleted) throw error
+            }
+          } else {
+            await publishAbortRequest((await getMastra()).pubsub, run.runId)
+          }
         }
         const drains = await Promise.allSettled(drainWorkflows.map((drain) => drain()))
         for (const drain of drains) if (drain.status === 'rejected') throw drain.reason
@@ -572,8 +611,6 @@ async function dispatchCopilotCommand(
   const { mode } = await getTriggerExecutionState()
   if (mode === 'unavailable')
     throw new NativeTargetError('Background execution is unavailable', 503)
-  if (mode === 'trigger' && !process.env.REDIS_URL)
-    throw new NativeTargetError('REDIS_URL is required for Copilot streaming across workers', 503)
   let ownership: Awaited<ReturnType<typeof claimCopilotThread>>
   let admittedRequest = request
   try {
@@ -631,10 +668,16 @@ async function dispatchCopilotCommand(
           : await requireThread(scope, threadId, signal)
       assertCopilotAcceptingWork()
       if (thread) {
-        await store.updateThread({
-          id: threadId,
-          metadata: { ...thread.metadata, copilotJob: job },
-        })
+        const previous = thread.metadata?.copilotJob as CopilotJobState | undefined
+        await updateNativeThread(
+          {
+            id: threadId,
+            metadata: { ...thread.metadata, copilotJob: job },
+          },
+          async (blobs) => {
+            for (const hash of previous?.replay ?? []) await blobs.delete(hash)
+          }
+        )
       } else {
         await memory.createThread({
           threadId,
@@ -789,6 +832,7 @@ export async function executeCopilotCommand(
   const scope = await authorizeNativeConversationScope(actorUserId, request.workspaceId)
   try {
     const result = await readCommand(request, scope, signal)
+    signal?.throwIfAborted()
     if (result) return Response.json(result)
     if (request.command !== 'thread.observe')
       return Response.json(

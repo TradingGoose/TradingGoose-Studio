@@ -1,3 +1,4 @@
+import { publicCopilotMessage } from '@/lib/copilot/agent/stream'
 import { readNativeHistory } from '@/lib/mastra/agent-history'
 import type { NativeHistoryMessage } from '@/lib/mastra/messages'
 import { getNativeMemoryStore } from '@/lib/mastra/runtime'
@@ -14,16 +15,6 @@ export async function readNativeThread(scope: Scope, threadId: string, signal?: 
     threadId,
     resourceId: nativeConversationIdentity(scope).resourceId,
   })
-}
-
-export function publicCopilotMessage(message: NativeHistoryMessage): NativeHistoryMessage {
-  // Public pending calls and previews are projected from the authorized snapshot.
-  return {
-    ...message,
-    parts: message.parts.filter(
-      (part) => part.type !== 'data-tool-call-suspended' && part.type !== 'data-tool-call-approval'
-    ),
-  }
 }
 
 /** Native parts stay in storage unchanged; this projection is only for rendering. */

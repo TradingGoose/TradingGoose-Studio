@@ -251,10 +251,9 @@ describe('CopilotMessage', () => {
 
     expect(container.textContent).toContain('Plan is ready.')
   })
-  it('renders changed tool results and error state for the same message identity', async () => {
-    const resultMessage = (result: string, isError = false): CopilotMessageType => ({
+  it('renders changed tool results for the same message identity', async () => {
+    const resultMessage = (result: string): CopilotMessageType => ({
       ...assistantMessage,
-      isError,
       contentBlocks: [
         {
           type: 'tool_call',
@@ -267,12 +266,10 @@ describe('CopilotMessage', () => {
     expect(container.querySelector('[data-testid="inline-tool-call"]')?.textContent).toContain(
       'First result'
     )
-    expect(container.querySelector('[role="alert"]')).toBeNull()
-    await renderMessage(resultMessage('Updated result', true))
+    await renderMessage(resultMessage('Updated result'))
     expect(container.querySelector('[data-testid="inline-tool-call"]')?.textContent).toContain(
       'Updated result'
     )
-    expect(container.querySelector('[role="alert"]')).not.toBeNull()
   })
 
   it('renders canonical user images between exact text parts', async () => {
@@ -398,7 +395,7 @@ describe('CopilotMessage', () => {
       if (cancelled) expect(mockStoreState.sendMessage).toHaveBeenCalledOnce()
       else {
         expect(mockStoreState.sendMessage).not.toHaveBeenCalled()
-        expect(container.textContent).toContain(mockStoreState.error)
+        expect(container.textContent).not.toContain(mockStoreState.error)
         expect(container.querySelector('[data-testid="user-input"]')).not.toBeNull()
       }
     }
@@ -415,13 +412,13 @@ describe('CopilotMessage', () => {
     expect(mockStoreState.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('shows a failed regeneration instead of claiming that an edit completed', async () => {
+  it('retains a failed edit without repeating the composer error', async () => {
     mockStoreState.messages = [userMentionMessage]
     mockStoreState.error = 'Selected model is unavailable'
     mockStoreState.sendMessage.mockResolvedValue(false)
     await renderMessage(userMentionMessage)
     await editAndSubmit()
-    expect(container.textContent).toContain('Selected model is unavailable')
+    expect(container.textContent).not.toContain('Selected model is unavailable')
     expect(container.querySelector('[data-testid="user-input"]')).not.toBeNull()
   })
 
