@@ -32,13 +32,15 @@ function profileKey(image?: string | null) {
   const origin = getBaseUrl()
   try {
     const url = new URL(image, origin)
-    if (url.origin !== origin || !url.pathname.startsWith('/api/files/serve/')) return
+    // Match Next.js redirects before decoding the object key.
+    const pathname = url.pathname.replace(/\/{2,}/g, '/')
+    if (url.origin !== origin || !pathname.startsWith('/api/files/serve/')) return
     const prefix = getServePathPrefix()
     const context = url.searchParams.get('context')
-    const key = decodeURIComponent(url.pathname.slice(prefix.length))
+    const key = decodeURIComponent(pathname.slice(prefix.length).replace(/\/$/, ''))
     assertStorageReferenceAccess(key, 'profile-pictures')
     if (
-      !url.pathname.startsWith(prefix) ||
+      !pathname.startsWith(prefix) ||
       !key ||
       key.includes('/') ||
       (context !== null && context !== 'profile-pictures')

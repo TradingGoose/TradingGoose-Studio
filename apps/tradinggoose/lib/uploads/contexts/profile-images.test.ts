@@ -148,6 +148,7 @@ it.each(['account', 'team'])(
     f.provider = 'azure'
     const image = profileImagePath('new.png')
     const alias = image.replace('serve/', 'ser\tve\\').replace('new', 'n%65w')
+    const repeated = '/api//files///serve//azure//new.png//?context=profile-pictures'
     const receipt = await uploadReceipt({ provider: 'azure' })
     const save = (value: unknown, token?: string) => {
       if (owner === 'team') f.rows.push([{ role: 'admin' }])
@@ -157,6 +158,7 @@ it.each(['account', 'team'])(
     for (const invalid of [
       'http://[',
       alias,
+      repeated,
       image.replace('new.png', '%2e%2e%2fsecret'),
       image.replace('new.png', '%xy'),
     ]) {
@@ -164,12 +166,18 @@ it.each(['account', 'team'])(
     }
     const oversized = await uploadReceipt({ provider: 'azure', size: MAX_FILE_SIZE + 1 })
     expect((await save(image, oversized)).status).toBe(403)
+    expect((await save(repeated.replace('azure', 's3'), receipt)).status).toBe(403)
+    expect((await save(repeated.replace('.png//', '.png%2F'), receipt)).status).toBe(403)
+    expect((await save(repeated.replace('profile-pictures', 'workspace'), receipt)).status).toBe(
+      403
+    )
     expect(f.size).not.toHaveBeenCalled()
     f.size.mockResolvedValueOnce(MAX_FILE_SIZE + 1)
     expect((await save(image, receipt)).status).toBe(409)
     expect(f.advisory).toHaveBeenCalledBefore(f.size)
     expect(f.commit).not.toHaveBeenCalled()
     expect((await save(alias, receipt)).status).toBe(200)
+    expect((await save(repeated, receipt)).status).toBe(200)
   }
 )
 
@@ -185,7 +193,11 @@ it.each(
     const previous = profileImagePath('old.png')
     if (owner === 'team') f.rows.push([{ role: 'admin' }])
     f.rows.push([{ image: previous, logo: previous }])
-    if (outcome === 'shared') f.rows.push([], [{ image: `http://localhost:3000${previous}` }])
+    if (outcome === 'shared') {
+      const shared = [{ image: `http://localhost:3000${previous.replace('/files/', '//files/')}` }]
+      if (owner === 'account') f.rows.push([])
+      f.rows.push(shared)
+    }
     if (outcome === 'unchanged') f.newImage = previous
     f.failSave = outcome === 'save-failed'
     f.failCommit = outcome === 'commit-failed'
