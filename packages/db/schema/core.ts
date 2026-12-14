@@ -24,7 +24,6 @@ export const user = pgTable('user', {
 })
 
 export const organization = pgTable('organization', {
-  stripeCustomerId: text('stripe_customer_id'),
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   slug: text('slug').notNull(),
