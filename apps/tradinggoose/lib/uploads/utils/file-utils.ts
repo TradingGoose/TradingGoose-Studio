@@ -30,7 +30,7 @@ export function extractStorageKey(filePath: string): string {
 }
 
 export function isWorkspaceFileKey(key: string): boolean {
-  return /^[a-f0-9-]{36}\/\d+-[a-z0-9]+-/.test(extractStorageKey(key))
+  return /^[a-f0-9-]{36}\/\d+-[a-z0-9]+-[^/]*$/.test(extractStorageKey(key))
 }
 
 export function sanitizeFileKey(key: string): string {

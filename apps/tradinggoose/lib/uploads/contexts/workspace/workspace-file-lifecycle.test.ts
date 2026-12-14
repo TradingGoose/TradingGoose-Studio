@@ -3,11 +3,14 @@ import { createHmac } from 'node:crypto'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createLogger } from '@/lib/logs/console/logger'
+import { uploadExecutionFile } from '@/lib/uploads/contexts/execution'
 import { generatePresignedDownloadUrl } from '@/lib/uploads/core/storage-service'
 import {
   createVercelDownloadToken,
   verifyVercelDownloadToken,
 } from '@/lib/uploads/providers/vercel/download-token'
+import { downloadFileFromStorage } from '@/lib/uploads/utils/file-processing'
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
@@ -605,6 +608,40 @@ it.each([
   expect((await download(request('/api/files/download', { key: reference }))).status).toBe(403)
   expect(f.read).not.toHaveBeenCalled()
   expect(f.external).not.toHaveBeenCalled()
+})
+
+it('keeps execution files downloadable when the workflow UUID starts with decimal digits', async () => {
+  const file = await uploadExecutionFile(
+    { workspaceId, workflowId: '12345678-1234-4abc-8def-123456789abc', executionId: 'run' },
+    Buffer.from('content'),
+    'report.txt',
+    'text/plain'
+  )
+  const urls = [file.url]
+  for (const options of [{ context: 'execution' }, { isExecutionFile: true }]) {
+    const result = await download(request('/api/files/download', { key: file.key, ...options }))
+    expect(result.status).toBe(200)
+    urls.push((await result.json()).downloadUrl)
+  }
+  const filePath = proxy(file.key)
+  expect((await parse(request('/api/files/parse', { filePath }))).status).toBe(200)
+  urls.push(await issue('Mistral', filePath))
+  const bytes = await downloadFileFromStorage(file, 'request', createLogger('test'), {
+    actorUserId: 'issuer',
+    workspaceId,
+    signal: new AbortController().signal,
+  })
+  expect(bytes.toString()).toBe('content')
+  f.actor = null
+  for (const url of urls) {
+    const token = new URL(url).searchParams.get('downloadToken')!
+    expect(await verifyVercelDownloadToken(token)).toMatchObject({
+      key: file.key,
+      context: 'execution',
+    })
+    expect((await get(url)).status).toBe(200)
+    expect(f.read).toHaveBeenLastCalledWith(file.key, expect.any(Object))
+  }
 })
 
 it('signs a new workspace upload at the actual Fireflies boundary', async () => {
