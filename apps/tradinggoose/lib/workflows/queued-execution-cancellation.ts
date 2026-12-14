@@ -13,6 +13,7 @@ import {
   reconcileStoppedWorkflowOwner,
   settlePendingExecutionOwner,
 } from '@/lib/execution/pending-execution'
+import { readQueuedExecutionMetadata } from '@/lib/execution/workflow-execution-events'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
 
@@ -54,6 +55,15 @@ function workflowOwnerScope(target: WorkflowCancellationTarget) {
 
 type WorkflowCancellationRequest = WorkflowCancellationTarget & {
   wake?: boolean
+}
+
+function isCancelledChild(log: typeof workflowExecutionLogs.$inferSelect) {
+  const data = log.executionData as WorkflowCheckpointLogData
+  return (
+    log.level === 'error' &&
+    data.errorMessage === PENDING_EXECUTION_CANCELLATION_ERROR &&
+    readQueuedExecutionMetadata(data)?.source === 'workflow_block'
+  )
 }
 
 export async function cancelPendingWorkflowExecution(
@@ -129,8 +139,10 @@ export async function cancelPendingWorkflowExecution(
     if (
       log &&
       logWorkflowId &&
-      (!params.workflowId || !log.endedAt || row?.status === 'processing') &&
-      (row?.status === 'processing' || (log.executionData as WorkflowCheckpointLogData).checkpoint)
+      (row?.status === 'processing' ||
+        (log.endedAt
+          ? !row && isCancelledChild(log)
+          : (log.executionData as WorkflowCheckpointLogData).checkpoint))
     ) {
       if (
         !params.descendantCancellation &&
@@ -160,7 +172,7 @@ export async function cancelPendingWorkflowExecution(
           .for('update')
           .limit(1)
         if (!current) return 'not_found' as const
-        if (current.endedAt) return 'finished' as const
+        if (current.endedAt) return { finished: current }
         const data = current.executionData as WorkflowCheckpointLogData
         const checkpoint = data.checkpoint
         const activeJobId = checkpoint?.activeJobId
@@ -193,8 +205,17 @@ export async function cancelPendingWorkflowExecution(
         return { active: false, pendingExecutionId: cancellationOwnerId }
       })
       if (decision === 'not_found') return { status: 'not_found' }
-      if (decision === 'finished')
+      if (decision.finished) {
+        // A paused child has no queue owner to retry settlement and parent notification.
+        if (!row && isCancelledChild(decision.finished)) {
+          const { settleCompletedWorkflowExecution } = await import(
+            '@/background/pending-execution-worker'
+          )
+          await settleCompletedWorkflowExecution(executionId, decision.finished)
+          await cancelDescendants()
+        }
         return { status: 'finished', pendingExecutionId: cancellationOwnerId }
+      }
       if (decision.queued) {
         row = { ...decision.queued, workflowId: logWorkflowId }
         cancellationOwnerId = decision.pendingExecutionId

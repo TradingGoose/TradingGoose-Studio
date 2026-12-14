@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PendingExecutionClaim } from '@/lib/execution/pending-execution'
 
 const mocks = vi.hoisted(() => ({
+  authorize: vi.fn(),
   cancelPendingWorkflowExecution: vi.fn(),
   executeBackgroundExecution: vi.fn(),
   failDocumentAttempt: vi.fn(),
@@ -50,27 +51,24 @@ vi.mock('@trigger.dev/sdk', () => ({
   wait: { for: mocks.waitFor },
 }))
 
-vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: vi.fn(() => ({
-      from: vi.fn(() => ({
-        where: vi.fn(() => ({ limit: mocks.logLimit })),
-      })),
-    })),
-  },
-}))
-
-vi.mock('@tradinggoose/db/schema', () => ({
-  workflowExecutionLogs: {
-    endedAt: 'workflowExecutionLogs.endedAt',
-    executionId: 'workflowExecutionLogs.executionId',
-    id: 'workflowExecutionLogs.id',
-  },
-}))
-
-vi.mock('drizzle-orm', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('drizzle-orm')>()),
-  eq: vi.fn((field, value) => ({ field, value })),
+vi.mock('@tradinggoose/db', async () => {
+  const { pendingExecution } = await import('@tradinggoose/db/schema')
+  const store = {
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({
+          for: vi.fn().mockReturnThis(),
+          limit: table === pendingExecution ? async () => [] : mocks.logLimit,
+        }),
+      }),
+    }),
+    update: () => ({ set: () => ({ where: vi.fn() }) }),
+  }
+  return { db: { ...store, transaction: (run: (tx: typeof store) => unknown) => run(store) } }
+})
+vi.mock('@/lib/auth/workflow-scope', () => ({ authorizeWorkflowScope: mocks.authorize }))
+vi.mock('@/lib/permissions/utils', () => ({
+  checkWorkspaceAccess: async () => ({ hasAccess: true }),
 }))
 
 vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
@@ -918,6 +916,64 @@ describe('pending execution worker', () => {
       })
     }
   )
+
+  it('retries parent notification before Stop acknowledges an ownerless cancelled child', async () => {
+    const { cancelPendingWorkflowExecution: stop } = await vi.importActual<
+      typeof import('@/lib/workflows/queued-execution-cancellation')
+    >('@/lib/workflows/queued-execution-cancellation')
+    const target = { pendingExecutionId: 'child', userId: 'actor' }
+    const scope = { executionId: 'child', workflowId: 'workflow', workspaceId: 'workspace' }
+    const trigger = {
+      data: { queuedExecution: { source: 'workflow_block', parentExecutionId: 'parent' } },
+    }
+    const error = 'Workflow execution was cancelled'
+    mocks.authorize.mockResolvedValue({ ok: true, workspaceId: scope.workspaceId })
+    mocks.logLimit.mockResolvedValue([
+      {
+        ...scope,
+        id: 'retained-log',
+        endedAt: null,
+        executionData: { trigger, pause: {}, checkpoint: { activeJobId: null } },
+      },
+    ])
+    mocks.loggingComplete.mockImplementationOnce(async () => {
+      mocks.logLimit.mockResolvedValue([
+        {
+          ...scope,
+          ...terminalLog(true),
+          executionData: { trigger, errorMessage: error },
+        },
+      ])
+    })
+    const unavailable = new Error('Parent unavailable')
+    mocks.completeWorkflowCheckpointChild
+      .mockRejectedValueOnce(unavailable)
+      .mockRejectedValueOnce(unavailable)
+    await expect(stop(target)).rejects.toBe(unavailable)
+    mocks.settleWorkflowExecutionUsage.mockRejectedValueOnce(new Error('Ledger unavailable'))
+    await expect(stop(target)).rejects.toThrow('Ledger unavailable')
+    expect(mocks.completeWorkflowCheckpointChild).toHaveBeenCalledOnce()
+    await expect(stop(target)).rejects.toBe(unavailable)
+    mocks.authorize.mockResolvedValueOnce({ ok: false })
+    await expect(stop(target)).resolves.toEqual({ status: 'not_found' })
+    expect(mocks.completeWorkflowCheckpointChild).toHaveBeenCalledTimes(2)
+    await expect(stop({ ...target, workflowId: scope.workflowId })).resolves.toEqual({
+      status: 'finished',
+    })
+    expect(mocks.settleWorkflowExecutionUsage).toHaveBeenLastCalledWith(scope.executionId)
+    expect(mocks.completeWorkflowCheckpointChild).toHaveBeenCalledTimes(3)
+    expect(mocks.completeWorkflowCheckpointChild).toHaveBeenLastCalledWith({
+      childExecutionId: 'child',
+      input: expect.objectContaining({
+        success: false,
+        error,
+        metadata: expect.objectContaining({ queuedExecution: trigger.data.queuedExecution }),
+      }),
+    })
+    expect(mocks.loggingComplete).toHaveBeenCalledOnce()
+    expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()
+    expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+  })
 
   it('cancels stored paused children that have no pending queue row', async () => {
     const row = processingRow()

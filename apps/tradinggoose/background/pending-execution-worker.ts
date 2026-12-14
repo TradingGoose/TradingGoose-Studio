@@ -226,6 +226,19 @@ export async function executePendingExecution(
   return result.ok ? result.output : { success: true, skipped: 'not_processing' as const }
 }
 
+export async function settleCompletedWorkflowExecution(
+  executionId: string,
+  log: Parameters<typeof createWorkflowExecutionResultFromLog>[0]
+) {
+  const [{ executionLogger }, { completeWorkflowCheckpointChild }] = await Promise.all([
+    import('@/lib/logs/execution/logger'),
+    import('@/lib/workflows/human-in-the-loop/service'),
+  ])
+  await executionLogger.settleWorkflowExecutionUsage(executionId)
+  const { result } = createWorkflowExecutionResultFromLog(log)
+  await completeWorkflowCheckpointChild({ childExecutionId: executionId, input: { ...result } })
+}
+
 export async function terminalizeWorkflowExecution(
   row: Pick<
     PendingExecutionClaim,
@@ -245,14 +258,6 @@ export async function terminalizeWorkflowExecution(
     return
   }
 
-  const [{ executionLogger }, { LoggingSession }, { buildTraceSpans }, checkpoints] =
-    await Promise.all([
-      import('@/lib/logs/execution/logger'),
-      import('@/lib/logs/execution/logging-session'),
-      import('@/lib/logs/execution/trace-spans/trace-spans'),
-      import('@/lib/workflows/human-in-the-loop/service'),
-    ])
-  const { completeWorkflowCheckpointChild, readWorkflowCheckpointSnapshot } = checkpoints
   const executionId =
     typeof row.payload.resumeExecutionId === 'string' ? row.payload.resumeExecutionId : row.id
   const [existingLog] = await db
@@ -272,15 +277,13 @@ export async function terminalizeWorkflowExecution(
       )
     )
     .limit(1)
-  if (existingLog?.endedAt) {
-    await executionLogger.settleWorkflowExecutionUsage(executionId)
-    const { result } = createWorkflowExecutionResultFromLog(existingLog)
-    await completeWorkflowCheckpointChild({
-      childExecutionId: executionId,
-      input: { ...result },
-    })
-    return
-  }
+  if (existingLog?.endedAt) return settleCompletedWorkflowExecution(executionId, existingLog)
+  const [{ LoggingSession }, { buildTraceSpans }, checkpoints] = await Promise.all([
+    import('@/lib/logs/execution/logging-session'),
+    import('@/lib/logs/execution/trace-spans/trace-spans'),
+    import('@/lib/workflows/human-in-the-loop/service'),
+  ])
+  const { completeWorkflowCheckpointChild, readWorkflowCheckpointSnapshot } = checkpoints
   const snapshot =
     row.source === 'human_in_the_loop' || row.payload.resumeExecutionId
       ? await readWorkflowCheckpointSnapshot(executionId)
