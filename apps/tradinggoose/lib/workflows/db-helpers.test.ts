@@ -1,10 +1,12 @@
 /** @vitest-environment node */
 import {
+  member,
   workflowBlocks as mockWorkflowBlocks,
   workflowDeploymentVersion as mockWorkflowDeploymentVersion,
   workflowEdges as mockWorkflowEdges,
   workflowSubflows as mockWorkflowSubflows,
   workflow as mockWorkflowTable,
+  permissions,
   workspace,
 } from '@tradinggoose/db/schema'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -65,9 +67,7 @@ vi.doMock('@/lib/logs/console/logger', () => ({
   })),
 }))
 
-const mockDeploymentAccess = vi.fn()
 const mockDeploymentKey = vi.fn()
-vi.doMock('@/lib/permissions/utils', () => ({ hasWorkspaceAdminAccess: mockDeploymentAccess }))
 vi.doMock('@/lib/api-key/service', () => ({ resolveApiKeyForDeployment: mockDeploymentKey }))
 const mockReconcilePublishedChatsForDeploymentTx = vi.fn()
 const mockReadBootstrappedReviewTargetSnapshot = vi.fn()
@@ -911,10 +911,19 @@ describe('Database Helpers', () => {
 
   describe('deployWorkflow', () => {
     const lock = vi.fn()
+    const membership = vi.fn()
+    const team = {
+      id: 'space',
+      ownerId: 'deployer-1',
+      billingOwnerType: 'organization',
+      billingOwnerOrganizationId: 'team',
+    }
     const select = () => ({
       from: (table: unknown) => ({
         where: () => {
-          if (table === workspace) return { for: lock }
+          if (table === workspace) return { for: lock, limit: () => [team] }
+          if (table === member) return { limit: membership }
+          if (table === permissions) return []
           if (table === mockWorkflowTable) return [{ workspaceId: 'space' }]
           return [{ maxVersion: 2 }]
         },
@@ -946,7 +955,7 @@ describe('Database Helpers', () => {
         mockReadBootstrappedReviewTargetSnapshot.mockResolvedValue(
           buildWorkflowSnapshotResponseFromState(mockWorkflowState)
         )
-        mockDeploymentAccess.mockResolvedValue(true)
+        membership.mockResolvedValue([{ role: 'admin' }])
         mockDeploymentKey.mockResolvedValueOnce({ id: 'key' }).mockResolvedValueOnce(null)
         const refused = await request('POST', 400)
         expect(refused.error).toBe('Select a valid API key before deploying.')
@@ -964,7 +973,7 @@ describe('Database Helpers', () => {
     it.each(['actor denied', 'allowed'])(
       'checks the actor and pinned key under the workspace lock (%s)',
       async (access) => {
-        mockDeploymentAccess.mockResolvedValue(access !== 'actor denied')
+        membership.mockResolvedValue(access === 'actor denied' ? [] : [{ role: 'owner' }])
         mockDeploymentKey.mockResolvedValue({ id: 'key' })
         const savedVariables = {
           'var-db': {
@@ -1025,12 +1034,12 @@ describe('Database Helpers', () => {
           workflowOwnerId: 'owner-1',
         })
         expect(lock).toHaveBeenCalledExactlyOnceWith('no key update')
-        expect(lock).toHaveBeenCalledBefore(mockDeploymentAccess)
-        expect(mockDeploymentAccess).toHaveBeenCalledExactlyOnceWith('deployer-1', 'space', tx)
+        expect(lock).toHaveBeenCalledBefore(membership)
+        expect(membership).toHaveBeenCalledOnce()
         if (access === 'actor denied') {
           expect(mockDeploymentKey).not.toHaveBeenCalled()
         } else {
-          expect(mockDeploymentAccess).toHaveBeenCalledBefore(mockDeploymentKey)
+          expect(membership).toHaveBeenCalledBefore(mockDeploymentKey)
           expect(mockDeploymentKey).toHaveBeenCalledExactlyOnceWith(
             'key',
             'deployer-1',

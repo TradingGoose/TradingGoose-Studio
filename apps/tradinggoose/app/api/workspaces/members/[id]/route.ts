@@ -52,7 +52,7 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
     }
 
-    if (workspaceRow[0].ownerId === userId) {
+    if (workspaceRow[0].billingOwnerType === 'user' && workspaceRow[0].ownerId === userId) {
       return NextResponse.json({ error: 'Cannot remove the workspace owner' }, { status: 400 })
     }
 

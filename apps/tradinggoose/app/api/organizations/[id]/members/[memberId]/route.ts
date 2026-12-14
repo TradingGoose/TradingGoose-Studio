@@ -5,7 +5,6 @@ import { getSession } from '@/lib/auth'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { createLogger } from '@/lib/logs/console/logger'
-import { assertWorkspaceOwnerCanLeaveBillingOrganization } from '@/lib/workspaces/billing-owner'
 
 const logger = createLogger('OrganizationMemberAPI')
 
@@ -319,18 +318,6 @@ export async function DELETE(
     // Prevent removing the owner
     if (targetMember[0].role === 'owner') {
       return NextResponse.json({ error: 'Cannot remove organization owner' }, { status: 400 })
-    }
-
-    try {
-      await assertWorkspaceOwnerCanLeaveBillingOrganization({
-        organizationId,
-        workspaceOwnerId: memberId,
-      })
-    } catch (error) {
-      if (error instanceof Error) {
-        return NextResponse.json({ error: error.message }, { status: 409 })
-      }
-      throw error
     }
 
     // Remove member

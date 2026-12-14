@@ -4,7 +4,11 @@ import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getManageableWorkspaces, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import {
+  buildWorkspaceAccessScope,
+  getManageableWorkspaces,
+  hasWorkspaceAdminAccess,
+} from '@/lib/permissions/utils'
 import {
   resolveWorkspaceBillingOwnerUpdate,
   toWorkspaceApiRecord,
@@ -146,7 +150,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     if (memberId && hasAdminAccess) {
-      const organizationWorkspaces = await db
+      const scope = buildWorkspaceAccessScope(memberId, workspace.id)
+      const rows = await db
         .select({
           id: workspace.id,
           name: workspace.name,
@@ -155,61 +160,23 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           billingOwnerUserId: workspace.billingOwnerUserId,
           billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
           createdAt: workspace.createdAt,
+          permission: scope.permissionType,
+          joinedAt: permissions.createdAt,
         })
         .from(workspace)
+        .leftJoin(permissions, scope.permissionJoin)
         .where(
           and(
             eq(workspace.billingOwnerType, 'organization'),
-            eq(workspace.billingOwnerOrganizationId, organizationId)
+            eq(workspace.billingOwnerOrganizationId, organizationId),
+            scope.accessFilter
           )
         )
-
-      if (organizationWorkspaces.length === 0) {
-        return NextResponse.json({
-          success: true,
-          data: {
-            workspaces: [],
-            totalCount: 0,
-            filter: 'member',
-            memberId,
-          },
-        })
-      }
-
-      const workspaceIds = organizationWorkspaces.map((workspaceRow) => workspaceRow.id)
-      const permissionRows = await db
-        .select({
-          entityId: permissions.entityId,
-          permissionType: permissions.permissionType,
-          createdAt: permissions.createdAt,
-        })
-        .from(permissions)
-        .where(
-          and(
-            eq(permissions.userId, memberId),
-            eq(permissions.entityType, 'workspace'),
-            inArray(permissions.entityId, workspaceIds)
-          )
-        )
-
-      const permissionByWorkspaceId = new Map(permissionRows.map((row) => [row.entityId, row]))
-
-      const formattedWorkspaces = organizationWorkspaces
-        .filter(
-          (workspaceRow) =>
-            workspaceRow.ownerId === memberId || permissionByWorkspaceId.has(workspaceRow.id)
-        )
-        .map((workspaceRow) => {
-          const permission = permissionByWorkspaceId.get(workspaceRow.id)
-
-          return {
-            ...toWorkspaceApiRecord(workspaceRow),
-            isOwner: workspaceRow.ownerId === memberId,
-            permission: permission?.permissionType ?? 'admin',
-            joinedAt: permission?.createdAt ?? workspaceRow.createdAt,
-            createdAt: workspaceRow.createdAt,
-          }
-        })
+      const formattedWorkspaces = rows.map((row) => ({
+        ...toWorkspaceApiRecord(row),
+        isOwner: false,
+        joinedAt: row.joinedAt ?? row.createdAt,
+      }))
 
       return NextResponse.json({
         success: true,
@@ -320,6 +287,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
+      sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
       billingOwner: {
         type: 'organization',
         organizationId,
@@ -413,6 +381,7 @@ export async function DELETE(
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
+      sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
       billingOwner: {
         type: 'user',
         userId: existingWorkspace.ownerId,

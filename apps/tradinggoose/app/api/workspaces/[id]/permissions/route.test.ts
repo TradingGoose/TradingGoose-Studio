@@ -38,6 +38,7 @@ describe('Workspace permissions PATCH route', () => {
   const mockGetUserEntityPermissions = vi.fn()
   const mockHasWorkspaceAdminAccess = vi.fn()
   const mockGetUsersWithPermissions = vi.fn()
+  const grant = vi.fn()
   const mockAssertWorkspaceBillingOwnerRetainsAdminAccess = vi.fn()
   const mockRunYjsDrainFencedTransaction = vi.fn()
   const mockCreateSavedEntityErrorResponse = vi.fn()
@@ -49,7 +50,8 @@ describe('Workspace permissions PATCH route', () => {
   const adminMember = { userId: 'user-1', permissionType: 'admin' }
   const targetMember = { userId: 'user-2', permissionType: 'read' }
   const queueFencedState = (members: unknown[], currentWorkspace = workspaceRow) => {
-    selectResults.push([currentWorkspace], members)
+    selectResults.push([currentWorkspace])
+    mockGetUsersWithPermissions.mockResolvedValueOnce(members)
   }
 
   beforeEach(() => {
@@ -76,6 +78,7 @@ describe('Workspace permissions PATCH route', () => {
       },
     }))
 
+    vi.doMock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
     vi.doMock('@/lib/auth', () => ({
       getSession: vi.fn().mockResolvedValue({
         user: {
@@ -204,7 +207,7 @@ describe('Workspace permissions PATCH route', () => {
   })
 
   it('updates an existing permission in place for the current workspace owner', async () => {
-    queueFencedState([targetMember], { ...workspaceRow, ownerId: 'user-1' })
+    queueFencedState([adminMember, targetMember], { ...workspaceRow, ownerId: 'user-1' })
 
     const response = await patchPermissions({
       updates: [{ userId: 'user-2', permissions: 'write' }],
@@ -222,8 +225,38 @@ describe('Workspace permissions PATCH route', () => {
     expect(updateWhereMock).toHaveBeenCalled()
   })
 
+  it('lets a team admin edit the retained owner grant and store an independent self grant', async () => {
+    queueFencedState(
+      [
+        { ...adminMember, permissionSource: 'organization', explicitPermissionType: null },
+        { ...targetMember, explicitPermissionType: 'read' },
+      ],
+      { ...workspaceRow, ownerId: 'user-2', billingOwnerType: 'organization' }
+    )
+    const response = await patchPermissions({
+      updates: [
+        { userId: 'user-1', permissions: 'read' },
+        { userId: 'user-2', permissions: 'write' },
+      ],
+    })
+    expect(response.status).toBe(200)
+    expect(grant).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ select: selectMock }), {
+      workspaceId: 'workspace-1',
+      userId: 'user-1',
+      permissionType: 'read',
+    })
+    expect(updateSetMock).toHaveBeenCalledExactlyOnceWith({
+      permissionType: 'write',
+      updatedAt: expect.any(Date),
+    })
+  })
+
   it('rejects an actor whose admin access was revoked while waiting for the fence', async () => {
-    queueFencedState([{ userId: 'user-1', permissionType: 'read' }, targetMember])
+    queueFencedState([{ userId: 'user-1', permissionType: 'read' }, targetMember], {
+      ...workspaceRow,
+      ownerId: 'user-1',
+      billingOwnerType: 'organization',
+    })
 
     const response = await patchPermissions({
       updates: [{ userId: 'user-2', permissions: 'write' }],

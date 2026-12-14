@@ -56,7 +56,8 @@ interface EmailTagProps {
 interface UserPermissions {
   userId?: string
   email: string
-  permissionType: PermissionType
+  permissionType: PermissionType | null
+  permissionSource?: 'organization' | 'workspace'
   isCurrentUser?: boolean
   isPendingInvitation?: boolean
   invitationId?: string
@@ -124,7 +125,7 @@ const EmailTag = React.memo<EmailTagProps>(({ email, onRemove, disabled, isInval
 EmailTag.displayName = 'EmailTag'
 
 const PermissionSelector = React.memo<{
-  value: PermissionType
+  value: PermissionType | null
   onChange: (value: PermissionType) => void
   disabled?: boolean
   className?: string
@@ -210,17 +211,19 @@ const PermissionsTable = ({
     () =>
       workspacePermissions?.users?.map((user) => {
         const changes = existingUserPermissionChanges[user.userId] || {}
-        const permissionType = user.permissionType || 'read'
+        const permissionType =
+          user.userId === workspaceOwnerId ? user.permissionType : user.explicitPermissionType
 
         return {
           userId: user.userId,
           email: user.email,
+          permissionSource: user.permissionSource,
           permissionType:
             changes.permissionType !== undefined ? changes.permissionType : permissionType,
           isCurrentUser: user.userId === currentUserId,
         }
       }) || [],
-    [workspacePermissions?.users, existingUserPermissionChanges, currentUserId]
+    [workspacePermissions?.users, existingUserPermissionChanges, currentUserId, workspaceOwnerId]
   )
 
   const currentUser: UserPermissions | null = useMemo(() => {
@@ -297,23 +300,18 @@ const PermissionsTable = ({
         <div>
           {allUsers.map((user) => {
             const isCurrentUser = user.isCurrentUser === true
-            const isWorkspaceOwner = user.userId === workspaceOwnerId
-            const isExistingUser = filteredExistingUsers.some((eu) => eu.email === user.email)
+            const isWorkspaceOwner = !!workspaceOwnerId && user.userId === workspaceOwnerId
+            const isTeamAdmin = user.permissionSource === 'organization'
             const isPendingInvitation = user.isPendingInvitation === true
             const userIdentifier = user.userId || user.email
             const originalPermission = workspacePermissions?.users?.find(
               (eu) => eu.userId === user.userId
-            )?.permissionType
-            const currentPermission =
-              existingUserPermissionChanges[userIdentifier]?.permissionType ?? user.permissionType
-            const hasChanges = originalPermission && currentPermission !== originalPermission
-            const isWorkspaceMember = workspacePermissions?.users?.some(
-              (eu) => eu.email === user.email && eu.userId
-            )
+            )?.explicitPermissionType
+            const hasChanges = !!existingUserPermissionChanges[userIdentifier]
             const canShowRemoveButton =
-              isWorkspaceMember &&
-              !isCurrentUser &&
+              (!isCurrentUser || isTeamAdmin) &&
               !isWorkspaceOwner &&
+              originalPermission != null &&
               !isPendingInvitation &&
               currentUserIsAdmin &&
               user.userId
@@ -356,6 +354,14 @@ const PermissionsTable = ({
                 </div>
 
                 <div className='flex flex-shrink-0 items-center gap-2'>
+                  {isTeamAdmin && (
+                    <span
+                      className='text-muted-foreground text-sm'
+                      title='Team authority is independent of this workspace grant'
+                    >
+                      Admin · Team role
+                    </span>
+                  )}
                   <PermissionSelector
                     value={user.permissionType}
                     onChange={(newPermission) => onPermissionChange(userIdentifier, newPermission)}
@@ -364,7 +370,7 @@ const PermissionsTable = ({
                       !currentUserIsAdmin ||
                       isWorkspaceOwner ||
                       isPendingInvitation ||
-                      (isCurrentUser && user.permissionType === 'admin')
+                      (isCurrentUser && !isTeamAdmin && user.permissionType === 'admin')
                     }
                     className='w-auto'
                   />
@@ -436,13 +442,13 @@ const PermissionsTable = ({
                             >
                               <X className='h-3.5 w-3.5' />
                               <span className='sr-only'>
-                                {isPendingInvitation ? 'Revoke invite' : 'Remove member'}
+                                {isPendingInvitation ? 'Revoke invite' : 'Remove workspace grant'}
                               </span>
                             </Button>
                           }
                         />
                         <TooltipContent>
-                          <p>{isPendingInvitation ? 'Revoke invite' : 'Remove member'}</p>
+                          <p>{isPendingInvitation ? 'Revoke invite' : 'Remove workspace grant'}</p>
                         </TooltipContent>
                       </Tooltip>
                     )}
@@ -644,7 +650,7 @@ export function WorkspaceInviteModal({
         setExistingUserPermissionChanges((prev) => {
           const newChanges = { ...prev }
 
-          if (existingUser.permissionType === permissionType) {
+          if (existingUser.explicitPermissionType === permissionType) {
             delete newChanges[identifier]
           } else {
             newChanges[identifier] = { permissionType }
@@ -763,16 +769,7 @@ export function WorkspaceInviteModal({
         throw new Error(data.error || 'Failed to remove member')
       }
 
-      if (workspacePermissions) {
-        const updatedUsers = workspacePermissions.users.filter(
-          (user) => user.userId !== memberToRemove.userId
-        )
-        updatePermissions({
-          ...workspacePermissions,
-          users: updatedUsers,
-          total: workspacePermissions.total - 1,
-        })
-      }
+      await refetchPermissions()
 
       setExistingUserPermissionChanges((prev) => {
         const updated = { ...prev }
@@ -780,7 +777,7 @@ export function WorkspaceInviteModal({
         return updated
       })
 
-      setSuccessMessage(`${memberToRemove.email} has been removed from the workspace`)
+      setSuccessMessage(`Workspace grant removed for ${memberToRemove.email}`)
       setTimeout(() => setSuccessMessage(null), 3000)
     } catch (error) {
       logger.error('Error removing member:', error)
@@ -796,7 +793,7 @@ export function WorkspaceInviteModal({
     resolvedWorkspaceId,
     userPerms.canAdmin,
     workspacePermissions,
-    updatePermissions,
+    refetchPermissions,
   ])
 
   const handleRemoveInvitationClick = useCallback((invitationId: string, email: string) => {
@@ -1222,11 +1219,11 @@ export function WorkspaceInviteModal({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove Member</AlertDialogTitle>
+            <AlertDialogTitle>Remove workspace grant</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to remove{' '}
-              <span className='font-medium text-foreground'>{memberToRemove?.email}</span> from this
-              workspace?{' '}
+              Remove the stored workspace grant for{' '}
+              <span className='font-medium text-foreground'>{memberToRemove?.email}</span>?
+              Team-role access remains unchanged.{' '}
               <span className='text-red-500 dark:text-red-500'>This action cannot be undone.</span>
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -1244,7 +1241,7 @@ export function WorkspaceInviteModal({
               className='h-9 w-full gap-2 rounded-sm bg-red-500 text-white transition-all duration-200 hover:bg-red-600 dark:bg-red-500 dark:hover:bg-red-600'
             >
               {isRemovingMember && <Loader2 className='h-4 w-4 animate-spin' />}
-              Remove Member
+              Remove grant
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1328,7 +1325,9 @@ export function WorkspaceDialogs({
             currentUserEmail={workspaceUser.email}
             workspaceName={inviteWorkspace?.name}
             workspaceId={inviteWorkspace?.id}
-            workspaceOwnerId={inviteWorkspace.ownerId}
+            workspaceOwnerId={
+              inviteWorkspace.billingOwner?.type === 'user' ? inviteWorkspace.ownerId : undefined
+            }
           />
         </WorkspacePermissionsProvider>
       ) : null}

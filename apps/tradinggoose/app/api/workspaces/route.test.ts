@@ -10,7 +10,7 @@ describe('Workspaces API Route', () => {
   let txInsertValues: Array<{ table: unknown; values: Record<string, unknown> }> = []
   let userWorkspaces: Array<{
     workspace: Record<string, unknown>
-    permissionType: 'admin' | 'write' | 'read' | null
+    permissionType: 'admin' | 'write' | 'read'
   }> = []
 
   beforeEach(() => {
@@ -47,42 +47,6 @@ describe('Workspaces API Route', () => {
         insert: vi.fn(() => ({
           values: vi.fn().mockResolvedValue(undefined),
         })),
-      },
-    }))
-
-    vi.doMock('@tradinggoose/db/schema', () => ({
-      permissions: {
-        permissionType: 'permissions.permissionType',
-        userId: 'permissions.userId',
-        entityType: 'permissions.entityType',
-        entityId: 'permissions.entityId',
-      },
-      workspace: {
-        table: 'workspace',
-        id: 'workspace.id',
-        ownerId: 'workspace.ownerId',
-        createdAt: 'workspace.createdAt',
-      },
-      layoutMaps: {
-        table: 'layoutMaps',
-      },
-      workflow: {
-        table: 'workflow',
-      },
-      watchlistTable: {
-        table: 'watchlistTable',
-      },
-      skill: {
-        table: 'skill',
-      },
-      customTools: {
-        table: 'customTools',
-      },
-      pineIndicators: {
-        table: 'pineIndicators',
-      },
-      mcpServers: {
-        table: 'mcpServers',
       },
     }))
 
@@ -171,37 +135,22 @@ describe('Workspaces API Route', () => {
     expect(transactionMock).not.toHaveBeenCalled()
   })
 
-  it('lists owned workspaces without requiring an owner permission row', async () => {
+  it('uses effective permissions for team workspaces even when the retained owner matches', async () => {
+    const workspace = {
+      id: 'team-ws',
+      ownerId: 'user-1',
+      billingOwnerType: 'organization',
+      billingOwnerOrganizationId: 'team',
+    }
     userWorkspaces = [
-      {
-        workspace: {
-          id: 'workspace-owned',
-          name: 'Owned Workspace',
-          ownerId: 'user-1',
-          billingOwnerType: 'user',
-          billingOwnerUserId: 'user-1',
-          billingOwnerOrganizationId: null,
-          createdAt: new Date('2026-04-10T00:00:00.000Z'),
-          updatedAt: new Date('2026-04-10T00:00:00.000Z'),
-        },
-        permissionType: null,
-      },
+      { workspace, permissionType: 'read' },
+      { workspace: { ...workspace, id: 'other', ownerId: 'user-2' }, permissionType: 'admin' },
     ]
-
     const { GET } = await import('@/app/api/workspaces/route')
-
-    const response = await GET()
-    const data = await response.json()
-
-    expect(response.status).toBe(200)
-    expect(data.workspaces).toEqual([
-      expect.objectContaining({
-        id: 'workspace-owned',
-        role: 'owner',
-        permissions: 'admin',
-      }),
+    expect((await (await GET()).json()).workspaces).toMatchObject([
+      { id: 'team-ws', role: 'member', permissions: 'read' },
+      { id: 'other', role: 'owner', permissions: 'admin' },
     ])
-    expect(transactionMock).not.toHaveBeenCalled()
   })
 
   it('creates a workspace and its owner-scoped dashboard layout in the same transaction', async () => {

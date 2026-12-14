@@ -142,6 +142,7 @@ describe('Organization workspaces DELETE route', () => {
       actingUserId: 'user-1',
       workspaceId: 'workspace-1',
       workspaceOwnerId: 'owner-1',
+      sourceOrganizationId: 'org-1',
       billingOwner: {
         type: 'user',
         userId: 'owner-1',

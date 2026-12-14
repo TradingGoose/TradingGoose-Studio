@@ -10,6 +10,7 @@ import {
   getUsersWithPermissions,
   hasWorkspaceAdminAccess,
 } from '@/lib/permissions/utils'
+import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 import { assertWorkspaceBillingOwnerRetainsAdminAccess } from '../../../../../lib/workspaces/billing-owner'
@@ -117,13 +118,6 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const body = bodyParse.data
 
     const selfUpdate = body.updates.find((update) => update.userId === session.user.id)
-    if (selfUpdate && selfUpdate.permissions !== 'admin') {
-      return NextResponse.json(
-        { error: 'Cannot remove your own admin permissions' },
-        { status: 400 }
-      )
-    }
-
     const fencedResponse = await runYjsDrainFencedTransaction(
       { workspaceIds: [workspaceId] },
       async (tx) => {
@@ -144,23 +138,31 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           )
         }
 
-        const memberRows = await tx
-          .select({ userId: permissions.userId, permissionType: permissions.permissionType })
-          .from(permissions)
-          .where(
-            and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, workspaceId))
-          )
-        const actorIsAdmin =
-          workspaceRow.ownerId === session.user.id ||
-          memberRows.some((row) => row.userId === session.user.id && row.permissionType === 'admin')
-        if (!actorIsAdmin) {
+        const members = new Map(
+          (await getUsersWithPermissions(workspaceId, tx)).map((row) => [row.userId, row])
+        )
+        const actor = members.get(session.user.id)
+        if (actor?.permissionType !== 'admin') {
           return NextResponse.json(
             { error: 'Admin access required to update permissions' },
             { status: 403 }
           )
         }
+        if (
+          selfUpdate &&
+          selfUpdate.permissions !== 'admin' &&
+          actor.permissionSource !== 'organization'
+        ) {
+          return NextResponse.json(
+            { error: 'Cannot remove your own admin permissions' },
+            { status: 400 }
+          )
+        }
 
-        if (body.updates.some((update) => update.userId === workspaceRow.ownerId)) {
+        if (
+          workspaceRow.billingOwnerType === 'user' &&
+          body.updates.some((update) => update.userId === workspaceRow.ownerId)
+        ) {
           return NextResponse.json(
             { error: 'Workspace owner permissions are managed by workspace ownership' },
             { status: 400 }
@@ -180,17 +182,23 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           throw error
         }
 
-        const memberIds = new Set(memberRows.map((row) => row.userId))
-        const missingMember = body.updates.find((update) => !memberIds.has(update.userId))
+        const missingMember = body.updates.find((update) => !members.has(update.userId))
         if (missingMember) {
           return NextResponse.json({ error: 'Workspace member not found' }, { status: 400 })
         }
 
         for (const update of body.updates) {
-          const now = new Date()
+          if (members.get(update.userId)?.explicitPermissionType === null) {
+            await grantWorkspaceAccessInTx(tx, {
+              workspaceId,
+              userId: update.userId,
+              permissionType: update.permissions,
+            })
+            continue
+          }
           await tx
             .update(permissions)
-            .set({ permissionType: update.permissions, updatedAt: now })
+            .set({ permissionType: update.permissions, updatedAt: new Date() })
             .where(
               and(
                 eq(permissions.userId, update.userId),

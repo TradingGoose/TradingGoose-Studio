@@ -116,6 +116,7 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           actingUserId: session.user.id,
           workspaceId,
           workspaceOwnerId: existingWorkspace.ownerId,
+          sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
           billingOwner,
         })
       )

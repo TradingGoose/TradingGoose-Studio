@@ -14,7 +14,6 @@ describe('Organization member DELETE route', () => {
       })),
     })),
   }))
-  const mockAssertWorkspaceOwnerCanLeaveBillingOrganization = vi.fn()
 
   beforeEach(() => {
     vi.resetModules()
@@ -86,39 +85,31 @@ describe('Organization member DELETE route', () => {
         warn: vi.fn(),
       })),
     }))
-
-    vi.doMock('@/lib/workspaces/billing-owner', () => ({
-      assertWorkspaceOwnerCanLeaveBillingOrganization:
-        mockAssertWorkspaceOwnerCanLeaveBillingOrganization,
-    }))
   })
 
   afterEach(() => {
     vi.clearAllMocks()
   })
 
-  it('blocks removing a workspace owner who still has workspaces billed to the organization', async () => {
-    mockAssertWorkspaceOwnerCanLeaveBillingOrganization.mockRejectedValue(
-      new Error('Workspace owner must reassign billing before leaving the organization')
-    )
-    selectResults.push([{ id: 'member-1', role: 'owner' }], [{ id: 'target-1', role: 'member' }])
+  it.each([
+    ['member', 200],
+    ['owner', 400],
+  ] as const)(
+    'applies the team role guard to a retained workspace owner with role %s',
+    async (role, status) => {
+      deleteMock.mockReturnValue({ where: () => ({ returning: () => [{ id: 'target-1' }] }) })
+      selectResults.push([{ id: 'member-1', role: 'owner' }], [{ id: 'target-1', role }])
 
-    const { DELETE } = await import('./route')
-    const response = await DELETE(
-      new NextRequest('http://localhost/api/organizations/org-1/members/user-2', {
-        method: 'DELETE',
-      }),
-      { params: Promise.resolve({ id: 'org-1', memberId: 'user-2' }) }
-    )
+      const { DELETE } = await import('./route')
+      const response = await DELETE(
+        new NextRequest('http://localhost/api/organizations/org-1/members/user-2', {
+          method: 'DELETE',
+        }),
+        { params: Promise.resolve({ id: 'org-1', memberId: 'user-2' }) }
+      )
 
-    expect(response.status).toBe(409)
-    expect(await response.json()).toEqual({
-      error: 'Workspace owner must reassign billing before leaving the organization',
-    })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertWorkspaceOwnerCanLeaveBillingOrganization).toHaveBeenCalledWith({
-      organizationId: 'org-1',
-      workspaceOwnerId: 'user-2',
-    })
-  })
+      expect(response.status).toBe(status)
+      expect(deleteMock).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
+    }
+  )
 })

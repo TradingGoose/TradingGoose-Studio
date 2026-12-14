@@ -109,25 +109,6 @@ async function hasOrganizationBilledWorkspaces(
   return rows.length > 0
 }
 
-async function hasWorkspaceOwnedByBillingOrganization(args: {
-  organizationId: string
-  workspaceOwnerId: string
-}): Promise<boolean> {
-  const rows = await db
-    .select({ id: workspace.id })
-    .from(workspace)
-    .where(
-      and(
-        eq(workspace.ownerId, args.workspaceOwnerId),
-        eq(workspace.billingOwnerType, 'organization'),
-        eq(workspace.billingOwnerOrganizationId, args.organizationId)
-      )
-    )
-    .limit(1)
-
-  return rows.length > 0
-}
-
 async function hasBlockingOrganizationSubscription(
   organizationId: string,
   tx: OrganizationTransaction
@@ -149,15 +130,6 @@ async function hasBlockingOrganizationSubscription(
     .limit(1)
 
   return rows.length > 0
-}
-
-export async function assertWorkspaceOwnerCanLeaveBillingOrganization(args: {
-  organizationId: string
-  workspaceOwnerId: string
-}): Promise<void> {
-  if (await hasWorkspaceOwnedByBillingOrganization(args)) {
-    throw new Error('Workspace owner must reassign billing before leaving the organization')
-  }
 }
 
 export async function assertOrganizationCanBeDeleted(
@@ -249,13 +221,27 @@ export async function resolveWorkspaceBillingOwnerUpdate(args: {
   actingUserId: string
   workspaceId: string
   workspaceOwnerId: string
+  sourceOrganizationId: string | null
   billingOwner: WorkspaceBillingOwnerInput
 }): Promise<WorkspaceBillingOwnerColumns> {
   const { actingUserId, workspaceId, workspaceOwnerId, billingOwner } = args
 
+  if (
+    args.sourceOrganizationId &&
+    (billingOwner.type !== 'user' ||
+      billingOwner.userId !== workspaceOwnerId ||
+      !(await hasOrganizationBillingAdminAccess(actingUserId, args.sourceOrganizationId)))
+  ) {
+    throw new WorkspaceBillingOwnerUpdateError(
+      'Only team admins can release a workspace to its original owner'
+    )
+  }
+
   if (billingOwner.type === 'user') {
-    const hasAdminAccess = await hasWorkspaceAdminAccess(billingOwner.userId, workspaceId)
-    if (!hasAdminAccess) {
+    if (
+      !args.sourceOrganizationId &&
+      !(await hasWorkspaceAdminAccess(billingOwner.userId, workspaceId))
+    ) {
       throw new WorkspaceBillingOwnerUpdateError(
         'Workspace billing owner user must have admin access'
       )

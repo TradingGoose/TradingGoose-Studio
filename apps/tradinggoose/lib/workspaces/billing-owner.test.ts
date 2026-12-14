@@ -75,6 +75,7 @@ describe('workspace billing owner helpers', () => {
         actingUserId: 'actor-1',
         workspaceId: 'workspace-1',
         workspaceOwnerId: 'owner-1',
+        sourceOrganizationId: null,
         billingOwner: {
           type: 'user',
           userId: 'user-2',
@@ -98,6 +99,7 @@ describe('workspace billing owner helpers', () => {
         actingUserId: 'actor-1',
         workspaceId: 'workspace-1',
         workspaceOwnerId: 'owner-1',
+        sourceOrganizationId: null,
         billingOwner: {
           type: 'user',
           userId: 'user-2',
@@ -115,6 +117,7 @@ describe('workspace billing owner helpers', () => {
         actingUserId: 'actor-1',
         workspaceId: 'workspace-1',
         workspaceOwnerId: 'owner-1',
+        sourceOrganizationId: null,
         billingOwner: {
           type: 'organization',
           organizationId: 'org-1',
@@ -136,6 +139,7 @@ describe('workspace billing owner helpers', () => {
         actingUserId: 'actor-1',
         workspaceId: 'workspace-1',
         workspaceOwnerId: 'owner-1',
+        sourceOrganizationId: null,
         billingOwner: {
           type: 'organization',
           organizationId: 'org-1',
@@ -155,6 +159,7 @@ describe('workspace billing owner helpers', () => {
         actingUserId: 'actor-1',
         workspaceId: 'workspace-1',
         workspaceOwnerId: 'owner-1',
+        sourceOrganizationId: null,
         billingOwner: {
           type: 'organization',
           organizationId: 'org-1',
@@ -165,16 +170,21 @@ describe('workspace billing owner helpers', () => {
     )
   })
 
-  it('blocks a workspace owner from leaving a billing organization while owning billed workspaces', async () => {
-    selectResults.push([{ id: 'workspace-1' }])
-    const { assertWorkspaceOwnerCanLeaveBillingOrganization } = await import('./billing-owner')
-
-    await expect(
-      assertWorkspaceOwnerCanLeaveBillingOrganization({
-        organizationId: 'org-1',
-        workspaceOwnerId: 'owner-1',
+  it('returns team workspaces to the retained owner without relying on their current access', async () => {
+    const { resolveWorkspaceBillingOwnerUpdate } = await import('./billing-owner')
+    const release = (userId: string) =>
+      resolveWorkspaceBillingOwnerUpdate({
+        actingUserId: 'admin',
+        workspaceId: 'ws',
+        workspaceOwnerId: 'retained',
+        sourceOrganizationId: 'team',
+        billingOwner: { type: 'user', userId },
       })
-    ).rejects.toThrow('Workspace owner must reassign billing before leaving the organization')
+    await expect(release('retained')).rejects.toThrow('Only team admins')
+    selectResults.push([{ id: 'admin' }])
+    await expect(release('other')).rejects.toThrow('original owner')
+    await expect(release('retained')).resolves.toMatchObject({ billingOwnerUserId: 'retained' })
+    expect(mockHasWorkspaceAdminAccess).not.toHaveBeenCalled()
   })
 
   it('blocks deleting an organization while workspaces are still billed to it', async () => {
