@@ -84,7 +84,7 @@ export async function lockOrganizationBillingAccount(
     .for('no key update')
 }
 
-async function lockSubscription(tx: UsageTransaction, id: string) {
+export async function lockSubscription(tx: UsageTransaction, id: string) {
   const [row] = await tx.select().from(subscription).where(eq(subscription.id, id)).for('update')
   return row
 }
@@ -140,9 +140,8 @@ export async function handleSubscriptionCreated(
     const record = { ...native, ...synced }
     if (!BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((status) => status === record.status))
       return null
-    const activate =
-      metadata.initializedStripeSubscriptionId !== incoming.id &&
-      BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)
+    const active = BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)
+    const activate = active && metadata.initializedStripeSubscriptionId !== incoming.id
     const seats = record.seats ?? 1
     const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
     const maximum =
@@ -222,8 +221,7 @@ export async function handleSubscriptionCreated(
     }
     if (startUsage && !outgoing && activate) await resetUsageForSubscription(record, tx)
     metadata = { ...metadata, usageSubscription: nextSubscription }
-    if (activate && !otherActive)
-      await updateSubscriptionInvoiceBlocking(nextSubscription, false, tx)
+    if (active && !otherActive) await updateSubscriptionInvoiceBlocking(nextSubscription, false, tx)
     const send = activate ? await prepareBillingTierWelcomeEmail(record, tx) : null
     if (activate) metadata.initializedStripeSubscriptionId = incoming.id
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))

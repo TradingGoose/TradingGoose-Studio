@@ -3,7 +3,6 @@ import {
   member,
   organizationBillingLedger,
   organizationMemberBillingLedger,
-  subscription as subscriptionTable,
   user,
   userStats,
 } from '@tradinggoose/db/schema'
@@ -11,18 +10,14 @@ import { and, eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import {
-  getActiveSubscriptionForReference,
-  getPersonalEffectiveSubscription,
   getSubscriptionByStripeSubscriptionId,
+  readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import {
-  type BillingTierRecord,
-  isOrganizationSubscription,
-  type SubscriptionWithTier,
-} from '@/lib/billing/tiers'
+import { isOrganizationSubscription, type SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   getSubscriptionUsagePeriods,
+  payerLedger,
   type UsageMetadata,
   type UsageSettlement,
   type UsageTransaction,
@@ -42,33 +37,24 @@ const OVERAGE_INVOICE_TYPES = new Set<string>([
   'final_overage_billing',
 ])
 
+const stripeId = (value: string | { id: string } | null | undefined) =>
+  typeof value === 'string' ? value : value?.id
+
 function invoiceSubscriptionId(invoice: Stripe.Invoice) {
-  const native = invoice.parent?.subscription_details?.subscription
   return OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')
     ? invoice.metadata?.subscriptionId
-    : typeof native === 'string'
-      ? native
-      : native?.id
+    : stripeId(invoice.parent?.subscription_details?.subscription)
 }
 
 async function updateInvoiceBlocking(stripeSubscriptionId: string, billingBlocked: boolean) {
   const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
   if (!sub) return null
   await db.transaction(async (tx) => {
-    if (sub.referenceType === 'organization' && sub.stripeCustomerId) {
-      const { lockOrganizationBillingAccount } = await import('./subscription')
+    const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
+    if (sub.referenceType === 'organization' && sub.stripeCustomerId)
       await lockOrganizationBillingAccount(sub.stripeCustomerId, tx)
-    }
-    await tx.select().from(subscriptionTable).where(eq(subscriptionTable.id, sub.id)).for('update')
-    const current =
-      sub.referenceType === 'organization'
-        ? await getActiveSubscriptionForReference(
-            { referenceType: 'organization', referenceId: sub.referenceId },
-            tx
-          )
-        : await getPersonalEffectiveSubscription(sub.referenceId, tx)
-    if (current?.stripeSubscriptionId !== stripeSubscriptionId) return
-    await updateSubscriptionInvoiceBlocking(current, billingBlocked, tx)
+    await lockSubscription(tx, sub.id)
+    await updateSubscriptionInvoiceBlocking(sub, billingBlocked, tx)
   })
   return sub
 }
@@ -78,21 +64,22 @@ export async function updateSubscriptionInvoiceBlocking(
   billingBlocked: boolean,
   tx: UsageTransaction
 ) {
+  const team = sub.referenceType === 'organization'
+  const { table, where } = payerLedger(sub.referenceId, team)
   if (!billingBlocked) {
-    const table = sub.referenceType === 'organization' ? organizationBillingLedger : userStats
     const [ledger] = await tx
       .select({ billingBlocked: table.billingBlocked })
       .from(table)
-      .where(
-        sub.referenceType === 'organization'
-          ? eq(organizationBillingLedger.organizationId, sub.referenceId)
-          : eq(userStats.userId, sub.referenceId)
-      )
+      .where(where)
       .for('update')
     if (!ledger?.billingBlocked) return
-    if (!sub.stripeCustomerId) throw new Error('Billing subscription Customer is missing')
+  }
+  const current = await readEffectiveSubscription(sub, tx)
+  if (!current || current.stripeSubscriptionId !== sub.stripeSubscriptionId) return
+  if (!billingBlocked) {
+    if (!current.stripeCustomerId) throw new Error('Billing subscription Customer is missing')
     for await (const invoice of requireStripeClient().invoices.list({
-      customer: sub.stripeCustomerId,
+      customer: current.stripeCustomerId,
       limit: 100,
     })) {
       if (
@@ -104,26 +91,13 @@ export async function updateSubscriptionInvoiceBlocking(
         return
     }
   }
-  if (sub.referenceType === 'organization')
-    await tx
-      .update(organizationBillingLedger)
-      .set({ billingBlocked, updatedAt: new Date() })
-      .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-  else
-    await tx.update(userStats).set({ billingBlocked }).where(eq(userStats.userId, sub.referenceId))
+  await tx
+    .update(table)
+    .set({ billingBlocked, ...(team && { updatedAt: new Date() }) })
+    .where(where)
 }
 
-type SubscriptionUsageScope = {
-  referenceId: string
-  tier?: BillingTierRecord | null
-}
-
-/**
- * Get payment method details from Stripe invoice
- */
-async function getPaymentMethodDetails(
-  invoice: Stripe.Invoice
-): Promise<{ lastFourDigits?: string; failureReason?: string }> {
+async function getPaymentMethodDetails(invoice: Stripe.Invoice) {
   let lastFourDigits: string | undefined
   let failureReason = invoice.last_finalization_error?.message || undefined
 
@@ -143,54 +117,30 @@ async function getPaymentMethodDetails(
     logger.warn('Failed to retrieve payment method details', { error, invoiceId: invoice.id })
   }
 
-  if (!failureReason && invoice.payments?.data) {
-    const defaultPayment = invoice.payments.data.find((p) => p.is_default)
-    const payment = defaultPayment || invoice.payments.data[0]
-
-    if (payment?.payment) {
-      try {
-        const stripe = requireStripeClient()
-
-        if (payment.payment.type === 'payment_intent' && payment.payment.payment_intent) {
-          const piId =
-            typeof payment.payment.payment_intent === 'string'
-              ? payment.payment.payment_intent
-              : payment.payment.payment_intent.id
-
-          const paymentIntent = await stripe.paymentIntents.retrieve(piId)
-          if (paymentIntent.last_payment_error?.message) {
-            failureReason = paymentIntent.last_payment_error.message
-          }
-        } else if (payment.payment.type === 'charge' && payment.payment.charge) {
-          const chargeId =
-            typeof payment.payment.charge === 'string'
-              ? payment.payment.charge
-              : payment.payment.charge.id
-
-          const charge = await stripe.charges.retrieve(chargeId)
-          if (charge.failure_message) {
-            failureReason = charge.failure_message
-          }
-        }
-      } catch (error) {
-        logger.warn('Failed to retrieve payment details for failure reason', {
-          error,
-          invoiceId: invoice.id,
-        })
+  const payments = invoice.payments?.data
+  const payment = (payments?.find((item) => item.is_default) ?? payments?.[0])?.payment
+  if (!failureReason && payment) {
+    try {
+      const stripe = requireStripeClient()
+      if (payment.type === 'payment_intent' && payment.payment_intent) {
+        const intent = await stripe.paymentIntents.retrieve(stripeId(payment.payment_intent)!)
+        failureReason = intent.last_payment_error?.message || undefined
+      } else if (payment.type === 'charge' && payment.charge) {
+        const charge = await stripe.charges.retrieve(stripeId(payment.charge)!)
+        failureReason = charge.failure_message || undefined
       }
+    } catch (error) {
+      logger.warn('Failed to retrieve payment details for failure reason', {
+        error,
+        invoiceId: invoice.id,
+      })
     }
   }
 
   return { lastFourDigits, failureReason }
 }
 
-/**
- * Send payment failure notification emails to affected users
- */
-async function sendPaymentFailureEmails(
-  sub: SubscriptionUsageScope,
-  invoice: Stripe.Invoice
-): Promise<void> {
+async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stripe.Invoice) {
   try {
     const paymentUrl = invoice.hosted_invoice_url
     if (!paymentUrl) {
@@ -209,38 +159,27 @@ async function sendPaymentFailureEmails(
           .where(and(eq(member.organizationId, sub.referenceId), eq(member.role, 'owner')))
       : await db.select(fields).from(user).where(eq(user.id, sub.referenceId)).limit(1)
 
-    for (const userToNotify of recipients) {
-      if (!userToNotify.email || !quickValidateEmail(userToNotify.email).isValid) continue
+    for (const { id, email, name } of recipients) {
+      if (!email || !quickValidateEmail(email).isValid) continue
       try {
-        const locale = await resolveEmailLocale({
-          userId: userToNotify.id,
-          email: userToNotify.email,
-        })
-        const emailHtml = await renderPaymentFailedEmail({
-          userName: userToNotify.name || undefined,
+        const locale = await resolveEmailLocale({ userId: id, email })
+        const html = await renderPaymentFailedEmail({
+          userName: name || undefined,
           amountDue,
           lastFourDigits,
           paymentUrl,
           failureReason,
           locale,
         })
-
         await sendEmail({
-          to: userToNotify.email,
+          to: email,
           subject: getEmailSubject('payment-failed', locale),
-          html: emailHtml,
+          html,
           emailType: 'transactional',
         })
-
-        logger.info('Payment failure email sent', {
-          email: userToNotify.email,
-          invoiceId: invoice.id,
-        })
-      } catch (emailError) {
-        logger.error('Failed to send payment failure email', {
-          error: emailError,
-          email: userToNotify.email,
-        })
+        logger.info('Payment failure email sent', { email, invoiceId: invoice.id })
+      } catch (error) {
+        logger.error('Failed to send payment failure email', { error, email })
       }
     }
   } catch (error) {
@@ -249,7 +188,7 @@ async function sendPaymentFailureEmails(
 }
 
 export async function resetUsageForSubscription(
-  sub: SubscriptionUsageScope,
+  sub: SubscriptionWithTier,
   tx: UsageTransaction,
   receipt?: UsageSettlement
 ) {
@@ -297,22 +236,17 @@ export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
   await updateInvoiceBlocking(stripeSubscriptionId, false)
   const billingPeriod = invoice.metadata?.billingPeriod
   if (!billingPeriod || !OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')) return
-  const customerId = typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id
+  const customerId = stripeId(invoice.customer)
   const retained = (await getSubscriptionUsagePeriods(stripeSubscriptionId)).find(
     (sub) => usagePeriodKey(sub) === billingPeriod && sub.stripeCustomerId === customerId
   )
   if (!retained) return
-  const { handleSubscriptionDeleted, lockOrganizationBillingAccount } = await import(
-    './subscription'
-  )
+  const { handleSubscriptionDeleted, lockOrganizationBillingAccount, lockSubscription } =
+    await import('./subscription')
   await db.transaction(async (tx) => {
     if (retained.referenceType === 'organization')
       await lockOrganizationBillingAccount(retained.stripeCustomerId!, tx)
-    const [row] = await tx
-      .select()
-      .from(subscriptionTable)
-      .where(eq(subscriptionTable.id, retained.id))
-      .for('update')
+    const row = await lockSubscription(tx, retained.id)
     const receipt = (row?.metadata as UsageMetadata | undefined)?.usageSettlements?.[billingPeriod]
     if (receipt) await handleSubscriptionDeleted(receipt.subscription, 'final_overage_billing', tx)
   })
@@ -355,8 +289,7 @@ export async function handleInvoicePaymentFailed(event: Stripe.Event) {
  */
 export async function handleInvoiceFinalized(event: Stripe.Event) {
   const invoice = event.data.object as Stripe.Invoice
-  const native = invoice.parent?.subscription_details?.subscription
-  const stripeSubscriptionId = typeof native === 'string' ? native : native?.id
+  const stripeSubscriptionId = stripeId(invoice.parent?.subscription_details?.subscription)
   if (!stripeSubscriptionId) return
   if (invoice.billing_reason === 'subscription_update') {
     const current = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)

@@ -117,7 +117,7 @@ export function getPersonalEffectiveSubscription(
   return readEffectiveSubscription({ referenceType: 'user', referenceId: userId }, dbClient)
 }
 
-async function readEffectiveSubscription(
+export async function readEffectiveSubscription(
   reference: BillingReference,
   dbClient: Pick<typeof db, 'select'>
 ) {

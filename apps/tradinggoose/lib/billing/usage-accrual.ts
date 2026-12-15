@@ -45,7 +45,7 @@ const ledgerValues = (balance: PeriodBalance) => ({
   currentPeriodCopilotCost: String(balance.currentPeriodCopilotCost),
 })
 
-const payerLedger = (id: string, team: boolean) =>
+export const payerLedger = (id: string, team: boolean) =>
   team
     ? { table: organizationBillingLedger, where: eq(organizationBillingLedger.organizationId, id) }
     : { table: userStats, where: eq(userStats.userId, id) }
