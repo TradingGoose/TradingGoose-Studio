@@ -247,7 +247,7 @@ async function nativeGeneration(
 }
 
 it.each(
-  (['generate', 'stream'] as const).flatMap((mode) =>
+  (['generate', 'stream', 'embedding'] as const).flatMap((mode) =>
     (['account', 'byok'] as const).flatMap((funding) =>
       ['ended', 'missing'].map((execution) => ({ mode, funding, execution }))
     )
@@ -255,15 +255,28 @@ it.each(
 )(
   'refuses $mode before provider contact for $execution workflow ownership ($funding)',
   async ({ mode, funding, execution }) => {
+    const message = 'Workflow execution is not accepting model requests'
     fixture.execution.mockResolvedValue(
       execution === 'ended' ? [{ id: 'ended-log', endedAt: new Date() }] : []
     )
-    const request = await nativeGeneration({ ...workflowScope, funding }, mode)
-    await expect(request.run()).rejects.toThrow(
-      'Workflow execution is not accepting model requests'
-    )
-    expect(request.contact).not.toHaveBeenCalled()
-    expect(request.accounting.getUsage()).toEqual({})
+    if (mode === 'embedding') {
+      const fetch = nativeEmbeddingTransport()
+      const apiKey = funding === 'byok' ? 'fixture-user-key' : undefined
+      await expect(
+        generateEmbeddings(['hello'], { ...workflowScope, apiKey })
+      ).rejects.toMatchObject({
+        message,
+        tokens: {},
+        completedEmbeddings: [],
+        embeddingUsage: { batches: 0, status: 'unavailable' },
+      })
+      expect(fetch).not.toHaveBeenCalled()
+    } else {
+      const request = await nativeGeneration({ ...workflowScope, funding }, mode)
+      await expect(request.run()).rejects.toThrow(message)
+      expect(request.contact).not.toHaveBeenCalled()
+      expect(request.accounting.getUsage()).toEqual({})
+    }
     expect(fixture.executionData).toEqual({})
     expect(fixture.writes).toHaveLength(0)
   }
@@ -298,52 +311,43 @@ function nativeEmbeddingTransport() {
   return fetch
 }
 
-it.each(
-  (['account', 'byok'] as const).flatMap((funding) =>
-    ['ended', 'missing'].map((execution) => ({ funding, execution }))
-  )
-)(
-  'refuses native embedding contact for $execution workflow ownership ($funding)',
-  async ({ funding, execution }) => {
-    fixture.execution.mockResolvedValue(
-      execution === 'ended' ? [{ id: 'ended-log', endedAt: new Date() }] : []
-    )
-    const fetch = nativeEmbeddingTransport()
-    await expect(
-      generateEmbeddings(['hello'], {
-        ...workflowScope,
-        ...(funding === 'byok' ? { apiKey: 'fixture-user-key' } : {}),
-      })
-    ).rejects.toMatchObject({
-      message: 'Workflow execution is not accepting model requests',
-      tokens: {},
-      completedEmbeddings: [],
-      embeddingUsage: { batches: 0, status: 'unavailable' },
-    })
-    expect(fetch).not.toHaveBeenCalled()
-    expect(fixture.executionData).toEqual({})
-    expect(fixture.writes).toHaveLength(0)
-  }
-)
+function activeWorkflowRequest() {
+  vi.useFakeTimers()
+  fixture.execution.mockResolvedValue([{ id: 'log' }])
+  const requestLease = new AbortController()
+  return { ...workflowScope, requestLease, signal: requestLease.signal }
+}
+
+it('returns the native result when renewal sees committed tokens before completion is acknowledged', async () => {
+  const active = activeWorkflowRequest()
+  const transaction = fixture.transaction.getMockImplementation()!
+  fixture.transaction.mockImplementationOnce(transaction).mockImplementationOnce(async (write) => {
+    const completed = await transaction(write)
+    await vi.advanceTimersByTimeAsync(61_000)
+    return completed
+  })
+  const request = await nativeGeneration(active, 'generate')
+  expect((await request.run()).text).toBe('Completed answer')
+  expect(fixture.execution).toHaveBeenCalledTimes(3)
+  expect(active.signal.aborted).toBe(false)
+  expect(vi.getTimerCount()).toBe(0)
+})
 
 it('keeps the retried request protected when the earlier renewal and response arrive late', async () => {
-  vi.useFakeTimers()
-  const active = { ...workflowScope, requestLease: new AbortController() }
-  fixture.execution.mockResolvedValue([{ id: 'log' }])
+  const active = activeWorkflowRequest()
   await beginWorkflowModelUsage(active, 'first')
   let reject!: (error: Error) => void
-  fixture.execution.mockImplementationOnce(
-    () =>
-      new Promise((_, fail) => {
-        reject = fail
-      })
+  fixture.execution.mockReturnValueOnce(
+    new Promise((_, fail) => {
+      reject = fail
+    })
   )
   await vi.advanceTimersByTimeAsync(31_000)
   await beginWorkflowModelUsage(active, 'retry')
   reject(new Error('lost first renewal'))
   await completeModelUsage(active, {}, { total: 0 }, 'first')
   await vi.advanceTimersByTimeAsync(91_000)
-  expect(active.requestLease.signal.aborted).toBe(false)
+  expect(active.signal.aborted).toBe(false)
   expect(
     hasUnsettledWorkflowUsage({ endedAt: new Date(), executionData: fixture.executionData })
   ).toBe(true)

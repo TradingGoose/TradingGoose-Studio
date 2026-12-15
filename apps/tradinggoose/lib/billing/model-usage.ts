@@ -63,13 +63,8 @@ async function writeWorkflowModelUsage(
   attemptId: string,
   result?: { usage: NativeUsage; cost: NativeCost } | 'renew'
 ) {
-  if (
-    copilotPurposes.has(scope.purpose) ||
-    !scope.workflowId ||
-    !scope.workspaceId ||
-    !scope.executionId
-  )
-    return
+  const { workflowId, workspaceId, executionId } = scope
+  if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -77,9 +72,9 @@ async function writeWorkflowModelUsage(
       .where(
         and(
           // Deletion clears the FK, but an admitted attempt still owns its completion.
-          result ? undefined : eq(workflowExecutionLogs.workflowId, scope.workflowId!),
-          eq(workflowExecutionLogs.workspaceId, scope.workspaceId!),
-          eq(workflowExecutionLogs.executionId, scope.executionId!),
+          result ? undefined : eq(workflowExecutionLogs.workflowId, workflowId),
+          eq(workflowExecutionLogs.workspaceId, workspaceId),
+          eq(workflowExecutionLogs.executionId, executionId),
           sql`${workflowExecutionLogs.executionData}->'environment'->>'userId' = ${scope.actorUserId}`
         )
       )
@@ -98,8 +93,11 @@ async function writeWorkflowModelUsage(
         (previous.cost?.accountCost === null) !== (scope.funding === 'byok'))
     )
       throw new Error('Native workflow usage identity changed')
-    if (previous && Object.hasOwn(previous, 'tokens'))
+    if (previous && Object.hasOwn(previous, 'tokens')) {
+      // Renewal can see committed tokens before the completion caller receives its acknowledgement.
+      if (result === 'renew') scope.requestLease?.stop?.(attemptId)
       return { cost: previous.cost!, needsSettlement: Boolean(execution.endedAt || data.pause) }
+    }
     if (result === 'renew' && (previous?.pendingUntil ?? 0) <= Date.now()) return
     const completed = result === 'renew' ? undefined : result
     const cost: NativeCost = {
@@ -130,7 +128,7 @@ async function writeWorkflowModelUsage(
   // Commit observations before billing: a ledger outage must not erase completed usage.
   if (observation?.needsSettlement) {
     const { executionLogger } = await import('@/lib/logs/execution/logger')
-    await executionLogger.settleWorkflowExecutionUsage(scope.executionId)
+    await executionLogger.settleWorkflowExecutionUsage(executionId)
   }
   return observation
 }
