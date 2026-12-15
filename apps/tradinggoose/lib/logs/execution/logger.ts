@@ -410,16 +410,24 @@ export class ExecutionLogger {
 
   async notifyWorkflowUsage(receipt?: UsageReceipt): Promise<void> {
     if (!receipt) return
-    const { context, workflowId, accrued } = receipt
-    if ((accrued?.costDelta ?? 0) > 0 || context.subscription?.stripeSubscriptionId)
+    const { context, workflowId, accrued, strict } = receipt
+    const warn = accrued && accrued.costDelta > 0
+    if (!warn && !context.subscription?.stripeSubscriptionId) return
+    try {
       await checkAndBillOverageThreshold({
-        strict: receipt.strict,
+        strict,
         userId: context.actorUserId ?? context.billingUserId,
         workspaceId: context.workspaceId,
         workflowId,
         billingContext: context,
       })
-    if (!accrued || accrued.costDelta <= 0) return
+    } finally {
+      // Retries have no new accrual, so only this attempt can warn for the committed interval.
+      if (warn) await this.warnUsage(context, accrued)
+    }
+  }
+
+  private async warnUsage(context: WorkspaceBillingContext, accrued: UsageAccrual) {
     const { currentUsageBefore, currentUsageAfter } = accrued
     try {
       const [billingUser] = await db

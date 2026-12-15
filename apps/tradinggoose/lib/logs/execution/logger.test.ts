@@ -324,24 +324,13 @@ beforeEach(async () => {
       throw new Error(`Workflow ${workflowId} not found`)
     return state.context
   })
-  state.threshold.mockImplementation(async () => {
-    expect(transactionContext.getStore()).toBeUndefined()
-  })
-  state.email.mockImplementation(async () => {
-    expect(transactionContext.getStore()).toBeUndefined()
-  })
+  for (const effect of [state.threshold, state.email])
+    effect.mockImplementation(async () => {
+      expect(transactionContext.getStore()).toBeUndefined()
+    })
   state.emit.mockResolvedValue(undefined)
-  state.ledgers = Object.fromEntries(
-    ['user', 'organization', 'member'].map((key) => [
-      key,
-      {
-        totalCost: 0,
-        currentPeriodCost: 0,
-        totalTokensUsed: 0,
-        totalApiCalls: 0,
-      },
-    ])
-  )
+  const empty = { totalCost: 0, currentPeriodCost: 0, totalTokensUsed: 0, totalApiCalls: 0 }
+  state.ledgers = { user: { ...empty }, organization: { ...empty }, member: { ...empty } }
   state.log = {
     id: 'log',
     executionId: 'execution',
@@ -744,15 +733,9 @@ describe('canonical workflow usage settlement', () => {
       expect(state.email).not.toHaveBeenCalled()
       await logger.notifyWorkflowUsage(first)
       await logger.notifyWorkflowUsage(second)
-      expect(
-        state.email.mock.calls.map(([receipt]) => [
-          receipt.percentBefore,
-          receipt.percentAfter,
-          receipt.currentUsageAfter,
-        ])
-      ).toEqual([
-        [79, 81, 81],
-        [81, 83, 83],
+      expect(state.email.mock.calls.map(([receipt]) => receipt)).toMatchObject([
+        { percentBefore: 79, percentAfter: 81, currentUsageAfter: 81 },
+        { percentBefore: 81, percentAfter: 83, currentUsageAfter: 83 },
       ])
       await logger.settleWorkflowExecutionUsage('execution')
       expect(ledger).toMatchObject({ totalCost: 83, totalTokensUsed: 300, totalApiCalls: 1 })
@@ -1053,21 +1036,20 @@ describe('canonical workflow usage settlement', () => {
     expect(state.emit).toHaveBeenCalledOnce()
   })
 
-  it('does not reapply ledger increments when notification or threshold billing fails', async () => {
-    state.context.subscription = {
-      id: 'subscription',
-      stripeSubscriptionId: 'sub_original',
-      tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
-    }
-    state.log.executionData.billing.context = structuredClone(state.context)
-    state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
-    state.email.mockRejectedValue(new Error('mail unavailable'))
-    await expect(logger.settleWorkflowExecutionUsage('execution')).rejects.toThrow(
-      'final payment failed'
+  it.each([false, true])('warns once on payment failure (mail fails: %s)', async (mailFails) => {
+    const failure = failPayment()
+    if (mailFails) state.email.mockRejectedValueOnce(new Error('mail unavailable'))
+    const receipt = await db.transaction((tx) =>
+      logger.settleWorkflowExecutionUsage('execution', tx)
+    )
+    await expect(logger.notifyWorkflowUsage({ ...receipt!, strict: true })).rejects.toBe(failure)
+    expect(state.threshold.mock.calls[0][0].strict).toBe(true)
+    expect(state.email).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ percentBefore: 79, percentAfter: 81.25, currentUsageAfter: 81.25 })
     )
     await logger.settleWorkflowExecutionUsage('execution')
     expectUserUsage(2.25, 150)
-    expect(state.email).not.toHaveBeenCalled()
+    expect(state.email).toHaveBeenCalledOnce()
     expect(state.threshold).toHaveBeenCalledTimes(2)
   })
 })
@@ -1078,16 +1060,23 @@ it('rejects Function settlement for another workflow actor', async () => {
   ).rejects.toThrow('receipt not found')
 })
 
-it('retains measured model charges when final payment fails and retries without accruing twice', async () => {
+function failPayment() {
   state.context.subscription = {
     id: 'subscription',
     stripeSubscriptionId: 'sub_original',
     tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
   }
   state.log.executionData.billing.context = structuredClone(state.context)
+  state.ledgers.user!.currentPeriodCost = 79
+  const failure = new Error('final payment failed')
+  state.threshold.mockRejectedValueOnce(failure)
+  return failure
+}
+
+it('retains measured model charges when final payment fails and retries without accruing twice', async () => {
+  const failure = failPayment()
   await beginWorkflowModelUsage(usageScope, 'late')
   state.log.endedAt = new Date()
-  state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
   const complete = () =>
     recordModelUsage(
       usageScope,
@@ -1095,7 +1084,8 @@ it('retains measured model charges when final payment fails and retries without 
       { total: 0.5, status: 'reported' },
       'late'
     )
-  await expect(complete()).rejects.toThrow('final payment failed')
+  await expect(complete()).rejects.toBe(failure)
+  expect(state.email).toHaveBeenCalledOnce()
   const accounted = structuredClone(state.ledgers)
   await complete()
   expect(state.ledgers).toEqual(accounted)
