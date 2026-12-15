@@ -341,7 +341,7 @@ export async function executeFunctionRequest(
     const transpiledCode = await transpileTypeScriptCode(resolvedCode)
     const key = receiptKey(payload)
     const billingOwner = billingContext?.billingOwner
-    if (!payload.executionId && billingOwner?.type === 'organization') {
+    if (billingOwner?.type === 'organization') {
       owner = functionOwner ??= startFunctionOwner()
       owner.active++
       await owner.ready
