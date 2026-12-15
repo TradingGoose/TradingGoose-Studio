@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import { idempotencyKey } from '@tradinggoose/db/schema'
-import { and, eq } from 'drizzle-orm'
+import { idempotencyKey, organization } from '@tradinggoose/db/schema'
+import { and, eq, type SQL } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
@@ -15,6 +15,7 @@ import {
   getLocalVmSaturationLimitMessage,
   isLocalVmSaturationLimitError,
 } from '@/lib/execution/local-saturation-limit'
+import { withPendingWorkflowExecution } from '@/lib/execution/pending-execution'
 import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/operations'
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
@@ -101,8 +102,25 @@ function invocationFingerprint({
     .digest('hex')
 }
 
-const receiptWhere = (key: string) =>
-  and(eq(idempotencyKey.namespace, 'function-execution'), eq(idempotencyKey.key, key))
+const receiptWhere = (key: string, namespace = 'function-execution') =>
+  and(eq(idempotencyKey.namespace, namespace), eq(idempotencyKey.key, key))
+
+// Overlapping calls share one workload connection, with a separate admission per payer.
+function startFunctionOwner() {
+  const id = `function:${randomUUID()}`
+  let release!: () => void
+  const idle = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const ready = new Promise<void>((resolve, reject) => {
+    withPendingWorkflowExecution(id, () => {
+      resolve()
+      return idle
+    }).catch(reject)
+  })
+  return { id, ready, release, active: 0 }
+}
+let functionOwner: ReturnType<typeof startFunctionOwner> | undefined
 
 async function deliverFunctionResult(key: string, receipt: FunctionReceipt) {
   if (!receipt.settled) {
@@ -186,20 +204,6 @@ export async function settleFunctionUsage(key: string) {
     .where(where)
 }
 
-function calculateFunctionExecutionCost(params: {
-  executionTimeMs: number
-  functionExecutionChargeUsd: number
-  functionExecutionMultiplier: number
-}): number {
-  const executionSeconds = Math.max(params.executionTimeMs, 0) / 1000
-  const totalCost =
-    Math.max(params.functionExecutionChargeUsd, 0) *
-    executionSeconds *
-    Math.max(params.functionExecutionMultiplier, 0)
-
-  return Number(totalCost.toFixed(6))
-}
-
 export async function executeFunctionRequest(
   payload: FunctionExecutionPayload
 ): Promise<FunctionExecutionResponse> {
@@ -209,6 +213,8 @@ export async function executeFunctionRequest(
   let stdout = ''
   let userCodeStartLine = 3
   let resolvedCode = ''
+  let owner: typeof functionOwner
+  let admission: SQL | undefined
   const respondFailure = (
     error: string,
     executionTime: number,
@@ -333,6 +339,32 @@ export async function executeFunctionRequest(
     }
 
     const transpiledCode = await transpileTypeScriptCode(resolvedCode)
+    const key = receiptKey(payload)
+    const billingOwner = billingContext?.billingOwner
+    if (!payload.executionId && billingOwner?.type === 'organization') {
+      owner = functionOwner ??= startFunctionOwner()
+      owner.active++
+      await owner.ready
+      const ownerId = owner.id
+      // Publish under the team lock, then let cancellation proceed during execution.
+      const admitted = await db.transaction(async (tx) => {
+        const [team] = await tx
+          .select({ id: organization.id })
+          .from(organization)
+          .where(eq(organization.id, billingOwner.organizationId))
+          .for('share')
+        if (!team) return false
+        await tx.insert(idempotencyKey).values({
+          namespace: 'function-admission',
+          key,
+          result: { ownerId, billingContext: { billingOwner } },
+        })
+        return true
+      })
+      if (!admitted)
+        return respondFailure('Function billing team no longer exists', Date.now() - startTime, 409)
+      admission = receiptWhere(key, 'function-admission')
+    }
     const runtimeExecution = await executeFunctionWithRuntimeGate({
       requestId,
       transpiledCode,
@@ -367,18 +399,15 @@ export async function executeFunctionRequest(
 
     stdout = runtimeExecution.stdout || stdout
     userCodeStartLine = runtimeExecution.userCodeStartLine
-    let functionExecutionCost = 0
-
-    if (billingContext) {
-      functionExecutionCost = calculateFunctionExecutionCost({
-        executionTimeMs: runtimeExecution.executionTime,
-        functionExecutionChargeUsd: billingContext.rates.functionExecutionChargeUsd,
-        functionExecutionMultiplier: getTierFunctionExecutionMultiplier(billingContext.tier),
-      })
-    }
+    const seconds = Math.max(runtimeExecution.executionTime, 0) / 1000
+    const cost = billingContext
+      ? Math.max(billingContext.rates.functionExecutionChargeUsd, 0) *
+        seconds *
+        Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
+      : 0
+    const functionExecutionCost = Number(cost.toFixed(6))
     const complete = async (response: FunctionExecutionResponse) => {
       if (!billingContext || functionExecutionCost <= 0) return response
-      const key = receiptKey(payload)
       const result: FunctionReceipt = {
         fingerprint: invocationFingerprint(payload),
         executionId: payload.executionId,
@@ -389,7 +418,16 @@ export async function executeFunctionRequest(
         accounted: false,
         settled: false,
       }
-      await db.insert(idempotencyKey).values({ namespace: 'function-execution', key, result })
+      const receipt = { namespace: 'function-execution', key, result }
+      if (admission) {
+        const [saved] = await db
+          .update(idempotencyKey)
+          .set({ ...receipt, createdAt: new Date() })
+          .where(admission)
+          .returning({ key: idempotencyKey.key })
+        if (!saved) throw new Error('Function admission missing')
+        admission = undefined
+      } else await db.insert(idempotencyKey).values(receipt)
       return deliverFunctionResult(key, result)
     }
 
@@ -434,5 +472,11 @@ export async function executeFunctionRequest(
       executionTime,
     })
     return executionFailure(error, executionTime, true)
+  } finally {
+    if (owner && --owner.active === 0) {
+      functionOwner = undefined
+      owner.release()
+    }
+    if (admission) await db.delete(idempotencyKey).where(admission)
   }
 }

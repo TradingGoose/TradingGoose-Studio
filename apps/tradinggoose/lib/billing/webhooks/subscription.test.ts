@@ -43,6 +43,7 @@ const f = vi.hoisted(() => ({
   invoices: [] as any[],
   lines: vi.fn(),
   payerLock: vi.fn(),
+  owners: new Set<string>(),
   live: true,
   items: [] as any[],
   failure: '',
@@ -99,6 +100,14 @@ const matches = (row: any, condition?: SQL) => {
     )
   }
   if (query.sql.includes('"created_at" <')) return false
+  if (query.sql.includes('not pg_try_advisory_xact_lock')) {
+    const [namespace, team, lock] = query.params
+    return (
+      row.namespace === namespace &&
+      row.result.billingContext.billingOwner.organizationId === team &&
+      f.owners.has(`${lock}:${row.result.ownerId}`)
+    )
+  }
   if (query.sql.includes("->>'settled' = 'false'"))
     return row.namespace === query.params[0] && row.result.settled === false
   if (query.sql.includes("->>'accounted'")) {
@@ -129,9 +138,13 @@ const matches = (row: any, condition?: SQL) => {
   const terms = [...query.sql.matchAll(/"(\w+)"\."(\w+)" = \$(\d+)/g)]
   return terms.every(([, , field, n]) => row[camel(field)] === query.params[Number(n) - 1])
 }
-function connection() {
+function connection(acquire?: (key: string) => void) {
   return {
-    execute: async () => [],
+    execute: async (statement: SQL) => {
+      const { sql, params } = dialect.sqlToQuery(statement)
+      if (sql.includes('pg_advisory_xact_lock_shared')) acquire!(params.join(':'))
+      return []
+    },
     select: (fields?: Record<string, any>) => {
       let table = ''
       let where: SQL | undefined
@@ -263,18 +276,31 @@ vi.mock('@tradinggoose/db', async () => ({
   db: {
     ...connection(),
     transaction: (write: any) => {
+      let unlockWrites!: () => void
+      const reading = new Promise<void>((resolve) => {
+        unlockWrites = resolve
+      })
       const result = f.transactions.then(async () => {
         const before = structuredClone(f.tables)
+        let owner: string | undefined
         try {
-          const value = await write(connection())
-          if (f.failure === 'commit') throw new Error('commit failed')
+          const value = await write(
+            connection((id) => {
+              f.owners.add(id)
+              owner = id
+              unlockWrites()
+            })
+          )
+          if (!owner && f.failure === 'commit') throw new Error('commit failed')
           return value
         } catch (error) {
-          f.tables = before
+          if (!owner) f.tables = before
           throw error
+        } finally {
+          if (owner) f.owners.delete(owner)
         }
       })
-      f.transactions = result.catch(() => {})
+      f.transactions = Promise.race([reading, result.catch(() => {})])
       return result
     },
   },
@@ -1147,6 +1173,98 @@ it('propagates failed final payment for a late charge after successful cancellat
   expect(f.calls.filter((call) => call === 'pay')).toHaveLength(2)
 })
 
+const standalone = {
+  userId: 'actor',
+  workspaceId: 'workspace',
+  code: 'return 1',
+  requestId: 'run',
+  timeout: 600_000,
+}
+const standaloneTeam = () => ({
+  ...teamContext(),
+  workspaceId: standalone.workspaceId,
+  rates: { functionExecutionChargeUsd: 1 },
+})
+
+it('ignores an abandoned Function admission when the workload connection is gone', async () => {
+  const { billingOwner } = standaloneTeam()
+  await handleStripeSubscriptionDeleted(event)
+  f.tables.idempotency_key.push({
+    namespace: 'function-admission',
+    result: { ownerId: 'crashed', billingContext: { billingOwner } },
+  })
+  await expect(canDelete()).resolves.toBeUndefined()
+})
+
+it.each([null, 0, 2000])(
+  'protects the standalone Function payer until runtime rejection or completion (%s ms)',
+  async (executionTime) => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      f.context = standaloneTeam()
+      f.sync.mockResolvedValue(f.context.tier)
+      let finish!: () => void
+      f.runtime.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finish = () =>
+              executionTime === null
+                ? reject(new Error('Sandbox request failed'))
+                : resolve({ ...savedOutput, executionTime })
+          })
+      )
+      const work = executeFunctionRequest(standalone)
+      await vi.waitFor(() => expect(f.runtime).toHaveBeenCalledOnce())
+      f.runtime.mockImplementation(async () => {
+        expect(f.owners.size).toBe(1)
+        return { ...savedOutput, executionTime: 0 }
+      })
+      const peers = Array.from({ length: 20 }, (_, i) =>
+        executeFunctionRequest({ ...standalone, requestId: String(i) })
+      )
+      for (const peer of await Promise.all(peers)) expect(peer.statusCode).toBe(200)
+      await vi.advanceTimersByTimeAsync(240_000)
+      expect(vi.getTimerCount()).toBe(0)
+      f.context = null
+      await handleStripeSubscriptionDeleted(event)
+      expect(receipt().settled).toBe(true)
+      await expect(recoverFunctionRequest(standalone)).resolves.toBeNull()
+      await expect(canDelete()).rejects.toThrow('unfinished work')
+      finish()
+      const response = await work
+      expect(response.statusCode).toBe(executionTime === null ? 500 : 200)
+      expect(f.tables.idempotency_key).toHaveLength(executionTime ? 1 : 0)
+      expect(await recoverFunctionRequest(standalone)).toEqual(executionTime ? response : null)
+      expect(f.runtime).toHaveBeenCalledTimes(peers.length + 1)
+      expect(Number(f.tables.organization_billing_ledger[0].totalCost)).toBe(
+        1 + (executionTime ?? 0) / 1000
+      )
+      await expect(canDelete()).resolves.toBeUndefined()
+      expect(f.owners.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+)
+
+it.each(['deleted', 'commit'])(
+  'refuses standalone work when payer admission fails (%s)',
+  async (failure) => {
+    f.context = standaloneTeam()
+    if (failure === 'deleted')
+      f.payerLock.mockImplementationOnce(() => {
+        f.tables.organization = []
+      })
+    else f.failure = failure
+    expect((await executeFunctionRequest(standalone)).statusCode).toBe(
+      failure === 'deleted' ? 409 : 500
+    )
+    expect(f.payerLock).toHaveBeenCalledWith('share')
+    expect(f.runtime).not.toHaveBeenCalled()
+    expect(f.tables.idempotency_key).toHaveLength(0)
+  }
+)
+
 it.each(
   ['user', 'organization', 'organization_member'].flatMap((scopeType) =>
     [undefined, 'wf'].map((workflowId) => ({ scopeType, workflowId }))
@@ -1156,22 +1274,12 @@ it.each(
   async ({ scopeType, workflowId }) => {
     const sub = f.tables.subscription[0]
     const team = scopeType !== 'user'
-    Object.assign(sub, {
-      referenceType: team ? 'organization' : 'user',
-      referenceId: team ? 'team' : 'actor',
-      tier: {
-        ...tier,
-        ownerType: team ? 'organization' : 'user',
-        usageScope: scopeType === 'organization' ? 'pooled' : 'individual',
-        functionExecutionMultiplier: '2',
-      },
-    })
+    const context = team
+      ? teamContext(scopeType === 'organization' ? 'pooled' : 'individual', '13')
+      : actorContext()
+    sub.tier = { ...context.tier, functionExecutionMultiplier: '2' }
     sub.metadata.usageSubscription = { ...sub, metadata: null }
     if (team) {
-      f.tables.organization_billing_ledger.push({
-        organizationId: 'team',
-        ...f.tables.user_stats[0],
-      })
       f.tables.organization_member_billing_ledger.push({
         organizationId: 'team',
         ...f.tables.user_stats[0],
@@ -1179,15 +1287,10 @@ it.each(
       f.sync.mockResolvedValue(sub.tier)
     }
     f.context = {
+      ...context,
       workspaceId: 'workspace',
       subscription: structuredClone(sub),
       tier: sub.tier,
-      billingOwner: team
-        ? { type: 'organization', organizationId: 'team' }
-        : { type: 'user', userId: 'actor' },
-      billingUserId: 'actor',
-      actorUserId: 'actor',
-      scopeId: team ? 'team' : 'actor',
       scopeType,
       rates: { functionExecutionChargeUsd: 0.1 },
     }
@@ -1225,9 +1328,9 @@ it.each(
         scopeId: 'replacement',
         rates: { functionExecutionChargeUsd: 99 },
       }
+      f.failure = 'commit'
       return savedOutput
     })
-    f.failure = 'commit'
     const failed = await post(body)
     expect(failed.status).toBe(500)
     const { requestId } = await failed.json()

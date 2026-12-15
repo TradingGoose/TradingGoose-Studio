@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { pendingExecution, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
-import { and, asc, eq, inArray, isNotNull, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNotNull, lte, ne, or, type SQL, sql } from 'drizzle-orm'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import {
   restoreBillingContext,
@@ -703,8 +703,8 @@ async function releasedPendingExecutionCapacity(capacityOwnerId: string) {
   return (await getProcessingPendingExecution(capacityOwnerId)) === null
 }
 
-function workflowWorkloadLock(pendingExecutionId: string) {
-  return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${pendingExecutionId})`
+export function workloadLock(id: string | SQL) {
+  return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${id})`
 }
 
 export function pendingExecutionCancellationUpdate() {
@@ -726,7 +726,7 @@ export async function withPendingWorkflowExecution<T>(
       await tx.execute(sql`select
         set_config('idle_in_transaction_session_timeout', '0', true),
         set_config('transaction_timeout', '0', true),
-        pg_advisory_xact_lock_shared(${workflowWorkloadLock(pendingExecutionId)})`)
+        pg_advisory_xact_lock_shared(${workloadLock(pendingExecutionId)})`)
       if (closed) throw new Error('Workflow lock connection closed before execution')
       execution = execute()
       return execution
@@ -828,7 +828,7 @@ export async function finalizeCancelledPendingWorkflow(
 ) {
   const stopped = await db.transaction(async (tx) => {
     const [lock] = await tx.execute<{ acquired: boolean }>(
-      sql`select pg_try_advisory_xact_lock(${workflowWorkloadLock(pendingExecutionId)}) as acquired`
+      sql`select pg_try_advisory_xact_lock(${workloadLock(pendingExecutionId)}) as acquired`
     )
     if (!lock.acquired) throw new Error('Workflow execution is still draining')
     // Commit Stop before releasing the lock so a late workload cannot start during cleanup.
