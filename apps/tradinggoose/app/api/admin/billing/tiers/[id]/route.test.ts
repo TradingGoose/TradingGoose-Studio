@@ -94,6 +94,12 @@ vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: mockIsBillingEnabledForRuntime,
 }))
 
+vi.mock('@/lib/billing/core/subscription', () => ({ getActiveSubscriptionForReference: vi.fn() }))
+vi.mock('@/lib/billing/usage-accrual', () => ({
+  switchSubscriptionUsage: vi.fn(),
+  usagePeriodKey: vi.fn(),
+}))
+
 vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => mockLogger,
 }))
@@ -153,6 +159,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
       {
         id: 'tier-pro',
         status: 'active',
+        includedUsageLimitUsd: '100',
         isDefault: false,
         ownerType: 'organization',
         usageScope: 'pooled',
@@ -231,6 +238,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     await expect(response.json()).resolves.toEqual({ success: true })
     expect(response.status).toBe(200)
     expect(mockCountWhere).toHaveBeenCalled()
+    expect(mockIsBillingEnabledForRuntime).toHaveBeenCalledWith(transactionClient)
     expect(mockTransaction).toHaveBeenCalledOnce()
     expect(mockUpdateSet).toHaveBeenCalledWith(
       expect.objectContaining({

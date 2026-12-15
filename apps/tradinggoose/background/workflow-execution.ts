@@ -1,3 +1,4 @@
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createWorkflowExecutionEventWriter } from '@/lib/execution/workflow-execution-events'
 import { createLogger } from '@/lib/logs/console/logger'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
@@ -17,6 +18,7 @@ const logger = createLogger('TriggerWorkflowExecution')
 type WorkflowTriggerTargetType = Extract<WorkflowTriggerTarget, { kind: 'trigger' }>['triggerType']
 
 export type WorkflowExecutionPayload = {
+  billingContext?: WorkspaceBillingContext | null
   workflowId: string
   userId: string
   workspaceId?: string | null
@@ -129,6 +131,7 @@ export async function executeWorkflowJob(payload: WorkflowExecutionPayload, sign
       signal,
       workflowId,
       actorUserId: payload.userId,
+      billingContext: payload.billingContext,
       requestId,
       executionId,
       executionTarget,

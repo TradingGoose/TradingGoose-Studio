@@ -2050,11 +2050,7 @@
         "seatsText": "{count, plural, one {# plaza} other {# plazas}}",
         "descriptions": {
           "manage": "Abra el Portal de Facturación de Stripe para cancelar, restaurar o actualizar su suscripción.",
-          "usageNotifications": "Envíeme un correo electrónico cuando el uso alcance el umbral de advertencia de facturación.",
-          "customPlan": "Contacte a su equipo de cuenta para cambios de nivel de facturación y límites de uso.",
-          "nonOwnerOrganizationView": "Contacte al propietario de la organización para gestionar la facturación.",
-          "otherBillingOwner": "La facturación de este espacio de trabajo está gestionada por otro administrador.",
-          "organizationBillingUnavailable": "No puede acceder a esta organización de facturación. Asigne la facturación a un administrador apto del espacio de trabajo."
+          "usageNotifications": "Envíeme un correo electrónico cuando el uso alcance el umbral de advertencia de facturación."
         },
         "notifications": {
           "pending": "Guardando la preferencia de notificaciones de uso…",
@@ -2095,8 +2091,6 @@
         "errors": {
           "openBillingPortal": "Error al abrir el portal de facturación",
           "unknown": "Ocurrió un error desconocido",
-          "selectOrganization": "Selecciona una organización para gestionar la facturación.",
-          "activatePayg": "Error al activar PAYG",
           "loadBillingData": "Error al cargar los datos de facturación."
         },
         "usageHeader": {
@@ -2251,7 +2245,8 @@
           "actionFailed": "La acción de la organización ha fallado. Inténtalo de nuevo.",
           "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo.",
           "loadOrganizationBilling": "No se ha podido cargar la facturación de la organización. Inténtalo de nuevo antes de seleccionar un plan."
-        }
+        },
+        "manageBilling": "Administrar facturación del equipo"
       },
       "sso": {
         "providerStatus": "Proveedor de inicio de sesión único",
@@ -23462,7 +23457,6 @@
       "batch-invitation": "Te invitaron a unirte a {organizationName} y a espacios de trabajo en {brandName}",
       "workspace-invitation": "Te invitaron a unirte a {workspaceName} en {brandName}",
       "help-confirmation": "Recibimos tu solicitud",
-      "enterprise-subscription": "La facturación de tu organización ya está activa en {brandName}",
       "plan-welcome": "Tu nivel {planName} ya está activo en {brandName}",
       "usage-threshold": "Te acercas a tu presupuesto mensual en {brandName}",
       "free-tier-upgrade": "Tu nivel actual se acerca a su uso incluido en {brandName}",
@@ -23563,19 +23557,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Facturación de organización activada",
-        "welcome": "Bienvenido, {userName}.",
-        "body": "El nivel de facturación de tu organización ya está activo en {brandName}. Ahora tienes más capacidad, controles avanzados y acceso para toda la organización.",
-        "cta": "Acceder a tu cuenta",
-        "nextStepsTitle": "Siguientes pasos",
-        "nextSteps": [
-          "- Invita compañeros a tu organización",
-          "- Configura permisos para espacios de trabajo",
-          "- Empieza a crear flujos con los nuevos límites"
-        ],
-        "help": "¿Necesitas ayuda para empezar? Responde a este correo y nuestro equipo te asistirá."
-      },
       "planWelcome": {
         "preview": "{brandName}: tu nivel {planName} está activo",
         "title": "Nivel {planName} activado",

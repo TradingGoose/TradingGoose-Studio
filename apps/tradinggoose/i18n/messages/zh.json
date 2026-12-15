@@ -2037,11 +2037,7 @@
         "seatsText": "{count, plural, other {# 个席位}}",
         "descriptions": {
           "manage": "打开 Stripe 结算门户以取消、恢复或更新您的订阅。",
-          "usageNotifications": "当用量达到结算警告阈值时发送邮件通知我",
-          "customPlan": "联系您的客户团队以更改结算层级和用量限制",
-          "nonOwnerOrganizationView": "请联系组织所有者管理账单。",
-          "otherBillingOwner": "此工作区的结算由另一位工作区管理员管理。",
-          "organizationBillingUnavailable": "您无法访问此结算组织。请在下方将结算负责人改为符合条件的工作区管理员。"
+          "usageNotifications": "当用量达到结算警告阈值时发送邮件通知我"
         },
         "notifications": {
           "pending": "正在保存用量通知偏好设置…",
@@ -2082,8 +2078,6 @@
         "errors": {
           "openBillingPortal": "打开账单门户失败",
           "unknown": "发生未知错误",
-          "selectOrganization": "请选择一个组织来管理账单。",
-          "activatePayg": "激活按需付费失败",
           "loadBillingData": "加载账单数据失败。"
         },
         "usageHeader": {
@@ -2238,7 +2232,8 @@
           "actionFailed": "组织操作失败，请重试。",
           "loadFailed": "无法加载组织数据，请重试。",
           "loadOrganizationBilling": "无法加载组织计费信息，请重试后再选择套餐。"
-        }
+        },
+        "manageBilling": "管理团队账单"
       },
       "sso": {
         "providerStatus": "单点登录提供商",
@@ -23449,7 +23444,6 @@
       "batch-invitation": "你被邀请加入 {brandName} 上的 {organizationName} 和工作区",
       "workspace-invitation": "你被邀请加入 {brandName} 上的 {workspaceName}",
       "help-confirmation": "我们已收到你的请求",
-      "enterprise-subscription": "你的组织账单已在 {brandName} 激活",
       "plan-welcome": "你的 {planName} 层级已在 {brandName} 激活",
       "usage-threshold": "你接近 {brandName} 的月度预算",
       "free-tier-upgrade": "你当前层级接近包含用量上限",
@@ -23550,15 +23544,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "组织账单已激活",
-        "welcome": "欢迎，{userName}。",
-        "body": "你的组织账单层级已在 {brandName} 生效。现在你拥有更高容量、高级控制和组织范围访问权限。",
-        "cta": "访问你的账户",
-        "nextStepsTitle": "后续步骤",
-        "nextSteps": ["- 邀请团队成员加入组织", "- 配置工作区权限", "- 使用新限制开始构建工作流"],
-        "help": "需要入门帮助？回复此邮件，我们的团队会协助你。"
-      },
       "planWelcome": {
         "preview": "{brandName}：你的 {planName} 层级已激活",
         "title": "{planName} 层级已激活",

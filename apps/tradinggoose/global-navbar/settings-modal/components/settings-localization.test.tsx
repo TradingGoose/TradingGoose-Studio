@@ -24,6 +24,7 @@ vi.unmock('next-intl')
 
 const mocks = vi.hoisted(() => ({
   organization: null as Organization | null,
+  retainedDetail: null as Organization | null,
   publicTiers: [] as PublicBillingTierDisplay[],
   billing: null as Record<string, unknown> | null,
   refetch: vi.fn(),
@@ -45,7 +46,7 @@ vi.mock('@/hooks/queries/organization', () => {
   const mutation = () => ({ mutationFn: mocks.mutate })
   return {
     useOrganizations: () => ({ data: { activeOrganization: mocks.organization } }),
-    useOrganization: () => ({ data: mocks.organization, isLoading: false }),
+    useOrganization: () => ({ data: mocks.retainedDetail ?? mocks.organization, isLoading: false }),
     useOrganizationBilling: vi.fn(() => ({ data: mocks.billing, isLoading: false })),
     useOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
     useAvailableOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
@@ -109,6 +110,7 @@ describe('settings localization', () => {
     vi.clearAllMocks()
     mocks.publicTiers = []
     mocks.organization = null
+    mocks.retainedDetail = null
     mocks.billing = null
     queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
     container = document.createElement('div')
@@ -310,6 +312,7 @@ describe('settings localization', () => {
     mocks.organization = {
       id: 'org-1',
       name: 'Design team',
+      stripeCustomerId: 'cus_team',
       slug: 'design-team',
       createdAt: '2025-06-15T12:00:00Z',
       members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
@@ -331,7 +334,24 @@ describe('settings localization', () => {
       totalUsageLimit: 25,
     }
 
+    const request = vi.fn(async () =>
+      Response.json({ url: `${window.location.origin}/#billing-A` })
+    )
+    vi.stubGlobal('fetch', request)
     await render(locale, <TeamManagement />)
+    const portal = getClientMessages(locale).workspace.settingsModal.team.manageBilling
+    await act(async () => {
+      Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent === portal)!
+        .click()
+    })
+    expect(request).toHaveBeenCalledWith(
+      '/api/billing/portal',
+      expect.objectContaining({
+        body: JSON.stringify({ organizationId: 'org-1' }),
+      })
+    )
+    expect(window.location.hash).toBe('#billing-A')
 
     expect(container.textContent).toContain(title)
     expect(
@@ -345,6 +365,14 @@ describe('settings localization', () => {
       expect(container.textContent).not.toContain('Team ID:')
       expect(container.textContent).not.toContain('licensed seats')
     }
+    mocks.retainedDetail = mocks.organization
+    mocks.organization = { ...mocks.organization, id: 'org-2', stripeCustomerId: null }
+    await render(locale, <TeamManagement />)
+    expect(container.textContent).not.toContain(portal)
+    expect(request).toHaveBeenCalledWith(
+      '/api/billing/portal',
+      expect.objectContaining({ signal: expect.objectContaining({ aborted: true }) })
+    )
   })
 
   it('only submits the team plan after confirming the chosen seat count', async () => {
@@ -399,7 +427,7 @@ describe('settings localization', () => {
     await act(async () => confirm.click())
     expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ id: 'adjustable' }),
-      { organizationId: 'org-1', seats: 5 }
+      { organizationId: 'org-1', seats: 5, signal: expect.any(AbortSignal) }
     )
 
     mocks.billing = { ...mocks.billing, usedSeats: 6 }

@@ -1,8 +1,18 @@
-import { member, subscription, workspace } from '@tradinggoose/db'
-import { and, eq, or } from 'drizzle-orm'
+import {
+  idempotencyKey,
+  member,
+  organization,
+  pendingExecution,
+  subscription,
+  workflowExecutionLogs,
+  workspace,
+} from '@tradinggoose/db'
+import { and, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
+import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
@@ -107,27 +117,58 @@ async function hasOrganizationBilledWorkspaces(
   return rows.length > 0
 }
 
-async function hasBlockingOrganizationSubscription(
+async function hasUnresolvedOrganizationBilling(
   organizationId: string,
-  tx: OrganizationTransaction
+  customer: string,
+  records: Pick<typeof subscription.$inferSelect, 'id' | 'stripeSubscriptionId'>[]
 ): Promise<boolean> {
-  const rows = await tx
-    .select({ id: subscription.id })
-    .from(subscription)
-    .where(
-      and(
-        eq(subscription.referenceType, 'organization'),
-        eq(subscription.referenceId, organizationId),
-        or(
-          eq(subscription.status, 'active'),
-          eq(subscription.status, 'trialing'),
-          eq(subscription.cancelAtPeriodEnd, true)
-        )
-      )
+  const nativeIds = new Set(records.map((row) => row.id))
+  const stripeIds = new Set(
+    records.flatMap((row) => (row.stripeSubscriptionId ? [row.stripeSubscriptionId] : []))
+  )
+  const stripe = requireStripeClient()
+  for await (const session of stripe.checkout.sessions.list({
+    customer,
+    limit: 100,
+  })) {
+    if (
+      session.mode !== 'subscription' ||
+      session.metadata?.referenceId !== organizationId ||
+      !nativeIds.has(session.metadata?.subscriptionId ?? '')
     )
-    .limit(1)
-
-  return rows.length > 0
+      continue
+    if (session.status === 'expired') continue
+    if (session.status !== 'complete' || !session.subscription) return true
+    stripeIds.add(
+      typeof session.subscription === 'string' ? session.subscription : session.subscription.id
+    )
+  }
+  for (const id of stripeIds) {
+    const remote = await stripe.subscriptions.retrieve(id)
+    const customerId = typeof remote.customer === 'string' ? remote.customer : remote.customer.id
+    if (customerId !== customer || !['canceled', 'incomplete_expired'].includes(remote.status))
+      return true
+  }
+  // Native outside-Checkout subscriptions can precede their first webhook and local row.
+  for await (const remote of stripe.subscriptions.list({
+    customer,
+    status: 'all',
+    limit: 100,
+  })) {
+    if (!['canceled', 'incomplete_expired'].includes(remote.status)) return true
+  }
+  for await (const invoice of stripe.invoices.list({
+    customer,
+    limit: 100,
+  })) {
+    if (
+      invoice.status === 'open' ||
+      invoice.status === 'uncollectible' ||
+      (invoice.status === 'draft' && invoice.metadata?.settlementKey)
+    )
+      return true
+  }
+  return false
 }
 
 export async function assertOrganizationCanBeDeleted(
@@ -138,9 +179,92 @@ export async function assertOrganizationCanBeDeleted(
     throw new Error('Cannot delete an organization while workspaces are billed to it')
   }
 
-  if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
+  // Use cancellation's account-before-subscription order, including pending native Checkout rows.
+  const [team] = await tx
+    .select({ stripeCustomerId: organization.stripeCustomerId })
+    .from(organization)
+    .where(eq(organization.id, organizationId))
+    .for('no key update')
+  const records = await tx
+    .select({
+      id: subscription.id,
+      stripeSubscriptionId: subscription.stripeSubscriptionId,
+      referenceType: subscription.referenceType,
+      status: subscription.status,
+      cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+      metadata: subscription.metadata,
+    })
+    .from(subscription)
+    .where(eq(subscription.referenceId, organizationId))
+    .orderBy(subscription.id)
+    .for('update')
+  if (
+    records.some(
+      (row) =>
+        row.referenceType === 'organization' &&
+        (row.status === 'active' || row.status === 'trialing' || row.cancelAtPeriodEnd)
+    )
+  ) {
     throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
+  const [pending] = await tx
+    .select({ id: pendingExecution.id })
+    .from(pendingExecution)
+    .where(
+      sql`${pendingExecution.payload}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
+    )
+    .limit(1)
+  const logs = await tx
+    .select({
+      endedAt: workflowExecutionLogs.endedAt,
+      executionData: workflowExecutionLogs.executionData,
+    })
+    .from(workflowExecutionLogs)
+    .where(
+      sql`${workflowExecutionLogs.executionData}->'billing'->'context'->'billingOwner'->>'organizationId' = ${organizationId}`
+    )
+  const { hasUnsettledWorkflowUsage } = await import('@/lib/logs/execution/logging-factory')
+  const { unaccountedUsage, usagePeriodKey } = await import('@/lib/billing/usage-accrual')
+  const [measurement] = await tx
+    .select({ key: idempotencyKey.key })
+    .from(idempotencyKey)
+    .where(
+      and(
+        unaccountedUsage(),
+        sql`${idempotencyKey.result}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
+      )
+    )
+    .limit(1)
+  if (
+    pending ||
+    measurement ||
+    logs.some(hasUnsettledWorkflowUsage) ||
+    records.some((row) => {
+      const { usageSubscription, usageSettlements = {} } = (row.metadata ?? {}) as UsageMetadata
+      // Native cancellation can commit before Studio captures the current balance.
+      return (
+        (usageSubscription?.stripeSubscriptionId &&
+          !usageSettlements[usagePeriodKey(usageSubscription)]?.settled) ||
+        Object.values(usageSettlements).some((receipt) => !receipt.settled)
+      )
+    })
+  )
+    throw new Error('Cannot delete an organization with unfinished work or charges')
+  if (!team?.stripeCustomerId) return
+  let unresolved: boolean
+  try {
+    unresolved = await hasUnresolvedOrganizationBilling(
+      organizationId,
+      team.stripeCustomerId,
+      records
+    )
+  } catch {
+    throw new Error('Cannot verify organization billing; try deleting again later')
+  }
+  if (unresolved)
+    throw new Error(
+      'Cannot delete an organization while Checkout or subscription payment is unresolved'
+    )
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {

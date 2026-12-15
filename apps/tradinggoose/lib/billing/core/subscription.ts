@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { member, subscription, user, userStats } from '@tradinggoose/db/schema'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
 import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
@@ -13,6 +13,7 @@ import {
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
 import type { BillingTierSummary } from '@/lib/billing/types'
+import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getBaseUrl } from '@/lib/urls/utils'
 
@@ -73,84 +74,20 @@ export function getConfiguredPersonalUsageLimit(
   return Math.max(parsedCustomUsageLimit, minimumLimit)
 }
 
-/**
- * Give a billed user back the default tier when they hold no entitled subscription.
- *
- * Personal Stripe subscriptions reuse the user's default subscription row, so a cancellation
- * that Stripe reported but we failed to finish (a dropped `customer.subscription.deleted`,
- * or a settlement error part-way through one) leaves that single row non-entitled and every
- * billing read throwing. The local status is enough to act on: the row is not entitling
- * anyone, and the default tier is the floor rather than a revocation.
- *
- * Never throws - callers use it behind a normal read, so a repair failure must surface as
- * the original billing error rather than a new one.
- */
-async function restorePersonalEntitlement(
-  userId: string,
-  dbClient: Pick<typeof db, 'insert' | 'select'> = db
+export async function getActiveSubscriptionForReference(
+  reference: BillingReference,
+  dbClient: Pick<typeof db, 'insert' | 'select' | 'update'> = db
 ): Promise<SubscriptionWithTier | null> {
+  const active = await readEffectiveSubscription(reference, dbClient)
+  if (active || reference.referenceType !== 'user') return active
+  const userId = reference.referenceId
   try {
-    // With billing disabled there is no default tier to grant, and callers already treat a
-    // missing subscription as unlimited.
-    const { billingEnabled } = await getResolvedBillingSettings(dbClient)
-    if (!billingEnabled) {
-      return null
-    }
-
-    const restoredSubscription = await ensureDefaultUserSubscription(userId, dbClient)
-
-    logger.warn('Restored default personal subscription for a user left without one', {
-      userId,
-      subscriptionId: restoredSubscription.id,
-    })
-
-    return restoredSubscription
+    if (!(await getResolvedBillingSettings(dbClient)).billingEnabled) return null
+    return await ensureDefaultUserSubscription(userId, dbClient)
   } catch (error) {
     logger.error('Failed to restore default personal subscription', { userId, error })
     return null
   }
-}
-
-/**
- * Get the active subscription that currently governs a billing reference.
- */
-export async function getActiveSubscriptionForReference(
-  reference: BillingReference,
-  dbClient: Pick<typeof db, 'insert' | 'select'> = db
-): Promise<SubscriptionWithTier | null> {
-  const rows = await dbClient
-    .select()
-    .from(subscription)
-    .where(
-      and(
-        eq(subscription.referenceType, reference.referenceType),
-        eq(subscription.referenceId, reference.referenceId),
-        inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-      )
-    )
-
-  const hydratedSubscriptions = await hydrateSubscriptionsWithTiers(rows, dbClient)
-  const effectiveSubscription = selectEffectiveSubscription(hydratedSubscriptions)
-
-  if (effectiveSubscription || reference.referenceType !== 'user') {
-    return effectiveSubscription
-  }
-
-  return restorePersonalEntitlement(reference.referenceId, dbClient)
-}
-
-export async function requireActiveSubscriptionForReference(
-  reference: BillingReference
-): Promise<SubscriptionWithTier> {
-  const activeSubscription = await getActiveSubscriptionForReference(reference)
-
-  if (!activeSubscription?.tier) {
-    throw new MissingBillingSubscriptionError(
-      `No active subscription found for ${reference.referenceType} ${reference.referenceId}`
-    )
-  }
-
-  return activeSubscription
 }
 
 export async function getSubscriptionByStripeSubscriptionId(
@@ -169,35 +106,75 @@ export async function getSubscriptionByStripeSubscriptionId(
 export async function getEffectiveSubscription(
   userId: string
 ): Promise<SubscriptionWithTier | null> {
-  const personalSubscription = await getPersonalEffectiveSubscription(userId)
-  return personalSubscription ?? restorePersonalEntitlement(userId)
+  return getActiveSubscriptionForReference({ referenceType: 'user', referenceId: userId })
 }
 
-export async function getPersonalEffectiveSubscription(
+// Read-only callers must never restore a default under their own ledger locks.
+export function getPersonalEffectiveSubscription(
   userId: string,
   dbClient: Pick<typeof db, 'select'> = db
-): Promise<SubscriptionWithTier | null> {
-  const personalSubs = await dbClient
+) {
+  return readEffectiveSubscription({ referenceType: 'user', referenceId: userId }, dbClient)
+}
+
+async function readEffectiveSubscription(
+  reference: BillingReference,
+  dbClient: Pick<typeof db, 'select'>
+) {
+  const rows = await dbClient
     .select()
     .from(subscription)
     .where(
       and(
-        eq(subscription.referenceType, 'user'),
-        eq(subscription.referenceId, userId),
+        eq(subscription.referenceType, reference.referenceType),
+        eq(subscription.referenceId, reference.referenceId),
         inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
       )
     )
-  const hydratedSubscriptions = await hydrateSubscriptionsWithTiers(personalSubs, dbClient)
-  return selectEffectiveSubscription(hydratedSubscriptions)
+  return selectEffectiveSubscription(await hydrateSubscriptionsWithTiers(rows, dbClient))
 }
 
 export async function ensureDefaultUserSubscription(
   userId: string,
-  dbClient: Pick<typeof db, 'insert' | 'select'> = db
+  dbClient: Pick<typeof db, 'insert' | 'select' | 'update'> = db,
+  reason?: 'cancellation'
 ): Promise<SubscriptionWithTier> {
-  const existingSubscription = await getPersonalEffectiveSubscription(userId, dbClient)
-  if (existingSubscription) {
-    return existingSubscription
+  if (dbClient === db)
+    return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
+  const [previous] = await dbClient
+    .select()
+    .from(subscription)
+    .where(eq(subscription.id, `sub_default_${userId}`))
+    .for('update')
+  const existing = await getPersonalEffectiveSubscription(userId, dbClient)
+  if (existing) {
+    if (!reason || existing.stripeSubscriptionId || !existing.tier.isDefault) return existing
+    // A separate paid row can leave the default active with its old period already captured.
+    const receipts = (existing.metadata as UsageMetadata | null)?.usageSettlements
+    const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
+    if (!receipts?.[usagePeriodKey(existing)]) return existing
+  }
+
+  const metadata = previous?.metadata as UsageMetadata | null
+  const outgoing = metadata?.usageSubscription
+  // Checkout reuses the default row. Its grant stays live until activation closes the period.
+  let continuedStart: Date | undefined
+  if (outgoing?.tier.isDefault && !outgoing.stripeSubscriptionId && outgoing.periodStart) {
+    const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
+    if (!metadata?.usageSettlements?.[usagePeriodKey(outgoing)]) {
+      continuedStart = new Date(outgoing.periodStart)
+      if (previous.status === 'incomplete') return { ...outgoing, periodStart: continuedStart }
+    }
+  }
+  if (outgoing?.stripeSubscriptionId) {
+    const { snapshotSubscriptionUsage } = await import('@/lib/billing/usage-accrual')
+    await snapshotSubscriptionUsage(outgoing, dbClient)
+  }
+  if (outgoing?.stripeSubscriptionId || (reason === 'cancellation' && !continuedStart)) {
+    const { resetUserDefaultUsageToOnboardingAllowanceBalance } = await import(
+      '@/lib/billing/core/usage'
+    )
+    await resetUserDefaultUsageToOnboardingAllowanceBalance(userId, dbClient)
   }
 
   const defaultTier = await requireDefaultBillingTier(dbClient)
@@ -208,26 +185,39 @@ export async function ensureDefaultUserSubscription(
     referenceId: userId,
     stripeSubscriptionId: null,
     status: 'active',
-    periodStart: null,
+    periodStart: continuedStart ?? new Date(),
     periodEnd: null,
     cancelAtPeriodEnd: false,
     seats: null,
     trialStart: null,
     trialEnd: null,
-    metadata: { source: 'default-tier' },
   }
 
-  await dbClient
-    .insert(subscription)
-    .values({
-      ...defaultValues,
-      id: `sub_default_${userId}`,
-      stripeCustomerId: null,
-    })
-    .onConflictDoUpdate({
-      target: subscription.id,
-      set: defaultValues,
-    })
+  const usageSubscription = {
+    ...defaultValues,
+    id: `sub_default_${userId}`,
+    metadata: null,
+    tier: defaultTier,
+  }
+  if (previous) {
+    await dbClient
+      .update(subscription)
+      .set({
+        ...defaultValues,
+        metadata: sql`coalesce(${subscription.metadata}::jsonb, '{}'::jsonb) || ${JSON.stringify({ usageSubscription })}::jsonb`,
+      })
+      .where(eq(subscription.id, previous.id))
+  } else {
+    await dbClient
+      .insert(subscription)
+      .values({
+        ...defaultValues,
+        id: `sub_default_${userId}`,
+        stripeCustomerId: null,
+        metadata: { source: 'default-tier', usageSubscription },
+      })
+      .onConflictDoNothing({ target: subscription.id })
+  }
 
   const defaultSubscription = await getPersonalEffectiveSubscription(userId, dbClient)
   if (!defaultSubscription) {
@@ -293,7 +283,6 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
       db
         .select({
           currentPeriodCost: userStats.currentPeriodCost,
-          totalCost: userStats.totalCost,
           customUsageLimit: userStats.customUsageLimit,
           grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd,
         })
@@ -303,9 +292,7 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
     ])
 
     const stats = statsRecords[0]
-    const currentPeriodCost = Number.parseFloat(
-      (stats?.currentPeriodCost ?? stats?.totalCost)?.toString() || '0'
-    )
+    const currentPeriodCost = Number(stats?.currentPeriodCost ?? 0)
 
     if (!billingEnabled) {
       return {
@@ -340,105 +327,54 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
   }
 }
 
-/**
- * Send welcome email for active billing tiers
- */
-export async function sendBillingTierWelcomeEmail(subscriptionRecord: {
-  id: string
-  referenceType: 'user' | 'organization'
-  referenceId: string
-  tier?: SubscriptionWithTier['tier'] | null
-}): Promise<void> {
-  try {
-    const hydratedSubscription = subscriptionRecord?.tier
-      ? subscriptionRecord
-      : (
-          await hydrateSubscriptionsWithTiers(
-            await db
-              .select()
-              .from(subscription)
-              .where(eq(subscription.id, subscriptionRecord.id))
-              .limit(1)
-          )
-        )[0]
-    const tier = hydratedSubscription?.tier
-    if (!tier) {
-      return
-    }
-
-    const { getPlanWelcomeSubject, renderPlanWelcomeEmail } = await import(
-      '@/components/emails/render-email'
-    )
-    const { sendEmail } = await import('@/lib/email/mailer')
-    const { resolveEmailLocale } = await import('@/lib/email/locale')
-    const baseUrl = getBaseUrl()
-
-    if (hydratedSubscription.referenceType === 'user') {
-      const users = await db
-        .select({ id: user.id, email: user.email, name: user.name })
-        .from(user)
-        .where(eq(user.id, hydratedSubscription.referenceId))
-        .limit(1)
-
-      if (users.length === 0 || !users[0].email) {
-        return
-      }
-
-      const locale = await resolveEmailLocale({ userId: users[0].id, email: users[0].email })
-      const html = await renderPlanWelcomeEmail({
-        planName: getTierDisplayName(tier),
-        userName: users[0].name || undefined,
-        loginLink: `${baseUrl}/login`,
-        locale,
-      })
-
-      await sendEmail({
-        to: users[0].email,
-        subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
-        html,
-        emailType: 'updates',
-      })
-
-      logger.info('Billing tier welcome email sent successfully', {
-        userId: hydratedSubscription.referenceId,
-        email: users[0].email,
-        billingTier: tier.displayName,
-      })
-      return
-    }
-
-    const recipients = await db
-      .select({ id: user.id, email: user.email, name: user.name })
-      .from(member)
-      .innerJoin(user, eq(member.userId, user.id))
-      .where(eq(member.organizationId, hydratedSubscription.referenceId))
-
-    for (const recipient of recipients) {
-      if (!recipient.email) {
-        continue
-      }
-
-      const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email })
-      const html = await renderPlanWelcomeEmail({
-        planName: getTierDisplayName(tier),
-        userName: recipient.name || undefined,
-        loginLink: `${baseUrl}/login`,
-        locale,
-      })
-
-      await sendEmail({
-        to: recipient.email,
-        subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
-        html,
-        emailType: 'updates',
-      })
-    }
-  } catch (error) {
-    logger.error('Failed to send billing tier welcome email', {
-      error,
-      subscriptionId: subscriptionRecord.id,
-      billingTier: subscriptionRecord.tier?.displayName,
+/** Prepare every welcome message before committing subscription initialization. */
+export async function prepareBillingTierWelcomeEmail(
+  subscriptionRecord: {
+    id: string
+    referenceType: 'user' | 'organization'
+    referenceId: string
+    tier: SubscriptionWithTier['tier']
+  },
+  store: Pick<typeof db, 'select'>
+): Promise<() => Promise<void>> {
+  const { tier } = subscriptionRecord
+  const { getPlanWelcomeSubject, renderPlanWelcomeEmail } = await import(
+    '@/components/emails/render-email'
+  )
+  const { sendEmail } = await import('@/lib/email/mailer')
+  const { resolveEmailLocale } = await import('@/lib/email/locale')
+  const baseUrl = getBaseUrl()
+  const fields = { id: user.id, email: user.email, name: user.name }
+  const recipients =
+    subscriptionRecord.referenceType === 'user'
+      ? await store
+          .select(fields)
+          .from(user)
+          .where(eq(user.id, subscriptionRecord.referenceId))
+          .limit(1)
+      : await store
+          .select(fields)
+          .from(member)
+          .innerJoin(user, eq(member.userId, user.id))
+          .where(eq(member.organizationId, subscriptionRecord.referenceId))
+  const messages: Parameters<typeof sendEmail>[0][] = []
+  for (const recipient of recipients) {
+    if (!recipient.email) continue
+    const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email }, store)
+    const html = await renderPlanWelcomeEmail({
+      planName: getTierDisplayName(tier),
+      userName: recipient.name || undefined,
+      loginLink: `${baseUrl}/login`,
+      locale,
     })
-    throw error
+    messages.push({
+      to: recipient.email,
+      subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
+      html,
+      emailType: 'updates',
+    })
+  }
+  return async () => {
+    for (const message of messages) await sendEmail(message)
   }
 }

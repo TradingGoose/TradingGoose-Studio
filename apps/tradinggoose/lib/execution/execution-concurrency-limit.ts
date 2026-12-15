@@ -1,10 +1,7 @@
+import { db } from '@tradinggoose/db'
 import { AuthType } from '@/lib/auth/hybrid'
-import {
-  MissingBillingSubscriptionError,
-  requireActiveSubscriptionForReference,
-} from '@/lib/billing/core/subscription'
+import { MissingBillingSubscriptionError } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import type { BillingReference, BillingScopeType, BillingTierRecord } from '@/lib/billing/tiers'
 import {
   getBillingContextResolutionMessage,
   resolveWorkflowBillingContext,
@@ -12,7 +9,6 @@ import {
   toRateLimitBillingScope,
 } from '@/lib/billing/workspace-billing'
 import { isProd } from '@/lib/environment'
-import { createLogger } from '@/lib/logs/console/logger'
 import type { TriggerType } from '@/services/queue'
 
 type ExecutionLogger = {
@@ -20,8 +16,6 @@ type ExecutionLogger = {
 }
 
 type ExecutionBillingContext = Awaited<ReturnType<typeof resolveWorkspaceBillingContext>>
-
-const logger = createLogger('ExecutionConcurrencyLimit')
 
 export class ExecutionGateError extends Error {
   statusCode: number
@@ -33,28 +27,37 @@ export class ExecutionGateError extends Error {
   }
 }
 
-export async function resolveServerExecutionBillingContext(params: {
-  actorUserId: string
-  workflowId?: string | null
-  workspaceId?: string | null
-  logger?: ExecutionLogger
-  requestId?: string
-  source?: string
-}): Promise<ExecutionBillingContext | null> {
-  if (!(await isBillingEnabledForRuntime())) {
+export async function resolveServerExecutionBillingContext(
+  params: {
+    actorUserId: string
+    workflowId?: string | null
+    workspaceId?: string | null
+    logger?: ExecutionLogger
+    requestId?: string
+    source?: string
+  },
+  store: Pick<typeof db, 'insert' | 'select' | 'update'> = db
+): Promise<ExecutionBillingContext | null> {
+  if (!(await isBillingEnabledForRuntime(store))) {
     return null
   }
 
   try {
     return params.workflowId
-      ? await resolveWorkflowBillingContext({
-          workflowId: params.workflowId,
-          actorUserId: params.actorUserId,
-        })
-      : await resolveWorkspaceBillingContext({
-          workspaceId: params.workspaceId,
-          actorUserId: params.actorUserId,
-        })
+      ? await resolveWorkflowBillingContext(
+          {
+            workflowId: params.workflowId,
+            actorUserId: params.actorUserId,
+          },
+          store
+        )
+      : await resolveWorkspaceBillingContext(
+          {
+            workspaceId: params.workspaceId,
+            actorUserId: params.actorUserId,
+          },
+          store
+        )
   } catch (error) {
     if (!isProd && error instanceof MissingBillingSubscriptionError) {
       params.logger?.warn(
@@ -82,66 +85,6 @@ export async function resolveServerExecutionBillingContext(params: {
         error,
       }
     )
-    throw new ExecutionGateError(getBillingContextResolutionMessage(error))
-  }
-}
-
-function getBillingReferenceForScope(params: {
-  scopeId: string
-  scopeType: string
-}): BillingReference {
-  if (params.scopeType === 'user' || params.scopeType === 'organization') {
-    return {
-      referenceType: params.scopeType,
-      referenceId: params.scopeId,
-    }
-  }
-
-  if (params.scopeType === 'organization_member') {
-    const [organizationId, userId] = params.scopeId.split(':')
-    if (!organizationId || !userId) {
-      throw new Error(`Invalid organization member billing scope: ${params.scopeId}`)
-    }
-    return {
-      referenceType: 'organization',
-      referenceId: organizationId,
-    }
-  }
-
-  throw new Error(`Unsupported billing scope type: ${params.scopeType}`)
-}
-
-export async function resolveServerExecutionBillingTierForScope(params: {
-  scopeId: string
-  scopeType: BillingScopeType | string
-}): Promise<BillingTierRecord | null> {
-  if (!(await isBillingEnabledForRuntime())) {
-    return null
-  }
-
-  try {
-    const subscription = await requireActiveSubscriptionForReference(
-      getBillingReferenceForScope(params)
-    )
-
-    return subscription.tier
-  } catch (error) {
-    if (!isProd && error instanceof MissingBillingSubscriptionError) {
-      logger.warn(
-        '[execution] Failed to resolve execution billing tier; continuing without concurrency limits in local development',
-        {
-          scopeId: params.scopeId,
-          scopeType: params.scopeType,
-          error,
-        }
-      )
-      return null
-    }
-
-    if (!isProd) {
-      throw error
-    }
-
     throw new ExecutionGateError(getBillingContextResolutionMessage(error))
   }
 }
@@ -175,7 +118,7 @@ export async function enforceServerExecutionRateLimit(params: {
     billingContext.subscription,
     triggerType,
     params.isAsync,
-    toRateLimitBillingScope(billingContext, params.actorUserId)
+    toRateLimitBillingScope(billingContext)
   )
 
   if (!rateLimitCheck.allowed) {

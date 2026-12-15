@@ -1,99 +1,81 @@
-import { db } from '@tradinggoose/db'
+import type { db } from '@tradinggoose/db'
 import { organization, subscription, systemBillingTier, user } from '@tradinggoose/db/schema'
 import { and, eq, inArray, or } from 'drizzle-orm'
 import type Stripe from 'stripe'
-import { createLogger } from '@/lib/logs/console/logger'
+import type { SubscriptionRecord } from '@/lib/billing/tiers'
 
-const logger = createLogger('BillingTierPersistence')
+const timestamp = (seconds: number | null) => (seconds == null ? null : new Date(seconds * 1000))
 
-function getStripeRecurringPriceIds(stripeSubscription: Stripe.Subscription) {
-  return Array.from(
-    new Set(
-      stripeSubscription.items.data
-        .filter((item) => Boolean(item.price?.recurring))
-        .map((item) => item.price.id)
-        .filter(Boolean)
-    )
-  )
-}
+export async function syncSubscriptionBillingTierFromStripeSubscription(
+  record: Pick<SubscriptionRecord, 'id' | 'referenceId'>,
+  remote: Stripe.Subscription,
+  store: Pick<typeof db, 'select' | 'update'>,
+  refreshCreation = false
+) {
+  const recurring = remote.items.data.filter((item) => item.price.recurring)
+  const prices = recurring.map((item) => item.price.id)
+  if (!prices.length) throw new Error(`Stripe subscription ${remote.id} has no recurring price`)
 
-export async function syncSubscriptionBillingTierFromStripeSubscription(input: {
-  subscriptionId: string
-  stripeSubscription: Stripe.Subscription
-}) {
-  const stripePriceIds = getStripeRecurringPriceIds(input.stripeSubscription)
-  if (stripePriceIds.length === 0) {
-    throw new Error(`Stripe subscription ${input.stripeSubscription.id} has no recurring price`)
-  }
-
-  const tiers = await db
-    .select({
-      id: systemBillingTier.id,
-      displayName: systemBillingTier.displayName,
-      ownerType: systemBillingTier.ownerType,
-    })
+  const tiers = await store
+    .select()
     .from(systemBillingTier)
     .where(
       and(
         inArray(systemBillingTier.status, ['active', 'archived']),
         or(
-          inArray(systemBillingTier.stripeMonthlyPriceId, stripePriceIds),
-          inArray(systemBillingTier.stripeYearlyPriceId, stripePriceIds)
+          inArray(systemBillingTier.stripeMonthlyPriceId, prices),
+          inArray(systemBillingTier.stripeYearlyPriceId, prices)
         )
       )
     )
     .limit(2)
-
-  if (tiers.length !== 1) {
-    logger.error('Stripe subscription did not resolve to exactly one billing tier', {
-      stripeSubscriptionId: input.stripeSubscription.id,
-      stripePriceIds,
-      billingTierIds: tiers.map((tier) => tier.id),
-    })
-    throw new Error(
-      `Stripe subscription ${input.stripeSubscription.id} matched ${tiers.length} billing tiers`
-    )
-  }
+  if (tiers.length !== 1)
+    throw new Error(`Stripe subscription ${remote.id} matched ${tiers.length} billing tiers`)
   const [tier] = tiers
+  const items = recurring.filter(
+    ({ price }) => price.id === tier.stripeMonthlyPriceId || price.id === tier.stripeYearlyPriceId
+  )
+  if (items.length !== 1)
+    throw new Error(`Stripe subscription ${remote.id} must have one tier price item`)
+
+  const team = tier.ownerType === 'organization'
+  const owner = team ? organization : user
+  const [reference] = await store
+    .select({ stripeCustomerId: owner.stripeCustomerId })
+    .from(owner)
+    .where(eq(owner.id, record.referenceId))
+    .limit(1)
+  if (!reference)
+    throw new Error(
+      `Subscription ${record.id} does not reference ${team ? 'an organization' : 'a user'}`
+    )
   const stripeCustomerId =
-    typeof input.stripeSubscription.customer === 'string'
-      ? input.stripeSubscription.customer
-      : input.stripeSubscription.customer.id
+    typeof remote.customer === 'string' ? remote.customer : remote.customer.id
+  if (!stripeCustomerId || reference.stripeCustomerId !== stripeCustomerId)
+    throw new Error('Subscription Customer does not match native canonical Customer')
 
-  const [subscriptionRecord] = await db
-    .select({ referenceId: subscription.referenceId })
-    .from(subscription)
-    .where(eq(subscription.id, input.subscriptionId))
-    .limit(1)
-  if (!subscriptionRecord) {
-    throw new Error(`Subscription ${input.subscriptionId} does not exist`)
-  }
-
-  const referenceTable = tier.ownerType === 'organization' ? organization : user
-  const [referenceRecord] = await db
-    .select({ id: referenceTable.id })
-    .from(referenceTable)
-    .where(eq(referenceTable.id, subscriptionRecord.referenceId))
-    .limit(1)
-  if (!referenceRecord) {
-    const referenceLabel = tier.ownerType === 'organization' ? 'an organization' : 'a user'
-    throw new Error(`Subscription ${input.subscriptionId} does not reference ${referenceLabel}`)
-  }
-
-  await db
-    .update(subscription)
-    .set({
-      billingTierId: tier.id,
-      referenceType: tier.ownerType,
-      stripeCustomerId,
-    })
-    .where(eq(subscription.id, input.subscriptionId))
-
-  logger.info('Synchronized subscription billing tier', {
-    subscriptionId: input.subscriptionId,
+  const [item] = items
+  const changes = {
     billingTierId: tier.id,
-    billingTier: tier.displayName,
-  })
-
-  return tier
+    referenceType: tier.ownerType,
+    stripeCustomerId,
+    ...(refreshCreation && {
+      plan: tier.id,
+      status: remote.status,
+      seats: item.quantity ?? 1,
+      periodStart: timestamp(item.current_period_start),
+      periodEnd: timestamp(item.current_period_end),
+      billingInterval: item.price.recurring!.interval,
+      trialStart: timestamp(remote.trial_start),
+      trialEnd: timestamp(remote.trial_end),
+      cancelAtPeriodEnd: remote.cancel_at_period_end,
+      cancelAt: timestamp(remote.cancel_at),
+      canceledAt: timestamp(remote.canceled_at),
+      endedAt: timestamp(remote.ended_at),
+      stripeScheduleId:
+        typeof remote.schedule === 'string' ? remote.schedule : (remote.schedule?.id ?? null),
+    }),
+  }
+  await store.update(subscription).set(changes).where(eq(subscription.id, record.id))
+  return { ...changes, tier }
 }

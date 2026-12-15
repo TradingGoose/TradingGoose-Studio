@@ -13,7 +13,7 @@ export function createBackgroundExecutionTask(
     run: async (
       payload: Pick<
         PendingExecutionTaskPayload,
-        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType' | 'source'
+        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType' | 'source' | 'billingContext'
       >,
       { signal }
     ) => {
@@ -22,7 +22,11 @@ export function createBackgroundExecutionTask(
       const { executePendingExecutionRun } = await import('./pending-execution-worker')
       const execute = () =>
         executePendingExecutionRun(
-          { pendingExecutionId: payload.pendingExecutionId, executionType },
+          {
+            pendingExecutionId: payload.pendingExecutionId,
+            executionType,
+            billingContext: payload.billingContext,
+          },
           signal
         )
       const { withPendingWorkflowExecution, isWorkflowPendingExecution } = await import(

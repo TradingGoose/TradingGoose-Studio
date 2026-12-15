@@ -11,42 +11,25 @@ const state = vi.hoisted(() => ({
   readChild: vi.fn(),
   isCancellationRequested: vi.fn(),
   settleUsage: vi.fn(),
+  admission: vi.fn().mockResolvedValue([]),
+  rowLock: vi.fn(),
   notifyUsage: vi.fn(),
   children: [] as Record<string, any>[],
   authorizationRows: new Map<object, Record<string, unknown>[]>(),
 }))
 
-vi.mock('@tradinggoose/db/schema', () => ({
-  workflow: { id: 'id', workspaceId: 'workspaceId' },
-  workspace: {
-    id: 'id',
-    ownerId: 'ownerId',
-    billingOwnerType: 'billingOwnerType',
-    billingOwnerOrganizationId: 'billingOwnerOrganizationId',
-  },
-  permissions: {
-    permissionType: 'permissionType',
-    userId: 'userId',
-    entityType: 'entityType',
-    entityId: 'entityId',
-  },
-  user: {},
-  workflowExecutionLogs: {
-    id: 'id',
-    executionId: 'executionId',
-    workflowId: 'workflowId',
-    workspaceId: 'workspaceId',
-    endedAt: 'endedAt',
-    executionData: 'executionData',
-  },
-}))
-vi.mock('drizzle-orm', () => ({
-  eq: (key: string, value: unknown) => (row: Record<string, unknown>) => row[key] === value,
+const columnKey = (field: { name: string }) =>
+  field.name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+vi.mock('drizzle-orm', async (original) => ({
+  ...(await original<object>()),
+  eq: (field: { name: string }, value: unknown) => (row: Record<string, unknown>) =>
+    row[columnKey(field)] === value,
   and:
     (...conditions: Array<(row: Record<string, unknown>) => boolean>) =>
     (row: Record<string, unknown>) =>
       conditions.every((condition) => condition(row)),
-  isNull: (key: string) => (row: Record<string, unknown>) => row[key] === null,
+  isNull: (field: { name: string }) => (row: Record<string, unknown>) =>
+    row[columnKey(field)] === null,
   sql:
     (strings: TemplateStringsArray, ...values: unknown[]) =>
     (row: Record<string, any>) => {
@@ -70,7 +53,10 @@ vi.mock('drizzle-orm', () => ({
 vi.mock('@tradinggoose/db', () => {
   const rows = () => [state.log, ...state.children]
   const store = {
-    select: (columns?: Record<string, string | ((row: Record<string, unknown>) => unknown)>) => {
+    execute: state.admission,
+    select: (
+      columns?: Record<string, { name: string } | ((row: Record<string, unknown>) => unknown)>
+    ) => {
       let table: object
       let predicate = (_row: Record<string, unknown>) => true
       const read = () => {
@@ -82,7 +68,7 @@ vi.mock('@tradinggoose/db', () => {
           Object.fromEntries(
             Object.entries(columns).map(([key, field]) => [
               key,
-              typeof field === 'function' ? field(row) : row[field],
+              typeof field === 'function' ? field(row) : row[columnKey(field)],
             ])
           )
         )
@@ -96,7 +82,10 @@ vi.mock('@tradinggoose/db', () => {
           predicate = value
           return chain
         },
-        for: () => chain,
+        for: (mode: string) => {
+          state.rowLock(table, mode)
+          return chain
+        },
         limit: () => chain,
         then: (resolve: (value: unknown) => unknown) => Promise.resolve(read()).then(resolve),
       }
@@ -145,7 +134,7 @@ vi.mock('@/lib/execution/workflow-execution-events', () => ({
 }))
 vi.mock('@/lib/utils-server', () => ({
   encryptSecret: async (value: string) => ({ encrypted: `encrypted:${value}` }),
-  decryptSecret: async (value: string) => ({ decrypted: value.slice('encrypted:'.length) }),
+  decryptSecret: vi.fn(async (value: string) => ({ decrypted: value.slice('encrypted:'.length) })),
 }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://studio.test' }))
 vi.mock('@/lib/logs/execution/logger', () => ({
@@ -156,7 +145,13 @@ vi.mock('@/lib/logs/execution/logger', () => ({
 }))
 
 import { db } from '@tradinggoose/db'
-import { permissions, workflow, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
+import {
+  member,
+  permissions,
+  workflow,
+  workflowExecutionLogs,
+  workspace,
+} from '@tradinggoose/db/schema'
 import { createPublicExecutionResult } from '@/lib/workflows/execution-result'
 import {
   claimWorkflowCheckpoint,
@@ -230,7 +225,11 @@ describe('durable workflow checkpoint lifecycle', () => {
       workspaceId: 'workspace',
       endedAt: null,
       level: 'info',
-      executionData: { environment: { userId: 'original' }, preserved: 'metadata' },
+      executionData: {
+        billing: { context: null },
+        environment: { userId: 'original' },
+        preserved: 'metadata',
+      },
     }
     state.children = []
     state.authorizationRows.clear()
@@ -462,8 +461,35 @@ describe('durable workflow checkpoint lifecycle', () => {
     expect((await submit('first', { approved: false }, 2)).status).toBe('queued')
   })
 
+  it('A17 preserves independent write access after team departure', async () => {
+    await save()
+    await submit()
+    state.authorizationRows.set(workspace, [
+      {
+        id: 'workspace',
+        ownerId: 'original',
+        billingOwnerType: 'organization',
+        billingOwnerOrganizationId: 'team',
+      },
+    ])
+    state.authorizationRows.set(member, [{ userId: 'B', organizationId: 'team', role: 'owner' }])
+    state.authorizationRows.set(permissions, [
+      {
+        userId: 'original',
+        entityType: 'workspace',
+        entityId: 'workspace',
+        permissionType: 'admin',
+      },
+    ])
+    const { decryptSecret } = await import('@/lib/utils-server')
+    vi.mocked(decryptSecret).mockClear()
+    await expect(save()).resolves.toMatchObject({ revision: 1 })
+    await expect(claim()).resolves.toMatchObject({ userId: 'original', workspaceId: 'workspace' })
+    expect(decryptSecret).toHaveBeenCalledOnce()
+  })
+
   it.each(['owner', 'write', 'read', 'none'])(
-    'authorizes %s access on the claim connection without borrowing from an exhausted pool',
+    'authorizes %s access on checkpoint save and claim without borrowing from an exhausted pool',
     async (permission) => {
       await save()
       await submit()
@@ -485,8 +511,10 @@ describe('durable workflow checkpoint lifecycle', () => {
       })
       try {
         if (permission === 'owner' || permission === 'write') {
+          await expect(save()).resolves.toMatchObject({ revision: 1 })
           await expect(claim()).resolves.toMatchObject({ userId: 'original', snapshot })
         } else {
+          await expect(save()).rejects.toThrow('no longer has workflow access')
           await expect(claim()).rejects.toThrow('no longer has workflow access')
         }
         expect(pool).not.toHaveBeenCalled()
@@ -498,6 +526,30 @@ describe('durable workflow checkpoint lifecycle', () => {
       }
     }
   )
+
+  it('checks committed access after waiting for revocation and before locking the checkpoint log', async () => {
+    state.admission.mockImplementationOnce(async () => {
+      state.authorizationRows.set(workspace, [{ ...personalWorkspace, ownerId: 'other' }])
+      return []
+    })
+    await expect(save()).rejects.toThrow('no longer has workflow access')
+    expect(state.rowLock.mock.calls).toEqual([[workspace, 'share']])
+    state.rowLock.mockClear()
+    state.authorizationRows.set(workspace, [personalWorkspace])
+    expect(state.settleUsage).not.toHaveBeenCalled()
+    await save()
+    expect(state.rowLock.mock.calls).toEqual([
+      [workspace, 'share'],
+      [workflowExecutionLogs, 'update'],
+    ])
+  })
+
+  it('does not publish a first pause or usage when its workspace has disappeared', async () => {
+    state.authorizationRows.set(workspace, [])
+    await expect(save()).rejects.toThrow('no longer has workflow access')
+    expect(state.log.executionData.checkpoint).toBeUndefined()
+    expect(state.settleUsage).not.toHaveBeenCalled()
+  })
 
   it('uses existing terminal log state after logger cleanup without reviving a checkpoint', async () => {
     state.log.endedAt = new Date()

@@ -1,9 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { type NextRequest, NextResponse } from 'next/server'
 import { checkInternalAuth } from '@/lib/auth/hybrid'
-import { executeFunctionRequest } from '@/lib/function/execution'
+import { executeFunctionRequest, recoverFunctionRequest } from '@/lib/function/execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
-import { generateRequestId } from '@/lib/utils'
 import { readWorkflowById } from '@/lib/workflows/utils'
 
 export const dynamic = 'force-dynamic'
@@ -13,7 +13,7 @@ export const maxDuration = 210
 const logger = createLogger('FunctionExecuteAPI')
 
 export async function POST(req: NextRequest) {
-  const requestId = generateRequestId()
+  let requestId: string = randomUUID()
   const startTime = Date.now()
   const buildOutput = (result: unknown, executionTime: number, outputStdout = '') => ({
     result,
@@ -29,6 +29,7 @@ export async function POST(req: NextRequest) {
   ) =>
     NextResponse.json(
       {
+        requestId,
         success: false,
         error,
         output: buildOutput(null, executionTime, outputStdout),
@@ -62,24 +63,38 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const workflow = workflowId ? await readWorkflowById(workflowId) : null
-    if (workflowId && !workflow?.workspaceId) {
-      return respondFailure('Workflow not found', Date.now() - startTime, 404)
+    const payload = {
+      ...body,
+      workflowId: workflowId || undefined,
+      executionId:
+        auth.internalWorkflowExecution?.parentWorkflowId === workflowId
+          ? auth.internalWorkflowExecution?.parentExecutionId
+          : undefined,
+      workspaceId,
+      userId: auth.userId,
+      requestId,
     }
-
-    const executionWorkspaceId = workflow?.workspaceId ?? workspaceId
-    const access = await checkWorkspaceAccess(executionWorkspaceId, auth.userId)
+    if (body.requestId !== undefined) {
+      if (typeof body.requestId !== 'string' || !body.requestId.trim())
+        return respondFailure('Invalid Function request ID', Date.now() - startTime, 400)
+      requestId = body.requestId
+      const recovered = await recoverFunctionRequest({ ...payload, requestId })
+      return recovered
+        ? NextResponse.json(recovered.body, { status: recovered.statusCode })
+        : respondFailure('Measured Function invocation not found', Date.now() - startTime, 404)
+    }
+    if (workflowId) {
+      const workflow = await readWorkflowById(workflowId)
+      if (!workflow?.workspaceId)
+        return respondFailure('Workflow not found', Date.now() - startTime, 404)
+      payload.workspaceId = workflow.workspaceId
+    }
+    const access = await checkWorkspaceAccess(payload.workspaceId, auth.userId)
     if (!access.canWrite) {
       return respondFailure('Access denied', Date.now() - startTime, 403)
     }
 
-    const result = await executeFunctionRequest({
-      ...body,
-      workflowId: workflow?.id,
-      workspaceId: executionWorkspaceId,
-      userId: auth.userId,
-      requestId,
-    })
+    const result = await executeFunctionRequest(payload)
 
     return NextResponse.json(result.body, { status: result.statusCode })
   } catch (error: any) {
@@ -89,6 +104,10 @@ export async function POST(req: NextRequest) {
       executionTime: Date.now() - startTime,
     })
 
-    return respondFailure(error.message || 'Function execution failed', Date.now() - startTime, 500)
+    return respondFailure(
+      error.message || 'Function execution failed',
+      Date.now() - startTime,
+      error.status ?? 500
+    )
   }
 }

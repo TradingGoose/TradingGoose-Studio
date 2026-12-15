@@ -1,6 +1,8 @@
 /** @vitest-environment jsdom */
 
 import { act } from 'react'
+import { stripeClient } from '@better-auth/stripe/client'
+import { createAuthClient } from 'better-auth/client'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BillingUpgradeTarget } from './upgrade'
@@ -96,6 +98,7 @@ describe('useSubscriptionUpgrade', () => {
     container?.remove()
     container = null
     globalThis.fetch = originalFetch
+    window.history.replaceState({}, '', '/')
   })
 
   it('throws Better Auth upgrade result errors', async () => {
@@ -112,7 +115,31 @@ describe('useSubscriptionUpgrade', () => {
       referenceId: 'org-1',
       seats: 7,
     })
-    expect(mockUpgrade.mock.calls[0]?.[0]).not.toHaveProperty('customerType')
+    expect(mockUpgrade.mock.calls[0]?.[0]).toHaveProperty('customerType', 'organization')
+    expect(mockInvalidateQueries).not.toHaveBeenCalled()
+  })
+
+  it('C4 preserves personal native upgrade navigation', async () => {
+    const transport = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(init!.body as string)
+      expect(body).toMatchObject({ referenceId: 'user-1', customerType: 'user' })
+      expect(body).not.toHaveProperty('disableRedirect')
+      return Response.json({ url: `${window.location.origin}/#personal`, redirect: true })
+    })
+    globalThis.fetch = transport
+    const client = createAuthClient({
+      baseURL: window.location.origin,
+      plugins: [stripeClient({ subscription: true })],
+    })
+    mockUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
+    await handleUpgrade!({
+      ...organizationTarget,
+      ownerType: 'user',
+      usageScope: 'individual',
+      seatMode: 'fixed',
+    })
+    expect(transport).toHaveBeenCalledOnce()
+    expect(window.location.hash).toBe('#personal')
     expect(mockInvalidateQueries).not.toHaveBeenCalled()
   })
 })

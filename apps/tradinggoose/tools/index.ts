@@ -634,6 +634,7 @@ export async function executeTool(
     const duration = endTime.getTime() - startTime.getTime()
     return {
       success: false,
+      ...(typeof error?.requestId === 'string' ? { requestId: error.requestId } : {}),
       output: { ...errorDetails, ...getFailureAccounting(error) },
       error: errorMessage,
       timing: {
@@ -795,6 +796,8 @@ async function executeToolRequest(
       }
 
       const errorToTransform = createTransformedErrorFromErrorInfo(errorInfo, tool.errorExtractor)
+      if (typeof errorData?.requestId === 'string')
+        Object.assign(errorToTransform, { requestId: errorData.requestId })
 
       logger.error(`[${requestId}] Internal API error for ${toolId}:`, {
         status: errorInfo.status,

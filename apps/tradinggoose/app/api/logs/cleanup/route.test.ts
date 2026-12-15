@@ -10,6 +10,8 @@ const {
   mockSelect,
   mockOldLogsWhere,
   mockOldLogsLimit,
+  mockFreshLog,
+  mockSettle,
   mockSnapshotCleanup,
   mockDeleteWhere,
   mockDeleteReturning,
@@ -33,6 +35,8 @@ const {
     mockSelect,
     mockOldLogsWhere,
     mockOldLogsLimit,
+    mockFreshLog: vi.fn(),
+    mockSettle: vi.fn(),
     mockSnapshotCleanup,
     mockDeleteWhere,
     mockDeleteReturning,
@@ -49,32 +53,18 @@ vi.mock('@tradinggoose/db', () => ({
   orderHistoryTable: mockOrderHistoryTable,
 }))
 
-vi.mock('@tradinggoose/db/schema', () => ({
-  workspace: {
-    id: 'workspace.id',
-    ownerId: 'workspace.ownerId',
-  },
-  workflowExecutionLogs: {
-    cost: 'workflowExecutionLogs.cost',
-    createdAt: 'workflowExecutionLogs.createdAt',
-    endedAt: 'workflowExecutionLogs.endedAt',
-    executionData: 'workflowExecutionLogs.executionData',
-    executionId: 'workflowExecutionLogs.executionId',
-    files: 'workflowExecutionLogs.files',
-    id: 'workflowExecutionLogs.id',
-    level: 'workflowExecutionLogs.level',
-    startedAt: 'workflowExecutionLogs.startedAt',
-    stateSnapshotId: 'workflowExecutionLogs.stateSnapshotId',
-    totalDurationMs: 'workflowExecutionLogs.totalDurationMs',
-    trigger: 'workflowExecutionLogs.trigger',
-    workflowId: 'workflowExecutionLogs.workflowId',
-    workspaceId: 'workflowExecutionLogs.workspaceId',
-  },
-  workflowLogWebhookDelivery: {
-    executionId: 'workflowLogWebhookDelivery.executionId',
-    status: 'workflowLogWebhookDelivery.status',
-  },
-}))
+vi.mock('@tradinggoose/db/schema', () => {
+  const table = (name: string, fields: string) =>
+    Object.fromEntries(fields.split(' ').map((field) => [field, `${name}.${field}`]))
+  return {
+    workspace: table('workspace', 'id ownerId'),
+    workflowExecutionLogs: table(
+      'workflowExecutionLogs',
+      'cost createdAt endedAt executionData executionId files id level startedAt stateSnapshotId totalDurationMs trigger workflowId workspaceId'
+    ),
+    workflowLogWebhookDelivery: table('workflowLogWebhookDelivery', 'executionId status'),
+  }
+})
 
 vi.mock('drizzle-orm', () => ({
   and: vi.fn((...conditions: unknown[]) => ({ conditions, type: 'and' })),
@@ -123,6 +113,10 @@ vi.mock('@/lib/logs/execution/snapshot/service', () => ({
   },
 }))
 
+vi.mock('@/lib/logs/execution/logger', () => ({
+  executionLogger: { settleWorkflowExecutionUsage: mockSettle },
+}))
+
 vi.mock('@/lib/mastra/agent-history', () => ({ deleteAgentHistory: mockNativeCleanup }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: mockDeleteFile }))
 
@@ -145,15 +139,20 @@ describe('logs cleanup route', () => {
     vi.clearAllMocks()
     mockSelect.mockImplementation((fields) => ({
       from: () =>
-        fields.id === 'workspace.id'
+        fields?.id === 'workspace.id'
           ? Promise.resolve([{ id: 'workspace-1', ownerId: 'user-1' }])
-          : { where: mockOldLogsWhere },
+          : fields
+            ? { where: mockOldLogsWhere }
+            : { where: () => ({ limit: mockFreshLog }) },
     }))
+    mockFreshLog.mockReset().mockResolvedValue([])
+    mockSettle.mockReset().mockResolvedValue(undefined)
     mockOldLogsLimit.mockReset().mockResolvedValue([])
     mockSnapshotCleanup.mockResolvedValue(0)
     mockNativeCleanup.mockReset().mockResolvedValue(undefined)
     mockDeleteFile.mockReset().mockResolvedValue(undefined)
     mockDeleteReturning.mockReset().mockResolvedValue([{ id: 'finished-log' }])
+    mockDeleteWhere.mockReset().mockImplementation(() => ({ returning: mockDeleteReturning }))
   })
 
   it('deletes by durable workspace scope while excluding order-linked logs', async () => {
@@ -222,6 +221,14 @@ describe('logs cleanup route', () => {
           },
         },
       ]
+      for (const log of candidates) {
+        log.executionData.billing = {
+          context: null,
+          nativeUsage: { disabled: { cost: { total: 2, status: 'reported' } } },
+        }
+        if (log.endedAt && (log.id !== 'child-log' || parentFinished))
+          mockFreshLog.mockResolvedValueOnce([structuredClone(log)])
+      }
       mockOldLogsLimit.mockImplementation(async () => {
         const [where] = mockOldLogsWhere.mock.calls[0] as unknown as [unknown]
         const guards = collectConditions(where)
@@ -272,7 +279,7 @@ describe('logs cleanup route', () => {
     }
   )
 
-  it.each(['file', 'history', 'log'])(
+  it.each(['settlement', 'file', 'history', 'log'])(
     'retains cleanup ownership after a %s failure and retries next run',
     async (failure) => {
       const key = 'workspace-1/workflow-1/execution-1/report.pdf'
@@ -282,6 +289,13 @@ describe('logs cleanup route', () => {
         workflowId: null,
         executionId: 'execution-1',
         endedAt: new Date('2020-01-01'),
+        executionData: {
+          billing: {
+            context: { billingUserId: 'user-1' },
+            functionUsage: { late: 4 },
+            accountedFunctionCost: 0,
+          },
+        },
         files: [
           { key },
           { key },
@@ -293,11 +307,16 @@ describe('logs cleanup route', () => {
       }
       let retained = true
       mockOldLogsLimit.mockImplementation(async () => (retained ? [log] : []))
+      mockFreshLog.mockImplementation(async () => structuredClone([log]))
+      mockSettle.mockImplementation(async () => {
+        log.executionData.billing.accountedFunctionCost = 4
+      })
       mockDeleteReturning.mockImplementation(async () => {
         retained = false
         return [{ id: log.id }]
       })
       const unavailable = new Error('Temporary cleanup outage')
+      if (failure === 'settlement') mockSettle.mockRejectedValueOnce(unavailable)
       if (failure === 'file') mockDeleteFile.mockRejectedValueOnce(unavailable)
       if (failure === 'history') mockNativeCleanup.mockRejectedValueOnce(unavailable)
       if (failure === 'log') mockDeleteReturning.mockRejectedValueOnce(unavailable)
@@ -308,18 +327,79 @@ describe('logs cleanup route', () => {
       expect(failed.complete).toBe(false)
       expect(retained).toBe(true)
       if (failure !== 'log') expect(mockDeleteReturning).not.toHaveBeenCalled()
-      if (failure === 'file') expect(mockNativeCleanup).not.toHaveBeenCalled()
+      if (failure === 'file' || failure === 'settlement')
+        expect(mockNativeCleanup).not.toHaveBeenCalled()
+      if (failure === 'settlement') {
+        expect(mockDeleteFile).not.toHaveBeenCalled()
+        expect(log.executionData.billing.accountedFunctionCost).toBe(0)
+      }
 
       const second = await GET(new NextRequest('http://localhost/api/logs/cleanup'))
       const finished = await second.json()
       expect(finished.results.enhancedLogs).toMatchObject({ deleted: 1, deleteFailed: 0 })
       expect(finished.complete).toBe(true)
       expect(retained).toBe(false)
-      expect(mockDeleteFile.mock.calls).toEqual([
-        [{ key, context: 'execution' }],
-        [{ key, context: 'execution' }],
-      ])
+      expect(mockSettle.mock.calls).toEqual([['execution-1'], ['execution-1']])
+      expect(log.executionData.billing.accountedFunctionCost).toBe(4)
+      expect(mockDeleteFile.mock.calls).toEqual(
+        Array.from({ length: failure === 'settlement' ? 1 : 2 }, () => [
+          { key, context: 'execution' },
+        ])
+      )
       expect(mockNativeCleanup).toHaveBeenLastCalledWith(log)
+    }
+  )
+
+  it.each(['before snapshot', 'before delete'])(
+    'retains a charge recorded %s and settles it on the next run',
+    async (timing) => {
+      const log = {
+        id: 'finished-log',
+        workspaceId: 'workspace-1',
+        executionId: 'execution-1',
+        endedAt: new Date('2020-01-01'),
+        executionData: {
+          billing: {
+            context: { billingUserId: 'user-1' },
+            functionUsage: { late: 0 },
+            accountedFunctionCost: 0,
+          },
+        },
+      }
+      const recordCharge = () => {
+        log.executionData.billing.functionUsage.late = 4
+      }
+      mockOldLogsLimit.mockImplementation(async () => structuredClone([log]))
+      mockFreshLog.mockImplementation(async () => structuredClone([log]))
+      mockSettle.mockImplementation(async () => {
+        log.executionData.billing.accountedFunctionCost =
+          log.executionData.billing.functionUsage.late
+      })
+      if (timing === 'before snapshot')
+        mockFreshLog.mockImplementationOnce(async () => {
+          recordCharge()
+          return structuredClone([log])
+        })
+      else mockNativeCleanup.mockImplementationOnce(recordCharge)
+      mockDeleteReturning.mockImplementation(async () => {
+        const snapshot = collectConditions(mockDeleteWhere.mock.lastCall?.[0]).find(
+          (condition) =>
+            condition.type === 'eq' && condition.field === 'workflowExecutionLogs.executionData'
+        )
+        return !snapshot || JSON.stringify(snapshot.value) === JSON.stringify(log.executionData)
+          ? [{ id: log.id }]
+          : []
+      })
+      const { GET } = await import('./route')
+      const first = await GET(new NextRequest('http://localhost/api/logs/cleanup'))
+      const result = await first.json()
+      expect(result.results.enhancedLogs.deleted).toBe(0)
+      expect(result.complete).toBe(false)
+      if (timing === 'before snapshot') expect(mockNativeCleanup).not.toHaveBeenCalled()
+      expect(log.executionData.billing.accountedFunctionCost).toBe(0)
+      const retry = await GET(new NextRequest('http://localhost/api/logs/cleanup'))
+      expect((await retry.json()).results.enhancedLogs.deleted).toBe(1)
+      expect(log.executionData.billing.accountedFunctionCost).toBe(4)
     }
   )
 })

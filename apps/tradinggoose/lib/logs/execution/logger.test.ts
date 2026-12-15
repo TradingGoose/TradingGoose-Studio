@@ -1,7 +1,9 @@
 /** @vitest-environment node */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { db } from '@tradinggoose/db'
 import {
   organizationBillingLedger,
+  subscription,
   userStats,
   user as userTable,
   workflowExecutionLogs,
@@ -20,6 +22,8 @@ import type { NativeUsage } from '@/lib/mastra/usage'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { executeTool } from '@/tools'
 import { ExecutionLogger } from './logger'
+
+const transactionContext = new AsyncLocalStorage<boolean>()
 
 const state = vi.hoisted(() => ({
   log: {} as Record<string, any>,
@@ -45,11 +49,18 @@ vi.mock('@tradinggoose/db', () => {
   const rows = (table: unknown) =>
     table === workflowExecutionLogs
       ? [state.log]
-      : table === userTable
-        ? [{ email: 'billing@example.com', name: 'Owner' }]
-        : state.ledgers[ledgerKey(table)]
-          ? [state.ledgers[ledgerKey(table)]]
-          : []
+      : table === subscription
+        ? [
+            {
+              ...structuredClone(state.context.subscription),
+              metadata: { usageSubscription: structuredClone(state.context.subscription) },
+            },
+          ]
+        : table === userTable
+          ? [{ email: 'billing@example.com', name: 'Owner' }]
+          : state.ledgers[ledgerKey(table)]
+            ? [state.ledgers[ledgerKey(table)]]
+            : []
   const dialect = () => new PgDialect()
   const query = (table?: unknown, update?: Record<string, any>) => {
     let predicate: SQL | undefined
@@ -140,6 +151,15 @@ vi.mock('@tradinggoose/db', () => {
     return chain
   }
   const connection = {
+    insert: (table: unknown) => ({
+      values: (values: Record<string, any>) => ({
+        onConflictDoNothing: () => {
+          if (table !== workflowExecutionLogs) return Promise.resolve()
+          state.log = structuredClone({ createdAt: new Date(), ...values })
+          return { returning: async () => [state.log] }
+        },
+      }),
+    }),
     select: () => query(),
     update: (table: unknown) => ({ set: (update: Record<string, any>) => query(table, update) }),
   }
@@ -157,7 +177,7 @@ vi.mock('@tradinggoose/db', () => {
         const ledgers = structuredClone(state.ledgers)
         state.locked = true
         try {
-          return await callback(connection)
+          return await transactionContext.run(true, () => callback(connection))
         } catch (error) {
           state.log = log
           state.ledgers = ledgers
@@ -176,10 +196,13 @@ vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => (await state.settings()).billingEnabled,
 }))
 vi.mock('@/lib/billing/workspace-billing', () => ({
+  restoreBillingContext: (context: unknown) => context,
+  resolveExecutionBillingContext: state.contextLookup,
   resolveWorkspaceBillingContext: state.contextLookup,
   resolveWorkflowBillingContext: state.contextLookup,
 }))
-vi.mock('@/lib/billing/tiers', () => ({
+vi.mock('@/lib/billing/tiers', async (original) => ({
+  ...(await original<object>()),
   getTierWorkflowExecutionMultiplier: state.baseMultiplier,
   getTierWorkflowModelCostMultiplier: state.modelMultiplier,
   getTierDisplayName: () => 'Plan',
@@ -197,7 +220,11 @@ vi.mock('@/lib/billing/threshold-billing', () => ({
   checkAndBillOverageThreshold: state.threshold,
 }))
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: state.emit }))
-vi.mock('@/lib/logs/execution/snapshot/service', () => ({ snapshotService: {} }))
+vi.mock('@/lib/logs/execution/snapshot/service', () => ({
+  snapshotService: {
+    createSnapshotWithDeduplication: async () => ({ snapshot: { id: 'snapshot' } }),
+  },
+}))
 vi.mock('@/lib/auth/internal-token', () => ({
   generateInternalToken: async () => 'internal-fixture',
 }))
@@ -257,7 +284,7 @@ async function observe(id: string, facts: InferenceFacts = span().inference) {
   return recordModelUsage(scope, usage, facts.cost!, id)
 }
 async function replaceObservations(...facts: InferenceFacts[]) {
-  state.log.executionData.billing = { nativeUsage: {} }
+  state.log.executionData.billing = { ...state.log.executionData.billing, nativeUsage: {} }
   for (const [index, fact] of facts.entries()) await observe(`native-${index}`, fact)
 }
 
@@ -279,6 +306,7 @@ beforeEach(async () => {
     scopeType: 'user',
     scopeId: 'owner',
     subscription: null,
+    rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
     tier: {},
   }
   state.contextLookup.mockImplementation(async ({ workflowId }) => {
@@ -287,10 +315,10 @@ beforeEach(async () => {
     return state.context
   })
   state.threshold.mockImplementation(async () => {
-    expect(state.locked).toBe(false)
+    expect(transactionContext.getStore()).toBeUndefined()
   })
   state.email.mockImplementation(async () => {
-    expect(state.locked).toBe(false)
+    expect(transactionContext.getStore()).toBeUndefined()
   })
   state.emit.mockResolvedValue(undefined)
   state.ledgers = Object.fromEntries(
@@ -322,6 +350,10 @@ beforeEach(async () => {
       checkpoint: { revision: 1 },
       traceSpans: [span()],
       untouched: 'preserve',
+      billing: {
+        context: state.context,
+        quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
+      },
     },
   }
   logger = new ExecutionLogger()
@@ -330,6 +362,35 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('durable native observations', () => {
+  it('captures billing at log creation and settles the admitted owner and quote after transfer', async () => {
+    await logger.startWorkflowExecution({
+      workflowId: 'workflow',
+      executionId: 'execution',
+      environment: {
+        userId: 'actor',
+        workspaceId: 'workspace',
+        workflowId: 'workflow',
+        executionId: 'execution',
+        variables: {},
+      },
+      trigger: { type: 'manual', source: 'test', timestamp: completion.endedAt },
+      workflowState: { blocks: {}, edges: [], loops: {}, parallels: {} },
+      workflowSummary: state.log.workflowSummary,
+    })
+    expect(state.log.executionData.billing).toMatchObject({
+      context: { billingOwner: { type: 'user', userId: 'owner' } },
+      quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
+    })
+    state.context.billingOwner = { type: 'organization', organizationId: 'new-team' }
+    state.context.scopeType = 'organization'
+    state.context.rates.workflowExecutionChargeUsd = 20
+    await observe('after-transfer')
+    await logger.completeWorkflowExecution({ ...completion, workflowLogId: state.log.id })
+    expect(state.ledgers.user).toMatchObject({ totalCost: 2.25 })
+    expect(state.ledgers.organization).toMatchObject({ totalCost: 0 })
+    expect(state.contextLookup).toHaveBeenCalledOnce()
+  })
+
   it.each([true, false])(
     'keeps Agent file downloads in the durable log without a tool transcript (success=%s)',
     async (success) => {
@@ -469,6 +530,7 @@ describe('durable native observations', () => {
 
   it.each([false, true])('settles late work once (deleted=%s)', async (deleted) => {
     state.modelMultiplier.mockReturnValue(3)
+    state.log.executionData.billing.quote.modelMultiplier = 3
     await beginWorkflowModelUsage(usageScope, 'late')
     if (deleted) state.log.workflowId = null
     await logger.completeWorkflowExecution({ ...completion, success: false })
@@ -494,11 +556,11 @@ describe('durable native observations', () => {
       for (const field of ['actorUserId', 'workspaceId', 'executionId']) {
         await expect(
           recordModelUsage({ ...usageScope, [field]: 'foreign' }, {}, { total: 999 }, 'late')
-        ).rejects.toThrow('Workflow workflow not found')
+        ).rejects.toThrow('Model billing context was not admitted')
       }
     }
     expect(state.ledgers.user?.totalCost).toBeCloseTo(6.28, 12)
-    expect(state.modelMultiplier).toHaveBeenCalledOnce()
+    expect(state.modelMultiplier).not.toHaveBeenCalled()
     expect(state.emit).toHaveBeenCalledOnce()
   })
 
@@ -506,6 +568,7 @@ describe('durable native observations', () => {
     'settles a late owned attempt only while paused (paused=$paused, deleted=$deleted)',
     async ({ paused, deleted }) => {
       state.modelMultiplier.mockReturnValue(3)
+      state.log.executionData.billing.quote.modelMultiplier = 3
       await beginWorkflowModelUsage(usageScope, 'in-flight')
       if (deleted) state.log.workflowId = null
       if (paused) state.log.executionData.pause = { revision: 2 }
@@ -532,7 +595,7 @@ describe('durable native observations', () => {
         tokens: { total: 250 },
       })
       expect(state.ledgers.user?.totalCost).toBeCloseTo(6.28, 12)
-      expect(state.modelMultiplier).toHaveBeenCalledOnce()
+      expect(state.modelMultiplier).not.toHaveBeenCalled()
       expect(state.log.endedAt).toBeNull()
       if (deleted) {
         await expect(beginWorkflowModelUsage(usageScope, 'new-after-delete')).rejects.toThrow(
@@ -548,6 +611,7 @@ describe('durable native observations', () => {
     'updates paused cost status for a newly begun unknown attempt (paused=%s)',
     async (paused) => {
       state.modelMultiplier.mockReturnValue(3)
+      state.log.executionData.billing.quote.modelMultiplier = 3
       if (paused) state.log.executionData.pause = { revision: 2 }
       await logger.settleWorkflowExecutionUsage('execution')
       expect(state.log.cost).toMatchObject({ total: 6.25, status: 'reported' })
@@ -629,11 +693,13 @@ describe('canonical workflow usage settlement', () => {
     'preserves each committed %s usage interval when notifications are delayed',
     async (scopeType) => {
       state.settings.mockResolvedValue({ billingEnabled: true, workflowExecutionChargeUsd: 0 })
+      state.log.executionData.billing.quote.baseCharge = 0
       state.context.scopeType = scopeType
       if (scopeType !== 'user') {
         state.context.scopeId = 'organization'
         state.context.billingOwner = { type: 'organization', organizationId: 'organization' }
       }
+      state.log.executionData.billing.context = structuredClone(state.context)
       const ledger = state.ledgers[scopeType === 'organization_member' ? 'member' : scopeType]!
       Object.assign(ledger, { totalCost: 79, currentPeriodCost: 79 })
       if (scopeType === 'organization_member')
@@ -686,6 +752,7 @@ describe('canonical workflow usage settlement', () => {
       expect(state.log.executionData.pause).toBeDefined()
 
       state.log.executionData.pause = undefined
+      state.log.executionData.checkpoint = { activeJobId: 'execution:resume:2' }
       state.log.executionData.traceSpans = [span(3, 300)]
       await observe('second-native-step', span(1, 150).inference)
       await logger.settleWorkflowExecutionUsage('execution')
@@ -713,15 +780,13 @@ describe('canonical workflow usage settlement', () => {
         untouched: 'preserve',
         finalOutput: { done: true },
         environment: { userId: 'actor', variables: { next: 'value' } },
+        billing: { pendingExecutionId: 'execution:resume:2' },
       })
       expect(result.executionData).not.toHaveProperty('checkpoint')
       expect(result.executionData).not.toHaveProperty('pause')
       expect(result.level).toBe(success ? 'info' : 'error')
       expect(state.emit).toHaveBeenCalledExactlyOnceWith(result)
-      expect(state.contextLookup).toHaveBeenCalledWith(
-        { workspaceId: 'workspace', actorUserId: 'actor' },
-        expect.objectContaining({ select: expect.any(Function) })
-      )
+      expect(state.contextLookup).not.toHaveBeenCalled()
       expect(state.locks).toContain(workflowExecutionLogs)
       expect(state.locks).toContain(userStats)
     }
@@ -764,6 +829,7 @@ describe('canonical workflow usage settlement', () => {
       inference: { ...original.inference, cost: { ...original.inference.cost, accountCost: null } },
     }
     state.modelMultiplier.mockReturnValue(3)
+    state.log.executionData.billing.quote.modelMultiplier = 3
     await replaceObservations(byok.inference)
     const result = await logger.completeWorkflowExecution({ ...completion, traceSpans: [byok] })
     expect(result.cost).toMatchObject({ total: 0.25, modelCost: 0, baseExecutionCharge: 0.25 })
@@ -785,6 +851,7 @@ describe('canonical workflow usage settlement', () => {
     state.log.executionData.traceSpans = [byok, account]
     await replaceObservations(byok.inference, account.inference)
     state.modelMultiplier.mockReturnValue(3)
+    state.log.executionData.billing.quote.modelMultiplier = 3
     await logger.settleWorkflowExecutionUsage('execution')
     expect(state.ledgers.user?.totalCost).toBe(3.25)
     state.modelMultiplier.mockReturnValue(9)
@@ -803,7 +870,7 @@ describe('canonical workflow usage settlement', () => {
       totalCost: result.cost?.total,
       totalTokensUsed: 350,
     })
-    expect(state.modelMultiplier).toHaveBeenCalledOnce()
+    expect(state.modelMultiplier).not.toHaveBeenCalled()
     await logger.settleWorkflowExecutionUsage('execution')
     expect(state.ledgers.user?.totalCost).toBe(6.25)
   })
@@ -825,7 +892,9 @@ describe('canonical workflow usage settlement', () => {
     'retains model costs and configured multiplier when billable=%s',
     async (billable) => {
       state.modelMultiplier.mockReturnValue(1.5)
+      state.log.executionData.billing.quote.modelMultiplier = 1.5
       state.baseMultiplier.mockReturnValue(2)
+      state.log.executionData.billing.quote.baseCharge = 0.5
       const result = await logger.completeWorkflowExecution({
         ...completion,
         success: false,
@@ -850,6 +919,7 @@ describe('canonical workflow usage settlement', () => {
   it('does not reprice prior work after tier changes while paused', async () => {
     state.log.executionData.pause = { revision: 1 }
     state.modelMultiplier.mockReturnValue(1.5)
+    state.log.executionData.billing.quote.modelMultiplier = 1.5
     await logger.settleWorkflowExecutionUsage('execution')
     state.modelMultiplier.mockReturnValue(3)
     state.baseMultiplier.mockReturnValue(4)
@@ -861,13 +931,19 @@ describe('canonical workflow usage settlement', () => {
       totalTokensUsed: 300,
       totalApiCalls: 1,
     })
-    expect(state.modelMultiplier).toHaveBeenCalledOnce()
-    expect(state.baseMultiplier).toHaveBeenCalledOnce()
+    expect(state.modelMultiplier).not.toHaveBeenCalled()
+    expect(state.baseMultiplier).not.toHaveBeenCalled()
   })
 
   it.each([false, true])(
     'respects disabled billing even if previously quoted: %s',
     async (quoted) => {
+      if (!quoted)
+        state.log.executionData.billing = {
+          ...state.log.executionData.billing,
+          context: null,
+          quote: { enabled: false, baseCharge: 0, modelMultiplier: 1 },
+        }
       if (quoted) await logger.settleWorkflowExecutionUsage('execution')
       state.settings.mockResolvedValue({ billingEnabled: false, workflowExecutionChargeUsd: 0.25 })
       await logger.completeWorkflowExecution({
@@ -885,6 +961,7 @@ describe('canonical workflow usage settlement', () => {
 
   it.each([0, 150])('counts a free execution with %s tokens only once', async (tokens) => {
     state.settings.mockResolvedValue({ billingEnabled: true, workflowExecutionChargeUsd: 0 })
+    state.log.executionData.billing.quote.baseCharge = 0
     state.log.executionData.traceSpans = [span(0, tokens)]
     await replaceObservations(span(0, tokens).inference)
     await logger.settleWorkflowExecutionUsage('execution')
@@ -904,6 +981,7 @@ describe('canonical workflow usage settlement', () => {
       state.context.scopeType = scopeType
       state.context.scopeId = 'organization'
       state.context.billingOwner = { type: 'organization', organizationId: 'organization' }
+      state.log.executionData.billing.context = structuredClone(state.context)
       await logger.settleWorkflowExecutionUsage('execution')
       await logger.settleWorkflowExecutionUsage('execution')
       expect(state.ledgers.organization).toMatchObject({
@@ -924,6 +1002,7 @@ describe('canonical workflow usage settlement', () => {
       if (failure === 'missing_member') {
         state.context.scopeType = 'organization_member'
         state.context.billingOwner = { type: 'organization', organizationId: 'organization' }
+        state.log.executionData.billing.context = structuredClone(state.context)
         state.ledgers.member = null
       }
       await expect(logger.settleWorkflowExecutionUsage('execution')).rejects.toThrow()
@@ -931,7 +1010,11 @@ describe('canonical workflow usage settlement', () => {
         ...span().inference,
         generatedFields: ['model', 'tokens', 'cost'],
       })
-      expect(state.log.executionData.billing.quote).toBeUndefined()
+      expect(state.log.executionData.billing.quote).toEqual({
+        enabled: true,
+        baseCharge: 0.25,
+        modelMultiplier: 1,
+      })
       expect(state.log.executionData.billing.accountedCost).toBeUndefined()
       expect(state.ledgers.user?.totalCost).toBe(0)
       expect(state.ledgers.organization?.totalCost).toBe(0)
@@ -944,49 +1027,103 @@ describe('canonical workflow usage settlement', () => {
     }
   )
 
-  it.each(['pricing', 'ledger'])(
-    'keeps terminal results and completion emission durable during %s outages',
-    async (failure) => {
-      if (failure === 'pricing')
-        state.settings.mockRejectedValueOnce(new Error('pricing unavailable'))
-      else state.failLedger = true
-      await expect(
-        logger.completeWorkflowExecution({ ...completion, totalDurationMs: 0 })
-      ).rejects.toThrow('unavailable')
-      expect(state.log).toMatchObject({
-        level: 'info',
-        totalDurationMs: 0,
-        endedAt: new Date(completion.endedAt),
-        executionData: { finalOutput: { done: true }, traceSpans: [span()] },
-        cost: { total: 2, tokens: { total: 150 } },
-      })
-      expect(state.log.executionData).not.toHaveProperty('pause')
-      expect(state.emit).toHaveBeenCalledOnce()
-      expect(state.ledgers.user?.totalCost).toBe(0)
-      state.failLedger = false
-      await logger.settleWorkflowExecutionUsage('execution')
-      const retry = await logger.completeWorkflowExecution({ ...completion, totalDurationMs: 9999 })
-      expect(retry.totalDurationMs).toBe(0)
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: 2.25,
-        totalTokensUsed: 150,
-        totalApiCalls: 1,
-      })
-      expect(state.emit).toHaveBeenCalledOnce()
-    }
-  )
+  it('keeps terminal results and completion emission durable during ledger outages', async () => {
+    state.failLedger = true
+    await expect(
+      logger.completeWorkflowExecution({ ...completion, totalDurationMs: 0 })
+    ).rejects.toThrow('unavailable')
+    expect(state.log).toMatchObject({
+      level: 'info',
+      totalDurationMs: 0,
+      endedAt: new Date(completion.endedAt),
+      executionData: { finalOutput: { done: true }, traceSpans: [span()] },
+      cost: { total: 2.25, tokens: { total: 150 } },
+    })
+    expect(state.log.executionData).not.toHaveProperty('pause')
+    expect(state.emit).toHaveBeenCalledOnce()
+    expect(state.ledgers.user?.totalCost).toBe(0)
+    state.failLedger = false
+    await logger.settleWorkflowExecutionUsage('execution')
+    const retry = await logger.completeWorkflowExecution({ ...completion, totalDurationMs: 9999 })
+    expect(retry.totalDurationMs).toBe(0)
+    expect(state.ledgers.user).toMatchObject({
+      totalCost: 2.25,
+      totalTokensUsed: 150,
+      totalApiCalls: 1,
+    })
+    expect(state.emit).toHaveBeenCalledOnce()
+  })
 
   it('does not reapply ledger increments when notification or threshold billing fails', async () => {
-    state.threshold.mockRejectedValue(new Error('stripe unavailable'))
+    state.context.subscription = {
+      id: 'subscription',
+      stripeSubscriptionId: 'sub_original',
+      tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
+    }
+    state.log.executionData.billing.context = structuredClone(state.context)
+    state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
     state.email.mockRejectedValue(new Error('mail unavailable'))
-    await logger.settleWorkflowExecutionUsage('execution')
+    await expect(logger.settleWorkflowExecutionUsage('execution')).rejects.toThrow(
+      'final payment failed'
+    )
     await logger.settleWorkflowExecutionUsage('execution')
     expect(state.ledgers.user).toMatchObject({
       totalCost: 2.25,
       totalTokensUsed: 150,
       totalApiCalls: 1,
     })
-    expect(state.email).toHaveBeenCalledOnce()
-    expect(state.threshold).toHaveBeenCalledOnce()
+    expect(state.email).not.toHaveBeenCalled()
+    expect(state.threshold).toHaveBeenCalledTimes(2)
   })
 })
+
+it('retains a separately measured Function charge through a failed workflow settlement and retry', async () => {
+  state.failLedger = true
+  await expect(
+    logger.recordWorkflowFunctionUsage('execution', 'actor', 'function-request', 0.5)
+  ).rejects.toThrow('ledger unavailable')
+  expect(state.log.executionData.billing.functionUsage).toEqual({ 'function-request': 0.5 })
+  expect(state.log.executionData.billing.accountedFunctionCost).toBeUndefined()
+  state.failLedger = false
+  await logger.settleWorkflowExecutionUsage('execution')
+  await logger.recordWorkflowFunctionUsage('execution', 'actor', 'function-request', 0.5)
+  expect(state.log.executionData.billing.accountedFunctionCost).toBe(0.5)
+  expect(state.log.executionData.billing.accountedCost).toBe(2.25)
+  expect(state.ledgers.user).toMatchObject({ totalCost: 2.75 })
+  await expect(
+    logger.recordWorkflowFunctionUsage('execution', 'other', 'function-request', 1)
+  ).rejects.toThrow('receipt not found')
+})
+
+it.each(['model', 'Function'])(
+  'retains measured %s charges when final payment fails and retries without accruing twice',
+  async (source) => {
+    state.context.subscription = {
+      id: 'subscription',
+      stripeSubscriptionId: 'sub_original',
+      tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
+    }
+    state.log.executionData.billing.context = structuredClone(state.context)
+    if (source === 'model') await beginWorkflowModelUsage(usageScope, 'late')
+    state.log.endedAt = new Date()
+    state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
+    const complete = () =>
+      source === 'model'
+        ? recordModelUsage(
+            usageScope,
+            { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
+            { total: 0.5, status: 'reported' },
+            'late'
+          )
+        : logger.recordWorkflowFunctionUsage('execution', 'actor', 'late', 0.5)
+    await expect(complete()).rejects.toThrow('final payment failed')
+    const accounted = structuredClone(state.ledgers)
+    await complete()
+    expect(state.ledgers).toEqual(accounted)
+    expect(state.ledgers.user?.totalCost).toBe(2.75)
+    expect(state.threshold).toHaveBeenCalledTimes(2)
+    expect(
+      state.threshold.mock.lastCall?.[0].billingContext.subscription.stripeSubscriptionId
+    ).toBe('sub_original')
+  }
+)

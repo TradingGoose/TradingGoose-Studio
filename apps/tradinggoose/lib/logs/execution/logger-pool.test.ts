@@ -12,6 +12,7 @@ import {
   workspace,
 } from '@tradinggoose/db/schema'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { ExecutionLogger } from './logger'
 
 const pool = vi.hoisted(() => ({
@@ -36,11 +37,11 @@ vi.mock('@tradinggoose/db', async () => {
         for: () => chain,
         returning: () => chain,
         onConflictDoUpdate: () => chain,
+        onConflictDoNothing: () => chain,
         then: (resolve: (rows: unknown) => unknown, reject: (error: unknown) => unknown) =>
           Promise.resolve()
             .then(() => {
-              // One reserved connection is sufficient to reproduce pool starvation.
-              // Reject a second checkout instead of leaving the regression hanging forever.
+              // Reject a second checkout while the single connection is reserved.
               if (pooled && pool.reserved) throw new Error('Database pool exhausted')
               pool.reads.add(table)
               const rows = pool.rows.get(table) ?? []
@@ -123,44 +124,56 @@ it.each(
       {
         ownerId: 'owner',
         billingOwnerType: ownerType,
-        billingOwnerUserId: 'owner',
-        billingOwnerOrganizationId: 'org',
+        billingOwnerUserId: ownerType === 'user' ? 'owner' : null,
+        billingOwnerOrganizationId: ownerType === 'organization' ? 'org' : null,
       },
     ])
-    pool.rows.set(
-      subscription,
-      scope === 'default_tier'
-        ? [
-            {
-              id: 'sub_default_owner',
-              referenceType: 'user',
-              referenceId: 'owner',
-              billingTierId: 'tier',
-            },
-          ]
-        : [{ referenceType: ownerType, referenceId: 'owner', billingTierId: 'tier' }]
-    )
-    pool.rows.set(systemBillingTier, [
-      { id: 'tier', ownerType, usageScope: scope === 'organization' ? 'pooled' : 'individual' },
-    ])
-    for (const table of [userStats, organizationBillingLedger, organizationMemberBillingLedger]) {
-      pool.rows.set(table, [{}])
+    const record = {
+      id: scope === 'default_tier' ? 'sub_default_owner' : 'sub_paid',
+      referenceType: ownerType,
+      referenceId: ownerType === 'user' ? 'owner' : 'org',
+      billingTierId: 'tier',
+      status: 'active',
+      stripeSubscriptionId: scope === 'default_tier' ? null : 'sub_provider',
     }
+    pool.rows.set(subscription, [record])
+    pool.rows.set(systemBillingTier, [
+      {
+        id: 'tier',
+        ownerType,
+        isDefault: scope === 'default_tier',
+        usageScope: scope === 'organization' ? 'pooled' : 'individual',
+      },
+    ])
+    pool.rows.set(userStats, [{ userId: 'owner' }])
+    pool.rows.set(organizationBillingLedger, [{ organizationId: 'org' }])
+    pool.rows.set(organizationMemberBillingLedger, [{ organizationId: 'org', userId: 'actor' }])
+    log.executionData.billing = {
+      context: enabled
+        ? await resolveWorkspaceBillingContext({ workspaceId: 'workspace', actorUserId: 'actor' })
+        : null,
+      quote: { enabled, baseCharge: 0, modelMultiplier: 1 },
+    }
+    Object.assign(record, {
+      metadata: { usageSubscription: log.executionData.billing.context?.subscription },
+    })
+    pool.reads.clear()
     const logger = new ExecutionLogger()
-    await Promise.all(
-      Array.from({ length: 30 }, () =>
-        callerOwned
-          ? db.transaction((tx) => logger.settleWorkflowExecutionUsage('execution', tx))
-          : logger.settleWorkflowExecutionUsage('execution')
-      )
+    const operations = Array.from({ length: 30 }, () =>
+      callerOwned
+        ? db.transaction((tx) => logger.settleWorkflowExecutionUsage('execution', tx))
+        : logger.settleWorkflowExecutionUsage('execution')
     )
+    for (const result of await Promise.allSettled(operations)) {
+      if (result.status === 'rejected') throw result.reason
+    }
     expect(pool.reserved).toBe(false)
     expect(log.executionData.billing).toMatchObject({ quote: { enabled } })
     expect(log.executionData.billing.counted).toBe(enabled ? true : undefined)
     for (const table of [systemSettings, systemBillingSettings])
-      expect(pool.reads.has(table)).toBe(true)
-    for (const table of [workspace, subscription, systemBillingTier])
-      expect(pool.reads.has(table)).toBe(enabled)
+      expect(pool.reads.has(table)).toBe(false)
+    for (const table of [workspace, systemBillingTier]) expect(pool.reads.has(table)).toBe(false)
+    expect(pool.reads.has(subscription)).toBe(enabled)
     if (scope === 'default_tier')
       expect(pool.rows.get(subscription)?.[0].id).toBe('sub_default_owner')
   }

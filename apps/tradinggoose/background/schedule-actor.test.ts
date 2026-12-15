@@ -179,7 +179,12 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     f.limited = status === 'allowance exhausted'
     await executeBackgroundExecution({ ...queued, id: queued.pendingExecutionId })
     expect(f.pin).toHaveBeenCalledOnce() // Dispatch never resolves the replacement key.
-    expect(f.usage).toHaveBeenCalledWith({ userId: 'A', workflowId: 'wf', workspaceId: 'ws' })
+    expect(f.usage).toHaveBeenCalledWith({
+      userId: 'A',
+      workflowId: 'wf',
+      workspaceId: 'ws',
+      billingContext: null,
+    })
     expect(f.start).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'A', workspaceId: 'ws' })
     )

@@ -7,15 +7,18 @@ import {
   workspace,
 } from '@tradinggoose/db/schema'
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import type {
   PendingExecutionClaim,
   PendingExecutionTransaction,
 } from '@/lib/execution/pending-execution'
+import { lockWorkspaceWriteAccess } from '@/lib/yjs/server/revocation-fence'
 
 const READ_RECOVERY_INTERVAL_SECONDS = 30
 const readRecoveries = new Map<string, Promise<number>>()
 
 export type DocumentProcessingPayload = {
+  billingContext?: WorkspaceBillingContext | null
   knowledgeBaseId: string
   documentId: string
   userId: string
@@ -115,14 +118,28 @@ async function retireMarker(tx: PendingExecutionTransaction, id: string) {
   if (!retired) throw new Error('Document attempt retirement failed')
 }
 
-// All processing writes lock the queue marker first and keep both locks through commit.
+export async function closeDocumentUsage(
+  billingContext: WorkspaceBillingContext | null | undefined
+) {
+  if (!billingContext) return
+  const { checkAndBillOverageThreshold } = await import('@/lib/billing/threshold-billing')
+  await checkAndBillOverageThreshold({
+    userId: billingContext.actorUserId ?? billingContext.billingUserId,
+    billingContext,
+  })
+}
+
+// Match authority changes and deletion: workspace, attempt, then document.
 export async function writeDocumentAttempt(
   attempt: DocumentAttempt,
   payload: DocumentProcessingPayload,
   stage: 'prepare' | 'batch' | 'complete',
   write: (tx: PendingExecutionTransaction, doc: typeof document.$inferSelect) => Promise<void>
 ) {
-  return db.transaction(async (tx) => {
+  const retirement: { payload?: DocumentProcessingPayload } = {}
+  const written = await db.transaction(async (tx) => {
+    if (!(await lockWorkspaceWriteAccess(tx, payload)))
+      throw new Error('Document processing requires current workspace write access')
     const [row] = await tx
       .select()
       .from(pendingExecution)
@@ -141,6 +158,7 @@ export async function writeDocumentAttempt(
     if (!doc || doc.deletedAt) {
       if (doc?.deletedAt) await tx.delete(embedding).where(eq(embedding.documentId, doc.id))
       await retireMarker(tx, row.id)
+      retirement.payload = saved
       return false
     }
     if (
@@ -151,14 +169,18 @@ export async function writeDocumentAttempt(
     )
       throw new Error('Document is no longer pending processing')
     await write(tx, doc)
-    if (stage === 'complete') await retireMarker(tx, row.id)
-    else if (attempt.localDocumentNonce)
+    if (stage === 'complete') {
+      await retireMarker(tx, row.id)
+      retirement.payload = saved
+    } else if (attempt.localDocumentNonce)
       await tx
         .update(pendingExecution)
         .set({ updatedAt: utcNow })
         .where(eq(pendingExecution.id, row.id))
     return true
   })
+  await closeDocumentUsage(retirement.payload?.billingContext)
+  return written
 }
 
 export async function checkDocumentAttempt(attempt: DocumentAttempt) {
@@ -193,20 +215,22 @@ export async function failLockedDocument(
     }
   }
   await retireMarker(tx, row.id)
+  return p
 }
 
 export async function failDocumentAttempt(
   attempt: DocumentAttempt,
   message: string,
-  expected?: PendingExecutionClaim
+  expected?: PendingExecutionClaim,
+  billingContext?: WorkspaceBillingContext | null
 ) {
-  return db.transaction(async (tx) => {
+  const retired = await db.transaction(async (tx) => {
     const [row] = await tx
       .select()
       .from(pendingExecution)
       .where(ownerPredicate(attempt))
       .for('update')
-    if (!row) return false
+    if (!row) return null
     if (
       expected &&
       (row.billingScopeId !== expected.billingScopeId ||
@@ -217,10 +241,19 @@ export async function failDocumentAttempt(
           (boundPayload(row)?.knowledgeBaseId !== expected.payload.knowledgeBaseId ||
             boundPayload(row)?.documentId !== expected.payload.documentId)))
     )
-      return false
+      return null
     await failLockedDocument(tx, row, message)
-    return true
+    return row
   })
+  await closeDocumentUsage(
+    retired
+      ? boundPayload(retired)?.billingContext
+      : (billingContext ??
+          (expected && isDocumentProcessingPayload(expected.payload)
+            ? expected.payload.billingContext
+            : undefined))
+  )
+  return Boolean(retired)
 }
 
 function documentRecoveryScope(knowledgeBaseId?: string, documentId?: string) {
@@ -236,7 +269,7 @@ function documentRecoveryScope(knowledgeBaseId?: string, documentId?: string) {
 }
 
 async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: string) {
-  return db.transaction(async (tx) => {
+  const retired = await db.transaction(async (tx) => {
     const rows = await tx
       .select()
       .from(pendingExecution)
@@ -251,8 +284,10 @@ async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: stri
       .for('update', { skipLocked: true })
     for (const row of rows)
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
-    return rows.length
+    return rows
   })
+  for (const row of retired) await closeDocumentUsage(boundPayload(row)?.billingContext)
+  return retired.length
 }
 
 async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: string) {

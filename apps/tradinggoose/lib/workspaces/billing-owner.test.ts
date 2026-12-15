@@ -34,7 +34,11 @@ describe('workspace billing owner helpers', () => {
       from: () => ({
         where: () => {
           const rows = results.shift() ?? []
-          return Object.assign([...rows], { limit: () => rows, for: () => rows })
+          return Object.assign([...rows], {
+            limit: () => rows,
+            for: () => rows,
+            orderBy: () => ({ for: () => rows }),
+          })
         },
       }),
     }),
@@ -145,7 +149,7 @@ describe('workspace billing owner helpers', () => {
 
   it('blocks deleting an organization while it still has a billing subscription', async () => {
     results.push([])
-    results.push([{ id: 'subscription-1' }])
+    results.push([{ id: 'team' }], [{ referenceType: 'organization', status: 'active' }])
 
     await expect(
       assertOrganizationCanBeDeleted('org-1', tx as unknown as OrganizationTransaction)

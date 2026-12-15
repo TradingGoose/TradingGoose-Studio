@@ -1,10 +1,19 @@
 import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import { verification } from '@tradinggoose/db/schema'
+import { idempotencyKey, verification } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
+import { type ModelUsageScope, recordModelUsage } from '@/lib/billing/model-usage'
+import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
+import {
+  resolveExecutionBillingContext,
+  restoreBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
 import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
+import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
+import type { NativeCost, NativeUsage } from '@/lib/mastra/usage'
 import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
 
@@ -49,10 +58,15 @@ export async function readCopilotAdmission(
   const [receipt] = await db
     .select({ identifier: verification.identifier, value: verification.value })
     .from(verification)
-    .where(eq(verification.id, receiptId('admission', [run.scope, request.requestId])))
+    .where(
+      eq(verification.id, receiptId('admission', nativeAdmissionId(run.scope, request.requestId)))
+    )
     .limit(1)
   if (!receipt) return false
-  if (receipt.identifier !== runOwner(run) || receipt.value !== receiptId('request', request))
+  if (
+    receipt.identifier !== runOwner(run) ||
+    JSON.parse(receipt.value).request !== receiptId('request', request)
+  )
     throw new NativeTargetError('This Copilot request ID already belongs to another command', 409)
   return true
 }
@@ -63,12 +77,99 @@ export async function claimCopilotAdmission(
 ) {
   if (
     !(await insertReceipt(
-      receiptId('admission', [run.scope, request.requestId]),
+      receiptId('admission', nativeAdmissionId(run.scope, request.requestId)),
       runOwner(run),
-      receiptId('request', request)
+      JSON.stringify({
+        request: receiptId('request', request),
+        ...(request.command === 'message'
+          ? {
+              model: request.model,
+              billingContext: await resolveExecutionBillingContext(run.scope),
+            }
+          : {}),
+      })
     ))
   )
     throw new NativeTargetError('This Copilot request was already admitted', 409)
+}
+
+/** Admission survives native snapshot cleanup and a successor conversation turn. */
+export async function readCopilotBillingContext(run: ScopedRun & { model: string }) {
+  const [receipt] = await db
+    .select({ identifier: verification.identifier, value: verification.value })
+    .from(verification)
+    .where(eq(verification.id, receiptId('admission', run.runId)))
+    .limit(1)
+  if (!receipt || receipt.identifier !== runOwner(run))
+    throw new NativeTargetError('Copilot billing admission is unavailable', 403)
+  const admitted = JSON.parse(receipt.value) as {
+    model: string
+    billingContext: WorkspaceBillingContext | null
+  }
+  if (admitted.model !== run.model || admitted.billingContext === undefined)
+    throw new NativeTargetError('Copilot billing admission does not match this run', 403)
+  return restoreBillingContext(admitted.billingContext)
+}
+
+type CopilotMeasurement = ModelUsageScope & {
+  billingContext: WorkspaceBillingContext | null
+  usage: NativeUsage
+  cost: NativeCost
+  accounted: boolean
+  settled: false
+}
+
+/** The authenticated attempt ID starts with the admitted run ID. First measurement wins. */
+export async function recordCopilotUsage(
+  scope: ModelUsageScope,
+  usage: NativeUsage,
+  cost: NativeCost,
+  key: string
+) {
+  await db
+    .insert(idempotencyKey)
+    .values({
+      namespace: 'copilot-usage',
+      key,
+      result: { ...scope, usage, cost, accounted: false, settled: false },
+    })
+    .onConflictDoNothing()
+  return settleCopilotUsage(key)
+}
+
+export async function settleCopilotUsage(key: string) {
+  const where = and(eq(idempotencyKey.namespace, 'copilot-usage'), eq(idempotencyKey.key, key))
+  const receipt = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(idempotencyKey).where(where).limit(1).for('update')
+    const measurement = row.result as CopilotMeasurement | { cost: NativeCost; settled: true }
+    if (measurement.settled) return measurement
+    measurement.billingContext = restoreBillingContext(measurement.billingContext)
+    if (measurement.accounted) return measurement
+    const { usage, cost, accounted, settled, ...scope } = measurement
+    const charged = await recordModelUsage(scope, usage, cost, key, tx)
+    const result = { ...measurement, cost: charged, accounted: true }
+    await tx.update(idempotencyKey).set({ result }).where(where)
+    return result
+  })
+  if (receipt.settled) return receipt.cost
+  const { cost, actorUserId, workspaceId, billingContext } = receipt
+  if (
+    billingContext &&
+    cost.total !== undefined &&
+    cost.status !== 'partial' &&
+    cost.status !== 'unavailable' &&
+    (cost.currency === undefined || cost.currency === 'USD')
+  )
+    await checkAndBillOverageThreshold({ userId: actorUserId, workspaceId, billingContext })
+  // Keep only the replay result for as long as the original admission can authorize it.
+  const result = {
+    cost,
+    accounted: true,
+    settled: true,
+    admissionId: receiptId('admission', receipt.runId),
+  }
+  await db.update(idempotencyKey).set({ result }).where(where)
+  return cost
 }
 
 export async function cancelCopilotRun(

@@ -1,10 +1,15 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { db } from '@tradinggoose/db'
+import { idempotencyKey } from '@tradinggoose/db/schema'
+import { and, eq } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing'
-import { getResolvedBillingSettings, isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import {
-  resolveWorkflowBillingContext,
-  resolveWorkspaceBillingContext,
+  resolveExecutionBillingContext,
+  restoreBillingContext,
+  type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import {
   getLocalVmSaturationLimitMessage,
@@ -12,8 +17,8 @@ import {
 } from '@/lib/execution/local-saturation-limit'
 import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/operations'
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
+import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
-import { generateRequestId } from '@/lib/utils'
 import { resolveCodeVariables } from '@/app/api/function/code-resolution'
 import { executeFunctionWithRuntimeGate } from '@/app/api/function/e2b-execution'
 import {
@@ -30,6 +35,7 @@ const logger = createLogger('FunctionExecuteAPI')
 export type FunctionExecutionPayload = {
   userId: string
   requestId?: string
+  executionId?: string
   code: string
   params?: Record<string, unknown>
   timeout?: number
@@ -44,6 +50,7 @@ export type FunctionExecutionPayload = {
 }
 
 type FunctionExecutionResponseBody = {
+  requestId: string
   success: boolean
   output: {
     result: unknown
@@ -57,6 +64,87 @@ type FunctionExecutionResponseBody = {
 export type FunctionExecutionResponse = {
   statusCode: number
   body: FunctionExecutionResponseBody
+}
+
+type FunctionReceipt = {
+  fingerprint: string
+  workflowId?: string | null
+  billingContext: WorkspaceBillingContext
+  cost: number
+  response: FunctionExecutionResponse
+  accounted: boolean
+  settled: boolean
+}
+
+// A workflow can disappear between measurement and settlement.
+function receiptKey({ userId, workflowId, workspaceId, requestId }: FunctionExecutionPayload) {
+  const scope = workflowId ? { workflowId } : workspaceId
+  return createHash('sha256')
+    .update(JSON.stringify([userId, scope, requestId]))
+    .digest('hex')
+}
+
+function invocationFingerprint({
+  requestId: _requestId,
+  params,
+  ...payload
+}: FunctionExecutionPayload) {
+  return createHash('sha256')
+    .update(
+      stableStringifyJsonValue({
+        ...payload,
+        ...(params ? { params: { ...params, _context: undefined } } : {}),
+      })
+    )
+    .digest('hex')
+}
+
+export function recoverFunctionRequest(payload: FunctionExecutionPayload) {
+  return settleFunctionUsage(receiptKey(payload), payload)
+}
+
+/** Scheduled recovery has only the receipt key. Client replays must also match the invocation. */
+export async function settleFunctionUsage(key: string, payload?: FunctionExecutionPayload) {
+  const where = and(eq(idempotencyKey.namespace, 'function-execution'), eq(idempotencyKey.key, key))
+  const receipt = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(idempotencyKey).where(where).for('update')
+    if (!row) return null
+    const recorded = row.result as FunctionReceipt
+    const billingContext = restoreBillingContext(recorded.billingContext)!
+    if (payload?.workflowId && !payload.workspaceId) {
+      if (!billingContext.workspaceId) return null
+      payload = { ...payload, workspaceId: billingContext.workspaceId }
+    }
+    if (payload && recorded.fingerprint !== invocationFingerprint(payload))
+      throw Object.assign(new Error('Function request ID belongs to another invocation'), {
+        status: 409,
+      })
+    const scope = {
+      userId: billingContext.actorUserId ?? billingContext.billingUserId,
+      workspaceId: billingContext.workspaceId,
+      workflowId: recorded.workflowId,
+      billingContext,
+    }
+    if (recorded.accounted) return { result: recorded, scope }
+    const accrued = await accrueUserUsageCost(
+      { ...scope, cost: recorded.cost, reason: 'function_execution', skipThresholdBilling: true },
+      tx
+    )
+    if (!accrued) throw new Error('Function usage billing ledger is missing')
+    const result = { ...recorded, accounted: true }
+    await tx.update(idempotencyKey).set({ result }).where(where)
+    return { result, scope }
+  })
+  if (!receipt) return null
+  const { result, scope } = receipt
+  if (!result.settled) {
+    await checkAndBillOverageThreshold(scope)
+    await db
+      .update(idempotencyKey)
+      .set({ result: { ...result, settled: true } })
+      .where(where)
+  }
+  return result.response
 }
 
 function calculateFunctionExecutionCost(params: {
@@ -76,39 +164,52 @@ function calculateFunctionExecutionCost(params: {
 export async function executeFunctionRequest(
   payload: FunctionExecutionPayload
 ): Promise<FunctionExecutionResponse> {
-  const requestId = payload.requestId ?? generateRequestId()
+  const requestId = payload.requestId ?? randomUUID()
+  payload = { ...payload, requestId }
   const startTime = Date.now()
   let stdout = ''
   let userCodeStartLine = 3
   let resolvedCode = ''
-  const buildOutput = (result: unknown, executionTime: number, outputStdout = stdout) => ({
-    result,
-    stdout: outputStdout,
-    executionTime,
-  })
-  const respondSuccess = (
-    result: unknown,
-    executionTime: number,
-    outputStdout = stdout
-  ): FunctionExecutionResponse => ({
-    statusCode: 200,
-    body: { success: true, output: buildOutput(result, executionTime, outputStdout) },
-  })
   const respondFailure = (
     error: string,
     executionTime: number,
     status = 500,
-    outputStdout = stdout,
     debug?: Record<string, unknown>
   ): FunctionExecutionResponse => ({
     statusCode: status,
     body: {
+      requestId,
       success: false,
       error,
-      output: buildOutput(null, executionTime, outputStdout),
+      output: { result: null, stdout, executionTime },
       ...(debug ? { debug } : {}),
     },
   })
+
+  const executionFailure = (error: unknown, executionTime: number, includeStack = false) => {
+    if (isLocalVmSaturationLimitError(error))
+      return respondFailure(
+        getLocalVmSaturationLimitMessage(error),
+        executionTime,
+        error.statusCode
+      )
+    const enhanced = extractEnhancedError(error, userCodeStartLine, resolvedCode)
+    const message = createUserFriendlyErrorMessage(enhanced, resolvedCode)
+    const { line, column, lineContent, name: errorType } = enhanced
+    const details = { line, column, lineContent, errorType }
+    logger.error(`[${requestId}] Enhanced error details`, {
+      originalMessage: enhanced.message,
+      enhancedMessage: message,
+      userCodeStartLine,
+      ...details,
+    })
+    return respondFailure(
+      message,
+      executionTime,
+      500,
+      includeStack ? { ...details, stack: enhanced.stack } : details
+    )
+  }
 
   try {
     const { DEFAULT_EXECUTION_TIMEOUT_MS } = await import('@/lib/execution/constants')
@@ -128,10 +229,17 @@ export async function executeFunctionRequest(
     } = payload
     const e2bUserScope = payload.userId
 
+    const billingContext = await resolveExecutionBillingContext({
+      actorUserId: payload.userId,
+      workspaceId,
+      workflowId,
+      executionId: payload.executionId,
+    })
     const usageCheck = await checkServerSideUsageLimits({
       userId: payload.userId,
       workspaceId,
       workflowId,
+      billingContext,
     })
 
     if (usageCheck.isExceeded) {
@@ -218,47 +326,45 @@ export async function executeFunctionRequest(
       },
     })
 
-    const runtimeStdout = runtimeExecution.stdout || stdout
-    stdout = runtimeStdout
+    stdout = runtimeExecution.stdout || stdout
     userCodeStartLine = runtimeExecution.userCodeStartLine
     let functionExecutionCost = 0
 
-    if (await isBillingEnabledForRuntime()) {
-      try {
-        const billingContext = workflowId
-          ? await resolveWorkflowBillingContext({
+    if (billingContext) {
+      functionExecutionCost = calculateFunctionExecutionCost({
+        executionTimeMs: runtimeExecution.executionTime,
+        functionExecutionChargeUsd: billingContext.rates.functionExecutionChargeUsd,
+        functionExecutionMultiplier: getTierFunctionExecutionMultiplier(billingContext.tier),
+      })
+    }
+    const complete = async (response: FunctionExecutionResponse) => {
+      if (billingContext && functionExecutionCost > 0) {
+        if (payload.executionId) {
+          const { executionLogger } = await import('@/lib/logs/execution/logger')
+          await executionLogger.recordWorkflowFunctionUsage(
+            payload.executionId,
+            payload.userId,
+            requestId,
+            functionExecutionCost
+          )
+        } else {
+          await db.insert(idempotencyKey).values({
+            namespace: 'function-execution',
+            key: receiptKey(payload),
+            result: {
+              fingerprint: invocationFingerprint(payload),
               workflowId,
-              actorUserId: payload.userId,
-            })
-          : await resolveWorkspaceBillingContext({
-              workspaceId,
-              actorUserId: payload.userId,
-            })
-        const billingSettings = await getResolvedBillingSettings()
-        functionExecutionCost = calculateFunctionExecutionCost({
-          executionTimeMs: runtimeExecution.executionTime,
-          functionExecutionChargeUsd: billingSettings.functionExecutionChargeUsd,
-          functionExecutionMultiplier: getTierFunctionExecutionMultiplier(billingContext.tier),
-        })
-        if (functionExecutionCost > 0) {
-          await accrueUserUsageCost({
-            userId: payload.userId,
-            workspaceId,
-            workflowId,
-            cost: functionExecutionCost,
-            reason: 'function_execution',
+              billingContext,
+              cost: functionExecutionCost,
+              response,
+              accounted: false,
+              settled: false,
+            } satisfies FunctionReceipt,
           })
+          await recoverFunctionRequest(payload)
         }
-      } catch (billingError) {
-        logger.error(`[${requestId}] Failed to record function execution billing`, {
-          error: billingError,
-          userId: payload.userId,
-          workflowId,
-          workspaceId,
-          executionTime: runtimeExecution.executionTime,
-          runtimeSuccess: runtimeExecution.success,
-        })
       }
+      return response
     }
 
     if (!runtimeExecution.success) {
@@ -269,48 +375,11 @@ export async function executeFunctionRequest(
         error: runtimeExecution.error,
       })
 
-      if ('rawError' in runtimeExecution) {
-        if (isLocalVmSaturationLimitError(runtimeExecution.rawError)) {
-          throw runtimeExecution.rawError
-        }
-
-        const enhancedError = extractEnhancedError(
-          runtimeExecution.rawError,
-          userCodeStartLine,
-          resolvedCode
-        )
-        const userFriendlyErrorMessage = createUserFriendlyErrorMessage(enhancedError, resolvedCode)
-
-        logger.error(`[${requestId}] Enhanced error details`, {
-          originalMessage: runtimeExecution.error,
-          enhancedMessage: userFriendlyErrorMessage,
-          line: enhancedError.line,
-          column: enhancedError.column,
-          lineContent: enhancedError.lineContent,
-          errorType: enhancedError.name,
-          userCodeStartLine,
-          functionExecutionCost,
-        })
-
-        return respondFailure(
-          userFriendlyErrorMessage,
-          runtimeExecution.executionTime,
-          500,
-          runtimeStdout,
-          {
-            line: enhancedError.line,
-            column: enhancedError.column,
-            errorType: enhancedError.name,
-            lineContent: enhancedError.lineContent,
-          }
-        )
-      }
-
-      return respondFailure(
-        runtimeExecution.error || 'Function execution failed',
-        runtimeExecution.executionTime,
-        500,
-        runtimeStdout
+      const { executionTime, error } = runtimeExecution
+      return await complete(
+        'rawError' in runtimeExecution
+          ? executionFailure(runtimeExecution.rawError, executionTime)
+          : respondFailure(error || 'Function execution failed', executionTime)
       )
     }
 
@@ -321,50 +390,23 @@ export async function executeFunctionRequest(
       functionExecutionCost,
     })
 
-    return respondSuccess(runtimeExecution.result, executionTime)
+    return await complete({
+      statusCode: 200,
+      body: {
+        requestId,
+        success: true,
+        output: { result: runtimeExecution.result, stdout, executionTime },
+      },
+    })
   } catch (error: any) {
-    if (isLocalVmSaturationLimitError(error)) {
-      return respondFailure(
-        getLocalVmSaturationLimitMessage(error),
-        Date.now() - startTime,
-        error.statusCode
-      )
-    }
-
     const executionTime = Date.now() - startTime
-    const userLineFromError =
-      error && typeof error === 'object' && typeof error.__userCodeStartLine === 'number'
-        ? error.__userCodeStartLine
-        : undefined
-    if (typeof userLineFromError === 'number') {
-      userCodeStartLine = userLineFromError
-    }
-
+    if (typeof error?.__userCodeStartLine === 'number')
+      userCodeStartLine = error.__userCodeStartLine
     logger.error(`[${requestId}] Function execution failed`, {
       error: error.message || 'Unknown error',
       stack: error.stack,
       executionTime,
     })
-
-    const enhancedError = extractEnhancedError(error, userCodeStartLine, resolvedCode)
-    const userFriendlyErrorMessage = createUserFriendlyErrorMessage(enhancedError, resolvedCode)
-
-    logger.error(`[${requestId}] Enhanced error details`, {
-      originalMessage: error.message,
-      enhancedMessage: userFriendlyErrorMessage,
-      line: enhancedError.line,
-      column: enhancedError.column,
-      lineContent: enhancedError.lineContent,
-      errorType: enhancedError.name,
-      userCodeStartLine,
-    })
-
-    return respondFailure(userFriendlyErrorMessage, executionTime, 500, stdout, {
-      line: enhancedError.line,
-      column: enhancedError.column,
-      errorType: enhancedError.name,
-      lineContent: enhancedError.lineContent,
-      stack: enhancedError.stack,
-    })
+    return executionFailure(error, executionTime, true)
   }
 }

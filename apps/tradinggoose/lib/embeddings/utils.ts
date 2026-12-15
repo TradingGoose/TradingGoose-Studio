@@ -7,6 +7,7 @@ import {
   type ModelUsageScope,
   recordModelUsage,
 } from '@/lib/billing/model-usage'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { resolveConfiguredModel } from '@/lib/mastra/connections'
 import { calculateNativeCost } from '@/lib/mastra/pricing'
@@ -31,6 +32,7 @@ export interface EmbeddingResult extends EmbeddingAccounting {
 }
 
 export interface EmbeddingScope {
+  billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   /** Request-local credential. */
   apiKey?: string
@@ -98,6 +100,7 @@ export async function generateEmbeddings(
   try {
     const usageScope: ModelUsageScope = {
       actorUserId: scope.actorUserId,
+      billingContext: scope.billingContext,
       workspaceId: scope.workspaceId,
       workflowId: scope.workflowId,
       executionId: scope.executionId,

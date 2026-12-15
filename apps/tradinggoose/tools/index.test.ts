@@ -31,7 +31,7 @@ import { embeddingsTool } from '@/tools/openai/embeddings'
 import { tools } from '@/tools/registry'
 import { searchTool } from '@/tools/serper/search'
 import type { ToolConfig } from '@/tools/types'
-import { getTool } from '@/tools/utils'
+import { createToolConfig, getTool } from '@/tools/utils'
 
 const dbMocks = vi.hoisted(() => {
   let rows: unknown[] = []
@@ -1288,6 +1288,61 @@ describe('Centralized Error Handling', () => {
   it('should extract simple error string format', async () => {
     await testErrorFormat({ error: 'Simple error message' }, 'Simple error message')
   })
+
+  it.each(['function', 'custom'])(
+    'preserves %s invocation IDs through accounting errors and explicit recovery',
+    async (kind) => {
+      const tool =
+        kind === 'function'
+          ? tools.function_execute
+          : createToolConfig(
+              {
+                code: 'return 1',
+                title: 'Custom',
+                schema: {
+                  function: {
+                    parameters: { type: 'object', properties: { code: { type: 'string' } } },
+                  },
+                },
+              },
+              'custom_fixture'
+            )
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              success: false,
+              requestId: 'measured-id',
+              error: 'Accounting failed',
+            }),
+            { status: 500 }
+          )
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              success: true,
+              requestId: 'measured-id',
+              output: { result: 1, stdout: '' },
+            })
+          )
+        )
+      vi.stubGlobal('fetch', fetch)
+      const params = { code: 'return 1', _context: { userId: 'actor', workspaceId: 'workspace' } }
+      const failed = await executeTool(tool, params)
+      expect(failed).toMatchObject({ success: false, requestId: 'measured-id' })
+      const recovered = await executeTool(tool, {
+        ...params,
+        _context: { ...params._context, requestId: failed.requestId },
+      })
+      expect(recovered).toMatchObject({ success: true, requestId: 'measured-id' })
+      expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({
+        requestId: 'measured-id',
+        workspaceId: 'workspace',
+      })
+    }
+  )
 
   it('should fall back to HTTP status when JSON parsing fails', async () => {
     vi.stubGlobal(

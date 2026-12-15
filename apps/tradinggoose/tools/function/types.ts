@@ -10,6 +10,7 @@ export interface CodeExecutionInput {
   blockNameMapping?: Record<string, string>
   blockOutputSchemas?: Record<string, Record<string, unknown>>
   _context?: {
+    requestId?: string
     workflowId?: string
     workspaceId?: string
     userId?: string

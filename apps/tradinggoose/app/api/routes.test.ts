@@ -43,6 +43,7 @@ const {
   loadBlueprintMock,
   runWorkflowMock,
   loggingCompleteMock,
+  loggingStartMock,
   tables,
 } = vi.hoisted(() => {
   const table = () => new Proxy({}, { get: (_target, key) => String(key) })
@@ -64,6 +65,7 @@ const {
     loadBlueprintMock: vi.fn(),
     runWorkflowMock: vi.fn(),
     loggingCompleteMock: vi.fn(),
+    loggingStartMock: vi.fn(),
     tables: {
       credential: table(),
       environmentVariables: table(),
@@ -259,7 +261,7 @@ vi.mock('@/lib/execution/pending-execution', () => ({
 vi.mock('@/lib/logs/execution/logging-session', () => ({
   LoggingSession: class {
     complete = loggingCompleteMock
-    start = vi.fn().mockResolvedValue('log-1')
+    start = loggingStartMock
   },
 }))
 vi.mock('@/lib/permissions/utils', () => ({ getUserEntityPermissions: () => 'write' }))
@@ -589,6 +591,40 @@ describe('Airtable payload durability', () => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
   })
+
+  it.each([
+    ['skipped', 'replacement'],
+    ['failed', 'replacement'],
+    ['skipped', null],
+    ['failed', null],
+  ])(
+    'keeps the admitted payer on %s webhook logs after transfer/release to %s',
+    async (branch, billingOwnerOrganizationId) => {
+      const billingContext = {
+        actorUserId: 'user-1',
+        billingOwner: { type: 'organization', organizationId: 'original' },
+      }
+      loadBlueprintMock.mockResolvedValue({
+        workflowContext: { workspaceId: 'workspace-1', billingOwnerOrganizationId },
+        workflowData: { blocks: {}, edges: [], loops: {}, parallels: {} },
+      })
+      loggingStartMock.mockClear()
+      if (branch === 'skipped') fetchMock.mockResolvedValue(page([], 1, false))
+      else fetchMock.mockResolvedValue(new Response(null, { status: 401 }))
+      const result = execute({ billingContext })
+      await expect(result).resolves.toMatchObject({ success: branch === 'skipped' })
+      expect(loggingStartMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          userId: 'user-1',
+          workspaceId: 'workspace-1',
+          billingContext,
+        })
+      )
+      expect(loggingCompleteMock).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ success: branch === 'skipped' })
+      )
+    }
+  )
 
   it('rejects a declared Trigger execution without its processing row', async () => {
     state.pendingExecutions = []

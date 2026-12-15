@@ -75,6 +75,7 @@ export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOu
       const workspaceId = params._context?.workspaceId
 
       return {
+        requestId: params._context?.requestId,
         code: codeContent,
         timeout: params.timeout || DEFAULT_EXECUTION_TIMEOUT_MS,
         envVars: params.envVars || {},
@@ -98,6 +99,7 @@ export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOu
     if (!result.success) {
       return {
         success: false,
+        requestId: result.requestId,
         output: {
           result: null,
           stdout: result.output?.stdout || '',
@@ -108,6 +110,7 @@ export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOu
 
     return {
       success: true,
+      requestId: result.requestId,
       output: {
         result: result.output.result,
         stdout: result.output.stdout,

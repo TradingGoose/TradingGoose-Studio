@@ -7,6 +7,7 @@ import { createMockRequest } from '@/app/api/__test-utils__/utils'
 const checkInternalAuthMock = vi.fn()
 const checkWorkspaceAccessMock = vi.fn()
 const executeFunctionRequestMock = vi.fn()
+const recoverFunctionRequestMock = vi.fn()
 const readWorkflowByIdMock = vi.fn()
 const loggerMock = {
   info: vi.fn(),
@@ -52,14 +53,12 @@ describe('Function Execute API Route', () => {
     vi.doMock('@/lib/logs/console/logger', () => ({
       createLogger: vi.fn(() => loggerMock),
     }))
-    vi.doMock('@/lib/utils', () => ({
-      generateRequestId: vi.fn(() => 'request-1'),
-    }))
     vi.doMock('@/lib/permissions/utils', () => ({
       checkWorkspaceAccess: checkWorkspaceAccessMock,
     }))
     vi.doMock('@/lib/function/execution', () => ({
       executeFunctionRequest: executeFunctionRequestMock,
+      recoverFunctionRequest: recoverFunctionRequestMock,
     }))
     vi.doMock('@/lib/workflows/utils', () => ({
       readWorkflowById: readWorkflowByIdMock.mockResolvedValue({
@@ -100,7 +99,7 @@ describe('Function Execute API Route', () => {
         workflowId: undefined,
         workspaceId: 'workspace-1',
         userId: 'user-1',
-        requestId: 'request-1',
+        requestId: expect.any(String),
       })
     )
 
@@ -120,9 +119,9 @@ describe('Function Execute API Route', () => {
     expect(executeFunctionRequestMock).toHaveBeenCalledOnce()
   })
 
-  it('executes under workflow context', async () => {
+  it('executes under workflow context and ignores an unsigned parent execution ID', async () => {
     const { POST } = await import('@/app/api/function/execute/route')
-    const response = await POST(createFunctionRequest())
+    const response = await POST(createFunctionRequest({ executionId: 'unsigned-parent' }))
     const payload = await response.json()
 
     expect(response.status).toBe(200)
@@ -133,9 +132,10 @@ describe('Function Execute API Route', () => {
       expect.objectContaining({
         code: 'return "ok"',
         workflowId: 'workflow-1',
+        executionId: undefined,
         workspaceId: 'workspace-1',
         userId: 'user-1',
-        requestId: 'request-1',
+        requestId: expect.any(String),
       })
     )
     expect(executeFunctionRequestMock).toHaveBeenCalledOnce()
@@ -218,5 +218,29 @@ describe('Function Execute API Route', () => {
     expect(payload.success).toBe(false)
     expect(payload.error).toBe('Boom')
     expect(payload.output.stdout).toBe('failure stdout')
+  })
+  it('recovers only known measured IDs without new execution and retains authenticated identity', async () => {
+    checkWorkspaceAccessMock.mockResolvedValue({ canWrite: false })
+    recoverFunctionRequestMock.mockResolvedValue(
+      executeFunctionRequestMock.getMockImplementation()!()
+    )
+    const { POST } = await import('@/app/api/function/execute/route')
+    expect(
+      (await POST(createFunctionRequest({ requestId: 'measured', userId: 'forged' }))).status
+    ).toBe(200)
+    expect(recoverFunctionRequestMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: 'measured',
+        userId: 'user-1',
+        workflowId: 'workflow-1',
+      })
+    )
+    recoverFunctionRequestMock.mockResolvedValue(null)
+    expect((await POST(createFunctionRequest({ requestId: 'unknown' }))).status).toBe(404)
+    expect((await POST(createFunctionRequest({ requestId: 1 }))).status).toBe(400)
+    expect(executeFunctionRequestMock).not.toHaveBeenCalled()
+    expect(checkWorkspaceAccessMock).not.toHaveBeenCalled()
+    expect(readWorkflowByIdMock).not.toHaveBeenCalled()
+    expect((await POST(createFunctionRequest())).status).toBe(403)
   })
 })

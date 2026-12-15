@@ -2,12 +2,14 @@ import { db } from '@tradinggoose/db'
 import {
   organizationBillingLedger,
   organizationMemberBillingLedger,
+  subscription as subscriptionTable,
   userStats,
 } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { getStripeCustomerDefaultPaymentMethodId } from '@/lib/billing/stripe-customers'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierUsageAllowanceUsd,
@@ -15,8 +17,14 @@ import {
   usesIndividualBillingLedger,
 } from '@/lib/billing/tiers'
 import {
+  UnsettledSubscriptionWorkError,
+  type UsageMetadata,
+  usagePeriodKey,
+} from '@/lib/billing/usage-accrual'
+import {
   resolveWorkflowBillingContext,
   resolveWorkspaceBillingContext,
+  type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -27,118 +35,154 @@ function parseDecimal(value: string | number | null | undefined): number {
   return Number.parseFloat(value.toString())
 }
 
-async function createAndFinalizeOverageInvoice(
+export async function createAndFinalizeOverageInvoice(
   stripe: ReturnType<typeof requireStripeClient>,
   params: {
     customerId: string
     stripeSubscriptionId: string
-    amountCents: number
+    totalCents: number
+    billedCents: number
     description: string
     itemDescription: string
     metadata: Record<string, string>
-    idempotencyKey: string
+    invoiceId?: string
   }
 ): Promise<string> {
-  const getPaymentMethodId = (
-    pm: string | Stripe.PaymentMethod | null | undefined
-  ): string | undefined => (typeof pm === 'string' ? pm : pm?.id)
-
-  let defaultPaymentMethod: string | undefined
-  try {
-    const stripeSub = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
-    const subDpm = getPaymentMethodId(stripeSub.default_payment_method)
-    if (subDpm) {
-      defaultPaymentMethod = subDpm
-    } else {
-      const custObj = await stripe.customers.retrieve(params.customerId)
-      if (custObj && !('deleted' in custObj)) {
-        const cust = custObj as Stripe.Customer
-        const custDpm = getPaymentMethodId(cust.invoice_settings?.default_payment_method)
-        if (custDpm) defaultPaymentMethod = custDpm
-      }
+  const stripeSub = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
+  const method = stripeSub.default_payment_method
+  let defaultPaymentMethod = typeof method === 'string' ? method : method?.id
+  if (!defaultPaymentMethod) {
+    try {
+      const customer = await stripe.customers.retrieve(params.customerId)
+      if (customer && !customer.deleted)
+        defaultPaymentMethod = getStripeCustomerDefaultPaymentMethodId(customer)
+    } catch (error) {
+      logger.error('Failed to retrieve customer', { error })
     }
-  } catch (error) {
-    logger.error('Failed to retrieve subscription or customer', { error })
   }
 
+  const customer =
+    typeof stripeSub.customer === 'string' ? stripeSub.customer : stripeSub.customer.id
+  if (customer !== params.customerId)
+    throw new Error('Overage subscription Customer does not match')
+  const finish = async (invoice: Stripe.Invoice) => {
+    const metadata = invoice.metadata!
+    const amount = Number(metadata.amountCents)
+    if (
+      !invoice.id ||
+      !Number.isSafeInteger(amount) ||
+      amount < 0 ||
+      (typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id) !==
+        params.customerId
+    )
+      throw new Error('Overage invoice identity or amount does not match')
+    let hasItem = false
+    for await (const line of stripe.invoices.listLineItems(invoice.id, { limit: 100 })) {
+      if (line.metadata?.settlementKey !== metadata.settlementKey) continue
+      if (line.amount !== amount) throw new Error('Overage invoice amount does not match')
+      hasItem = true
+    }
+    if (!hasItem)
+      await stripe.invoiceItems.create(
+        {
+          customer: params.customerId,
+          invoice: invoice.id,
+          amount,
+          currency: 'usd',
+          description: params.itemDescription,
+          metadata,
+        },
+        { idempotencyKey: metadata.settlementKey }
+      )
+    if (invoice.status === 'draft')
+      invoice = await stripe.invoices.finalizeInvoice(invoice.id, {
+        auto_advance: stripeSub.collection_method === 'send_invoice',
+      })
+    else if (
+      invoice.status === 'open' &&
+      stripeSub.collection_method === 'send_invoice' &&
+      !invoice.auto_advance
+    )
+      invoice = await stripe.invoices.update(invoice.id, { auto_advance: true })
+    if (invoice.status !== 'open' && invoice.status !== 'paid')
+      throw new Error('Overage invoice is not finalized')
+    if (stripeSub.collection_method !== 'send_invoice') {
+      if (invoice.status === 'open')
+        invoice = await stripe.invoices.pay(invoice.id!, { payment_method: defaultPaymentMethod })
+      if (invoice.status !== 'paid') throw new Error('Overage invoice payment is unresolved')
+    }
+    return invoice.id!
+  }
+  // Reconcile every known operation for this period before billing a newer measured total.
+  // Native state survives an ambiguous response or a rolled-back local acknowledgement.
+  const invoices = new Map<string, Stripe.Invoice>()
+  if (params.invoiceId)
+    invoices.set(params.invoiceId, await stripe.invoices.retrieve(params.invoiceId))
+  for await (const invoice of stripe.invoices.list({ customer: params.customerId, limit: 100 })) {
+    if (
+      invoice.id &&
+      invoice.metadata?.settlementKey &&
+      invoice.metadata.subscriptionId === params.stripeSubscriptionId &&
+      invoice.metadata.billingPeriod === params.metadata.billingPeriod
+    )
+      invoices.set(invoice.id, invoice)
+  }
+  let billed = params.billedCents
+  let invoiceId = ''
+  for (const invoice of invoices.values()) {
+    const cumulative = Number(invoice.metadata?.totalCents)
+    if (!Number.isSafeInteger(cumulative) || cumulative < 0)
+      throw new Error('Overage invoice total is invalid')
+    invoiceId = await finish(invoice)
+    billed = Math.max(billed, cumulative)
+  }
+  if (billed >= params.totalCents) return invoiceId
+  const key = `overage:${params.customerId}:${params.metadata.billingPeriod}:${params.totalCents}`
+  const metadata = {
+    ...params.metadata,
+    settlementKey: key,
+    amountCents: String(params.totalCents - billed),
+    totalCents: String(params.totalCents),
+  }
   const invoice = await stripe.invoices.create(
     {
       customer: params.customerId,
-      collection_method: 'charge_automatically',
+      collection_method: stripeSub.collection_method,
+      ...(stripeSub.collection_method === 'send_invoice'
+        ? { days_until_due: stripeSub.days_until_due! }
+        : {}),
       auto_advance: false,
       description: params.description,
-      metadata: params.metadata,
+      metadata,
       ...(defaultPaymentMethod ? { default_payment_method: defaultPaymentMethod } : {}),
     },
-    { idempotencyKey: `${params.idempotencyKey}-invoice` }
+    { idempotencyKey: `${key}-invoice` }
   )
-
-  await stripe.invoiceItems.create(
-    {
-      customer: params.customerId,
-      invoice: invoice.id,
-      amount: params.amountCents,
-      currency: 'usd',
-      description: params.itemDescription,
-      metadata: params.metadata,
-    },
-    { idempotencyKey: params.idempotencyKey }
-  )
-
-  if (invoice.id) {
-    const finalized = await stripe.invoices.finalizeInvoice(invoice.id)
-
-    if (finalized.status === 'open' && finalized.id) {
-      try {
-        await stripe.invoices.pay(finalized.id, {
-          payment_method: defaultPaymentMethod,
-        })
-      } catch (payError) {
-        logger.error('Failed to auto-pay threshold overage invoice', {
-          error: payError,
-          invoiceId: finalized.id,
-        })
-      }
-    }
-  }
-
-  return invoice.id || ''
-}
-
-async function resolveThresholdBillingContext(params: {
-  userId: string
-  workspaceId?: string | null
-  workflowId?: string | null
-}) {
-  if (params.workflowId) {
-    return resolveWorkflowBillingContext({
-      workflowId: params.workflowId,
-      actorUserId: params.userId,
-    })
-  }
-
-  return resolveWorkspaceBillingContext({
-    workspaceId: params.workspaceId,
-    actorUserId: params.userId,
-  })
+  return finish(invoice)
 }
 
 export async function checkAndBillOverageThreshold(params: {
   userId: string
   workspaceId?: string | null
   workflowId?: string | null
+  billingContext?: WorkspaceBillingContext
 }): Promise<void> {
+  const { userId, workspaceId, workflowId } = params
+  let retainedPeriod = false
   try {
     const { overageThresholdDollars: threshold } = await getResolvedBillingSettings()
-    const billingContext = await resolveThresholdBillingContext(params)
-    const subscription = billingContext.subscription
-    const billingTier = billingContext.tier
+    const billingContext =
+      params.billingContext ??
+      (workflowId
+        ? await resolveWorkflowBillingContext({ workflowId, actorUserId: userId })
+        : await resolveWorkspaceBillingContext({ workspaceId, actorUserId: userId }))
+    const { subscription, tier: billingTier } = billingContext
 
-    if (!subscription || subscription.status !== 'active') {
+    if (!subscription) {
       logger.debug('No active subscription for threshold billing', {
-        userId: params.userId,
-        workspaceId: params.workspaceId,
-        workflowId: params.workflowId,
+        userId,
+        workspaceId,
+        workflowId,
       })
       return
     }
@@ -147,8 +191,8 @@ export async function checkAndBillOverageThreshold(params: {
       const logPayload = {
         billingTier: billingTier.displayName,
         billingUserId: billingContext.billingUserId,
-        workspaceId: params.workspaceId,
-        workflowId: params.workflowId,
+        workspaceId,
+        workflowId,
       }
 
       if (isFreeBillingTier(billingTier)) {
@@ -161,107 +205,81 @@ export async function checkAndBillOverageThreshold(params: {
     const stripeSubscriptionId = subscription.stripeSubscriptionId
 
     await db.transaction(async (tx) => {
-      const isOrganizationScope =
-        billingContext.scopeType === 'organization' ||
-        billingContext.scopeType === 'organization_member'
+      const [record] = await tx
+        .select()
+        .from(subscriptionTable)
+        .where(eq(subscriptionTable.id, subscription.id))
+        .for('update')
+      if (!record) throw new Error('Billing subscription disappeared')
+      const metadata = (record.metadata ?? {}) as UsageMetadata
+      const periodKey = usagePeriodKey(subscription)
+      const retained = metadata.usageSettlements?.[periodKey]
+      if (retained) {
+        retainedPeriod = true
+        const { handleSubscriptionDeleted } = await import('@/lib/billing/webhooks/subscription')
+        await handleSubscriptionDeleted(retained.subscription, 'final_overage_billing', tx)
+        return
+      }
+      if (!metadata.usageSubscription || usagePeriodKey(metadata.usageSubscription) !== periodKey)
+        throw new Error('Billing period changed before threshold settlement')
+
+      const scope = {
+        actorUserId: userId,
+        billingUserId: billingContext.billingUserId,
+        billingScopeType: billingContext.scopeType,
+        billingScopeId: billingContext.scopeId,
+      }
       const organizationId =
         billingContext.billingOwner.type === 'organization'
           ? billingContext.billingOwner.organizationId
           : null
-      let statsRecord:
-        | typeof organizationBillingLedger.$inferSelect
-        | typeof userStats.$inferSelect
-        | null = null
-
-      if (isOrganizationScope) {
-        const records = await tx
-          .select()
-          .from(organizationBillingLedger)
-          .where(
-            eq(organizationBillingLedger.organizationId, organizationId ?? billingContext.scopeId)
-          )
-          .for('update')
-          .limit(1)
-
-        statsRecord = records[0] ?? null
-
-        if (!statsRecord) {
-          await tx
-            .insert(organizationBillingLedger)
-            .values({
-              organizationId: organizationId ?? billingContext.scopeId,
-            })
-            .onConflictDoNothing({
-              target: [organizationBillingLedger.organizationId],
-            })
-
-          const seededRecords = await tx
-            .select()
-            .from(organizationBillingLedger)
-            .where(
-              eq(organizationBillingLedger.organizationId, organizationId ?? billingContext.scopeId)
-            )
-            .for('update')
-            .limit(1)
-
-          statsRecord = seededRecords[0] ?? null
-        }
-      } else {
-        const records = await tx
-          .select()
-          .from(userStats)
-          .where(eq(userStats.userId, billingContext.billingUserId))
-          .for('update')
-          .limit(1)
-
-        statsRecord = records[0] ?? null
+      const ledger = organizationId ? organizationBillingLedger : userStats
+      const owner = organizationId
+        ? eq(organizationBillingLedger.organizationId, organizationId)
+        : eq(userStats.userId, billingContext.billingUserId)
+      const readLedger = () => tx.select().from(ledger).where(owner).limit(1).for('update')
+      let [statsRecord] = await readLedger()
+      if (!statsRecord && organizationId) {
+        await tx.insert(organizationBillingLedger).values({ organizationId }).onConflictDoNothing({
+          target: organizationBillingLedger.organizationId,
+        })
+        ;[statsRecord] = await readLedger()
       }
-
       if (!statsRecord) {
         logger.warn('Billing ledger not found for threshold billing', {
-          actorUserId: params.userId,
-          billingUserId: billingContext.billingUserId,
-          billingScopeType: billingContext.scopeType,
-          billingScopeId: billingContext.scopeId,
-          workspaceId: params.workspaceId,
-          workflowId: params.workflowId,
+          ...scope,
+          workspaceId,
+          workflowId,
         })
         return
       }
 
       const billedOverageThisPeriod = parseDecimal(statsRecord.billedOverageThisPeriod)
-      const usageAllowance =
-        isOrganizationScope && subscription.tier && usesIndividualBillingLedger(subscription.tier)
-          ? getTierUsageAllowanceUsd(subscription.tier)
-          : getSubscriptionUsageAllowanceUsd(subscription)
-      const currentPeriodCost =
-        isOrganizationScope && subscription.tier && usesIndividualBillingLedger(subscription.tier)
-          ? (
-              await tx
-                .select({ currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost })
-                .from(organizationMemberBillingLedger)
-                .where(eq(organizationMemberBillingLedger.organizationId, organizationId!))
-            ).reduce((total, row) => total + parseDecimal(row.currentPeriodCost), 0)
-          : parseDecimal(statsRecord.currentPeriodCost)
-      const currentOverage =
-        isOrganizationScope && subscription.tier && usesIndividualBillingLedger(subscription.tier)
-          ? (
-              await tx
-                .select({ currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost })
-                .from(organizationMemberBillingLedger)
-                .where(eq(organizationMemberBillingLedger.organizationId, organizationId!))
-            ).reduce((total, row) => {
-              const memberUsage = parseDecimal(row.currentPeriodCost)
-              return total + Math.max(0, memberUsage - usageAllowance)
-            }, 0)
-          : Math.max(0, currentPeriodCost - usageAllowance)
+      const members =
+        organizationId && usesIndividualBillingLedger(subscription.tier)
+          ? await tx
+              .select({ currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost })
+              .from(organizationMemberBillingLedger)
+              .where(eq(organizationMemberBillingLedger.organizationId, organizationId))
+          : null
+      // The locked subscription has the live pool size, even for work admitted before a seat edit.
+      const usageAllowance = members
+        ? getTierUsageAllowanceUsd(subscription.tier)
+        : getSubscriptionUsageAllowanceUsd({ tier: subscription.tier, seats: record.seats })
+      const currentPeriodCost = members
+        ? members.reduce((total, row) => total + parseDecimal(row.currentPeriodCost), 0)
+        : parseDecimal(statsRecord.currentPeriodCost)
+      const currentOverage = members
+        ? members.reduce(
+            (total, row) =>
+              total + Math.max(0, parseDecimal(row.currentPeriodCost) - usageAllowance),
+            0
+          )
+        : Math.max(0, currentPeriodCost - usageAllowance)
       const unbilledOverage = Math.max(0, currentOverage - billedOverageThisPeriod)
 
       logger.debug('Threshold billing check', {
-        actorUserId: params.userId,
-        billingUserId: billingContext.billingUserId,
-        billingScopeType: billingContext.scopeType,
-        billingScopeId: billingContext.scopeId,
+        ...scope,
         billingTier: billingContext.tier.displayName,
         currentPeriodCost,
         usageAllowance,
@@ -271,95 +289,70 @@ export async function checkAndBillOverageThreshold(params: {
         threshold,
       })
 
-      if (unbilledOverage < threshold) {
+      if (unbilledOverage <= 0 || unbilledOverage < threshold) {
         return
       }
 
       const amountToBill = unbilledOverage
 
       const stripe = requireStripeClient()
-      const stripeSubscription = await stripe.subscriptions.retrieve(stripeSubscriptionId)
-      const customerId =
-        typeof stripeSubscription.customer === 'string'
-          ? stripeSubscription.customer
-          : stripeSubscription.customer.id
+      const customerId = subscription.stripeCustomerId
+      if (!customerId) throw new Error('Original subscription Customer is missing')
 
       const periodEnd = subscription.periodEnd
-        ? Math.floor(subscription.periodEnd.getTime() / 1000)
+        ? Math.floor(new Date(subscription.periodEnd).getTime() / 1000)
         : Math.floor(Date.now() / 1000)
       const billingPeriod = new Date(periodEnd * 1000).toISOString().slice(0, 7)
 
-      const amountCents = Math.round(amountToBill * 100)
       const totalOverageCents = Math.round(currentOverage * 100)
-      const idempotencyKey = `threshold-overage:${billingContext.scopeType}:${billingContext.scopeId}:${customerId}:${stripeSubscriptionId}:${billingPeriod}:${totalOverageCents}:${amountCents}`
 
       logger.info('Creating threshold overage invoice', {
-        actorUserId: params.userId,
-        billingUserId: billingContext.billingUserId,
-        billingScopeType: billingContext.scopeType,
-        billingScopeId: billingContext.scopeId,
+        ...scope,
         amountToBill,
         billingPeriod,
-        idempotencyKey,
       })
 
       const invoiceId = await createAndFinalizeOverageInvoice(stripe, {
         customerId,
         stripeSubscriptionId,
-        amountCents,
+        totalCents: totalOverageCents,
+        billedCents: Math.round(billedOverageThisPeriod * 100),
         description: `Threshold overage billing – ${billingPeriod}`,
         itemDescription: `Usage overage ($${amountToBill.toFixed(2)})`,
         metadata: {
           type: 'overage_threshold_billing',
-          actorUserId: params.userId,
-          billingUserId: billingContext.billingUserId,
-          billingScopeId: billingContext.scopeId,
-          billingScopeType: billingContext.scopeType,
-          workspaceId: params.workspaceId ?? '',
-          workflowId: params.workflowId ?? '',
+          ...scope,
+          workspaceId: workspaceId ?? '',
+          workflowId: workflowId ?? '',
           subscriptionId: stripeSubscriptionId,
-          billingPeriod,
+          billingPeriod: periodKey,
           currentPeriodCost: currentPeriodCost.toFixed(2),
           usageAllowance: usageAllowance.toFixed(2),
           currentOverage: currentOverage.toFixed(2),
         },
-        idempotencyKey,
       })
 
-      if (isOrganizationScope) {
-        await tx
-          .update(organizationBillingLedger)
-          .set({
-            billedOverageThisPeriod: sql`${organizationBillingLedger.billedOverageThisPeriod} + ${amountToBill}`,
-            updatedAt: new Date(),
-          })
-          .where(
-            eq(organizationBillingLedger.organizationId, organizationId ?? billingContext.scopeId)
-          )
-      } else {
-        await tx
-          .update(userStats)
-          .set({
-            billedOverageThisPeriod: sql`${userStats.billedOverageThisPeriod} + ${amountToBill}`,
-          })
-          .where(eq(userStats.userId, billingContext.billingUserId))
-      }
+      await tx
+        .update(ledger)
+        .set({
+          billedOverageThisPeriod: sql`${ledger.billedOverageThisPeriod} + ${amountToBill}`,
+          ...(organizationId ? { updatedAt: new Date() } : {}),
+        })
+        .where(owner)
 
       logger.info('Successfully created and finalized threshold overage invoice', {
-        actorUserId: params.userId,
-        billingUserId: billingContext.billingUserId,
-        billingScopeType: billingContext.scopeType,
-        billingScopeId: billingContext.scopeId,
+        ...scope,
         amountBilled: amountToBill,
         invoiceId,
         newBilledTotal: billedOverageThisPeriod + amountToBill,
       })
     })
   } catch (error) {
+    if (retainedPeriod && !(error instanceof UnsettledSubscriptionWorkError)) throw error
     logger.error('Error in threshold billing check', {
-      userId: params.userId,
-      workspaceId: params.workspaceId,
-      workflowId: params.workflowId,
+      userId,
+      workspaceId,
+      workflowId,
       error,
     })
   }

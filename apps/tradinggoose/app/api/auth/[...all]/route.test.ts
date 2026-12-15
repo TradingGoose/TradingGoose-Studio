@@ -2,38 +2,27 @@
  * @vitest-environment node
  */
 
-import { QueryClient } from '@tanstack/react-query'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { type SQL, sql } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
   mockAuthHandler,
+  mockStripeWebhookHandler,
   mockLoadSystemOAuthClientCredentials,
   mockRunWithSystemOAuthClientCredentials,
   mockIsSignInOAuthProviderId,
   mockGetSession,
-  mockGetBillingTierById,
-  mockGetActiveSubscriptionForReference,
-  mockHasPrivateBillingTierAccess,
-  mockAuthorizeSubscriptionReference,
-  mockGetStoredStripeUserCustomerId,
-  mockEnsurePlanChangePortalConfiguration,
-  mockGetOccupiedSeatCount,
   findVerificationValue,
 } = vi.hoisted(() => ({
   mockAuthHandler: vi.fn(),
+  mockStripeWebhookHandler: vi.fn(),
   mockLoadSystemOAuthClientCredentials: vi.fn(),
   mockRunWithSystemOAuthClientCredentials: vi.fn(),
   mockIsSignInOAuthProviderId: vi.fn(
     (providerId: string) => providerId === 'github' || providerId === 'google'
   ),
   mockGetSession: vi.fn(),
-  mockGetBillingTierById: vi.fn(),
-  mockGetActiveSubscriptionForReference: vi.fn(),
-  mockHasPrivateBillingTierAccess: vi.fn(),
-  mockAuthorizeSubscriptionReference: vi.fn(),
-  mockGetStoredStripeUserCustomerId: vi.fn(),
-  mockEnsurePlanChangePortalConfiguration: vi.fn(),
-  mockGetOccupiedSeatCount: vi.fn(),
   findVerificationValue: vi.fn(),
 }))
 
@@ -50,51 +39,9 @@ vi.mock('@/lib/auth', () => ({
     $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
   },
   createOAuthAuth: () => ({ handler: mockAuthHandler }),
+  handleStripeWebhookWithAuth: mockStripeWebhookHandler,
   handleProfileWriteWithAuth: (request: Request) => mockAuthHandler(request),
   getSession: () => mockGetSession(),
-}))
-
-vi.mock('@/lib/auth-client', async () => {
-  const { createAuthClient } = await import('better-auth/react')
-  const { organizationClient } = await import('better-auth/client/plugins')
-  return {
-    client: createAuthClient({ baseURL: 'http://localhost', plugins: [organizationClient()] }),
-  }
-})
-
-vi.mock('@/lib/billing/private-tier-access', () => ({
-  hasPrivateBillingTierAccess: (...args: unknown[]) => mockHasPrivateBillingTierAccess(...args),
-}))
-
-vi.mock('@/lib/billing/core/subscription', () => ({
-  getActiveSubscriptionForReference: (...args: unknown[]) =>
-    mockGetActiveSubscriptionForReference(...args),
-}))
-
-vi.mock('@/lib/billing/authorization', () => ({
-  authorizeSubscriptionReference: (...args: unknown[]) =>
-    mockAuthorizeSubscriptionReference(...args),
-}))
-
-vi.mock('@/lib/billing/stripe-client', () => ({
-  requireStripeClient: () => ({ id: 'stripe-client' }),
-}))
-
-vi.mock('@/lib/billing/stripe-customers', () => ({
-  getStoredStripeUserCustomerId: (...args: unknown[]) => mockGetStoredStripeUserCustomerId(...args),
-}))
-
-vi.mock('@/lib/billing/stripe-portal', () => ({
-  ensurePlanChangePortalConfiguration: (...args: unknown[]) =>
-    mockEnsurePlanChangePortalConfiguration(...args),
-}))
-
-vi.mock('@/lib/billing/tiers', () => ({
-  getBillingTierById: (...args: unknown[]) => mockGetBillingTierById(...args),
-}))
-
-vi.mock('@/lib/billing/validation/seat-management', () => ({
-  getOccupiedSeatCount: (...args: unknown[]) => mockGetOccupiedSeatCount(...args),
 }))
 
 vi.mock('@/lib/oauth', () => ({
@@ -121,57 +68,27 @@ describe('/api/auth/[...all] route', () => {
     vi.clearAllMocks()
     mockLoadSystemOAuthClientCredentials.mockResolvedValue({})
     mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
-    mockGetStoredStripeUserCustomerId.mockResolvedValue('cus_user_123')
-    mockHasPrivateBillingTierAccess.mockResolvedValue(false)
-    mockGetActiveSubscriptionForReference.mockResolvedValue(null)
-    mockAuthorizeSubscriptionReference.mockResolvedValue(true)
-    mockEnsurePlanChangePortalConfiguration.mockResolvedValue('bpc_default')
-    mockGetOccupiedSeatCount.mockResolvedValue(1)
     mockRunWithSystemOAuthClientCredentials.mockImplementation(async (callback: () => Response) =>
       callback()
     )
   })
-  afterEach(() => vi.unstubAllGlobals())
-
-  async function createTeam() {
-    const { handleAuthRequest } = await import('./route')
-    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
-      handleAuthRequest(new Request(input, init))
-    )
-    const { organizationMutationOptions } = await import('@/hooks/queries/organization')
-    const queryClient = new QueryClient()
-    try {
-      return await queryClient
-        .getMutationCache()
-        .build(queryClient, organizationMutationOptions.createOrganization(queryClient))
-        .execute({ name: 'Trading Desk', slug: 'trading-desk' })
-    } finally {
-      queryClient.clear()
+  it.each([200, 400, 500])(
+    'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
+    async (status) => {
+      const { handleAuthRequest } = await import('./route')
+      const request = new Request('http://localhost/api/auth/stripe/webhook', {
+        method: 'POST',
+        headers: { 'stripe-signature': 'signature' },
+        body: '{"type":"customer.subscription.created"}',
+      })
+      const result = Response.json({ status }, { status })
+      mockStripeWebhookHandler.mockResolvedValue(result)
+      expect(await handleAuthRequest(request)).toBe(result)
+      expect(mockStripeWebhookHandler).toHaveBeenCalledExactlyOnceWith(request)
+      expect(mockAuthHandler).not.toHaveBeenCalled()
+      expect(mockGetSession).not.toHaveBeenCalled()
     }
-  }
-
-  it('creates and activates a team through the existing UI mutation and Better Auth client', async () => {
-    mockAuthHandler.mockImplementation(async () => Response.json({ id: 'org-1' }))
-    await expect(createTeam()).resolves.toEqual({ success: true, organizationId: 'org-1' })
-    const requests = mockAuthHandler.mock.calls.map(([request]) => request as Request)
-    expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
-      '/api/auth/organization/create',
-      '/api/auth/organization/set-active',
-    ])
-    await expect(requests[0].json()).resolves.toEqual({
-      name: 'Trading Desk',
-      slug: 'trading-desk',
-    })
-    await expect(requests[1].json()).resolves.toEqual({ organizationId: 'org-1' })
-  })
-
-  it('preserves Better Auth creation refusals and does not activate an organization', async () => {
-    mockAuthHandler.mockImplementation(async () =>
-      Response.json({ message: 'Organization creation is not allowed' }, { status: 403 })
-    )
-    await expect(createTeam()).rejects.toThrow('Organization creation is not allowed')
-    expect(mockAuthHandler).toHaveBeenCalledOnce()
-  })
+  )
 
   it('delegates non-system-oauth routes directly to Better Auth', async () => {
     mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
@@ -204,364 +121,6 @@ describe('/api/auth/[...all] route', () => {
     expect(mockAuthHandler).toHaveBeenCalledTimes(1)
   })
 
-  it('starts first-subscription Checkout without requiring a Billing Portal configuration', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockEnsurePlanChangePortalConfiguration.mockRejectedValue(
-      new Error('Stripe Billing Portal is not configured')
-    )
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'public-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'user',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'public-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
-    expect(mockHasPrivateBillingTierAccess).not.toHaveBeenCalled()
-    expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
-  })
-
-  it('requires the plan-change Portal catalog for the subject existing subscription', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'active',
-      stripeCustomerId: 'cus_user_123',
-      stripeSubscriptionId: 'sub_existing',
-    })
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'public-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'user',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'public-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockGetActiveSubscriptionForReference).toHaveBeenCalledWith({
-      referenceType: 'user',
-      referenceId: 'user-1',
-    })
-    expect(mockEnsurePlanChangePortalConfiguration).toHaveBeenCalledTimes(1)
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
-    const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
-    await expect(delegatedRequest.json()).resolves.toMatchObject({
-      subscriptionId: 'sub_existing',
-    })
-  })
-
-  it('rejects a supplied subscription outside the subject current subscription', async () => {
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'public-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'user',
-    })
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'active',
-      stripeSubscriptionId: 'sub_current',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'public-tier',
-          referenceId: 'user-1',
-          subscriptionId: 'sub_other',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(403)
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('rejects plan confirmation for another user Stripe customer', async () => {
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'public-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'user',
-    })
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'active',
-      stripeCustomerId: 'cus_other_user',
-      stripeSubscriptionId: 'sub_current',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'public-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(403)
-    expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('does not create a second subscription while the subject subscription is past due', async () => {
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'public-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'user',
-    })
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'past_due',
-      stripeSubscriptionId: 'sub_past_due',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'public-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(409)
-    expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    {
-      name: 'configured minimum',
-      tier: { seatMode: 'adjustable', seatCount: 3, seatMaximum: 10 },
-      occupiedSeats: 1,
-      requestedSeats: 2,
-      authorizedSeats: 3,
-    },
-    {
-      name: 'occupied seats',
-      tier: { seatMode: 'adjustable', seatCount: 2, seatMaximum: 10 },
-      occupiedSeats: 4,
-      requestedSeats: 3,
-      authorizedSeats: 4,
-    },
-  ])('normalizes organization seats to the $name', async (testCase) => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'team-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'organization',
-      ...testCase.tier,
-    })
-    mockGetOccupiedSeatCount.mockResolvedValue(testCase.occupiedSeats)
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'team-tier',
-          referenceId: 'org-1',
-          customerType: 'organization',
-          seats: testCase.requestedSeats,
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockGetOccupiedSeatCount).toHaveBeenCalledWith('org-1')
-    expect(mockAuthHandler).toHaveBeenCalledOnce()
-    const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
-    const delegatedBody = await delegatedRequest.json()
-    expect(delegatedBody).toMatchObject({ seats: testCase.authorizedSeats })
-    expect(delegatedBody).not.toHaveProperty('customerType')
-  })
-
-  it.each([
-    {
-      name: 'adjustable maximum',
-      tier: { seatMode: 'adjustable', seatCount: 2, seatMaximum: 5 },
-      occupiedSeats: 1,
-      requestedSeats: 6,
-      error: 'Organization plan supports at most 5 seats',
-    },
-    {
-      name: 'fixed tier seat count',
-      tier: { seatMode: 'fixed', seatCount: 2, seatMaximum: null },
-      occupiedSeats: 1,
-      requestedSeats: 3,
-      error: 'Organization plan supports at most 2 seats',
-    },
-    {
-      name: 'fixed tier occupied seat count',
-      tier: { seatMode: 'fixed', seatCount: 2, seatMaximum: null },
-      occupiedSeats: 3,
-      requestedSeats: 2,
-      error: 'Organization plan supports at most 2 seats',
-    },
-  ])('rejects organization seats above the $name', async (testCase) => {
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'team-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'organization',
-      ...testCase.tier,
-    })
-    mockGetOccupiedSeatCount.mockResolvedValue(testCase.occupiedSeats)
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'team-tier',
-          referenceId: 'org-1',
-          seats: testCase.requestedSeats,
-        }),
-      })
-    )
-
-    expect(response.status).toBe(409)
-    await expect(response.json()).resolves.toEqual({ error: testCase.error })
-    expect(mockGetOccupiedSeatCount).toHaveBeenCalledWith('org-1')
-    expect(mockEnsurePlanChangePortalConfiguration).not.toHaveBeenCalled()
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('allows a cross-tier change to reduce licensed seats to the target fixed count', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'team-new',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'organization',
-      seatMode: 'fixed',
-      seatCount: 2,
-      seatMaximum: null,
-    })
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'active',
-      stripeCustomerId: 'cus_user_123',
-      stripeSubscriptionId: 'sub_current',
-      seats: 8,
-      tier: { id: 'team-old', seatCount: 2 },
-    })
-    mockGetOccupiedSeatCount.mockResolvedValue(2)
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'team-new',
-          referenceId: 'org-1',
-          subscriptionId: 'sub_current',
-          seats: 2,
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockAuthHandler).toHaveBeenCalledOnce()
-    const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
-    await expect(delegatedRequest.json()).resolves.toMatchObject({ seats: 2 })
-  })
-
-  it('keeps seat reductions on the organization seat-management endpoint', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'team-current',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'organization',
-      seatMode: 'adjustable',
-      seatCount: 2,
-      seatMaximum: 10,
-    })
-    mockGetActiveSubscriptionForReference.mockResolvedValue({
-      status: 'active',
-      stripeCustomerId: 'cus_user_123',
-      stripeSubscriptionId: 'sub_current',
-      seats: 8,
-      tier: { id: 'team-current', seatCount: 2 },
-    })
-    mockGetOccupiedSeatCount.mockResolvedValue(3)
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'team-current',
-          referenceId: 'org-1',
-          subscriptionId: 'sub_current',
-          seats: 3,
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockEnsurePlanChangePortalConfiguration).toHaveBeenCalledTimes(1)
-    expect(mockAuthHandler).toHaveBeenCalledOnce()
-    const delegatedRequest = mockAuthHandler.mock.calls[0]?.[0] as Request
-    await expect(delegatedRequest.json()).resolves.toMatchObject({ seats: 8 })
-  })
-
-  it('rejects an upgrade when the referenced billing subject does not match the tier', async () => {
-    mockAuthorizeSubscriptionReference.mockResolvedValue(false)
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'team-tier',
-      status: 'active',
-      isPublic: true,
-      ownerType: 'organization',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'team-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(403)
-    expect(mockAuthorizeSubscriptionReference).toHaveBeenCalledWith('user-1', {
-      referenceType: 'organization',
-      referenceId: 'user-1',
-    })
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
   it.each([
     'subscription/billing-portal',
     'subscription/cancel',
@@ -581,55 +140,6 @@ describe('/api/auth/[...all] route', () => {
 
     expect(response.status).toBe(404)
     expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('rejects private tier upgrades without a persisted grant', async () => {
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'private-tier',
-      status: 'active',
-      isPublic: false,
-      ownerType: 'user',
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'private-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(403)
-    expect(mockHasPrivateBillingTierAccess).toHaveBeenCalledWith('user-1', 'private-tier')
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('delegates private tier upgrades with a persisted grant', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockGetBillingTierById.mockResolvedValue({
-      id: 'private-tier',
-      status: 'active',
-      isPublic: false,
-      ownerType: 'user',
-    })
-    mockHasPrivateBillingTierAccess.mockResolvedValue(true)
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/subscription/upgrade', {
-        method: 'POST',
-        body: JSON.stringify({
-          plan: 'private-tier',
-          referenceId: 'user-1',
-        }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
   })
 
   it('hydrates Alpaca paper credentials before delegating OAuth link routes', async () => {
@@ -744,3 +254,112 @@ describe('/api/auth/[...all] route', () => {
     })
   })
 })
+
+vi.hoisted(() => vi.stubEnv('DATABASE_URL', 'postgres://mock-only/no-network'))
+vi.mock('@/lib/billing/tiers', () => ({
+  getBillingTierById: async () => ({ ownerType: 'organization' }),
+}))
+vi.mock('@tradinggoose/db', (original) => original())
+vi.mock('drizzle-orm/postgres-js', () => ({ drizzle: (client: unknown) => client }))
+const locks = new Set<string>()
+vi.mock('postgres', () => ({
+  default: (_url: string, { max }: { max: number }) => {
+    const waiting: Array<() => void> = []
+    let active = 0
+    const run = async (work: () => Promise<unknown>) => {
+      if (active === max) await new Promise<void>((resolve) => waiting.push(resolve))
+      else active++
+      try {
+        return await work()
+      } finally {
+        const next = waiting.shift()
+        if (next) next()
+        else active--
+      }
+    }
+    return {
+      max,
+      get active() {
+        return active
+      },
+      execute: () => run(async () => []),
+      transaction: (write: (tx: unknown) => Promise<unknown>) =>
+        run(async () => {
+          let held: string | undefined
+          try {
+            return await write({
+              execute: (statement: SQL) => {
+                const { params } = new PgDialect().sqlToQuery(statement)
+                expect(params[0]).toBe(1910620202)
+                const id = String(params[1])
+                if (locks.has(id)) return [{ acquired: false }]
+                locks.add(id)
+                held = id
+                return [{ acquired: true }]
+              },
+            })
+          } finally {
+            if (held) locks.delete(held)
+          }
+        }),
+    }
+  },
+}))
+afterAll(() => vi.unstubAllEnvs())
+
+it.each(['same', 'different'])(
+  'keeps the main pool available through %s-team Checkout persistence',
+  async (mode) => {
+    const { handleAuthRequest } = await import('./route')
+    const { db, organizationAdmissionDb } = await import('@tradinggoose/db')
+    const { withOrganizationAdmission } = await import('@/lib/organization/admission')
+    const customers = new Set<string>()
+    const create = vi.fn()
+    let release!: () => void
+    const persistence = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const teams = Array.from({ length: 30 }, (_, i) => (mode === 'same' ? 'team' : `team-${i}`))
+    mockAuthHandler.mockImplementation(async (request: Request) => {
+      const { referenceId } = await request.json()
+      await db.execute(sql`lookup`)
+      if (!customers.has(referenceId)) {
+        create(referenceId)
+        await persistence
+        await db.execute(sql`persist`)
+        expect(locks.has(referenceId)).toBe(true)
+        customers.add(referenceId)
+      }
+      return Response.json({ referenceId })
+    })
+    const requests = teams.map((referenceId) =>
+      handleAuthRequest(
+        new Request('http://localhost/api/auth/subscription/upgrade', {
+          method: 'POST',
+          body: JSON.stringify({ plan: 'team', referenceId, customerType: 'user' }),
+        })
+      )
+    )
+    try {
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(mode === 'same' ? 1 : 10))
+      expect(db).toMatchObject({ max: 20, active: 0 })
+      expect(organizationAdmissionDb).toMatchObject({ max: 10 })
+      await expect(db.execute(sql`unrelated`)).resolves.toEqual([])
+      const writer = withOrganizationAdmission({ organizationId: teams[0] }, async () => {
+        expect(customers.has(teams[0])).toBe(true)
+        throw new Error('rejected')
+      })
+      const rejected = expect(writer).rejects.toThrow('rejected')
+      release()
+      expect((await Promise.all(requests)).every((r) => r.ok)).toBe(true)
+      await rejected
+      expect(customers).toEqual(new Set(teams))
+      expect(create).toHaveBeenCalledTimes(customers.size)
+      expect(organizationAdmissionDb).toMatchObject({ active: 0 })
+      expect(locks.size).toBe(0)
+    } finally {
+      release()
+      await Promise.allSettled(requests)
+    }
+  }
+)

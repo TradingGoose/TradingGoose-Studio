@@ -5,7 +5,6 @@ import { Agent } from '@mastra/core/agent'
 import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import {
   organizationBillingLedger,
-  organizationMemberBillingLedger,
   userStats,
   workflowExecutionLogs,
 } from '@tradinggoose/db/schema'
@@ -21,8 +20,8 @@ import { usageProcessors } from '@/lib/mastra/usage-processors'
 import {
   assertModelUsageAllowed,
   beginWorkflowModelUsage,
+  recordModelUsage as completeModelUsage,
   type ModelUsageScope,
-  recordModelUsage,
 } from './model-usage'
 import type { BillingTierRecord } from './tiers'
 import type { WorkspaceBillingContext } from './workspace-billing'
@@ -70,12 +69,27 @@ vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: fixture.limits,
 }))
 vi.mock('@/lib/billing/workspace-billing', () => ({
+  restoreBillingContext: (context: unknown) => context,
+  resolveExecutionBillingContext: async (scope: ModelUsageScope) => {
+    if (!(await fixture.enabled())) return null
+    return scope.workflowId
+      ? fixture.workflow({ workflowId: scope.workflowId, actorUserId: scope.actorUserId })
+      : fixture.workspace({ workspaceId: scope.workspaceId, actorUserId: scope.actorUserId })
+  },
   resolveWorkspaceBillingContext: fixture.workspace,
   resolveWorkflowBillingContext: fixture.workflow,
 }))
 vi.mock('@/lib/billing/threshold-billing', () => ({
   checkAndBillOverageThreshold: fixture.threshold,
 }))
+
+async function recordModelUsage(
+  scope: ModelUsageScope,
+  ...args: Parameters<typeof completeModelUsage> extends [unknown, ...infer Rest] ? Rest : never
+) {
+  if (scope.billingContext === undefined) await assertModelUsageAllowed(scope)
+  return completeModelUsage(scope, ...args)
+}
 
 const scope: ModelUsageScope = {
   actorUserId: 'actor',
@@ -104,11 +118,13 @@ const context = (overrides: Partial<WorkspaceBillingContext> = {}): WorkspaceBil
   tier: { copilotCostMultiplier: '3', includedUsageLimitUsd: '100' } as BillingTierRecord,
   scopeId: 'owner',
   scopeType: 'user',
+  rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
   ...overrides,
 })
 
 beforeEach(() => {
   vi.clearAllMocks()
+  scope.billingContext = undefined
   fixture.writes.length = 0
   fixture.executionData = {}
   fixture.enabled.mockResolvedValue(true)
@@ -122,6 +138,7 @@ beforeEach(() => {
   fixture.memberLedger.mockReset()
   fixture.transaction.mockImplementation(async (operation) =>
     operation({
+      insert: () => ({ values: () => ({ onConflictDoNothing: async () => {} }) }),
       select: () => ({
         from: (table: unknown) => ({
           where: (query: SQL) => {
@@ -156,7 +173,11 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals())
 
-async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stream') {
+async function nativeGeneration(
+  scope: ModelUsageScope,
+  mode: 'generate' | 'stream',
+  observed = usage
+) {
   const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
   const contact = vi.fn()
   const model = new MastraLanguageModelV2Mock({
@@ -164,7 +185,7 @@ async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stre
       contact()
       return {
         content: [{ type: 'text', text: 'Completed answer' }],
-        usage,
+        usage: observed,
         finishReason: 'stop',
         warnings: [],
       }
@@ -177,7 +198,7 @@ async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stre
             controller.enqueue({ type: 'text-start', id: 'answer' })
             controller.enqueue({ type: 'text-delta', id: 'answer', delta: 'Completed answer' })
             controller.enqueue({ type: 'text-end', id: 'answer' })
-            controller.enqueue({ type: 'finish', usage, finishReason: 'stop' })
+            controller.enqueue({ type: 'finish', usage: observed, finishReason: 'stop' })
             controller.close()
           },
         }),
@@ -349,57 +370,13 @@ it.each(['copilot', 'title', 'wand'])(
     expect(parameters(write.values.totalTokensUsed)).toEqual([15])
     expect(parameters(write.values.totalCopilotTokens)).toEqual([15])
     expect(fixture.threshold).toHaveBeenCalledExactlyOnceWith({
+      billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
       userId: 'actor',
       workspaceId: 'workspace',
       workflowId: undefined,
     })
   }
 )
-
-it.each(['organization', 'organization_member'] as const)(
-  'updates the canonical %s ledgers without charging the actor personal ledger',
-  async (scopeType) => {
-    fixture.workspace.mockResolvedValue(
-      context({
-        billingOwner: { type: 'organization', organizationId: 'org' },
-        billingUserId: 'member',
-        scopeType,
-        scopeId: 'org',
-      })
-    )
-    await recordModelUsage(scope, usage, cost)
-    expect(fixture.writes.map((write) => write.table)).toEqual(
-      scopeType === 'organization'
-        ? [organizationBillingLedger]
-        : [organizationBillingLedger, organizationMemberBillingLedger]
-    )
-    expect(parameters(fixture.writes[0].where)).toEqual(['org'])
-    if (scopeType === 'organization_member')
-      expect(parameters(fixture.writes[1].where)).toEqual(['org', 'member'])
-    for (const write of fixture.writes)
-      expect(parameters(write.values.currentPeriodCopilotCost)).toEqual([3.75])
-  }
-)
-
-it('resolves a workflow tier once and passes its existing billing context through accrual', async () => {
-  await recordModelUsage({ ...scope, workflowId: 'workflow' }, usage, cost)
-  expect(fixture.workflow).toHaveBeenCalledExactlyOnceWith({
-    workflowId: 'workflow',
-    actorUserId: 'actor',
-  })
-  expect(fixture.workspace).not.toHaveBeenCalled()
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([3.75])
-})
-
-it('resolves personal usage through the existing workspace billing resolver', async () => {
-  fixture.workspace.mockResolvedValue(context({ workspaceId: null, billingUserId: 'actor' }))
-  await recordModelUsage({ ...scope, workspaceId: null }, usage, cost)
-  expect(fixture.workspace).toHaveBeenCalledExactlyOnceWith({
-    workspaceId: null,
-    actorUserId: 'actor',
-  })
-  expect(parameters(fixture.writes[0].where)).toEqual(['actor'])
-})
 
 it('charges workflow-scoped requests without a verified settlement execution', async () => {
   await recordModelUsage({ ...scope, purpose: 'workflow-provider' }, usage, cost)
@@ -440,7 +417,7 @@ it('persists owned attempts for the workflow, workspace and authenticated actor 
     tokens: { prompt: 12, completion: 3, total: 15 },
   })
   expect(fixture.writes).toHaveLength(0)
-  expect(fixture.workflow).not.toHaveBeenCalled()
+  expect(fixture.workflow).toHaveBeenCalledOnce()
 })
 
 it('accrues model usage when no matching active execution exists', async () => {
@@ -492,7 +469,7 @@ it.each(unknownCosts)(
     await expect(
       recordModelUsage({ ...scope, purpose: 'workflow-provider' }, usage, unknownCost)
     ).rejects.toThrow('Model cost is unavailable')
-    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fixture.writes).toEqual([])
     expect(fixture.transaction).not.toHaveBeenCalled()
   }
 )
@@ -508,31 +485,15 @@ it.each([
     await expect(recordModelUsage(scope, usage, invalidCost)).rejects.toThrow(
       'Model cost is unavailable'
     )
-    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fixture.writes).toEqual([])
     expect(fixture.transaction).not.toHaveBeenCalled()
   }
 )
 
 it('completes successful native inference for a new unpriced Copilot model with billing enabled', async () => {
   const nativeScope = { ...scope, model: 'openai/new-unpriced-model' }
-  const accounting = await usageProcessors(nativeScope, createModelUsageAccounting(nativeScope))
-  const agent = new Agent({
-    id: 'unpriced-copilot-test',
-    name: 'Unpriced Copilot test',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'Completed answer' }],
-        usage,
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
-  })
-
-  const response = await agent.generate('hello', { runId: scope.runId, maxSteps: 1 })
+  const { accounting, run } = await nativeGeneration(nativeScope, 'generate')
+  const response = await run()
 
   expect(response.text).toBe('Completed answer')
   await expect(accounting.verifyComplete()).resolves.toBeUndefined()
@@ -550,23 +511,6 @@ it('skips billing admission and accrual when billing is disabled', async () => {
   expect(fixture.workspace).not.toHaveBeenCalled()
   expect(fixture.limits).not.toHaveBeenCalled()
   expect(fixture.transaction).not.toHaveBeenCalled()
-})
-
-it('reports the same scaled components as the final account charge', async () => {
-  expect(
-    await recordModelUsage(scope, usage, {
-      input: 0.75,
-      output: 0.5,
-      total: 1.25,
-      currency: 'USD',
-    })
-  ).toEqual({
-    input: 2.25,
-    output: 1.5,
-    total: 3.75,
-    currency: 'USD',
-  })
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([3.75])
 })
 
 it('uses the existing model-tier multiplier for direct account-funded model work', async () => {
@@ -595,25 +539,8 @@ it('reports BYOK standard costs without checking or debiting the Studio model ba
 
 it('persists native dollar reports using the same Studio-tier amount as account usage', async () => {
   const observed = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 }
-  const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
-  const agent = new Agent({
-    id: 'account-priced-native-report',
-    name: 'Account priced native report',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'Completed answer' }],
-        usage: observed,
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
-  })
-
-  const response = await agent.generate('hello', { runId: scope.runId, maxSteps: 1 })
-  await accounting.verifyComplete()
+  const { accounting, run } = await nativeGeneration(scope, 'generate', observed)
+  const response = await run()
   const report = accounting.getCost()
   expect(report).toMatchObject({
     input: expect.closeTo(0.006, 12),
@@ -637,24 +564,12 @@ it('persists native dollar reports using the same Studio-tier amount as account 
 it('persists standard BYOK prices through native generation when the Studio balance is exhausted', async () => {
   fixture.limits.mockResolvedValue({ isExceeded: true, message: 'Allowance exhausted' })
   const nativeScope = { ...scope, funding: 'byok' as const }
-  const accounting = await usageProcessors(nativeScope, createModelUsageAccounting(nativeScope))
-  const agent = new Agent({
-    id: 'byok-priced-native-report',
-    name: 'BYOK priced native report',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'BYOK answer' }],
-        usage: { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 },
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
+  const { accounting, run } = await nativeGeneration(nativeScope, 'generate', {
+    inputTokens: 1000,
+    outputTokens: 100,
+    totalTokens: 1100,
   })
-  const response = await agent.generate('hello', { runId: nativeScope.runId, maxSteps: 1 })
-  await accounting.verifyComplete()
+  const response = await run()
   const report = accounting.getCost()
   expect(report).toMatchObject({ total: 0.0028, accountCost: null })
   const assistant = response.messages.find((message) => message.role === 'assistant')!
@@ -679,6 +594,7 @@ it('rejects usage-limit exhaustion for the resolved scope before model admission
   fixture.limits.mockResolvedValue({ isExceeded: true, message: 'Allowance exhausted' })
   await expect(assertModelUsageAllowed(scope)).rejects.toMatchObject({ status: 402 })
   expect(fixture.limits).toHaveBeenCalledExactlyOnceWith({
+    billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
     userId: 'owner',
     workspaceId: 'workspace',
     workflowId: undefined,
@@ -716,12 +632,13 @@ describe('native inference admission through the existing usage monitor', () => 
       await recordModelUsage(scope, usage, cost)
       expect(parameters(fixture.writes[0].where)).toEqual(['owner'])
       expect(fixture.threshold).toHaveBeenCalledWith({
+        billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
         userId: 'actor',
         workspaceId: 'workspace',
         workflowId: undefined,
       })
     }
-    expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner')
+    expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner', undefined)
     expect(fixture.workspace).toHaveBeenCalledWith({
       workspaceId: 'workspace',
       actorUserId: 'actor',
@@ -766,10 +683,14 @@ describe('native inference admission through the existing usage monitor', () => 
           expect(parameters(fixture.writes[1].where)).toEqual(['org', 'member'])
         } else expect(fixture.memberLedger).not.toHaveBeenCalled()
       } else {
-        expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith(billing.billingUserId)
+        expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith(
+          billing.billingUserId,
+          undefined
+        )
         expect(parameters(fixture.writes[0].where)).toEqual([billing.billingUserId])
       }
       expect(fixture.limits).toHaveBeenCalledExactlyOnceWith({
+        billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
         userId: billing.billingUserId,
         workspaceId: request.workspaceId,
         workflowId: request.workflowId,

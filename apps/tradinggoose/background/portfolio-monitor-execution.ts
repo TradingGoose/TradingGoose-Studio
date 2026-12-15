@@ -1,3 +1,4 @@
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { PortfolioFireCondition } from '@/lib/monitors/portfolio-conditions'
 import { PORTFOLIO_MONITOR_PROVIDER, PORTFOLIO_MONITOR_TRIGGER_ID } from '@/lib/monitors/sources'
@@ -21,6 +22,7 @@ type PortfolioMonitorExecutionMonitor = {
 }
 
 export type PortfolioMonitorExecutionPayload = {
+  billingContext?: WorkspaceBillingContext | null
   executionId?: string
   source: typeof PORTFOLIO_MONITOR_PROVIDER
   monitor: PortfolioMonitorExecutionMonitor
@@ -77,6 +79,7 @@ export async function executePortfolioMonitorJob(
     signal,
     workflowId: payload.monitor.workflowId,
     actorUserId: payload.monitor.actorUserId,
+    billingContext: payload.billingContext,
     requestId,
     executionId,
     triggerType: 'webhook',

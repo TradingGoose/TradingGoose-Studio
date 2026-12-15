@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   isWorkflowPendingExecution: vi.fn(),
   listChildPendingWorkflowExecutions: vi.fn(),
   settlePendingExecutionOwner: vi.fn(),
+  completePendingExecution: vi.fn(),
   logLimit: vi.fn(),
   loggerError: vi.fn(),
   loggingComplete: vi.fn(),
@@ -86,6 +87,7 @@ vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
   isWorkflowPendingExecution: mocks.isWorkflowPendingExecution,
   listChildPendingWorkflowExecutions: mocks.listChildPendingWorkflowExecutions,
   settlePendingExecutionOwner: mocks.settlePendingExecutionOwner,
+  completePendingExecution: mocks.completePendingExecution,
   wakePendingExecution: mocks.wakePendingExecution,
 }))
 
@@ -213,6 +215,26 @@ const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number
     ctx: supervisorCtx,
     signal: new AbortController().signal,
   })
+
+it.each(['workload', 'supervisor', 'failure'])(
+  'reaches retained settlement on a repeated %s completion after capacity is gone',
+  async (path) => {
+    mocks.getProcessingPendingExecution.mockResolvedValue(null)
+    const billingContext = { actorUserId: 'actor', scopeId: 'original' } as any
+    const payload = {
+      pendingExecutionId: 'retired',
+      executionType: 'workflow' as const,
+      billingScopeId: 'original',
+      billingScopeType: 'user',
+      billingContext,
+    }
+    const worker = await import('./pending-execution-worker')
+    if (path === 'workload') await worker.executePendingExecutionRun(payload)
+    else if (path === 'supervisor') await worker.executePendingExecution(payload)
+    else await worker.finalizePendingExecutionRunFailure(payload, new Error('retry'), Date.now())
+    expect(mocks.completePendingExecution).toHaveBeenCalledWith({ ...payload, wake: false })
+  }
+)
 
 describe('pending execution worker', () => {
   it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
@@ -744,16 +766,17 @@ describe('pending execution worker', () => {
   })
 
   it.each([
-    ['Permission revoked', 500],
-    ['Workflow execution was cancelled', 500],
-    ['Workflow execution was cancelled', 0],
+    ['Permission revoked', 500, 'workflow-1', undefined],
+    ['Workflow execution was cancelled', 500, null, 'workflow-1'],
+    ['Workflow execution was cancelled', 0, null, undefined],
   ] as const)(
     'restores active duration and functional prior work once after multiple pauses: %s (%sms current attempt)',
-    async (message, durationMs) => {
+    async (message, durationMs, workflowId, savedWorkflowId) => {
       const row = processingRow({
+        workflowId,
         id: 'original:resume:2',
         source: 'human_in_the_loop',
-        payload: { resumeExecutionId: 'original' },
+        payload: { resumeExecutionId: 'original', workflowId: savedWorkflowId },
       })
       const { LoggingSession } = await vi.importActual<
         typeof import('@/lib/logs/execution/logging-session')
@@ -763,7 +786,9 @@ describe('pending execution worker', () => {
           params
         )
       )
-      mocks.logLimit.mockResolvedValueOnce([{ id: 'original-log', endedAt: null }])
+      mocks.logLimit.mockResolvedValueOnce([
+        { id: 'original-log', endedAt: null, workflowSummary: { id: 'workflow-1' } },
+      ])
       mocks.readWorkflowCheckpointSnapshot.mockResolvedValueOnce({
         triggerType: 'manual',
         executor: {
@@ -798,6 +823,9 @@ describe('pending execution worker', () => {
         },
       })
       await finalizePendingExecutionFailure(row, message, durationMs)
+      expect(
+        (await import('@/lib/logs/execution/logging-session')).LoggingSession
+      ).toHaveBeenCalledWith('workflow-1', 'original', 'manual', expect.any(String), 'original-log')
       expect(mocks.loggingStart).not.toHaveBeenCalled()
       expect(mocks.loggingComplete).toHaveBeenCalledWith(
         expect.objectContaining({

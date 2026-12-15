@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { RunFenceConflictError } from '@mastra/core/storage'
 import { z } from 'zod'
+import type { ModelUsageScope } from '@/lib/billing/model-usage'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import { validateNativeBrowserAssertion } from '@/lib/copilot/native/browser-assertion'
 import { authorizeNativeBusinessResult } from '@/lib/copilot/native/business-access'
@@ -37,7 +38,9 @@ import {
   cancelCopilotRun,
   claimCopilotEffect,
   readCopilotAdmission,
+  readCopilotBillingContext,
   readCopilotCancellation,
+  recordCopilotUsage,
 } from './receipts'
 import {
   COPILOT_CANCELLATION_POLL_INTERVAL,
@@ -58,20 +61,27 @@ const scopeOf = ({ actorUserId, workspaceId }: CopilotWorkerIdentity): Scope => 
   workspaceId,
 })
 
-function workerUsage(
-  { actorUserId, workspaceId, model, runId }: CopilotWorkerIdentity,
+async function workerUsageScope(
+  identity: CopilotWorkerIdentity,
   signal?: AbortSignal
-) {
+): Promise<ModelUsageScope> {
+  const { actorUserId, workspaceId, model, runId, threadId } = identity
   if (!model) throw new NativeTargetError('The admitted model is required', 403)
-  return createModelUsageAccounting({
+  return {
     actorUserId,
     workspaceId: workspaceId ?? undefined,
     model,
     runId,
     purpose: 'copilot',
     funding: 'account',
+    billingContext: await readCopilotBillingContext({
+      scope: scopeOf(identity),
+      threadId,
+      runId,
+      model,
+    }),
     signal,
-  })
+  }
 }
 
 async function validateJob(context: WorkerContext, scope: Scope) {
@@ -483,8 +493,9 @@ export async function handleCopilotWorkerOperation(
     const attemptId = z.string().min(1).parse(fields.attemptId)
     if (!attemptId.startsWith(`${identity.runId}:`))
       throw new NativeTargetError('Model attempt belongs to another run', 403)
-    return workerUsage(identity).record(
-      z.record(z.string(), z.unknown()).parse(fields.usage),
+    const usage = z.record(z.string(), z.unknown()).parse(fields.usage)
+    return createModelUsageAccounting(await workerUsageScope(identity), recordCopilotUsage).record(
+      usage,
       fields.providerMetadata as Record<string, unknown> | undefined,
       attemptId
     )
@@ -519,7 +530,7 @@ export async function handleCopilotWorkerOperation(
     return ownStudioTool(identity, CopilotWorkerToolInputSchema.parse(fields), signal)
   }
   if (operation === 'usage.allow') {
-    const usage = workerUsage(identity, signal)
+    const usage = createModelUsageAccounting(await workerUsageScope(identity, signal))
     await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
     assertCopilotAcceptingWork()
     await usage.assertAllowed()

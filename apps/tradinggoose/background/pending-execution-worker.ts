@@ -4,10 +4,15 @@ import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
 import {
+  restoreBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
+import {
   type BackgroundExecutionTaskPayload,
   waitForBackgroundExecution,
 } from '@/lib/execution/background-execution'
 import {
+  completePendingExecution,
   finalizeCancelledPendingWorkflow,
   finishTriggerDocumentRecovery,
   getProcessingPendingExecution,
@@ -32,6 +37,7 @@ const DESCENDANT_CANCELLATION_CONCURRENCY = 5
 const PENDING_EXECUTION_WAKE_RETRY_SECONDS = 30
 
 export type PendingExecutionTaskPayload = {
+  billingContext?: WorkspaceBillingContext | null
   pendingExecutionId: string
   billingScopeId: string
   billingScopeType: string
@@ -85,6 +91,7 @@ export async function executePendingExecutionRun(
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
   if (!row) {
+    await completePendingExecution({ ...payload, wake: false })
     return { success: true, skipped: 'not_processing' as const }
   }
 
@@ -129,12 +136,15 @@ function getPendingExecutionFailureMessage(error: unknown) {
 }
 
 export async function finalizePendingExecutionRunFailure(
-  payload: Pick<PendingExecutionTaskPayload, 'pendingExecutionId' | 'executionMaxDuration'>,
+  payload: Pick<
+    PendingExecutionTaskPayload,
+    'pendingExecutionId' | 'executionMaxDuration' | 'billingContext'
+  >,
   error: unknown,
   startedAt: number
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
-  if (!row) return
+  if (!row) return completePendingExecution({ ...payload, wake: false })
 
   const message = getPendingExecutionFailureMessage(error)
   const durationMs =
@@ -187,7 +197,8 @@ export async function executePendingExecution(
     else
       await finalizeCancelledPendingWorkflow(
         payload.pendingExecutionId,
-        payload.cancelledWorkflowDurationMs!
+        payload.cancelledWorkflowDurationMs!,
+        payload.billingContext
       )
     await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, pendingExecutionId: payload.pendingExecutionId }
@@ -209,6 +220,7 @@ export async function executePendingExecution(
     }
   }
   if (!row) {
+    await completePendingExecution({ ...payload, wake: false })
     await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, skipped: 'not_processing' as const }
   }
@@ -249,7 +261,7 @@ export async function terminalizeWorkflowExecution(
   billable = true
 ) {
   if (!isWorkflowPendingExecution(row)) return
-  if (!row.workflowId || !row.workspaceId) {
+  if (!row.workspaceId) {
     logger.error('Pending execution is missing workflow scope during failure finalization', {
       pendingExecutionId: row.id,
       workflowId: row.workflowId,
@@ -268,6 +280,7 @@ export async function terminalizeWorkflowExecution(
       endedAt: workflowExecutionLogs.endedAt,
       totalDurationMs: workflowExecutionLogs.totalDurationMs,
       executionData: workflowExecutionLogs.executionData,
+      workflowSummary: workflowExecutionLogs.workflowSummary,
     })
     .from(workflowExecutionLogs)
     .where(
@@ -284,6 +297,13 @@ export async function terminalizeWorkflowExecution(
     import('@/lib/workflows/human-in-the-loop/service'),
   ])
   const { completeWorkflowCheckpointChild, readWorkflowCheckpointSnapshot } = checkpoints
+  const workflowId =
+    row.workflowId ??
+    (typeof row.payload.workflowId === 'string'
+      ? row.payload.workflowId
+      : (existingLog?.workflowSummary as { id?: string } | undefined)?.id)
+  if (!workflowId) return
+
   const snapshot =
     row.source === 'human_in_the_loop' || row.payload.resumeExecutionId
       ? await readWorkflowCheckpointSnapshot(executionId)
@@ -298,7 +318,7 @@ export async function terminalizeWorkflowExecution(
     : null
 
   const loggingSession = new LoggingSession(
-    row.workflowId,
+    workflowId,
     executionId,
     snapshot
       ? snapshot.triggerType === 'api-endpoint'
@@ -318,6 +338,9 @@ export async function terminalizeWorkflowExecution(
       workflowState: getWorkflowState(row),
       billable,
       triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
+      billingContext: restoreBillingContext(
+        row.payload.billingContext as WorkspaceBillingContext | null
+      ),
     })
   }
 

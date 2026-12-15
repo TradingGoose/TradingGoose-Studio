@@ -12,6 +12,11 @@ import { getTierLogRetentionDays } from '@/lib/billing/tiers'
 import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
+import { executionLogger } from '@/lib/logs/execution/logger'
+import {
+  type ExecutionBilling,
+  hasUnsettledWorkflowUsage,
+} from '@/lib/logs/execution/logging-factory'
 import { snapshotService } from '@/lib/logs/execution/snapshot/service'
 
 export const dynamic = 'force-dynamic'
@@ -160,19 +165,7 @@ export async function GET(request: NextRequest) {
         const oldEnhancedLogs = await db
           .select({
             id: workflowExecutionLogs.id,
-            workspaceId: workflowExecutionLogs.workspaceId,
-            workflowId: workflowExecutionLogs.workflowId,
             executionId: workflowExecutionLogs.executionId,
-            stateSnapshotId: workflowExecutionLogs.stateSnapshotId,
-            level: workflowExecutionLogs.level,
-            trigger: workflowExecutionLogs.trigger,
-            startedAt: workflowExecutionLogs.startedAt,
-            endedAt: workflowExecutionLogs.endedAt,
-            totalDurationMs: workflowExecutionLogs.totalDurationMs,
-            executionData: workflowExecutionLogs.executionData,
-            cost: workflowExecutionLogs.cost,
-            files: workflowExecutionLogs.files,
-            createdAt: workflowExecutionLogs.createdAt,
           })
           .from(workflowExecutionLogs)
           .where(
@@ -197,12 +190,28 @@ export async function GET(request: NextRequest) {
 
         for (const log of oldEnhancedLogs) {
           try {
-            await deleteExecutionLogAssets(log)
+            await executionLogger.settleWorkflowExecutionUsage(log.executionId)
+            const [accountedLog] = await db
+              .select()
+              .from(workflowExecutionLogs)
+              .where(eq(workflowExecutionLogs.id, log.id))
+              .limit(1)
+            if (!accountedLog) continue
+            const { billing } = accountedLog.executionData as { billing: ExecutionBilling }
+            if (billing.context && hasUnsettledWorkflowUsage(accountedLog))
+              throw new Error('Workflow has unsettled recorded usage')
+            await deleteExecutionLogAssets(accountedLog)
             const deleted = await db
               .delete(workflowExecutionLogs)
-              .where(and(eq(workflowExecutionLogs.id, log.id), completedLogReadyForRetention))
+              .where(
+                and(
+                  eq(workflowExecutionLogs.id, log.id),
+                  completedLogReadyForRetention,
+                  eq(workflowExecutionLogs.executionData, accountedLog.executionData)
+                )
+              )
               .returning({ id: workflowExecutionLogs.id })
-            if (!deleted.length) continue
+            if (!deleted.length) throw new Error('Workflow changed during retention cleanup')
             results.enhancedLogs.deleted++
           } catch (error) {
             results.enhancedLogs.deleteFailed++

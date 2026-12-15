@@ -161,6 +161,7 @@ export function createCustomToolRequestBody(customTool: any) {
 
     // Include everything needed for execution
     return {
+      requestId: context.requestId,
       code: customTool.code,
       params: params, // These will be available in the VM context
       schema: customTool.schema.function.parameters, // For validation
@@ -220,11 +221,14 @@ export function createToolConfig(customTool: any, customToolId: string): ToolCon
       const data = await response.json()
 
       if (!data.success) {
-        throw new Error(data.error || 'Custom tool execution failed')
+        throw Object.assign(new Error(data.error || 'Custom tool execution failed'), {
+          requestId: data.requestId,
+        })
       }
 
       return {
         success: true,
+        requestId: data.requestId,
         output: data.output.result,
         error: undefined,
       }

@@ -8,17 +8,25 @@ import { resolveConfiguredModel } from './connections'
 import { prepareNativeModelRequest } from './native-request'
 import { calculateNativeCost } from './pricing'
 import { getMastra } from './runtime'
-import { sumNativeUsage } from './usage'
+import { type NativeCost, type NativeUsage, sumNativeUsage } from './usage'
 import type { NativeUsageAccounting } from './usage-processors'
 
 /** All native inference uses the same Studio admission, pricing and usage ledger. */
-export function createModelUsageAccounting(scope: ModelUsageScope): NativeUsageAccounting {
+export function createModelUsageAccounting(
+  scope: ModelUsageScope,
+  record: (
+    scope: ModelUsageScope,
+    usage: NativeUsage,
+    cost: NativeCost,
+    id: string
+  ) => Promise<NativeCost> = recordModelUsage
+): NativeUsageAccounting {
   return {
     assertAllowed: () => assertModelUsageAllowed(scope),
     begin: (attemptId) => beginWorkflowModelUsage(scope, attemptId),
     async record(usage, providerMetadata, attemptId) {
       const cost = await calculateNativeCost(scope.model, usage, providerMetadata)
-      return recordModelUsage(scope, sumNativeUsage([{ usage }]), cost, attemptId)
+      return record(scope, sumNativeUsage([{ usage }]), cost, attemptId)
     },
   }
 }

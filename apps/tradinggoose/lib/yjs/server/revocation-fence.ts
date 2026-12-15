@@ -1,5 +1,7 @@
 import { db } from '@tradinggoose/db'
-import { sql } from 'drizzle-orm'
+import { workspace } from '@tradinggoose/db/schema'
+import { eq, sql } from 'drizzle-orm'
+import { getWorkspacePermission } from '@/lib/permissions/utils'
 import { getRealtimeMutationTransactionTimeout } from './mutation-idempotency'
 
 const YJS_REVOCATION_LOCK_NAMESPACE = 1_904_202_619
@@ -46,10 +48,12 @@ export function normalizeYjsRevocationTarget(
   return { sessionIds, workspaceIds }
 }
 
+const workspaceKey = (id: string) => `workspace:${id}`
+
 function revocationKeys(target: NormalizedYjsRevocationTarget): string[] {
   return [
     ...target.sessionIds.map((id) => `session:${id}`),
-    ...target.workspaceIds.map((id) => `workspace:${id}`),
+    ...target.workspaceIds.map(workspaceKey),
   ].sort()
 }
 
@@ -69,6 +73,23 @@ async function tryAcquireSharedLock(tx: YjsRevocationLockStore, key: string): Pr
     sql`select pg_try_advisory_xact_lock_shared(${YJS_REVOCATION_LOCK_NAMESPACE}, hashtext(${key})) as acquired`
   )
   if (rows[0]?.acquired !== true) throw new YjsSessionAdmissionError(key)
+}
+
+// In-flight writes wait for the drain before reading permissions. Grant edits take NO KEY UPDATE.
+export async function lockWorkspaceWriteAccess(
+  tx: YjsRevocationTransaction,
+  { workspaceId, userId }: { workspaceId: string; userId: string }
+) {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock_shared(${YJS_REVOCATION_LOCK_NAMESPACE}, hashtext(${workspaceKey(workspaceId)}))`
+  )
+  const [parent] = await tx
+    .select()
+    .from(workspace)
+    .where(eq(workspace.id, workspaceId))
+    .for('share', { of: workspace })
+  const permission = parent && (await getWorkspacePermission(parent, userId, tx))
+  return permission === 'write' || permission === 'admin'
 }
 
 export async function runYjsRevocationTransaction<T>(

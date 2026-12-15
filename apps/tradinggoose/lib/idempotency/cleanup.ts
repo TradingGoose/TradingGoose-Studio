@@ -1,9 +1,10 @@
 import { db } from '@tradinggoose/db'
-import { idempotencyKey } from '@tradinggoose/db/schema'
-import { and, eq, lt, or } from 'drizzle-orm'
+import { idempotencyKey, verification } from '@tradinggoose/db/schema'
+import { and, eq, lt, notInArray, or, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
+const measured = ['function-execution', 'copilot-usage']
 
 export type CleanupOptions = {
   maxAgeSeconds?: number
@@ -12,6 +13,30 @@ export type CleanupOptions = {
 }
 
 export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}): Promise<number> {
+  for (const namespace of measured) {
+    if (options.namespace && options.namespace !== namespace) continue
+    const pending = await db
+      .select({ key: idempotencyKey.key })
+      .from(idempotencyKey)
+      .where(
+        and(
+          eq(idempotencyKey.namespace, namespace),
+          sql`${idempotencyKey.result}->>'settled' = 'false'`
+        )
+      )
+    if (!pending.length) continue
+    const settle =
+      namespace === 'copilot-usage'
+        ? (await import('@/lib/copilot/agent/receipts')).settleCopilotUsage
+        : (await import('@/lib/function/execution')).settleFunctionUsage
+    for (const { key } of pending) {
+      try {
+        await settle(key)
+      } catch (error) {
+        logger.error('Failed to settle measured attempt', { namespace, key, error })
+      }
+    }
+  }
   const maxAgeSeconds = options.maxAgeSeconds ?? 7 * 24 * 60 * 60
   const batchSize = options.batchSize ?? 1_000
   const cutoff = new Date(Date.now() - maxAgeSeconds * 1_000)
@@ -25,6 +50,10 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
 
   const expired = and(
     lt(idempotencyKey.createdAt, cutoff),
+    or(
+      notInArray(idempotencyKey.namespace, measured),
+      sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
+    ),
     options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
   )
   while (true) {

@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import { webhook, workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { enqueuePendingExecution } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { LoggingSession } from '@/lib/logs/execution/logging-session'
@@ -62,6 +63,7 @@ async function processTriggerFileOutputs(
 }
 
 export type WebhookExecutionPayload = {
+  billingContext?: WorkspaceBillingContext | null
   webhookId: string
   workflowId: string
   userId: string
@@ -108,6 +110,7 @@ async function completeSkippedWebhookExecution(params: {
 
   await loggingSession.start({
     userId: params.payload.userId,
+    billingContext: params.payload.billingContext,
     workspaceId: params.workspaceId,
     workflowState: params.workflowState,
     triggerData: params.triggerData,
@@ -150,6 +153,7 @@ async function logWebhookFailure(params: {
 
   await loggingSession.start({
     userId: params.payload.userId,
+    billingContext: params.payload.billingContext,
     workspaceId: params.workspaceId,
     workflowState: params.workflowState,
     triggerData: params.triggerData,
@@ -367,6 +371,7 @@ export async function executeWebhookJob(payload: WebhookExecutionPayload, signal
       signal,
       blueprint,
       actorUserId: payload.userId,
+      billingContext: payload.billingContext,
       requestId,
       executionId,
       triggerType: 'webhook',
