@@ -9,9 +9,10 @@ import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
-import { getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
+import { EMPTY_BILLING_TIER_SUMMARY, getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { PATCH as patchTier } from '@/app/api/admin/billing/tiers/[id]/route'
 import { POST as authPost } from '@/app/api/auth/[...all]/route'
 import { POST as portalRoute } from '@/app/api/billing/portal/route'
 import { GET as getBilling } from '@/app/api/billing/route'
@@ -398,6 +399,9 @@ vi.mock('@/lib/auth/database', async () => {
     nativeAuthDatabase: (tx: { tables: Tables }) => memoryAdapter(tx.tables),
   }
 })
+vi.mock('@/lib/admin/billing/authorization', () => ({
+  requireAdminBillingUserId: async () => 'admin',
+}))
 vi.mock('@/lib/auth', () => ({
   getSession: async () => ({ user: { id: f.sessionUserId } }),
   auth: { handler: f.native },
@@ -1983,6 +1987,61 @@ it.each(owners)(
   }
 )
 
+async function paidTeam() {
+  const team = await creation('organization')
+  await team.native.expectDelivery(team.value)
+  setupTeamWorkspace()
+  const userId = 'member-C'
+  const admit = () => resolveWorkspaceBillingContext({ workspaceId: 'ws', actorUserId: userId })
+  return { ...team, userId, admit }
+}
+
+it('retains earlier admissions when an admin edits an occupied tier allowance', async () => {
+  const { userId, admit } = await paidTeam()
+  const earlier = await admit()
+  expect(getSubscriptionUsageAllowanceUsd(earlier.subscription)).toBe(50)
+  Object.assign(ledger('organization'), { currentPeriodCost: '58', billedOverageThisPeriod: '4' })
+  const tier = f.tables.system_billing_tier[0]
+  const response = await patchTier(
+    new Request(`http://localhost/api/admin/billing/tiers/${tier.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        ...EMPTY_BILLING_TIER_SUMMARY,
+        ...tier,
+        description: 'Team',
+        accessCode: null,
+        monthlyPriceUsd: Number(tier.monthlyPriceUsd),
+        includedUsageLimitUsd: 20,
+        storageLimitGb: 100,
+        concurrencyLimit: 10,
+        workflowExecutionTimeLimitSeconds: null,
+        syncRateLimitPerMinute: 120,
+        asyncRateLimitPerMinute: 60,
+        apiEndpointRateLimitPerMinute: 300,
+      }),
+    }),
+    { params: Promise.resolve({ id: tier.id }) }
+  )
+  expect(response.status).toBe(200)
+  const retained = () =>
+    f.tables.subscription[0].metadata.usageSettlements[usagePeriodKey(earlier.subscription!)]
+  expect(retained()).toMatchObject({ currentPeriodCost: 58, billedOverage: 4, settled: false })
+  expect(ledger('organization')).toMatchObject({
+    currentPeriodCost: '0',
+    billedOverageThisPeriod: '0',
+  })
+  const current = await admit()
+  expect(getSubscriptionUsageAllowanceUsd(current.subscription)).toBe(100)
+  await accrueUserUsageCost({ userId, billingContext: current, cost: 3, reason: 'new terms' })
+  await accrueUserUsageCost({ userId, billingContext: earlier, cost: 2, reason: 'late work' })
+  expect(retained()).toMatchObject({ currentPeriodCost: 60, billedOverage: 10, settled: true })
+  expect(f.finalItems.map((item) => item.amount)).toEqual([600])
+  expect(ledger('organization')).toMatchObject({
+    currentPeriodCost: 3,
+    billedOverageThisPeriod: '0',
+  })
+})
+
 it.each([
   [6, true],
   [4, true],
@@ -1990,11 +2049,7 @@ it.each([
 ] as const)(
   'keeps one pooled balance when five seats change to %i (webhook %s)',
   async (seats, delivered) => {
-    const { native, value, sub } = await creation('organization')
-    await native.expectDelivery(value)
-    setupTeamWorkspace()
-    const userId = 'member-C'
-    const admit = () => resolveWorkspaceBillingContext({ workspaceId: 'ws', actorUserId: userId })
+    const { native, value, sub, userId, admit } = await paidTeam()
     const original = await admit()
     const billed = seats === 6 ? 0 : 5
     Object.assign(ledger('organization'), {
@@ -2112,8 +2167,7 @@ it.each([0, 8])(
 )
 
 it('isolates a $0 team replacement before its predecessor settles', async () => {
-  const { native, value } = await creation('organization')
-  await native.expectDelivery(value)
+  const { native, value } = await paidTeam()
   const old = f.tables.subscription[0].metadata.usageSubscription
   ledger('organization').currentPeriodCost = String(getSubscriptionUsageAllowanceUsd(old) + 8)
   f.afterNativeCancellation.mockImplementationOnce(async () => {
@@ -2126,6 +2180,40 @@ it('isolates a $0 team replacement before its predecessor settles', async () => 
   await f.afterNativeCancellation.mock.results[0].value
   expect(f.finalItems.map((item) => item.amount)).toEqual([800])
   expect(ledger('organization').currentPeriodCost).toBe('3')
+})
+
+it('isolates a past_due replacement after cancellation payment fails', async () => {
+  const { native, value, userId, admit } = await paidTeam()
+  const key = usagePeriodKey(f.tables.subscription[0].metadata.usageSubscription)
+  ledger('organization').currentPeriodCost = '58'
+  f.pay.mockRejectedValueOnce(new Error('declined'))
+  await native.expectDelivery(deletionEvent(value), 400)
+  f.mail.mockClear()
+  const replacement = event('cus_team', 'sub_replacement')
+  stripeObject(replacement).status = 'past_due'
+  await native.expectDelivery(replacement)
+  expect(ledger('organization').currentPeriodCost).toBe('0')
+  expect(f.tables.subscription[0].metadata.usageSettlements[key]).toMatchObject({
+    currentPeriodCost: 58,
+    settled: false,
+    ledgerReset: true,
+  })
+  expect(f.mail).not.toHaveBeenCalled()
+  await accrueUserUsageCost({
+    userId,
+    billingContext: await admit(),
+    cost: 3,
+    reason: 'replacement',
+  })
+  stripeObject(replacement).status = 'active'
+  await native.expectDelivery(updateEvent(replacement))
+  await native.expectDelivery(updateEvent(replacement))
+  await native.expectDelivery(deletionEvent(value))
+  expect(f.mail).toHaveBeenCalledTimes(2)
+  expect(ledger('organization')).toMatchObject({ currentPeriodCost: 3, lastPeriodCost: '58' })
+  await native.expectDelivery(deletionEvent(replacement))
+  expect(f.finalInvoices).toMatchObject([{ status: 'paid' }])
+  expect(f.finalItems.map((item) => item.amount)).toEqual([800])
 })
 
 it('keeps the portal accessible until Checkout and pending provider contracts are terminal', async () => {

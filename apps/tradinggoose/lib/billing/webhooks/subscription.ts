@@ -181,7 +181,7 @@ export async function handleSubscriptionCreated(
             .limit(1)
     const nextSubscription = { ...record, metadata: null }
     const startUsage = !initialized && !otherActive
-    let outgoing: SubscriptionWithTier | undefined
+    let outgoing = previous?.stripeSubscriptionId ? previous : undefined
     if (startUsage) {
       const rows = await tx
         .select({ metadata: subscription.metadata })
@@ -189,25 +189,40 @@ export async function handleSubscriptionCreated(
         .where(others)
         .orderBy(subscription.id)
         .for('update')
-      const uncaptured = [native, ...rows].flatMap((row) => {
+      let onboarding: SubscriptionWithTier | undefined
+      let pendingReset: SubscriptionWithTier | undefined
+      for (const row of [native, ...rows]) {
         const usage = (row.metadata ?? {}) as UsageMetadata
         const prior = usage.usageSubscription
-        return prior && !usage.usageSettlements?.[usagePeriodKey(prior)] ? [prior] : []
-      })
-      const paid = uncaptured.filter((sub) => sub.stripeSubscriptionId)
-      outgoing = paid[0] ?? uncaptured.find((sub) => sub.tier.isDefault)
-      for (const prior of tier.ownerType === 'user' ? [outgoing] : paid)
-        if (prior && prior.id !== record.id) await snapshotSubscriptionUsage(prior, tx)
+        if (!prior || prior.id === outgoing?.id) continue
+        const receipt = usage.usageSettlements?.[usagePeriodKey(prior)]
+        if (receipt) {
+          // Cancellation can save a receipt before payment clears its live balance.
+          if (prior.stripeSubscriptionId && !receipt.ledgerReset) pendingReset ??= prior
+          continue
+        }
+        if (!prior.stripeSubscriptionId) {
+          if (prior.tier.isDefault) onboarding ??= prior
+          continue
+        }
+        if (!outgoing) outgoing = prior
+        else if (tier.ownerType === 'organization') await snapshotSubscriptionUsage(prior, tx)
+      }
+      outgoing ??= onboarding ?? pendingReset
     }
-    if (
-      previous &&
-      (previous.stripeSubscriptionId || outgoing?.id === record.id) &&
-      usagePeriodKey(previous) !== usagePeriodKey(nextSubscription)
-    ) {
-      metadata = await switchSubscriptionUsage(previous, nextSubscription, tx)
+    if (outgoing && usagePeriodKey(outgoing) !== usagePeriodKey(nextSubscription)) {
+      const rotated = await switchSubscriptionUsage(outgoing, nextSubscription, tx)
+      if (outgoing.id === record.id) metadata = rotated
+      else if (outgoing.stripeSubscriptionId) {
+        // The reset marker belongs to the predecessor, even on a separate native row.
+        await tx
+          .update(subscription)
+          .set({ metadata: rotated })
+          .where(eq(subscription.id, outgoing.id))
+      }
     }
-    if (startUsage && !previous?.stripeSubscriptionId) {
-      if (tier.ownerType === 'user' && outgoing?.tier.isDefault && !outgoing.stripeSubscriptionId)
+    if (startUsage && !outgoing?.stripeSubscriptionId) {
+      if (tier.ownerType === 'user' && outgoing?.tier.isDefault)
         await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(record.referenceId, tx)
       else if (activate || outgoing) await resetUsageForSubscription(record, tx)
     }
