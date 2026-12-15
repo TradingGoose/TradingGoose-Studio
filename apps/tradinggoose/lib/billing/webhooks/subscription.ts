@@ -7,7 +7,6 @@ import {
   getSubscriptionByStripeSubscriptionId,
   prepareBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
-import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import {
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES,
@@ -105,10 +104,10 @@ export async function handleSubscriptionCreated(
 
     let metadata = (native.metadata ?? {}) as UsageMetadata
     const previous = metadata.usageSubscription
-    // A past-due subscription can own the ledger before it qualifies for welcome mail.
+    // Welcome history survives a fallback to the default tier. Only the current period owns usage.
     const initializedId = previous?.stripeSubscriptionId ?? metadata.initializedStripeSubscriptionId
     const { stripeSubscription: incoming, event } = input
-    const initialized = initializedId === incoming.id
+    const ownsUsage = previous?.stripeSubscriptionId === incoming.id
     const current =
       event.type === 'checkout.session.completed'
         ? incoming
@@ -123,7 +122,7 @@ export async function handleSubscriptionCreated(
         stableStringifyJsonValue(billingContract(incoming))
     if (changed && (event.type !== 'customer.subscription.created' || initializedId))
       throw Response.json({ success: true })
-    if (typeof initializedId === 'string' && !initialized) {
+    if (typeof initializedId === 'string' && initializedId !== incoming.id) {
       // Native events update this row before the callback. Preserve its live contract by
       // rejecting the scoped transaction before tier, allowance or notification effects.
       const established = await requireStripeClient().subscriptions.retrieve(initializedId)
@@ -162,7 +161,7 @@ export async function handleSubscriptionCreated(
       ne(subscription.id, record.id)
     )
     const [otherActive] =
-      initialized && !activate
+      ownsUsage && !activate
         ? []
         : await tx
             .select({ id: subscription.id })
@@ -180,7 +179,7 @@ export async function handleSubscriptionCreated(
             )
             .limit(1)
     const nextSubscription = { ...record, metadata: null }
-    const startUsage = !initialized && !otherActive
+    const startUsage = !ownsUsage && !otherActive
     let outgoing = previous?.stripeSubscriptionId ? previous : undefined
     if (startUsage) {
       const rows = await tx
@@ -221,11 +220,7 @@ export async function handleSubscriptionCreated(
           .where(eq(subscription.id, outgoing.id))
       }
     }
-    if (startUsage && !outgoing?.stripeSubscriptionId) {
-      if (tier.ownerType === 'user' && outgoing?.tier.isDefault)
-        await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(record.referenceId, tx)
-      else if (activate || outgoing) await resetUsageForSubscription(record, tx)
-    }
+    if (startUsage && !outgoing && activate) await resetUsageForSubscription(record, tx)
     metadata = { ...metadata, usageSubscription: nextSubscription }
     if (activate && !otherActive)
       await updateSubscriptionInvoiceBlocking(nextSubscription, false, tx)
@@ -237,7 +232,7 @@ export async function handleSubscriptionCreated(
         logger.info('Initialized native subscription billing', { subscriptionId: record.id })
         await send()
       }
-      if (initialized) await settleChangedPeriods({ ...record, metadata })
+      if (initializedId === incoming.id) await settleChangedPeriods({ ...record, metadata })
     }
   }
   if (context) {

@@ -111,8 +111,6 @@ export async function createAndFinalizeOverageInvoice(
   // Reconcile every known operation for this period before billing a newer measured total.
   // Native state survives an ambiguous response or a rolled-back local acknowledgement.
   const invoices = new Map<string, Stripe.Invoice>()
-  if (params.invoiceId)
-    invoices.set(params.invoiceId, await stripe.invoices.retrieve(params.invoiceId))
   for await (const invoice of stripe.invoices.list({ customer: params.customerId, limit: 100 })) {
     if (
       invoice.id &&
@@ -122,13 +120,16 @@ export async function createAndFinalizeOverageInvoice(
     )
       invoices.set(invoice.id, invoice)
   }
+  if (params.invoiceId && !invoices.has(params.invoiceId))
+    invoices.set(params.invoiceId, await stripe.invoices.retrieve(params.invoiceId))
   let billed = params.billedCents
-  let invoiceId = ''
-  for (const invoice of invoices.values()) {
+  let invoiceId = params.invoiceId ?? ''
+  for (const [id, invoice] of invoices) {
     const cumulative = Number(invoice.metadata?.totalCents)
     if (!Number.isSafeInteger(cumulative) || cumulative < 0)
       throw new Error('Overage invoice total is invalid')
-    invoiceId = await finish(invoice)
+    if (invoice.status !== 'paid' || cumulative > params.billedCents) await finish(invoice)
+    if (cumulative >= billed) invoiceId = id
     billed = Math.max(billed, cumulative)
   }
   if (billed >= params.totalCents) return invoiceId

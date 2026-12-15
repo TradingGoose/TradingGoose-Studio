@@ -10,6 +10,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import { getPersonalEffectiveSubscription } from '@/lib/billing/core/subscription'
+import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import {
@@ -235,7 +236,9 @@ export async function switchSubscriptionUsage(
       tx,
       metadata.usageSettlements![usagePeriodKey(previous)]
     )
-  // Returning to the same terms resumes their balance and allowance, not a fresh period.
+  else if (previous.tier.isDefault && previous.referenceType === 'user')
+    await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
+  // Close the outgoing period before resuming an earlier balance on the same ledger.
   const resumed = metadata.usageSettlements?.[usagePeriodKey(next)]
   if (resumed) {
     const team = next.tier.ownerType === 'organization'

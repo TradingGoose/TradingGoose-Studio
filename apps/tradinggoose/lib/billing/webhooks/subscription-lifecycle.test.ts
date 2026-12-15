@@ -28,14 +28,12 @@ const f = vi.hoisted(() => {
     sessionUserId: 'owner-B',
     stripeSubscriptions: [] as Stripe.Subscription[],
     currentSubscriptions: new Map<string, Stripe.Subscription>(),
-    providerSubscriptionsList: vi.fn(),
     tail: Promise.resolve(),
     held: false,
     lifecycleHeld: false,
     failCommit: false,
     afterNativeCancellation: vi.fn(),
     finalInvoices: [] as Row[],
-    invoiceList: vi.fn(),
     finalItems: [] as Row[],
     pay: vi.fn(),
     failure: '',
@@ -457,7 +455,7 @@ vi.mock('@/lib/billing/stripe-client', () => ({
     customers: { retrieve: f.customerRetrieve },
     subscriptions: {
       retrieve: f.retrieve,
-      list: f.providerSubscriptionsList,
+      list: () => f.stripeSubscriptions,
       update: async (id: string, { items }: Row) => {
         const current = f.currentSubscriptions.get(id)!
         current.items.data[0].quantity = items[0].quantity
@@ -465,7 +463,7 @@ vi.mock('@/lib/billing/stripe-client', () => ({
       },
     },
     invoices: {
-      list: f.invoiceList,
+      list: () => f.finalInvoices,
       retrieve: async (id: string) => f.finalInvoices.find((invoice) => invoice.id === id),
       create: async (data: Row) => {
         const invoice = { id: `final_${f.finalInvoices.length}`, status: 'draft', ...data }
@@ -619,9 +617,23 @@ async function nativeFixture(userId = 'owner-B', enforceOriginChecks = false) {
       })
     )
   }
+  function request(body: Row, extra?: Record<string, string>, raw?: string) {
+    return authPost(
+      new Request('http://localhost:3000/api/auth/subscription/upgrade', {
+        method: 'POST',
+        headers: {
+          ...Object.fromEntries(headers),
+          origin: 'http://localhost:3000',
+          'content-type': 'application/json',
+          ...extra,
+        },
+        body: raw ?? JSON.stringify(body),
+      })
+    )
+  }
   return {
     auth,
-    headers,
+    request,
     upgrade: (
       referenceId: string,
       customerType: 'user' | 'organization',
@@ -630,23 +642,17 @@ async function nativeFixture(userId = 'owner-B', enforceOriginChecks = false) {
       plan = f.tables.system_billing_tier[0].id,
       subscriptionId?: string
     ) =>
-      authPost(
-        new Request('http://localhost:3000/api/auth/subscription/upgrade', {
-          method: 'POST',
-          headers: { ...Object.fromEntries(headers), 'content-type': 'application/json' },
-          body: JSON.stringify({
-            plan,
-            subscriptionId,
-            referenceId,
-            customerType,
-            ...(seats !== undefined ? { seats } : {}),
-            ...(annual ? { annual } : {}),
-            successUrl: '/workspace',
-            cancelUrl: '/workspace',
-            disableRedirect: true,
-          }),
-        })
-      ),
+      request({
+        plan,
+        subscriptionId,
+        referenceId,
+        customerType,
+        seats,
+        annual,
+        successUrl: '/workspace',
+        cancelUrl: '/workspace',
+        disableRedirect: true,
+      }),
     deliver,
     async expectDelivery(value: Stripe.Event, status = 200) {
       expect((await deliver(value)).status).toBe(status)
@@ -729,9 +735,6 @@ beforeEach(() => {
   f.failCommit = false
   f.afterNativeCancellation.mockReset()
   f.finalInvoices = []
-  f.invoiceList.mockReset().mockImplementation(async function* () {
-    yield* f.finalInvoices
-  })
   f.finalItems = []
   f.pay.mockReset().mockImplementation(async (id: string) => {
     expect(f.finalInvoices).toContainEqual(
@@ -741,11 +744,6 @@ beforeEach(() => {
   })
   f.sessionUserId = 'owner-B'
   f.stripeSubscriptions = []
-  f.providerSubscriptionsList.mockReset().mockImplementation(() => ({
-    async *[Symbol.asyncIterator]() {
-      yield* f.stripeSubscriptions
-    },
-  }))
   f.failure = ''
   f.currentSubscriptions.clear()
   f.retrieve.mockReset().mockImplementation(async (id: string) => {
@@ -775,7 +773,7 @@ beforeEach(() => {
   }))
   f.customerRetrieve.mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
-  f.checkoutList.mockReset().mockImplementation(() => ({ async *[Symbol.asyncIterator]() {} }))
+  f.checkoutList.mockReset().mockReturnValue([])
   f.checkoutExpire.mockReset().mockResolvedValue({ status: 'expired' })
   f.checkoutCreate.mockReset().mockResolvedValue({
     id: 'checkout_native',
@@ -1826,6 +1824,37 @@ it.each([
   else expect(f.pay).toHaveBeenCalledExactlyOnceWith('final_0', { payment_method: 'pm_card' })
 })
 
+it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', async (payg) => {
+  const { native, created, completed } = await checkoutFixture('user', payg)
+  await native.expectDelivery(completed)
+  const sub = stripeObject(created)
+  Object.assign(ledger('user'), { currentPeriodCost: '4', billedOverageThisPeriod: '1' })
+  sub.status = 'unpaid'
+  await native.expectDelivery(updateEvent(created))
+  const userId = 'user_123'
+  const billingContext = await resolveWorkspaceBillingContext({ actorUserId: userId })
+  expect(billingContext.subscription?.stripeSubscriptionId).toBeNull()
+  const charge = { userId, billingContext, cost: 2, reason: 'default work' }
+  await accrueUserUsageCost(charge)
+  sub.status = 'active'
+  await native.expectDelivery(updateEvent(created))
+  await native.expectDelivery(updateEvent(created))
+  expect(
+    (await resolveWorkspaceBillingContext({ actorUserId: userId })).subscription
+      ?.stripeSubscriptionId
+  ).toBe(sub.id)
+  expect(ledger('user')).toMatchObject({
+    currentPeriodCost: '4',
+    billedOverageThisPeriod: '1',
+    grantedOnboardingAllowanceUsd: '5',
+  })
+  await accrueUserUsageCost(charge)
+  expect(ledger('user')).toMatchObject({ currentPeriodCost: '4', grantedOnboardingAllowanceUsd: 3 })
+  const key = usagePeriodKey(billingContext.subscription!)
+  expect(f.tables.subscription[0].metadata.usageSettlements[key].currentPeriodCost).toBe(4)
+  expect(f.mail).toHaveBeenCalledOnce()
+})
+
 it.each(['existing default', 'open', 'paid'])(
   'preserves usage on a delayed cancellation retry (%s)',
   async (retry) => {
@@ -2278,6 +2307,21 @@ describe('Checkout native validation before reconciliation', () => {
     ])
   })
 
+  async function openCheckout(body: Row) {
+    personal()
+    const { request } = await nativeFixture('user_123', true)
+    expect((await request(body)).status).toBe(200)
+    const params = f.checkoutCreate.mock.lastCall![0]
+    const open = {
+      ...params,
+      id: 'cs_open',
+      status: 'open',
+      url: 'https://checkout.stripe.test/open',
+    }
+    f.checkoutList.mockReturnValue([open])
+    return { request, open, params }
+  }
+
   const rejected: Array<{
     name: string
     headers?: Record<string, string>
@@ -2300,8 +2344,6 @@ describe('Checkout native validation before reconciliation', () => {
   it.each(
     rejected.flatMap((input) => [false, true].map((replacement) => ({ ...input, replacement })))
   )('P1 rejects $name before Checkout changes (replacement=$replacement)', async (input) => {
-    personal()
-    const native = await nativeFixture('user_123', true)
     const body = {
       plan: 'tier_personal',
       referenceId: 'user_123',
@@ -2311,32 +2353,7 @@ describe('Checkout native validation before reconciliation', () => {
       cancelUrl: '/workspace',
       disableRedirect: true,
     }
-    const request = (value: any, headers: Record<string, string> = {}, raw?: string) =>
-      authPost(
-        new Request('http://localhost:3000/api/auth/subscription/upgrade', {
-          method: 'POST',
-          headers: {
-            ...Object.fromEntries(native.headers),
-            origin: 'http://localhost:3000',
-            'content-type': 'application/json',
-            ...headers,
-          },
-          body: raw ?? JSON.stringify(value),
-        })
-      )
-    expect((await request(body)).status).toBe(200)
-    const params = f.checkoutCreate.mock.lastCall![0]
-    const open = {
-      ...params,
-      id: 'cs_open',
-      status: 'open',
-      url: 'https://checkout.stripe.test/open',
-    }
-    f.checkoutList.mockImplementation(() => ({
-      async *[Symbol.asyncIterator]() {
-        yield open
-      },
-    }))
+    const { request } = await openCheckout(body)
     const before = structuredClone(f.tables)
     f.checkoutList.mockClear()
     f.checkoutCreate.mockClear()
@@ -2361,39 +2378,13 @@ describe('Checkout native validation before reconciliation', () => {
   })
 
   it('P1 native defaults permit provisioning and replacement through the authenticated HTTP handler', async () => {
-    personal()
-    const native = await nativeFixture('user_123', true)
     const body = { plan: 'tier_personal', referenceId: 'user_123' }
-    const request = (value: any) =>
-      authPost(
-        new Request('http://localhost:3000/api/auth/subscription/upgrade', {
-          method: 'POST',
-          headers: {
-            ...Object.fromEntries(native.headers),
-            origin: 'http://localhost:3000',
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify(value),
-        })
-      )
-    expect((await request(body)).status).toBe(200)
-    const params = f.checkoutCreate.mock.lastCall![0]
+    const { request, open, params } = await openCheckout(body)
     expect(params).toMatchObject({
       cancel_url: 'http://localhost:3000/',
       line_items: [{ price: 'price_monthly', quantity: 1 }],
     })
     expect(new URL(params.success_url).searchParams.get('callbackURL')).toBe('/')
-    const open = {
-      ...params,
-      id: 'cs_default',
-      status: 'open',
-      url: 'https://checkout.stripe.test/default',
-    }
-    f.checkoutList.mockImplementation(() => ({
-      async *[Symbol.asyncIterator]() {
-        yield open
-      },
-    }))
     expect((await request({ ...body, annual: true })).status).toBe(200)
     expect(f.checkoutExpire).toHaveBeenCalledExactlyOnceWith(open.id)
     expect(f.checkoutCreate).toHaveBeenCalledTimes(2)

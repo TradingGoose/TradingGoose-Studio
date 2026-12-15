@@ -18,6 +18,7 @@ import {
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
+import { copilotThreadOwnerId } from '@/lib/copilot/agent/ownership'
 import { claimCopilotAdmission } from '@/lib/copilot/agent/receipts'
 import { handleCopilotWorkerOperation } from '@/lib/copilot/agent/worker-server'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
@@ -40,6 +41,9 @@ import { handleStripeSubscriptionDeleted } from './subscription'
 const f = vi.hoisted(() => ({
   tables: {} as Record<string, any[]>,
   invoices: [] as any[],
+  lines: vi.fn(),
+  payerLock: vi.fn(),
+  live: true,
   items: [] as any[],
   failure: '',
   method: null as any,
@@ -60,6 +64,11 @@ const camel = (key: string) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase(
 const matches = (row: any, condition?: SQL) => {
   if (!condition) return true
   const query = dialect.sqlToQuery(condition)
+  if (query.sql.includes('copilot:admission:%'))
+    return (
+      row.id.startsWith('copilot:admission:') &&
+      JSON.parse(row.value).billingContext?.billingOwner.organizationId === query.params[0]
+    )
   if (query.sql.includes("->'billing'->>'pendingExecutionId'"))
     return (
       Boolean(row.endedAt) &&
@@ -138,7 +147,10 @@ function connection() {
         limit: () => q,
         innerJoin: () => q,
         leftJoin: () => q,
-        for: () => q,
+        for: (mode: string) => {
+          if (table === 'organization') f.payerLock(mode)
+          return q
+        },
         orderBy: () => q,
         then: (resolve: any, reject: any) =>
           Promise.resolve()
@@ -304,11 +316,11 @@ vi.mock('@/app/api/function/e2b-execution', () => ({ executeFunctionWithRuntimeG
 vi.mock('@/lib/copilot/agent/ownership', async (original) => ({
   ...(await original<object>()),
   readCopilotJob: async () => ({ id: copilot.runId, runId: copilot.runId }),
-  readCopilotThreadOwnership: async () => ({
-    live: true,
-    runId: 'native-run',
-    ownerId: copilot.runId,
-    generation: 1,
+}))
+vi.mock('@/lib/mastra/runtime', () => ({
+  getNativeWorkflowsStore: async () => ({
+    getRunOwnership: async ({ runId }: { runId: string }) =>
+      runId === fence.runId ? { ...fence, live: f.live } : null,
   }),
 }))
 vi.mock('@/lib/billing/workspace-billing', async (original) => ({
@@ -369,6 +381,7 @@ const stripe = {
       return row
     },
     listLineItems: async function* (id: string) {
+      f.lines(id)
       yield* f.items.filter((row) => row.invoice === id)
     },
     finalizeInvoice: async (id: string, values: any) => {
@@ -450,19 +463,21 @@ function actorContext() {
   } as const
 }
 
+const savedOutput = {
+  success: true,
+  result: { completed: 1 },
+  stdout: 'saved output',
+  executionTime: 2000,
+  userCodeStartLine: 3,
+}
 beforeEach(() => {
   vi.clearAllMocks()
+  f.live = true
   f.failure = ''
   f.context = null
   f.canWrite = false
   f.actor = 'actor'
-  f.runtime.mockReset().mockResolvedValue({
-    success: true,
-    result: { completed: 1 },
-    stdout: 'saved output',
-    executionTime: 2000,
-    userCodeStartLine: 3,
-  })
+  f.runtime.mockReset().mockResolvedValue(savedOutput)
   f.modelCost = { total: 2, currency: 'USD' }
   f.transactions = Promise.resolve()
   f.method = 'pm_subscription'
@@ -563,18 +578,19 @@ it.each(['invoice', 'invoice acknowledgement', 'item', 'item acknowledgement', '
     expect(f.tables.subscription[0].stripeSubscriptionId).toBe('sub_new')
   }
 )
-function teamContext(): any {
+const canDelete = () => assertOrganizationCanBeDeleted('team', connection() as any)
+function teamContext(usageScope = 'pooled', balance = '1'): any {
   const sub = f.tables.subscription[0]
   Object.assign(sub, {
     referenceType: 'organization',
     referenceId: 'team',
-    tier: { ...tier, ownerType: 'organization', usageScope: 'pooled' },
+    tier: { ...tier, ownerType: 'organization', usageScope },
   })
   sub.metadata.usageSubscription = { ...sub, metadata: null }
   f.tables.organization_billing_ledger.push({
     organizationId: 'team',
-    currentPeriodCost: '1',
-    totalCost: '1',
+    currentPeriodCost: balance,
+    totalCost: balance,
     billedOverageThisPeriod: '0',
   })
   return {
@@ -605,14 +621,10 @@ it.each([0, 2])(
       reason: 'completion',
     })
     expect(receipt().settled).toBe(false)
-    await expect(assertOrganizationCanBeDeleted('team', connection() as any)).rejects.toThrow(
-      'unfinished work'
-    )
+    await expect(canDelete()).rejects.toThrow('unfinished work')
     await completePendingExecution({ pendingExecutionId: 'pending', wake: false })
     expect(receipt()).toMatchObject({ settled: true, currentPeriodCost: 1 + cost })
-    await expect(
-      assertOrganizationCanBeDeleted('team', connection() as any)
-    ).resolves.toBeUndefined()
+    await expect(canDelete()).resolves.toBeUndefined()
     await completePendingExecution({ pendingExecutionId: 'pending', wake: false })
     expect(f.invoices).toEqual([])
     expect(f.items).toEqual([])
@@ -733,16 +745,9 @@ it.each(['invoice acknowledgement', 'payment', 'payment acknowledgement'])(
     expect(f.tables.pending_execution).toEqual([])
     expect(f.restore).toHaveBeenCalledOnce()
     f.tables.user_stats[0].currentPeriodCost = '3'
-    await completePendingExecution({
-      pendingExecutionId: 'pending',
-      billingContext: context,
-      wake: false,
-    })
-    await completePendingExecution({
-      pendingExecutionId: 'pending',
-      billingContext: context,
-      wake: false,
-    })
+    const retry = { pendingExecutionId: 'pending', billingContext: context, wake: false }
+    await completePendingExecution(retry)
+    await completePendingExecution(retry)
     expect(receipt().settled).toBe(true)
     expect(f.invoices).toHaveLength(1)
     expect(f.items).toHaveLength(1)
@@ -784,18 +789,7 @@ it.each(['current', 'retained', 'missing'])(
 )
 
 it('settles individual team actors without inventing seats or personal charges', async () => {
-  const sub = f.tables.subscription[0]
-  Object.assign(sub, {
-    referenceType: 'organization',
-    referenceId: 'team',
-    tier: { ...tier, ownerType: 'organization', usageScope: 'individual' },
-  })
-  sub.metadata.usageSubscription = { ...sub, metadata: null }
-  f.tables.organization_billing_ledger.push({
-    organizationId: 'team',
-    currentPeriodCost: '18',
-    billedOverageThisPeriod: '0',
-  })
+  teamContext('individual', '18')
   f.tables.organization_member_billing_ledger.push(
     { organizationId: 'team', userId: 'guest', currentPeriodCost: '13' },
     { organizationId: 'team', userId: 'former', currentPeriodCost: '5' }
@@ -811,6 +805,27 @@ it('closes a period with no unbilled overage without a payment lookup', async ()
   expect(f.retrieve).not.toHaveBeenCalled()
   expect(f.invoices).toEqual([])
   expect(receipt().settled).toBe(true)
+})
+
+it('skips acknowledged paid invoices while reconciling an unacknowledged payment', async () => {
+  f.tables.user_stats[0].billedOverageThisPeriod = '1'
+  f.failure = 'payment acknowledgement'
+  await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+  for (let i = 1; i <= 100; i++) {
+    const id = `paid_${i}`
+    const metadata = {
+      ...f.invoices[0].metadata,
+      settlementKey: id,
+      totalCents: String(i),
+      amountCents: '1',
+    }
+    f.invoices.push({ id, customer: 'cus', status: 'paid', metadata })
+    f.items.push({ invoice: id, metadata, amount: 1 })
+  }
+  f.lines.mockClear()
+  await handleStripeSubscriptionDeleted(event)
+  expect(f.lines).toHaveBeenCalledExactlyOnceWith('in_0')
+  expect(receipt()).toMatchObject({ settled: true, billedOverage: 8, invoiceId: 'in_0' })
 })
 
 it('reconciles an ambiguous earlier invoice before charging additional late usage', async () => {
@@ -953,6 +968,12 @@ const copilotRecord = (attempt = '1') =>
   })
 
 const recover = () => cleanup(new NextRequest('http://localhost/api/webhooks/cleanup/idempotency'))
+const fence = {
+  runId: copilotThreadOwnerId(copilotScope, copilot.threadId),
+  ownerId: copilot.runId,
+  generation: 1,
+}
+const allowCopilot = () => handleCopilotWorkerOperation(copilot, 'usage.allow', { fence })
 async function admitCopilot() {
   await claimCopilotAdmission(
     { ...copilot, scope: copilotScope },
@@ -964,10 +985,23 @@ async function admitCopilot() {
       input: { content: 'hello' },
     }
   )
-  await handleCopilotWorkerOperation(copilot, 'usage.allow', {
-    fence: { runId: 'native-run', ownerId: copilot.runId, generation: 1 },
-  })
+  await allowCopilot()
 }
+
+it('releases an expired unmeasured Copilot admission and refuses work after payer deletion', async () => {
+  f.context = teamContext()
+  await admitCopilot()
+  await handleStripeSubscriptionDeleted(event)
+  f.live = false
+  await expect(canDelete()).resolves.toBeUndefined()
+  expect(f.payerLock).toHaveBeenLastCalledWith('no key update')
+  f.payerLock.mockImplementationOnce((mode) => {
+    expect(mode).toBe('share')
+    f.tables.organization = []
+  })
+  f.live = true
+  await expect(allowCopilot()).rejects.toMatchObject({ status: 409 })
+})
 
 it.each([
   [{ total: 2, currency: 'USD' }, 3],
@@ -986,10 +1020,11 @@ it.each([
     await admitCopilot()
     await handleStripeSubscriptionDeleted(event)
     expect(receipt().settled).toBe(true)
+    await expect(canDelete()).rejects.toThrow('unfinished work')
     f.failure = 'commit'
     await expect(copilotRecord()).rejects.toThrow('commit failed')
     f.failure = ''
-    const canDelete = () => assertOrganizationCanBeDeleted('team', connection() as any)
+    f.live = false
     await expect(canDelete()).rejects.toThrow('unfinished work')
     expect((await recover()).status).toBe(200)
     await copilotRecord()
@@ -1190,13 +1225,7 @@ it.each(
         scopeId: 'replacement',
         rates: { functionExecutionChargeUsd: 99 },
       }
-      return {
-        success: true,
-        result: { completed: 1 },
-        stdout: 'saved output',
-        executionTime: 2000,
-        userCodeStartLine: 3,
-      }
+      return savedOutput
     })
     f.failure = 'commit'
     const failed = await post(body)
@@ -1214,13 +1243,9 @@ it.each(
     if (team) {
       // Isolate the measured-result hold from the retained-period hold.
       receipt().settled = true
-      await expect(assertOrganizationCanBeDeleted('team', connection() as any)).rejects.toThrow(
-        'unfinished work'
-      )
+      await expect(canDelete()).rejects.toThrow('unfinished work')
       f.tables.idempotency_key[0].result.accounted = true
-      await expect(
-        assertOrganizationCanBeDeleted('team', connection() as any)
-      ).resolves.toBeUndefined()
+      await expect(canDelete()).resolves.toBeUndefined()
       f.tables.idempotency_key[0].result.accounted = false
       receipt().settled = false
     }
@@ -1295,14 +1320,7 @@ it('separates new Function invocations and replays measured runtime failures wit
     workspaceId: 'workspace',
     code: 'throw Error("runtime failure")',
   }
-  f.context = {
-    subscription: original(),
-    tier,
-    billingOwner: { type: 'user', userId: 'actor' },
-    billingUserId: 'actor',
-    scopeType: 'user',
-    rates: { functionExecutionChargeUsd: 1 },
-  }
+  f.context = { ...actorContext(), rates: { functionExecutionChargeUsd: 1 } }
   f.runtime.mockResolvedValue({
     success: false,
     error: 'runtime failure',
