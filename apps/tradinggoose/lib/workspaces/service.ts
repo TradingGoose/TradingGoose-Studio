@@ -101,7 +101,8 @@ export async function createWorkspace(userId: string, name: string) {
 
 export async function grantWorkspaceAccessInTx(
   tx: Pick<typeof db, 'delete' | 'execute' | 'insert' | 'select' | 'update'>,
-  input: { workspaceId: string; userId: string; permissionType: PermissionType }
+  input: { workspaceId: string; userId: string; permissionType: PermissionType },
+  onConflict: 'merge' | 'replace' = 'merge'
 ) {
   const now = new Date()
   await tx
@@ -118,7 +119,10 @@ export async function grantWorkspaceAccessInTx(
     .onConflictDoUpdate({
       target: [permissions.userId, permissions.entityType, permissions.entityId],
       set: {
-        permissionType: sql<PermissionType>`case
+        permissionType:
+          onConflict === 'replace'
+            ? sql`excluded.permission_type`
+            : sql<PermissionType>`case
           when ${permissions.permissionType} = 'admin' or excluded.permission_type = 'admin'
             then 'admin'::permission_type
           when ${permissions.permissionType} = 'write' or excluded.permission_type = 'write'

@@ -36,6 +36,14 @@ const tx = drizzle(async (sql, params) => {
     f.events.push('organization')
     return { rows: [{ acquired: true }] }
   }
+  if (sql.includes('set_config')) {
+    expect(sql).toMatch(
+      /'statement_timeout'.*'idle_in_transaction_session_timeout'.*'transaction_timeout'/s
+    )
+    expect(params).toEqual(['60000', '60000', '60000'])
+    f.events.push('timeouts')
+    return { rows: [] }
+  }
   if (sql.includes('pg_advisory_xact_lock')) {
     f.events.push(params[1])
     return { rows: [] }
@@ -100,7 +108,7 @@ it.each(['PUT', 'DELETE'] as const)(
       expect(f.events).toEqual([
         'organization',
         'authorize',
-        ...(!grant || grant === 'read' ? ['workspace:ws', 'drain', 'authorize'] : []),
+        ...(!grant || grant === 'read' ? ['timeouts', 'workspace:ws', 'drain', 'authorize'] : []),
         'mutate',
         'commit',
       ])

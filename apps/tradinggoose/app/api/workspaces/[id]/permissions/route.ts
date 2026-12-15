@@ -9,7 +9,7 @@ import {
   getUserEntityPermissions,
   getUsersWithPermissions,
   getWorkspaceById,
-  getWorkspacePermission,
+  getWorkspacePermissionWithSource,
 } from '@/lib/permissions/utils'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
@@ -103,12 +103,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     }
 
     const initial = await getWorkspaceById(workspaceId)
-    if (!initial || (await getWorkspacePermission(initial, session.user.id)) !== 'admin') {
-      return NextResponse.json(
-        { error: 'Admin access required to update permissions' },
-        { status: 403 }
-      )
-    }
+    const access = initial && (await getWorkspacePermissionWithSource(initial, session.user.id))
+    const forbidden = () =>
+      NextResponse.json({ error: 'Admin access required to update permissions' }, { status: 403 })
+    if (!initial || access?.permissionType !== 'admin') return forbidden()
 
     const bodyParse = updatePermissionsSchema.safeParse(await request.json().catch(() => null))
     if (!bodyParse.success) {
@@ -117,8 +115,14 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
     const body = bodyParse.data
 
-    const selfUpdate = body.updates.find((update) => update.userId === session.user.id)
-    const fencedResponse = await withWorkspaceAccessMutation(
+    const selfDowngrade = body.updates.some(
+      (update) => update.userId === session.user.id && update.permissions !== 'admin'
+    )
+    const rejectDowngrade = () =>
+      NextResponse.json({ error: 'Cannot remove your own admin permissions' }, { status: 400 })
+    if (selfDowngrade && access.permissionSource !== 'organization') return rejectDowngrade()
+
+    return await withWorkspaceAccessMutation(
       initial,
       'drain',
       async (tx, workspaceRow) => {
@@ -126,22 +130,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
           (await getUsersWithPermissions(workspaceId, tx)).map((row) => [row.userId, row])
         )
         const actor = members.get(session.user.id)
-        if (actor?.permissionType !== 'admin') {
-          return NextResponse.json(
-            { error: 'Admin access required to update permissions' },
-            { status: 403 }
-          )
-        }
-        if (
-          selfUpdate &&
-          selfUpdate.permissions !== 'admin' &&
-          actor.permissionSource !== 'organization'
-        ) {
-          return NextResponse.json(
-            { error: 'Cannot remove your own admin permissions' },
-            { status: 400 }
-          )
-        }
+        if (actor?.permissionType !== 'admin') return forbidden()
+        if (selfDowngrade && actor.permissionSource !== 'organization') return rejectDowngrade()
 
         if (
           workspaceRow.billingOwnerType === 'user' &&
@@ -173,11 +163,15 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
 
         for (const update of body.updates) {
           if (members.get(update.userId)?.explicitPermissionType === null) {
-            await grantWorkspaceAccessInTx(tx, {
-              workspaceId,
-              userId: update.userId,
-              permissionType: update.permissions,
-            })
+            await grantWorkspaceAccessInTx(
+              tx,
+              {
+                workspaceId,
+                userId: update.userId,
+                permissionType: update.permissions,
+              },
+              'replace'
+            )
             continue
           }
           await tx
@@ -191,28 +185,21 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
               )
             )
         }
-        return null
+        const users = await getUsersWithPermissions(workspaceId, tx)
+        return NextResponse.json({
+          message: 'Permissions updated successfully',
+          users,
+          total: users.length,
+          currentUserPermission: actor.permissionType,
+        })
+      },
+      async (tx) => {
+        if (!selfDowngrade) return
+        const actor = await getWorkspacePermissionWithSource(initial, session.user.id, tx)
+        if (actor.permissionType !== 'admin') return forbidden()
+        if (actor.permissionSource !== 'organization') return rejectDowngrade()
       }
     )
-    if (fencedResponse) return fencedResponse
-
-    const updatedUsers = await getUsersWithPermissions(workspaceId)
-    const currentUserPermission = await getUserEntityPermissions(
-      session.user.id,
-      'workspace',
-      workspaceId
-    )
-
-    if (!currentUserPermission) {
-      return NextResponse.json({ error: 'Workspace permission state unavailable' }, { status: 403 })
-    }
-
-    return NextResponse.json({
-      message: 'Permissions updated successfully',
-      users: updatedUsers,
-      total: updatedUsers.length,
-      currentUserPermission,
-    })
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)
     if (realtimeResponse) return realtimeResponse

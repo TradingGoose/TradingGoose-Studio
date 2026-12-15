@@ -44,6 +44,10 @@ const tx = drizzle(async (sql, params) => {
     f.events.push(params[1])
     return { rows: [{ acquired: true }] }
   }
+  if (sql.includes('set_config')) {
+    f.events.push('timeouts')
+    return { rows: [] }
+  }
   if (sql.includes('pg_advisory_xact_lock')) {
     f.events.push(params[1])
     return { rows: [] }
@@ -133,6 +137,7 @@ it.each(['POST', 'PATCH'])(
     expect(f.events).toEqual([
       'team',
       'authorize',
+      'timeouts',
       'workspace:ws',
       'drain',
       'lock',
@@ -167,6 +172,7 @@ it('drains the workspace before release and preserves independent grants on reco
   expect(f.events).toEqual([
     'team',
     'authorize',
+    'timeouts',
     'workspace:ws',
     'drain',
     'lock',

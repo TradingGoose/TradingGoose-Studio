@@ -42,11 +42,24 @@ export async function getWorkspaceById(workspaceId: string, connection: Permissi
   return row ?? null
 }
 
+type PermissionWorkspace = Pick<
+  WorkspaceRecord,
+  'id' | 'ownerId' | 'billingOwnerType' | 'billingOwnerOrganizationId'
+>
+
 export async function getWorkspacePermission(
-  ws: Pick<WorkspaceRecord, 'id' | 'ownerId' | 'billingOwnerType' | 'billingOwnerOrganizationId'>,
+  ws: PermissionWorkspace,
   userId: string,
   connection: PermissionStore = db
 ): Promise<PermissionType | null> {
+  return (await getWorkspacePermissionWithSource(ws, userId, connection)).permissionType
+}
+
+export async function getWorkspacePermissionWithSource(
+  ws: PermissionWorkspace,
+  userId: string,
+  connection: PermissionStore = db
+) {
   if (ws.billingOwnerType === 'organization') {
     const [membership] = await connection
       .select({ role: member.role })
@@ -55,9 +68,13 @@ export async function getWorkspacePermission(
         and(eq(member.organizationId, ws.billingOwnerOrganizationId!), eq(member.userId, userId))
       )
       .limit(1)
-    if (membership?.role === 'owner' || membership?.role === 'admin') return 'admin'
+    if (membership?.role === 'owner' || membership?.role === 'admin')
+      return { permissionType: 'admin', permissionSource: 'organization' } as const
   }
-  return getIndependentWorkspacePermission(ws, userId, connection)
+  return {
+    permissionType: await getIndependentWorkspacePermission(ws, userId, connection),
+    permissionSource: 'workspace',
+  } as const
 }
 
 export async function getIndependentWorkspacePermission(

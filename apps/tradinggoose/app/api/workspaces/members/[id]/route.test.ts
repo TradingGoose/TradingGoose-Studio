@@ -4,6 +4,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DELETE as leave } from '@/app/api/organizations/[id]/members/[memberId]/route'
 import { PATCH } from '../../[id]/permissions/route'
+import { GET as accept } from '../../invitations/[invitationId]/route'
 import { POST as invite } from '../../invitations/route'
 import { POST as add } from '../route'
 import { DELETE } from './route'
@@ -21,7 +22,9 @@ vi.mock('@tradinggoose/db', async () => ({
   }),
   organizationAdmissionDb: { transaction: f.transaction },
 }))
-vi.mock('@/lib/auth', () => ({ getSession: () => ({ user: { id: 'actor' } }) }))
+vi.mock('@/lib/auth', () => ({
+  getSession: () => ({ user: { id: 'actor', email: 'actor@example.test' } }),
+}))
 vi.mock('@/lib/dashboard-layouts/operations', () => ({
   provisionDashboardLayoutForWorkspaceUserInTx: vi.fn(),
 }))
@@ -49,17 +52,18 @@ let grants: Map<string, string>
 let pending: boolean
 let held: boolean
 const acquired = vi.fn()
+const beforeInsert = vi.fn()
 const blocked = vi.fn()
 const commit = vi.fn()
-const read = (sql: string, params: unknown[]) => {
+const read = (sql: string, params: unknown[], explicit = grants.get('actor')) => {
   if (sql.includes('workspace_member_candidates'))
     return [
       [
         'actor',
         'actor@example.test',
         null,
-        member ? 'admin' : grants.get('actor'),
-        grants.get('actor'),
+        member ? 'admin' : explicit,
+        explicit ?? null,
         member ? 'organization' : 'workspace',
       ],
     ]
@@ -87,6 +91,7 @@ beforeEach(() => {
   f.transaction.mockImplementation(async (work) => {
     let ownsTeam = false
     let locked = false
+    let actorGrant: string | undefined
     let apply: (() => void) | undefined
     const tx = drizzle(async (sql, params) => {
       if (sql.includes('pg_try_advisory_xact_lock')) {
@@ -114,18 +119,23 @@ beforeEach(() => {
         }
         return { rows: [['id']] }
       }
+      if (sql.startsWith('select "role"') || sql.startsWith('select "permission_type"'))
+        return { rows: read(sql, params) }
       if (sql.includes('for no key update')) locked = true
       expect(locked).toBe(true)
-      if (sql.startsWith('select')) return { rows: read(sql, params) }
+      if (sql.startsWith('select')) return { rows: read(sql, params, actorGrant) }
       if (sql.startsWith('delete from "permissions"'))
         apply = () => {
           grants.delete(params[0])
         }
-      else if (sql.startsWith('insert into "permissions"'))
-        apply = () => {
-          grants.set(params[1], params[4])
-        }
-      else if (sql.startsWith('update "permissions"'))
+      else if (sql.startsWith('insert into "permissions"')) {
+        await beforeInsert()
+        const prior = grants.get(params[1])
+        if (prior) expect(sql).toContain('"permission_type" = excluded.permission_type')
+        const tier = params[4]
+        actorGrant = tier
+        apply = () => grants.set(params[1], tier)
+      } else if (sql.startsWith('update "permissions"'))
         apply = () => {
           grants.set(params[2], params[0])
         }
@@ -161,8 +171,8 @@ const revoke = () =>
 const mutations = {
   add: () => add(request('POST', { userEmail: 'actor@example.test', permission: 'admin' })),
   invite: () => invite(request('POST', { email: 'actor@example.test', permission: 'admin' })),
-  patch: () =>
-    PATCH(request('PATCH', { updates: [{ userId: 'actor', permissions: 'admin' }] }), {
+  patch: (permissions = 'admin') =>
+    PATCH(request('PATCH', { updates: [{ userId: 'actor', permissions }] }), {
       params: Promise.resolve({ id: 'ws' }),
     }),
   remove: () => remove('other'),
@@ -202,6 +212,76 @@ it.each(['add', 'invite', 'patch', 'remove'] as const)(
     }
   }
 )
+
+async function acceptAdminInvite() {
+  f.read.mockResolvedValueOnce({
+    rows: [
+      [
+        'invite',
+        'ws',
+        'actor@example.test',
+        'owner',
+        'member',
+        'pending',
+        'token',
+        'admin',
+        null,
+        new Date(Date.now() + 60000).toISOString(),
+      ],
+    ],
+  })
+  f.transaction.mockImplementationOnce((work) =>
+    work(
+      drizzle(async (sql, params) => {
+        if (sql.startsWith('insert into "permissions"')) {
+          expect(sql).toContain('case')
+          grants.set(params[1], params[4])
+        } else expect(sql).toContain('update "workspace_invitation"')
+        return { rows: [] }
+      })
+    )
+  )
+  const accepted = await accept(new NextRequest('http://localhost/invite?token=token'), {
+    params: Promise.resolve({ invitationId: 'invite' }),
+  })
+  expect(accepted.headers.get('location')).toContain('/workspace/ws/dashboard')
+  expect(grants.get('actor')).toBe('admin')
+}
+
+it.each(['before', 'after'])(
+  'honors the edit and a valid invitation accepted %s the PATCH write',
+  async (order) => {
+    if (order === 'before') beforeInsert.mockImplementationOnce(acceptAdminInvite)
+    const result = await mutations.patch('read')
+    expect(result.status).toBe(200)
+    expect(beforeInsert).toHaveBeenCalledOnce()
+    expect(grants.get('actor')).toBe('read')
+    expect(await result.json()).toMatchObject({
+      users: [{ permissionType: 'admin', explicitPermissionType: 'read' }],
+    })
+    if (order === 'after') await acceptAdminInvite()
+  }
+)
+
+it('rejects personal and explicit-only admin self-downgrades before any editor drain', async () => {
+  member = false
+  grants.set('actor', 'admin')
+  for (source of [team, personal]) {
+    expect((await mutations.patch('write')).status).toBe(400)
+    expect(f.drain).not.toHaveBeenCalled()
+  }
+  expect(commit).not.toHaveBeenCalled()
+})
+
+it('keeps editors connected if the team role disappears while a self-downgrade waits for admission', async () => {
+  grants.set('actor', 'admin')
+  acquired.mockImplementationOnce(() => {
+    member = false
+  })
+  expect((await mutations.patch('read')).status).toBe(400)
+  expect(f.drain).not.toHaveBeenCalled()
+  expect(grants.get('actor')).toBe('admin')
+})
 
 it('uses an explicit admin without membership and lets a writer remove their own grant', async () => {
   member = false

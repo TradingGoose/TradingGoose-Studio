@@ -77,7 +77,10 @@ describe('Workspace permissions PATCH route', () => {
       getUserEntityPermissions: mockGetUserEntityPermissions,
       getUsersWithPermissions: mockGetUsersWithPermissions,
       getWorkspaceById: mockGetWorkspaceById,
-      getWorkspacePermission: vi.fn().mockResolvedValue('admin'),
+      getWorkspacePermissionWithSource: vi.fn().mockImplementation(async (ws) => ({
+        permissionType: 'admin',
+        permissionSource: ws.billingOwnerType === 'organization' ? 'organization' : 'workspace',
+      })),
     }))
 
     vi.doMock('../../../../../lib/workspaces/billing-owner', () => ({
@@ -181,14 +184,18 @@ describe('Workspace permissions PATCH route', () => {
     expect(mockGetUserEntityPermissions).toHaveBeenCalledWith('user-1', 'workspace', 'workspace-1')
   })
 
-  it('updates an existing permission in place for the current workspace owner', async () => {
+  it('returns the committed permission edit even if the actor loses access immediately after commit', async () => {
     queueFencedState([adminMember, targetMember], { ...workspaceRow, ownerId: 'user-1' })
+    const users = [adminMember, { ...targetMember, permissionType: 'write' }]
+    mockGetUsersWithPermissions.mockImplementationOnce((_id, tx) => (tx ? users : []))
+    mockGetUserEntityPermissions.mockResolvedValue(null)
 
     const response = await patchPermissions({
       updates: [{ userId: 'user-2', permissions: 'write' }],
     })
 
     expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ users, total: 2, currentUserPermission: 'admin' })
     expect(mockRunYjsDrainFencedTransaction).toHaveBeenCalledWith(
       { workspaceIds: ['workspace-1'] },
       expect.any(Function),
@@ -216,11 +223,15 @@ describe('Workspace permissions PATCH route', () => {
       ],
     })
     expect(response.status).toBe(200)
-    expect(grant).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ select: selectMock }), {
-      workspaceId: 'workspace-1',
-      userId: 'user-1',
-      permissionType: 'read',
-    })
+    expect(grant).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ select: selectMock }),
+      {
+        workspaceId: 'workspace-1',
+        userId: 'user-1',
+        permissionType: 'read',
+      },
+      'replace'
+    )
     expect(updateSetMock).toHaveBeenCalledExactlyOnceWith({
       permissionType: 'write',
       updatedAt: expect.any(Date),
