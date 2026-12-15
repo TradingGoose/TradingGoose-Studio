@@ -122,7 +122,7 @@ export async function checkServerSideUsageLimits(params: {
       ])
 
       const currentUsage = retained
-        ? (retained.memberCosts[billingContext.billingUserId] ?? 0)
+        ? (retained.memberCosts[billingContext.billingUserId]?.currentPeriodCost ?? 0)
         : (memberLedger?.currentPeriodCost ?? 0)
       const limit = getTierUsageAllowanceUsd(
         billingContext.subscription?.tier ?? billingContext.tier

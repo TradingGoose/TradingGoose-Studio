@@ -220,22 +220,12 @@ export async function recordModelUsage(
       cost: chargedCost,
       reason: scope.purpose,
       skipThresholdBilling: Boolean(transaction) || usdCost === undefined,
+      isCopilotCharge: copilot && usdCost !== undefined,
       extraUpdates: {
-        ...(tokens !== undefined ? { totalTokensUsed: sql`total_tokens_used + ${tokens}` } : {}),
-        ...(copilot
-          ? {
-              ...(usdCost !== undefined
-                ? {
-                    totalCopilotCost: sql`total_copilot_cost + ${chargedCost}`,
-                    currentPeriodCopilotCost: sql`current_period_copilot_cost + ${chargedCost}`,
-                  }
-                : {}),
-              totalCopilotCalls: sql`total_copilot_calls + 1`,
-              ...(tokens !== undefined
-                ? { totalCopilotTokens: sql`total_copilot_tokens + ${tokens}` }
-                : {}),
-            }
-          : {}),
+        ...(tokens !== undefined && { totalTokensUsed: sql`total_tokens_used + ${tokens}` }),
+        ...(copilot && { totalCopilotCalls: sql`total_copilot_calls + 1` }),
+        ...(copilot &&
+          tokens !== undefined && { totalCopilotTokens: sql`total_copilot_tokens + ${tokens}` }),
       },
     },
     transaction

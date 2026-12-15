@@ -9,6 +9,7 @@ import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
+import { recordModelUsage } from '@/lib/billing/model-usage'
 import { EMPTY_BILLING_TIER_SUMMARY, getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
@@ -257,6 +258,7 @@ function store(read: () => Tables, scope: string) {
               )
                 read().organization_member_billing_ledger.push({
                   currentPeriodCost: '0',
+                  currentPeriodCopilotCost: '0',
                   totalCost: '0',
                   ...row,
                 })
@@ -1877,24 +1879,31 @@ it.each(['existing default', 'open', 'paid'])(
   }
 )
 
-it.each(owners)('rotates %s usage once per renewal in either webhook order', async (owner) => {
-  const { native, value, sub } = await creation(owner)
-  const team = owner === 'organization'
-  if (team) f.tables.system_billing_tier[0].usageScope = 'individual'
-  await native.expectDelivery(value)
+async function paidContract(scope: 'user' | 'pooled' | 'individual' = 'pooled') {
+  const team = scope !== 'user'
+  const owner = team ? 'organization' : 'user'
+  const purchase = await creation(owner)
+  if (team) f.tables.system_billing_tier[0].usageScope = scope
+  await purchase.native.expectDelivery(purchase.value)
+  if (team) setupTeamWorkspace()
+  const userId = team ? 'member-C' : 'user_123'
+  const admit = () =>
+    resolveWorkspaceBillingContext({ actorUserId: userId, workspaceId: team ? 'ws' : null })
   const balances = () => [
     ledger(owner),
-    ...(team ? f.tables.organization_member_billing_ledger : []),
+    ...(scope === 'individual' ? f.tables.organization_member_billing_ledger : []),
   ]
+  return { ...purchase, userId, admit, balances }
+}
+
+it.each(owners)('rotates %s usage once per renewal in either webhook order', async (owner) => {
+  const { native, value, sub, userId, admit, balances } = await paidContract(
+    owner === 'user' ? 'user' : 'individual'
+  )
   for (const row of balances())
     Object.assign(row, { totalCost: '13', currentPeriodCost: '13', currentPeriodCopilotCost: '2' })
   ledger(owner).billedOverageThisPeriod = '1'
-  if (team) setupTeamWorkspace()
-  const userId = team ? 'member-C' : 'user_123'
-  const billingContext = await resolveWorkspaceBillingContext({
-    actorUserId: userId,
-    workspaceId: team ? 'ws' : undefined,
-  })
+  const billingContext = await admit()
   const item = sub.items.data[0]
   for (const invoiceFirst of [true, false]) {
     item.current_period_start = item.current_period_end
@@ -1995,21 +2004,7 @@ it.each(owners)(
   }
 )
 
-async function paidTeam() {
-  const team = await creation('organization')
-  await team.native.expectDelivery(team.value)
-  setupTeamWorkspace()
-  const userId = 'member-C'
-  const admit = () => resolveWorkspaceBillingContext({ workspaceId: 'ws', actorUserId: userId })
-  return { ...team, userId, admit }
-}
-
-it('retains earlier admissions when an admin edits an occupied tier allowance', async () => {
-  const { userId, admit } = await paidTeam()
-  const earlier = await admit()
-  expect(getSubscriptionUsageAllowanceUsd(earlier.subscription)).toBe(50)
-  Object.assign(ledger('organization'), { currentPeriodCost: '58', billedOverageThisPeriod: '4' })
-  const tier = f.tables.system_billing_tier[0]
+async function editAllowance(tier: Row, includedUsageLimitUsd: number) {
   const response = await patchTier(
     new Request(`http://localhost/api/admin/billing/tiers/${tier.id}`, {
       method: 'PATCH',
@@ -2019,7 +2014,7 @@ it('retains earlier admissions when an admin edits an occupied tier allowance', 
         description: 'Team',
         accessCode: null,
         monthlyPriceUsd: Number(tier.monthlyPriceUsd),
-        includedUsageLimitUsd: 20,
+        includedUsageLimitUsd,
         storageLimitGb: 100,
         concurrencyLimit: 10,
         workflowExecutionTimeLimitSeconds: null,
@@ -2031,6 +2026,14 @@ it('retains earlier admissions when an admin edits an occupied tier allowance', 
     { params: Promise.resolve({ id: tier.id }) }
   )
   expect(response.status).toBe(200)
+}
+
+it('retains earlier admissions when an admin edits an occupied tier allowance', async () => {
+  const { userId, admit } = await paidContract()
+  const earlier = await admit()
+  expect(getSubscriptionUsageAllowanceUsd(earlier.subscription)).toBe(50)
+  Object.assign(ledger('organization'), { currentPeriodCost: '58', billedOverageThisPeriod: '4' })
+  await editAllowance(earlier.tier, 20)
   const retained = () =>
     f.tables.subscription[0].metadata.usageSettlements[usagePeriodKey(earlier.subscription!)]
   expect(retained()).toMatchObject({ currentPeriodCost: 58, billedOverage: 4, settled: false })
@@ -2048,7 +2051,47 @@ it('retains earlier admissions when an admin edits an occupied tier allowance', 
     currentPeriodCost: 3,
     billedOverageThisPeriod: '0',
   })
+  await editAllowance(earlier.tier, 10)
+  expect(ledger('organization')).toMatchObject({
+    currentPeriodCost: '60',
+    currentPeriodCopilotCost: '0',
+    billedOverageThisPeriod: '10',
+  })
 })
+
+it.each(['user', 'pooled', 'individual'] as const)(
+  'restores %s Copilot costs including late work',
+  async (scope) => {
+    const { userId, admit, balances } = await paidContract(scope)
+    const billingContext = await admit()
+    const model = {
+      actorUserId: userId,
+      billingContext,
+      purpose: 'copilot',
+      funding: 'account',
+      model: 'test',
+      runId: 'run',
+    } as const
+    const copilot = (total: number) => recordModelUsage(model, { totalTokens: 4 }, { total })
+    await copilot(3)
+    await editAllowance(billingContext.tier, 20)
+    const current = await admit()
+    await accrueUserUsageCost({ userId, billingContext: current, cost: 1, reason: 'new terms' })
+    await copilot(2)
+    expect((await checkServerSideUsageLimits({ userId, billingContext })).currentUsage).toBe(5)
+    for (const row of balances())
+      expect(row).toMatchObject({ currentPeriodCost: 1, currentPeriodCopilotCost: '0' })
+    await editAllowance(billingContext.tier, 10)
+    for (const balance of balances())
+      expect(balance).toMatchObject({
+        currentPeriodCost: '5',
+        currentPeriodCopilotCost: '5',
+        totalCost: 6,
+        totalCopilotCost: 5,
+        totalCopilotCalls: 2,
+      })
+  }
+)
 
 it.each([
   [6, true],
@@ -2057,7 +2100,7 @@ it.each([
 ] as const)(
   'keeps one pooled balance when five seats change to %i (webhook %s)',
   async (seats, delivered) => {
-    const { native, value, sub, userId, admit } = await paidTeam()
+    const { native, value, sub, userId, admit } = await paidContract()
     const original = await admit()
     const billed = seats === 6 ? 0 : 5
     Object.assign(ledger('organization'), {
@@ -2175,7 +2218,7 @@ it.each([0, 8])(
 )
 
 it('isolates a $0 team replacement before its predecessor settles', async () => {
-  const { native, value } = await paidTeam()
+  const { native, value } = await paidContract()
   const old = f.tables.subscription[0].metadata.usageSubscription
   ledger('organization').currentPeriodCost = String(getSubscriptionUsageAllowanceUsd(old) + 8)
   f.afterNativeCancellation.mockImplementationOnce(async () => {
@@ -2191,7 +2234,7 @@ it('isolates a $0 team replacement before its predecessor settles', async () => 
 })
 
 it('isolates a past_due replacement after cancellation payment fails', async () => {
-  const { native, value, userId, admit } = await paidTeam()
+  const { native, value, userId, admit } = await paidContract()
   const key = usagePeriodKey(f.tables.subscription[0].metadata.usageSubscription)
   ledger('organization').currentPeriodCost = '58'
   f.pay.mockRejectedValueOnce(new Error('declined'))

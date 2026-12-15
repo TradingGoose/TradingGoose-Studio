@@ -8,7 +8,7 @@ import {
   userStats,
   workflowExecutionLogs,
 } from '@tradinggoose/db/schema'
-import { and, eq, inArray, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, or, type SQL, sql } from 'drizzle-orm'
 import { getPersonalEffectiveSubscription } from '@/lib/billing/core/subscription'
 import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
@@ -31,13 +31,44 @@ const logger = createLogger('BillingUsageAccrual')
 export type UsageTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 export type UsageAccrual = { currentUsageBefore: number; currentUsageAfter: number }
 
+function periodBalance(
+  row?: Pick<typeof userStats.$inferSelect, 'currentPeriodCost' | 'currentPeriodCopilotCost'>
+) {
+  return {
+    currentPeriodCost: Number(row?.currentPeriodCost ?? 0),
+    currentPeriodCopilotCost: Number(row?.currentPeriodCopilotCost ?? 0),
+  }
+}
+type PeriodBalance = ReturnType<typeof periodBalance>
+const ledgerValues = (balance: PeriodBalance) => ({
+  currentPeriodCost: String(balance.currentPeriodCost),
+  currentPeriodCopilotCost: String(balance.currentPeriodCopilotCost),
+})
+
+const payerLedger = (id: string, team: boolean) =>
+  team
+    ? { table: organizationBillingLedger, where: eq(organizationBillingLedger.organizationId, id) }
+    : { table: userStats, where: eq(userStats.userId, id) }
+const memberWhere = (organizationId: string, userId: string) =>
+  and(
+    eq(organizationMemberBillingLedger.organizationId, organizationId),
+    eq(organizationMemberBillingLedger.userId, userId)
+  )
+
+async function lockUsageSubscription(tx: Pick<UsageTransaction, 'select'>, id: string) {
+  const [row] = await tx.select().from(subscription).where(eq(subscription.id, id)).for('update')
+  if (!row) throw new Error('Billing subscription disappeared')
+  return { ...row, metadata: (row.metadata ?? {}) as UsageMetadata }
+}
+
 export async function accrueUserUsageCost(
   params: {
     userId: string
     workspaceId?: string | null
     workflowId?: string | null
     cost: number
-    extraUpdates?: Record<string, any>
+    isCopilotCharge?: boolean
+    extraUpdates?: Partial<Record<`total${string}`, SQL>>
     skipThresholdBilling?: boolean
     billingContext?: WorkspaceBillingContext
     reason: string
@@ -45,6 +76,7 @@ export async function accrueUserUsageCost(
   transaction?: UsageTransaction
 ): Promise<UsageAccrual | null> {
   const { userId, workspaceId, workflowId, cost, extraUpdates = {}, reason } = params
+  const source = { userId, workspaceId, workflowId }
   if (
     (!params.billingContext && !(await isBillingEnabledForRuntime())) ||
     (cost <= 0 && Object.keys(extraUpdates).length === 0)
@@ -61,46 +93,26 @@ export async function accrueUserUsageCost(
   const billingUserId = context?.billingUserId ?? userId
   const organizationId =
     context?.billingOwner.type === 'organization' ? context.billingOwner.organizationId : null
-  const targets = organizationId
-    ? [
-        {
-          table: organizationBillingLedger,
-          where: eq(organizationBillingLedger.organizationId, organizationId),
-        },
-        ...(context?.scopeType === 'organization_member'
-          ? [
-              {
-                table: organizationMemberBillingLedger,
-                where: and(
-                  eq(organizationMemberBillingLedger.organizationId, organizationId),
-                  eq(organizationMemberBillingLedger.userId, billingUserId)
-                ),
-              },
-            ]
-          : []),
-      ]
-    : [{ table: userStats, where: eq(userStats.userId, billingUserId) }]
+  const individual = organizationId !== null && context?.scopeType === 'organization_member'
+  const payer = payerLedger(organizationId ?? billingUserId, organizationId !== null)
+  const member = individual && {
+    table: organizationMemberBillingLedger,
+    where: memberWhere(organizationId, billingUserId),
+  }
+  const targets = member ? [payer, member] : [payer]
+  const sub = context?.subscription
 
   const accrue = async (tx: UsageTransaction) => {
-    let retained: UsageSettlement | undefined
-    let metadata: UsageMetadata | undefined
-    if (context?.subscription) {
-      const [record] = await tx
-        .select()
-        .from(subscription)
-        .where(eq(subscription.id, context.subscription.id))
-        .for('update')
-      if (!record) throw new Error('Billing subscription disappeared')
-      metadata = (record.metadata ?? {}) as UsageMetadata
-      retained = metadata.usageSettlements?.[usagePeriodKey(context.subscription)]
-      if (
-        !retained &&
-        (!metadata.usageSubscription ||
-          usagePeriodKey(metadata.usageSubscription) !== usagePeriodKey(context.subscription))
-      )
-        throw new Error('Admitted billing period has no settlement receipt')
-    }
-    if (organizationId && context?.scopeType === 'organization_member') {
+    const metadata = sub && (await lockUsageSubscription(tx, sub.id)).metadata
+    const retained = sub && metadata?.usageSettlements?.[usagePeriodKey(sub)]
+    if (
+      sub &&
+      !retained &&
+      (!metadata?.usageSubscription ||
+        usagePeriodKey(metadata.usageSubscription) !== usagePeriodKey(sub))
+    )
+      throw new Error('Admitted billing period has no settlement receipt')
+    if (individual) {
       await tx
         .insert(organizationMemberBillingLedger)
         .values({ organizationId, userId: billingUserId })
@@ -116,17 +128,12 @@ export async function accrueUserUsageCost(
         .where(target.where)
         .for('update')
       if (!row) {
-        logger.warn('Usage cost accrual skipped - billing ledger record not found', {
-          userId,
-          workspaceId,
-          workflowId,
-          reason,
-        })
+        logger.warn('Missing billing ledger for usage accrual', { ...source, reason })
         return null
       }
       usage.currentUsageBefore = retained
-        ? context?.scopeType === 'organization_member'
-          ? (retained.memberCosts[billingUserId] ?? 0)
+        ? individual
+          ? (retained.memberCosts[billingUserId]?.currentPeriodCost ?? 0)
           : retained.currentPeriodCost
         : Number(row.currentPeriodCost)
     }
@@ -139,65 +146,53 @@ export async function accrueUserUsageCost(
     const updateDefaultLimit =
       currentPersonalSubscription?.tier.isDefault &&
       !currentPersonalSubscription.stripeSubscriptionId
+    const remaining = sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${onboardingDebit})`
     for (const target of targets) {
       const [updated] = await tx
         .update(target.table)
         .set({
           totalCost: sql`total_cost + ${cost}`,
-          ...(onboardingDebit > 0
-            ? {
-                grantedOnboardingAllowanceUsd: sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${onboardingDebit})`,
-                ...(updateDefaultLimit
-                  ? {
-                      customUsageLimit: sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${onboardingDebit})`,
-                      customUsageLimitUpdatedAt: new Date(),
-                    }
-                  : {}),
-              }
-            : {}),
-          ...(!retained ? { currentPeriodCost: sql`current_period_cost + ${cost}` } : {}),
+          ...(onboardingDebit > 0 && { grantedOnboardingAllowanceUsd: remaining }),
+          ...(updateDefaultLimit && {
+            customUsageLimit: remaining,
+            customUsageLimitUpdatedAt: new Date(),
+          }),
+          ...(!retained && { currentPeriodCost: sql`current_period_cost + ${cost}` }),
+          ...(params.isCopilotCharge && { totalCopilotCost: sql`total_copilot_cost + ${cost}` }),
+          ...(params.isCopilotCharge &&
+            !retained && { currentPeriodCopilotCost: sql`current_period_copilot_cost + ${cost}` }),
           lastActive: new Date(),
-          ...(organizationId ? { updatedAt: new Date() } : {}),
-          ...Object.fromEntries(
-            Object.entries(extraUpdates).filter(
-              ([key]) => !retained || !key.startsWith('currentPeriod')
-            )
-          ),
+          ...(organizationId && { updatedAt: new Date() }),
+          ...extraUpdates,
         })
         .where(target.where)
         .returning({ currentPeriodCost: target.table.currentPeriodCost })
       usage.currentUsageAfter = Number(updated.currentPeriodCost)
     }
-    if (retained && context?.subscription && metadata) {
+    if (retained && sub && metadata) {
       usage.currentUsageAfter = usage.currentUsageBefore + cost
       if (cost === 0) return usage
-      retained.currentPeriodCost += cost
-      if (context.scopeType === 'organization_member')
-        retained.memberCosts[billingUserId] = (retained.memberCosts[billingUserId] ?? 0) + cost
+      const balances: PeriodBalance[] = [retained]
+      if (individual) balances.push((retained.memberCosts[billingUserId] ??= periodBalance()))
+      for (const balance of balances) {
+        balance.currentPeriodCost += cost
+        if (params.isCopilotCharge) balance.currentPeriodCopilotCost += cost
+      }
       retained.settled = retained.onboardingAllowanceUsd !== undefined
-      await tx
-        .update(subscription)
-        .set({ metadata })
-        .where(eq(subscription.id, context.subscription.id))
+      await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
     }
     return usage
   }
   const accrued = transaction ? await accrue(transaction) : await db.transaction(accrue)
   if (accrued && !params.skipThresholdBilling) {
-    await checkAndBillOverageThreshold({
-      userId,
-      workspaceId,
-      workflowId,
-      billingContext: context ?? undefined,
-    })
+    await checkAndBillOverageThreshold({ ...source, billingContext: context ?? undefined })
   }
   return accrued
 }
 
-export type UsageSettlement = {
+export type UsageSettlement = PeriodBalance & {
   subscription: SubscriptionWithTier
-  currentPeriodCost: number
-  memberCosts: Record<string, number>
+  memberCosts: Record<string, PeriodBalance>
   billedOverage: number
   settled: boolean
   ledgerReset?: boolean
@@ -230,41 +225,26 @@ export async function switchSubscriptionUsage(
 ) {
   const { resetUsageForSubscription } = await import('@/lib/billing/webhooks/invoices')
   const metadata = await snapshotSubscriptionUsage(previous, tx)
+  const receipts = metadata.usageSettlements!
   if (previous.stripeSubscriptionId)
-    await resetUsageForSubscription(
-      previous,
-      tx,
-      metadata.usageSettlements![usagePeriodKey(previous)]
-    )
+    await resetUsageForSubscription(previous, tx, receipts[usagePeriodKey(previous)])
   else if (previous.tier.isDefault && previous.referenceType === 'user')
     await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
   // Close the outgoing period before resuming an earlier balance on the same ledger.
-  const resumed = metadata.usageSettlements?.[usagePeriodKey(next)]
+  const key = usagePeriodKey(next)
+  const resumed = receipts[key]
   if (resumed) {
-    const team = next.tier.ownerType === 'organization'
-    const table = team ? organizationBillingLedger : userStats
+    const { table, where } = payerLedger(next.referenceId, next.tier.ownerType === 'organization')
     await tx
       .update(table)
-      .set({
-        currentPeriodCost: String(resumed.currentPeriodCost),
-        billedOverageThisPeriod: String(resumed.billedOverage),
-      })
-      .where(
-        team
-          ? eq(organizationBillingLedger.organizationId, next.referenceId)
-          : eq(userStats.userId, next.referenceId)
-      )
-    for (const [userId, cost] of Object.entries(resumed.memberCosts))
+      .set({ ...ledgerValues(resumed), billedOverageThisPeriod: String(resumed.billedOverage) })
+      .where(where)
+    for (const [userId, balance] of Object.entries(resumed.memberCosts))
       await tx
         .update(organizationMemberBillingLedger)
-        .set({ currentPeriodCost: String(cost) })
-        .where(
-          and(
-            eq(organizationMemberBillingLedger.organizationId, next.referenceId),
-            eq(organizationMemberBillingLedger.userId, userId)
-          )
-        )
-    delete metadata.usageSettlements![usagePeriodKey(next)]
+        .set(ledgerValues(balance))
+        .where(memberWhere(next.referenceId, userId))
+    delete receipts[key]
   }
   return metadata
 }
@@ -274,20 +254,12 @@ export async function snapshotSubscriptionUsage(
   sub: SubscriptionWithTier,
   tx: Pick<UsageTransaction, 'select' | 'update'>
 ) {
-  const [row] = await tx
-    .select()
-    .from(subscription)
-    .where(eq(subscription.id, sub.id))
-    .for('update')
-  if (!row) throw new Error('Billing subscription disappeared')
-  const metadata = (row.metadata ?? {}) as UsageMetadata
+  const row = await lockUsageSubscription(tx, sub.id)
+  const { metadata } = row
   const key = usagePeriodKey(sub)
   if (metadata.usageSettlements?.[key]) return metadata
   const organization = sub.referenceType === 'organization'
-  const table = organization ? organizationBillingLedger : userStats
-  const where = organization
-    ? eq(organizationBillingLedger.organizationId, sub.referenceId)
-    : eq(userStats.userId, sub.referenceId)
+  const { table, where } = payerLedger(sub.referenceId, organization)
   const [ledger] = await tx.select().from(table).where(where).for('update')
   const members =
     organization && usesIndividualBillingLedger(sub.tier)
@@ -311,21 +283,17 @@ export async function snapshotSubscriptionUsage(
     captured.seats = row.seats
   const receipt: UsageSettlement = {
     subscription: captured,
-    currentPeriodCost: Number(ledger?.currentPeriodCost ?? 0),
+    ...periodBalance(ledger),
     memberCosts: Object.fromEntries(
-      members.map((member) => [member.userId, Number(member.currentPeriodCost)])
+      members.map((member) => [member.userId, periodBalance(member)])
     ),
     billedOverage: Number(ledger?.billedOverageThisPeriod ?? 0),
     settled: defaultPeriod,
-    ...(defaultPeriod
-      ? {
-          onboardingAllowanceUsd: Number(
-            (ledger as typeof userStats.$inferSelect | undefined)?.grantedOnboardingAllowanceUsd ??
-              0
-          ),
-        }
-      : {}),
   }
+  if (defaultPeriod)
+    receipt.onboardingAllowanceUsd = Number(
+      ledger && 'grantedOnboardingAllowanceUsd' in ledger ? ledger.grantedOnboardingAllowanceUsd : 0
+    )
   const updated = {
     ...metadata,
     usageSettlements: { ...metadata.usageSettlements, [key]: receipt },
@@ -335,17 +303,14 @@ export async function snapshotSubscriptionUsage(
 }
 
 export function settlementOverage(receipt: UsageSettlement) {
-  return receipt.subscription.referenceType === 'organization' &&
-    usesIndividualBillingLedger(receipt.subscription.tier)
-    ? Object.values(receipt.memberCosts).reduce(
-        (sum, cost) =>
-          sum + Math.max(0, cost - getTierUsageAllowanceUsd(receipt.subscription.tier)),
-        0
-      )
-    : Math.max(
-        0,
-        receipt.currentPeriodCost - getSubscriptionUsageAllowanceUsd(receipt.subscription)
-      )
+  const { subscription: sub, memberCosts, currentPeriodCost } = receipt
+  if (sub.referenceType !== 'organization' || !usesIndividualBillingLedger(sub.tier))
+    return Math.max(0, currentPeriodCost - getSubscriptionUsageAllowanceUsd(sub))
+  const allowance = getTierUsageAllowanceUsd(sub.tier)
+  return Object.values(memberCosts).reduce(
+    (sum, balance) => sum + Math.max(0, balance.currentPeriodCost - allowance),
+    0
+  )
 }
 
 export class UnsettledSubscriptionWorkError extends Error {

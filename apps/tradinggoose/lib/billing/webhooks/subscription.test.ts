@@ -1062,6 +1062,7 @@ it.each([
     expect((await recover()).status).toBe(200)
     await copilotRecord()
     expect(receipt()).toMatchObject({ currentPeriodCost: balance, settled: true })
+    expect(receipt().currentPeriodCopilotCost).toBe(balance - 1)
     expect(f.tables.organization_billing_ledger[0]).toMatchObject({
       totalCopilotCalls: 1,
       totalCopilotTokens: 15,
