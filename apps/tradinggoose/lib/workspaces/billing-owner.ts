@@ -186,7 +186,7 @@ export async function assertOrganizationCanBeDeleted(
   // Check ownership before measurements so a finishing request cannot fall between reads.
   const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
   const liveCopilot = await hasLiveCopilotUsage(organizationId, tx)
-  const { workloadLock } = await import('@/lib/execution/pending-execution')
+  const { workloadLock, FUNCTION_RENEWAL_MS } = await import('@/lib/execution/pending-execution')
   const payer = sql`${idempotencyKey.result}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
   const owner = workloadLock(sql`${idempotencyKey.result}->>'ownerId'`)
   const [liveFunction] = await tx
@@ -196,7 +196,8 @@ export async function assertOrganizationCanBeDeleted(
       and(
         eq(idempotencyKey.namespace, 'function-admission'),
         payer,
-        sql`not pg_try_advisory_xact_lock(${owner})`
+        sql`(not pg_try_advisory_xact_lock(${owner}) or
+          ${idempotencyKey.createdAt} > (clock_timestamp() at time zone 'UTC') - ${3 * FUNCTION_RENEWAL_MS} * interval '1 millisecond')`
       )
     )
     .limit(1)

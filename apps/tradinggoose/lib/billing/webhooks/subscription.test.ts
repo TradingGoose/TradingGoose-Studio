@@ -43,7 +43,7 @@ const f = vi.hoisted(() => ({
   invoices: [] as any[],
   lines: vi.fn(),
   payerLock: vi.fn(),
-  owners: new Set<string>(),
+  owners: new Map<string, () => void>(),
   live: true,
   items: [] as any[],
   failure: '',
@@ -61,6 +61,16 @@ const f = vi.hoisted(() => ({
   transactions: Promise.resolve() as Promise<unknown>,
 }))
 const dialect = new PgDialect()
+const utcNow = "(clock_timestamp() at time zone 'UTC')"
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
 const camel = (key: string) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
 const matches = (row: any, condition?: SQL) => {
   if (!condition) return true
@@ -101,13 +111,15 @@ const matches = (row: any, condition?: SQL) => {
   }
   if (query.sql.includes('"created_at" <')) return false
   if (query.sql.includes('not pg_try_advisory_xact_lock')) {
-    const [namespace, team, lock] = query.params
+    const [namespace, team, lock, ttl] = query.params
     return (
       row.namespace === namespace &&
       row.result.billingContext.billingOwner.organizationId === team &&
-      f.owners.has(`${lock}:${row.result.ownerId}`)
+      (f.owners.has(`${lock}:${row.result.ownerId}`) || row.createdAt > Date.now() - Number(ttl))
     )
   }
+  if (query.sql.includes("->>'ownerId'"))
+    return row.namespace === query.params[0] && row.result.ownerId === query.params[1]
   if (query.sql.includes("->>'settled' = 'false'"))
     return row.namespace === query.params[0] && row.result.settled === false
   if (query.sql.includes("->>'accounted'")) {
@@ -137,6 +149,24 @@ const matches = (row: any, condition?: SQL) => {
     )
   const terms = [...query.sql.matchAll(/"(\w+)"\."(\w+)" = \$(\d+)/g)]
   return terms.every(([, , field, n]) => row[camel(field)] === query.params[Number(n) - 1])
+}
+function project(row: any, fields?: Record<string, any>) {
+  if (!fields) return structuredClone(row)
+  const billingContext =
+    row.payload?.billingContext ?? row.executionData?.billing?.context ?? row.result?.billingContext
+  const expressions: Record<string, unknown> = {
+    billingContext,
+    captured: billingContext?.subscription,
+    parent: row.executionData?.trigger?.data?.queuedExecution,
+    parentPendingExecutionId:
+      row.source === 'workflow_block' ? row.payload.metadata?.parentPendingExecutionId : null,
+  }
+  return Object.fromEntries(
+    Object.entries(fields).map(([key, col]) => [
+      key,
+      col instanceof SQL ? expressions[key] : row[camel(col.name)],
+    ])
+  )
 }
 function connection(acquire?: (key: string) => void) {
   return {
@@ -170,26 +200,7 @@ function connection(acquire?: (key: string) => void) {
             .then(() =>
               (f.tables[table] ?? [])
                 .filter((row) => matches(row, where))
-                .map((row) =>
-                  fields
-                    ? Object.fromEntries(
-                        Object.entries(fields).map(([key, col]) => [
-                          key,
-                          col instanceof SQL
-                            ? key === 'captured'
-                              ? (
-                                  row.payload?.billingContext ??
-                                  row.executionData?.billing?.context ??
-                                  row.result?.billingContext
-                                )?.subscription
-                              : key === 'billingContext'
-                                ? row.executionData?.billing?.context
-                                : row.executionData?.trigger?.data?.queuedExecution
-                            : row[camel(col.name)],
-                        ])
-                      )
-                    : structuredClone(row)
-                )
+                .map((row) => project(row, fields))
             )
             .then(resolve, reject),
       }
@@ -204,9 +215,12 @@ function connection(acquire?: (key: string) => void) {
               for (const [key, entry] of Object.entries(updates)) {
                 if (entry instanceof SQL) {
                   const query = dialect.sqlToQuery(entry)
-                  row[key] = query.sql.includes(' + ')
-                    ? Number(row[key]) + Number(query.params[0] ?? 1)
-                    : row[camel([...query.sql.matchAll(/"(\w+)"/g)].at(-1)![1])]
+                  row[key] =
+                    query.sql === utcNow
+                      ? new Date()
+                      : query.sql.includes(' + ')
+                        ? Number(row[key]) + Number(query.params[0] ?? 1)
+                        : row[camel([...query.sql.matchAll(/"(\w+)"/g)].at(-1)![1])]
                 } else row[key] = structuredClone(entry)
               }
             return rows
@@ -226,7 +240,13 @@ function connection(acquire?: (key: string) => void) {
           const key =
             table === 'verification' ? 'id' : table === 'idempotency_key' ? 'key' : 'userId'
           if (rows.some((existing) => existing[key] === row[key])) return []
-          rows.push({ currentPeriodCost: '0', totalCost: '0', ...JSON.parse(JSON.stringify(row)) })
+          if (row.namespace === 'function-admission') {
+            expect(dialect.sqlToQuery(row.createdAt).sql).toBe(utcNow)
+            rows.push(structuredClone({ ...row, createdAt: new Date() }))
+          } else {
+            const stored = JSON.parse(JSON.stringify(row))
+            rows.push({ currentPeriodCost: '0', totalCost: '0', ...stored })
+          }
           return [row]
         }
         const q = {
@@ -243,22 +263,7 @@ function connection(acquire?: (key: string) => void) {
           const table = getTableName(value)
           const removed = f.tables[table].filter((row) => matches(row, condition))
           f.tables[table] = f.tables[table].filter((row) => !removed.includes(row))
-          return removed.map((row) =>
-            fields
-              ? Object.fromEntries(
-                  Object.entries(fields).map(([key, col]) => [
-                    key,
-                    key === 'billingContext'
-                      ? row.payload.billingContext
-                      : col instanceof SQL
-                        ? row.source === 'workflow_block'
-                          ? row.payload.metadata?.parentPendingExecutionId
-                          : null
-                        : row[camel(col.name)],
-                  ])
-                )
-              : row
-          )
+          return removed.map((row) => project(row, fields))
         }
         return {
           returning: async (fields: Record<string, any>) => remove(fields),
@@ -276,19 +281,20 @@ vi.mock('@tradinggoose/db', async () => ({
   db: {
     ...connection(),
     transaction: (write: any) => {
-      let unlockWrites!: () => void
-      const reading = new Promise<void>((resolve) => {
-        unlockWrites = resolve
-      })
-      const result = f.transactions.then(async () => {
+      const reading = deferred()
+      const closed = deferred<never>()
+      const callback = f.transactions.then(async () => {
         const before = structuredClone(f.tables)
         let owner: string | undefined
         try {
           const value = await write(
             connection((id) => {
-              f.owners.add(id)
               owner = id
-              unlockWrites()
+              f.owners.set(id, () => {
+                f.owners.delete(id)
+                closed.reject(new Error('Lock connection closed'))
+              })
+              reading.resolve()
             })
           )
           if (!owner && f.failure === 'commit') throw new Error('commit failed')
@@ -300,7 +306,8 @@ vi.mock('@tradinggoose/db', async () => ({
           if (owner) f.owners.delete(owner)
         }
       })
-      f.transactions = Promise.race([reading, result.catch(() => {})])
+      const result = Promise.race([callback, closed.promise])
+      f.transactions = Promise.race([reading.promise, result.catch(() => {})])
       return result
     },
   },
@@ -1190,52 +1197,56 @@ const standaloneTeam = () => ({
   rates: { functionExecutionChargeUsd: 1 },
 })
 
-it('ignores an abandoned Function admission when the workload connection is gone', async () => {
+it('expires an abandoned Function admission when the workload connection is gone', async () => {
   const { billingOwner } = standaloneTeam()
   await handleStripeSubscriptionDeleted(event)
   f.tables.idempotency_key.push({
     namespace: 'function-admission',
+    createdAt: new Date(),
     result: { ownerId: 'crashed', billingContext: { billingOwner } },
   })
+  await expect(canDelete()).rejects.toThrow('unfinished work')
+  f.tables.idempotency_key[0].createdAt = new Date(Date.now() - 240_000)
   await expect(canDelete()).resolves.toBeUndefined()
 })
 
 it.each([null, 0, 2000])(
-  'protects the standalone Function payer until runtime rejection or completion (%s ms)',
+  'protects the standalone payer across lock loss until rejection or completion (%s ms)',
   async (executionTime) => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
       f.context = standaloneTeam()
       f.sync.mockResolvedValue(f.context.tier)
-      let finish!: () => void
-      f.runtime.mockImplementationOnce(
-        () =>
-          new Promise((resolve, reject) => {
-            finish = () =>
-              executionTime === null
-                ? reject(new Error('Sandbox request failed'))
-                : resolve({ ...savedOutput, executionTime })
-          })
-      )
+      const runtime = deferred<unknown>()
+      f.runtime.mockReturnValueOnce(runtime.promise)
       const work = executeFunctionRequest(standalone)
       await vi.waitFor(() => expect(f.runtime).toHaveBeenCalledOnce())
+      const [[originalOwner, disconnect]] = f.owners
+      vi.setSystemTime(Date.now() + 240_000)
+      await handleStripeSubscriptionDeleted(event)
+      expect(receipt().settled).toBe(true)
+      await expect(canDelete()).rejects.toThrow('unfinished work')
+      await vi.advanceTimersByTimeAsync(240_000)
+      disconnect()
+      await expect(canDelete()).rejects.toThrow('unfinished work')
       f.runtime.mockImplementation(async () => {
         expect(f.owners.size).toBe(1)
+        expect(f.owners.has(originalOwner)).toBe(false)
         return { ...savedOutput, executionTime: 0 }
       })
       const peers = Array.from({ length: 20 }, (_, i) =>
         executeFunctionRequest({ ...standalone, requestId: String(i) })
       )
       for (const peer of await Promise.all(peers)) expect(peer.statusCode).toBe(200)
+      expect(f.owners.size).toBe(0)
       await vi.advanceTimersByTimeAsync(240_000)
-      expect(vi.getTimerCount()).toBe(0)
       f.context = null
-      await handleStripeSubscriptionDeleted(event)
-      expect(receipt().settled).toBe(true)
       await expect(recoverFunctionRequest(standalone)).resolves.toBeNull()
       await expect(canDelete()).rejects.toThrow('unfinished work')
-      finish()
+      if (executionTime === null) runtime.reject(new Error('Sandbox request failed'))
+      else runtime.resolve({ ...savedOutput, executionTime })
       const response = await work
+      expect(vi.getTimerCount()).toBe(0)
       expect(response.statusCode).toBe(executionTime === null ? 500 : 200)
       expect(f.tables.idempotency_key).toHaveLength(executionTime ? 1 : 0)
       expect(await recoverFunctionRequest(standalone)).toEqual(executionTime ? response : null)
@@ -1251,13 +1262,18 @@ it.each([null, 0, 2000])(
   }
 )
 
-it.each(['deleted', 'commit'])(
+it.each(['deleted', 'commit', 'disconnect'])(
   'refuses standalone work when payer admission fails (%s)',
   async (failure) => {
     f.context = standaloneTeam()
     if (failure === 'deleted')
       f.payerLock.mockImplementationOnce(() => {
         f.tables.organization = []
+      })
+    else if (failure === 'disconnect')
+      f.payerLock.mockImplementationOnce(() => {
+        const [[, disconnect]] = f.owners
+        disconnect()
       })
     else f.failure = failure
     expect((await executeFunctionRequest(standalone)).statusCode).toBe(

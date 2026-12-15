@@ -21,6 +21,7 @@ import { getTriggerExecutionState, TriggerExecutionUnavailableError } from '@/li
 export const PENDING_EXECUTION_TASK_ID = 'pending-execution'
 export const PENDING_EXECUTION_LOCK_NAMESPACE = 29_401
 const WORKFLOW_WORKLOAD_LOCK_NAMESPACE = 29_405
+export const FUNCTION_RENEWAL_MS = 30_000
 const WORKFLOW_BLOCK_SOURCE = 'workflow_block'
 export const PENDING_EXECUTION_TIME_LIMIT_ERROR = 'Workflow execution time limit exceeded'
 export const PENDING_EXECUTION_CANCELLATION_ERROR = 'Workflow execution was cancelled'
@@ -717,7 +718,8 @@ export function pendingExecutionCancellationUpdate() {
 
 export async function withPendingWorkflowExecution<T>(
   pendingExecutionId: string,
-  execute: () => Promise<T>
+  execute: () => Promise<T>,
+  onClose?: () => void
 ) {
   let execution: Promise<T> | undefined
   let closed = false
@@ -733,6 +735,7 @@ export async function withPendingWorkflowExecution<T>(
     })
   } finally {
     closed = true
+    onClose?.()
     // Postgres.js can reject the transaction while its callback is still running.
     await execution?.catch(() => undefined)
   }

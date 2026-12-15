@@ -55,38 +55,30 @@ const f = vi.hoisted(() => {
     customerRetrieve: vi.fn(),
     customerUpdate: vi.fn(),
     profile: vi.fn(),
-    checkoutCreate: vi.fn(),
-    checkoutList: vi.fn(),
-    checkoutExpire: vi.fn(),
+    sessions: { create: vi.fn(), retrieve: vi.fn(), list: vi.fn(), expire: vi.fn() },
   }
 })
 const camel = (name: string) =>
   name === 'display_name' ? 'name' : name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
 const compile = (condition: SQL) => new PgDialect().sqlToQuery(condition)
+const captured = (row: Row) =>
+  (row.payload?.billingContext ?? row.executionData?.billing?.context ?? row.result?.billingContext)
+    ?.subscription
 function matching(table: string, condition: SQL | undefined, tables: Tables) {
   const rows = tables[table] ?? []
   if (!condition) return rows
   const query = compile(condition)
   f.queries.push(query)
   const matches = (row: Row, expression: string): boolean => {
-    if (expression.includes("->>'accounted'")) {
-      const sub = row.result?.billingContext?.subscription
+    const measured = expression.includes("->>'accounted'")
+    if (measured || expression.includes("->>'stripeSubscriptionId'")) {
+      if (measured && (!query.params.slice(0, 2).includes(row.namespace) || row.result?.accounted))
+        return false
+      const sub = captured(row)
+      const [id, start] = query.params.slice(measured ? 2 : 0)
       return (
-        query.params.slice(0, 2).includes(row.namespace) &&
-        !row.result?.accounted &&
-        sub?.stripeSubscriptionId === query.params[2] &&
-        (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === query.params[3]
-      )
-    }
-    if (expression.includes("->>'stripeSubscriptionId'")) {
-      const sub = (
-        row.payload?.billingContext ??
-        row.executionData?.billing?.context ??
-        row.result?.billingContext
-      )?.subscription
-      return (
-        sub?.stripeSubscriptionId === query.params[0] &&
-        (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === query.params[1]
+        sub?.stripeSubscriptionId === id &&
+        (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === start
       )
     }
     if (expression.includes(' @? '))
@@ -160,13 +152,7 @@ function store(read: () => Tables, scope: string) {
             Object.fromEntries(
               Object.entries(fields).map(([key, col]) => [
                 key,
-                col instanceof SQL && key === 'captured'
-                  ? (
-                      row.payload?.billingContext ??
-                      row.executionData?.billing?.context ??
-                      row.result?.billingContext
-                    )?.subscription
-                  : row[camel(col.name)],
+                col instanceof SQL && key === 'captured' ? captured(row) : row[camel(col.name)],
               ])
             )
           )
@@ -440,9 +426,7 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
       retrieve: f.customerRetrieve,
       update: f.customerUpdate,
     },
-    checkout: {
-      sessions: { create: f.checkoutCreate, list: f.checkoutList, expire: f.checkoutExpire },
-    },
+    checkout: { sessions: f.sessions },
   }),
   hasStripeSecretKey: () => true,
   getStripeServiceConfig: () => ({ webhookSecret: 'whsec_mock' }),
@@ -483,7 +467,7 @@ vi.mock('@/lib/billing/stripe-client', () => ({
         f.finalItems.push(data)
       },
     },
-    checkout: { sessions: { list: f.checkoutList, expire: f.checkoutExpire } },
+    checkout: { sessions: f.sessions },
   }),
 }))
 vi.mock('@/lib/billing/stripe-portal', () => ({
@@ -575,19 +559,15 @@ function personal() {
   sub.items.data[0].quantity = 1
   return value
 }
-async function nativeFixture(userId = 'owner-B', enforceOriginChecks = false) {
+async function nativeFixture(userId = 'owner-B') {
   f.sessionUserId = userId
   const auth = betterAuth({
     ...configuredAuth.options,
-    ...(enforceOriginChecks
-      ? {
-          advanced: {
-            ...configuredAuth.options.advanced,
-            disableOriginCheck: false,
-            disableCSRFCheck: false,
-          },
-        }
-      : {}),
+    advanced: {
+      ...configuredAuth.options.advanced,
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
+    },
     database: memoryAdapter(f.tables),
     plugins: [
       ...configuredAuth.options.plugins.map((plugin) =>
@@ -633,6 +613,7 @@ async function nativeFixture(userId = 'owner-B', enforceOriginChecks = false) {
   }
   return {
     auth,
+    headers,
     request,
     upgrade: (
       referenceId: string,
@@ -773,9 +754,9 @@ beforeEach(() => {
   }))
   f.customerRetrieve.mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
-  f.checkoutList.mockReset().mockReturnValue([])
-  f.checkoutExpire.mockReset().mockResolvedValue({ status: 'expired' })
-  f.checkoutCreate.mockReset().mockResolvedValue({
+  f.sessions.list.mockReset().mockReturnValue([])
+  f.sessions.expire.mockReset().mockResolvedValue({ status: 'expired' })
+  f.sessions.create.mockReset().mockResolvedValue({
     id: 'checkout_native',
     url: 'https://checkout.stripe.test/session',
   })
@@ -799,7 +780,7 @@ describe('native subscription lifecycle', () => {
         stripeCustomerId: 'cus_team',
         seats: 5,
       })
-      expect(f.checkoutCreate).toHaveBeenCalledWith(
+      expect(f.sessions.create).toHaveBeenCalledWith(
         expect.objectContaining({
           customer: 'cus_team',
           payment_method_collection: 'always',
@@ -820,9 +801,9 @@ describe('native subscription lifecycle', () => {
     expect((await upgrade('org_123', 'organization', 5)).status).toBe(403)
     f.tables.private_tier_access.push({ userId: 'owner-B', billingTierId: 'tier_team' })
     expect((await upgrade('user_123', 'organization', 5)).status).toBe(403)
-    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
     expect((await upgrade('org_123', 'organization', 5)).status).toBe(200)
-    expect(f.checkoutCreate).toHaveBeenCalledOnce()
+    expect(f.sessions.create).toHaveBeenCalledOnce()
   })
 
   it('verifies the current contract and portal before personal plan changes', async () => {
@@ -842,7 +823,7 @@ describe('native subscription lifecycle', () => {
     f.portalConfiguration.mockRejectedValueOnce(new Error('unavailable'))
     expect((await change()).status).toBe(503)
     expect(f.portal).not.toHaveBeenCalled()
-    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
   })
 
   it('keeps same-tier seat reductions on the seat-management endpoint', async () => {
@@ -855,7 +836,7 @@ describe('native subscription lifecycle', () => {
     expect(f.portal.mock.calls[0][0].flow_data.subscription_update_confirm.items[0].quantity).toBe(
       5
     )
-    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
   })
 
   it('A5 two authenticated owners hold admission until native Customer persistence', async () => {
@@ -896,7 +877,7 @@ describe('native subscription lifecycle', () => {
       ])
       expect(f.customerCreate).toHaveBeenCalledOnce()
       expect(f.customerSearch).toHaveBeenCalledOnce()
-      expect(f.checkoutCreate.mock.calls.map(([params]) => params.customer)).toEqual([
+      expect(f.sessions.create.mock.calls.map(([params]) => params.customer)).toEqual([
         'cus_team',
         'cus_team',
       ])
@@ -1077,33 +1058,25 @@ it('keeps receipts and rotated private tier codes out of personal billing', asyn
 })
 
 describe('G/H/I native initialization rollback and once-only redelivery', () => {
+  const failures = (source: Activation, owner: Owner, ...stages: string[]) =>
+    stages.map((failure) => ({ source, owner, failure }))
   it.each([
     ...(['created', 'updated'] as const).flatMap((source) => [
-      ...(['usage', 'locale', 'commit'] as const).map((failure) => ({
-        source,
-        owner: 'user' as const,
-        failure,
-      })),
-      ...(['usage', 'recipients', 'template', 'commit'] as const).map((failure) => ({
-        source,
-        owner: 'organization' as const,
-        failure,
-      })),
+      ...failures(source, 'user', 'usage', 'locale', 'commit'),
+      ...failures(source, 'organization', 'usage', 'recipients', 'template', 'commit'),
     ]),
-    { source: 'created', owner: 'organization', failure: 'locale' },
-    ...(['usage', 'commit'] as const).map((failure) => ({
-      source: 'checkout' as const,
-      owner: 'user' as const,
-      failure,
-    })),
+    ...failures('created', 'organization', 'locale'),
+    ...failures('checkout', 'user', 'usage', 'commit'),
     ...owners.flatMap((owner) =>
-      ['retrieve-client', 'retrieve-metadata', 'retrieve-client-precedence'].map((failure) => ({
-        source: 'checkout' as const,
+      failures(
+        'checkout',
         owner,
-        failure,
-      }))
+        'retrieve-client',
+        'retrieve-metadata',
+        'retrieve-client-precedence'
+      )
     ),
-  ] as const)(
+  ])(
     '$source $owner $failure rolls back and redelivers without repeated settlement or mail',
     async ({ source, owner, failure }) => {
       const { native, value, sub } = await activation(source, owner)
@@ -1270,7 +1243,7 @@ function personalPurchase(payg: boolean) {
 }
 
 function completion(created: Stripe.Event) {
-  const params = f.checkoutCreate.mock.lastCall![0]
+  const params = f.sessions.create.mock.lastCall![0]
   const sub = stripeObject(created)
   sub.metadata = params.subscription_data.metadata
   f.currentSubscriptions.set(sub.id, sub)
@@ -1323,8 +1296,8 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
       (plugin) => plugin.id === 'organization'
     ) as ReturnType<typeof organization>
     const hooks = orgPlugin.options.organizationHooks
-    const profile = (name: string) =>
-      profileRoute(
+    async function profile(name: string) {
+      const response = await profileRoute(
         new NextRequest('http://localhost:3000/api/organizations/org_123', {
           method: 'PUT',
           headers,
@@ -1332,13 +1305,14 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
         }),
         { params: Promise.resolve({ id: 'org_123' }) }
       )
-    expect((await profile('Before rejected webhooks')).status).toBe(200)
-    expect(f.customerRetrieve).toHaveBeenCalledExactlyOnceWith('cus_team')
-    expect(f.customerUpdate).toHaveBeenCalledExactlyOnceWith('cus_team', {
-      name: 'Before rejected webhooks',
-    })
-    f.customerRetrieve.mockClear()
-    f.customerUpdate.mockClear()
+      expect(response.status).toBe(200)
+      expect(f.customerRetrieve).toHaveBeenCalledExactlyOnceWith('cus_team')
+      expect(f.customerUpdate).toHaveBeenCalledExactlyOnceWith('cus_team', { name })
+      expect(f.tables.organization[0]).toMatchObject({ name, stripeCustomerId: 'cus_team' })
+      f.customerRetrieve.mockClear()
+      f.customerUpdate.mockClear()
+    }
+    await profile('Before rejected webhooks')
     const queriesBefore = f.queries.length
     for (const type of [
       'customer.subscription.created',
@@ -1360,15 +1334,7 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
     expect(f.verify).not.toHaveBeenCalled()
     expect(f.retrieve).not.toHaveBeenCalled()
     expectNoWritesOrMail()
-    expect((await profile('After rejected webhooks')).status).toBe(200)
-    expect(f.customerRetrieve).toHaveBeenCalledExactlyOnceWith('cus_team')
-    expect(f.customerUpdate).toHaveBeenCalledExactlyOnceWith('cus_team', {
-      name: 'After rejected webhooks',
-    })
-    expect(f.tables.organization[0]).toMatchObject({
-      name: 'After rejected webhooks',
-      stripeCustomerId: 'cus_team',
-    })
+    await profile('After rejected webhooks')
     const scopedHooks = new Set([hooks])
     for (const [providerId, explicitLink] of [
       ['github-repo', false],
@@ -1381,12 +1347,7 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
         explicitLink
       )
       await scoped.$context
-      f.customerRetrieve.mockClear()
-      f.customerUpdate.mockClear()
-      const name = `After ${providerId} (link: ${explicitLink})`
-      expect((await profile(name)).status).toBe(200)
-      expect(f.customerRetrieve).toHaveBeenCalledExactlyOnceWith('cus_team')
-      expect(f.customerUpdate).toHaveBeenCalledExactlyOnceWith('cus_team', { name })
+      await profile(`After ${providerId} (link: ${explicitLink})`)
       const scopedOrg = scoped.options.plugins.find(
         (plugin) => plugin.id === 'organization'
       ) as ReturnType<typeof organization>
@@ -1728,21 +1689,39 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       [true, false].map((payg) => ({ status, payg }))
     )
   )(
-    'keeps admitted default usage through incomplete Checkout and $status (PAYG $payg)',
+    'keeps default usage through incomplete Checkout, success redirect and $status (PAYG $payg)',
     async ({ status, payg }) => {
-      const { native, created, completed } = await checkoutFixture('user', payg)
+      const { native, created, completed, session } = await checkoutFixture('user', payg)
       const read = () => resolveWorkspaceBillingContext({ actorUserId: 'user_123' })
       const billingContext = await read()
       const key = usagePeriodKey(billingContext.subscription!)
       const sub = stripeObject(created)
       sub.status = 'incomplete'
       await native.expectDelivery(completed)
-      const pending = (await read()).subscription!
-      expect(usagePeriodKey(pending)).toBe(key)
+      if (status === 'active') {
+        sub.status = status
+        f.sessions.retrieve.mockResolvedValue({ ...session, payment_status: 'paid' })
+        const url = new URL(f.sessions.create.mock.lastCall![0].success_url)
+        url.searchParams.set('checkoutSessionId', 'cs_paid')
+        if (payg) url.searchParams.set('callbackURL', '/workspace?id={CHECKOUT_SESSION_ID}')
+        const redirect = () => native.auth.handler(new Request(url, { headers: native.headers }))
+        const response = await redirect()
+        expect(response.status).toBe(302)
+        expect(response.headers.get('location')).toBe(
+          `http://localhost:3000/workspace${payg ? '?id=cs_paid' : ''}`
+        )
+        url.searchParams.set('callbackURL', '/{CHECKOUT_SESSION_ID}')
+        url.searchParams.set('checkoutSessionId', '/untrusted.example')
+        expect((await redirect()).status).toBe(403)
+        expect(f.sessions.retrieve).not.toHaveBeenCalled()
+        expect(f.tables.subscription[0].status).toBe('incomplete')
+      }
+      const pending = await read()
+      expect(usagePeriodKey(pending.subscription!)).toBe(key)
       expect(pending.tier.isDefault).toBe(true)
       expect(f.tables.subscription[0].stripeSubscriptionId).toBe(sub.id)
       const charge = { userId: 'user_123', billingContext, cost: 2, reason: 'late usage' }
-      await accrueUserUsageCost(charge)
+      await accrueUserUsageCost({ ...charge, billingContext: pending })
       sub.status = status
       await native.expectDelivery(
         status === 'canceled' ? deletionEvent(created) : updateEvent(created)
@@ -2247,8 +2226,8 @@ it('isolates a past_due replacement after cancellation payment fails', async () 
 
 it('keeps the portal accessible until Checkout and pending provider contracts are terminal', async () => {
   await checkoutFixture('organization')
-  const session = { ...f.checkoutCreate.mock.lastCall![0], status: 'open' }
-  f.checkoutList.mockReturnValue([session])
+  const session = { ...f.sessions.create.mock.lastCall![0], status: 'open' }
+  f.sessions.list.mockReturnValue([session])
   expect((await removeTeam()).status).toBe(409)
   session.status = 'expired'
   const remote = stripeObject(event('cus_team', 'sub_dashboard'))
@@ -2299,26 +2278,26 @@ describe('Checkout native validation before reconciliation', () => {
     personalPurchase(payg)
     const { upgrade } = await nativeFixture('user_123')
     expect((await upgrade('user_123', 'user', 2)).status).toBe(400)
-    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
     expect(f.customerCreate).not.toHaveBeenCalled()
     expect((await upgrade('user_123', 'user')).status).toBe(200)
-    expect(f.checkoutCreate.mock.lastCall![0].line_items).toEqual([
+    expect(f.sessions.create.mock.lastCall![0].line_items).toEqual([
       { price: 'price_monthly', quantity: 1 },
     ])
   })
 
   async function openCheckout(body: Row) {
     personal()
-    const { request } = await nativeFixture('user_123', true)
+    const { request } = await nativeFixture('user_123')
     expect((await request(body)).status).toBe(200)
-    const params = f.checkoutCreate.mock.lastCall![0]
+    const params = f.sessions.create.mock.lastCall![0]
     const open = {
       ...params,
       id: 'cs_open',
       status: 'open',
       url: 'https://checkout.stripe.test/open',
     }
-    f.checkoutList.mockReturnValue([open])
+    f.sessions.list.mockReturnValue([open])
     return { request, open, params }
   }
 
@@ -2355,9 +2334,9 @@ describe('Checkout native validation before reconciliation', () => {
     }
     const { request } = await openCheckout(body)
     const before = structuredClone(f.tables)
-    f.checkoutList.mockClear()
-    f.checkoutCreate.mockClear()
-    f.checkoutExpire.mockClear()
+    f.sessions.list.mockClear()
+    f.sessions.create.mockClear()
+    f.sessions.expire.mockClear()
     f.customerCreate.mockClear()
     const response = await request(
       {
@@ -2369,9 +2348,9 @@ describe('Checkout native validation before reconciliation', () => {
       'raw' in input ? input.raw : undefined
     )
     expect(response.status).toBe(input.status)
-    expect(f.checkoutList).not.toHaveBeenCalled()
-    expect(f.checkoutExpire).not.toHaveBeenCalled()
-    expect(f.checkoutCreate).not.toHaveBeenCalled()
+    expect(f.sessions.list).not.toHaveBeenCalled()
+    expect(f.sessions.expire).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
     expect(f.customerCreate).not.toHaveBeenCalled()
     expect(f.tables).toEqual(before)
     expect(f.mail).not.toHaveBeenCalled()
@@ -2386,8 +2365,8 @@ describe('Checkout native validation before reconciliation', () => {
     })
     expect(new URL(params.success_url).searchParams.get('callbackURL')).toBe('/')
     expect((await request({ ...body, annual: true })).status).toBe(200)
-    expect(f.checkoutExpire).toHaveBeenCalledExactlyOnceWith(open.id)
-    expect(f.checkoutCreate).toHaveBeenCalledTimes(2)
+    expect(f.sessions.expire).toHaveBeenCalledExactlyOnceWith(open.id)
+    expect(f.sessions.create).toHaveBeenCalledTimes(2)
     expect(f.customerCreate).toHaveBeenCalledOnce()
     expect(f.mail).not.toHaveBeenCalled()
   })

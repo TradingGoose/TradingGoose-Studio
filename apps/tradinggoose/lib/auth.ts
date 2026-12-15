@@ -8,6 +8,7 @@ import {
   createAuthMiddleware,
   getAuthoritativeSessionFromCtx,
   getOAuthState,
+  getSessionFromCtx,
   originCheck,
 } from 'better-auth/api'
 import { nextCookies } from 'better-auth/next-js'
@@ -404,6 +405,12 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
 }
 
 const stripeClient = createStripeClientProxy()
+const stripeEventHandlers = new Map([
+  ['invoice.payment_succeeded', handleInvoicePaymentSucceeded],
+  ['invoice.payment_failed', handleInvoicePaymentFailed],
+  ['invoice.finalized', handleInvoiceFinalized],
+  ['customer.subscription.deleted', handleStripeSubscriptionDeleted],
+])
 
 function stripePlugin(
   store: Pick<typeof db, 'select' | 'update'> = db,
@@ -442,47 +449,18 @@ function stripePlugin(
       onSubscriptionUpdate: initialize,
     },
     onEvent: async (event: Stripe.Event) => {
-      logger.info('[onEvent] Received Stripe webhook', {
-        eventId: event.id,
-        eventType: event.type,
-      })
-
+      const details = { eventId: event.id, eventType: event.type }
+      logger.info('[onEvent] Received Stripe webhook', details)
+      const handle = stripeEventHandlers.get(event.type)
+      if (!handle) {
+        logger.info('[onEvent] Ignoring unsupported webhook event', details)
+        return
+      }
       try {
-        switch (event.type) {
-          case 'invoice.payment_succeeded': {
-            await handleInvoicePaymentSucceeded(event)
-            break
-          }
-          case 'invoice.payment_failed': {
-            await handleInvoicePaymentFailed(event)
-            break
-          }
-          case 'invoice.finalized': {
-            await handleInvoiceFinalized(event)
-            break
-          }
-          case 'customer.subscription.deleted': {
-            await handleStripeSubscriptionDeleted(event)
-            break
-          }
-          default:
-            logger.info('[onEvent] Ignoring unsupported webhook event', {
-              eventId: event.id,
-              eventType: event.type,
-            })
-            return
-        }
-
-        logger.info('[onEvent] Successfully processed webhook', {
-          eventId: event.id,
-          eventType: event.type,
-        })
+        await handle(event)
+        logger.info('[onEvent] Successfully processed webhook', details)
       } catch (error) {
-        logger.error('[onEvent] Failed to process webhook', {
-          eventId: event.id,
-          eventType: event.type,
-          error,
-        })
+        logger.error('[onEvent] Failed to process webhook', { ...details, error })
         throw error
       }
     },
@@ -805,6 +783,19 @@ export const auth = betterAuth({
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path === '/subscription/success') {
+        // Use the native redirect-only branch. Only the webhook initializes the paid period.
+        const { callbackURL, checkoutSessionId } = ctx.query ?? {}
+        if (!checkoutSessionId || typeof checkoutSessionId !== 'string') return
+        const query = { callbackURL, checkoutSessionId: '' }
+        if (typeof callbackURL === 'string' && callbackURL.includes('{CHECKOUT_SESSION_ID}')) {
+          const filled = callbackURL.replaceAll('{CHECKOUT_SESSION_ID}', checkoutSessionId)
+          await originCheck(() => [callbackURL, filled])(ctx)
+          if (await getSessionFromCtx(ctx)) query.callbackURL = filled
+        }
+        return { context: { query } }
+      }
+
       if (ctx.path === '/subscription/upgrade' && ctx.request) {
         // Endpoint schema and redirect middleware run after before hooks.
         const parsed = nativeStripePlugin.endpoints.upgradeSubscription.options.body.safeParse(

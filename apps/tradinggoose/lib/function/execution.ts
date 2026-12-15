@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { idempotencyKey, organization } from '@tradinggoose/db/schema'
-import { and, eq, type SQL } from 'drizzle-orm'
+import { and, eq, type SQL, sql } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
@@ -11,11 +11,15 @@ import {
   restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
+import { DEFAULT_EXECUTION_TIMEOUT_MS } from '@/lib/execution/constants'
 import {
   getLocalVmSaturationLimitMessage,
   isLocalVmSaturationLimitError,
 } from '@/lib/execution/local-saturation-limit'
-import { withPendingWorkflowExecution } from '@/lib/execution/pending-execution'
+import {
+  FUNCTION_RENEWAL_MS,
+  withPendingWorkflowExecution,
+} from '@/lib/execution/pending-execution'
 import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/operations'
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
@@ -104,21 +108,49 @@ function invocationFingerprint({
 
 const receiptWhere = (key: string, namespace = 'function-execution') =>
   and(eq(idempotencyKey.namespace, namespace), eq(idempotencyKey.key, key))
+const utcNow = sql`(clock_timestamp() at time zone 'UTC')`
 
-// Overlapping calls share one workload connection, with a separate admission per payer.
+// The lock covers stalled renewals. The admissions keep renewing if the lock connection drops.
 function startFunctionOwner() {
   const id = `function:${randomUUID()}`
   let release!: () => void
   const idle = new Promise<void>((resolve) => {
     release = resolve
   })
+  const retire = () => {
+    if (functionOwner?.id === id) functionOwner = undefined
+  }
   const ready = new Promise<void>((resolve, reject) => {
-    withPendingWorkflowExecution(id, () => {
+    function hold() {
       resolve()
       return idle
-    }).catch(reject)
+    }
+    withPendingWorkflowExecution(id, hold, retire).catch(reject)
   })
-  return { id, ready, release, active: 0 }
+  const admissions = and(
+    eq(idempotencyKey.namespace, 'function-admission'),
+    sql`${idempotencyKey.result}->>'ownerId' = ${id}`
+  )
+  async function renew() {
+    try {
+      await db.update(idempotencyKey).set({ createdAt: utcNow }).where(admissions)
+    } catch (error) {
+      logger.error('Function admission renewal failed', { error })
+    }
+    if (owner.active) timer = setTimeout(renew, FUNCTION_RENEWAL_MS).unref()
+  }
+  let timer = setTimeout(renew, FUNCTION_RENEWAL_MS).unref()
+  const owner = {
+    id,
+    ready,
+    active: 0,
+    release() {
+      retire()
+      clearTimeout(timer)
+      release()
+    },
+  }
+  return owner
 }
 let functionOwner: ReturnType<typeof startFunctionOwner> | undefined
 
@@ -257,9 +289,9 @@ export async function executeFunctionRequest(
   }
 
   try {
-    const { DEFAULT_EXECUTION_TIMEOUT_MS } = await import('@/lib/execution/constants')
-
     const {
+      userId,
+      executionId,
       code,
       params = {},
       timeout = DEFAULT_EXECUTION_TIMEOUT_MS,
@@ -272,24 +304,17 @@ export async function executeFunctionRequest(
       isCustomTool = false,
       isDeployedContext = true,
     } = payload
-    const e2bUserScope = payload.userId
-
+    const scope = { workspaceId, workflowId }
     const billingContext = await resolveExecutionBillingContext({
-      actorUserId: payload.userId,
-      workspaceId,
-      workflowId,
-      executionId: payload.executionId,
+      actorUserId: userId,
+      executionId,
+      ...scope,
     })
-    const usageCheck = await checkServerSideUsageLimits({
-      userId: payload.userId,
-      workspaceId,
-      workflowId,
-      billingContext,
-    })
+    const usageCheck = await checkServerSideUsageLimits({ userId, billingContext, ...scope })
 
     if (usageCheck.isExceeded) {
       logger.warn(`[${requestId}] Function execution blocked by usage limits`, {
-        userId: payload.userId,
+        userId,
         workflowId,
         currentUsage: usageCheck.currentUsage,
         limit: usageCheck.limit,
@@ -301,8 +326,7 @@ export async function executeFunctionRequest(
       )
     }
 
-    const executionParams = { ...params }
-    executionParams._context = undefined
+    const executionParams = { ...params, _context: undefined }
     const indicatorRuntimeManifest = {
       indicators: [
         ...DEFAULT_INDICATOR_RUNTIME_ENTRIES.map(({ id, pineCode, inputMeta }) => ({
@@ -318,8 +342,7 @@ export async function executeFunctionRequest(
       hasCode: !!code,
       paramsCount: Object.keys(executionParams).length,
       timeout,
-      workflowId,
-      workspaceId,
+      ...scope,
       isCustomTool,
     })
 
@@ -357,6 +380,7 @@ export async function executeFunctionRequest(
         await tx.insert(idempotencyKey).values({
           namespace: 'function-admission',
           key,
+          createdAt: utcNow,
           result: { ownerId, billingContext: { billingOwner } },
         })
         return true
@@ -364,6 +388,7 @@ export async function executeFunctionRequest(
       if (!admitted)
         return respondFailure('Function billing team no longer exists', Date.now() - startTime, 409)
       admission = receiptWhere(key, 'function-admission')
+      if (owner !== functionOwner) throw new Error('Function workload lock closed during admission')
     }
     const runtimeExecution = await executeFunctionWithRuntimeGate({
       requestId,
@@ -371,30 +396,19 @@ export async function executeFunctionRequest(
       resolvedCode,
       timeout,
       isCustomTool,
-      e2bUserScope,
+      e2bUserScope: userId,
       executionParams,
       envVars,
       contextVariables,
       indicatorRuntimeManifest,
-      onImportExtractionError: (error) => {
-        logger.error('Failed to extract JavaScript imports', { error })
-      },
-      onSandboxResult: ({ sandboxId, stdoutPreview, error }) => {
-        logger.info(`[${requestId}] E2B JS sandbox`, {
-          sandboxId,
-          stdoutPreview,
-          error,
-        })
-      },
+      onImportExtractionError: (error) =>
+        logger.error('Failed to extract JavaScript imports', { error }),
+      onSandboxResult: (result) => logger.info(`[${requestId}] E2B JS sandbox`, result),
       onStdout: (chunk) => {
         stdout += chunk
       },
-      onWarn: (message, meta) => {
-        logger.warn(message, meta)
-      },
-      onError: (message) => {
-        logger.error(`[${requestId}] Code Console Error: ${message}`)
-      },
+      onWarn: (message, meta) => logger.warn(message, meta),
+      onError: (message) => logger.error(`[${requestId}] Code Console Error: ${message}`),
     })
 
     stdout = runtimeExecution.stdout || stdout
@@ -410,7 +424,7 @@ export async function executeFunctionRequest(
       if (!billingContext || functionExecutionCost <= 0) return response
       const result: FunctionReceipt = {
         fingerprint: invocationFingerprint(payload),
-        executionId: payload.executionId,
+        executionId,
         workflowId,
         billingContext,
         cost: functionExecutionCost,
@@ -473,10 +487,7 @@ export async function executeFunctionRequest(
     })
     return executionFailure(error, executionTime, true)
   } finally {
-    if (owner && --owner.active === 0) {
-      functionOwner = undefined
-      owner.release()
-    }
+    if (owner && --owner.active === 0) owner.release()
     if (admission) await db.delete(idempotencyKey).where(admission)
   }
 }
