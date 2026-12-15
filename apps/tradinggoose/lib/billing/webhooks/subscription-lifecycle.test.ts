@@ -445,6 +445,9 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
   hasStripeSecretKey: () => true,
   getStripeServiceConfig: () => ({ webhookSecret: 'whsec_mock' }),
 }))
+const updateInvoice = (id: string, patch: Row) =>
+  Object.assign(f.finalInvoices.find((invoice) => invoice.id === id)!, patch)
+
 vi.mock('@/lib/billing/stripe-client', () => ({
   requireStripeClient: () => ({
     customers: { retrieve: f.customerRetrieve },
@@ -468,8 +471,9 @@ vi.mock('@/lib/billing/stripe-client', () => ({
       listLineItems: async function* (id: string) {
         yield* f.finalItems.filter((item) => item.invoice === id)
       },
-      finalizeInvoice: async (id: string) =>
-        Object.assign(f.finalInvoices.find((invoice) => invoice.id === id)!, { status: 'open' }),
+      finalizeInvoice: async (id: string, options: Row) =>
+        updateInvoice(id, { ...options, status: 'open' }),
+      update: updateInvoice,
       pay: f.pay,
     },
     invoiceItems: {
@@ -725,11 +729,12 @@ beforeEach(() => {
     yield* f.finalInvoices
   })
   f.finalItems = []
-  f.pay
-    .mockReset()
-    .mockImplementation(async (id: string) =>
-      Object.assign(f.finalInvoices.find((invoice) => invoice.id === id)!, { status: 'paid' })
+  f.pay.mockReset().mockImplementation(async (id: string) => {
+    expect(f.finalInvoices).toContainEqual(
+      expect.objectContaining({ id, status: 'open', auto_advance: true })
     )
+    return updateInvoice(id, { status: 'paid', auto_advance: false })
+  })
   f.sessionUserId = 'owner-B'
   f.stripeSubscriptions = []
   f.providerSubscriptionsList.mockReset().mockImplementation(() => ({
@@ -1787,9 +1792,40 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
   )
 })
 
-it.each([true, false])(
-  'preserves usage on a delayed cancellation retry (existing default %s)',
-  async (existing) => {
+it.each([
+  [9, 'charge_automatically'],
+  [11, 'charge_automatically'],
+  [11, 'send_invoice'],
+] as const)('threshold bills $%i overage via %s', async (cost, method) => {
+  const { native, completed, created } = await checkoutFixture()
+  const sub = stripeObject(created)
+  sub.collection_method = method
+  if (method === 'send_invoice') sub.days_until_due = 14
+  else sub.default_payment_method = 'pm_card'
+  await native.expectDelivery(completed)
+  const userId = 'user_123'
+  const billingContext = await resolveWorkspaceBillingContext({ actorUserId: userId })
+  await accrueUserUsageCost({ userId, billingContext, cost, reason: 'threshold' })
+  expect(Number(ledger('user').billedOverageThisPeriod)).toBe(cost < 10 ? 0 : cost)
+  if (cost < 10) {
+    expect(f.finalInvoices).toEqual([])
+    expect(f.finalItems).toEqual([])
+    return
+  }
+  expect(f.finalItems).toMatchObject([
+    { customer: sub.customer, amount: 1100, description: 'Usage overage ($11.00)' },
+  ])
+  expect(f.finalInvoices).toMatchObject([
+    { collection_method: method, auto_advance: method === 'send_invoice' },
+  ])
+  if (method === 'send_invoice') expect(f.pay).not.toHaveBeenCalled()
+  else expect(f.pay).toHaveBeenCalledExactlyOnceWith('final_0', { payment_method: 'pm_card' })
+})
+
+it.each(['existing default', 'open', 'paid'])(
+  'preserves usage on a delayed cancellation retry (%s)',
+  async (retry) => {
+    const existing = retry === 'existing default'
     const first = personalPurchase(false)
     if (!existing) f.tables.subscription = []
     const grant = existing ? '7' : '10'
@@ -1807,6 +1843,10 @@ it.each([true, false])(
         customUsageLimit: '50',
       })
       await native.expectDelivery(deletionEvent(created), fail ? 400 : 200)
+      if (fail) {
+        expect(f.finalInvoices).toMatchObject([{ status: 'open', auto_advance: true }])
+        updateInvoice('final_0', { status: retry, auto_advance: false })
+      }
       expect(ledger('user')).toMatchObject({ currentPeriodCost: '0', customUsageLimit: grant })
     }
     await accrueUserUsageCost({
@@ -1820,6 +1860,8 @@ it.each([true, false])(
     expect(Number(ledger('user').currentPeriodCost)).toBe(2)
     expect(ledger('user').grantedOnboardingAllowanceUsd).toBe(grant)
     expect(f.finalInvoices.map((invoice) => invoice.status)).toEqual(existing ? [] : ['paid'])
+    expect(f.pay).toHaveBeenCalledTimes(existing ? 0 : retry === 'open' ? 2 : 1)
+    expect(f.finalItems).toHaveLength(existing ? 0 : 1)
   }
 )
 

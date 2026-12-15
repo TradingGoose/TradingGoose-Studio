@@ -94,15 +94,10 @@ export async function createAndFinalizeOverageInvoice(
         },
         { idempotencyKey: metadata.settlementKey }
       )
+    // Keep drafts under our control until the item is attached, then allow native retries.
     if (invoice.status === 'draft')
-      invoice = await stripe.invoices.finalizeInvoice(invoice.id, {
-        auto_advance: stripeSub.collection_method === 'send_invoice',
-      })
-    else if (
-      invoice.status === 'open' &&
-      stripeSub.collection_method === 'send_invoice' &&
-      !invoice.auto_advance
-    )
+      invoice = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: true })
+    else if (invoice.status === 'open' && !invoice.auto_advance)
       invoice = await stripe.invoices.update(invoice.id, { auto_advance: true })
     if (invoice.status !== 'open' && invoice.status !== 'paid')
       throw new Error('Overage invoice is not finalized')
@@ -289,36 +284,21 @@ export async function checkAndBillOverageThreshold(params: {
         threshold,
       })
 
-      if (unbilledOverage <= 0 || unbilledOverage < threshold) {
-        return
-      }
-
-      const amountToBill = unbilledOverage
+      if (unbilledOverage <= 0 || unbilledOverage < threshold) return
 
       const stripe = requireStripeClient()
       const customerId = subscription.stripeCustomerId
       if (!customerId) throw new Error('Original subscription Customer is missing')
 
-      const periodEnd = subscription.periodEnd
-        ? Math.floor(new Date(subscription.periodEnd).getTime() / 1000)
-        : Math.floor(Date.now() / 1000)
-      const billingPeriod = new Date(periodEnd * 1000).toISOString().slice(0, 7)
-
-      const totalOverageCents = Math.round(currentOverage * 100)
-
-      logger.info('Creating threshold overage invoice', {
-        ...scope,
-        amountToBill,
-        billingPeriod,
-      })
+      const billingPeriod = new Date(subscription.periodEnd ?? Date.now()).toISOString().slice(0, 7)
 
       const invoiceId = await createAndFinalizeOverageInvoice(stripe, {
         customerId,
         stripeSubscriptionId,
-        totalCents: totalOverageCents,
+        totalCents: Math.round(currentOverage * 100),
         billedCents: Math.round(billedOverageThisPeriod * 100),
         description: `Threshold overage billing – ${billingPeriod}`,
-        itemDescription: `Usage overage ($${amountToBill.toFixed(2)})`,
+        itemDescription: `Usage overage ($${unbilledOverage.toFixed(2)})`,
         metadata: {
           type: 'overage_threshold_billing',
           ...scope,
@@ -335,16 +315,16 @@ export async function checkAndBillOverageThreshold(params: {
       await tx
         .update(ledger)
         .set({
-          billedOverageThisPeriod: sql`${ledger.billedOverageThisPeriod} + ${amountToBill}`,
+          billedOverageThisPeriod: sql`${ledger.billedOverageThisPeriod} + ${unbilledOverage}`,
           ...(organizationId ? { updatedAt: new Date() } : {}),
         })
         .where(owner)
 
       logger.info('Successfully created and finalized threshold overage invoice', {
         ...scope,
-        amountBilled: amountToBill,
+        amountBilled: unbilledOverage,
         invoiceId,
-        newBilledTotal: billedOverageThisPeriod + amountToBill,
+        newBilledTotal: billedOverageThisPeriod + unbilledOverage,
       })
     })
   } catch (error) {

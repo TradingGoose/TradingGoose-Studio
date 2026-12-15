@@ -22,6 +22,7 @@ import type { NativeUsage } from '@/lib/mastra/usage'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { executeTool } from '@/tools'
 import { ExecutionLogger } from './logger'
+import { hasUnsettledWorkflowUsage } from './logging-factory'
 
 const transactionContext = new AsyncLocalStorage<boolean>()
 
@@ -259,6 +260,14 @@ const completion = {
 }
 let logger: ExecutionLogger
 
+function expectUserUsage(
+  totalCost: number | undefined,
+  totalTokensUsed: number,
+  totalApiCalls = 1
+) {
+  expect(state.ledgers.user).toMatchObject({ totalCost, totalTokensUsed, totalApiCalls })
+}
+
 const usageScope: ModelUsageScope = {
   actorUserId: 'actor',
   workspaceId: 'workspace',
@@ -359,7 +368,7 @@ beforeEach(async () => {
   logger = new ExecutionLogger()
   await observe('native-initial')
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => vi.useRealTimers().unstubAllGlobals())
 
 describe('durable native observations', () => {
   it('captures billing at log creation and settles the admitted owner and quote after transfer', async () => {
@@ -501,11 +510,7 @@ describe('durable native observations', () => {
         availableTotal: 2.25 + (!unpriced && funding === 'account' ? 0.01 : 0),
         tokens: { total: 250 },
       })
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: completed.cost.availableTotal,
-        totalTokensUsed: 250,
-        totalApiCalls: 1,
-      })
+      expectUserUsage(completed.cost.availableTotal, 250)
       expect(state.log.executionData.billing.nativeUsage.retrieval.cost).toMatchObject({
         ...(unpriced ? { status: 'unavailable' } : { total: 0.01 }),
         ...(funding === 'byok' ? { accountCost: null } : {}),
@@ -528,24 +533,49 @@ describe('durable native observations', () => {
     expect(state.ledgers.user).toMatchObject({ totalCost: 2.75, totalTokensUsed: 180 })
   })
 
+  const unsettled = () =>
+    hasUnsettledWorkflowUsage({
+      endedAt: state.log.endedAt,
+      executionData: state.log.executionData,
+    })
+
+  it.each(['crash', 'unavailable', 'zero'])('releases a terminal %s attempt', async (outcome) => {
+    vi.useFakeTimers()
+    await beginWorkflowModelUsage(usageScope, 'pending')
+    await logger.completeWorkflowExecution({ ...completion, success: false })
+    expect(unsettled()).toBe(true)
+    if (outcome === 'crash') await vi.advanceTimersByTimeAsync(91_000)
+    else
+      await recordModelUsage(
+        usageScope,
+        {},
+        outcome === 'zero' ? { total: 0 } : { status: 'unavailable' },
+        'pending'
+      )
+    expect(unsettled()).toBe(false)
+  })
+
   it.each([false, true])('settles late work once (deleted=%s)', async (deleted) => {
+    vi.useFakeTimers()
+    const active = { ...usageScope, requestLease: new AbortController() }
     state.modelMultiplier.mockReturnValue(3)
     state.log.executionData.billing.quote.modelMultiplier = 3
-    await beginWorkflowModelUsage(usageScope, 'late')
+    await beginWorkflowModelUsage(active, 'late')
     if (deleted) state.log.workflowId = null
     await logger.completeWorkflowExecution({ ...completion, success: false })
     expect(state.ledgers.user?.totalCost).toBe(6.25)
+    await vi.advanceTimersByTimeAsync(121_000)
+    expect(active.requestLease.signal.aborted).toBe(false)
+    expect(unsettled()).toBe(true)
     state.modelMultiplier.mockReturnValue(9)
-    await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
+    await recordModelUsage(active, { totalTokens: 100 }, { total: 0.01 }, 'late')
+    expect(unsettled()).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
     expect(state.log.cost).toMatchObject({
       total: expect.closeTo(6.28, 12),
       tokens: { total: 250 },
     })
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: expect.closeTo(6.28, 12),
-      totalTokensUsed: 250,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(expect.closeTo(6.28, 12), 250)
     expect(
       await recordModelUsage(usageScope, { totalTokens: 999 }, { total: 999 }, 'late')
     ).toMatchObject({ total: 0.01 })
@@ -582,11 +612,7 @@ describe('durable native observations', () => {
         tokens: { total: 100 },
         cost: { total: 0.01 },
       })
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: expect.closeTo(paused ? 6.28 : 6.25, 12),
-        totalTokensUsed: paused ? 250 : 150,
-        totalApiCalls: 1,
-      })
+      expectUserUsage(expect.closeTo(paused ? 6.28 : 6.25, 12), paused ? 250 : 150)
       // A resumed active run still waits for its next checkpoint/terminal settlement.
       if (!paused) await logger.settleWorkflowExecutionUsage('execution')
       await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'in-flight')
@@ -642,6 +668,7 @@ describe('durable native observations', () => {
     await expect(
       recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
     ).rejects.toThrow('ledger unavailable')
+    expect(unsettled()).toBe(true)
     expect(state.log.executionData.billing.nativeUsage.late).toMatchObject({
       tokens: { total: 100 },
       cost: { total: 0.01 },
@@ -650,11 +677,7 @@ describe('durable native observations', () => {
     state.failLedger = false
     await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
     await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: 2.26,
-      totalTokensUsed: 250,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(2.26, 250)
     expect(state.emit).toHaveBeenCalledOnce()
   })
 
@@ -667,22 +690,12 @@ describe('durable native observations', () => {
       beginWorkflowModelUsage({ ...usageScope, actorUserId: 'foreign' }, 'foreign')
     ).rejects.toThrow('Workflow execution is not accepting model requests')
     expect(state.log.executionData.billing.nativeUsage.foreign).toBeUndefined()
-    await expect(
-      recordModelUsage(
-        { ...usageScope, model: 'other-model' },
-        {},
-        { total: 1, status: 'reported' },
-        'native-initial'
-      )
-    ).rejects.toThrow('identity changed')
-    await expect(
-      recordModelUsage(
-        { ...usageScope, funding: 'byok' },
-        {},
-        { total: 1, status: 'reported' },
-        'native-initial'
-      )
-    ).rejects.toThrow('identity changed')
+    const cost = { total: 1, status: 'reported' as const }
+    for (const change of [{ model: 'other-model' }, { funding: 'byok' }] as const) {
+      await expect(
+        recordModelUsage({ ...usageScope, ...change }, {}, cost, 'native-initial')
+      ).rejects.toThrow('identity changed')
+    }
     const completed = await logger.completeWorkflowExecution(completion)
     expect(completed.cost).toMatchObject({ total: 7.25, tokens: { total: 165 } })
   })
@@ -743,11 +756,7 @@ describe('canonical workflow usage settlement', () => {
       await Promise.all(
         Array.from({ length: 3 }, () => logger.settleWorkflowExecutionUsage('execution'))
       )
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: 2.25,
-        totalTokensUsed: 150,
-        totalApiCalls: 1,
-      })
+      expectUserUsage(2.25, 150)
       expect(state.log.endedAt).toBeNull()
       expect(state.log.executionData.pause).toBeDefined()
 
@@ -756,11 +765,7 @@ describe('canonical workflow usage settlement', () => {
       state.log.executionData.traceSpans = [span(3, 300)]
       await observe('second-native-step', span(1, 150).inference)
       await logger.settleWorkflowExecutionUsage('execution')
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: 3.25,
-        totalTokensUsed: 300,
-        totalApiCalls: 1,
-      })
+      expectUserUsage(3.25, 300)
       const result = await logger.completeWorkflowExecution({
         ...completion,
         success,
@@ -770,11 +775,7 @@ describe('canonical workflow usage settlement', () => {
         variables: { next: 'value' },
       })
       await logger.completeWorkflowExecution({ ...completion, totalDurationMs: 9999 })
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: 3.25,
-        totalTokensUsed: 300,
-        totalApiCalls: 1,
-      })
+      expectUserUsage(3.25, 300)
       expect(result.cost).toMatchObject({ total: 3.25, modelCost: 3, baseExecutionCharge: 0.25 })
       expect(result.executionData).toMatchObject({
         untouched: 'preserve',
@@ -926,11 +927,7 @@ describe('canonical workflow usage settlement', () => {
     state.log.executionData.pause = undefined
     await observe('resumed-native-step', span(1, 150).inference)
     await logger.completeWorkflowExecution({ ...completion, traceSpans: [span(3, 300)] })
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: 4.75,
-      totalTokensUsed: 300,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(4.75, 300)
     expect(state.modelMultiplier).not.toHaveBeenCalled()
     expect(state.baseMultiplier).not.toHaveBeenCalled()
   })
@@ -951,11 +948,7 @@ describe('canonical workflow usage settlement', () => {
         success: false,
         traceSpans: [span(3, 300)],
       })
-      expect(state.ledgers.user).toMatchObject({
-        totalCost: quoted ? 2.25 : 0,
-        totalTokensUsed: quoted ? 150 : 0,
-        totalApiCalls: quoted ? 1 : 0,
-      })
+      expectUserUsage(quoted ? 2.25 : 0, quoted ? 150 : 0, quoted ? 1 : 0)
     }
   )
 
@@ -966,11 +959,7 @@ describe('canonical workflow usage settlement', () => {
     await replaceObservations(span(0, tokens).inference)
     await logger.settleWorkflowExecutionUsage('execution')
     await logger.completeWorkflowExecution({ ...completion, traceSpans: [span(0, tokens)] })
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: 0,
-      totalTokensUsed: tokens,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(0, tokens)
     expect(state.threshold).not.toHaveBeenCalled()
     expect(state.email).not.toHaveBeenCalled()
   })
@@ -1046,11 +1035,7 @@ describe('canonical workflow usage settlement', () => {
     await logger.settleWorkflowExecutionUsage('execution')
     const retry = await logger.completeWorkflowExecution({ ...completion, totalDurationMs: 9999 })
     expect(retry.totalDurationMs).toBe(0)
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: 2.25,
-      totalTokensUsed: 150,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(2.25, 150)
     expect(state.emit).toHaveBeenCalledOnce()
   })
 
@@ -1067,11 +1052,7 @@ describe('canonical workflow usage settlement', () => {
       'final payment failed'
     )
     await logger.settleWorkflowExecutionUsage('execution')
-    expect(state.ledgers.user).toMatchObject({
-      totalCost: 2.25,
-      totalTokensUsed: 150,
-      totalApiCalls: 1,
-    })
+    expectUserUsage(2.25, 150)
     expect(state.email).not.toHaveBeenCalled()
     expect(state.threshold).toHaveBeenCalledTimes(2)
   })

@@ -336,6 +336,17 @@ function fail(stage: string) {
     throw new Error(`${stage} failed`)
   }
 }
+function updateInvoice(id: string, values: Record<string, unknown>) {
+  const row = Object.assign(
+    f.invoices.find((invoice) => invoice.id === id),
+    values
+  )
+  if (row.auto_advance)
+    f.calls.push(
+      row.collection_method === 'send_invoice' ? 'native notification' : 'automatic collection'
+    )
+  return row
+}
 const stripe = {
   subscriptions: { retrieve: f.retrieve, list: async function* () {} },
   checkout: { sessions: { list: async function* () {} } },
@@ -361,24 +372,19 @@ const stripe = {
     finalizeInvoice: async (id: string, values: any) => {
       fail('finalize')
       f.calls.push('finalize')
-      const row = f.invoices.find((row) => row.id === id)
-      Object.assign(row, { status: 'open' }, values)
-      if (row.auto_advance) f.calls.push('native notification')
+      const row = updateInvoice(id, { status: 'open', ...values })
       fail('finalize acknowledgement')
       return row
     },
     update: async (id: string, values: any) => {
-      const row = f.invoices.find((row) => row.id === id)
-      Object.assign(row, values)
-      if (row.auto_advance) f.calls.push('native notification')
+      const row = updateInvoice(id, values)
       fail('advance acknowledgement')
       return row
     },
     pay: async (id: string) => {
       fail('payment')
       f.calls.push('pay')
-      const invoice = f.invoices.find((row) => row.id === id)
-      invoice.status = 'paid'
+      const invoice = updateInvoice(id, { status: 'paid', auto_advance: false })
       fail('payment acknowledgement')
       return invoice
     },
@@ -492,7 +498,12 @@ beforeEach(() => {
   }
   f.retrieve.mockImplementation(async () => {
     fail('retrieve')
-    return { customer: 'cus', status: 'canceled', default_payment_method: f.method }
+    return {
+      customer: 'cus',
+      status: 'canceled',
+      collection_method: 'charge_automatically',
+      default_payment_method: f.method,
+    }
   })
   f.sync.mockImplementation(async () => {
     fail('sync')
@@ -519,7 +530,7 @@ it.each(['pm_subscription', { id: 'pm_subscription' }, null])(
     expect(f.invoices[0].default_payment_method).toBe(method ? 'pm_subscription' : 'pm_customer')
     expect(f.items).toHaveLength(1)
     expect(f.items[0].amount).toBe(800)
-    expect(f.calls).toEqual(['invoice', 'item', 'finalize', 'pay'])
+    expect(f.calls).toEqual(['invoice', 'item', 'finalize', 'automatic collection', 'pay'])
     expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_0', billedOverage: 8 })
     await handleStripeSubscriptionDeleted(event)
     expect(f.invoices).toHaveLength(1)
