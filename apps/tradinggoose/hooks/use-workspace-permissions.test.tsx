@@ -6,6 +6,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  refreshWorkspaceAccess,
   resetWorkspacePermissionsStore,
   useWorkspacePermissions,
 } from './use-workspace-permissions'
@@ -62,6 +63,103 @@ describe('useWorkspacePermissions', () => {
     vi.clearAllMocks()
     resetWorkspacePermissionsStore()
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+  })
+
+  it('settles a fresh view from the affected viewer’s new grant before an older read returns', async () => {
+    requireFresh = true
+    let finish!: (response: Response) => void
+    const permission = (currentUserPermission: string) =>
+      Response.json({ users: [], total: 0, currentUserPermission })
+    vi.mocked(fetch)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve
+        })
+      )
+      .mockResolvedValueOnce(permission('write'))
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    await act(async () => {
+      refreshWorkspaceAccess(['other'])
+      refreshWorkspaceAccess([workspaceId], 'other-user')
+    })
+    expect(fetch).toHaveBeenCalledOnce()
+    await act(async () => refreshWorkspaceAccess([workspaceId], userId))
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(latestValue).toMatchObject({
+      loading: false,
+      permissions: { currentUserPermission: 'write' },
+    })
+    await act(async () => finish(permission('admin')))
+    expect(latestValue?.permissions?.currentUserPermission).toBe('write')
+  })
+
+  it.each([true, false])(
+    'invalidates unmounted team records while preserving unrelated records (one user=%s)',
+    async (oneUser) => {
+      let revoked = false
+      vi.mocked(fetch).mockImplementation(async () =>
+        Response.json({
+          users: [],
+          total: 0,
+          currentUserPermission: workspaceId === 'team' && revoked ? 'read' : 'admin',
+        })
+      )
+      workspaceId = 'team'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      userId = 'other-user'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      userId = 'user-1'
+      workspaceId = 'personal'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      revoked = true
+      await act(async () => refreshWorkspaceAccess(['team'], oneUser ? userId : undefined))
+      expect(fetch).toHaveBeenCalledTimes(3)
+      expect(latestValue?.permissions?.currentUserPermission).toBe('admin')
+
+      workspaceId = 'team'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      expect(fetch).toHaveBeenCalledTimes(4)
+      expect(latestValue?.permissions?.currentUserPermission).toBe('read')
+      workspaceId = 'personal'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      expect(fetch).toHaveBeenCalledTimes(4)
+      expect(latestValue?.permissions?.currentUserPermission).toBe('admin')
+      workspaceId = 'team'
+      userId = 'other-user'
+      await act(async () => root.render(<WorkspacePermissionsProbe />))
+      expect(fetch).toHaveBeenCalledTimes(oneUser ? 4 : 5)
+      expect(latestValue?.permissions?.currentUserPermission).toBe(oneUser ? 'admin' : 'read')
+    }
+  )
+
+  it('ignores an invalidated read without restoring its record or releasing the newer read', async () => {
+    const finishes: Array<(value: Response) => void> = []
+    vi.mocked(fetch).mockImplementation(
+      () => new Promise<Response>((resolve) => finishes.push(resolve))
+    )
+    workspaceId = 'team'
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    workspaceId = 'personal'
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    const admin = { users: [], total: 0, currentUserPermission: 'admin' }
+    await act(async () => finishes[1](Response.json(admin)))
+    await act(async () => refreshWorkspaceAccess(['team'], userId))
+    workspaceId = 'team'
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    expect(fetch).toHaveBeenCalledTimes(3)
+    await act(async () => finishes[0](Response.json(admin)))
+    expect(latestValue).toMatchObject({ permissions: null, loading: true })
+    workspaceId = 'personal'
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    workspaceId = 'team'
+    await act(async () => root.render(<WorkspacePermissionsProbe />))
+    expect(fetch).toHaveBeenCalledTimes(3)
+    await act(async () => finishes[2](Response.json({ ...admin, currentUserPermission: 'read' })))
+    expect(latestValue).toMatchObject({
+      permissions: { currentUserPermission: 'read' },
+      loading: false,
+      error: null,
+    })
   })
 
   it('routes workspace permission 401 responses through auth recovery', async () => {

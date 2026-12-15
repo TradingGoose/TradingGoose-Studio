@@ -1,17 +1,19 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { aborted } from 'node:util'
 import { db } from '@tradinggoose/db'
-import { pendingExecution, workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { and, eq, or, sql } from 'drizzle-orm'
+import { pendingExecution, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
+import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import { authorizeWorkflowScope } from '@/lib/auth/workflow-scope'
 import {
   isPendingExecutionPayload,
   PENDING_EXECUTION_CANCELLATION_ERROR,
   PENDING_EXECUTION_LOCK_NAMESPACE,
+  type PendingExecutionType,
   pendingExecutionCancellationUpdate,
   reconcileStoppedWorkflowOwner,
   settlePendingExecutionOwner,
 } from '@/lib/execution/pending-execution'
+import { readQueuedExecutionMetadata } from '@/lib/execution/workflow-execution-events'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
 
@@ -23,21 +25,45 @@ type WorkflowCancellationTarget = {
   userId: string
   workspaceId?: string
   workflowId?: string
+  /** Trusted cleanup after an authorized mutation; never supplied by API input. */
+  descendantCancellation?: boolean
 }
 
 function workflowOwnerScope(target: WorkflowCancellationTarget) {
   return and(
     eq(pendingExecution.userId, target.userId),
-    eq(pendingExecution.executionType, 'workflow'),
-    target.workflowId ? eq(pendingExecution.workflowId, target.workflowId) : undefined,
+    target.descendantCancellation
+      ? or(
+          inArray(pendingExecution.executionType, ['workflow', 'schedule', 'webhook']),
+          and(
+            eq(pendingExecution.executionType, 'monitor'),
+            eq(pendingExecution.source, 'monitor:portfolio')
+          )
+        )
+      : eq(pendingExecution.executionType, 'workflow'),
+    target.workflowId
+      ? target.descendantCancellation
+        ? eq(
+            sql<string>`coalesce(${pendingExecution.workflowId}, ${pendingExecution.payload}->>'workflowId')`,
+            target.workflowId
+          )
+        : eq(pendingExecution.workflowId, target.workflowId)
+      : undefined,
     target.workspaceId ? eq(pendingExecution.workspaceId, target.workspaceId) : undefined
   )
 }
 
 type WorkflowCancellationRequest = WorkflowCancellationTarget & {
-  /** Trusted cleanup after an authorized parent cancellation, never supplied by API input. */
-  descendantCancellation?: boolean
   wake?: boolean
+}
+
+function isCancelledChild(log: typeof workflowExecutionLogs.$inferSelect) {
+  const data = log.executionData as WorkflowCheckpointLogData
+  return (
+    log.level === 'error' &&
+    data.errorMessage === PENDING_EXECUTION_CANCELLATION_ERROR &&
+    readQueuedExecutionMetadata(data)?.source === 'workflow_block'
+  )
 }
 
 export async function cancelPendingWorkflowExecution(
@@ -53,7 +79,7 @@ export async function cancelPendingWorkflowExecution(
       workspaceId: pendingExecution.workspaceId,
     })
     .from(pendingExecution)
-    .where(and(eq(pendingExecution.id, params.pendingExecutionId), workflowOwnerScope(params)))
+    .where(workflowExecutionOwnerScope(params))
     .limit(1)
 
   const executionId =
@@ -105,10 +131,18 @@ export async function cancelPendingWorkflowExecution(
     (isPendingExecutionPayload(row.payload) && row.payload.resumeExecutionId)
   ) {
     const [log] = await db.select().from(workflowExecutionLogs).where(executionLogScope).limit(1)
+    const logWorkflowId =
+      log?.workflowId ??
+      (params.descendantCancellation
+        ? (log?.workflowSummary as { id?: string } | undefined)?.id
+        : undefined)
     if (
-      log?.workflowId &&
-      (!params.workflowId || !log.endedAt || row?.status === 'processing') &&
-      (row?.status === 'processing' || (log.executionData as WorkflowCheckpointLogData).checkpoint)
+      log &&
+      logWorkflowId &&
+      (row?.status === 'processing' ||
+        (log.endedAt
+          ? !row && isCancelledChild(log)
+          : (log.executionData as WorkflowCheckpointLogData).checkpoint))
     ) {
       if (
         !params.descendantCancellation &&
@@ -120,12 +154,17 @@ export async function cancelPendingWorkflowExecution(
       ) {
         const access = await authorizeWorkflowScope(
           { success: true, userId: params.userId },
-          log.workflowId,
+          logWorkflowId,
           'write'
         )
         if (!access.ok || access.workspaceId !== log.workspaceId) return { status: 'not_found' }
       }
       const decision = await db.transaction(async (tx) => {
+        await tx
+          .select({ id: workspace.id })
+          .from(workspace)
+          .where(eq(workspace.id, log.workspaceId))
+          .for('key share')
         const [current] = await tx
           .select()
           .from(workflowExecutionLogs)
@@ -133,7 +172,7 @@ export async function cancelPendingWorkflowExecution(
           .for('update')
           .limit(1)
         if (!current) return 'not_found' as const
-        if (current.endedAt) return 'finished' as const
+        if (current.endedAt) return { finished: current }
         const data = current.executionData as WorkflowCheckpointLogData
         const checkpoint = data.checkpoint
         const activeJobId = checkpoint?.activeJobId
@@ -166,10 +205,19 @@ export async function cancelPendingWorkflowExecution(
         return { active: false, pendingExecutionId: cancellationOwnerId }
       })
       if (decision === 'not_found') return { status: 'not_found' }
-      if (decision === 'finished')
+      if (decision.finished) {
+        // A paused child has no queue owner to retry settlement and parent notification.
+        if (!row && isCancelledChild(decision.finished)) {
+          const { settleCompletedWorkflowExecution } = await import(
+            '@/background/pending-execution-worker'
+          )
+          await settleCompletedWorkflowExecution(executionId, decision.finished)
+          await cancelDescendants()
+        }
         return { status: 'finished', pendingExecutionId: cancellationOwnerId }
+      }
       if (decision.queued) {
-        row = decision.queued
+        row = { ...decision.queued, workflowId: logWorkflowId }
         cancellationOwnerId = decision.pendingExecutionId
       } else {
         if (!decision.active) {
@@ -181,7 +229,7 @@ export async function cancelPendingWorkflowExecution(
               id: log.executionId,
               executionType: 'workflow',
               source: 'human_in_the_loop',
-              workflowId: log.workflowId,
+              workflowId: logWorkflowId,
               workspaceId: log.workspaceId,
               userId: params.userId,
               payload: { resumeExecutionId: log.executionId },
@@ -215,12 +263,14 @@ export async function cancelPendingWorkflowExecution(
           workflowId: pendingExecution.workflowId,
           workspaceId: pendingExecution.workspaceId,
           source: pendingExecution.source,
+          executionType: pendingExecution.executionType,
           payload: pendingExecution.payload,
         })
       return claimedRow
     })
 
     if (claimed) {
+      claimed.workflowId ??= row.workflowId
       if (!claimed.workflowId || !claimed.workspaceId) {
         throw new Error(`Queued workflow execution ${claimed.id} is missing workflow scope`)
       }
@@ -232,7 +282,11 @@ export async function cancelPendingWorkflowExecution(
           throw new Error(`Queued workflow execution ${claimed.id} has an invalid payload`)
         }
         await terminalizeWorkflowExecution(
-          { ...claimed, executionType: 'workflow', payload: claimed.payload },
+          {
+            ...claimed,
+            executionType: claimed.executionType as PendingExecutionType,
+            payload: claimed.payload,
+          },
           0,
           PENDING_EXECUTION_CANCELLATION_ERROR,
           typeof claimed.payload.resumeExecutionId === 'string'
@@ -356,7 +410,10 @@ export async function waitForPendingWorkflowExecutionDrain(
   )
   const visited = new Set([target.pendingExecutionId])
   // A finished log alone proves read access. Cascading Stop requires write access to its parent.
-  let parentWriteVerified = result.status === 'cancelling' || !!result.pendingExecutionId
+  let parentWriteVerified =
+    target.descendantCancellation === true ||
+    result.status === 'cancelling' ||
+    !!result.pendingExecutionId
   const authorizeChildWork = async () => {
     if (parentWriteVerified) return
     const access = await authorizeWorkflowScope(

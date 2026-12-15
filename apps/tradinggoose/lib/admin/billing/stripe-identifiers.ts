@@ -7,8 +7,6 @@ import { buildPlanChangePortalCatalog } from '@/lib/billing/stripe-portal'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { getActiveStripeBillingTiers, getBillingTierById } from '@/lib/billing/tiers'
 
-const BILLING_TIER_STRIPE_IDENTIFIER_LOCK = 4_126_093
-
 export class BillingTierStripeIdentifierError extends Error {}
 
 function getStripeCatalogRevision(tiers: BillingTierRecord[]) {
@@ -41,7 +39,7 @@ export async function validateBillingTierStripeMutation(
   input: AdminBillingTierMutationInput & { id: string },
   catalogRevision: string | null = null
 ) {
-  await tx.execute(sql`select pg_advisory_xact_lock(${BILLING_TIER_STRIPE_IDENTIFIER_LOCK})`)
+  await tx.execute(sql`lock table ${systemBillingTier} in share row exclusive mode`)
   if (catalogRevision !== null) {
     const activeTiers = (await getActiveStripeBillingTiers(tx)).filter(
       (tier) => tier.id !== input.id

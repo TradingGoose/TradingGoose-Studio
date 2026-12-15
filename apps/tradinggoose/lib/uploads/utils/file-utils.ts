@@ -83,9 +83,16 @@ export function assertStorageReferenceAccess(value: unknown, context?: unknown):
   let key: string
   try {
     key = extractStorageKey(value)
-    // Inspect encoded dots in terminal keys for traversal without decoding the stored filename.
     if (/^https?:\/\//i.test(key)) key = decodeURIComponent(key)
-    else key = key.replace(/%(?:25)*2e/gi, '.')
+    else {
+      key = key.replace(/%(?:25)*2e/gi, '.')
+      // Check flat filenames for disguised paths without decoding literal percent text for storage.
+      if (!key.includes('/') && ENCODED_PATH_CONTROL.test(key)) {
+        const segments = key.split(ENCODED_PATH_CONTROL)
+        key = segments.join('/')
+        if (segments.includes('') || isWorkspaceFileKey(key)) throw new StorageAccessError()
+      }
+    }
   } catch {
     throw new StorageAccessError()
   }

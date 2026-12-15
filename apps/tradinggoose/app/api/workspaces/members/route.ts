@@ -1,10 +1,14 @@
-import { db } from '@tradinggoose/db'
 import { type permissionTypeEnum, user } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
-import { checkWorkspaceAccess, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import {
+  getIndependentWorkspacePermission,
+  getWorkspaceById,
+  getWorkspacePermission,
+} from '@/lib/permissions/utils'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
+import { withWorkspaceAccessMutation } from '../access-mutation'
 
 type PermissionType = (typeof permissionTypeEnum.enumValues)[number]
 
@@ -35,43 +39,33 @@ export async function POST(req: Request) {
       )
     }
 
-    // Check if current user has admin permission for the workspace
-    const hasAdmin = await hasWorkspaceAdminAccess(session.user.id, workspaceId)
-
-    if (!hasAdmin) {
+    const initial = await getWorkspaceById(workspaceId)
+    if (!initial) {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
     }
-
-    // Find user by email
-    const targetUser = await db
-      .select()
-      .from(user)
-      .where(eq(user.email, userEmail))
-      .then((rows) => rows[0])
-
-    if (!targetUser) {
-      return NextResponse.json({ error: 'User not found' }, { status: 404 })
-    }
-
-    const existingAccess = await checkWorkspaceAccess(workspaceId, targetUser.id)
-    if (existingAccess.hasAccess) {
-      return NextResponse.json(
-        { error: 'User already has access to this workspace' },
-        { status: 400 }
-      )
-    }
-
-    await db.transaction(async (tx) => {
+    return await withWorkspaceAccessMutation(initial, 'grant', async (tx, current) => {
+      if ((await getWorkspacePermission(current, session.user.id, tx)) !== 'admin')
+        return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
+      const [targetUser] = await tx
+        .select({ id: user.id })
+        .from(user)
+        .where(eq(user.email, userEmail))
+        .limit(1)
+      if (!targetUser) return NextResponse.json({ error: 'User not found' }, { status: 404 })
+      if (await getIndependentWorkspacePermission(current, targetUser.id, tx))
+        return NextResponse.json(
+          { error: 'User already has access to this workspace' },
+          { status: 400 }
+        )
       await grantWorkspaceAccessInTx(tx, {
         workspaceId,
         userId: targetUser.id,
         permissionType: permission,
       })
-    })
-
-    return NextResponse.json({
-      success: true,
-      message: `User added to workspace with ${permission} permission`,
+      return NextResponse.json({
+        success: true,
+        message: `User added to workspace with ${permission} permission`,
+      })
     })
   } catch (error) {
     console.error('Error adding workspace member:', error)

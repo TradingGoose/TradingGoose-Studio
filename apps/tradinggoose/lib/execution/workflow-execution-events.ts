@@ -126,7 +126,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
 }
 
-function readQueuedExecutionMetadata(executionData: Record<string, unknown>) {
+export function readQueuedExecutionMetadata(executionData: Record<string, unknown>) {
   const trigger = isRecord(executionData.trigger) ? executionData.trigger : {}
   const data = isRecord(trigger.data) ? trigger.data : {}
   return isRecord(data.queuedExecution) ? data.queuedExecution : null

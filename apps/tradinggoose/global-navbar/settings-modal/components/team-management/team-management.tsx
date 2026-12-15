@@ -581,7 +581,10 @@ export function TeamManagement() {
     <div className='flex h-full flex-col px-6 pt-4 pb-4'>
       <div className='flex flex-1 flex-col gap-6 overflow-y-auto'>
         {/* Team Usage Overview */}
-        <TeamUsage isOrganizationOwner={isOrganizationOwner} />
+        <TeamUsage
+          organizationId={displayOrganization.id}
+          isOrganizationOwner={isOrganizationOwner}
+        />
 
         {/* Organization billing information */}
         {currentTier?.ownerType === 'organization' && (

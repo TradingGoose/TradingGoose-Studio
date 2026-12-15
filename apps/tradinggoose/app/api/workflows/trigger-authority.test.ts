@@ -85,8 +85,8 @@ vi.mock('@tradinggoose/db', async () => {
         then: (resolve: any, reject: any) =>
           Promise.resolve()
             .then(() => {
-              const compiled = condition ? new PgDialect().sqlToQuery(condition).sql : ''
-              state.queries.push(compiled)
+              const compiled = condition ? new PgDialect().sqlToQuery(condition) : null
+              state.queries.push(compiled?.sql ?? '')
               if (table === schema.workspace)
                 return [
                   {
@@ -96,12 +96,16 @@ vi.mock('@tradinggoose/db', async () => {
                     billingOwnerOrganizationId: state.personal ? null : 'team',
                   },
                 ]
+              if (table === schema.member) {
+                expect(compiled?.params).toEqual(['team', state.actor])
+                return state.actor === 'B' ? [{ role: 'member' }] : []
+              }
               if (table === schema.permissions)
                 return state.grant ? [{ permissionType: state.grant }] : []
               if (table === schema.workflow) return [wf()]
               if (table === schema.webhook) {
                 if (!selection?.webhook) return [] // New generic webhook has no path collision.
-                if (compiled.includes('owner_id') && !canRead()) return []
+                if (compiled?.sql.includes('owner_id') && !canRead()) return []
                 return [{ webhook: hook(), workflow: wf() }]
               }
               if (table === schema.workflowSchedule)
@@ -110,8 +114,8 @@ vi.mock('@tradinggoose/db', async () => {
                   : [schedule()]
               if (table === schema.chat) {
                 if (selection?.chat) return [{ chat: deployment(), workflowWorkspaceId: 'ws' }]
-                expect(compiled).toContain('owner_id')
-                expect(new PgDialect().sqlToQuery(condition).params).toContain('admin')
+                expect(compiled?.sql).toContain('owner_id')
+                expect(compiled?.params).toContain('admin')
                 return state.personal || state.grant === 'admin' ? [deployment()] : []
               }
               throw new Error(`Unexpected table ${getTableName(table as any)}`)

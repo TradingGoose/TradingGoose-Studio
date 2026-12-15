@@ -4,6 +4,7 @@ import {
   type QueryClient,
   useQuery,
 } from '@tanstack/react-query'
+import { refreshWorkspaceAccess } from '@/hooks/use-workspace-permissions'
 
 /**
  * Query key factories for workspace-related queries
@@ -114,15 +115,13 @@ export const workspaceMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) =>
-        Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.adminLists(),
-          }),
-        ]),
+      onSuccess: (_data, { workspaceId, billingOwner }) => {
+        if (billingOwner) refreshWorkspaceAccess([workspaceId])
+        return Promise.all([
+          queryClient.invalidateQueries({ queryKey: workspaceKeys.detail(workspaceId) }),
+          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
+        ])
+      },
     })
   },
 }
@@ -152,54 +151,28 @@ async function fetchAdminWorkspaces(userId: string | undefined): Promise<AdminWo
     throw new Error('Failed to fetch workspaces')
   }
 
-  const workspacesData = await workspacesResponse.json()
-  const allUserWorkspaces = workspacesData.workspaces || []
-
-  const permissionPromises = allUserWorkspaces.map(
-    async (workspace: {
+  const {
+    workspaces,
+  }: {
+    workspaces: Array<{
       id: string
       name: string
-      isOwner?: boolean
-      ownerId?: string
-      billingOwner?: WorkspaceBillingOwner
-    }) => {
-      try {
-        const permissionResponse = await fetch(`/api/workspaces/${workspace.id}/permissions`)
-        if (!permissionResponse.ok) {
-          return null
-        }
-        const permissionData = await permissionResponse.json()
-        return { workspace, permissionData }
-      } catch (error) {
-        return null
-      }
-    }
-  )
+      ownerId: string
+      billingOwner: WorkspaceBillingOwner
+      permissions: 'admin' | 'write' | 'read'
+    }>
+  } = await workspacesResponse.json()
 
-  const results = await Promise.all(permissionPromises)
-
-  const adminWorkspaces: AdminWorkspace[] = []
-  for (const result of results) {
-    if (!result) continue
-
-    const { workspace, permissionData } = result
-    const hasAdminAccess = permissionData.currentUserPermission === 'admin'
-
-    const isOwner = workspace.isOwner || workspace.ownerId === userId
-
-    if (hasAdminAccess || isOwner) {
-      adminWorkspaces.push({
-        id: workspace.id,
-        name: workspace.name,
-        isOwner,
-        ownerId: workspace.ownerId,
-        billingOwner: workspace.billingOwner,
-        canInvite: true,
-      })
-    }
-  }
-
-  return adminWorkspaces
+  return workspaces
+    .filter((ws) => ws.permissions === 'admin')
+    .map(({ id, name, ownerId, billingOwner }) => ({
+      id,
+      name,
+      ownerId,
+      billingOwner,
+      isOwner: billingOwner.type === 'user' && ownerId === userId,
+      canInvite: true,
+    }))
 }
 
 /**

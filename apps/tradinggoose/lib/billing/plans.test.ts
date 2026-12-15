@@ -5,8 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 describe('getPlans', () => {
   const getResolvableStripeBillingTiersMock = vi.fn()
-  const getTierIncludedUsageLimitMock = vi.fn()
-  const parseBillingAmountMock = vi.fn()
+  const getTierUsageAllowanceUsdMock = vi.fn()
 
   const originalNextPhase = process.env.NEXT_PHASE
 
@@ -14,13 +13,11 @@ describe('getPlans', () => {
     vi.resetModules()
     vi.clearAllMocks()
     getResolvableStripeBillingTiersMock.mockReset()
-    getTierIncludedUsageLimitMock.mockReset()
-    parseBillingAmountMock.mockReset()
+    getTierUsageAllowanceUsdMock.mockReset()
 
     vi.doMock('@/lib/billing/tiers', () => ({
       getResolvableStripeBillingTiers: getResolvableStripeBillingTiersMock,
-      getTierIncludedUsageLimit: getTierIncludedUsageLimitMock,
-      parseBillingAmount: parseBillingAmountMock,
+      getTierUsageAllowanceUsd: getTierUsageAllowanceUsdMock,
     }))
   })
 
@@ -62,8 +59,7 @@ describe('getPlans', () => {
         monthlyPriceUsd: '49',
       },
     ])
-    getTierIncludedUsageLimitMock.mockReturnValue(25)
-    parseBillingAmountMock.mockReturnValue(49)
+    getTierUsageAllowanceUsdMock.mockReturnValue(25)
 
     const { getPlans } = await import('./plans')
 
@@ -77,5 +73,14 @@ describe('getPlans', () => {
         },
       },
     ])
+  })
+
+  it('preserves a configured zero allowance on a paid tier', async () => {
+    getResolvableStripeBillingTiersMock.mockResolvedValue([
+      { id: 'personal', stripeMonthlyPriceId: 'price_personal', monthlyPriceUsd: '49' },
+    ])
+    getTierUsageAllowanceUsdMock.mockReturnValue(0)
+    const { getPlans } = await import('./plans')
+    expect((await getPlans())[0].limits.cost).toBe(0)
   })
 })

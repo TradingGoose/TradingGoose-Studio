@@ -252,6 +252,7 @@ export async function processDocumentAsync(
     actorUserId: payload.userId,
     workspaceId: payload.workspaceId,
     signal,
+    beforeRequest: () => checkDocumentAttempt(attempt),
   }
   scope.signal?.throwIfAborted()
   const startTime = Date.now()
@@ -336,7 +337,6 @@ export async function processDocumentAsync(
 
         logger.info(`[${documentId}] Processing embedding batch ${batchNum}/${totalBatches}`)
 
-        await checkDocumentAttempt(attempt)
         const batchEmbeddings = await generateEmbeddings(
           chunkBatch.map((chunk) => chunk.text),
           { ...scope, runId: `embedding-document:${documentId}:${batchNum}` },

@@ -1,14 +1,12 @@
 import { db, member, permissions, user, workspace } from '@tradinggoose/db'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { getManageableWorkspaces, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
-import {
-  resolveWorkspaceBillingOwnerUpdate,
-  toWorkspaceApiRecord,
-} from '@/lib/workspaces/billing-owner'
+import { buildWorkspaceAccessScope, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import { toWorkspaceApiRecord, updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
+import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 
 const logger = createLogger('OrganizationWorkspacesAPI')
 
@@ -72,62 +70,23 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         )
       }
 
-      const manageableWorkspaces = await getManageableWorkspaces(session.user.id)
-      if (manageableWorkspaces.length === 0) {
-        return NextResponse.json({
-          success: true,
-          data: {
-            workspaces: [],
-            totalCount: 0,
-            filter: 'available',
-          },
+      const rows = await db
+        .select({
+          id: workspace.id,
+          name: workspace.name,
+          ownerId: workspace.ownerId,
+          billingOwnerType: workspace.billingOwnerType,
+          billingOwnerUserId: workspace.billingOwnerUserId,
+          billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
+          createdAt: workspace.createdAt,
         })
-      }
-
-      const manageableWorkspaceIds = manageableWorkspaces.map((item) => item.id)
-      const manageableWorkspaceOwnerIds = Array.from(
-        new Set(manageableWorkspaces.map((item) => item.ownerId))
-      )
-
-      const [workspaceRows, organizationOwnerMemberships] = await Promise.all([
-        db
-          .select({
-            id: workspace.id,
-            name: workspace.name,
-            ownerId: workspace.ownerId,
-            billingOwnerType: workspace.billingOwnerType,
-            billingOwnerUserId: workspace.billingOwnerUserId,
-            billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
-            createdAt: workspace.createdAt,
-          })
-          .from(workspace)
-          .where(inArray(workspace.id, manageableWorkspaceIds)),
-        db
-          .select({ userId: member.userId })
-          .from(member)
-          .where(
-            and(
-              eq(member.organizationId, organizationId),
-              inArray(member.userId, manageableWorkspaceOwnerIds)
-            )
-          ),
-      ])
-
-      const organizationOwnerIds = new Set(organizationOwnerMemberships.map((row) => row.userId))
-
-      const availableWorkspaces = workspaceRows
-        .filter((workspaceRow) => {
-          if (!organizationOwnerIds.has(workspaceRow.ownerId)) {
-            return false
-          }
-
-          return workspaceRow.billingOwnerType === 'user'
-        })
-        .map((workspaceRow) => ({
-          ...toWorkspaceApiRecord(workspaceRow),
-          isOwner: workspaceRow.ownerId === session.user.id,
-          canInvite: true,
-        }))
+        .from(workspace)
+        .where(and(eq(workspace.ownerId, session.user.id), eq(workspace.billingOwnerType, 'user')))
+      const availableWorkspaces = rows.map((row) => ({
+        ...toWorkspaceApiRecord(row),
+        isOwner: true,
+        canInvite: true,
+      }))
 
       logger.info('Retrieved organization-assignable workspaces', {
         organizationId,
@@ -146,7 +105,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     }
 
     if (memberId && hasAdminAccess) {
-      const organizationWorkspaces = await db
+      const scope = buildWorkspaceAccessScope(memberId, workspace.id)
+      const rows = await db
         .select({
           id: workspace.id,
           name: workspace.name,
@@ -155,61 +115,23 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           billingOwnerUserId: workspace.billingOwnerUserId,
           billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
           createdAt: workspace.createdAt,
+          permission: scope.permissionType,
+          joinedAt: permissions.createdAt,
         })
         .from(workspace)
+        .leftJoin(permissions, scope.permissionJoin)
         .where(
           and(
             eq(workspace.billingOwnerType, 'organization'),
-            eq(workspace.billingOwnerOrganizationId, organizationId)
+            eq(workspace.billingOwnerOrganizationId, organizationId),
+            scope.accessFilter
           )
         )
-
-      if (organizationWorkspaces.length === 0) {
-        return NextResponse.json({
-          success: true,
-          data: {
-            workspaces: [],
-            totalCount: 0,
-            filter: 'member',
-            memberId,
-          },
-        })
-      }
-
-      const workspaceIds = organizationWorkspaces.map((workspaceRow) => workspaceRow.id)
-      const permissionRows = await db
-        .select({
-          entityId: permissions.entityId,
-          permissionType: permissions.permissionType,
-          createdAt: permissions.createdAt,
-        })
-        .from(permissions)
-        .where(
-          and(
-            eq(permissions.userId, memberId),
-            eq(permissions.entityType, 'workspace'),
-            inArray(permissions.entityId, workspaceIds)
-          )
-        )
-
-      const permissionByWorkspaceId = new Map(permissionRows.map((row) => [row.entityId, row]))
-
-      const formattedWorkspaces = organizationWorkspaces
-        .filter(
-          (workspaceRow) =>
-            workspaceRow.ownerId === memberId || permissionByWorkspaceId.has(workspaceRow.id)
-        )
-        .map((workspaceRow) => {
-          const permission = permissionByWorkspaceId.get(workspaceRow.id)
-
-          return {
-            ...toWorkspaceApiRecord(workspaceRow),
-            isOwner: workspaceRow.ownerId === memberId,
-            permission: permission?.permissionType ?? 'admin',
-            joinedAt: permission?.createdAt ?? workspaceRow.createdAt,
-            createdAt: workspaceRow.createdAt,
-          }
-        })
+      const formattedWorkspaces = rows.map((row) => ({
+        ...toWorkspaceApiRecord(row),
+        isOwner: false,
+        joinedAt: row.joinedAt ?? row.createdAt,
+      }))
 
       return NextResponse.json({
         success: true,
@@ -316,35 +238,24 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
 
-    const billingOwnerUpdate = await resolveWorkspaceBillingOwnerUpdate({
+    const updatedWorkspace = await updateWorkspaceBillingOwner({
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
+      sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
       billingOwner: {
         type: 'organization',
         organizationId,
       },
     })
 
-    await db
-      .update(workspace)
-      .set({
-        ...billingOwnerUpdate,
-        updatedAt: new Date(),
-      })
-      .where(eq(workspace.id, workspaceId))
-
-    const updatedWorkspace = await db
-      .select()
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .limit(1)
-
     return NextResponse.json({
       success: true,
-      workspace: toWorkspaceApiRecord(updatedWorkspace[0]),
+      workspace: toWorkspaceApiRecord(updatedWorkspace),
     })
   } catch (error) {
+    const realtimeResponse = createSavedEntityErrorResponse(error)
+    if (realtimeResponse) return realtimeResponse
     logger.error('Failed to assign organization billing ownership to workspace', { error })
 
     if (error instanceof z.ZodError) {
@@ -409,35 +320,24 @@ export async function DELETE(
       )
     }
 
-    const billingOwnerUpdate = await resolveWorkspaceBillingOwnerUpdate({
+    const updatedWorkspace = await updateWorkspaceBillingOwner({
       actingUserId: session.user.id,
       workspaceId,
       workspaceOwnerId: existingWorkspace.ownerId,
+      sourceOrganizationId: existingWorkspace.billingOwnerOrganizationId,
       billingOwner: {
         type: 'user',
         userId: existingWorkspace.ownerId,
       },
     })
 
-    await db
-      .update(workspace)
-      .set({
-        ...billingOwnerUpdate,
-        updatedAt: new Date(),
-      })
-      .where(eq(workspace.id, workspaceId))
-
-    const updatedWorkspace = await db
-      .select()
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .limit(1)
-
     return NextResponse.json({
       success: true,
-      workspace: toWorkspaceApiRecord(updatedWorkspace[0]),
+      workspace: toWorkspaceApiRecord(updatedWorkspace),
     })
   } catch (error) {
+    const realtimeResponse = createSavedEntityErrorResponse(error)
+    if (realtimeResponse) return realtimeResponse
     logger.error('Failed to release organization billing ownership from workspace', { error })
 
     if (error instanceof z.ZodError) {

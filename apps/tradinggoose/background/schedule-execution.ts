@@ -1,7 +1,6 @@
 import { db, workflow, workflowSchedule } from '@tradinggoose/db'
 import type { Cron } from 'croner'
 import { and, eq, lte } from 'drizzle-orm'
-import { getApiKeyOwnerUserId } from '@/lib/api-key/service'
 import { readWorkflowExecutionEventState } from '@/lib/execution/workflow-execution-events'
 import { createLogger } from '@/lib/logs/console/logger'
 import { createScheduleCron } from '@/lib/schedules/utils'
@@ -74,7 +73,11 @@ export async function settleScheduleOccurrence(
     )
 }
 
-export async function executeScheduleJob(payload: ScheduleExecutionPayload, signal?: AbortSignal) {
+export async function executeScheduleJob(
+  payload: ScheduleExecutionPayload,
+  actorUserId: string,
+  signal?: AbortSignal
+) {
   const executionId = payload.executionId
   const requestId = executionId.slice(0, 8)
 
@@ -104,15 +107,6 @@ export async function executeScheduleJob(payload: ScheduleExecutionPayload, sign
 
     if (!workflowRecord.workspaceId) {
       logger.warn(`[${requestId}] Workflow ${payload.workflowId} is missing workspaceId`)
-      return
-    }
-
-    const actorUserId = await getApiKeyOwnerUserId(workflowRecord.pinnedApiKeyId)
-
-    if (!actorUserId) {
-      logger.warn(
-        `[${requestId}] Skipping schedule ${payload.scheduleId}: pinned API key required to attribute usage.`
-      )
       return
     }
 

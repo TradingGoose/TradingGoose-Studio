@@ -12,6 +12,15 @@ vi.mock('@trigger.dev/sdk', () => ({
   defineConfig: (config: unknown) => config,
 }))
 vi.mock('@/lib/execution/pending-execution', () => ({
+  isWorkflowPendingExecution: ({
+    executionType,
+    source,
+  }: {
+    executionType: string
+    source?: string
+  }) =>
+    ['workflow', 'webhook', 'schedule'].includes(executionType) ||
+    (executionType === 'monitor' && source === 'monitor:portfolio'),
   withPendingWorkflowExecution: (_id: string, execute: () => Promise<unknown>) => execute(),
 }))
 vi.mock('@/lib/copilot/agent/worker', () => {
@@ -29,7 +38,12 @@ vi.mock('./pending-execution-worker', () => {
       executionType: import('@/lib/execution/pending-execution').PendingExecutionType
     }) => {
       const { executeBackgroundExecution } = await import('./execution-job')
-      return executeBackgroundExecution({ id: pendingExecutionId, executionType, payload: {} })
+      return executeBackgroundExecution({
+        id: pendingExecutionId,
+        executionType,
+        userId: 'actor',
+        payload: {},
+      })
     },
   }
 })

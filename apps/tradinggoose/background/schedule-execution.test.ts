@@ -36,7 +36,6 @@ vi.mock('@tradinggoose/db', () => ({
     delete: mocks.delete,
   },
 }))
-vi.mock('@/lib/api-key/service', () => ({ getApiKeyOwnerUserId: async () => 'actor-1' }))
 vi.mock('@/lib/redis', () => ({
   getRedisClient: () => null,
   getRedisStorageMode: () => 'redis',
@@ -96,7 +95,9 @@ describe('executeScheduleJob', () => {
   )
 
   it('records invalid cron without inventing a replacement next run date', async () => {
-    await expect(executeScheduleJob({ ...payload, cronExpression: 'invalid' })).rejects.toThrow()
+    await expect(
+      executeScheduleJob({ ...payload, cronExpression: 'invalid' }, 'actor-1')
+    ).rejects.toThrow()
     expect(mocks.runPreparedWorkflowExecution).not.toHaveBeenCalled()
     expect(mocks.set).toHaveBeenCalledExactlyOnceWith({
       updatedAt: new Date(payload.now),
@@ -109,7 +110,11 @@ describe('executeScheduleJob', () => {
   it('uses the admitted offset when advancing the configured local schedule', async () => {
     mocks.runPreparedWorkflowExecution.mockResolvedValue({ result: { success: true, output: {} } })
     const signal = new AbortController().signal
-    await executeScheduleJob({ ...payload, cronExpression: '0 9 * * *', utcOffset: -240 }, signal)
+    await executeScheduleJob(
+      { ...payload, cronExpression: '0 9 * * *', utcOffset: -240 },
+      'actor-1',
+      signal
+    )
     expect(mocks.runPreparedWorkflowExecution.mock.calls[0][0].signal).toBe(signal)
     expect(mocks.set).toHaveBeenCalledExactlyOnceWith({
       updatedAt: new Date(payload.now),
@@ -131,7 +136,7 @@ describe('executeScheduleJob', () => {
       })
       if (updateError) mocks.updateWhere.mockRejectedValueOnce(updateError)
 
-      const execution = executeScheduleJob(payload)
+      const execution = executeScheduleJob(payload, 'actor-1')
       if (updateError) await expect(execution).rejects.toBe(updateError)
       else await expect(execution).resolves.toBeUndefined()
 
@@ -160,7 +165,7 @@ describe('executeScheduleJob', () => {
   it('still counts real execution failures and disables at the configured threshold', async () => {
     mocks.runPreparedWorkflowExecution.mockResolvedValue({ result: { success: false, output: {} } })
 
-    await executeScheduleJob(payload)
+    await executeScheduleJob(payload, 'actor-1')
 
     expect(mocks.set).toHaveBeenCalledExactlyOnceWith({
       updatedAt: new Date(payload.now),
@@ -176,7 +181,7 @@ describe('executeScheduleJob', () => {
       result: { success: false, error: 'Usage limit exceeded', output: {} },
       dispatchFailureReason: 'usage_limit_exceeded',
     })
-    await executeScheduleJob(payload)
+    await executeScheduleJob(payload, 'actor-1')
     expect(mocks.set).toHaveBeenCalledExactlyOnceWith({
       updatedAt: new Date(payload.now),
       nextRunAt: mocks.nextRunAt,
@@ -207,7 +212,9 @@ describe('executeScheduleJob', () => {
         throw error
       })
 
-      await expect(executeScheduleJob({ ...payload, cronExpression })).rejects.toBe(error)
+      await expect(executeScheduleJob({ ...payload, cronExpression }, 'actor-1')).rejects.toBe(
+        error
+      )
       expect(mocks.runPreparedWorkflowExecution).toHaveBeenCalledTimes(1)
       expect(mocks.set).toHaveBeenCalledExactlyOnceWith({
         updatedAt: new Date(payload.now),

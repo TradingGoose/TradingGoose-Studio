@@ -1,132 +1,102 @@
-/**
- * @vitest-environment node
- */
-import { NextRequest } from 'next/server'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
+import { DELETE, PUT } from './route'
 
-describe('Organization DELETE route', () => {
-  const mockGetBillingGateState = vi.fn()
-  const selectResults: any[][] = []
-  const deleteMock = vi.fn()
-  const selectMock = vi.fn(() => ({
-    from: vi.fn(() => ({
-      where: vi.fn(() => ({
-        limit: vi.fn(() => selectResults.shift() ?? []),
-      })),
-    })),
-  }))
-  const mockAssertOrganizationCanBeDeleted = vi.fn()
+const { db, tx, updateProfile, canDelete } = vi.hoisted(() => {
+  const reader = () => {
+    const limit = vi.fn().mockResolvedValue([])
+    return { limit, select: vi.fn(() => ({ from: () => ({ where: () => ({ limit }) }) })) }
+  }
+  return {
+    db: reader(),
+    tx: { ...reader(), delete: vi.fn() },
+    updateProfile: vi.fn(),
+    canDelete: vi.fn(),
+  }
+})
+vi.mock('@tradinggoose/db', async () => ({ ...(await import('@tradinggoose/db/schema')), db }))
+vi.mock('@/lib/auth', () => ({
+  createProfileAuth: () => ({ api: { updateOrganization: updateProfile } }),
+  getSession: async () => ({ user: { id: 'user-1' } }),
+}))
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: (target: unknown, write: (store: typeof tx) => unknown) => {
+    expect(target).toEqual({ organizationId: 'org-B' })
+    return write(tx)
+  },
+}))
+vi.mock('@/lib/billing/validation/seat-management', () => ({}))
+vi.mock('@/lib/workspaces/billing-owner', () => ({ assertOrganizationCanBeDeleted: canDelete }))
 
+describe('Organization profile and DELETE routes', () => {
+  const request = jsonRoute({ PUT, DELETE }, { id: 'org-B' })
   beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-    selectResults.length = 0
-
-    vi.doMock('@tradinggoose/db', () => ({
-      db: {
-        select: selectMock,
-        delete: deleteMock,
-      },
-      member: {
-        id: 'member.id',
-        userId: 'member.userId',
-        organizationId: 'member.organizationId',
-        role: 'member.role',
-      },
-      organization: {
-        id: 'organization.id',
-        name: 'organization.name',
-        slug: 'organization.slug',
-        logo: 'organization.logo',
-        createdAt: 'organization.createdAt',
-        updatedAt: 'organization.updatedAt',
-      },
-    }))
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({
-        user: {
-          id: 'user-1',
-          email: 'admin@example.com',
-          name: 'Admin',
-        },
-      }),
-    }))
-
-    vi.doMock('@/lib/billing/settings', () => ({
-      getBillingGateState: mockGetBillingGateState,
-    }))
-
-    vi.doMock('@/lib/billing/validation/seat-management', () => ({
-      getOrganizationSeatAnalytics: vi.fn(),
-      getOrganizationSeatInfo: vi.fn(),
-      updateOrganizationSeats: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn(() => ({
-        debug: vi.fn(),
-        error: vi.fn(),
-        info: vi.fn(),
-        warn: vi.fn(),
-      })),
-    }))
-
-    vi.doMock('@/lib/workspaces/billing-owner', () => ({
-      assertOrganizationCanBeDeleted: mockAssertOrganizationCanBeDeleted,
-    }))
-
-    mockGetBillingGateState.mockResolvedValue({
-      billingEnabled: true,
-      stripeConfigured: true,
-    })
-  })
-
-  afterEach(() => {
     vi.clearAllMocks()
   })
+  it.each(['owner', 'admin'])(
+    'A10 %s updates the explicit team through native profile sync without changing its slug',
+    async (role) => {
+      db.limit.mockResolvedValueOnce([{ role }])
+      updateProfile.mockResolvedValueOnce({
+        id: 'org-B',
+        name: 'New name',
+        logo: '/team.png',
+        slug: 'unchanged-slug',
+      })
+      const data = await request('PUT', 200, { name: ' New name ', logo: '/team.png' })
+      expect(updateProfile).toHaveBeenCalledExactlyOnceWith({
+        headers: expect.any(Headers),
+        body: { organizationId: 'org-B', data: { name: 'New name', logo: '/team.png' } },
+      })
+      expect(data.data.slug).toBe('unchanged-slug')
+    }
+  )
 
-  it('blocks deleting an organization while workspaces are still billed to it', async () => {
-    mockAssertOrganizationCanBeDeleted.mockRejectedValue(
-      new Error('Cannot delete an organization while workspaces are billed to it')
-    )
-    selectResults.push([{ id: 'member-1', role: 'owner' }])
+  it.each(['absent', 'member'])(
+    'A10 rejects team profile edits without current owner/admin membership: %j',
+    async (role) => {
+      db.limit.mockResolvedValueOnce(role === 'absent' ? [] : [{ role }])
+      await request('PUT', 403, { name: 'New name' })
+      expect(updateProfile).not.toHaveBeenCalled()
+    }
+  )
 
-    const { DELETE } = await import('./route')
-    const response = await DELETE(
-      new NextRequest('http://localhost/api/organizations/org-1', {
-        method: 'DELETE',
-      }),
-      { params: Promise.resolve({ id: 'org-1' }) }
-    )
-
-    expect(response.status).toBe(409)
-    expect(await response.json()).toEqual({
-      error: 'Cannot delete an organization while workspaces are billed to it',
+  it('S4 trims the explicit slug once before native profile update', async () => {
+    db.limit.mockResolvedValueOnce([{ role: 'admin' }])
+    updateProfile.mockResolvedValueOnce({ id: 'org-B', name: 'New name', slug: 'chosen_team-2' })
+    await request('PUT', 200, { name: ' New name ', slug: ' chosen_team-2 ' })
+    expect(updateProfile).toHaveBeenCalledExactlyOnceWith({
+      headers: expect.any(Headers),
+      body: { organizationId: 'org-B', data: { name: 'New name', slug: 'chosen_team-2' } },
     })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1')
+    expect(db.select).toHaveBeenCalledOnce()
   })
 
-  it('blocks deleting an organization while it still has a billing subscription', async () => {
-    mockAssertOrganizationCanBeDeleted.mockRejectedValue(
-      new Error('Cannot delete an organization while it still has a billing subscription')
-    )
-    selectResults.push([{ id: 'member-1', role: 'owner' }])
+  it.each(['', 'UPPER', 'invalid slug'])(
+    'S1 rejects invalid profile slug %j before native update',
+    async (slug) => {
+      db.limit.mockResolvedValueOnce([{ role: 'owner' }])
+      await request('PUT', 400, { slug })
+      expect(updateProfile).not.toHaveBeenCalled()
+    }
+  )
 
-    const { DELETE } = await import('./route')
-    const response = await DELETE(
-      new NextRequest('http://localhost/api/organizations/org-1', {
-        method: 'DELETE',
-      }),
-      { params: Promise.resolve({ id: 'org-1' }) }
-    )
-
-    expect(response.status).toBe(409)
-    expect(await response.json()).toEqual({
-      error: 'Cannot delete an organization while it still has a billing subscription',
-    })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockAssertOrganizationCanBeDeleted).toHaveBeenCalledWith('org-1')
+  it.each([
+    [
+      'workspaces are still billed to it',
+      'Cannot delete an organization while workspaces are billed to it',
+    ],
+    [
+      'it still has a billing subscription',
+      'Cannot delete an organization while it still has a billing subscription',
+    ],
+  ])('blocks deleting an organization while %s', async (_, error) => {
+    canDelete.mockRejectedValueOnce(new Error(error))
+    tx.limit.mockResolvedValueOnce([{ id: 'member-1', role: 'owner' }])
+    expect(await request('DELETE', 409)).toEqual({ error })
+    expect(tx.select).toHaveBeenCalledOnce()
+    expect(db.select).not.toHaveBeenCalled()
+    expect(tx.delete).not.toHaveBeenCalled()
+    expect(canDelete).toHaveBeenCalledExactlyOnceWith('org-B', tx)
   })
 })

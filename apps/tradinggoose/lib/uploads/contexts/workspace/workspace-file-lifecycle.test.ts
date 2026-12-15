@@ -548,12 +548,30 @@ it.each([
   'folder/%252e%252e/private',
   'folder/%255cprivate',
   '%2fprivate',
+  'report%2f..%2fprivate',
+  'report%252f..%255cprivate',
+  'report%5C..%5cprivate',
+  'report%2F%252e./private',
+  '1730000000000-report%2F%252e.%2Fprivate',
+  'report%2F',
+  key.replace('/', '%2F'),
+  key.replace('/', '%252f'),
 ])('E1 preserves invalid terminal-path rejection through nested proxies: %s', (path) => {
   expect(() => assertStorageReferenceAccess(proxy(proxy(path)))).toThrow('denied')
 })
 
-it.each(['report%25.txt', 'report%2e.txt', 'a%2E%252eb.txt'])(
-  'downloads and attaches the exact general S3 upload key for %s',
+const literalS3Filenames = [
+  'report%25.txt',
+  'report%2e.txt',
+  'a%2E%252eb.txt',
+  'report%2f.txt',
+  'report%2F.txt',
+  'report%252f.txt',
+  'report%5c.txt',
+  'report%00.txt',
+]
+it.each(literalS3Filenames)(
+  'signs, attaches and serves the exact general S3 upload key for %s',
   async (name) => {
     f.provider = 's3'
     const send = vi.spyOn(S3Client.prototype, 'send').mockResolvedValue(undefined)
@@ -564,17 +582,23 @@ it.each(['report%25.txt', 'report%2e.txt', 'a%2E%252eb.txt'])(
     )
     expect(response.status).toBe(200)
     const logger = createLogger('test')
-    const file = processSingleFileToUserFile(await response.json(), 'request', logger)
+    const uploaded = await response.json()
+    const file = processSingleFileToUserFile(uploaded, 'request', logger)
     expect(file.key).toContain(`-${name}`)
     expect(send.mock.calls[0][0]).toMatchObject({ input: { Key: file.key } })
-    await issue('generic', file.key)
-    expect(f.s3).toHaveBeenLastCalledWith(file.key, expect.any(Object), 300)
+    for (const literal of [file.key, name]) {
+      await issue('generic', literal)
+      expect(f.s3).toHaveBeenLastCalledWith(literal, expect.any(Object), 300)
+    }
     const bytes = await downloadFileFromStorage(file, 'request', logger, {
       actorUserId: 'issuer',
       signal: new AbortController().signal,
     })
     expect(bytes.toString()).toBe('content')
     expect(f.s3Read).toHaveBeenCalledExactlyOnceWith(file.key, expect.any(Object))
+    const served = await get(uploaded.path)
+    expect(await served.text()).toBe('content')
+    expect(f.s3Read).toHaveBeenLastCalledWith(file.key, expect.any(Object))
   }
 )
 

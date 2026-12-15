@@ -256,7 +256,6 @@ export async function getSimplifiedBillingSummary(
   isPaid: boolean
   status: string | null
   seats: number | null
-  metadata: any
   stripeSubscriptionId: string | null
   periodEnd: Date | string | null
   cancelAtPeriodEnd?: boolean
@@ -392,7 +391,6 @@ export async function getSimplifiedBillingSummary(
         isPaid,
         status: exposedSubscription?.status || null,
         seats: exposedSubscription ? licensedSeats : null,
-        metadata: exposedSubscription?.metadata || null,
         stripeSubscriptionId: exposedSubscription?.stripeSubscriptionId || null,
         periodEnd: exposedSubscription?.periodEnd || null,
         cancelAtPeriodEnd: exposedSubscription?.cancelAtPeriodEnd || undefined,
@@ -484,7 +482,6 @@ export async function getSimplifiedBillingSummary(
       isPaid,
       status: exposedSubscription?.status || null,
       seats: exposedSubscription?.seats || null,
-      metadata: exposedSubscription?.metadata || null,
       stripeSubscriptionId: exposedSubscription?.stripeSubscriptionId || null,
       periodEnd: exposedSubscription?.periodEnd || null,
       cancelAtPeriodEnd: exposedSubscription?.cancelAtPeriodEnd || undefined,
@@ -537,7 +534,6 @@ function getDisabledBillingSummary(type: 'individual' | 'organization') {
     isPaid: false,
     status: null,
     seats: null,
-    metadata: null,
     stripeSubscriptionId: null,
     periodEnd: null,
     // Usage details

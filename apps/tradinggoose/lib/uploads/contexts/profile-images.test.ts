@@ -9,6 +9,7 @@ import { PgDialect } from 'drizzle-orm/pg-core'
 import { decodeJwt, SignJWT } from 'jose'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { auth } from '@/lib/auth'
 import { env } from '@/lib/env'
 import { createUploadToken } from '@/lib/uploads/core/upload-token'
 import { MAX_FILE_SIZE } from '@/lib/uploads/utils/validation'
@@ -23,10 +24,15 @@ import {
   validateNativeProfileImage,
 } from './profile-images'
 
+vi.hoisted(() => {
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
+  vi.stubEnv('BETTER_AUTH_SECRET', 'mock-only-profile-image-authorization')
+})
 const f = vi.hoisted(() => ({
   provider: 'local',
   actor: 'u' as string | null,
   rows: [] as unknown[][],
+  tables: {} as Record<string, any[]>,
   commit: vi.fn(),
   size: vi.fn(),
   advisory: vi.fn(),
@@ -36,16 +42,21 @@ const f = vi.hoisted(() => ({
   remove: vi.fn(),
   lock: vi.fn(),
 }))
-vi.mock('@/lib/auth', () => ({
+vi.mock('@/lib/auth', async (original) => ({
+  ...(await original<typeof import('@/lib/auth')>()),
   getSession: () => (f.actor ? { user: { id: f.actor } } : null),
+}))
+vi.mock('better-auth/adapters/drizzle', () => ({
+  drizzleAdapter: (store: { authAdapter: unknown }) => store.authAdapter,
 }))
 function saveImage() {
   if (f.failSave) throw new Error('Save failed')
-  return { id: 'u', image: f.newImage, logo: f.newImage }
+  return { id: 'u', image: f.newImage }
 }
 vi.mock('@tradinggoose/db', async () => {
   const schema = await import('@tradinggoose/db/schema')
   const db = {
+    authAdapter: (await import('better-auth/adapters/memory')).memoryAdapter(f.tables),
     select: () => ({
       from: () => ({
         where: () => {
@@ -80,6 +91,21 @@ vi.mock('@tradinggoose/db', async () => {
   }
   return { ...schema, db }
 })
+vi.mock('@/lib/organization/admission', () => ({
+  withOrganizationAdmission: async (
+    _target: unknown,
+    write: Parameters<typeof db.transaction>[0]
+  ) => {
+    return (await auth.$context).adapter.transaction((adapter) => {
+      const update = adapter.update
+      adapter.update = (input) => {
+        if (f.failSave && input.model === 'organization') throw new Error('Save failed')
+        return update(input)
+      }
+      return db.transaction((tx) => write(Object.assign(tx, { authAdapter: () => adapter })))
+    })
+  },
+}))
 vi.mock('@/lib/uploads/core/setup', () => ({ getStorageProvider: () => f.provider }))
 vi.mock('@/lib/uploads/core/setup.server', () => ({}))
 vi.mock('@/lib/uploads/core/storage-client', () => ({
@@ -89,6 +115,7 @@ vi.mock('@/lib/uploads/core/storage-service', () => ({
   deleteFile: f.remove,
   getProfileImageSize: f.size,
 }))
+vi.mock('@/lib/billing/plans', () => ({ getBetterAuthPlansConfig: () => [] }))
 vi.mock('@/lib/billing/validation/seat-management', () => ({}))
 vi.mock('@/lib/workspaces/billing-owner', () => ({}))
 vi.mock('@/lib/workflows/utils', () => ({}))
@@ -100,7 +127,6 @@ beforeEach(() => {
   f.rows = []
   f.failSave = false
   f.failCommit = false
-  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   f.size.mockReset().mockResolvedValue(4)
   f.advisory.mockReset()
   f.newImage = profileImagePath('new.png')
@@ -131,15 +157,18 @@ const removeDraft = (receipt: string) =>
     })
   )
 
-function saveProfile(owner: string, image: unknown, receipt?: string) {
-  const request = new NextRequest('http://localhost/profile', {
-    method: owner === 'account' ? 'PATCH' : 'PUT',
-    headers: receipt ? { 'x-profile-upload': receipt } : {},
-    body: JSON.stringify({ image, logo: image }),
-  })
-  return owner === 'account'
-    ? PATCH(request)
-    : PUT(request, { params: Promise.resolve({ id: 'team' }) })
+async function profileEditor(owner: string) {
+  const native = owner === 'team' ? await profileAuth() : undefined
+  return (image: unknown, receipt?: string) => {
+    const headers = new Headers(native?.headers)
+    if (receipt) headers.set('x-profile-upload', receipt)
+    const request = new NextRequest('http://localhost/profile', {
+      method: native ? 'PUT' : 'PATCH',
+      headers,
+      body: JSON.stringify(native ? { name: 'Edited', slug: 'edited', logo: image } : { image }),
+    })
+    return native ? PUT(request, { params: Promise.resolve({ id: 'team' }) }) : PATCH(request)
+  }
 }
 
 it.each(['account', 'team'])(
@@ -150,9 +179,10 @@ it.each(['account', 'team'])(
     const alias = image.replace('serve/', 'ser\tve\\').replace('new', 'n%65w')
     const repeated = '/api//files///serve//azure//new.png//?context=profile-pictures'
     const receipt = await uploadReceipt({ provider: 'azure' })
+    const saveProfile = await profileEditor(owner)
     const save = (value: unknown, token?: string) => {
       if (owner === 'team') f.rows.push([{ role: 'admin' }])
-      return saveProfile(owner, value, token)
+      return saveProfile(value, token)
     }
     for (const invalid of [{}, false, 0]) expect((await save(invalid)).status).toBe(400)
     for (const invalid of [
@@ -202,9 +232,20 @@ it.each(
     f.failSave = outcome === 'save-failed'
     f.failCommit = outcome === 'commit-failed'
     if (outcome === 'cleanup-failed') f.remove.mockRejectedValueOnce(new Error('Cleanup failed'))
-    const response = await saveProfile(owner, f.newImage, await uploadReceipt())
+    const save = await profileEditor(owner)
+    const editedAt = new Date()
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(editedAt)
+    const response = await save(f.newImage, await uploadReceipt())
     expect(response.status).toBe(f.failSave || f.failCommit ? 500 : 200)
     if (owner === 'account') expect(f.lock).toHaveBeenCalledWith('no key update')
+    else {
+      expect(f.tables.organization[0]).toMatchObject(
+        f.failSave || f.failCommit
+          ? { name: 'Team', slug: 'team', logo: previous, updatedAt: new Date(0) }
+          : { name: 'Edited', slug: 'edited', logo: f.newImage, updatedAt: editedAt }
+      )
+      if (response.ok) expect((await response.json()).data.updatedAt).toBe(editedAt.toISOString())
+    }
     if (outcome === 'saved' || outcome === 'cleanup-failed') {
       expect(f.commit).toHaveBeenCalledBefore(f.remove)
       expect(f.remove).toHaveBeenCalledExactlyOnceWith({
@@ -279,14 +320,21 @@ it.each([
   expect(f.remove).not.toHaveBeenCalled()
 })
 
-async function editor(entry: string) {
+async function profileAuth() {
   const previous = profileImagePath('old.png')
-  const tables: Record<string, any[]> = {
+  const tables = Object.assign(f.tables, {
     user: [
       { id: 'u', name: 'User', email: 'user@example.test', image: previous, emailVerified: true },
     ],
     organization: [
-      { id: 'team', name: 'Team', slug: 'team', logo: previous, createdAt: new Date() },
+      {
+        id: 'team',
+        name: 'Team',
+        slug: 'team',
+        logo: previous,
+        createdAt: new Date(0),
+        updatedAt: new Date(0),
+      },
     ],
     member: [
       { id: 'm', organizationId: 'team', userId: 'u', role: 'owner', createdAt: new Date() },
@@ -294,10 +342,10 @@ async function editor(entry: string) {
     session: [],
     account: [],
     invitation: [],
-  }
+  })
   const auth = betterAuth({
     baseURL: 'http://localhost:3000',
-    secret: 'mock-only-profile-image-authorization',
+    secret: process.env.BETTER_AUTH_SECRET,
     database: memoryAdapter(tables),
     databaseHooks: {
       user: {
@@ -308,6 +356,11 @@ async function editor(entry: string) {
     plugins: [organization({ organizationHooks: organizationProfileImageHooks() }), testUtils()],
   })
   const { headers } = await (await auth.$context).test.login({ userId: 'u' })
+  return { auth, headers, tables, previous }
+}
+
+async function editor(entry: string) {
+  const { auth, headers, tables, previous } = await profileAuth()
   async function save(image: string, receipt?: string) {
     const requestHeaders = new Headers(headers)
     requestHeaders.set('content-type', 'application/json')

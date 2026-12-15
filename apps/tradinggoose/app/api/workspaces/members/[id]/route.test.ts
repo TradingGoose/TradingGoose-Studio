@@ -1,219 +1,335 @@
-/**
- * @vitest-environment node
- */
+/** @vitest-environment node */
+import { drizzle } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { DELETE as leave } from '@/app/api/organizations/[id]/members/[memberId]/route'
+import { PATCH } from '../../[id]/permissions/route'
+import { GET as accept } from '../../invitations/[invitationId]/route'
+import { POST as invite } from '../../invitations/route'
+import { POST as add } from '../route'
+import { DELETE } from './route'
 
-async function deleteMember(userId: string) {
-  const { DELETE } = await import('./route')
-  return DELETE(
-    new NextRequest(`http://localhost/api/workspaces/members/${userId}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ workspaceId: 'workspace-1' }),
-    }),
-    { params: Promise.resolve({ id: userId }) }
-  )
+const f = vi.hoisted(() => ({
+  transaction: vi.fn(),
+  read: vi.fn(),
+  email: vi.fn(),
+  drain: vi.fn(),
+}))
+vi.mock('@tradinggoose/db', async () => ({
+  ...(await import('@tradinggoose/db/schema')),
+  db: Object.assign((await import('drizzle-orm/pg-proxy')).drizzle(f.read), {
+    transaction: f.transaction,
+  }),
+  organizationAdmissionDb: { transaction: f.transaction },
+}))
+vi.mock('@/lib/auth', () => ({
+  getSession: () => ({ user: { id: 'actor', email: 'actor@example.test' } }),
+}))
+vi.mock('@/lib/dashboard-layouts/operations', () => ({
+  provisionDashboardLayoutForWorkspaceUserInTx: vi.fn(),
+}))
+vi.mock('@/lib/billing/core/billing', () => ({}))
+vi.mock('@/lib/billing/core/organization', () => ({}))
+vi.mock('@/lib/billing/core/usage', () => ({}))
+vi.mock('@/lib/billing/tiers', () => ({}))
+vi.mock('@/lib/env', () => ({
+  env: { INTERNAL_API_SECRET: 'fixture' },
+  getInternalRealtimeUrl: () => 'http://socket.test',
+}))
+vi.mock('@/lib/email/mailer', () => ({ sendEmail: f.email }))
+vi.mock('@/lib/email/locale', () => ({ resolveEmailLocale: () => 'en' }))
+vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://example.test' }))
+vi.mock('@/components/emails/render-email', () => ({
+  getEmailSubject: () => 'Invite',
+  renderWorkspaceInvitationEmail: () => 'Email',
+}))
+
+const team = ['ws', 'Workspace', 'original', 'organization', null, 'team']
+const personal = ['ws', 'Workspace', 'owner', 'user', 'payer', null]
+let source: typeof team
+let member: boolean
+let grants: Map<string, string>
+let pending: boolean
+let held: boolean
+const acquired = vi.fn()
+const beforeInsert = vi.fn()
+const blocked = vi.fn()
+const commit = vi.fn()
+const read = (sql: string, params: unknown[], explicit = grants.get('actor')) => {
+  if (sql.includes('workspace_member_candidates'))
+    return [
+      [
+        'actor',
+        'actor@example.test',
+        null,
+        member ? 'admin' : explicit,
+        explicit ?? null,
+        member ? 'organization' : 'workspace',
+      ],
+    ]
+  if (sql.includes('from "workspace"')) return [source]
+  if (sql.includes('from "permissions"')) {
+    const grant = grants.get(String(params[0]))
+    return grant ? [[grant]] : []
+  }
+  if (sql.includes('from "member"')) return member ? [['admin']] : []
+  if (sql.includes('from "user"')) return [['actor']]
+  if (sql.includes('from "workspace_invitation"')) return []
+  throw new Error(sql)
 }
 
-describe('Workspace member DELETE route', () => {
-  const selectResults: any[][] = []
-  const deleteWhereMock = vi.fn()
-  const deleteMock = vi.fn(() => ({
-    where: deleteWhereMock,
-  }))
-  const selectMock = vi.fn(() => ({
-    from: vi.fn(() => ({
-      where: vi.fn(() => {
-        const rows = selectResults.shift() ?? []
-
-        return {
-          limit: vi.fn(() => rows),
-          then: (
-            onFulfilled: (value: any[]) => unknown,
-            onRejected?: (reason: unknown) => unknown
-          ) => Promise.resolve(rows).then(onFulfilled, onRejected),
+beforeEach(() => {
+  vi.resetAllMocks()
+  source = team
+  member = true
+  grants = new Map([['other', 'read']])
+  pending = held = false
+  f.email.mockImplementation(() => ({ success: pending && !held }))
+  f.drain.mockImplementation(() => Response.json({ success: true }))
+  vi.stubGlobal('fetch', f.drain)
+  f.read.mockImplementation(async (sql, params) => ({ rows: read(sql, params) }))
+  f.transaction.mockImplementation(async (work) => {
+    let ownsTeam = false
+    let locked = false
+    let actorGrant: string | undefined
+    let apply: (() => void) | undefined
+    const tx = drizzle(async (sql, params) => {
+      if (sql.includes('pg_try_advisory_xact_lock')) {
+        expect(params).toEqual([1910620202, 'team'])
+        if (held) {
+          blocked()
+          return { rows: [{ acquired: false }] }
         }
-      }),
-    })),
-  }))
-  const mockHasWorkspaceAdminAccess = vi.fn()
-  const mockRunYjsDrainFencedTransaction = vi.fn()
-  const mockCreateSavedEntityErrorResponse = vi.fn()
-
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-    selectResults.length = 0
-
-    vi.doMock('@tradinggoose/db', () => ({
-      db: {
-        select: selectMock,
-        delete: deleteMock,
-      },
-      permissions: {
-        userId: 'permissions.userId',
-        entityType: 'permissions.entityType',
-        entityId: 'permissions.entityId',
-        permissionType: 'permissions.permissionType',
-      },
-      workspace: {
-        id: 'workspace.id',
-        ownerId: 'workspace.ownerId',
-        billingOwnerType: 'workspace.billingOwnerType',
-        billingOwnerUserId: 'workspace.billingOwnerUserId',
-      },
-    }))
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({
-        user: {
-          id: 'user-1',
-          email: 'admin@example.com',
-          name: 'Admin',
-        },
-      }),
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn(() => ({
-        error: vi.fn(),
-      })),
-    }))
-
-    vi.doMock('@/lib/permissions/utils', () => ({
-      hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
-    }))
-
-    vi.doMock('@/lib/workspaces/billing-owner', () => ({
-      assertWorkspaceBillingOwnerCanBeRemoved: vi.fn(
-        ({ billingOwnerType, billingOwnerUserId, userId }: Record<string, string | null>) => {
-          if (billingOwnerType === 'user' && billingOwnerUserId === userId) {
-            throw new Error(
-              'Cannot remove the workspace billing owner. Please reassign billing first.'
-            )
-          }
+        ownsTeam = held = true
+        await acquired()
+        return { rows: [{ acquired: true }] }
+      }
+      if (sql.includes('set_config')) return { rows: [] }
+      if (source === team) expect(ownsTeam).toBe(true)
+      if (sql.includes('pg_advisory_xact_lock')) {
+        expect(params[1]).toBe('workspace:ws')
+        return { rows: [] }
+      }
+      if (sql.includes('not exists')) return { rows: [['ws', !grants.has('actor')]] }
+      if (sql.startsWith('select "id", "user_id", "role"'))
+        return { rows: [['id', 'actor', 'admin']] }
+      if (sql.startsWith('delete from "member"')) {
+        apply = () => {
+          member = false
         }
-      ),
-    }))
-
-    vi.doMock('@/lib/yjs/server/snapshot-bridge', () => ({
-      runYjsDrainFencedTransaction: mockRunYjsDrainFencedTransaction,
-    }))
-
-    vi.doMock('@/app/api/saved-entity-error-response', () => ({
-      createSavedEntityErrorResponse: mockCreateSavedEntityErrorResponse,
-    }))
-
-    mockHasWorkspaceAdminAccess.mockResolvedValue(true)
-    mockRunYjsDrainFencedTransaction.mockImplementation(
-      async (_target: unknown, operation: (tx: unknown) => Promise<unknown>) =>
-        operation({ delete: deleteMock })
-    )
-    mockCreateSavedEntityErrorResponse.mockReturnValue(null)
-  })
-
-  afterEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it('blocks removing the workspace billing owner until billing is reassigned', async () => {
-    selectResults.push([
-      {
-        ownerId: 'user-1',
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'user-2',
-      },
-    ])
-    const response = await deleteMember('user-2')
-
-    expect(response.status).toBe(400)
-    expect(await response.json()).toEqual({
-      error: 'Cannot remove the workspace billing owner. Please reassign billing first.',
+        return { rows: [['id']] }
+      }
+      if (sql.startsWith('select "role"') || sql.startsWith('select "permission_type"'))
+        return { rows: read(sql, params) }
+      if (sql.includes('for no key update')) locked = true
+      expect(locked).toBe(true)
+      if (sql.startsWith('select')) return { rows: read(sql, params, actorGrant) }
+      if (sql.startsWith('delete from "permissions"'))
+        apply = () => {
+          grants.delete(params[0])
+        }
+      else if (sql.startsWith('insert into "permissions"')) {
+        await beforeInsert()
+        const prior = grants.get(params[1])
+        if (prior) expect(sql).toContain('"permission_type" = excluded.permission_type')
+        const tier = params[4]
+        actorGrant = tier
+        apply = () => grants.set(params[1], tier)
+      } else if (sql.startsWith('update "permissions"'))
+        apply = () => {
+          grants.set(params[2], params[0])
+        }
+      else if (sql.startsWith('insert into "workspace_invitation"'))
+        apply = () => {
+          pending = true
+        }
+      else throw new Error(sql)
+      return { rows: [['id']] }
     })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockHasWorkspaceAdminAccess).toHaveBeenCalledWith('user-1', 'workspace-1')
+    try {
+      const result = await work(tx)
+      if (apply) {
+        commit()
+        apply()
+      }
+      return result
+    } finally {
+      if (ownsTeam) held = false
+    }
   })
+})
+afterEach(() => vi.unstubAllGlobals())
 
-  it('blocks removing the canonical workspace owner', async () => {
-    selectResults.push([
-      {
-        ownerId: 'user-2',
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'user-1',
-      },
-    ])
-
-    const response = await deleteMember('user-2')
-
-    expect(response.status).toBe(400)
-    expect(await response.json()).toEqual({ error: 'Cannot remove the workspace owner' })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockHasWorkspaceAdminAccess).toHaveBeenCalledWith('user-1', 'workspace-1')
+const request = (method: string, body: object = {}) =>
+  new NextRequest('http://localhost/workspaces', {
+    method,
+    body: JSON.stringify({ workspaceId: 'ws', ...body }),
   })
+const remove = (id: string) => DELETE(request('DELETE'), { params: Promise.resolve({ id }) })
+const revoke = () =>
+  leave(request('DELETE'), { params: Promise.resolve({ id: 'team', memberId: 'actor' }) })
+const mutations = {
+  add: () => add(request('POST', { userEmail: 'actor@example.test', permission: 'admin' })),
+  invite: () => invite(request('POST', { email: 'actor@example.test', permission: 'admin' })),
+  patch: (permissions = 'admin') =>
+    PATCH(request('PATCH', { updates: [{ userId: 'actor', permissions }] }), {
+      params: Promise.resolve({ id: 'ws' }),
+    }),
+  remove: () => remove('other'),
+}
 
-  it('does not disclose canonical owner state to callers without admin access', async () => {
-    mockHasWorkspaceAdminAccess.mockResolvedValue(false)
-    selectResults.push([
-      {
-        ownerId: 'user-2',
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'user-1',
-      },
-    ])
+it.each(['add', 'invite', 'patch', 'remove'] as const)(
+  'serializes %s with admin departure in either order',
+  async (kind) => {
+    const mutate = mutations[kind]
+    for (const first of ['revoke', 'grant']) {
+      member = true
+      grants = new Map([['other', 'read']])
+      if (kind === 'patch' || kind === 'remove') grants.set('actor', 'write')
+      const before = new Map(grants)
+      let release!: () => void
+      acquired.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          release = resolve
+        })
+      )
+      blocked.mockClear()
+      const revoking = first === 'revoke'
+      const a = revoking ? revoke() : mutate()
+      await vi.waitFor(() => expect(held).toBe(true))
+      const b = revoking ? mutate() : revoke()
+      await vi.waitFor(() => expect(blocked).toHaveBeenCalled())
+      release()
+      expect((await a).status).toBe(200)
+      expect((await b).status).toBe(revoking ? 403 : 200)
+      expect(member).toBe(false)
+      expect(pending).toBe(!revoking && kind === 'invite')
+      expect(f.email).toHaveBeenCalledTimes(Number(pending))
+      if (pending) expect(f.email).toHaveReturnedWith({ success: true })
+      if (revoking) expect(grants).toEqual(before)
+      else if (kind === 'remove') expect(grants.has('other')).toBe(false)
+      else if (kind !== 'invite') expect(grants.get('actor')).toBe('admin')
+    }
+  }
+)
 
-    const response = await deleteMember('user-2')
-
-    expect(response.status).toBe(403)
-    expect(await response.json()).toEqual({ error: 'Insufficient permissions' })
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockHasWorkspaceAdminAccess).toHaveBeenCalledWith('user-1', 'workspace-1')
-  })
-
-  it('allows a non-owner admin to leave when the canonical owner remains admin', async () => {
-    selectResults.push([
-      {
-        ownerId: 'owner-1',
-        billingOwnerType: 'user',
-        billingOwnerUserId: 'owner-1',
-      },
-    ])
-    selectResults.push([{ userId: 'user-1', permissionType: 'admin' }])
-
-    const response = await deleteMember('user-1')
-
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ success: true })
-    expect(mockRunYjsDrainFencedTransaction).toHaveBeenCalledWith(
-      { workspaceIds: ['workspace-1'] },
-      expect.any(Function)
-    )
-    expect(deleteMock).toHaveBeenCalledWith(expect.anything())
-    expect(deleteWhereMock).toHaveBeenCalled()
-  })
-
-  it('does not remove the member when the workspace drain cannot be acquired', async () => {
-    selectResults.push(
+async function acceptAdminInvite() {
+  f.read.mockResolvedValueOnce({
+    rows: [
       [
-        {
-          ownerId: 'owner-1',
-          billingOwnerType: 'user',
-          billingOwnerUserId: 'owner-1',
-        },
+        'invite',
+        'ws',
+        'actor@example.test',
+        'owner',
+        'member',
+        'pending',
+        'token',
+        'admin',
+        null,
+        new Date(Date.now() + 60000).toISOString(),
       ],
-      [{ userId: 'user-2', permissionType: 'write' }]
-    )
-    mockRunYjsDrainFencedTransaction.mockRejectedValueOnce(new Error('drain unavailable'))
-    mockCreateSavedEntityErrorResponse.mockReturnValueOnce(
-      new Response(JSON.stringify({ error: 'Realtime state is temporarily unavailable' }), {
-        status: 503,
-        headers: { 'content-type': 'application/json' },
+    ],
+  })
+  f.transaction.mockImplementationOnce((work) =>
+    work(
+      drizzle(async (sql, params) => {
+        if (sql.startsWith('insert into "permissions"')) {
+          expect(sql).toContain('case')
+          grants.set(params[1], params[4])
+        } else expect(sql).toContain('update "workspace_invitation"')
+        return { rows: [] }
       })
     )
-
-    const response = await deleteMember('user-2')
-
-    expect(response.status).toBe(503)
-    expect(deleteMock).not.toHaveBeenCalled()
-    expect(mockRunYjsDrainFencedTransaction).toHaveBeenCalledOnce()
+  )
+  const accepted = await accept(new NextRequest('http://localhost/invite?token=token'), {
+    params: Promise.resolve({ invitationId: 'invite' }),
   })
+  expect(accepted.headers.get('location')).toContain('/workspace/ws/dashboard')
+  expect(grants.get('actor')).toBe('admin')
+}
+
+it.each(['before', 'after'])(
+  'honors the edit and a valid invitation accepted %s the PATCH write',
+  async (order) => {
+    if (order === 'before') beforeInsert.mockImplementationOnce(acceptAdminInvite)
+    const result = await mutations.patch('read')
+    expect(result.status).toBe(200)
+    expect(beforeInsert).toHaveBeenCalledOnce()
+    expect(grants.get('actor')).toBe('read')
+    expect(await result.json()).toMatchObject({
+      users: [{ permissionType: 'admin', explicitPermissionType: 'read' }],
+    })
+    if (order === 'after') await acceptAdminInvite()
+  }
+)
+
+it('rejects personal and explicit-only admin self-downgrades before any editor drain', async () => {
+  member = false
+  grants.set('actor', 'admin')
+  for (source of [team, personal]) {
+    expect((await mutations.patch('write')).status).toBe(400)
+    expect(f.drain).not.toHaveBeenCalled()
+  }
+  expect(commit).not.toHaveBeenCalled()
+})
+
+it('keeps editors connected if the team role disappears while a self-downgrade waits for admission', async () => {
+  grants.set('actor', 'admin')
+  acquired.mockImplementationOnce(() => {
+    member = false
+  })
+  expect((await mutations.patch('read')).status).toBe(400)
+  expect(f.drain).not.toHaveBeenCalled()
+  expect(grants.get('actor')).toBe('admin')
+})
+
+it('uses an explicit admin without membership and lets a writer remove their own grant', async () => {
+  member = false
+  grants.set('actor', 'admin')
+  expect((await remove('other')).status).toBe(200)
+  grants.set('actor', 'write')
+  expect((await remove('actor')).status).toBe(200)
+  expect(grants.size).toBe(0)
+  expect((await remove('actor')).status).toBe(404)
+  expect(f.drain).toHaveBeenCalledTimes(2)
+})
+
+it('keeps personal owner and billing owner protections private and allows admin self-removal', async () => {
+  source = personal
+  expect((await remove('owner')).status).toBe(403)
+  grants.set('actor', 'admin')
+  for (const [id, error] of [
+    ['owner', 'Cannot remove the workspace owner'],
+    ['payer', 'Cannot remove the workspace billing owner. Please reassign billing first.'],
+  ]) {
+    const result = await remove(id)
+    expect(result.status).toBe(400)
+    expect(await result.json()).toEqual({ error })
+  }
+  expect(f.drain).not.toHaveBeenCalled()
+  expect((await remove('actor')).status).toBe(200)
+  expect(grants.has('actor')).toBe(false)
+  expect(f.drain).toHaveBeenCalledOnce()
+})
+
+it('refuses changed ownership and never removes a grant on a failed drain', async () => {
+  acquired.mockImplementationOnce(() => {
+    source = personal
+  })
+  expect((await remove('other')).status).toBe(409)
+  source = team
+  f.drain.mockImplementation(() => new Response(null, { status: 503 }))
+  expect((await remove('other')).status).toBe(503)
+  expect(grants.has('other')).toBe(true)
+  expect(commit).not.toHaveBeenCalled()
+})
+
+it('does not send an invitation on rollback', async () => {
+  commit.mockImplementationOnce(() => {
+    throw new Error('rollback')
+  })
+  expect((await mutations.invite()).status).toBe(500)
+  expect(commit).toHaveBeenCalledOnce()
+  expect(pending).toBe(false)
+  expect(f.email).not.toHaveBeenCalled()
 })

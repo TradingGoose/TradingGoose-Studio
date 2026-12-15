@@ -29,7 +29,6 @@ export interface SubscriptionData {
   isPaid: boolean
   status: string | null
   seats: number | null
-  metadata: any | null
   hasPaymentMethodOnFile?: boolean
   stripeSubscriptionId: string | null
   periodEnd: Date | null
@@ -46,7 +45,6 @@ export interface SubscriptionStatusData {
   isFree: boolean
   status: string | null
   seats: number | null
-  metadata: any | null
   tier: BillingTierSummary
 }
 

@@ -119,6 +119,7 @@ export function GlobalNavbar({
     ? new Date(sessionData.user.updatedAt).getTime()
     : null
   const workspaceSwitcher = useWorkspaceSwitcher({
+    userId,
     enabled: isAuthenticated && !isSessionLoading,
     workspaceId,
     section: workspaceSection,

@@ -156,8 +156,13 @@ describe('schedule admission', () => {
       workflowId: 'workflow-1',
       workspaceId: 'workspace-1',
       pendingExecutionId: `schedule_execution:schedule-1:${occurrence.toISOString()}`,
-      payload: { utcOffset: -240, cronExpression: '*/2 * * * *', failedCount: 1 },
+      payload: {
+        utcOffset: -240,
+        cronExpression: '*/2 * * * *',
+        failedCount: 1,
+      },
     })
+    expect(queued.payload).not.toHaveProperty('userId')
     expect(queued.payload).not.toHaveProperty('timezone')
     expect(isScheduleExecutionPayload(queued.payload)).toBe(true)
   })
@@ -211,13 +216,13 @@ describe('schedule admission', () => {
       state.resolveOffset.mockResolvedValue(currentOffset)
       vi.setSystemTime(nextRunAt)
       expect(await (await GET(request)).json()).toMatchObject({ executedCount: 1 })
-      const payload = state.enqueue.mock.calls[0][0].payload
+      const { payload, userId } = state.enqueue.mock.calls[0][0]
       expect(payload).toMatchObject({
         executionId: `schedule_execution:schedule-1:${nextRunAt.toISOString()}`,
         cronExpression: nextRunAt.toISOString(),
         utcOffset: 0,
       })
-      await executeScheduleJob(payload)
+      await executeScheduleJob(payload, userId)
       expect(state.schedules[0]).toMatchObject({ nextRunAt: null, status: 'disabled' })
       vi.setSystemTime(new Date('2026-09-18T00:00:00Z'))
       expect(await (await GET(request)).json()).toMatchObject({ executedCount: 0 })
@@ -256,7 +261,7 @@ describe('schedule admission', () => {
       state.resolveOffset.mockRejectedValue(new Error('Timezone unavailable'))
     }
     expect(await (await GET(request)).json()).toMatchObject({ executedCount: 1 })
-    const payload = state.enqueue.mock.calls[0][0].payload
+    const { payload, userId } = state.enqueue.mock.calls[0][0]
     expect(payload.executionId).toBe(`schedule_execution:schedule-1:${nextRunAt.toISOString()}`)
     const failed = outcome === 'failure' || outcome === 'exception'
     state.run.mockResolvedValueOnce({
@@ -265,9 +270,9 @@ describe('schedule admission', () => {
     })
     if (outcome === 'exception') {
       state.run.mockReset().mockRejectedValueOnce(new Error('Execution failed'))
-      await expect(executeScheduleJob(payload)).rejects.toThrow('Execution failed')
+      await expect(executeScheduleJob(payload, userId)).rejects.toThrow('Execution failed')
     } else {
-      await executeScheduleJob(payload)
+      await executeScheduleJob(payload, userId)
     }
     expect(state.run).toHaveBeenCalledTimes(1)
     expect(state.schedules[0]).toMatchObject({
@@ -285,13 +290,15 @@ describe('schedule admission', () => {
     async (kind) => {
       if (kind === 'one_time') state.schedules[0].cronExpression = occurrence.toISOString()
       await GET(request)
-      const payload = state.enqueue.mock.calls[0][0].payload
+      const { payload, userId } = state.enqueue.mock.calls[0][0]
       state.run.mockResolvedValueOnce({ result: { success: true, status: 'paused', output: {} } })
       const failedWrite = {
         where: vi.fn().mockRejectedValue(new Error('Schedule write unavailable')),
       }
       state.set.mockReturnValueOnce(failedWrite).mockReturnValueOnce(failedWrite)
-      await expect(executeScheduleJob(payload)).rejects.toThrow('Schedule write unavailable')
+      await expect(executeScheduleJob(payload, userId)).rejects.toThrow(
+        'Schedule write unavailable'
+      )
       await expect(settleScheduleOccurrence(payload, 'success')).rejects.toThrow(
         'Schedule write unavailable'
       )
@@ -332,11 +339,11 @@ describe('schedule admission', () => {
     expect(state.error).toHaveBeenCalledWith(expect.stringContaining('Failed to trigger'), error)
 
     expect(await (await GET(request)).json()).toMatchObject({ executedCount: 1 })
-    const first = state.enqueue.mock.calls[0][0].payload
+    const { payload: first, userId: firstActor } = state.enqueue.mock.calls[0][0]
     expect(first.executionId).toBe(`schedule_execution:schedule-1:${occurrence.toISOString()}`)
     expect(first.utcOffset).toBe(-240)
     state.run.mockResolvedValueOnce({ result: { success: false, output: {} } })
-    await executeScheduleJob(first)
+    await executeScheduleJob(first, firstActor)
     expect(state.schedules[0]).toMatchObject({
       failedCount: 2,
       status: 'active',
@@ -345,10 +352,10 @@ describe('schedule admission', () => {
 
     vi.setSystemTime(state.schedules[0].nextRunAt)
     expect(await (await GET(request)).json()).toMatchObject({ executedCount: 1 })
-    const second = state.enqueue.mock.calls[1][0].payload
+    const { payload: second, userId: secondActor } = state.enqueue.mock.calls[1][0]
     expect(second.executionId).not.toBe(first.executionId)
     expect(second.failedCount).toBe(2)
-    await executeScheduleJob(second)
+    await executeScheduleJob(second, secondActor)
     expect(state.schedules[0]).toMatchObject({
       failedCount: 0,
       status: 'active',

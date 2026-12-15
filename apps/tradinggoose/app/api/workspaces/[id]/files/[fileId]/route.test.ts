@@ -27,6 +27,10 @@ function predicate(table: string, condition: SQL, operation: string) {
     state.workspaceReads++
     return state.workspaces.filter((row) => row.id === query.params[0])
   }
+  if (table === 'member') {
+    expect(query.params).toEqual(['team', actor])
+    return []
+  }
   if (table === 'permissions') {
     expect(query.sql).toContain('"permissions"."user_id" = $1')
     expect(query.sql).toContain('"permissions"."entity_type" = $2')
@@ -136,7 +140,14 @@ beforeEach(() => {
   state.session.mockResolvedValue({ user: { id: actor } })
   state.providerDelete.mockResolvedValue(undefined)
   state.decrement.mockResolvedValue(undefined)
-  state.workspaces = [{ id: workspaceId, ownerId: 'different-owner', name: 'Synthetic workspace' }]
+  state.workspaces = [
+    {
+      id: workspaceId,
+      ownerId: 'different-owner',
+      billingOwnerType: 'user',
+      name: 'Synthetic workspace',
+    },
+  ]
   state.permissions = [permission()]
   state.rows = [original()]
 })
@@ -168,6 +179,20 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     expect(state.workspaceReads).toBe(2)
     expect(state.providerDelete).toHaveBeenCalledOnce()
   })
+  it('denies the retained owner of a team workspace without a grant', async () => {
+    state.workspaces = [
+      {
+        id: workspaceId,
+        ownerId: actor,
+        billingOwnerType: 'organization',
+        billingOwnerOrganizationId: 'team',
+      },
+    ]
+    state.permissions = []
+    expect((await call()).status).toBe(403)
+    expect(state.sql.map((q) => q.table)).toContain('member')
+    noMutation()
+  })
   it('refuses an unauthenticated caller before DB/provider/counter mutation', async () => {
     state.session.mockResolvedValue(null)
     expect((await call()).status).toBe(401)
@@ -196,7 +221,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
     'refuses %s through actual scoped SQL with zero physical or row deletion',
     async (mode) => {
       if (mode === 'wrong-workspace') {
-        state.workspaces.push({ id: 'other-workspace', ownerId: actor })
+        state.workspaces.push({ id: 'other-workspace', ownerId: actor, billingOwnerType: 'user' })
         expect((await call('other-workspace')).status).toBe(403)
       } else if (mode === 'wrong-file')
         expect((await call(workspaceId, 'other-file')).status).toBe(403)

@@ -32,7 +32,8 @@ vi.mock('./monitor-execution', () => ({
 vi.mock('./pending-execution-worker', () => ({
   executePendingExecutionRun: mocks.executePendingExecutionRun,
 }))
-vi.mock('@/lib/execution/pending-execution', () => ({
+vi.mock('@/lib/execution/pending-execution', async (original) => ({
+  ...(await original<typeof import('@/lib/execution/pending-execution')>()),
   requestCancelledWorkflowSettlement: mocks.requestCancelledWorkflowSettlement,
   withPendingWorkflowExecution: mocks.withPendingWorkflowExecution,
 }))
@@ -55,23 +56,31 @@ vi.mock('./workflow-execution', () => ({
 import { createBackgroundExecutionTask, executeBackgroundExecution } from './execution-job'
 import { copilotExecutionTask } from './tasks/copilot-execution'
 
-const documentPayload = {
-  knowledgeBaseId: 'knowledge-base-1',
-  documentId: 'document-1',
+// Resolve the shared classification graph outside test deadlines.
+await import('@/lib/execution/pending-execution')
+
+const documentJob = {
+  id: 'document-job-1',
+  executionType: 'document' as const,
   userId: 'user-1',
-  workspaceId: 'workspace-1',
-  docData: {
-    filename: 'document.pdf',
-    fileUrl: 'https://example.com/document.pdf',
-    fileSize: 100,
-    mimeType: 'application/pdf',
+  payload: {
+    knowledgeBaseId: 'knowledge-base-1',
+    documentId: 'document-1',
+    userId: 'user-1',
+    workspaceId: 'workspace-1',
+    docData: {
+      filename: 'document.pdf',
+      fileUrl: 'https://example.com/document.pdf',
+      fileSize: 100,
+      mimeType: 'application/pdf',
+    },
+    processingOptions: {
+      chunkSize: 512,
+      minCharactersPerChunk: 24,
+      chunkOverlap: 100,
+    },
+    requestId: 'request-1',
   },
-  processingOptions: {
-    chunkSize: 512,
-    minCharactersPerChunk: 24,
-    chunkOverlap: 100,
-  },
-  requestId: 'request-1',
 }
 
 describe('background execution job', () => {
@@ -89,16 +98,9 @@ describe('background execution job', () => {
     const payload = { pendingExecutionId: 'document-job-1', executionType: 'document' }
     await task.run({ pendingExecutionId: payload.pendingExecutionId }, { signal })
     expect(mocks.executePendingExecutionRun).toHaveBeenCalledWith(payload, signal)
-    await executeBackgroundExecution(
-      { id: 'document-job-1', executionType: 'document', payload: documentPayload },
-      signal
-    )
+    await executeBackgroundExecution(documentJob, signal)
 
-    expect(mocks.executeDocumentProcessingJob).toHaveBeenCalledWith(
-      { id: payload.pendingExecutionId, executionType: 'document', payload: documentPayload },
-      signal,
-      undefined
-    )
+    expect(mocks.executeDocumentProcessingJob).toHaveBeenCalledWith(documentJob, signal, undefined)
   })
 
   it('runs Copilot directly with its cancellation signal', async () => {
@@ -111,41 +113,68 @@ describe('background execution job', () => {
     expect(mocks.executeCopilotJob).toHaveBeenCalledWith(payload, signal)
   })
 
-  it('acknowledges Trigger cancellation only after the workflow workload drains', async () => {
-    const task = createBackgroundExecutionTask('workflow') as any
-    const payload = {
-      pendingExecutionId: 'stopped',
-      billingScopeType: 'user',
-      billingScopeId: 'scope',
+  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
+    'O2 acknowledges Trigger cancellation only after the %s workload drains',
+    async (executionType) => {
+      const task = createBackgroundExecutionTask(executionType) as any
+      const payload = {
+        pendingExecutionId: 'stopped',
+        source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
+        billingScopeType: 'user',
+        billingScopeId: 'scope',
+      }
+      let terminate!: (error: Error) => void
+      mocks.executePendingExecutionRun.mockReturnValueOnce(
+        new Promise<void>((_, reject) => {
+          terminate = reject
+        })
+      )
+      const controller = new AbortController()
+      const runPromise = task.run(payload, { signal: controller.signal })
+      await vi.waitFor(() => expect(mocks.executePendingExecutionRun).toHaveBeenCalledOnce())
+      const ctx = { run: { id: 'workflow-run' }, attempt: { startedAt: new Date() } }
+      controller.abort()
+      const cancellation = task.onCancel({ payload, ctx, runPromise })
+      await Promise.resolve()
+      expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+      terminate(new Error('aborted'))
+      await expect(runPromise).rejects.toThrow('aborted')
+      await cancellation
+      expect(mocks.withPendingWorkflowExecution).toHaveBeenCalledExactlyOnceWith(
+        'stopped',
+        expect.any(Function)
+      )
+      expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
+        'stopped',
+        payload,
+        expect.any(Number),
+        ctx.run.id
+      )
     }
-    let terminate!: (error: Error) => void
-    mocks.executePendingExecutionRun.mockReturnValueOnce(
-      new Promise<void>((_, reject) => {
-        terminate = reject
+  )
+
+  it.each(['document', 'monitor'] as const)(
+    'O2 leaves %s non-workflow cancellation on its existing path',
+    async (executionType) => {
+      const task = createBackgroundExecutionTask(executionType) as any
+      const payload = {
+        pendingExecutionId: 'other',
+        source: 'monitor:indicator:calculation',
+        billingScopeId: 'scope',
+        billingScopeType: 'user',
+      }
+      const runPromise = task.run(payload, { signal: new AbortController().signal })
+      await runPromise
+      if (executionType === 'document') expect(task.onCancel).toBeUndefined()
+      await task.onCancel?.({
+        payload,
+        runPromise,
+        ctx: { run: { id: 'other-run' }, attempt: { startedAt: new Date() } },
       })
-    )
-    const controller = new AbortController()
-    const runPromise = task.run(payload, { signal: controller.signal })
-    await vi.waitFor(() => expect(mocks.executePendingExecutionRun).toHaveBeenCalledOnce())
-    const ctx = { run: { id: 'workflow-run' }, attempt: { startedAt: new Date() } }
-    controller.abort()
-    const cancellation = task.onCancel({ payload, ctx, runPromise })
-    await Promise.resolve()
-    expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
-    terminate(new Error('aborted'))
-    await expect(runPromise).rejects.toThrow('aborted')
-    await cancellation
-    expect(mocks.withPendingWorkflowExecution).toHaveBeenCalledExactlyOnceWith(
-      'stopped',
-      expect.any(Function)
-    )
-    expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
-      'stopped',
-      payload,
-      expect.any(Number),
-      ctx.run.id
-    )
-  })
+      expect(mocks.withPendingWorkflowExecution).not.toHaveBeenCalled()
+      expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+    }
+  )
 
   it('finalizes Copilot task failure and waits for cancellation drainage', async () => {
     const payload = { id: 'copilot-job', executionType: 'copilot', payload: { runId: 'run' } }
@@ -172,13 +201,20 @@ describe('background execution job', () => {
     const error = new Error('Document parsing failed')
     mocks.executeDocumentProcessingJob.mockRejectedValueOnce(error)
 
+    await expect(executeBackgroundExecution(documentJob)).rejects.toThrow(error.message)
+  })
+
+  it('rejects a schedule without an admitted actor even when the payload names a user', async () => {
+    mocks.isScheduleExecutionPayload.mockReturnValue(true)
     await expect(
       executeBackgroundExecution({
-        id: 'document-job-1',
-        executionType: 'document',
-        payload: documentPayload,
+        id: 'queued-job',
+        executionType: 'schedule',
+        userId: '',
+        payload: { userId: 'other' },
       })
-    ).rejects.toThrow(error.message)
+    ).rejects.toThrow('Invalid schedule pending payload')
+    expect(mocks.executeScheduleJob).not.toHaveBeenCalled()
   })
 
   it.each(['workflow', 'webhook', 'schedule', 'monitor'] as const)(
@@ -189,14 +225,21 @@ describe('background execution job', () => {
       mocks.isWorkflowExecutionPayload.mockReturnValue(true)
       mocks.isWebhookExecutionPayload.mockReturnValue(true)
       mocks.isScheduleExecutionPayload.mockReturnValue(true)
-      await executeBackgroundExecution({ id: 'queued-job', executionType, payload }, signal)
+      await executeBackgroundExecution(
+        { id: 'queued-job', userId: 'actor', executionType, payload },
+        signal
+      )
       const runner = {
         workflow: mocks.executeWorkflowJob,
         webhook: mocks.executeWebhookJob,
         schedule: mocks.executeScheduleJob,
         monitor: mocks.executeMonitorJob,
       }[executionType]
-      expect(runner).toHaveBeenCalledWith({ ...payload, executionId: 'queued-job' }, signal)
+      expect(runner).toHaveBeenCalledWith(
+        { ...payload, executionId: 'queued-job' },
+        ...(executionType === 'schedule' ? ['actor'] : []),
+        signal
+      )
     }
   )
 })
