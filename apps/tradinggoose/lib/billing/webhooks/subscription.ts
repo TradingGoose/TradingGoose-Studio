@@ -104,12 +104,11 @@ export async function handleSubscriptionCreated(
     if (!native) throw new Error(`Native subscription ${input.subscription.id} does not exist`)
 
     let metadata = (native.metadata ?? {}) as UsageMetadata
-    const initializedId = metadata.initializedStripeSubscriptionId
+    const previous = metadata.usageSubscription
+    // A past-due subscription can own the ledger before it qualifies for welcome mail.
+    const initializedId = previous?.stripeSubscriptionId ?? metadata.initializedStripeSubscriptionId
     const { stripeSubscription: incoming, event } = input
     const initialized = initializedId === incoming.id
-    const accountingStatuses = initialized
-      ? BILLING_ENTITLED_SUBSCRIPTION_STATUSES
-      : BILLING_ACTIVE_SUBSCRIPTION_STATUSES
     const current =
       event.type === 'checkout.session.completed'
         ? incoming
@@ -140,7 +139,11 @@ export async function handleSubscriptionCreated(
     )
     const { tier } = synced
     const record = { ...native, ...synced }
-    if (!accountingStatuses.some((status) => status === record.status)) return null
+    if (!BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((status) => status === record.status))
+      return null
+    const activate =
+      metadata.initializedStripeSubscriptionId !== incoming.id &&
+      BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status)
     const seats = record.seats ?? 1
     const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
     const maximum =
@@ -158,85 +161,68 @@ export async function handleSubscriptionCreated(
       eq(subscription.referenceId, record.referenceId),
       ne(subscription.id, record.id)
     )
-    const lockOutgoing = () =>
-      tx
+    const [otherActive] =
+      initialized && !activate
+        ? []
+        : await tx
+            .select({ id: subscription.id })
+            .from(subscription)
+            .innerJoin(systemBillingTier, eq(subscription.billingTierId, systemBillingTier.id))
+            .where(
+              and(
+                others,
+                inArray(subscription.status, [...BILLING_ACTIVE_SUBSCRIPTION_STATUSES]),
+                or(
+                  eq(systemBillingTier.isDefault, false),
+                  isNotNull(subscription.stripeSubscriptionId)
+                )
+              )
+            )
+            .limit(1)
+    const nextSubscription = { ...record, metadata: null }
+    const startUsage = !initialized && !otherActive
+    let outgoing: SubscriptionWithTier | undefined
+    if (startUsage) {
+      const rows = await tx
         .select({ metadata: subscription.metadata })
         .from(subscription)
         .where(others)
         .orderBy(subscription.id)
         .for('update')
-    const otherActiveSubscriptions = initialized
-      ? []
-      : await tx
-          .select({ id: subscription.id })
-          .from(subscription)
-          .innerJoin(systemBillingTier, eq(subscription.billingTierId, systemBillingTier.id))
-          .where(
-            and(
-              others,
-              inArray(subscription.status, [...BILLING_ACTIVE_SUBSCRIPTION_STATUSES]),
-              or(
-                eq(systemBillingTier.isDefault, false),
-                isNotNull(subscription.stripeSubscriptionId)
-              )
-            )
-          )
-    const nextSubscription = { ...record, metadata: null }
-    const previous = metadata.usageSubscription
-    let personalOutgoing: SubscriptionWithTier | undefined
-    if (!initialized && tier.ownerType === 'user' && !otherActiveSubscriptions.length) {
-      const outgoing = await lockOutgoing()
-      const uncaptured = [{ metadata: record.metadata }, ...outgoing].flatMap((row) => {
+      const uncaptured = [native, ...rows].flatMap((row) => {
         const usage = (row.metadata ?? {}) as UsageMetadata
         const prior = usage.usageSubscription
         return prior && !usage.usageSettlements?.[usagePeriodKey(prior)] ? [prior] : []
       })
-      personalOutgoing =
-        uncaptured.find((sub) => sub.stripeSubscriptionId) ??
-        uncaptured.find((sub) => sub.tier.isDefault)
-      if (personalOutgoing && personalOutgoing.id !== record.id)
-        await snapshotSubscriptionUsage(personalOutgoing, tx)
+      const paid = uncaptured.filter((sub) => sub.stripeSubscriptionId)
+      outgoing = paid[0] ?? uncaptured.find((sub) => sub.tier.isDefault)
+      for (const prior of tier.ownerType === 'user' ? [outgoing] : paid)
+        if (prior && prior.id !== record.id) await snapshotSubscriptionUsage(prior, tx)
     }
     if (
       previous &&
-      usagePeriodKey(previous) !== usagePeriodKey(nextSubscription) &&
-      (previous.stripeSubscriptionId || otherActiveSubscriptions.length === 0) &&
-      (tier.ownerType !== 'user' ||
-        initialized ||
-        previous.stripeSubscriptionId ||
-        personalOutgoing?.id === record.id)
+      (previous.stripeSubscriptionId || outgoing?.id === record.id) &&
+      usagePeriodKey(previous) !== usagePeriodKey(nextSubscription)
     ) {
       metadata = await switchSubscriptionUsage(previous, nextSubscription, tx)
     }
+    if (startUsage && !previous?.stripeSubscriptionId) {
+      if (tier.ownerType === 'user' && outgoing?.tier.isDefault && !outgoing.stripeSubscriptionId)
+        await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(record.referenceId, tx)
+      else if (activate || outgoing) await resetUsageForSubscription(record, tx)
+    }
     metadata = { ...metadata, usageSubscription: nextSubscription }
-    if (initialized) {
-      await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
-      return () => settleChangedPeriods({ ...record, metadata })
-    }
-
-    if (otherActiveSubscriptions.length === 0) {
-      if (tier.ownerType === 'user') {
-        if (personalOutgoing?.tier.isDefault && !personalOutgoing.stripeSubscriptionId)
-          await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(record.referenceId, tx)
-        else if (!previous?.stripeSubscriptionId) await resetUsageForSubscription(record, tx)
-      } else {
-        const outgoing = await lockOutgoing()
-        for (const row of outgoing) {
-          const prior = (row.metadata as UsageMetadata | null)?.usageSubscription
-          if (prior?.stripeSubscriptionId) await snapshotSubscriptionUsage(prior, tx)
-        }
-        await resetUsageForSubscription(record, tx)
-      }
+    if (activate && !otherActive)
       await updateSubscriptionInvoiceBlocking(nextSubscription, false, tx)
-    }
-    const send = await prepareBillingTierWelcomeEmail(record, tx)
-    await tx
-      .update(subscription)
-      .set({ metadata: { ...metadata, initializedStripeSubscriptionId: incoming.id } })
-      .where(eq(subscription.id, record.id))
+    const send = activate ? await prepareBillingTierWelcomeEmail(record, tx) : null
+    if (activate) metadata.initializedStripeSubscriptionId = incoming.id
+    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
     return async () => {
-      logger.info('Initialized native subscription billing', { subscriptionId: record.id })
-      await send()
+      if (send) {
+        logger.info('Initialized native subscription billing', { subscriptionId: record.id })
+        await send()
+      }
+      if (initialized) await settleChangedPeriods({ ...record, metadata })
     }
   }
   if (context) {
