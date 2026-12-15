@@ -48,19 +48,22 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     batchSize,
   })
 
-  const expired = and(
-    lt(idempotencyKey.createdAt, cutoff),
-    or(
-      notInArray(idempotencyKey.namespace, measured),
-      sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
-    ),
-    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
-  )
+  const { liveFunctionAdmission } = await import('@/lib/execution/pending-execution')
+  const expired = () =>
+    and(
+      lt(idempotencyKey.createdAt, cutoff),
+      or(
+        notInArray(idempotencyKey.namespace, measured),
+        sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
+      ),
+      sql`not (${liveFunctionAdmission()})`,
+      options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
+    )
   while (true) {
     const rows = await db
       .select({ key: idempotencyKey.key, namespace: idempotencyKey.namespace })
       .from(idempotencyKey)
-      .where(expired)
+      .where(expired())
       .limit(batchSize)
     if (rows.length === 0) break
 
@@ -68,7 +71,7 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
       .delete(idempotencyKey)
       .where(
         and(
-          expired,
+          expired(),
           or(
             ...rows.map(({ key, namespace }) =>
               and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))

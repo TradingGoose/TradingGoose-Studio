@@ -6,7 +6,8 @@ import {
 } from '@/lib/indicators/execution/function-indicator-runtime'
 import { validateExternalUrl } from '@/lib/security/input-validation'
 
-type LocalExecutionArgs = {
+export type LocalExecutionArgs = {
+  beforeRun?: () => Promise<void>
   requestId: string
   transpiledCode: string
   timeout: number
@@ -57,6 +58,7 @@ export const executeFunctionInLocalVm = async ({
   indicatorRuntimeManifest,
   isCustomTool,
   ownerKey,
+  beforeRun,
   onStdout,
   onWarn,
   onError,
@@ -116,12 +118,14 @@ export const executeFunctionInLocalVm = async ({
   try {
     const result = await withLocalVmSaturationLimit({
       ownerKey,
-      task: () =>
-        script.runInContext(context, {
+      task: async () => {
+        await beforeRun?.()
+        return script.runInContext(context, {
           timeout,
           displayErrors: true,
           breakOnSigint: true,
-        }),
+        })
+      },
     })
     return { result, userCodeStartLine }
   } catch (error) {

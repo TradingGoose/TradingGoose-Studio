@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import { pendingExecution, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
+import {
+  idempotencyKey,
+  pendingExecution,
+  workflowExecutionLogs,
+  workspace,
+} from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
 import { and, asc, eq, inArray, isNotNull, lte, ne, or, type SQL, sql } from 'drizzle-orm'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
@@ -704,8 +709,21 @@ async function releasedPendingExecutionCapacity(capacityOwnerId: string) {
   return (await getProcessingPendingExecution(capacityOwnerId)) === null
 }
 
-export function workloadLock(id: string | SQL) {
+function workloadLock(id: string | SQL) {
   return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${id})`
+}
+
+// Next.js bundles route handlers separately, including cleanup and team deletion.
+const host = globalThis as typeof globalThis & { __TRADINGGOOSE_FUNCTIONS__?: Map<string, string> }
+export const activeFunctions = (host.__TRADINGGOOSE_FUNCTIONS__ ??= new Map<string, string>())
+
+export function liveFunctionAdmission() {
+  const owner = workloadLock(sql`${idempotencyKey.result}->>'ownerId'`)
+  return sql`case when ${idempotencyKey.namespace} = 'function-admission' then
+    ${inArray(idempotencyKey.key, [...activeFunctions.keys()])}
+      or ${idempotencyKey.createdAt} > (clock_timestamp() at time zone 'UTC') - ${3 * FUNCTION_RENEWAL_MS} * interval '1 millisecond'
+      or not pg_try_advisory_xact_lock(${owner})
+    else false end`
 }
 
 export function pendingExecutionCancellationUpdate() {

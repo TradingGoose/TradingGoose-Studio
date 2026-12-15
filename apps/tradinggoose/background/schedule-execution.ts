@@ -1,7 +1,6 @@
 import { db, workflow, workflowSchedule } from '@tradinggoose/db'
 import type { Cron } from 'croner'
 import { and, eq, lte } from 'drizzle-orm'
-import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { readWorkflowExecutionEventState } from '@/lib/execution/workflow-execution-events'
 import { createLogger } from '@/lib/logs/console/logger'
 import { createScheduleCron } from '@/lib/schedules/utils'
@@ -11,7 +10,6 @@ const logger = createLogger('TriggerScheduleExecution')
 const MAX_CONSECUTIVE_FAILURES = 3
 
 export type ScheduleExecutionPayload = {
-  billingContext?: WorkspaceBillingContext | null
   scheduleId: string
   workflowId: string
   executionId: string
@@ -133,7 +131,6 @@ export async function executeScheduleJob(
       signal,
       blueprint,
       actorUserId,
-      billingContext: payload.billingContext,
       requestId,
       executionId,
       triggerType: 'schedule',

@@ -64,7 +64,6 @@ vi.mock('@/lib/workflows/human-in-the-loop/notifications', () => ({
 
 vi.mock('@/lib/billing/workspace-billing', () => ({
   resolveExecutionBillingContext: async () => null,
-  restoreBillingContext: (context: unknown) => context,
 }))
 vi.mock('@/lib/billing', () => ({
   checkServerSideUsageLimits: mocks.checkServerSideUsageLimits,

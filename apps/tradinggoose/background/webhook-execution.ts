@@ -371,7 +371,6 @@ export async function executeWebhookJob(payload: WebhookExecutionPayload, signal
       signal,
       blueprint,
       actorUserId: payload.userId,
-      billingContext: payload.billingContext,
       requestId,
       executionId,
       triggerType: 'webhook',

@@ -7,7 +7,7 @@ import {
   workflowExecutionLogs,
   workspace,
 } from '@tradinggoose/db'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
@@ -186,31 +186,30 @@ export async function assertOrganizationCanBeDeleted(
   // Check ownership before measurements so a finishing request cannot fall between reads.
   const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
   const liveCopilot = await hasLiveCopilotUsage(organizationId, tx)
-  const { workloadLock, FUNCTION_RENEWAL_MS } = await import('@/lib/execution/pending-execution')
+  const { activeFunctions, liveFunctionAdmission } = await import(
+    '@/lib/execution/pending-execution'
+  )
   const payer = sql`${idempotencyKey.result}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
-  const owner = workloadLock(sql`${idempotencyKey.result}->>'ownerId'`)
-  const [liveFunction] = await tx
+  // One snapshot sees the Function admission or its replacement measurement.
+  const [pendingCharge] = await tx
     .select({ key: idempotencyKey.key })
     .from(idempotencyKey)
     .where(
       and(
-        eq(idempotencyKey.namespace, 'function-admission'),
         payer,
-        sql`(not pg_try_advisory_xact_lock(${owner}) or
-          ${idempotencyKey.createdAt} > (clock_timestamp() at time zone 'UTC') - ${3 * FUNCTION_RENEWAL_MS} * interval '1 millisecond')`
+        or(
+          liveFunctionAdmission(),
+          unaccountedUsage(),
+          sql`${idempotencyKey.namespace} = 'function-execution' and ${idempotencyKey.result}->>'settled' = 'false'`
+        )
       )
     )
-    .limit(1)
-  const [measurement] = await tx
-    .select({ key: idempotencyKey.key })
-    .from(idempotencyKey)
-    .where(and(unaccountedUsage(), payer))
     .limit(1)
   if (
     pending ||
     liveCopilot ||
-    liveFunction ||
-    measurement ||
+    pendingCharge ||
+    [...activeFunctions.values()].includes(organizationId) ||
     logs.some(hasUnsettledWorkflowUsage) ||
     records.some((row) => {
       const { usageSubscription, usageSettlements = {} } = (row.metadata ?? {}) as UsageMetadata

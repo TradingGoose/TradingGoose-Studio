@@ -3,11 +3,7 @@ import { workflow as workflowTable } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import { checkServerSideUsageLimits } from '@/lib/billing'
-import {
-  resolveExecutionBillingContext,
-  restoreBillingContext,
-  type WorkspaceBillingContext,
-} from '@/lib/billing/workspace-billing'
+import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { getPersonalAndWorkspaceEnv } from '@/lib/environment/utils'
 import { createLogger } from '@/lib/logs/console/logger'
 import { LoggingSession } from '@/lib/logs/execution/logging-session'
@@ -320,7 +316,6 @@ export async function loadWorkflowExecutionBlueprint(params: {
 
 export async function runPreparedWorkflowExecution(params: {
   blueprint: WorkflowExecutionBlueprint
-  billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   triggerType: TriggerType
   workflowInput: unknown
@@ -345,15 +340,12 @@ export async function runPreparedWorkflowExecution(params: {
     params.resume?.snapshot.workflowLogId
   )
 
-  const billingContext = params.resume
-    ? await resolveExecutionBillingContext({
-        executionId,
-        workspaceId,
-        actorUserId: params.actorUserId,
-      })
-    : params.billingContext === undefined
-      ? await resolveExecutionBillingContext({ workspaceId, actorUserId: params.actorUserId })
-      : restoreBillingContext(params.billingContext)
+  const billingContext = await resolveExecutionBillingContext({
+    executionId: params.resume ? executionId : undefined,
+    pendingExecutionId: params.contextExtensions?.pendingExecutionId,
+    workspaceId,
+    actorUserId: params.actorUserId,
+  })
   // Workflow logs are the durable terminal state for queued and non-stream executions.
   const workflowLogId =
     params.resume?.snapshot.workflowLogId ??
@@ -601,7 +593,6 @@ export async function runPreparedWorkflowExecution(params: {
 }
 
 export async function runWorkflowExecution(params: {
-  billingContext?: WorkspaceBillingContext | null
   workflowId: string
   actorUserId: string
   triggerType: TriggerType
@@ -638,7 +629,6 @@ export async function runWorkflowExecution(params: {
 
   return runPreparedWorkflowExecution({
     blueprint,
-    billingContext: params.billingContext,
     actorUserId: params.actorUserId,
     triggerType: params.triggerType,
     workflowInput: params.workflowInput,

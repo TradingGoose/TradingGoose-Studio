@@ -18,6 +18,7 @@ import { projectNativeMessage } from '@/lib/mastra/messages'
 import { createModelUsageAccounting } from '@/lib/mastra/request'
 import type { NativeCost } from '@/lib/mastra/usage'
 import { usageProcessors } from '@/lib/mastra/usage-processors'
+import { executeDocumentProcessingJob } from '@/background/knowledge-processing'
 import {
   assertModelUsageAllowed,
   beginWorkflowModelUsage,
@@ -54,6 +55,21 @@ vi.mock('@tradinggoose/db', () => ({
     }),
   },
 }))
+vi.mock('@/app/api/knowledge/utils', () => ({
+  checkKnowledgeBaseAccess: async () => ({
+    hasAccess: true,
+    knowledgeBase: { workspaceId: 'workspace' },
+  }),
+}))
+vi.mock('@/lib/knowledge/documents/document-processor', () => ({
+  processDocument: async () => ({ chunks: [{ text: 'hello' }] }),
+}))
+vi.mock('@/lib/knowledge/documents/claim', async (original) => ({
+  ...(await original<object>()),
+  checkDocumentAttempt: vi.fn(),
+  writeDocumentAttempt: async () => true,
+}))
+
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: fixture.enabled,
   getResolvedBillingSettings: async () => ({
@@ -642,6 +658,49 @@ describe('native inference admission through the existing usage monitor', () => 
     fixture.personalUsage.mockResolvedValue({ currentUsage: 0, limit: 100, percentUsed: 0 })
     fixture.organizationLedger.mockResolvedValue({ currentPeriodCost: 0, billingBlocked: false })
     fixture.memberLedger.mockResolvedValue({ currentPeriodCost: 0 })
+  })
+
+  it('charges a local document to its admitted payer and enforces spending before another embedding', async () => {
+    const fetch = nativeEmbeddingTransport()
+    const billingContext = context()
+    fixture.execution.mockResolvedValue([{ embeddingModel: 'openai/text-embedding-3-small' }])
+    const run = (documentId: string) =>
+      executeDocumentProcessingJob(
+        {
+          id: `document_processing:${documentId}:req`,
+          payload: {
+            documentId,
+            knowledgeBaseId: 'kb',
+            requestId: 'req',
+            workspaceId: 'workspace',
+            userId: 'actor',
+            billingContext,
+            docData: {
+              filename: 'a.txt',
+              fileUrl: 'data:text/plain,hello',
+              fileSize: 5,
+              mimeType: 'text/plain',
+            },
+            processingOptions: { chunkSize: 512, minCharactersPerChunk: 1, chunkOverlap: 0 },
+          },
+        },
+        undefined,
+        'local-nonce'
+      )
+    await run('first')
+    const [write] = fixture.writes
+    expect(write.table).toBe(userStats)
+    expect(parameters(write.where)).toEqual(['owner'])
+    expect(parameters(write.values.currentPeriodCost)[0]).toBeGreaterThan(0)
+    expect(parameters(write.values.totalTokensUsed)).toEqual([3])
+    fixture.personalUsage.mockResolvedValueOnce({ currentUsage: 100, limit: 100, percentUsed: 100 })
+    await expect(run('second')).rejects.toMatchObject({ status: 402 })
+    expect(fixture.limits).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'owner', billingContext })
+    )
+    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fixture.writes).toHaveLength(1)
   })
 
   it.each([

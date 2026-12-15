@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { db } from '@tradinggoose/db'
 import { workflow, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
@@ -290,7 +291,15 @@ export function restoreBillingContext(
   return { ...context, subscription }
 }
 
+// Dispatch binds the row once for the matching workflow, including billing-disabled admissions.
+export const admittedWorkflow = new AsyncLocalStorage<{
+  id: string
+  userId: string | null
+  context: WorkspaceBillingContext | null
+}>()
+
 export async function resolveExecutionBillingContext(params: {
+  pendingExecutionId?: string
   actorUserId: string
   workspaceId?: string | null
   workflowId?: string | null
@@ -314,6 +323,11 @@ export async function resolveExecutionBillingContext(params: {
     return restoreBillingContext(
       (row.data as { billing: { context: WorkspaceBillingContext | null } }).billing.context
     )
+  }
+  const admission = admittedWorkflow.getStore()
+  if (admission && admission.id === params.pendingExecutionId) {
+    if (admission.userId !== params.actorUserId) throw new Error('Workflow admission actor differs')
+    return restoreBillingContext(admission.context)
   }
   if (!(await isBillingEnabledForRuntime())) return null
   return params.workflowId

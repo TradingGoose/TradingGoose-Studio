@@ -1,8 +1,9 @@
-import type { Sandbox } from '@e2b/code-interpreter'
+import type { Execution, Sandbox } from '@e2b/code-interpreter'
 import { createLogger } from '@/lib/logs/console/logger'
 import { resolveE2BServiceConfig } from '@/lib/system-services/runtime'
 
 export interface E2BExecutionRequest {
+  beforeRun?: () => Promise<void>
   code: string
   timeoutMs: number
   template?: string
@@ -11,6 +12,7 @@ export interface E2BExecutionRequest {
 }
 
 export interface E2BExecutionResult {
+  completedAt?: number
   result: unknown
   stdout: string
   sandboxId?: string
@@ -22,97 +24,54 @@ const DEFAULT_E2B_KEEP_WARM_CAP_MS = 60 * 60 * 1000
 const WARM_SANDBOX_TIMEOUT_BUFFER_MS = 5_000
 export const E2B_WARM_SANDBOX_LIMIT_ERROR_CODE = 'E2B_WARM_SANDBOX_LIMIT_REACHED'
 
-const isSandboxNotFoundError = (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error ?? '')
-  return /sandbox\b.*\bnot found/i.test(message)
-}
-
-const summarizeCode = (code: string) => ({
-  codeLength: code.length,
-  codeLines: code.length > 0 ? code.split('\n').length : 0,
-})
-
 type WarmSandboxEntry = {
+  cacheKey: string
   sandbox: Sandbox
-  sandboxId: string
   queue: Promise<void>
   pendingRuns: number
   pendingRunsByScope: Map<string, number>
   killTimer?: ReturnType<typeof setTimeout>
-  disposed?: boolean
 }
 
-const warmSandboxEntries = new Map<string, WarmSandboxEntry[]>()
-type WarmSandboxCreation = {
+const warmEntries = new Set<WarmSandboxEntry>()
+const creations = new Set<{
+  cacheKey: string
+  scope?: string
   promise: Promise<WarmSandboxEntry>
-  queueScope?: string
-}
-const warmSandboxCreations = new Map<string, Set<WarmSandboxCreation>>()
+}>()
 let shutdownHooksRegistered = false
 
-const getWarmSandboxEntriesForKey = (cacheKey: string): WarmSandboxEntry[] =>
-  warmSandboxEntries.get(cacheKey) ?? []
-
-const getAnyPendingWarmSandboxCreationForKey = (
-  cacheKey: string,
-  queueScope?: string
-): Promise<WarmSandboxEntry> | undefined => {
-  const pending = warmSandboxCreations.get(cacheKey)
-  if (!pending || pending.size === 0) return undefined
-  if (queueScope) {
-    const scoped = [...pending].find((entry) => entry.queueScope === queueScope)
-    return scoped?.promise
-  }
-  return undefined
-}
-
-const getPendingWarmSandboxCreationsTotal = () =>
-  [...warmSandboxCreations.values()].reduce((sum, pending) => sum + pending.size, 0)
-
 export const getWarmSandboxPoolState = (maxConcurrentWarmSandboxes?: number) => {
-  const entries = [...warmSandboxEntries.values()].flat()
-  const active = entries.length
-  const inUse = entries.filter((entry) => entry.pendingRuns > 0).length
-  const idle = Math.max(0, active - inUse)
-  const pending = getPendingWarmSandboxCreationsTotal()
+  const active = warmEntries.size
+  const inUse = [...warmEntries].filter((entry) => entry.pendingRuns > 0).length
+  const pending = creations.size
   return {
     active,
     inUse,
-    idle,
+    idle: active - inUse,
     pending,
     total: active + pending,
     maxConcurrent: maxConcurrentWarmSandboxes,
   }
 }
 
-export const isE2BWarmSandboxLimitError = (
-  error: unknown
-): error is Error & {
-  code: typeof E2B_WARM_SANDBOX_LIMIT_ERROR_CODE
-  details?: {
-    cacheKey?: string
-    activeWarmSandboxes?: number
-    pendingWarmSandboxes?: number
-    maxConcurrentWarmSandboxes?: number
+class E2BWarmSandboxLimitError extends Error {
+  readonly name = 'E2BWarmSandboxLimitError'
+  readonly code = E2B_WARM_SANDBOX_LIMIT_ERROR_CODE
+  constructor(
+    readonly details: {
+      cacheKey: string
+      activeWarmSandboxes: number
+      pendingWarmSandboxes: number
+      maxConcurrentWarmSandboxes: number
+    }
+  ) {
+    super('E2B warm sandbox pool at capacity')
   }
-} => {
-  if (!error || typeof error !== 'object') return false
-  const maybeError = error as { code?: unknown; name?: unknown }
-  return (
-    maybeError.code === E2B_WARM_SANDBOX_LIMIT_ERROR_CODE ||
-    maybeError.name === 'E2BWarmSandboxLimitError'
-  )
 }
 
-const sanitizeTemplate = (template?: string) => {
-  const value = template?.trim()
-  return value && value.length > 0 ? value : undefined
-}
-
-const sanitizeUserScope = (userScope?: string) => {
-  const value = userScope?.trim()
-  return value && value.length > 0 ? value : undefined
-}
+export const isE2BWarmSandboxLimitError = (error: unknown): error is E2BWarmSandboxLimitError =>
+  error instanceof E2BWarmSandboxLimitError
 
 const normalizeKeepWarmMs = (keepWarmMs: number | undefined, keepWarmCapMs: number) => {
   if (!Number.isFinite(keepWarmMs)) return 0
@@ -120,275 +79,85 @@ const normalizeKeepWarmMs = (keepWarmMs: number | undefined, keepWarmCapMs: numb
   return Math.min(normalizedKeepWarmMs, keepWarmCapMs)
 }
 
-const resolveWarmSandboxTimeoutMs = (
-  keepWarmMs: number,
-  executionTimeoutMs: number,
-  keepWarmCapMs: number
-) =>
-  Math.min(
-    keepWarmCapMs,
-    keepWarmMs + Math.max(0, executionTimeoutMs) + WARM_SANDBOX_TIMEOUT_BUFFER_MS
-  )
-
-const buildWarmCacheKey = (template?: string) => `${template ?? '__default_template__'}::pool`
-
-const clearWarmKillTimer = (entry: WarmSandboxEntry) => {
-  if (!entry.killTimer) return
-  clearTimeout(entry.killTimer)
-  entry.killTimer = undefined
-}
-
 const createSandbox = async (template: string | undefined, apiKey: string) => {
   const { Sandbox } = await import('@e2b/code-interpreter')
   return template ? Sandbox.create(template, { apiKey }) : Sandbox.create({ apiKey })
 }
 
-const registerWarmSandboxCreation = (cacheKey: string, creation: WarmSandboxCreation) => {
-  const existing = warmSandboxCreations.get(cacheKey)
-  if (existing) {
-    existing.add(creation)
-    return
-  }
-  warmSandboxCreations.set(cacheKey, new Set([creation]))
-}
-
-const unregisterWarmSandboxCreation = (cacheKey: string, creation: WarmSandboxCreation) => {
-  const existing = warmSandboxCreations.get(cacheKey)
-  if (!existing) return
-  existing.delete(creation)
-  if (existing.size === 0) {
-    warmSandboxCreations.delete(cacheKey)
-  }
-}
-
-const appendWarmSandboxEntry = (cacheKey: string, entry: WarmSandboxEntry) => {
-  const existing = warmSandboxEntries.get(cacheKey)
-  if (existing) {
-    existing.push(entry)
-    return
-  }
-  warmSandboxEntries.set(cacheKey, [entry])
-}
-
-const removeWarmSandboxEntry = (cacheKey: string, entry: WarmSandboxEntry) => {
-  const existing = warmSandboxEntries.get(cacheKey)
-  if (!existing) return
-  const next = existing.filter((candidate) => candidate !== entry)
-  if (next.length === 0) {
-    warmSandboxEntries.delete(cacheKey)
-    return
-  }
-  warmSandboxEntries.set(cacheKey, next)
-}
-
-const destroyWarmSandboxEntry = async (
-  cacheKey: string,
-  entry: WarmSandboxEntry,
-  reason: string
-) => {
-  if (entry.disposed) return
-  entry.disposed = true
-  clearWarmKillTimer(entry)
-  removeWarmSandboxEntry(cacheKey, entry)
+async function dispose(entry: WarmSandboxEntry, reason: string) {
+  if (!warmEntries.delete(entry)) return
+  clearTimeout(entry.killTimer)
+  await entry.queue
   try {
-    await entry.queue.catch(() => undefined)
     await entry.sandbox.kill()
   } catch {}
-  logger.debug('Disposed warm E2B sandbox', { cacheKey, sandboxId: entry.sandboxId, reason })
+  logger.debug('Disposed warm E2B sandbox', {
+    cacheKey: entry.cacheKey,
+    sandboxId: entry.sandbox.sandboxId,
+    reason,
+  })
 }
 
-const ensureShutdownHooks = () => {
+function registerShutdownHooks() {
   if (shutdownHooksRegistered) return
   shutdownHooksRegistered = true
-
-  const drain = async (reason: string) => {
-    const entries = [...warmSandboxEntries.entries()].flatMap(([cacheKey, cacheEntries]) =>
-      cacheEntries.map((entry) => ({ cacheKey, entry }))
-    )
-    await Promise.all(
-      entries.map(({ cacheKey, entry }) => destroyWarmSandboxEntry(cacheKey, entry, reason))
-    )
-  }
-
-  process.once('beforeExit', () => {
-    void drain('process_before_exit')
-  })
-  process.once('SIGINT', () => {
-    void drain('process_sigint')
-  })
-  process.once('SIGTERM', () => {
-    void drain('process_sigterm')
-  })
+  for (const event of ['beforeExit', 'SIGINT', 'SIGTERM'] as const)
+    process.once(event, () => {
+      for (const entry of warmEntries) void dispose(entry, event)
+    })
 }
 
-const createWarmSandboxEntry = async ({
-  cacheKey,
-  template,
-  apiKey,
-  queueScope,
-}: {
-  cacheKey: string
-  template?: string
-  apiKey: string
-  queueScope?: string
-}): Promise<WarmSandboxEntry> => {
-  const creationPromise = (async () => {
-    const sandbox = await createSandbox(template, apiKey)
-    const entry: WarmSandboxEntry = {
+async function getWarmSandbox(
+  template: string | undefined,
+  apiKey: string,
+  scope: string | undefined,
+  max: number | undefined
+): Promise<WarmSandboxEntry> {
+  const cacheKey = `${template ?? '__default_template__'}::pool`
+  const entries = [...warmEntries].filter((entry) => entry.cacheKey === cacheKey)
+  const idle = entries.find((entry) => !entry.pendingRuns)
+  if (idle) return idle
+  const pool = getWarmSandboxPoolState(max)
+  if (max && pool.total >= max) {
+    if (scope) {
+      const current = entries.filter((entry) => entry.pendingRunsByScope.has(scope))
+      if (current.length) return current.reduce((a, b) => (a.pendingRuns <= b.pendingRuns ? a : b))
+      const pending = [...creations].find((c) => c.cacheKey === cacheKey && c.scope === scope)
+      if (pending) return pending.promise
+    }
+    logger.warn('Warm E2B sandbox pool at capacity', { cacheKey, ...pool })
+    throw new E2BWarmSandboxLimitError({
+      cacheKey,
+      activeWarmSandboxes: pool.active,
+      pendingWarmSandboxes: pool.pending,
+      maxConcurrentWarmSandboxes: max,
+    })
+  }
+
+  const promise = createSandbox(template, apiKey).then((sandbox) => {
+    const entry = {
+      cacheKey,
       sandbox,
-      sandboxId: sandbox.sandboxId,
       queue: Promise.resolve(),
       pendingRuns: 0,
-      pendingRunsByScope: new Map(),
+      pendingRunsByScope: new Map<string, number>(),
     }
-    appendWarmSandboxEntry(cacheKey, entry)
-    logger.debug('Created warm E2B sandbox', {
-      cacheKey,
-      sandboxId: entry.sandboxId,
-      template,
-    })
-    ensureShutdownHooks()
+    warmEntries.add(entry)
+    registerShutdownHooks()
+    logger.debug('Created warm E2B sandbox', { cacheKey, sandboxId: sandbox.sandboxId, template })
     return entry
-  })()
-  const creation: WarmSandboxCreation = { promise: creationPromise, queueScope }
-
-  registerWarmSandboxCreation(cacheKey, creation)
+  })
+  const creation = { cacheKey, scope, promise }
+  creations.add(creation)
   try {
-    return await creationPromise
+    return await promise
   } finally {
-    unregisterWarmSandboxCreation(cacheKey, creation)
+    creations.delete(creation)
   }
 }
 
-const selectLeastBusyWarmSandbox = (entries: WarmSandboxEntry[]) =>
-  entries.reduce((leastBusy, entry) =>
-    entry.pendingRuns < leastBusy.pendingRuns ? entry : leastBusy
-  )
-
-const selectLeastBusyWarmSandboxForScope = (entries: WarmSandboxEntry[], scope: string) => {
-  const scopeEntries = entries.filter((entry) => (entry.pendingRunsByScope.get(scope) ?? 0) > 0)
-  if (scopeEntries.length === 0) return undefined
-  return selectLeastBusyWarmSandbox(scopeEntries)
-}
-
-const buildWarmSandboxLimitError = (cacheKey: string, maxConcurrentWarmSandboxes?: number) => {
-  const poolState = getWarmSandboxPoolState(maxConcurrentWarmSandboxes)
-  return Object.assign(new Error('E2B warm sandbox pool at capacity'), {
-    name: 'E2BWarmSandboxLimitError',
-    code: E2B_WARM_SANDBOX_LIMIT_ERROR_CODE,
-    details: {
-      cacheKey,
-      activeWarmSandboxes: poolState.active,
-      pendingWarmSandboxes: poolState.pending,
-      maxConcurrentWarmSandboxes,
-    },
-  })
-}
-
-const getOrCreateWarmSandbox = async ({
-  cacheKey,
-  template,
-  apiKey,
-  queueScope,
-  maxConcurrentWarmSandboxes,
-}: {
-  cacheKey: string
-  template?: string
-  apiKey: string
-  queueScope?: string
-  maxConcurrentWarmSandboxes?: number
-}): Promise<WarmSandboxEntry> => {
-  const entries = getWarmSandboxEntriesForKey(cacheKey)
-  const idleEntry = entries.find((entry) => entry.pendingRuns === 0)
-  if (idleEntry) return idleEntry
-
-  const poolState = getWarmSandboxPoolState(maxConcurrentWarmSandboxes)
-  const hasGlobalCapacity =
-    !maxConcurrentWarmSandboxes || poolState.total < maxConcurrentWarmSandboxes
-  if (hasGlobalCapacity) {
-    return createWarmSandboxEntry({
-      cacheKey,
-      template,
-      apiKey,
-      queueScope,
-    })
-  }
-
-  if (entries.length > 0) {
-    if (queueScope) {
-      const existingScopeEntry = selectLeastBusyWarmSandboxForScope(entries, queueScope)
-      if (existingScopeEntry) return existingScopeEntry
-    }
-  }
-
-  const pendingCreation = getAnyPendingWarmSandboxCreationForKey(cacheKey, queueScope)
-  if (pendingCreation) return pendingCreation
-
-  logger.warn('Warm E2B sandbox pool at capacity', {
-    cacheKey,
-    ...poolState,
-  })
-  throw buildWarmSandboxLimitError(cacheKey, maxConcurrentWarmSandboxes)
-}
-
-const runWithSandboxLock = async <T>(
-  entry: WarmSandboxEntry,
-  queueScope: string | undefined,
-  task: () => Promise<T>
-): Promise<T> => {
-  entry.pendingRuns += 1
-  if (queueScope) {
-    entry.pendingRunsByScope.set(queueScope, (entry.pendingRunsByScope.get(queueScope) ?? 0) + 1)
-  }
-  const previous = entry.queue
-  let release: () => void = () => {}
-  entry.queue = new Promise<void>((resolve) => {
-    release = resolve
-  })
-
-  await previous.catch(() => undefined)
-  try {
-    return await task()
-  } finally {
-    entry.pendingRuns = Math.max(0, entry.pendingRuns - 1)
-    if (queueScope) {
-      const next = (entry.pendingRunsByScope.get(queueScope) ?? 1) - 1
-      if (next <= 0) {
-        entry.pendingRunsByScope.delete(queueScope)
-      } else {
-        entry.pendingRunsByScope.set(queueScope, next)
-      }
-    }
-    release()
-  }
-}
-
-const scheduleWarmSandboxKill = (cacheKey: string, entry: WarmSandboxEntry, keepWarmMs: number) => {
-  if (entry.disposed) return
-  clearWarmKillTimer(entry)
-  entry.killTimer = setTimeout(() => {
-    void destroyWarmSandboxEntry(cacheKey, entry, 'keep_warm_expired')
-  }, keepWarmMs)
-  entry.killTimer.unref?.()
-}
-
-const runCodeInSandbox = async ({
-  sandbox,
-  sandboxId,
-  code,
-  timeoutMs,
-}: {
-  sandbox: Sandbox
-  sandboxId: string
-  code: string
-  timeoutMs: number
-}): Promise<E2BExecutionResult> => {
+function parseExecution(sandboxId: string, execution: Execution): E2BExecutionResult {
   const stdoutChunks: string[] = []
-  const execution = await sandbox.runCode(code, {
-    language: 'javascript',
-    timeoutMs,
-  })
-
   if (execution.error) {
     const sandboxFailureDetail = `${execution.error.name}: ${execution.error.value}`
     logger.error(`E2B execution error`, {
@@ -436,86 +205,90 @@ const runCodeInSandbox = async ({
 }
 
 export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecutionResult> {
-  const { code, timeoutMs } = req
-  const template = sanitizeTemplate(req.template)
-  const e2bConfig = await resolveE2BServiceConfig()
-  const keepWarmCapMs = e2bConfig.keepWarmCapMs ?? DEFAULT_E2B_KEEP_WARM_CAP_MS
-  const keepWarmMs = normalizeKeepWarmMs(req.keepWarmMs, keepWarmCapMs)
-  const userScope = sanitizeUserScope(req.userScope)
-  const queueScope = userScope
-  const warmReuseEnabled = keepWarmMs > 0
-
-  logger.info(`Executing code in E2B`, {
+  const { code, timeoutMs, beforeRun } = req
+  const template = req.template?.trim() || undefined
+  const scope = req.userScope?.trim() || undefined
+  const { apiKey, maxConcurrentWarmSandboxes, keepWarmCapMs } = await resolveE2BServiceConfig()
+  const cap = keepWarmCapMs ?? DEFAULT_E2B_KEEP_WARM_CAP_MS
+  const keepWarmMs = normalizeKeepWarmMs(req.keepWarmMs, cap)
+  logger.info('Executing code in E2B', {
     timeoutMs,
     template,
-    userScope,
-    warmReuseEnabled,
-    keepWarmMs: warmReuseEnabled ? keepWarmMs : undefined,
-    ...summarizeCode(code),
+    userScope: scope,
+    warmReuseEnabled: keepWarmMs > 0,
+    keepWarmMs,
+    codeLength: code.length,
+    codeLines: code ? code.split('\n').length : 0,
   })
+  if (!apiKey) throw new Error('E2B service API key is required when E2B is enabled')
 
-  const apiKey = e2bConfig.apiKey
-  if (!apiKey) {
-    throw new Error('E2B service API key is required when E2B is enabled')
-  }
-
-  if (warmReuseEnabled) {
-    const cacheKey = buildWarmCacheKey(template)
-    const warmSandboxTimeoutMs = resolveWarmSandboxTimeoutMs(keepWarmMs, timeoutMs, keepWarmCapMs)
-    let retryOnNotFound = true
-
-    while (true) {
-      const entry = await getOrCreateWarmSandbox({
-        cacheKey,
-        template,
-        apiKey,
-        queueScope,
-        maxConcurrentWarmSandboxes: e2bConfig.maxConcurrentWarmSandboxes,
-      })
-
+  const run = (sandbox: Sandbox) => sandbox.runCode(code, { language: 'javascript', timeoutMs })
+  if (keepWarmMs <= 0) {
+    const sandbox = await createSandbox(template, apiKey)
+    try {
+      await beforeRun?.()
+      return parseExecution(sandbox.sandboxId, await run(sandbox))
+    } finally {
       try {
-        const result = await runWithSandboxLock(entry, queueScope, async () => {
-          // Clear keep-warm timer right before execution starts (after queue wait).
-          // This avoids inheriting an about-to-expire timer from a prior run.
-          clearWarmKillTimer(entry)
-          const executionResult = await runCodeInSandbox({
-            sandbox: entry.sandbox,
-            sandboxId: entry.sandboxId,
-            code,
-            timeoutMs,
-          })
-          await entry.sandbox.setTimeout(warmSandboxTimeoutMs)
-          return executionResult
-        })
-
-        scheduleWarmSandboxKill(cacheKey, entry, keepWarmMs)
-        return result
-      } catch (error) {
-        const shouldRetry = retryOnNotFound && isSandboxNotFoundError(error)
-        await destroyWarmSandboxEntry(
-          cacheKey,
-          entry,
-          shouldRetry ? 'sandbox_not_found_retry' : 'execution_failed'
-        )
-        if (!shouldRetry) {
-          throw error
-        }
-        retryOnNotFound = false
-      }
+        await sandbox.kill()
+      } catch {}
     }
   }
 
-  const sandbox = await createSandbox(template, apiKey)
-  try {
-    return await runCodeInSandbox({
-      sandbox,
-      sandboxId: sandbox.sandboxId,
-      code,
-      timeoutMs,
+  const warmTimeout = Math.min(
+    cap,
+    keepWarmMs + Math.max(0, timeoutMs) + WARM_SANDBOX_TIMEOUT_BUFFER_MS
+  )
+  let replaced = false
+  while (true) {
+    const entry = await getWarmSandbox(template, apiKey, scope, maxConcurrentWarmSandboxes)
+    const { sandbox, pendingRunsByScope, queue } = entry
+    entry.pendingRuns++
+    if (scope) pendingRunsByScope.set(scope, (pendingRunsByScope.get(scope) ?? 0) + 1)
+    let release!: () => void
+    entry.queue = new Promise<void>((resolve) => {
+      release = resolve
     })
-  } finally {
+    let disposeReason: string | undefined
+    await queue
     try {
-      await sandbox.kill()
-    } catch {}
+      if (!warmEntries.has(entry)) continue
+      clearTimeout(entry.killTimer)
+      await beforeRun?.()
+      let execution: Execution
+      try {
+        execution = await run(sandbox)
+      } catch (error) {
+        disposeReason = 'execution_failed'
+        // Only the interpreter's pre-execution 404 is safe to retry.
+        const { NotFoundError } = await import('@e2b/code-interpreter')
+        if (replaced || !(error instanceof NotFoundError)) throw error
+        replaced = true
+        continue
+      }
+      const result = parseExecution(sandbox.sandboxId, execution)
+      const completedAt = Date.now()
+      try {
+        await sandbox.setTimeout(warmTimeout)
+      } catch {
+        disposeReason = 'keep_warm_failed'
+        result.completedAt = completedAt
+      }
+      return result
+    } finally {
+      entry.pendingRuns--
+      if (scope) {
+        const count = pendingRunsByScope.get(scope)! - 1
+        if (count) pendingRunsByScope.set(scope, count)
+        else pendingRunsByScope.delete(scope)
+      }
+      // Disposal awaits the queue itself. Release this slot before waiting for peers.
+      release()
+      if (disposeReason) await dispose(entry, disposeReason)
+      else if (!entry.pendingRuns && warmEntries.has(entry)) {
+        entry.killTimer = setTimeout(() => void dispose(entry, 'keep_warm_expired'), keepWarmMs)
+        entry.killTimer.unref?.()
+      }
+    }
   }
 }

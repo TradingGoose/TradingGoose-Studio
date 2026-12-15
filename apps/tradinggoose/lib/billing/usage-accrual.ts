@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import {
   idempotencyKey,
+  organization,
   organizationBillingLedger,
   organizationMemberBillingLedger,
   pendingExecution,
@@ -55,7 +56,7 @@ const memberWhere = (organizationId: string, userId: string) =>
     eq(organizationMemberBillingLedger.userId, userId)
   )
 
-async function lockUsageSubscription(tx: Pick<UsageTransaction, 'select'>, id: string) {
+export async function lockUsageSubscription(tx: Pick<UsageTransaction, 'select'>, id: string) {
   const [row] = await tx.select().from(subscription).where(eq(subscription.id, id)).for('update')
   if (!row) throw new Error('Billing subscription disappeared')
   return { ...row, metadata: (row.metadata ?? {}) as UsageMetadata }
@@ -99,43 +100,50 @@ export async function accrueUserUsageCost(
     table: organizationMemberBillingLedger,
     where: memberWhere(organizationId, billingUserId),
   }
-  const targets = member ? [payer, member] : [payer]
   const sub = context?.subscription
 
   const accrue = async (tx: UsageTransaction) => {
     const metadata = sub && (await lockUsageSubscription(tx, sub.id)).metadata
     const retained = sub && metadata?.usageSettlements?.[usagePeriodKey(sub)]
+    const captured = retained ? retained.subscription : metadata?.usageSubscription
     if (
       sub &&
-      !retained &&
-      (!metadata?.usageSubscription ||
-        usagePeriodKey(metadata.usageSubscription) !== usagePeriodKey(sub))
+      (!captured ||
+        usagePeriodKey(captured) !== usagePeriodKey(sub) ||
+        (organizationId &&
+          (captured.id !== sub.id ||
+            captured.referenceType !== 'organization' ||
+            captured.referenceId !== organizationId ||
+            sub.referenceId !== organizationId ||
+            captured.stripeCustomerId !== sub.stripeCustomerId)))
     )
       throw new Error('Admitted billing period has no settlement receipt')
-    if (individual) {
-      await tx
-        .insert(organizationMemberBillingLedger)
-        .values({ organizationId, userId: billingUserId })
-        .onConflictDoNothing()
-    }
+    const targets = []
     const usage: UsageAccrual = { currentUsageBefore: 0, currentUsageAfter: 0 }
-    // Lock every required ledger before changing either organization/member total.
-    // The last target is the effective scope: the member ledger for individual organization usage.
-    for (const target of targets) {
+    // Lock the payer before creating an individual ledger, then use the last scope's balance.
+    for (const target of member ? [payer, member] : [payer]) {
+      if (target === member && organizationId)
+        await tx
+          .insert(organizationMemberBillingLedger)
+          .values({ organizationId, userId: billingUserId })
+          .onConflictDoNothing()
       const [row] = await tx
         .select({ currentPeriodCost: target.table.currentPeriodCost })
         .from(target.table)
         .where(target.where)
         .for('update')
       if (!row) {
+        // Deletion locks this subscription before cascading both live ledgers.
+        if (target === payer && retained && organizationId) {
+          const match = eq(organization.id, organizationId)
+          const [team] = await tx.select({ id: organization.id }).from(organization).where(match)
+          if (!team) break
+        }
         logger.warn('Missing billing ledger for usage accrual', { ...source, reason })
         return null
       }
-      usage.currentUsageBefore = retained
-        ? individual
-          ? (retained.memberCosts[billingUserId]?.currentPeriodCost ?? 0)
-          : retained.currentPeriodCost
-        : Number(row.currentPeriodCost)
+      targets.push(target)
+      usage.currentUsageBefore = Number(row.currentPeriodCost)
     }
     const onboardingDebit =
       retained?.onboardingAllowanceUsd === undefined
@@ -170,6 +178,9 @@ export async function accrueUserUsageCost(
       usage.currentUsageAfter = Number(updated.currentPeriodCost)
     }
     if (retained && sub && metadata) {
+      usage.currentUsageBefore = individual
+        ? (retained.memberCosts[billingUserId]?.currentPeriodCost ?? 0)
+        : retained.currentPeriodCost
       usage.currentUsageAfter = usage.currentUsageBefore + cost
       if (cost === 0) return usage
       const balances: PeriodBalance[] = [retained]

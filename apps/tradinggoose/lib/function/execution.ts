@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { db } from '@tradinggoose/db'
 import { idempotencyKey, organization } from '@tradinggoose/db/schema'
 import { and, eq, type SQL, sql } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
-import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
+import { accrueUserUsageCost, lockUsageSubscription } from '@/lib/billing/usage-accrual'
 import {
   resolveExecutionBillingContext,
   restoreBillingContext,
@@ -17,6 +18,7 @@ import {
   isLocalVmSaturationLimitError,
 } from '@/lib/execution/local-saturation-limit'
 import {
+  activeFunctions,
   FUNCTION_RENEWAL_MS,
   withPendingWorkflowExecution,
 } from '@/lib/execution/pending-execution'
@@ -110,7 +112,7 @@ const receiptWhere = (key: string, namespace = 'function-execution') =>
   and(eq(idempotencyKey.namespace, namespace), eq(idempotencyKey.key, key))
 const utcNow = sql`(clock_timestamp() at time zone 'UTC')`
 
-// The lock covers stalled renewals. The admissions keep renewing if the lock connection drops.
+// A disconnected owner can only protect its existing calls. New admissions need a fresh lock.
 function startFunctionOwner() {
   const id = `function:${randomUUID()}`
   let release!: () => void
@@ -120,12 +122,20 @@ function startFunctionOwner() {
   const retire = () => {
     if (functionOwner?.id === id) functionOwner = undefined
   }
+  let reconnect: NodeJS.Timeout | undefined
   const ready = new Promise<void>((resolve, reject) => {
     function hold() {
       resolve()
       return idle
     }
-    withPendingWorkflowExecution(id, hold, retire).catch(reject)
+    function closed() {
+      retire()
+      if (owner.active) reconnect = setTimeout(protect, FUNCTION_RENEWAL_MS).unref()
+    }
+    function protect() {
+      withPendingWorkflowExecution(id, hold, closed).catch(reject)
+    }
+    protect()
   })
   const admissions = and(
     eq(idempotencyKey.namespace, 'function-admission'),
@@ -147,12 +157,48 @@ function startFunctionOwner() {
     release() {
       retire()
       clearTimeout(timer)
+      clearTimeout(reconnect)
       release()
     },
   }
   return owner
 }
 let functionOwner: ReturnType<typeof startFunctionOwner> | undefined
+
+// A retry after a lost commit acknowledgement verifies the first measurement on conflict.
+async function saveFunctionReceipt(key: string, result: FunctionReceipt, admission?: SQL) {
+  const { billingContext, cost, fingerprint } = result
+  for (;;) {
+    try {
+      return await db.transaction(async (tx) => {
+        if (admission) await lockUsageSubscription(tx, billingContext.subscription!.id)
+        const [inserted] = await tx
+          .insert(idempotencyKey)
+          .values({ namespace: 'function-execution', key, result })
+          .onConflictDoNothing()
+          .returning({ key: idempotencyKey.key })
+        let receipt = result
+        if (!inserted) {
+          const [row] = await tx.select().from(idempotencyKey).where(receiptWhere(key))
+          if (!row) throw new Error('Missing Function receipt')
+          receipt = row.result as FunctionReceipt
+          if (
+            receipt.cost !== cost ||
+            receipt.fingerprint !== fingerprint ||
+            stableStringifyJsonValue(receipt.billingContext) !==
+              stableStringifyJsonValue(billingContext)
+          )
+            return null
+        }
+        if (admission) await tx.delete(idempotencyKey).where(admission)
+        return receipt
+      })
+    } catch (error) {
+      logger.error('Retrying Function receipt write', { key, error })
+      await delay(1000)
+    }
+  }
+}
 
 async function deliverFunctionResult(key: string, receipt: FunctionReceipt) {
   if (!receipt.settled) {
@@ -246,7 +292,11 @@ export async function executeFunctionRequest(
   let userCodeStartLine = 3
   let resolvedCode = ''
   let owner: typeof functionOwner
+  const key = receiptKey(payload)
   let admission: SQL | undefined
+  let beforeRun: (() => Promise<void>) | undefined
+  let mayHaveRun = false
+  let registered = false
   const respondFailure = (
     error: string,
     executionTime: number,
@@ -362,13 +412,16 @@ export async function executeFunctionRequest(
     }
 
     const transpiledCode = await transpileTypeScriptCode(resolvedCode)
-    const key = receiptKey(payload)
     const billingOwner = billingContext?.billingOwner
     if (billingOwner?.type === 'organization') {
       owner = functionOwner ??= startFunctionOwner()
       owner.active++
       await owner.ready
+      if (activeFunctions.has(key)) throw new Error('Function already running')
+      activeFunctions.set(key, billingOwner.organizationId)
+      registered = true
       const ownerId = owner.id
+      const result = { ownerId, billingContext: { billingOwner } }
       // Publish under the team lock, then let cancellation proceed during execution.
       const admitted = await db.transaction(async (tx) => {
         const [team] = await tx
@@ -381,16 +434,44 @@ export async function executeFunctionRequest(
           namespace: 'function-admission',
           key,
           createdAt: utcNow,
-          result: { ownerId, billingContext: { billingOwner } },
+          result,
         })
         return true
       })
       if (!admitted)
         return respondFailure('Function billing team no longer exists', Date.now() - startTime, 409)
-      admission = receiptWhere(key, 'function-admission')
+      const owned = and(
+        receiptWhere(key, 'function-admission'),
+        sql`${idempotencyKey.result}->>'ownerId' = ${ownerId}`
+      )
+      const started = randomUUID()
+      const unstarted = sql`${idempotencyKey.result}->>'started' is null`
+      admission = and(
+        owned,
+        sql`(${unstarted} or ${idempotencyKey.result}->>'started' = ${started})`
+      )
       if (owner !== functionOwner) throw new Error('Function workload lock closed during admission')
+      const verifyStart = async () => {
+        const [row] = await db.select().from(idempotencyKey).where(owned)
+        return (row?.result as { started?: string })?.started === started
+      }
+      beforeRun = async () => {
+        // Only this caller can verify a lost acknowledgement or recheck a replacement sandbox.
+        const replacing = mayHaveRun
+        mayHaveRun = false
+        mayHaveRun = replacing
+          ? await verifyStart()
+          : await db
+              .update(idempotencyKey)
+              .set({ createdAt: utcNow, result: { ...result, started } })
+              .where(and(owned, unstarted))
+              .returning({ key: idempotencyKey.key })
+              .then((rows) => rows.length === 1, verifyStart)
+        if (!mayHaveRun) throw new Error('Function admission withdrawn')
+      }
     }
     const runtimeExecution = await executeFunctionWithRuntimeGate({
+      beforeRun,
       requestId,
       transpiledCode,
       resolvedCode,
@@ -420,9 +501,32 @@ export async function executeFunctionRequest(
         Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
       : 0
     const functionExecutionCost = Number(cost.toFixed(6))
-    const complete = async (response: FunctionExecutionResponse) => {
-      if (!billingContext || functionExecutionCost <= 0) return response
-      const result: FunctionReceipt = {
+    const response: FunctionExecutionResponse = runtimeExecution.success
+      ? {
+          statusCode: 200,
+          body: {
+            requestId,
+            success: true,
+            output: {
+              result: runtimeExecution.result,
+              stdout,
+              executionTime: Date.now() - startTime,
+            },
+          },
+        }
+      : 'rawError' in runtimeExecution
+        ? executionFailure(runtimeExecution.rawError, runtimeExecution.executionTime)
+        : respondFailure(
+            runtimeExecution.error || 'Function execution failed',
+            runtimeExecution.executionTime
+          )
+    if (!billingContext || functionExecutionCost <= 0) {
+      mayHaveRun = false
+      return response
+    }
+    const receipt = await saveFunctionReceipt(
+      key,
+      {
         fingerprint: invocationFingerprint(payload),
         executionId,
         workflowId,
@@ -431,51 +535,11 @@ export async function executeFunctionRequest(
         response,
         accounted: false,
         settled: false,
-      }
-      const receipt = { namespace: 'function-execution', key, result }
-      if (admission) {
-        const [saved] = await db
-          .update(idempotencyKey)
-          .set({ ...receipt, createdAt: new Date() })
-          .where(admission)
-          .returning({ key: idempotencyKey.key })
-        if (!saved) throw new Error('Function admission missing')
-        admission = undefined
-      } else await db.insert(idempotencyKey).values(receipt)
-      return deliverFunctionResult(key, result)
-    }
-
-    if (!runtimeExecution.success) {
-      logger.warn(`[${requestId}] Function execution failed after runtime attempt`, {
-        engine: runtimeExecution.engine,
-        executionTime: runtimeExecution.executionTime,
-        functionExecutionCost,
-        error: runtimeExecution.error,
-      })
-
-      const { executionTime, error } = runtimeExecution
-      return await complete(
-        'rawError' in runtimeExecution
-          ? executionFailure(runtimeExecution.rawError, executionTime)
-          : respondFailure(error || 'Function execution failed', executionTime)
-      )
-    }
-
-    const executionTime = Date.now() - startTime
-    logger.info(`[${requestId}] Function executed successfully`, {
-      executionTime,
-      engine: runtimeExecution.engine,
-      functionExecutionCost,
-    })
-
-    return await complete({
-      statusCode: 200,
-      body: {
-        requestId,
-        success: true,
-        output: { result: runtimeExecution.result, stdout, executionTime },
       },
-    })
+      admission
+    )
+    if (!receipt) throw new Error('Conflicting Function receipt')
+    return await deliverFunctionResult(key, receipt)
   } catch (error: any) {
     const executionTime = Date.now() - startTime
     if (typeof error?.__userCodeStartLine === 'number')
@@ -487,7 +551,8 @@ export async function executeFunctionRequest(
     })
     return executionFailure(error, executionTime, true)
   } finally {
+    if (registered) activeFunctions.delete(key)
     if (owner && --owner.active === 0) owner.release()
-    if (admission) await db.delete(idempotencyKey).where(admission)
+    if (admission && !mayHaveRun) await db.delete(idempotencyKey).where(admission)
   }
 }

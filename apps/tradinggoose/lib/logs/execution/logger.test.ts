@@ -371,34 +371,42 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers().unstubAllGlobals())
 
 describe('durable native observations', () => {
-  it('captures billing at log creation and settles the admitted owner and quote after transfer', async () => {
-    await logger.startWorkflowExecution({
-      workflowId: 'workflow',
-      executionId: 'execution',
-      environment: {
-        userId: 'actor',
-        workspaceId: 'workspace',
+  it.each([false, true])(
+    'settles the admitted owner and quote after transfer (local admission=%s)',
+    async (local) => {
+      const billingContext = local
+        ? structuredClone(state.log.executionData.billing.context)
+        : undefined
+      if (local) state.context.rates.workflowExecutionChargeUsd = 20
+      await logger.startWorkflowExecution({
+        billingContext,
         workflowId: 'workflow',
         executionId: 'execution',
-        variables: {},
-      },
-      trigger: { type: 'manual', source: 'test', timestamp: completion.endedAt },
-      workflowState: { blocks: {}, edges: [], loops: {}, parallels: {} },
-      workflowSummary: state.log.workflowSummary,
-    })
-    expect(state.log.executionData.billing).toMatchObject({
-      context: { billingOwner: { type: 'user', userId: 'owner' } },
-      quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
-    })
-    state.context.billingOwner = { type: 'organization', organizationId: 'new-team' }
-    state.context.scopeType = 'organization'
-    state.context.rates.workflowExecutionChargeUsd = 20
-    await observe('after-transfer')
-    await logger.completeWorkflowExecution({ ...completion, workflowLogId: state.log.id })
-    expect(state.ledgers.user).toMatchObject({ totalCost: 2.25 })
-    expect(state.ledgers.organization).toMatchObject({ totalCost: 0 })
-    expect(state.contextLookup).toHaveBeenCalledOnce()
-  })
+        environment: {
+          userId: 'actor',
+          workspaceId: 'workspace',
+          workflowId: 'workflow',
+          executionId: 'execution',
+          variables: {},
+        },
+        trigger: { type: 'manual', source: 'test', timestamp: completion.endedAt },
+        workflowState: { blocks: {}, edges: [], loops: {}, parallels: {} },
+        workflowSummary: state.log.workflowSummary,
+      })
+      expect(state.log.executionData.billing).toMatchObject({
+        context: { billingOwner: { type: 'user', userId: 'owner' } },
+        quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
+      })
+      state.context.billingOwner = { type: 'organization', organizationId: 'new-team' }
+      state.context.scopeType = 'organization'
+      state.context.rates.workflowExecutionChargeUsd = 20
+      await observe('after-transfer')
+      await logger.completeWorkflowExecution({ ...completion, workflowLogId: state.log.id })
+      expect(state.ledgers.user).toMatchObject({ totalCost: 2.25 })
+      expect(state.ledgers.organization).toMatchObject({ totalCost: 0 })
+      expect(state.contextLookup).toHaveBeenCalledTimes(local ? 0 : 1)
+    }
+  )
 
   it.each([true, false])(
     'keeps Agent file downloads in the durable log without a tool transcript (success=%s)',

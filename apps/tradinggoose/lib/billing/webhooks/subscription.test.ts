@@ -22,8 +22,9 @@ import { copilotThreadOwnerId } from '@/lib/copilot/agent/ownership'
 import { claimCopilotAdmission } from '@/lib/copilot/agent/receipts'
 import { handleCopilotWorkerOperation } from '@/lib/copilot/agent/worker-server'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
-import { completePendingExecution } from '@/lib/execution/pending-execution'
+import { activeFunctions, completePendingExecution } from '@/lib/execution/pending-execution'
 import { executeFunctionRequest, recoverFunctionRequest } from '@/lib/function/execution'
+import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency/cleanup'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import type { NativeCost } from '@/lib/mastra/usage'
 import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the-loop/notifications'
@@ -57,6 +58,12 @@ const f = vi.hoisted(() => ({
   canWrite: false,
   actor: 'actor',
   runtime: vi.fn(),
+  gate: vi.fn(),
+  service: vi.fn(),
+  sandbox: vi.fn(),
+  receiptWrite: vi.fn(),
+  start: vi.fn(),
+  stalled: vi.fn(() => deferred().promise),
   modelCost: { total: 2, currency: 'USD' } as NativeCost,
   transactions: Promise.resolve() as Promise<unknown>,
 }))
@@ -109,34 +116,48 @@ const matches = (row: any, condition?: SQL) => {
       )
     )
   }
-  if (query.sql.includes('"created_at" <')) return false
   if (query.sql.includes('not pg_try_advisory_xact_lock')) {
-    const [namespace, team, lock, ttl] = query.params
-    return (
-      row.namespace === namespace &&
-      row.result.billingContext.billingOwner.organizationId === team &&
-      (f.owners.has(`${lock}:${row.result.ownerId}`) || row.createdAt > Date.now() - Number(ttl))
-    )
+    const [first, ...params] = query.params
+    const cleanup = query.sql.includes('"created_at" <')
+    if (!cleanup && row.result?.billingContext?.billingOwner?.organizationId !== first) return false
+    if (row.namespace !== 'function-admission')
+      return (
+        !cleanup &&
+        (row.namespace === 'function-execution'
+          ? !row.result.settled
+          : params.includes(row.namespace) && !row.result.accounted)
+      )
+    const i = params.indexOf(90_000)
+    const live =
+      params.slice(0, i).includes(row.key) ||
+      f.owners.has(`${params[i + 1]}:${row.result.ownerId}`) ||
+      row.createdAt.getTime() + Number(params[i]) > Date.now()
+    return cleanup ? !live && row.createdAt < new Date(first as string) : live
   }
   if (query.sql.includes("->>'ownerId'"))
-    return row.namespace === query.params[0] && row.result.ownerId === query.params[1]
+    return (
+      row.namespace === query.params[0] &&
+      row.result.ownerId === query.params[query.params.length === 2 ? 1 : 2] &&
+      (query.params.length === 2 || row.key === query.params[1]) &&
+      (!query.sql.includes("->>'started' is null") ||
+        !row.result.started ||
+        row.result.started === query.params[3])
+    )
   if (query.sql.includes("->>'settled' = 'false'"))
     return row.namespace === query.params[0] && row.result.settled === false
-  if (query.sql.includes("->>'accounted'")) {
-    if (!query.params.slice(0, 2).includes(row.namespace) || row.result.accounted) return false
-    const context = row.result.billingContext
-    return query.sql.includes("->>'organizationId'")
-      ? context.billingOwner.organizationId === query.params[2]
-      : context.subscription?.stripeSubscriptionId === query.params[2] &&
-          (context.subscription.periodStart
-            ? new Date(context.subscription.periodStart).toISOString()
-            : null) === query.params[3]
-  }
   if (query.sql.includes("->>'stripeSubscriptionId'")) {
-    const sub = (row.payload?.billingContext ?? row.executionData?.billing?.context)?.subscription
+    const measured = query.sql.includes("->>'accounted'")
+    if (measured && (!query.params.slice(0, 2).includes(row.namespace) || row.result.accounted))
+      return false
+    const [id, start] = query.params.slice(measured ? 2 : 0)
+    const sub = (
+      row.payload?.billingContext ??
+      row.executionData?.billing?.context ??
+      row.result?.billingContext
+    )?.subscription
     return (
-      sub?.stripeSubscriptionId === query.params[0] &&
-      (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === query.params[1]
+      sub?.stripeSubscriptionId === id &&
+      (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === start
     )
   }
   if (query.sql.includes('exists (select 1 from "knowledge_base"'))
@@ -169,10 +190,14 @@ function project(row: any, fields?: Record<string, any>) {
   )
 }
 function connection(acquire?: (key: string) => void) {
+  let locked = false
   return {
     execute: async (statement: SQL) => {
       const { sql, params } = dialect.sqlToQuery(statement)
-      if (sql.includes('pg_advisory_xact_lock_shared')) acquire!(params.join(':'))
+      if (sql.includes('pg_advisory_xact_lock_shared')) {
+        if (f.failure === 'renew' || f.failure === 'stall') throw new Error('Disconnected')
+        acquire!(params.join(':'))
+      }
       return []
     },
     select: (fields?: Record<string, any>) => {
@@ -192,6 +217,7 @@ function connection(acquire?: (key: string) => void) {
         leftJoin: () => q,
         for: (mode: string) => {
           if (table === 'organization') f.payerLock(mode)
+          if (table === 'subscription' && mode === 'update') locked = true
           return q
         },
         orderBy: () => q,
@@ -209,6 +235,10 @@ function connection(acquire?: (key: string) => void) {
     update: (value: any) => ({
       set: (updates: any) => ({
         where: (condition: SQL) => {
+          if (!updates.result && updates.createdAt instanceof SQL) {
+            if (f.failure === 'renew') throw new Error('Renewal failed')
+            if (f.failure === 'stall') return f.stalled()
+          }
           const write = () => {
             const rows = f.tables[getTableName(value)].filter((row) => matches(row, condition))
             for (const row of rows)
@@ -227,7 +257,11 @@ function connection(acquire?: (key: string) => void) {
           }
           return {
             then: (resolve: any) => Promise.resolve().then(write).then(resolve),
-            returning: async () => write(),
+            returning: async () => {
+              const rows = write()
+              if (updates.result?.started) f.start(rows[0])
+              return rows
+            },
           }
         },
       }),
@@ -237,9 +271,10 @@ function connection(acquire?: (key: string) => void) {
         const insert = () => {
           const table = getTableName(value)
           const rows = f.tables[table]
+          if (row.namespace === 'function-execution') f.receiptWrite(locked, row)
           const key =
             table === 'verification' ? 'id' : table === 'idempotency_key' ? 'key' : 'userId'
-          if (rows.some((existing) => existing[key] === row[key])) return []
+          if (rows.some((r) => r[key] === row[key] && r.namespace === row.namespace)) return []
           if (row.namespace === 'function-admission') {
             expect(dialect.sqlToQuery(row.createdAt).sql).toBe(utcNow)
             rows.push(structuredClone({ ...row, createdAt: new Date() }))
@@ -297,7 +332,9 @@ vi.mock('@tradinggoose/db', async () => ({
               reading.resolve()
             })
           )
-          if (!owner && f.failure === 'commit') throw new Error('commit failed')
+          if (value?.fingerprint) fail('receipt rollback')
+          if (!owner && f.failure === 'commit' && !value?.fingerprint)
+            throw new Error('commit failed')
           return value
         } catch (error) {
           if (!owner) f.tables = before
@@ -306,7 +343,10 @@ vi.mock('@tradinggoose/db', async () => ({
           if (owner) f.owners.delete(owner)
         }
       })
-      const result = Promise.race([callback, closed.promise])
+      const result = Promise.race([callback, closed.promise]).then((value) => {
+        if (value?.fingerprint) fail('receipt acknowledgement')
+        return value
+      })
       f.transactions = Promise.race([reading.promise, result.catch(() => {})])
       return result
     },
@@ -344,8 +384,21 @@ vi.mock('@/app/api/function/code-resolution', () => ({
 vi.mock('@/app/api/function/typescript-utils', () => ({
   findFunctionPineDisallowedReason: async () => null,
   transpileTypeScriptCode: async (code: string) => code,
+  extractJavaScriptImports: (remainingCode: string) => ({
+    remainingCode,
+    imports: '',
+    importLineCount: 0,
+  }),
 }))
-vi.mock('@/app/api/function/e2b-execution', () => ({ executeFunctionWithRuntimeGate: f.runtime }))
+vi.mock('@/app/api/function/e2b-execution', () => ({ executeFunctionWithRuntimeGate: f.gate }))
+vi.mock('@/lib/system-services/runtime', () => ({
+  resolveE2BServiceConfig: f.service,
+  resolveLocalExecutionServiceConfig: async () => ({ maxConcurrentExecutions: 1 }),
+}))
+vi.mock('@e2b/code-interpreter', async (original) => ({
+  NotFoundError: (await original<typeof import('@e2b/code-interpreter')>()).NotFoundError,
+  Sandbox: { create: f.sandbox },
+}))
 vi.mock('@/lib/copilot/agent/ownership', async (original) => ({
   ...(await original<object>()),
   readCopilotJob: async () => ({ id: copilot.runId, runId: copilot.runId }),
@@ -510,6 +563,10 @@ beforeEach(() => {
   f.context = null
   f.canWrite = false
   f.actor = 'actor'
+  f.gate.mockImplementation(async (args) => {
+    await args.beforeRun?.()
+    return f.runtime(args)
+  })
   f.runtime.mockReset().mockResolvedValue(savedOutput)
   f.modelCost = { total: 2, currency: 'USD' }
   f.transactions = Promise.resolve()
@@ -1192,36 +1249,277 @@ const standalone = {
   requestId: 'run',
   timeout: 600_000,
 }
+function seedActorLedger() {
+  const actor = f.tables.user_stats[0]
+  f.tables.organization_member_billing_ledger.push({ organizationId: 'team', ...actor })
+}
 const standaloneTeam = () => ({
   ...teamContext(),
   workspaceId: standalone.workspaceId,
   rates: { functionExecutionChargeUsd: 1 },
 })
 
-it('expires an abandoned Function admission when the workload connection is gone', async () => {
-  const { billingOwner } = standaloneTeam()
-  await handleStripeSubscriptionDeleted(event)
-  f.tables.idempotency_key.push({
-    namespace: 'function-admission',
-    createdAt: new Date(),
-    result: { ownerId: 'crashed', billingContext: { billingOwner } },
+it.each(
+  ['pooled', 'individual'].flatMap((scope) =>
+    [false, true].map((deletionFirst) => ({ scope, deletionFirst }))
+  )
+)(
+  'settles a reclaimed $scope Function once (deletion first: $deletionFirst)',
+  async ({ scope, deletionFirst }) => {
+    f.context = { ...teamContext(scope, '13'), rates: { functionExecutionChargeUsd: 1 } }
+    if (scope === 'individual') {
+      f.context.scopeType = 'organization_member'
+      seedActorLedger()
+    }
+    f.sync.mockResolvedValue(f.context.tier)
+    const runtime = deferred<unknown>()
+    f.runtime.mockReturnValueOnce(runtime.promise)
+    const work = executeFunctionRequest(standalone)
+    await vi.waitFor(() => expect(f.tables.idempotency_key[0]?.result.started).toBeTruthy())
+    await handleStripeSubscriptionDeleted(event)
+    expect(receipt()).toMatchObject({ settled: true, billedOverage: 8 })
+    const [[, disconnect]] = f.owners
+    disconnect()
+    const [row] = f.tables.idempotency_key
+    row.createdAt = new Date(0)
+    const purge = () => cleanupExpiredIdempotencyKeys({ namespace: 'function-admission' })
+    expect(await purge()).toBe(0)
+    activeFunctions.delete(row.key) // A second process has no in-memory owner.
+    expect(await purge()).toBe(1)
+    await expect(canDelete()).resolves.toBeUndefined()
+    if (deletionFirst) {
+      f.tables.organization = []
+      f.tables.organization_billing_ledger = []
+      f.tables.organization_member_billing_ledger = []
+    }
+    f.failure = 'payment acknowledgement'
+    runtime.resolve(savedOutput)
+    expect((await work).statusCode).toBe(500)
+    expect(f.receiptWrite).toHaveBeenCalledExactlyOnceWith(
+      true,
+      expect.objectContaining({ key: row.key })
+    )
+    if (!deletionFirst) await expect(canDelete()).rejects.toThrow('unfinished work')
+    for (let i = 0; i < 2; i++)
+      expect((await recoverFunctionRequest(standalone))?.body.output.result).toEqual(
+        savedOutput.result
+      )
+    expect(receipt()).toMatchObject({ settled: true, currentPeriodCost: 15, billedOverage: 10 })
+    if (scope === 'individual') expect(receipt().memberCosts.actor.currentPeriodCost).toBe(15)
+    expect(f.items.map((i) => [i.customer, i.amount])).toEqual([
+      ['cus', 800],
+      ['cus', 200],
+    ])
+    if (deletionFirst) {
+      expect(f.tables.organization).toEqual([])
+      expect(f.tables.organization_billing_ledger).toEqual([])
+      expect(f.tables.organization_member_billing_ledger).toEqual([])
+    } else await expect(canDelete()).resolves.toBeUndefined()
+    expect(f.runtime).toHaveBeenCalledOnce()
+  }
+)
+
+const fetchCall = { ...standalone, code: 'return await fetch("https://example.com/")' }
+async function configureRuntime(mode: string) {
+  const { executeFunctionWithRuntimeGate } = await vi.importActual<
+    typeof import('@/app/api/function/e2b-execution')
+  >('@/app/api/function/e2b-execution')
+  f.gate.mockImplementation(executeFunctionWithRuntimeGate)
+  const warm = mode !== 'local' && mode !== 'cold'
+  f.service.mockResolvedValue({
+    apiKey: 'mock',
+    enabled: mode !== 'local',
+    keepWarmTargetMs: warm ? 1000 : 0,
+    maxConcurrentWarmSandboxes: 1,
   })
-  await expect(canDelete()).rejects.toThrow('unfinished work')
-  f.tables.idempotency_key[0].createdAt = new Date(Date.now() - 240_000)
-  await expect(canDelete()).resolves.toBeUndefined()
+  f.context = standaloneTeam()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  return warm
+}
+
+it.each(['local', 'cold', 'warm', 'script error', 'withdrawn'])(
+  'dispatches once after a lost start acknowledgement (%s)',
+  async (mode) => {
+    const { NotFoundError } = await import('@e2b/code-interpreter')
+    const warm = await configureRuntime(mode)
+    const scriptError = mode === 'script error'
+    const tick = (ms: number) => vi.setSystemTime(Date.now() + ms)
+    const run = vi.fn(async () => {
+      tick(500)
+      return 42
+    })
+    vi.stubGlobal('fetch', run)
+    const runCode = async () => {
+      const result = { text: `__TG_RESULT__=${await run()}` }
+      return scriptError ? { error: { name: 'Error', value: 'broken' } } : result
+    }
+    const kill = vi.fn()
+    const missing = new NotFoundError('gone')
+    const setTimeout = vi.fn(async () => {
+      tick(200)
+      throw missing
+    })
+    f.sandbox.mockResolvedValue({ runCode, kill, setTimeout })
+    if (warm) f.sandbox.mockResolvedValueOnce({ runCode: vi.fn().mockRejectedValue(missing), kill })
+    f.start.mockImplementationOnce(() => {
+      tick(300)
+      if (mode === 'withdrawn') f.tables.idempotency_key = []
+      throw new Error('lost start acknowledgement')
+    })
+    try {
+      const response = await executeFunctionRequest(fetchCall)
+      expect(f.start).toHaveBeenCalledOnce()
+      if (mode === 'withdrawn') {
+        expect(run).not.toHaveBeenCalled()
+        expect(f.sandbox).toHaveBeenCalledOnce()
+        expect(kill).not.toHaveBeenCalled()
+        expect(f.tables.idempotency_key).toEqual([])
+      } else {
+        expect(response.body.success).toBe(!scriptError)
+        if (!scriptError) expect(response.body.output.result).toBe(42)
+        if (warm) expect(setTimeout).toHaveBeenCalledOnce()
+        expect(kill).toHaveBeenCalledTimes(mode === 'local' ? 0 : warm ? 2 : 1)
+        expect(f.tables.idempotency_key[0].result).toMatchObject({ settled: true, cost: 0.5 })
+        expect(await recoverFunctionRequest(fetchCall)).toEqual(response)
+        expect(run).toHaveBeenCalledOnce()
+      }
+    } finally {
+      await vi.advanceTimersByTimeAsync(1001)
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  }
+)
+
+it('keeps only the paid call on a shared owner across withdrawal and zero charges', async () => {
+  const paid = deferred<unknown>()
+  f.context = standaloneTeam()
+  const context = f.context
+  f.runtime.mockReturnValueOnce(paid.promise)
+  const work = executeFunctionRequest(standalone)
+  await vi.waitFor(() => expect(f.runtime).toHaveBeenCalledOnce())
+  f.gate.mockImplementationOnce(async ({ beforeRun }) => {
+    f.tables.idempotency_key.pop()
+    await beforeRun()
+  })
+  expect((await executeFunctionRequest({ ...standalone, requestId: 'withdrawn' })).statusCode).toBe(
+    500
+  )
+  for (const [duration, rate, multiplier] of [
+    [0, 1, 1],
+    [100, 0, 1],
+    [100, 1, 0],
+    [1, 0.00001, 1],
+  ]) {
+    f.context = {
+      ...context,
+      tier: { ...context.tier, functionExecutionMultiplier: multiplier },
+      rates: { functionExecutionChargeUsd: rate },
+    }
+    f.runtime.mockResolvedValueOnce({ ...savedOutput, executionTime: duration })
+    const zero = { ...standalone, requestId: `${duration}:${rate}` }
+    expect((await executeFunctionRequest(zero)).body.success).toBe(true)
+    expect(await recoverFunctionRequest(zero)).toBeNull()
+    expect(f.tables.idempotency_key).toHaveLength(1)
+    expect(f.receiptWrite).not.toHaveBeenCalled()
+    expect(f.owners.size).toBe(1)
+  }
+  paid.resolve(savedOutput)
+  expect((await work).body.success).toBe(true)
+  expect(f.receiptWrite).toHaveBeenCalledOnce()
+  expect(f.tables.organization_billing_ledger[0].totalCost).toBe(3)
+  await vi.waitFor(() => expect(f.owners.size).toBe(0))
 })
 
-it.each([null, 0, 2000])(
-  'protects the standalone payer across lock loss until rejection or completion (%s ms)',
-  async (executionTime) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+it.each(['cost', 'fingerprint', 'billingContext'])(
+  'refuses a conflicting first measurement (%s)',
+  async (field) => {
+    f.context = standaloneTeam()
+    f.receiptWrite.mockImplementationOnce((_, row) => {
+      const [admission] = f.tables.idempotency_key
+      admission.result.ownerId = 'another'
+      f.tables.idempotency_key.push({ ...row, result: { ...row.result, [field]: null } })
+    })
+    expect((await executeFunctionRequest(standalone)).statusCode).toBe(500)
+    expect(f.tables.idempotency_key[0].result.ownerId).toBe('another')
+    expect(f.tables.idempotency_key[1].result[field]).toBeNull()
+    expect(f.tables.organization_billing_ledger[0].totalCost).toBe('1')
+    expect(f.runtime).toHaveBeenCalledOnce()
+  }
+)
+
+it.each(['receipt rollback', 'receipt acknowledgement'])(
+  'retries only the write on %s',
+  async (failure) => {
+    f.context = standaloneTeam()
+    f.failure = failure
+    f.runtime.mockResolvedValueOnce({ ...savedOutput, success: false, error: 'billable failure' })
+    const result = await executeFunctionRequest(standalone)
+    expect(result.body.error).toBe('billable failure')
+    expect(await recoverFunctionRequest(standalone)).toEqual(result)
+    expect(f.runtime).toHaveBeenCalledOnce()
+    expect(f.receiptWrite).toHaveBeenCalledTimes(2)
+    expect(f.tables.idempotency_key).toHaveLength(1)
+    expect(f.tables.organization_billing_ledger[0].totalCost).toBe(3)
+  }
+)
+
+it.each(['live ledger', 'original period', 'customer'])(
+  'keeps the Function pending for a missing or mismatched %s',
+  async (fault) => {
+    f.context = standaloneTeam()
+    f.runtime.mockImplementationOnce(async () => {
+      await handleStripeSubscriptionDeleted(event)
+      if (fault === 'live ledger') f.tables.organization_billing_ledger = []
+      if (fault === 'original period') receipt().subscription.periodStart = new Date(0)
+      if (fault === 'customer') receipt().subscription.stripeCustomerId = 'replacement'
+      return savedOutput
+    })
+    expect((await executeFunctionRequest(standalone)).statusCode).toBe(500)
+    expect(f.tables.idempotency_key[0].result).toMatchObject({ accounted: false, settled: false })
+    expect(receipt().currentPeriodCost).toBe(1)
+    await expect(canDelete()).rejects.toThrow('unfinished work')
+  }
+)
+
+it.each([
+  ['cold', null, ''],
+  ['local', 0, ''],
+  ['local', 2, ''],
+  ['cold', 2, 'renew'],
+  ['local', 2, 'stall'],
+  ['cold', 2, 'stall'],
+  ['warm', 2, 'stall'],
+] as const)(
+  'protects %s Functions across lock loss (charge %s, renewal %s)',
+  async (mode, charge, failure) => {
+    const calls = mode === 'warm' ? [fetchCall, { ...fetchCall, requestId: 'queued' }] : [fetchCall]
+    await configureRuntime(mode)
+    const release = deferred()
+    const pause = vi.fn(() => release.promise)
+    const run = vi.fn(async () => {
+      if (mode !== 'cold') await pause()
+      if (charge === null) throw new Error('Sandbox request failed')
+      return 42
+    })
+    vi.stubGlobal('fetch', run)
+    f.sandbox.mockResolvedValue({
+      runCode: async () => ({ text: `__TG_RESULT__=${await run()}` }),
+      kill: mode === 'cold' ? pause : vi.fn(),
+      setTimeout: vi.fn(),
+    })
+    const finish = Date.now() + 8 * 86_400_000 // Beyond cleanup's seven-day cutoff.
+    f.context.rates.functionExecutionChargeUsd = charge === 0 ? 0 : 0.25 / 86_400
+    f.sync.mockResolvedValue(f.context.tier)
     try {
-      f.context = standaloneTeam()
-      f.sync.mockResolvedValue(f.context.tier)
-      const runtime = deferred<unknown>()
-      f.runtime.mockReturnValueOnce(runtime.promise)
-      const work = executeFunctionRequest(standalone)
-      await vi.waitFor(() => expect(f.runtime).toHaveBeenCalledOnce())
+      const work = [executeFunctionRequest(fetchCall)]
+      await vi.waitFor(() => expect(pause).toHaveBeenCalledOnce(), { interval: 0 })
+      if (calls[1]) {
+        work.push(executeFunctionRequest(calls[1]))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(f.sandbox).toHaveBeenCalledOnce()
+      }
+      expect(f.owners.size, 'live calls share one workload lock').toBe(1)
       const [[originalOwner, disconnect]] = f.owners
       vi.setSystemTime(Date.now() + 240_000)
       await handleStripeSubscriptionDeleted(event)
@@ -1230,35 +1528,70 @@ it.each([null, 0, 2000])(
       await vi.advanceTimersByTimeAsync(240_000)
       disconnect()
       await expect(canDelete()).rejects.toThrow('unfinished work')
-      f.runtime.mockImplementation(async () => {
+      f.service.mockResolvedValue({ enabled: true, apiKey: 'mock', keepWarmTargetMs: 0 })
+      const peerRun = vi.fn(async () => {
         expect(f.owners.size).toBe(1)
         expect(f.owners.has(originalOwner)).toBe(false)
-        return { ...savedOutput, executionTime: 0 }
+        return {}
       })
+      f.sandbox.mockResolvedValue({ runCode: peerRun, kill: vi.fn() })
       const peers = Array.from({ length: 20 }, (_, i) =>
         executeFunctionRequest({ ...standalone, requestId: String(i) })
       )
       for (const peer of await Promise.all(peers)) expect(peer.statusCode).toBe(200)
       expect(f.owners.size).toBe(0)
-      await vi.advanceTimersByTimeAsync(240_000)
+      f.failure = failure
+      vi.setSystemTime(finish - 91_000)
+      await vi.advanceTimersByTimeAsync(91_000)
+      expect(f.owners.has(originalOwner)).toBe(!failure)
+      if (failure === 'stall') expect(f.stalled).toHaveBeenCalledOnce()
       f.context = null
-      await expect(recoverFunctionRequest(standalone)).resolves.toBeNull()
+      expect(run).toHaveBeenCalledOnce()
+      expect(f.start).toHaveBeenCalledTimes(peers.length + 1)
+      // Reload the handler's dependencies as a separate bundle sharing only process state.
+      vi.resetModules()
+      const other = await import('@/lib/idempotency/cleanup')
+      expect(other.cleanupExpiredIdempotencyKeys).not.toBe(cleanupExpiredIdempotencyKeys)
+      f.tables.idempotency_key.push({
+        namespace: 'function-admission',
+        key: 'abandoned',
+        createdAt: new Date(0),
+        result: { ownerId: 'gone' },
+      })
+      expect(await other.cleanupExpiredIdempotencyKeys()).toBe(1)
+      const starts = f.tables.idempotency_key.map((row) => Boolean(row.result.started))
+      expect(starts).toEqual(mode === 'warm' ? [true, false] : [true])
+      for (const call of calls) await expect(recoverFunctionRequest(call)).resolves.toBeNull()
       await expect(canDelete()).rejects.toThrow('unfinished work')
-      if (executionTime === null) runtime.reject(new Error('Sandbox request failed'))
-      else runtime.resolve({ ...savedOutput, executionTime })
-      const response = await work
+      release.resolve()
+      const responses = await Promise.all(work)
+      await vi.advanceTimersByTimeAsync(1000)
       expect(vi.getTimerCount()).toBe(0)
-      expect(response.statusCode).toBe(executionTime === null ? 500 : 200)
-      expect(f.tables.idempotency_key).toHaveLength(executionTime ? 1 : 0)
-      expect(await recoverFunctionRequest(standalone)).toEqual(executionTime ? response : null)
-      expect(f.runtime).toHaveBeenCalledTimes(peers.length + 1)
-      expect(Number(f.tables.organization_billing_ledger[0].totalCost)).toBe(
-        1 + (executionTime ?? 0) / 1000
-      )
+      expect(f.tables.idempotency_key).toHaveLength(charge === 0 ? 0 : calls.length)
+      for (const [i, response] of responses.entries()) {
+        expect(response.statusCode).toBe(charge === null ? 500 : 200)
+        if (charge !== null) expect(response.body.output.result).toBe(42)
+        expect(await recoverFunctionRequest(calls[i])).toEqual(charge ? response : null)
+      }
+      if (charge === null) {
+        await expect(canDelete()).rejects.toThrow('unfinished work')
+        vi.setSystemTime(Date.now() + 91_000)
+      }
+      expect(peerRun).toHaveBeenCalledTimes(peers.length)
+      expect(run).toHaveBeenCalledTimes(calls.length)
+      expect(f.receiptWrite).toHaveBeenCalledTimes(charge ? calls.length : 0)
+      if (charge)
+        for (const { result } of f.tables.idempotency_key)
+          expect(result).toMatchObject({ cost: charge, accounted: true, settled: true })
+      const total = 1 + (charge ?? 0) * calls.length
+      expect(Number(f.tables.organization_billing_ledger[0].totalCost)).toBe(total)
+      expect(receipt().currentPeriodCost).toBe(total)
       await expect(canDelete()).resolves.toBeUndefined()
       expect(f.owners.size).toBe(0)
     } finally {
+      release.resolve()
       vi.useRealTimers()
+      vi.unstubAllGlobals()
     }
   }
 )
@@ -1301,10 +1634,7 @@ it.each(
     sub.tier = { ...context.tier, functionExecutionMultiplier: '2' }
     sub.metadata.usageSubscription = { ...sub, metadata: null }
     if (team) {
-      f.tables.organization_member_billing_ledger.push({
-        organizationId: 'team',
-        ...f.tables.user_stats[0],
-      })
+      seedActorLedger()
       f.sync.mockResolvedValue(sub.tier)
     }
     f.context = {
@@ -1351,7 +1681,10 @@ it.each(
       receipt().settled = true
       await expect(canDelete()).rejects.toThrow('unfinished work')
       f.tables.idempotency_key[0].result.accounted = true
+      await expect(canDelete()).rejects.toThrow('unfinished work')
+      f.tables.idempotency_key[0].result.settled = true
       await expect(canDelete()).resolves.toBeUndefined()
+      f.tables.idempotency_key[0].result.settled = false
       f.tables.idempotency_key[0].result.accounted = false
       receipt().settled = false
     }
