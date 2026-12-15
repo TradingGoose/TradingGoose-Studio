@@ -79,6 +79,17 @@ export async function runYjsRevocationTransaction<T>(
 ): Promise<T> {
   const normalized = normalizeYjsRevocationTarget(target)
   const revoke = async (store: YjsRevocationTransaction) => {
+    const timeout = String(
+      options?.deadlineAt === undefined
+        ? YJS_REVOCATION_COMMIT_FENCE_MS
+        : getRealtimeMutationTransactionTimeout(options.deadlineAt, YJS_REVOCATION_COMMIT_FENCE_MS)
+    )
+    await store.execute(sql`
+      select
+        set_config('statement_timeout', ${timeout}, true),
+        set_config('idle_in_transaction_session_timeout', ${timeout}, true),
+        set_config('transaction_timeout', ${timeout}, true)
+    `)
     await acquireExclusiveLocks(store, revocationKeys(normalized))
     await drain(normalized)
     return mutate(store)
@@ -89,23 +100,7 @@ export async function runYjsRevocationTransaction<T>(
   try {
     return await db.transaction((store) => {
       if (closed) throw new Error('Yjs revocation connection closed before operation')
-      operation = (async () => {
-        const timeout = String(
-          options?.deadlineAt
-            ? getRealtimeMutationTransactionTimeout(
-                options.deadlineAt,
-                YJS_REVOCATION_COMMIT_FENCE_MS
-              )
-            : YJS_REVOCATION_COMMIT_FENCE_MS
-        )
-        await store.execute(sql`
-          select
-            set_config('statement_timeout', ${timeout}, true),
-            set_config('idle_in_transaction_session_timeout', ${timeout}, true),
-            set_config('transaction_timeout', ${timeout}, true)
-        `)
-        return revoke(store)
-      })()
+      operation = revoke(store)
       return operation
     })
   } finally {
