@@ -59,12 +59,12 @@ export function WorkspaceBillingOwnerEditor({
   if (!workspace || workspace.permissions !== 'admin' || !session?.user?.id) return null
 
   const owner = workspace.billingOwner
-  const canRelease = billing?.userRole === 'owner' || billing?.userRole === 'admin'
+  const isTeamAdmin = billing?.userRole === 'owner' || billing?.userRole === 'admin'
   const currentValue = owner.type === 'organization' ? 'organization' : `user:${owner.userId}`
   const items: { value: string; label: string; disabled?: boolean }[] = []
   if (owner.type === 'organization') {
     items.push({ value: currentValue, label: billing?.organizationName || copy('organization') })
-    if (canRelease) {
+    if (isTeamAdmin) {
       const creator = billing.members?.find(
         (member: MemberUsageData) => member.userId === workspace.ownerId
       )
@@ -82,7 +82,7 @@ export function WorkspaceBillingOwnerEditor({
     }
     if (!items.some((item) => item.value === currentValue))
       items.push({ value: currentValue, label: owner.userId, disabled: true })
-    if (activeOrganization?.id)
+    if (activeOrganization?.id && workspace.ownerId === session.user.id && isTeamAdmin)
       items.push({
         value: 'organization',
         label: activeOrganization.name || copy('organization'),
@@ -148,7 +148,7 @@ export function WorkspaceBillingOwnerEditor({
           onValueChange={(value) => {
             if (value !== null) void handleChange(value)
           }}
-          disabled={isLoading || isPending || (owner.type === 'organization' && !canRelease)}
+          disabled={isLoading || isPending || (owner.type === 'organization' && !isTeamAdmin)}
         >
           <SelectTrigger
             id='workspace-billing-owner'

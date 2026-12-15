@@ -104,12 +104,15 @@ const useWorkspacePermissionsStore = create<WorkspacePermissionsStoreState>((set
       }
     }
 
+    const isCurrent = () => get().inFlight[recordKey] === fetchPromise
     // Register before starting even a synchronously failing transport.
     const fetchPromise = Promise.resolve().then(async () => {
       try {
+        if (!isCurrent()) return
         setRecord(recordKey, { loading: true })
 
         const response = await fetch(API_ENDPOINTS.WORKSPACE_PERMISSIONS(workspaceId))
+        if (!isCurrent()) return
 
         if (!response.ok) {
           if (response.status === 404) {
@@ -117,6 +120,7 @@ const useWorkspacePermissionsStore = create<WorkspacePermissionsStoreState>((set
           }
           if (isAuthErrorStatus(response.status)) {
             await handleAuthError('workspace-permissions', callbackPathname)
+            if (!isCurrent()) return
             setRecord(recordKey, {
               permissions: null,
               loading: false,
@@ -128,6 +132,7 @@ const useWorkspacePermissionsStore = create<WorkspacePermissionsStoreState>((set
         }
 
         const data: WorkspacePermissions = await response.json()
+        if (!isCurrent()) return
 
         logger.info('Workspace permissions loaded', {
           workspaceId,
@@ -141,6 +146,7 @@ const useWorkspacePermissionsStore = create<WorkspacePermissionsStoreState>((set
           error: null,
         })
       } catch (err) {
+        if (!isCurrent()) return
         const permissionLoadFailure = err instanceof Error ? err.message : 'Unknown error occurred'
         logger.error('Failed to fetch workspace permissions', {
           workspaceId,
@@ -152,6 +158,7 @@ const useWorkspacePermissionsStore = create<WorkspacePermissionsStoreState>((set
         })
       } finally {
         set((state) => {
+          if (!isCurrent()) return state
           const next = { ...state.inFlight }
           delete next[recordKey]
           return { inFlight: next }
@@ -178,6 +185,30 @@ export function resetWorkspacePermissionsStore() {
   useWorkspacePermissionsStore.setState({ records: {}, inFlight: {} })
 }
 
+export function refreshWorkspaceAccess(workspaceIds: string[], userId?: string) {
+  if (!workspaceIds.length) return
+  useWorkspacePermissionsStore.setState((state) => {
+    const records = { ...state.records }
+    const inFlight = { ...state.inFlight }
+    for (const key of new Set([...Object.keys(records), ...Object.keys(inFlight)])) {
+      if (
+        workspaceIds.some((workspaceId) =>
+          userId ? key === getRecordKey(workspaceId, userId) : key.endsWith(`:${workspaceId}`)
+        )
+      ) {
+        delete records[key]
+        delete inFlight[key]
+      }
+    }
+    return { records, inFlight }
+  })
+  window.dispatchEvent(
+    new CustomEvent('workspace-authority-changed', {
+      detail: { workspaceIds, userId },
+    })
+  )
+}
+
 export function useWorkspacePermissions(
   workspaceId: string,
   userId: string,
@@ -191,23 +222,34 @@ export function useWorkspacePermissions(
   const fetchPermissions = useWorkspacePermissionsStore((state) => state.fetchPermissions)
   const setRecord = useWorkspacePermissionsStore((state) => state.setRecord)
 
+  const refetch = useCallback(
+    () => fetchPermissions(recordKey, workspaceId, { callbackPathname, force: true }),
+    [workspaceId, recordKey, callbackPathname, fetchPermissions]
+  )
+
   useEffect(() => {
     let active = true
-    void fetchPermissions(recordKey, workspaceId, { callbackPathname, force: requireFresh })
-      .then(() => {
+    const load = async (request: Promise<void>) => {
+      try {
+        await request
         if (active && requireFresh) setFreshRecordKey(recordKey)
-      })
-      .catch((error) => {
+      } catch (error) {
         logger.error('Failed to load workspace permissions', { workspaceId, error })
-      })
+      }
+    }
+    void load(fetchPermissions(recordKey, workspaceId, { callbackPathname, force: requireFresh }))
+    const refresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceIds: string[]; userId?: string }>).detail
+      if (!detail.workspaceIds.includes(workspaceId) || (detail.userId && detail.userId !== userId))
+        return
+      void load(useWorkspacePermissionsStore.getState().inFlight[recordKey] ?? refetch())
+    }
+    window.addEventListener('workspace-authority-changed', refresh)
     return () => {
       active = false
+      window.removeEventListener('workspace-authority-changed', refresh)
     }
-  }, [workspaceId, recordKey, callbackPathname, fetchPermissions, requireFresh])
-
-  const refetch = useCallback(async () => {
-    await fetchPermissions(recordKey, workspaceId, { callbackPathname, force: true })
-  }, [workspaceId, recordKey, callbackPathname, fetchPermissions])
+  }, [workspaceId, userId, recordKey, callbackPathname, fetchPermissions, requireFresh, refetch])
 
   const updatePermissions = useCallback(
     (newPermissions: WorkspacePermissions) => {

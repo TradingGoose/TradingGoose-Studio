@@ -8,6 +8,7 @@ import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getOrganizationAccessState } from '@/lib/organization/access'
 import { workspaceKeys } from '@/hooks/queries/workspace'
+import { refreshWorkspaceAccess } from '@/hooks/use-workspace-permissions'
 import type { LocaleCode } from '@/i18n/utils'
 
 const logger = createLogger('OrganizationQueries')
@@ -220,14 +221,22 @@ interface CreateOrganizationParams {
   slug?: string
 }
 
-interface AssignWorkspaceToOrganizationParams {
+interface OrganizationWorkspaceParams {
   organizationId: string
   workspaceId: string
 }
 
-interface ReleaseWorkspaceFromOrganizationParams {
-  organizationId: string
-  workspaceId: string
+function refreshBillingOwner(
+  queryClient: QueryClient,
+  { workspaceId, organizationId }: OrganizationWorkspaceParams
+) {
+  refreshWorkspaceAccess([workspaceId])
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: organizationKeys.workspaces(organizationId) }),
+    queryClient.invalidateQueries({ queryKey: workspaceKeys.detail(workspaceId) }),
+    queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
+    queryClient.invalidateQueries({ queryKey: organizationKeys.billing(organizationId) }),
+  ])
 }
 
 export const organizationMutationOptions = {
@@ -337,11 +346,17 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) => {
-        queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.billing(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.memberUsage(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
+      onSuccess: (data, { orgId, memberId }) => {
+        const { workspaceIds } = data.data
+        refreshWorkspaceAccess(workspaceIds, memberId)
+        return Promise.all([
+          queryClient.invalidateQueries({ queryKey: organizationKeys.detail(orgId) }),
+          queryClient.invalidateQueries({ queryKey: organizationKeys.lists() }),
+          ...workspaceIds.map((id: string) =>
+            queryClient.invalidateQueries({ queryKey: workspaceKeys.detail(id) })
+          ),
+          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminList(memberId) }),
+        ])
       },
     })
   },
@@ -425,7 +440,7 @@ export const organizationMutationOptions = {
 
   assignWorkspace(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ organizationId, workspaceId }: AssignWorkspaceToOrganizationParams) => {
+      mutationFn: async ({ organizationId, workspaceId }: OrganizationWorkspaceParams) => {
         const response = await fetch(`/api/organizations/${organizationId}/workspaces`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -447,28 +462,13 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) =>
-        Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: organizationKeys.workspaces(variables.organizationId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
-          queryClient.invalidateQueries({
-            queryKey: organizationKeys.billing(variables.organizationId),
-          }),
-        ]),
+      onSuccess: (_data, variables) => refreshBillingOwner(queryClient, variables),
     })
   },
 
   releaseWorkspace(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({
-        organizationId,
-        workspaceId,
-      }: ReleaseWorkspaceFromOrganizationParams) => {
+      mutationFn: async ({ organizationId, workspaceId }: OrganizationWorkspaceParams) => {
         const response = await fetch(
           `/api/organizations/${organizationId}/workspaces?workspaceId=${encodeURIComponent(workspaceId)}`,
           {
@@ -491,19 +491,7 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) =>
-        Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: organizationKeys.workspaces(variables.organizationId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
-          queryClient.invalidateQueries({
-            queryKey: organizationKeys.billing(variables.organizationId),
-          }),
-        ]),
+      onSuccess: (_data, variables) => refreshBillingOwner(queryClient, variables),
     })
   },
 }

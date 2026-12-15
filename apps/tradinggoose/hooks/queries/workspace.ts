@@ -4,6 +4,7 @@ import {
   type QueryClient,
   useQuery,
 } from '@tanstack/react-query'
+import { refreshWorkspaceAccess } from '@/hooks/use-workspace-permissions'
 
 /**
  * Query key factories for workspace-related queries
@@ -114,15 +115,13 @@ export const workspaceMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) =>
-        Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.settings(variables.workspaceId),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: workspaceKeys.adminLists(),
-          }),
-        ]),
+      onSuccess: (_data, { workspaceId, billingOwner }) => {
+        if (billingOwner) refreshWorkspaceAccess([workspaceId])
+        return Promise.all([
+          queryClient.invalidateQueries({ queryKey: workspaceKeys.detail(workspaceId) }),
+          queryClient.invalidateQueries({ queryKey: workspaceKeys.adminLists() }),
+        ])
+      },
     })
   },
 }

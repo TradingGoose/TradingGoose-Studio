@@ -27,7 +27,10 @@ import {
   useWorkspacePermissionsContext,
   WorkspacePermissionsProvider,
 } from '@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
-import type { WorkspacePermissions } from '@/hooks/use-workspace-permissions'
+import {
+  refreshWorkspaceAccess,
+  type WorkspacePermissions,
+} from '@/hooks/use-workspace-permissions'
 import type { LocaleCode } from '@/i18n/utils'
 import { API_ENDPOINTS } from '@/stores/constants'
 import { useOptionalWorkflowRoute } from '@/widgets/widgets/editor_workflow/context/workflow-route-context'
@@ -701,6 +704,7 @@ export function WorkspaceInviteModal({
         })
       }
 
+      for (const update of updates) refreshWorkspaceAccess([resolvedWorkspaceId], update.userId)
       setExistingUserPermissionChanges({})
 
       setSuccessMessage(
@@ -769,7 +773,8 @@ export function WorkspaceInviteModal({
         throw new Error(data.error || 'Failed to remove member')
       }
 
-      await refetchPermissions()
+      refreshWorkspaceAccess([resolvedWorkspaceId], memberToRemove.userId)
+      if (memberToRemove.userId !== currentUserId) await refetchPermissions()
 
       setExistingUserPermissionChanges((prev) => {
         const updated = { ...prev }
@@ -790,6 +795,7 @@ export function WorkspaceInviteModal({
     }
   }, [
     memberToRemove,
+    currentUserId,
     resolvedWorkspaceId,
     userPerms.canAdmin,
     workspacePermissions,

@@ -9,12 +9,14 @@ import { getWorkspaceSwitchPath, type WorkspaceNavKey } from './utils'
 
 interface UseWorkspaceSwitcherOptions {
   enabled: boolean
+  userId?: string | null
   workspaceId?: string
   section?: WorkspaceNavKey | null
 }
 
 export function useWorkspaceSwitcher({
   enabled,
+  userId,
   workspaceId,
   section,
 }: UseWorkspaceSwitcherOptions) {
@@ -31,17 +33,27 @@ export function useWorkspaceSwitcher({
   const [editingWorkspaceName, setEditingWorkspaceName] = React.useState('')
   const [isRenamingWorkspace, setIsRenamingWorkspace] = React.useState(false)
   const [renameError, setRenameError] = React.useState<string | null>(null)
-  const [inviteDialogOpen, setInviteDialogOpen] = React.useState(false)
   const [inviteWorkspace, setInviteWorkspace] = React.useState<Workspace | null>(null)
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
   const [workspaceToDelete, setWorkspaceToDelete] = React.useState<Workspace | null>(null)
   const [isDeletingWorkspace, setIsDeletingWorkspace] = React.useState(false)
   const [deleteError, setDeleteError] = React.useState<string | null>(null)
 
+  const workspaceRequest = React.useRef(0)
   const fetchWorkspaces = React.useCallback(async () => {
+    const request = ++workspaceRequest.current
+    const applyWorkspaces = (items: Workspace[]) => {
+      if (request !== workspaceRequest.current) return
+      setWorkspaces(items)
+      setActiveWorkspace(
+        (current) => items.find((ws) => ws.id === (workspaceId ?? current?.id)) ?? items[0] ?? null
+      )
+      setInviteWorkspace(
+        (current) => items.find((ws) => ws.id === current?.id && ws.permissions === 'admin') ?? null
+      )
+    }
     if (!enabled) {
-      setWorkspaces([])
-      setActiveWorkspace(null)
+      applyWorkspaces([])
       setIsWorkspacesLoading(false)
       return
     }
@@ -49,38 +61,32 @@ export function useWorkspaceSwitcher({
     setIsWorkspacesLoading(true)
     try {
       const response = await fetch('/api/workspaces')
-      if (!response.ok) {
-        setWorkspaces([])
-        setActiveWorkspace(null)
-        return
-      }
+      if (request !== workspaceRequest.current) return
+      if (!response.ok) return applyWorkspaces([])
 
       const data = (await response.json()) as { workspaces?: Workspace[] }
-      const items = data.workspaces ?? []
-
-      setWorkspaces(items)
-
-      const firstWorkspace = items[0] ?? null
-
-      if (workspaceId) {
-        setActiveWorkspace(
-          items.find((workspace) => workspace.id === workspaceId) ?? firstWorkspace
-        )
-      } else {
-        setActiveWorkspace((current) => current ?? firstWorkspace)
-      }
+      applyWorkspaces(data.workspaces ?? [])
     } catch (error) {
+      if (request !== workspaceRequest.current) return
       console.error('Error fetching workspaces:', error)
-      setWorkspaces([])
-      setActiveWorkspace(null)
+      applyWorkspaces([])
     } finally {
-      setIsWorkspacesLoading(false)
+      if (request === workspaceRequest.current) setIsWorkspacesLoading(false)
     }
   }, [enabled, workspaceId])
 
   React.useEffect(() => {
     void fetchWorkspaces()
-  }, [fetchWorkspaces])
+    const refresh = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: string }>).detail
+      if (!detail.userId || detail.userId === userId) void fetchWorkspaces()
+    }
+    window.addEventListener('workspace-authority-changed', refresh)
+    return () => {
+      workspaceRequest.current++
+      window.removeEventListener('workspace-authority-changed', refresh)
+    }
+  }, [userId, fetchWorkspaces])
 
   const handleSwitchWorkspace = React.useCallback(
     async (workspace: Workspace) => {
@@ -213,10 +219,7 @@ export function useWorkspaceSwitcher({
         return
       }
 
-      setInviteDialogOpen(open)
-      if (!open) {
-        setInviteWorkspace(null)
-      }
+      if (!open) setInviteWorkspace(null)
     },
     [canManageWorkspaces]
   )
@@ -232,7 +235,6 @@ export function useWorkspaceSwitcher({
       }
 
       setInviteWorkspace(workspace)
-      setInviteDialogOpen(true)
     },
     [canManageWorkspaces]
   )
@@ -314,7 +316,7 @@ export function useWorkspaceSwitcher({
     handleSaveWorkspaceName,
     handleSwitchWorkspace,
     handleCreateWorkspace,
-    inviteDialogOpen,
+    inviteDialogOpen: !!inviteWorkspace,
     handleInviteDialogChange,
     inviteWorkspace,
     handleOpenInviteDialog,

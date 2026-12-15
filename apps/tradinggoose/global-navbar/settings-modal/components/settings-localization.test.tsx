@@ -142,14 +142,15 @@ describe('settings localization', () => {
   }
 
   function billingEditor(
-    billingOwner: WorkspaceBillingOwner = { type: 'organization', organizationId: 'org-1' }
+    billingOwner: WorkspaceBillingOwner = { type: 'organization', organizationId: 'org-1' },
+    ownerId = 'creator'
   ) {
     return (
       <WorkspaceBillingOwnerEditor
         isLoading={false}
         workspaceSettings={{
           settings: {
-            workspace: { id: 'ws', ownerId: 'creator', billingOwner, permissions: 'admin' },
+            workspace: { id: 'ws', ownerId, billingOwner, permissions: 'admin' },
           },
           permissions: {
             currentUserPermission: 'admin',
@@ -230,6 +231,12 @@ describe('settings localization', () => {
   )
 
   it('keeps personal admin reassignment on workspace settings', async () => {
+    mocks.organization = { id: 'team', name: 'Design', slug: 'design', createdAt: new Date() }
+    mocks.billing = {
+      organizationId: 'team',
+      userRole: 'admin',
+      subscriptionTier: { ownerType: 'organization' },
+    }
     await render('en', billingEditor({ type: 'user', userId: 'user-1' }))
     await chooseBillingOption(['Ana', 'Bert'], 1)
     expect(mocks.mutate.mock.calls[0]?.[0]).toEqual({
@@ -246,7 +253,7 @@ describe('settings localization', () => {
       userRole: 'admin',
       subscriptionTier: { ownerType: 'organization' },
     }
-    await render('en', billingEditor({ type: 'user', userId: 'user-1' }))
+    await render('en', billingEditor({ type: 'user', userId: 'user-1' }, 'user-1'))
     await chooseBillingOption(['Ana', 'Bert', 'Design'], 2)
     expect(mocks.mutate.mock.calls[0]?.[0]).toEqual({ workspaceId: 'ws', organizationId: 'team' })
     expect(mocks.release).not.toHaveBeenCalled()
