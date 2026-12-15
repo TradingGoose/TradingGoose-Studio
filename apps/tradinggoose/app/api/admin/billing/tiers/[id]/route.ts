@@ -102,24 +102,32 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         )
       }
 
-      const structuralFields: Array<keyof typeof existingTier> = [
+      const structuralFields = [
         'ownerType',
         'usageScope',
         'seatMode',
+        'seatCount',
+        'seatMaximum',
         'monthlyPriceUsd',
         'yearlyPriceUsd',
         'stripeMonthlyPriceId',
         'stripeYearlyPriceId',
         'stripeProductId',
-      ]
-      const changedStructuralField = structuralFields.find(
-        (field) =>
-          (field === 'monthlyPriceUsd' || field === 'yearlyPriceUsd'
-            ? existingTier[field] === null
-              ? null
-              : Number(existingTier[field])
-            : existingTier[field]) !== (parsed.data as any)[field]
-      )
+      ] as const
+      const changedStructuralField = structuralFields.find((field) => {
+        // Outstanding purchases can use any quantity in the published range.
+        if (field === 'seatCount' && existingTier.seatMode === 'adjustable')
+          return Math.max(parsed.data.seatCount ?? 1, 1) > Math.max(existingTier.seatCount ?? 1, 1)
+        if (field === 'seatMaximum')
+          return (
+            (parsed.data.seatMaximum ?? Number.POSITIVE_INFINITY) <
+            (existingTier.seatMaximum ?? Number.POSITIVE_INFINITY)
+          )
+        const current = existingTier[field]
+        if ((field === 'monthlyPriceUsd' || field === 'yearlyPriceUsd') && current !== null)
+          return Number(current) !== parsed.data[field]
+        return current !== parsed.data[field]
+      })
 
       if (existingTier.status !== 'draft' && changedStructuralField) {
         return NextResponse.json(

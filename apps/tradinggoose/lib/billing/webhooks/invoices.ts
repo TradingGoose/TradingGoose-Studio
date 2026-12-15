@@ -24,6 +24,7 @@ import {
 import {
   getSubscriptionUsagePeriods,
   type UsageMetadata,
+  type UsageSettlement,
   type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
@@ -247,7 +248,14 @@ async function sendPaymentFailureEmails(
   }
 }
 
-export async function resetUsageForSubscription(sub: SubscriptionUsageScope, tx: UsageTransaction) {
+export async function resetUsageForSubscription(
+  sub: SubscriptionUsageScope,
+  tx: UsageTransaction,
+  receipt?: UsageSettlement
+) {
+  // Late charges can reopen settlement, but the closing ledger only rotates once.
+  if (receipt?.ledgerReset) return
+  if (receipt) receipt.ledgerReset = true
   const reset = (
     table:
       | typeof userStats

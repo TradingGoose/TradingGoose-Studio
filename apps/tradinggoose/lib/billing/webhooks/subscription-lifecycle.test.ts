@@ -1865,6 +1865,62 @@ it.each(['existing default', 'open', 'paid'])(
   }
 )
 
+it.each(owners)('rotates %s usage once per renewal in either webhook order', async (owner) => {
+  const { native, value, sub } = await creation(owner)
+  const team = owner === 'organization'
+  if (team) f.tables.system_billing_tier[0].usageScope = 'individual'
+  await native.expectDelivery(value)
+  const balances = () => [
+    ledger(owner),
+    ...(team ? f.tables.organization_member_billing_ledger : []),
+  ]
+  for (const row of balances())
+    Object.assign(row, { totalCost: '13', currentPeriodCost: '13', currentPeriodCopilotCost: '2' })
+  ledger(owner).billedOverageThisPeriod = '1'
+  if (team) setupTeamWorkspace()
+  const userId = team ? 'member-C' : 'user_123'
+  const billingContext = await resolveWorkspaceBillingContext({
+    actorUserId: userId,
+    workspaceId: team ? 'ws' : undefined,
+  })
+  const item = sub.items.data[0]
+  for (const invoiceFirst of [true, false]) {
+    item.current_period_start = item.current_period_end
+    item.current_period_end += 2_592_000
+    const line = {
+      parent: { subscription_item_details: { subscription: sub.id, proration: false } },
+      period: { start: item.current_period_start },
+    }
+    const invoice = {
+      type: 'invoice.finalized',
+      data: {
+        object: {
+          billing_reason: 'subscription_cycle',
+          parent: { subscription_details: { subscription: sub.id } },
+          lines: { data: [line] },
+        },
+      },
+    } as unknown as Stripe.Event
+    const updated = updateEvent(value)
+    if (invoiceFirst) {
+      await native.expectDelivery(invoice)
+      await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late work' })
+    }
+    const events = invoiceFirst ? [invoice, updated] : [updated, invoice]
+    for (const event of [...events, ...events]) await native.expectDelivery(event)
+    for (const row of balances())
+      expect(row).toMatchObject({
+        totalCost: 14,
+        lastPeriodCost: invoiceFirst ? '13' : '0',
+        lastPeriodCopilotCost: invoiceFirst ? '2' : '0',
+        currentPeriodCost: '0',
+        currentPeriodCopilotCost: '0',
+      })
+    expect(ledger(owner).billedOverageThisPeriod).toBe('0')
+    expect(f.finalItems.map((item) => item.amount)).toEqual([200, 100])
+  }
+})
+
 it.each(owners)(
   'settles a shortened %s period once, even with reordered invoices and pending work',
   async (owner) => {

@@ -199,6 +199,7 @@ export type UsageSettlement = {
   memberCosts: Record<string, number>
   billedOverage: number
   settled: boolean
+  ledgerReset?: boolean
   invoiceId?: string
   onboardingAllowanceUsd?: number
 }
@@ -228,7 +229,12 @@ export async function switchSubscriptionUsage(
 ) {
   const { resetUsageForSubscription } = await import('@/lib/billing/webhooks/invoices')
   const metadata = await snapshotSubscriptionUsage(previous, tx)
-  if (previous.stripeSubscriptionId) await resetUsageForSubscription(previous, tx)
+  if (previous.stripeSubscriptionId)
+    await resetUsageForSubscription(
+      previous,
+      tx,
+      metadata.usageSettlements![usagePeriodKey(previous)]
+    )
   // Returning to the same terms resumes their balance and allowance, not a fresh period.
   const resumed = metadata.usageSettlements?.[usagePeriodKey(next)]
   if (resumed) {

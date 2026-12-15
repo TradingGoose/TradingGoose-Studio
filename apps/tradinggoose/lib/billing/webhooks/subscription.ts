@@ -286,7 +286,6 @@ export async function handleSubscriptionDeleted(
       receipt.billedOverage = totalOverage
     }
     receipt.settled = true
-    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
     const captured = metadata.usageSubscription
     if (captured && usagePeriodKey(captured) === usagePeriodKey(sub)) {
       const others = await tx
@@ -300,8 +299,9 @@ export async function handleSubscriptionDeleted(
             inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
           )
         )
-      if (!others.length) await resetUsageForSubscription(sub, tx)
+      if (!others.length) await resetUsageForSubscription(sub, tx, receipt)
     }
+    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
   }
   if (transaction) await settle(transaction)
   else await db.transaction(settle)

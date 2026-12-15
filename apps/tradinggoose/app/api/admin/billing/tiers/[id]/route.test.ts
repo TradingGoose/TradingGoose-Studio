@@ -7,10 +7,6 @@ const {
   mockRequireAdminBillingUserId,
   mockGetBillingGateState,
   mockIsBillingEnabledForRuntime,
-  mockCount,
-  mockEq,
-  mockLogger,
-  mockTierLimit,
   mockCountWhere,
   mockTransaction,
   mockValidateBillingTierStripeCatalog,
@@ -22,15 +18,6 @@ const {
   mockRequireAdminBillingUserId: vi.fn(),
   mockGetBillingGateState: vi.fn(),
   mockIsBillingEnabledForRuntime: vi.fn(),
-  mockCount: vi.fn(() => 'count-expression'),
-  mockEq: vi.fn((left, right) => ({ left, right })),
-  mockLogger: {
-    error: vi.fn(),
-    warn: vi.fn(),
-    info: vi.fn(),
-    debug: vi.fn(),
-  },
-  mockTierLimit: vi.fn(),
   mockCountWhere: vi.fn(),
   mockTransaction: vi.fn(),
   mockValidateBillingTierStripeCatalog: vi.fn(),
@@ -40,21 +27,8 @@ const {
   mockUpdateWhere: vi.fn(),
 }))
 
-const tierSelectChain = {
-  from: vi.fn().mockReturnThis(),
-  where: vi.fn().mockReturnThis(),
-  limit: mockTierLimit,
-}
-
-const countSelectChain = {
-  from: vi.fn().mockReturnThis(),
-  where: mockCountWhere,
-}
-
 const transactionClient = {
-  select: vi.fn((selection?: unknown) =>
-    selection === undefined ? tierSelectChain : countSelectChain
-  ),
+  select: () => ({ from: () => ({ where: mockCountWhere }) }),
   update: mockUpdate,
 }
 
@@ -62,20 +36,6 @@ vi.mock('@tradinggoose/db', () => ({
   db: {
     transaction: mockTransaction,
   },
-}))
-
-vi.mock('@tradinggoose/db/schema', () => ({
-  subscription: {
-    billingTierId: 'subscription.billingTierId',
-  },
-  systemBillingTier: {
-    id: 'systemBillingTier.id',
-  },
-}))
-
-vi.mock('drizzle-orm', () => ({
-  count: mockCount,
-  eq: mockEq,
 }))
 
 vi.mock('@/lib/admin/billing/authorization', () => ({
@@ -98,10 +58,6 @@ vi.mock('@/lib/billing/core/subscription', () => ({ getActiveSubscriptionForRefe
 vi.mock('@/lib/billing/usage-accrual', () => ({
   switchSubscriptionUsage: vi.fn(),
   usagePeriodKey: vi.fn(),
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => mockLogger,
 }))
 
 function createPayload() {
@@ -143,35 +99,30 @@ function createPayload() {
   }
 }
 
+async function patchTier(changes: Record<string, unknown>, id = 'tier-pro') {
+  const { PATCH } = await import('./route')
+  return PATCH(
+    new Request(`http://localhost/api/admin/billing/tiers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ ...createPayload(), ...changes }),
+    }),
+    { params: Promise.resolve({ id }) }
+  )
+}
+
 describe('PATCH /api/admin/billing/tiers/[id]', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    vi.resetModules()
-
-    tierSelectChain.from.mockReturnThis()
-    tierSelectChain.where.mockReturnThis()
-    countSelectChain.from.mockReturnThis()
-
     mockRequireAdminBillingUserId.mockResolvedValue('admin-user-1')
     mockGetBillingGateState.mockResolvedValue({ stripeConfigured: true })
     mockIsBillingEnabledForRuntime.mockResolvedValue(true)
-    mockTierLimit.mockResolvedValue([
-      {
-        id: 'tier-pro',
-        status: 'active',
-        includedUsageLimitUsd: '100',
-        isDefault: false,
-        ownerType: 'organization',
-        usageScope: 'pooled',
-        seatMode: 'adjustable',
-        monthlyPriceUsd: '49',
-        yearlyPriceUsd: '499',
-        stripeMonthlyPriceId: 'price_monthly',
-        stripeYearlyPriceId: 'price_yearly',
-        stripeProductId: null,
-      },
-    ])
-    mockValidateBillingTierStripeMutation.mockImplementation(async () => (await mockTierLimit())[0])
+    mockValidateBillingTierStripeMutation.mockResolvedValue({
+      ...createPayload(),
+      id: 'tier-pro',
+      includedUsageLimitUsd: '100',
+      monthlyPriceUsd: '49',
+      yearlyPriceUsd: '499',
+    })
     mockCountWhere.mockResolvedValue([{ count: 3 }])
     mockUpdateWhere.mockResolvedValue(undefined)
     mockUpdateSet.mockImplementation(() => ({ where: mockUpdateWhere }))
@@ -180,24 +131,12 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
   })
 
   it('rejects edits that omit the Stripe monthly price ID', async () => {
-    const { PATCH } = await import('./route')
-    const payload = {
-      ...createPayload(),
-      stripeMonthlyPriceId: null,
-    }
-
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-pro', {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-pro' }) }
-    )
+    const response = await patchTier({ stripeMonthlyPriceId: null })
     const data = await response.json()
 
     expect(response.status).toBe(400)
     expect(data.error).toBe('Stripe yearly prices require a Stripe monthly price ID')
-    expect(mockTierLimit).not.toHaveBeenCalled()
+    expect(mockValidateBillingTierStripeMutation).not.toHaveBeenCalled()
     expect(mockTransaction).not.toHaveBeenCalled()
   })
 
@@ -205,17 +144,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     ['workflowExecutionMultiplier', 'workflow execution multiplier'],
     ['functionExecutionMultiplier', 'function execution multiplier'],
   ])('rejects zero %s for tiers that already have subscriptions', async (field, label) => {
-    const { PATCH } = await import('./route')
-    const payload = createPayload()
-    payload[field as 'workflowExecutionMultiplier' | 'functionExecutionMultiplier'] = 0
-
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-pro', {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-pro' }) }
-    )
+    const response = await patchTier({ [field]: 0 })
     const data = await response.json()
 
     expect(response.status).toBe(409)
@@ -226,15 +155,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
   })
 
   it('archives a tier that still has subscriptions', async () => {
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-pro', {
-        method: 'PATCH',
-        body: JSON.stringify({ ...createPayload(), status: 'archived' }),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-pro' }) }
-    )
-
+    const response = await patchTier({ status: 'archived' })
     await expect(response.json()).resolves.toEqual({ success: true })
     expect(response.status).toBe(200)
     expect(mockCountWhere).toHaveBeenCalled()
@@ -254,18 +175,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     ['monthlyPriceUsd', 1],
   ] as const)('keeps activated %s immutable', async (field, value) => {
     mockCountWhere.mockResolvedValueOnce([{ count: 0 }])
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-pro', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          ...createPayload(),
-          [field]: value,
-        }),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-pro' }) }
-    )
-
+    const response = await patchTier({ [field]: value })
     expect(response.status).toBe(409)
     await expect(response.json()).resolves.toEqual({
       error: `Cannot change ${field} after a tier has been activated. Duplicate the tier and archive the old tier instead.`,
@@ -278,22 +188,35 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     await expect(import('./route')).resolves.not.toHaveProperty('DELETE')
   })
 
-  it('does not archive the default tier', async () => {
-    mockTierLimit.mockResolvedValueOnce([
-      {
-        id: 'tier-default',
-        isDefault: true,
-      },
-    ])
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-default', {
-        method: 'PATCH',
-        body: JSON.stringify({ ...createPayload(), status: 'archived' }),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-default' }) }
-    )
+  it.each([
+    ['fixed', { seatMode: 'fixed', seatMaximum: null }, { seatCount: 6 }],
+    ['higher minimum', {}, { seatCount: 6 }],
+    ['lower maximum', { status: 'archived' }, { seatMaximum: 19 }],
+    ['new maximum', { seatMaximum: null }, { seatMaximum: 20 }],
+  ] as const)('protects purchased quantities against %s edits', async (_, tier, edit) => {
+    mockValidateBillingTierStripeMutation.mockResolvedValueOnce({ ...createPayload(), ...tier })
+    const response = await patchTier({ ...tier, ...edit })
+    expect(response.status).toBe(409)
+    expect((await response.json()).error).toContain(Object.keys(edit)[0])
+    expect(mockUpdate).not.toHaveBeenCalled()
+  })
 
+  it.each([
+    ['draft', { seatCount: 6, seatMaximum: 10 }],
+    ['active', { seatCount: 3, seatMaximum: 25 }],
+    ['active', { seatMaximum: null }],
+  ] as const)('allows compatible %s seat edits %j', async (status, edit) => {
+    mockValidateBillingTierStripeMutation.mockResolvedValueOnce({ ...createPayload(), status })
+    expect((await patchTier(edit)).status).toBe(200)
+    expect(mockUpdateSet).toHaveBeenCalledWith(expect.objectContaining(edit))
+  })
+
+  it('does not archive the default tier', async () => {
+    mockValidateBillingTierStripeMutation.mockResolvedValueOnce({
+      id: 'tier-default',
+      isDefault: true,
+    })
+    const response = await patchTier({ status: 'archived' }, 'tier-default')
     await expect(response.json()).resolves.toEqual({ error: 'The default tier cannot be archived' })
     expect(response.status).toBe(409)
     expect(mockCountWhere).toHaveBeenCalledOnce()
@@ -303,27 +226,18 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
 
   it('does not make an archived tier the default tier', async () => {
     mockIsBillingEnabledForRuntime.mockResolvedValueOnce(false)
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/billing/tiers/tier-pro', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          ...createPayload(),
-          status: 'archived',
-          ownerType: 'user',
-          usageScope: 'individual',
-          seatMode: 'fixed',
-          monthlyPriceUsd: 0,
-          yearlyPriceUsd: null,
-          seatCount: null,
-          seatMaximum: null,
-          canConfigureSso: false,
-          isDefault: true,
-        }),
-      }) as any,
-      { params: Promise.resolve({ id: 'tier-pro' }) }
-    )
-
+    const response = await patchTier({
+      status: 'archived',
+      ownerType: 'user',
+      usageScope: 'individual',
+      seatMode: 'fixed',
+      monthlyPriceUsd: 0,
+      yearlyPriceUsd: null,
+      seatCount: null,
+      seatMaximum: null,
+      canConfigureSso: false,
+      isDefault: true,
+    })
     await expect(response.json()).resolves.toEqual({ error: 'The default tier cannot be archived' })
     expect(response.status).toBe(409)
     expect(mockCountWhere).toHaveBeenCalledOnce()
