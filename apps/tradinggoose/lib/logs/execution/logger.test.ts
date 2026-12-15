@@ -156,6 +156,7 @@ vi.mock('@tradinggoose/db', () => {
       values: (values: Record<string, any>) => ({
         onConflictDoNothing: () => {
           if (table !== workflowExecutionLogs) return Promise.resolve()
+          if (state.log.executionId === values.executionId) return { returning: async () => [] }
           state.log = structuredClone({ createdAt: new Date(), ...values })
           return { returning: async () => [state.log] }
         },
@@ -371,13 +372,13 @@ beforeEach(async () => {
 afterEach(() => vi.useRealTimers().unstubAllGlobals())
 
 describe('durable native observations', () => {
-  it.each([false, true])(
-    'settles the admitted owner and quote after transfer (local admission=%s)',
-    async (local) => {
-      const billingContext = local
-        ? structuredClone(state.log.executionData.billing.context)
-        : undefined
-      if (local) state.context.rates.workflowExecutionChargeUsd = 20
+  it.each(['queued', 'local', 'duplicate'])(
+    'settles the admitted owner and quote after transfer (%s start)',
+    async (start) => {
+      const { workflowSummary, executionData } = state.log
+      const billingContext = start === 'local' ? executionData.billing.context : undefined
+      if (start !== 'duplicate') state.log = {}
+      if (start !== 'queued') state.context.rates.workflowExecutionChargeUsd = 20
       await logger.startWorkflowExecution({
         billingContext,
         workflowId: 'workflow',
@@ -391,7 +392,7 @@ describe('durable native observations', () => {
         },
         trigger: { type: 'manual', source: 'test', timestamp: completion.endedAt },
         workflowState: { blocks: {}, edges: [], loops: {}, parallels: {} },
-        workflowSummary: state.log.workflowSummary,
+        workflowSummary,
       })
       expect(state.log.executionData.billing).toMatchObject({
         context: { billingOwner: { type: 'user', userId: 'owner' } },
@@ -402,9 +403,14 @@ describe('durable native observations', () => {
       state.context.rates.workflowExecutionChargeUsd = 20
       await observe('after-transfer')
       await logger.completeWorkflowExecution({ ...completion, workflowLogId: state.log.id })
-      expect(state.ledgers.user).toMatchObject({ totalCost: 2.25 })
+      if (start === 'duplicate') {
+        expect(state.log.executionData.billing.nativeUsage['native-initial']).toEqual(
+          executionData.billing.nativeUsage['native-initial']
+        )
+        expectUserUsage(4.25, 300)
+      } else expectUserUsage(2.25, 150, 0)
       expect(state.ledgers.organization).toMatchObject({ totalCost: 0 })
-      expect(state.contextLookup).toHaveBeenCalledTimes(local ? 0 : 1)
+      expect(state.contextLookup).toHaveBeenCalledTimes(billingContext ? 0 : 1)
     }
   )
 

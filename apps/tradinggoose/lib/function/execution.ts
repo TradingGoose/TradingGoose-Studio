@@ -272,10 +272,11 @@ export async function settleFunctionUsage(key: string) {
   if (result.executionId && accrued)
     await executionLogger.notifyWorkflowUsage({
       context: scope.billingContext,
+      strict: true,
       workflowId: scope.workflowId ?? null,
       accrued,
     })
-  else await checkAndBillOverageThreshold(scope)
+  else await checkAndBillOverageThreshold({ ...scope, strict: true })
   await db
     .update(idempotencyKey)
     .set({ result: { ...result, settled: true } })
@@ -501,7 +502,7 @@ export async function executeFunctionRequest(
         Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
       : 0
     const functionExecutionCost = Number(cost.toFixed(6))
-    const response: FunctionExecutionResponse = runtimeExecution.success
+    let response: FunctionExecutionResponse = runtimeExecution.success
       ? {
           statusCode: 200,
           body: {
@@ -523,6 +524,15 @@ export async function executeFunctionRequest(
     if (!billingContext || functionExecutionCost <= 0) {
       mayHaveRun = false
       return response
+    }
+    // Snapshot VM output once, before any retryable database work.
+    try {
+      response = JSON.parse(JSON.stringify(response))
+    } catch {
+      response = respondFailure(
+        'Function output is not JSON serializable',
+        runtimeExecution.executionTime
+      )
     }
     const receipt = await saveFunctionReceipt(
       key,
@@ -553,6 +563,12 @@ export async function executeFunctionRequest(
   } finally {
     if (registered) activeFunctions.delete(key)
     if (owner && --owner.active === 0) owner.release()
-    if (admission && !mayHaveRun) await db.delete(idempotencyKey).where(admission)
+    if (admission && !mayHaveRun) {
+      try {
+        await db.delete(idempotencyKey).where(admission)
+      } catch (error) {
+        logger.warn('Function admission cleanup pending', { requestId, error })
+      }
+    }
   }
 }

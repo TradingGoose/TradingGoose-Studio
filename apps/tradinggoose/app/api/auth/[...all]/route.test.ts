@@ -1,124 +1,74 @@
-/**
- * @vitest-environment node
- */
-
+/** @vitest-environment node */
 import { type SQL, sql } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { handleAuthRequest } from './route'
 
-const {
-  mockAuthHandler,
-  mockStripeWebhookHandler,
-  mockLoadSystemOAuthClientCredentials,
-  mockRunWithSystemOAuthClientCredentials,
-  mockIsSignInOAuthProviderId,
-  mockGetSession,
-  findVerificationValue,
-} = vi.hoisted(() => ({
-  mockAuthHandler: vi.fn(),
-  mockStripeWebhookHandler: vi.fn(),
-  mockLoadSystemOAuthClientCredentials: vi.fn(),
-  mockRunWithSystemOAuthClientCredentials: vi.fn(),
-  mockIsSignInOAuthProviderId: vi.fn(
-    (providerId: string) => providerId === 'github' || providerId === 'google'
-  ),
-  mockGetSession: vi.fn(),
-  findVerificationValue: vi.fn(),
-}))
-
-vi.mock('better-auth/next-js', () => ({
-  toNextJsHandler: (handler: (request: Request) => Promise<Response>) => ({
-    GET: handler,
-    POST: handler,
-  }),
+const f = vi.hoisted(() => ({
+  auth: vi.fn(),
+  webhook: vi.fn(),
+  credentials: vi.fn(),
+  scoped: vi.fn((run: () => Promise<Response>) => run()),
+  session: vi.fn(),
+  verify: vi.fn(),
 }))
 
 vi.mock('@/lib/auth', () => ({
   auth: {
-    handler: mockAuthHandler,
-    $context: Promise.resolve({ internalAdapter: { findVerificationValue } }),
+    handler: f.auth,
+    $context: Promise.resolve({ internalAdapter: { findVerificationValue: f.verify } }),
   },
-  createOAuthAuth: () => ({ handler: mockAuthHandler }),
-  handleStripeWebhookWithAuth: mockStripeWebhookHandler,
-  handleProfileWriteWithAuth: (request: Request) => mockAuthHandler(request),
-  getSession: () => mockGetSession(),
+  createOAuthAuth: () => ({ handler: f.auth }),
+  handleStripeWebhookWithAuth: f.webhook,
+  handleProfileWriteWithAuth: f.auth,
+  getSession: f.session,
 }))
-
 vi.mock('@/lib/oauth', () => ({
-  isSignInOAuthProviderId: (providerId: string) => mockIsSignInOAuthProviderId(providerId),
+  isSignInOAuthProviderId: (id: string) => ['github', 'google'].includes(id),
+}))
+vi.mock('@/lib/oauth/system-managed-config', () => ({
+  loadSystemOAuthClientCredentials: f.credentials,
+  runWithSystemOAuthClientCredentials: f.scoped,
 }))
 
-vi.mock('@/lib/oauth/system-managed-config', () => ({
-  loadSystemOAuthClientCredentials: (providerIds: string[]) =>
-    mockLoadSystemOAuthClientCredentials(providerIds),
-  runWithSystemOAuthClientCredentials: (
-    callback: () => Promise<Response>,
-    credentials: Record<string, unknown>
-  ) => mockRunWithSystemOAuthClientCredentials(callback, credentials),
-}))
+function request(path: string, method = 'GET', body?: unknown) {
+  return handleAuthRequest(
+    new Request(`http://localhost/api/auth/${path}`, { method, body: JSON.stringify(body) })
+  )
+}
 
 describe('/api/auth/[...all] route', () => {
-  const enableRobinhood = () =>
-    mockLoadSystemOAuthClientCredentials.mockResolvedValue({
-      robinhood: { clientId: '', clientSecret: '', fields: {} },
-    })
-
   beforeEach(() => {
-    vi.resetModules()
     vi.clearAllMocks()
-    mockLoadSystemOAuthClientCredentials.mockResolvedValue({})
-    mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
-    mockRunWithSystemOAuthClientCredentials.mockImplementation(async (callback: () => Response) =>
-      callback()
-    )
+    f.auth.mockResolvedValue(new Response(null, { status: 204 }))
+    f.credentials.mockResolvedValue({})
+    f.session.mockResolvedValue({ user: { id: 'user-1' } })
   })
   it.each([200, 400, 500])(
     'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
     async (status) => {
-      const { handleAuthRequest } = await import('./route')
       const request = new Request('http://localhost/api/auth/stripe/webhook', {
         method: 'POST',
         headers: { 'stripe-signature': 'signature' },
         body: '{"type":"customer.subscription.created"}',
       })
       const result = Response.json({ status }, { status })
-      mockStripeWebhookHandler.mockResolvedValue(result)
+      f.webhook.mockResolvedValue(result)
       expect(await handleAuthRequest(request)).toBe(result)
-      expect(mockStripeWebhookHandler).toHaveBeenCalledExactlyOnceWith(request)
-      expect(mockAuthHandler).not.toHaveBeenCalled()
-      expect(mockGetSession).not.toHaveBeenCalled()
+      expect(f.webhook).toHaveBeenCalledExactlyOnceWith(request)
+      expect(f.auth).not.toHaveBeenCalled()
+      expect(f.session).not.toHaveBeenCalled()
     }
   )
 
-  it('delegates non-system-oauth routes directly to Better Auth', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/sign-in/sso', {
-        method: 'POST',
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockLoadSystemOAuthClientCredentials).not.toHaveBeenCalled()
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
-  })
-
-  it('delegates env-backed social auth callbacks directly to Better Auth', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/callback/github', {
-        method: 'GET',
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockLoadSystemOAuthClientCredentials).not.toHaveBeenCalled()
-    expect(mockRunWithSystemOAuthClientCredentials).not.toHaveBeenCalled()
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
+  it.each([
+    ['sign-in/sso', 'POST'],
+    ['callback/github', 'GET'],
+  ])('delegates %s directly to Better Auth', async (path, method) => {
+    expect((await request(path, method)).status).toBe(204)
+    expect(f.credentials).not.toHaveBeenCalled()
+    expect(f.scoped).not.toHaveBeenCalled()
+    expect(f.auth).toHaveBeenCalledOnce()
   })
 
   it.each([
@@ -133,131 +83,57 @@ describe('/api/auth/[...all] route', () => {
     'organization/delete',
     'organization/accept-invitation',
   ])('keeps the app-owned %s mutation unavailable through Better Auth', async (path) => {
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request(`http://localhost/api/auth/${path}`, { method: 'POST' })
-    )
-
-    expect(response.status).toBe(404)
-    expect(mockAuthHandler).not.toHaveBeenCalled()
+    expect((await request(path, 'POST')).status).toBe(404)
+    expect(f.auth).not.toHaveBeenCalled()
   })
 
-  it('hydrates Alpaca paper credentials before delegating OAuth link routes', async () => {
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-    mockLoadSystemOAuthClientCredentials.mockResolvedValue({
-      'alpaca-paper': {
-        clientId: 'client-id',
-        clientSecret: 'client-secret',
-      },
-    })
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/link-social', {
-        method: 'POST',
-        body: JSON.stringify({
-          provider: 'alpaca-paper',
-          callbackURL: 'http://localhost/workspace',
+  it.each([
+    ['alpaca-paper', 'link-social'],
+    ['alpaca-paper', 'callback'],
+    ['github-repo', 'callback'],
+    ['robinhood', 'link-social'],
+    ['robinhood', 'callback'],
+  ])('hydrates %s credentials for %s', async (provider, route) => {
+    const robinhood = provider === 'robinhood'
+    const callback = route === 'callback'
+    const credentials = robinhood
+      ? { clientId: '', clientSecret: '', fields: {} }
+      : { clientId: 'client-id', clientSecret: 'client-secret' }
+    f.credentials.mockResolvedValue({ [provider]: credentials })
+    if (robinhood && callback)
+      f.verify.mockResolvedValue({
+        value: JSON.stringify({
+          link: { userId: 'user-1' },
+          serverContext: { providerId: provider, robinhoodClientId: 'registered-client' },
         }),
       })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockLoadSystemOAuthClientCredentials).toHaveBeenCalledWith(['alpaca-paper'])
-    expect(mockRunWithSystemOAuthClientCredentials).toHaveBeenCalledTimes(1)
-    expect(mockAuthHandler).toHaveBeenCalledTimes(1)
-  })
-
-  it.each(['github-repo', 'alpaca-paper'])(
-    'hydrates %s credentials before delegating OAuth callbacks',
-    async (providerId) => {
-      mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-      mockLoadSystemOAuthClientCredentials.mockResolvedValue({
-        [providerId]: {
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        },
-      })
-
-      const { handleAuthRequest } = await import('./route')
-      const response = await handleAuthRequest(
-        new Request(`http://localhost/api/auth/callback/${providerId}?code=code`, {
-          method: 'GET',
+    const response = callback
+      ? await request(`callback/${provider}?code=code${robinhood ? '&state=oauth-state' : ''}`)
+      : await request(route, 'POST', {
+          provider,
+          callbackURL: robinhood ? '/workspace' : 'http://localhost/workspace',
         })
-      )
+    expect(response.status).toBe(204)
+    expect(f.auth).toHaveBeenCalledOnce()
+    expect(f.credentials).toHaveBeenCalledExactlyOnceWith([provider])
+    if (robinhood && callback) expect(f.verify).toHaveBeenCalledWith('auth-state:oauth-state')
+    expect(f.scoped).toHaveBeenCalledExactlyOnceWith(expect.any(Function), {
+      [provider]:
+        robinhood && callback ? { ...credentials, clientId: 'registered-client' } : credentials,
+    })
+  })
 
-      expect(response.status).toBe(204)
-      expect(mockLoadSystemOAuthClientCredentials).toHaveBeenCalledWith([providerId])
-      expect(mockRunWithSystemOAuthClientCredentials).toHaveBeenCalledTimes(1)
-      expect(mockAuthHandler).toHaveBeenCalledTimes(1)
-    }
-  )
-
-  it('returns 400 when a system oauth callback provider is not configured', async () => {
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/callback/github-repo', {
-        method: 'GET',
-      })
-    )
-
+  it('rejects an unconfigured system OAuth callback', async () => {
+    const response = await request('callback/github-repo')
     expect(response.status).toBe(400)
-    await expect(response.json()).resolves.toEqual({
-      error: 'OAuth provider is not configured',
-    })
-    expect(mockAuthHandler).not.toHaveBeenCalled()
-  })
-
-  it('delegates Robinhood links with request-scoped registration credentials', async () => {
-    enableRobinhood()
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/link-social', {
-        method: 'POST',
-        body: JSON.stringify({ provider: 'robinhood', callbackURL: '/workspace' }),
-      })
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockLoadSystemOAuthClientCredentials).toHaveBeenCalledWith(['robinhood'])
-    expect(mockRunWithSystemOAuthClientCredentials).toHaveBeenCalledWith(expect.any(Function), {
-      robinhood: {
-        clientId: '',
-        clientSecret: '',
-        fields: {},
-      },
-    })
-  })
-
-  it('uses the link registration stored in OAuth state for the Robinhood callback', async () => {
-    enableRobinhood()
-    findVerificationValue.mockResolvedValue({
-      value: JSON.stringify({
-        link: { userId: 'user-1' },
-        serverContext: { providerId: 'robinhood', robinhoodClientId: 'registered-client' },
-      }),
-    })
-    mockAuthHandler.mockResolvedValue(new Response(null, { status: 204 }))
-
-    const { handleAuthRequest } = await import('./route')
-    const response = await handleAuthRequest(
-      new Request('http://localhost/api/auth/callback/robinhood?code=code&state=oauth-state')
-    )
-
-    expect(response.status).toBe(204)
-    expect(mockLoadSystemOAuthClientCredentials).toHaveBeenCalledWith(['robinhood'])
-    expect(findVerificationValue).toHaveBeenCalledWith('auth-state:oauth-state')
-    expect(mockRunWithSystemOAuthClientCredentials).toHaveBeenCalledWith(expect.any(Function), {
-      robinhood: { clientId: 'registered-client', clientSecret: '', fields: {} },
-    })
+    await expect(response.json()).resolves.toEqual({ error: 'OAuth provider is not configured' })
+    expect(f.auth).not.toHaveBeenCalled()
   })
 })
 
 vi.hoisted(() => vi.stubEnv('DATABASE_URL', 'postgres://mock-only/no-network'))
 vi.mock('@/lib/billing/tiers', () => ({
-  getBillingTierById: async () => ({ ownerType: 'organization' }),
+  getBillingTierById: async () => ({ status: 'active', ownerType: 'organization' }),
 }))
 vi.mock('@tradinggoose/db', (original) => original())
 vi.mock('drizzle-orm/postgres-js', () => ({ drizzle: (client: unknown) => client }))
@@ -310,7 +186,6 @@ afterAll(() => vi.unstubAllEnvs())
 it.each(['same', 'different'])(
   'keeps the main pool available through %s-team Checkout persistence',
   async (mode) => {
-    const { handleAuthRequest } = await import('./route')
     const { db, organizationAdmissionDb } = await import('@tradinggoose/db')
     const { withOrganizationAdmission } = await import('@/lib/organization/admission')
     const customers = new Set<string>()
@@ -320,7 +195,7 @@ it.each(['same', 'different'])(
       release = resolve
     })
     const teams = Array.from({ length: 30 }, (_, i) => (mode === 'same' ? 'team' : `team-${i}`))
-    mockAuthHandler.mockImplementation(async (request: Request) => {
+    f.auth.mockImplementation(async (request: Request) => {
       const { referenceId } = await request.json()
       await db.execute(sql`lookup`)
       if (!customers.has(referenceId)) {
@@ -333,12 +208,7 @@ it.each(['same', 'different'])(
       return Response.json({ referenceId })
     })
     const requests = teams.map((referenceId) =>
-      handleAuthRequest(
-        new Request('http://localhost/api/auth/subscription/upgrade', {
-          method: 'POST',
-          body: JSON.stringify({ plan: 'team', referenceId, customerType: 'user' }),
-        })
-      )
+      request('subscription/upgrade', 'POST', { plan: 'team', referenceId, customerType: 'user' })
     )
     try {
       await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(mode === 'same' ? 1 : 10))

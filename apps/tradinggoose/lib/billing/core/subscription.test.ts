@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 import { userStats } from '@tradinggoose/db/schema'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   backfillDefaultUserSubscriptions,
@@ -16,6 +17,7 @@ const f = vi.hoisted(() => ({
   settings: vi.fn(),
   allowance: vi.fn(),
   hydrate: vi.fn(),
+  where: vi.fn(),
 }))
 vi.mock('@tradinggoose/db', () => {
   const db = {
@@ -23,7 +25,10 @@ vi.mock('@tradinggoose/db', () => {
       const result = f.rows.shift() ?? []
       const q: any = {
         from: () => q,
-        where: () => q,
+        where: (condition: unknown) => {
+          f.where(condition)
+          return q
+        },
         for: () => q,
         limit: () => q,
         then: (resolve: any) => Promise.resolve(result).then(resolve),
@@ -120,6 +125,10 @@ it.each([false, true])('looks up the exact Stripe subscription, mapped=%s', asyn
   await expect(getSubscriptionByStripeSubscriptionId('stripe_sub_123')).resolves.toEqual(
     mapped ? row : null
   )
+  expect(new PgDialect().sqlToQuery(f.where.mock.calls[0][0])).toMatchObject({
+    sql: '"subscription"."stripe_subscription_id" = $1',
+    params: [row.stripeSubscriptionId],
+  })
   expect(f.hydrate).toHaveBeenCalledWith(mapped ? [row] : [])
 })
 it.each([0, 10, 40])(

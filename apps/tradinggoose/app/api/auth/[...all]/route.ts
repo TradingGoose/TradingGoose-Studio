@@ -67,16 +67,18 @@ export const handleAuthRequest = async (request: Request) => {
       .clone()
       .json()
       .catch(() => null)
-    const tier = typeof body?.plan === 'string' ? await getBillingTierById(body.plan.trim()) : null
-    const dispatch = () => auth.handler(request)
-    return tier && typeof body?.referenceId === 'string' && body.referenceId.trim()
-      ? withOrganizationAdmission(
-          tier.ownerType === 'organization'
-            ? { organizationId: body.referenceId.trim() }
-            : { userId: body.referenceId.trim() },
-          dispatch
-        )
-      : dispatch()
+    const id = typeof body?.referenceId === 'string' && body.referenceId.trim()
+    if (!id || typeof body.plan !== 'string') return auth.handler(request)
+    const tier = await getBillingTierById(body.plan.trim())
+    // Only activated tiers have immutable owners. Drafts can activate before native dispatch.
+    const owner = tier?.status === 'active' ? tier.ownerType : undefined
+    return withOrganizationAdmission(
+      {
+        userId: owner === 'organization' ? undefined : id,
+        organizationId: owner === 'user' ? undefined : id,
+      },
+      () => auth.handler(request)
+    )
   }
 
   const isCallback = pathname.startsWith('/api/auth/callback/')

@@ -50,7 +50,7 @@ export const payerLedger = (id: string, team: boolean) =>
   team
     ? { table: organizationBillingLedger, where: eq(organizationBillingLedger.organizationId, id) }
     : { table: userStats, where: eq(userStats.userId, id) }
-const memberWhere = (organizationId: string, userId: string) =>
+export const memberWhere = (organizationId: string, userId: string) =>
   and(
     eq(organizationMemberBillingLedger.organizationId, organizationId),
     eq(organizationMemberBillingLedger.userId, userId)

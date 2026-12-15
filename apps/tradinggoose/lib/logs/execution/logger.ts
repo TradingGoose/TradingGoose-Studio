@@ -39,6 +39,7 @@ import { extractExecutionFiles } from '@/lib/uploads/contexts/execution/executio
 const logger = createLogger('ExecutionLogger')
 
 type UsageReceipt = {
+  strict?: boolean
   context: WorkspaceBillingContext
   workflowId: string | null
   accrued?: UsageAccrual & { costDelta: number }
@@ -412,6 +413,7 @@ export class ExecutionLogger {
     const { context, workflowId, accrued } = receipt
     if ((accrued?.costDelta ?? 0) > 0 || context.subscription?.stripeSubscriptionId)
       await checkAndBillOverageThreshold({
+        strict: receipt.strict,
         userId: context.actorUserId ?? context.billingUserId,
         workspaceId: context.workspaceId,
         workflowId,

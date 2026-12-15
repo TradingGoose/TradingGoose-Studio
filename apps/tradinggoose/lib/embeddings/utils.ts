@@ -129,6 +129,7 @@ export async function generateEmbeddings(
         usageScope.signal?.throwIfAborted()
         awaitingUsage = true
         const result = await embedMany({ model: embedder, values, abortSignal: usageScope.signal })
+        requestLease.stop?.(attemptId)
         const tokens = Number.isFinite(result.usage.tokens) ? result.usage.tokens : undefined
         batchCount += 1
         if (tokens !== undefined) {

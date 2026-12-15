@@ -1044,14 +1044,26 @@ export async function handleProfileWriteWithAuth(request: Request) {
 
 // Native hooks catch callback errors; observe the same promise before committing their writes.
 export async function handleStripeWebhookWithAuth(request: Request) {
-  const event = await request
-    .clone()
-    .json()
-    .catch(() => null)
+  const signature = request.headers.get('stripe-signature')
+  const { webhookSecret } = getStripeServiceConfig()
+  if (!signature || !webhookSecret) return auth.handler(request)
+  // Only signed events can reserve the lifecycle transaction and catalog lock.
+  let event: Stripe.Event
+  try {
+    event = await stripeClient.webhooks.constructEventAsync(
+      await request.clone().text(),
+      signature,
+      webhookSecret
+    )
+  } catch {
+    return Response.json(nativeStripePlugin.$ERROR_CODES.FAILED_TO_CONSTRUCT_STRIPE_EVENT, {
+      status: 400,
+    })
+  }
   if (
-    event?.type !== 'customer.subscription.created' &&
-    event?.type !== 'customer.subscription.updated' &&
-    event?.type !== 'checkout.session.completed'
+    event.type !== 'customer.subscription.created' &&
+    event.type !== 'customer.subscription.updated' &&
+    event.type !== 'checkout.session.completed'
   ) {
     return auth.handler(request)
   }
@@ -1090,7 +1102,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
               },
               async () => {
                 // Native plan resolution runs after signature verification and before subscription writes.
-                const customer = event.data?.object?.customer
+                const customer = event.data.object.customer
                 if (typeof customer === 'string' || typeof customer?.id === 'string')
                   await lockOrganizationBillingAccount(customer, tx)
                 return getPlans(tx)
@@ -1107,7 +1119,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
           !lifecycle.pending &&
           event.type === 'checkout.session.completed'
         ) {
-          const checkout = event.data.object as Stripe.Checkout.Session
+          const checkout = event.data.object
           const subscriptionId = checkout.metadata?.subscriptionId
           const referenceId = checkout.client_reference_id || checkout.metadata?.referenceId
           if (

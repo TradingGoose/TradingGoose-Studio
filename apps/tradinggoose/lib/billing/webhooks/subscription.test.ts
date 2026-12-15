@@ -25,6 +25,7 @@ import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { activeFunctions, completePendingExecution } from '@/lib/execution/pending-execution'
 import { executeFunctionRequest, recoverFunctionRequest } from '@/lib/function/execution'
 import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency/cleanup'
+import { recoverInterruptedDocuments } from '@/lib/knowledge/documents/claim'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import type { NativeCost } from '@/lib/mastra/usage'
 import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the-loop/notifications'
@@ -98,6 +99,10 @@ const matches = (row: any, condition?: SQL) => {
     return (
       row.executionType === 'workflow' &&
       row.payload.metadata?.[String(query.params[1])] === query.params[2]
+    )
+  if (query.sql.includes('@.settled == false'))
+    return Object.values(row.metadata?.usageSettlements ?? {}).some(
+      (period: any) => !period.settled
     )
   if (query.sql.includes(' @? ')) {
     const id = query.params[0]
@@ -268,13 +273,20 @@ function connection(acquire?: (key: string) => void) {
     }),
     insert: (value: any) => ({
       values: (row: any) => {
+        let ignore = false
         const insert = () => {
           const table = getTableName(value)
           const rows = f.tables[table]
-          if (row.namespace === 'function-execution') f.receiptWrite(locked, row)
+          if (row.namespace === 'function-execution') {
+            f.receiptWrite(locked, row)
+            value.result.mapToDriverValue(row.result)
+          }
           const key =
             table === 'verification' ? 'id' : table === 'idempotency_key' ? 'key' : 'userId'
-          if (rows.some((r) => r[key] === row[key] && r.namespace === row.namespace)) return []
+          if (rows.some((r) => r[key] === row[key] && r.namespace === row.namespace)) {
+            if (ignore) return []
+            throw new Error('Duplicate key')
+          }
           if (row.namespace === 'function-admission') {
             expect(dialect.sqlToQuery(row.createdAt).sql).toBe(utcNow)
             rows.push(structuredClone({ ...row, createdAt: new Date() }))
@@ -287,7 +299,10 @@ function connection(acquire?: (key: string) => void) {
         const q = {
           returning: async () => insert(),
           then: (resolve: any, reject: any) => Promise.resolve().then(insert).then(resolve, reject),
-          onConflictDoNothing: () => q,
+          onConflictDoNothing() {
+            ignore = true
+            return q
+          },
         }
         return q
       },
@@ -296,6 +311,7 @@ function connection(acquire?: (key: string) => void) {
       where: (condition: SQL) => {
         const remove = (fields?: Record<string, any>) => {
           const table = getTableName(value)
+          fail('cleanup')
           const removed = f.tables[table].filter((row) => matches(row, condition))
           f.tables[table] = f.tables[table].filter((row) => !removed.includes(row))
           return removed.map((row) => project(row, fields))
@@ -918,6 +934,38 @@ it('skips acknowledged paid invoices while reconciling an unacknowledged payment
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 8, invoiceId: 'in_0' })
 })
 
+const sendInvoice = {
+  customer: 'cus',
+  collection_method: 'send_invoice',
+  days_until_due: 14,
+  default_payment_method: null,
+}
+it.each([true, false])(
+  'honors the recorded balance after invoice void (acknowledged=%s)',
+  async (acknowledged) => {
+    f.retrieve.mockResolvedValue(sendInvoice)
+    if (acknowledged) await handleStripeSubscriptionDeleted(event)
+    else {
+      f.failure = 'finalize acknowledgement'
+      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow(
+        'finalize acknowledgement'
+      )
+    }
+    expect(f.invoices[0].status).toBe('open')
+    f.invoices[0].status = 'void'
+    Object.assign(receipt(), { currentPeriodCost: 15, settled: false })
+    if (!acknowledged) {
+      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('not finalized')
+      expect(receipt().settled).toBe(false)
+      expect(f.items).toHaveLength(1)
+      return
+    }
+    await handleStripeSubscriptionDeleted(event)
+    expect(f.items.map((i) => i.amount)).toEqual([800, 200])
+    expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
+  }
+)
+
 it('reconciles an ambiguous earlier invoice before charging additional late usage', async () => {
   f.failure = 'invoice acknowledgement'
   await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
@@ -960,12 +1008,7 @@ it('does not let unrelated-contract work hold the original final invoice', async
 it.each(['first delivery', 'finalize acknowledgement', 'advance acknowledgement'])(
   'retains native send-invoice advancement through %s without charging a card',
   async (stage) => {
-    f.retrieve.mockResolvedValue({
-      customer: 'cus',
-      collection_method: 'send_invoice',
-      days_until_due: 14,
-      default_payment_method: null,
-    })
+    f.retrieve.mockResolvedValue(sendInvoice)
     if (stage === 'advance acknowledgement') {
       f.failure = 'finalize'
       await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('finalize failed')
@@ -989,43 +1032,115 @@ it.each(['first delivery', 'finalize acknowledgement', 'advance acknowledgement'
   }
 )
 
+const line = (subscription: string, proration = false, start = 1769904000) => ({
+  id: `${subscription}:${start}`,
+  invoice: 'renewal',
+  period: { start },
+  parent: {
+    type: 'subscription_item_details',
+    subscription_item_details: { subscription, proration },
+  },
+})
+const renewal = (
+  data = [line('sub_old')],
+  billing_reason = 'subscription_cycle',
+  has_more = false
+) =>
+  handleInvoiceFinalized({
+    data: {
+      object: {
+        id: 'renewal',
+        parent: { subscription_details: { subscription: 'sub_old' } },
+        billing_reason,
+        lines: { data, has_more },
+      },
+    },
+  } as any)
+
+async function retainPeriods() {
+  const row = f.tables.subscription[0]
+  await db.transaction(async (tx) => {
+    await snapshotSubscriptionUsage({ ...row, tier: { ...tier, includedUsageLimitUsd: '6' } }, tx)
+    await snapshotSubscriptionUsage(row, tx)
+  })
+  return row
+}
+
+it('closes both retired local document periods on ordinary cleanup after failed invoice preparation', async () => {
+  await retainPeriods()
+  const periods = () => Object.values<any>(f.tables.subscription[0].metadata.usageSettlements)
+  const scope = { userId: 'actor', workspaceId: 'ws' }
+  f.tables.knowledge_base.push({ id: 'kb', workspaceId: scope.workspaceId })
+  for (const { subscription } of periods()) {
+    const documentId = usagePeriodKey(subscription)
+    f.tables.document.push({
+      id: documentId,
+      knowledgeBaseId: 'kb',
+      processingStatus: 'processing',
+    })
+    f.tables.pending_execution.push({
+      id: `document_processing:${documentId}:req`,
+      ...scope,
+      status: 'processing',
+      source: 'document_processing',
+      executionType: 'document',
+      billingScopeType: 'local',
+      updatedAt: new Date(0),
+      payload: {
+        documentId,
+        ...scope,
+        knowledgeBaseId: 'kb',
+        requestId: 'req',
+        docData: { filename: 'a', fileUrl: 'a', fileSize: 1, mimeType: 'text/plain' },
+        processingOptions: { chunkSize: 1, minCharactersPerChunk: 1, chunkOverlap: 0 },
+        billingContext: { ...actorContext(), subscription },
+      },
+    })
+  }
+  const failure = new Error('lookup failed')
+  f.retrieve.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
+  await expect(recoverInterruptedDocuments()).rejects.toBe(failure)
+  expect(f.tables.document.map((row) => row.processingStatus)).toEqual(['failed', 'failed'])
+  expect(f.tables.pending_execution).toEqual([])
+  expect(f.retrieve).toHaveBeenCalledTimes(2)
+  expect(f.invoices).toHaveLength(0)
+  await cleanupExpiredIdempotencyKeys()
+  expect(periods().map((period) => period.settled)).toEqual([true, true])
+  expect(f.items.map((i) => i.amount)).toEqual([700, 800])
+})
+
+it.each(['cancel', 'renew', 'update'])(
+  'settles later periods despite one failed payment on %s',
+  async (kind) => {
+    const row = await retainPeriods()
+    if (kind === 'update') row.periodStart = new Date('2026-01-16')
+    const deliver = () =>
+      kind === 'cancel'
+        ? handleStripeSubscriptionDeleted(event)
+        : renewal(undefined, kind === 'update' ? 'subscription_update' : 'subscription_cycle')
+    f.failure = 'payment'
+    await expect(deliver()).rejects.toThrow('payment failed')
+    if (kind === 'cancel') expect(f.restore).toHaveBeenCalledOnce()
+    expect(f.invoices.map((i) => i.status)).toEqual(['open', 'paid'])
+    await deliver()
+    expect(f.invoices.map((i) => i.status)).toEqual(['paid', 'paid'])
+    expect(f.items.map((i) => i.amount)).toEqual([700, 800])
+  }
+)
+
 it.each(['mixed', 'later page', 'initial', 'manual', 'unrelated'])(
   'selects the original recurring invoice period: %s',
   async (kind) => {
-    const line = (id: string, subscription: string, proration: boolean, start: number) => ({
-      id,
-      invoice: 'renewal',
-      period: { start },
-      parent: {
-        type: 'subscription_item_details',
-        subscription_item_details: { subscription, proration },
-      },
-    })
-    const recurring = line('recurring', 'sub_old', false, 1769904000)
-    const others = [
-      line('proration', 'sub_old', true, 1768000000),
-      line('unrelated', 'sub_other', false, 1769904000),
-    ]
-    f.tables.subscription[0].metadata.usageSubscription = original()
-    if (kind === 'later page') f.items.push(recurring)
-    await handleInvoiceFinalized({
-      data: {
-        object: {
-          id: 'renewal',
-          parent: { subscription_details: { subscription: 'sub_old' } },
-          billing_reason:
-            kind === 'initial'
-              ? 'subscription_create'
-              : kind === 'manual'
-                ? 'manual'
-                : 'subscription_cycle',
-          lines: {
-            data: kind === 'later page' || kind === 'unrelated' ? others : [...others, recurring],
-            has_more: kind === 'later page',
-          },
-        },
-      },
-    } as any)
+    const lines = [line('sub_old', true, 1768000000), line('sub_other')]
+    if (kind === 'later page') f.items.push(line('sub_old'))
+    else if (kind !== 'unrelated') lines.push(line('sub_old'))
+    const reason =
+      kind === 'initial'
+        ? 'subscription_create'
+        : kind === 'manual'
+          ? 'manual'
+          : 'subscription_cycle'
+    await renewal(lines, reason, kind === 'later page')
     if (['initial', 'manual', 'unrelated'].includes(kind)) {
       expect(f.invoices).toEqual([])
       return
@@ -1073,7 +1188,8 @@ async function admitCopilot() {
       workspaceId: null,
       model: copilot.model,
       input: { content: 'hello' },
-    }
+    },
+    f.context
   )
   await allowCopilot()
 }
@@ -1337,11 +1453,15 @@ async function configureRuntime(mode: string) {
   return warm
 }
 
-it.each(['local', 'cold', 'warm', 'script error', 'withdrawn'])(
+it.each(['local', 'bigint', 'cold', 'warm', 'script error', 'withdrawn'])(
   'dispatches once after a lost start acknowledgement (%s)',
   async (mode) => {
     const { NotFoundError } = await import('@e2b/code-interpreter')
-    const warm = await configureRuntime(mode)
+    const bigint = mode === 'bigint'
+    const call = bigint
+      ? { ...fetchCall, code: 'return BigInt(await fetch("https://example.com/"))' }
+      : fetchCall
+    const warm = await configureRuntime(bigint ? 'local' : mode)
     const scriptError = mode === 'script error'
     const tick = (ms: number) => vi.setSystemTime(Date.now() + ms)
     const run = vi.fn(async () => {
@@ -1367,7 +1487,7 @@ it.each(['local', 'cold', 'warm', 'script error', 'withdrawn'])(
       throw new Error('lost start acknowledgement')
     })
     try {
-      const response = await executeFunctionRequest(fetchCall)
+      const response = await executeFunctionRequest(call)
       expect(f.start).toHaveBeenCalledOnce()
       if (mode === 'withdrawn') {
         expect(run).not.toHaveBeenCalled()
@@ -1375,12 +1495,15 @@ it.each(['local', 'cold', 'warm', 'script error', 'withdrawn'])(
         expect(kill).not.toHaveBeenCalled()
         expect(f.tables.idempotency_key).toEqual([])
       } else {
-        expect(response.body.success).toBe(!scriptError)
-        if (!scriptError) expect(response.body.output.result).toBe(42)
+        expect(response.body.success).toBe(!scriptError && !bigint)
+        if (bigint) expect(response.body.error).toContain('not JSON serializable')
+        if (response.body.success) expect(response.body.output.result).toBe(42)
         if (warm) expect(setTimeout).toHaveBeenCalledOnce()
-        expect(kill).toHaveBeenCalledTimes(mode === 'local' ? 0 : warm ? 2 : 1)
+        expect(kill).toHaveBeenCalledTimes(warm ? 2 : mode === 'cold' ? 1 : 0)
+        expect(f.receiptWrite).toHaveBeenCalledOnce()
+        expect(response.body.requestId).toBe(call.requestId)
         expect(f.tables.idempotency_key[0].result).toMatchObject({ settled: true, cost: 0.5 })
-        expect(await recoverFunctionRequest(fetchCall)).toEqual(response)
+        expect(await recoverFunctionRequest(call)).toEqual(response)
         expect(run).toHaveBeenCalledOnce()
       }
     } finally {
@@ -1430,6 +1553,44 @@ it('keeps only the paid call on a shared owner across withdrawal and zero charge
   expect(f.tables.organization_billing_ledger[0].totalCost).toBe(3)
   await vi.waitFor(() => expect(f.owners.size).toBe(0))
 })
+
+it('keeps zero-cost output if cleanup fails and refuses duplicate admission before expiry cleanup', async () => {
+  f.context = standaloneTeam()
+  f.failure = 'cleanup'
+  f.runtime.mockResolvedValueOnce({ ...savedOutput, executionTime: 0 })
+  expect((await executeFunctionRequest(standalone)).body.output.result).toEqual(savedOutput.result)
+  expect(await recoverFunctionRequest(standalone)).toBeNull()
+  f.tables.idempotency_key[0].createdAt = new Date(0)
+  expect((await executeFunctionRequest(standalone)).statusCode).toBe(500)
+  expect(f.runtime).toHaveBeenCalledOnce()
+  expect(f.receiptWrite).not.toHaveBeenCalled()
+  expect(await cleanupExpiredIdempotencyKeys()).toBe(1)
+})
+
+it.each([undefined, 'workflow', 'copilot'])(
+  'retries active threshold payment after accrual (%s)',
+  async (executionId) => {
+    f.context = { ...actorContext(), rates: { functionExecutionChargeUsd: 1 } }
+    f.failure = 'payment'
+    const payload = { ...standalone, executionId }
+    if (executionId === 'copilot') {
+      await admitCopilot()
+      await expect(copilotRecord()).rejects.toThrow('payment failed')
+    } else expect((await executeFunctionRequest(payload)).statusCode).toBe(executionId ? 200 : 500)
+    const saved = () => f.tables.idempotency_key[0].result
+    expect(saved()).toMatchObject({ accounted: true, settled: false })
+    await recover()
+    expect(saved().settled).toBe(true)
+    if (executionId === 'copilot') expect(f.tables.user_stats[0].totalCopilotCalls).toBe(1)
+    else {
+      expect(await recoverFunctionRequest(payload)).toEqual(saved().response)
+      expect(f.runtime).toHaveBeenCalledOnce()
+    }
+    expect(f.tables.user_stats[0].totalCost).toBe(15)
+    expect(f.items.map((item) => item.amount)).toEqual([1000])
+    expect(f.invoices.map((invoice) => invoice.status)).toEqual(['paid'])
+  }
+)
 
 it.each(['cost', 'fingerprint', 'billingContext'])(
   'refuses a conflicting first measurement (%s)',

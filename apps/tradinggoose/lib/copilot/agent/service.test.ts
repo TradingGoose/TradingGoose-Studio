@@ -104,6 +104,7 @@ const m = vi.hoisted(() => ({
   admit: vi.fn(),
   billingContext: vi.fn(),
   accrue: vi.fn(),
+  forUpdate: vi.fn(),
   threshold: vi.fn(),
   accept: vi.fn(),
   route: vi.fn(),
@@ -257,12 +258,17 @@ vi.mock('@tradinggoose/db', () => {
     select: () => ({
       from: () => ({
         where: (matches: (row: unknown) => boolean) => {
-          const rows = [...m.receipts.values(), ...m.mutations.values()].filter(matches)
-          return Object.assign(Promise.resolve(rows), {
-            limit: (n: number) => {
-              const result = Promise.resolve(rows.slice(0, n))
-              return Object.assign(result, { for: () => result })
-            },
+          const read = () => [...m.receipts.values(), ...m.mutations.values()].filter(matches)
+          return Object.assign(Promise.resolve(read()), {
+            limit: (n: number) =>
+              Object.assign(Promise.resolve(read().slice(0, n)), {
+                for: async () => {
+                  m.forUpdate()
+                  for (const row of read().slice(0, n))
+                    await lock('id' in row ? row.id : `${row.namespace}:${row.key}`)
+                  return read().slice(0, n)
+                },
+              }),
           })
         },
       }),
@@ -1211,7 +1217,8 @@ describe('Copilot background execution and native history', () => {
           yield 'Completed answer'
         })(),
       })
-      const initial = (await message()).result
+      const model = 'openai/gpt-5'
+      const initial = (await message({ model })).result
       if (initial.status !== 'success') throw new Error(JSON.stringify(initial))
       const thread = (await m.memory.getThreadById({ threadId: initial.threadId }))!
       const job = thread.metadata!.copilotJob as { id: string }
@@ -1220,7 +1227,7 @@ describe('Copilot background execution and native history', () => {
         threadId: initial.threadId,
         runId: initial.runId,
         jobId: job.id,
-        model: 'configured/model',
+        model,
       }
       await cancelCopilotRun({ scope, threadId: initial.threadId, runId: initial.runId })
       await (await m.storage.getStore('memory'))!.updateThread({
@@ -1259,7 +1266,27 @@ describe('Copilot background execution and native history', () => {
             usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
           })
         await expect(recording()).rejects.toThrow('Ledger commit failed')
-        await recording()
+        const before = m.accrue.mock.calls.length
+        const pause = deferred()
+        m.forUpdate.mockClear()
+        m.accrue.mockImplementationOnce(async () => {
+          await pause.promise
+          return { currentUsageBefore: 0, currentUsageAfter: 1 }
+        })
+        const retries = Promise.all([recording(), recording()])
+        try {
+          await vi.waitFor(() => expect(m.forUpdate).toHaveBeenCalledTimes(2))
+        } finally {
+          pause.resolve()
+        }
+        const [first, second] = await retries
+        expect(first).toMatchObject({ currency: 'USD' })
+        expect(m.mutations.get(`copilot-usage:${initial.runId}:retry:0:0`)?.result).toMatchObject({
+          cost: first,
+          settled: true,
+        })
+        expect(second).toEqual(first)
+        expect(m.accrue).toHaveBeenCalledTimes(before + 1)
         for (const [charge] of m.accrue.mock.calls)
           expect(charge.billingContext).toMatchObject(context)
       } else expect(m.accrue).not.toHaveBeenCalled()
@@ -4343,7 +4370,7 @@ describe('Copilot background execution and native history', () => {
     }
   )
 
-  it.each(['missing', 'assistant', 'image', 'context', 'tool-history'])(
+  it.each(['missing', 'assistant', 'image', 'context', 'tool-history', 'billing'])(
     'refuses an unsafe edited submission without changing native history (%s)',
     async (kind) => {
       setModel(
@@ -4378,6 +4405,8 @@ describe('Copilot background execution and native history', () => {
           ],
         })
       const before = await store.listMessages(lookup)
+      if (kind === 'billing')
+        m.billingContext.mockRejectedValueOnce(new Error('Billing unavailable'))
       const contacts = m.contacts.length
       const charges = m.accept.mock.calls.length
       expect(
@@ -4396,7 +4425,7 @@ describe('Copilot background execution and native history', () => {
             },
           })
         ).result.status
-      ).toBe('refused')
+      ).toBe(kind === 'billing' ? 'failed' : 'refused')
       expect(await store.listMessages(lookup)).toEqual(before)
       expect(m.contacts).toHaveLength(contacts)
       expect(m.accept).toHaveBeenCalledTimes(charges)

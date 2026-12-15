@@ -5,6 +5,7 @@ import { Agent } from '@mastra/core/agent'
 import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import {
   organizationBillingLedger,
+  organizationMemberBillingLedger,
   userStats,
   workflowExecutionLogs,
 } from '@tradinggoose/db/schema'
@@ -78,10 +79,6 @@ vi.mock('@/lib/billing/settings', () => ({
   }),
 }))
 vi.mock('@/lib/billing/core/usage', () => ({ getUserUsageData: fixture.personalUsage }))
-vi.mock('@/lib/billing/core/organization', () => ({
-  getOrganizationBillingLedger: fixture.organizationLedger,
-  getOrganizationMemberBillingLedger: fixture.memberLedger,
-}))
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: fixture.limits,
 }))
@@ -183,7 +180,21 @@ beforeEach(() => {
                     executionData: fixture.executionData,
                   }))
                 : [{ currentPeriodCost: '0' }]
-            return { for: rows, limit: () => ({ for: rows }) }
+            return {
+              for: rows,
+              limit: () => ({ for: rows }),
+              then(resolve: (value: unknown) => void) {
+                if (table === organizationBillingLedger)
+                  return fixture
+                    .organizationLedger(...parameters(query))
+                    .then((row: unknown) => resolve([row]))
+                if (table === organizationMemberBillingLedger)
+                  return fixture
+                    .memberLedger(...parameters(query))
+                    .then((row: unknown) => resolve([row]))
+                resolve([])
+              },
+            }
           },
         }),
       }),
@@ -334,20 +345,45 @@ function activeWorkflowRequest() {
   return { ...workflowScope, requestLease, signal: requestLease.signal }
 }
 
-it('returns the native result when renewal sees committed tokens before completion is acknowledged', async () => {
-  const active = activeWorkflowRequest()
-  const transaction = fixture.transaction.getMockImplementation()!
-  fixture.transaction.mockImplementationOnce(transaction).mockImplementationOnce(async (write) => {
-    const completed = await transaction(write)
-    await vi.advanceTimersByTimeAsync(61_000)
-    return completed
-  })
-  const request = await nativeGeneration(active, 'generate')
-  expect((await request.run()).text).toBe('Completed answer')
-  expect(fixture.execution).toHaveBeenCalledTimes(3)
-  expect(active.signal.aborted).toBe(false)
-  expect(vi.getTimerCount()).toBe(0)
-})
+it.each(['generate', 'write', 'ack', 'cancel', 'error'])(
+  'protects completed observations during slow accounting (%s)',
+  async (phase) => {
+    const active = activeWorkflowRequest()
+    const transaction = fixture.transaction.getMockImplementation()!
+    fixture.transaction
+      .mockImplementationOnce(transaction)
+      .mockImplementationOnce(async (write) => {
+        if (phase === 'write') await vi.advanceTimersByTimeAsync(61_000)
+        const completed = await transaction(write)
+        if (phase !== 'write') await vi.advanceTimersByTimeAsync(61_000)
+        if (phase === 'cancel') active.requestLease.abort(new Error('cancelled'))
+        if (phase === 'error') throw new Error('accounting failed')
+        return completed
+      })
+    if (phase === 'generate') {
+      const request = await nativeGeneration(active, 'generate')
+      expect((await request.run()).text).toBe('Completed answer')
+      expect(fixture.execution).toHaveBeenCalledTimes(3)
+      expect(active.signal.aborted).toBe(false)
+    } else {
+      const fetch = nativeEmbeddingTransport()
+      fixture.transaction.mockImplementation(() => new Promise(() => {}))
+      const run = generateEmbeddings(['hello'], active)
+      if (phase === 'cancel') await expect(run).rejects.toThrow('cancelled')
+      else if (phase === 'error') await expect(run).rejects.toThrow('accounting failed')
+      else expect((await run).embeddings).toEqual([[1, 2]])
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(Object.values(fixture.executionData.billing.nativeUsage)).toMatchObject([
+        { tokens: { total: 3 } },
+      ])
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(
+        hasUnsettledWorkflowUsage({ endedAt: new Date(), executionData: fixture.executionData })
+      ).toBe(true)
+    }
+    expect(vi.getTimerCount()).toBe(0)
+  }
+)
 
 it('keeps the retried request protected when the earlier renewal and response arrive late', async () => {
   const active = activeWorkflowRequest()
@@ -371,7 +407,7 @@ it('keeps the retried request protected when the earlier renewal and response ar
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it.each(['failed', 'missing', 'stalled'])(
+it.each(['failed', 'missing', 'stalled', 'late'])(
   'aborts live embeddings before a %s renewal releases billing',
   async (loss) => {
     vi.useFakeTimers()
@@ -382,6 +418,11 @@ it.each(['failed', 'missing', 'stalled'])(
     fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
     if (loss === 'failed') fixture.execution.mockRejectedValueOnce(new Error('renewal failed'))
     if (loss === 'stalled') fixture.execution.mockReturnValueOnce(new Promise(() => {}))
+    if (loss === 'late')
+      fixture.execution.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 31_000))
+        return [{ id: 'log' }]
+      })
     const result = generateEmbeddings(['hello'], workflowScope).catch((error) => error)
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
     const signal = fetch.mock.calls[0][1].signal
@@ -729,7 +770,7 @@ describe('native inference admission through the existing usage monitor', () => 
         workflowId: undefined,
       })
     }
-    expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner', undefined)
+    expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner')
     expect(fixture.workspace).toHaveBeenCalledWith({
       workspaceId: 'workspace',
       actorUserId: 'actor',
@@ -774,10 +815,7 @@ describe('native inference admission through the existing usage monitor', () => 
           expect(parameters(fixture.writes[1].where)).toEqual(['org', 'member'])
         } else expect(fixture.memberLedger).not.toHaveBeenCalled()
       } else {
-        expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith(
-          billing.billingUserId,
-          undefined
-        )
+        expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith(billing.billingUserId)
         expect(parameters(fixture.writes[0].where)).toEqual([billing.billingUserId])
       }
       expect(fixture.limits).toHaveBeenCalledExactlyOnceWith({

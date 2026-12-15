@@ -357,9 +357,27 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     }
   }
 
-  const isLoading =
-    isSubscriptionLoading || isUsageLimitLoading || isCatalogLoading || privateTierAccess.isLoading
-  const shouldClose = !isLoading && isSubscriptionError
+  const workspace = settings.data?.settings?.workspace
+  const owner = workspace?.billingOwner
+  const ownerEditor =
+    userId &&
+    workspaceId &&
+    !settings.isPlaceholderData &&
+    workspace?.id === workspaceId &&
+    workspace.permissions === 'admin' &&
+    (!isSubscriptionError || owner?.type === 'organization' || owner?.userId !== userId) ? (
+      <WorkspaceBillingOwnerEditor
+        isLoading={settings.isLoading}
+        workspaceSettings={settings.data}
+      />
+    ) : null
+  const isLoading = isSubscriptionError
+    ? workspaceId && (settings.isLoading || settings.isPlaceholderData)
+    : isSubscriptionLoading ||
+      isUsageLimitLoading ||
+      isCatalogLoading ||
+      privateTierAccess.isLoading
+  const shouldClose = !isLoading && isSubscriptionError && !ownerEditor
 
   useEffect(() => {
     if (shouldClose) onOpenChange(false)
@@ -369,7 +387,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     return <SubscriptionSkeleton />
   }
 
-  if (shouldClose) return null
+  if (isSubscriptionError) return ownerEditor && <div className='px-6 py-4'>{ownerEditor}</div>
 
   return (
     <div className='px-6 pt-4 pb-4'>
@@ -511,14 +529,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           <BillingUsageNotificationsToggle key={userId} userId={userId} />
         )}
 
-        {workspaceId &&
-          !settings.isPlaceholderData &&
-          settings.data?.settings?.workspace?.id === workspaceId && (
-            <WorkspaceBillingOwnerEditor
-              isLoading={settings.isLoading}
-              workspaceSettings={settings.data}
-            />
-          )}
+        {ownerEditor}
 
         {showManageSubscriptionRow && (
           <div className='mt-2'>

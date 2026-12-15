@@ -2,7 +2,24 @@ import { DEFAULT_EXECUTION_TIMEOUT_MS } from '@/lib/execution/constants'
 import type { CodeExecutionInput, CodeExecutionOutput } from '@/tools/function/types'
 import type { ToolConfig } from '@/tools/types'
 
-export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOutput> = {
+export function functionRequestScope(context: Record<string, unknown> = {}) {
+  const { requestId, userId, workflowId, workspaceId, isDeployedContext } = context
+  return {
+    requestId,
+    userId,
+    ...(typeof workflowId === 'string' && workflowId
+      ? { workflowId }
+      : typeof workspaceId === 'string' && workspaceId
+        ? { workspaceId }
+        : {}),
+    ...(typeof isDeployedContext === 'boolean' ? { isDeployedContext } : {}),
+  }
+}
+
+export const functionExecuteTool: ToolConfig<
+  CodeExecutionInput & { _context?: { requestId?: string } },
+  CodeExecutionOutput
+> = {
   id: 'function_execute',
   name: 'Function Execute',
   description:
@@ -67,15 +84,12 @@ export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOu
     headers: () => ({
       'Content-Type': 'application/json',
     }),
-    body: (params: CodeExecutionInput) => {
+    body: (params) => {
       const codeContent = Array.isArray(params.code)
         ? params.code.map((c: { content: string }) => c.content).join('\n')
         : params.code
-      const workflowId = params._context?.workflowId
-      const workspaceId = params._context?.workspaceId
-
       return {
-        requestId: params._context?.requestId,
+        ...functionRequestScope(params._context),
         code: codeContent,
         timeout: params.timeout || DEFAULT_EXECUTION_TIMEOUT_MS,
         envVars: params.envVars || {},
@@ -83,11 +97,6 @@ export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOu
         blockData: params.blockData || {},
         blockNameMapping: params.blockNameMapping || {},
         blockOutputSchemas: params.blockOutputSchemas || {},
-        userId: params._context?.userId,
-        ...(typeof params._context?.isDeployedContext === 'boolean'
-          ? { isDeployedContext: params._context.isDeployedContext }
-          : {}),
-        ...(workflowId ? { workflowId } : workspaceId ? { workspaceId } : {}),
         isCustomTool: params.isCustomTool || false,
       }
     },

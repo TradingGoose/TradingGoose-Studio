@@ -26,9 +26,14 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: BILLING_DISABLED_ERROR }, { status: 409 })
     }
 
-    const stripe = requireStripeClient()
+    const body = await request
+      .text()
+      .then((text) => JSON.parse(text || '{}'))
+      .catch(() => null)
+    if (!body || typeof body !== 'object' || Array.isArray(body))
+      return NextResponse.json({ error: 'Invalid billing portal request' }, { status: 400 })
 
-    const body = await request.json().catch(() => ({}))
+    const stripe = requireStripeClient()
     let customerId: string | null | undefined
     if (body.organizationId !== undefined) {
       if (

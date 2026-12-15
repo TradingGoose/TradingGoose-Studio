@@ -324,8 +324,9 @@ export async function handleInvoiceFinalized(event: Stripe.Event) {
       .filter((value) => value.periodEnd && new Date(value.periodEnd).getTime() === boundary * 1000)
       .map((value) => new Date(value.periodStart!).getTime())
   )
-  const { handleSubscriptionDeleted } = await import('@/lib/billing/webhooks/subscription')
-  for (const sub of periods)
-    if (starts.has(new Date(sub.periodStart!).getTime()))
-      await handleSubscriptionDeleted(sub, 'overage_billing')
+  const { settleUsagePeriods } = await import('./subscription')
+  await settleUsagePeriods(
+    periods.filter((sub) => starts.has(new Date(sub.periodStart!).getTime())),
+    'overage_billing'
+  )
 }

@@ -5,7 +5,6 @@ import { and, eq, sql } from 'drizzle-orm'
 import { type ModelUsageScope, recordModelUsage } from '@/lib/billing/model-usage'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import {
-  resolveExecutionBillingContext,
   restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
@@ -74,7 +73,8 @@ export async function readCopilotAdmission(
 
 export async function claimCopilotAdmission(
   run: ScopedRun,
-  request: CopilotRequest & { requestId: string }
+  request: CopilotRequest & { requestId: string },
+  billingContext: WorkspaceBillingContext | null
 ) {
   if (
     !(await insertReceipt(
@@ -82,12 +82,7 @@ export async function claimCopilotAdmission(
       runOwner(run),
       JSON.stringify({
         request: receiptId('request', request),
-        ...(request.command === 'message'
-          ? {
-              model: request.model,
-              billingContext: await resolveExecutionBillingContext(run.scope),
-            }
-          : {}),
+        ...(request.command === 'message' ? { model: request.model, billingContext } : {}),
       })
     ))
   )
@@ -178,7 +173,12 @@ export async function settleCopilotUsage(key: string) {
     cost.status !== 'unavailable' &&
     (cost.currency === undefined || cost.currency === 'USD')
   )
-    await checkAndBillOverageThreshold({ userId: actorUserId, workspaceId, billingContext })
+    await checkAndBillOverageThreshold({
+      userId: actorUserId,
+      workspaceId,
+      billingContext,
+      strict: true,
+    })
   // Keep only the replay result for as long as the original admission can authorize it.
   const result = {
     cost,

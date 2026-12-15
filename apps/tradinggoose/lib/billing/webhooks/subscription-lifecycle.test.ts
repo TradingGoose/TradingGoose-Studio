@@ -1,4 +1,5 @@
 /** @vitest-environment node */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync } from 'node:fs'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
@@ -6,9 +7,10 @@ import { organization, testUtils } from 'better-auth/plugins'
 import { getTableName, SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
-import type Stripe from 'stripe'
+import Stripe from 'stripe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
+import { getPersonalBillingSnapshot } from '@/lib/billing/core/subscription'
 import { recordModelUsage } from '@/lib/billing/model-usage'
 import { EMPTY_BILLING_TIER_SUMMARY, getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
@@ -30,8 +32,10 @@ const f = vi.hoisted(() => {
     stripeSubscriptions: [] as Stripe.Subscription[],
     currentSubscriptions: new Map<string, Stripe.Subscription>(),
     tail: Promise.resolve(),
+    threshold: 10,
+    info: vi.fn(),
+    afterLock: vi.fn(),
     held: false,
-    lifecycleHeld: false,
     failCommit: false,
     afterNativeCancellation: vi.fn(),
     finalInvoices: [] as Row[],
@@ -39,7 +43,6 @@ const f = vi.hoisted(() => {
     pay: vi.fn(),
     failure: '',
     transactionOptions: [] as unknown[],
-    webhook: vi.fn(),
     render: vi.fn(),
     renderFailure: vi.fn(async () => 'failure notice'),
     events: [] as string[],
@@ -48,7 +51,6 @@ const f = vi.hoisted(() => {
     portal: vi.fn(),
     portalConfiguration: vi.fn(),
     mail: vi.fn(),
-    info: vi.fn(),
     native: vi.fn(),
     verify: vi.fn(),
     retrieve: vi.fn(),
@@ -56,7 +58,6 @@ const f = vi.hoisted(() => {
     customerSearch: vi.fn(),
     customerRetrieve: vi.fn(),
     customerUpdate: vi.fn(),
-    profile: vi.fn(),
     sessions: { create: vi.fn(), retrieve: vi.fn(), list: vi.fn(), expire: vi.fn() },
   }
 })
@@ -135,30 +136,27 @@ function store(read: () => Tables, scope: string) {
       let joined = false
       let limit: number | undefined
       const rows = () => {
-        if (f.lifecycleHeld && scope === 'global')
+        if (lifecycle.getStore() && scope === 'global')
           throw new Error('Global DB read while transaction held')
         if (f.failure === 'recipients' && table === 'member' && fields?.email) {
           throw new Error('Recipient query failed')
         }
         if (f.failure === 'locale' && table === 'settings') throw new Error('Locale query failed')
         let result = matching(table, condition, read())
-        if (joined) {
+        if (joined)
           result = result.map((row) => ({
             ...row,
             ...read().user.find((u) => u.id === row.userId),
           }))
-        }
         if (fields?.count instanceof SQL) return [{ count: result.length }]
-        if (fields)
-          result = result.map((row) =>
-            Object.fromEntries(
-              Object.entries(fields).map(([key, col]) => [
-                key,
-                col instanceof SQL && key === 'captured' ? captured(row) : row[camel(col.name)],
-              ])
-            )
-          )
-        return structuredClone(limit === undefined ? result : result.slice(0, limit))
+        return result.slice(0, limit).map((row) => {
+          if (!fields) return structuredClone(row)
+          const selected: Row = {}
+          for (const [key, col] of Object.entries(fields))
+            selected[key] =
+              col instanceof SQL && key === 'captured' ? captured(row) : row[camel(col.name)]
+          return structuredClone(selected)
+        })
       }
       const query = {
         from: (value: Parameters<typeof getTableName>[0]) => {
@@ -184,7 +182,9 @@ function store(read: () => Tables, scope: string) {
           )
           expect(f.held).toBe(true)
           f.events.push(table === 'subscription' ? 'read-subscription' : 'read-canonical')
-          return rows()
+          const result = rows()
+          if (table === 'subscription') await f.afterLock()
+          return result
         },
         then: (resolve: any, reject: any) => Promise.resolve(rows()).then(resolve, reject),
       }
@@ -206,23 +206,25 @@ function store(read: () => Tables, scope: string) {
             for (const row of rows) {
               const previous = { ...row }
               for (const [key, value] of Object.entries(values)) {
-                row[key] =
-                  value instanceof SQL
-                    ? key === 'metadata'
-                      ? { ...previous.metadata, ...JSON.parse(compile(value).params[0] as string) }
-                      : compile(value).sql.includes(' + ')
-                        ? Number(previous[key] ?? 0) + Number(compile(value).params[0] ?? 1)
-                        : compile(value).sql.startsWith('greatest(0,')
-                          ? Math.max(
-                              0,
-                              Number(
-                                previous[
-                                  camel([...compile(value).sql.matchAll(/"(\w+)"/g)].at(-1)![1])
-                                ]
-                              ) - Number(compile(value).params[0])
-                            )
-                          : previous[camel([...compile(value).sql.matchAll(/"(\w+)"/g)].at(-1)![1])]
-                    : value
+                if (!(value instanceof SQL)) {
+                  row[key] = value
+                  continue
+                }
+                const {
+                  sql,
+                  params: [arg],
+                } = compile(value)
+                const field = [...sql.matchAll(/"(\w+)"/g)].at(-1)?.[1]
+                if (key === 'metadata')
+                  row[key] = { ...previous.metadata, ...JSON.parse(arg as string) }
+                else if (sql.includes(' + '))
+                  row[key] = Number(previous[key] ?? 0) + Number(arg ?? 1)
+                else {
+                  const source = previous[camel(field!)]
+                  row[key] = sql.startsWith('greatest(0,')
+                    ? Math.max(0, Number(source) - Number(arg))
+                    : source
+                }
               }
             }
             return rows
@@ -279,6 +281,7 @@ function store(read: () => Tables, scope: string) {
     }),
   }
 }
+const lifecycle = new AsyncLocalStorage<boolean>()
 async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, options?: unknown) {
   f.transactionOptions.push(options)
   let release!: () => void
@@ -289,10 +292,9 @@ async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, option
   await previous
   const wasHeld = f.held
   f.held = true
-  f.lifecycleHeld = true
   const draft = structuredClone(f.tables)
   try {
-    const result = await write({
+    const result = await lifecycle.run(true, write, {
       ...store(() => draft, 'transaction'),
       tables: draft,
       execute: async (statement: SQL) => {
@@ -310,7 +312,6 @@ async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, option
     throw error
   } finally {
     f.held = wasHeld
-    f.lifecycleHeld = false
     release()
   }
 }
@@ -335,7 +336,8 @@ vi.mock('@tradinggoose/db', async () => ({
             expect([1910620201, 1910620202]).toContain(query.params[0])
             expect(['user_123', 'org_123']).toContain(query.params[1])
             f.events.push('wait')
-            if (f.held) return [{ acquired: false }]
+            if (f.held && !locked) return [{ acquired: false }]
+            if (locked) expect(query.params[0]).toBe(1910620202)
             locked = f.held = true
             f.events.push('lock')
             return [{ acquired: true }]
@@ -378,10 +380,10 @@ vi.mock('@/lib/admin/billing/authorization', () => ({
 vi.mock('@/lib/auth', () => ({
   getSession: async () => ({ user: { id: f.sessionUserId } }),
   auth: { handler: f.native },
-  createProfileAuth: f.profile,
+  createProfileAuth: (tx: Parameters<typeof createProfileAuth>[0]) => createProfileAuth(tx),
   createOAuthAuth: vi.fn(),
   handleProfileWriteWithAuth: vi.fn(),
-  handleStripeWebhookWithAuth: (request: Request) => f.webhook(request),
+  handleStripeWebhookWithAuth: (request: Request) => actualWebhook(request),
 }))
 vi.mock('@/components/emails/render-email', () => ({
   getPlanWelcomeSubject: (name: string) => `${name} activated`,
@@ -398,7 +400,7 @@ vi.mock('@/lib/billing/settings', () => ({
   ADMIN_BILLING_UNAVAILABLE_ERROR: 'Unavailable',
   getResolvedBillingSettings: async () => ({
     billingEnabled: true,
-    overageThresholdDollars: 10,
+    overageThresholdDollars: f.threshold,
     usageWarningThresholdPercent: 80,
     workflowExecutionChargeUsd: 1,
     functionExecutionChargeUsd: 1,
@@ -482,36 +484,30 @@ const {
   createProfileAuth,
   handleStripeWebhookWithAuth: actualWebhook,
 } = await vi.importActual<typeof import('@/lib/auth')>('@/lib/auth')
-const event = (customer = 'cus_team', id = 'sub_stripe') =>
-  ({
-    id: `event_${id}`,
-    type: 'customer.subscription.created',
-    data: {
-      object: {
-        id,
-        customer,
-        status: 'active',
-        cancel_at_period_end: false,
-        metadata: { referenceId: ' org_123 ' },
-        items: {
-          data: [
-            {
-              id: 'item_tier',
-              quantity: 5,
-              price: { id: 'price_monthly', recurring: { interval: 'month' } },
-              current_period_start: 1_700_000_000,
-              current_period_end: 1_702_592_000,
-            },
-          ],
-        },
-      },
-    },
-  }) as unknown as Stripe.Event
 const stripeObject = (value: Stripe.Event) => value.data.object as Stripe.Subscription
-const invoiceEvent = (type: Stripe.Event.Type, object: Row) =>
-  ({ type, data: { object } }) as Stripe.Event
+const stripeEvent = (type: Stripe.Event.Type, object: Row) =>
+  ({ id: `event_${object.id}`, type, data: { object } }) as Stripe.Event
+const event = (customer = 'cus_team', id = 'sub_stripe') =>
+  stripeEvent('customer.subscription.created', {
+    id,
+    customer,
+    status: 'active',
+    cancel_at_period_end: false,
+    metadata: { referenceId: ' org_123 ' },
+    items: {
+      data: [
+        {
+          id: 'item_tier',
+          quantity: 5,
+          price: { id: 'price_monthly', recurring: { interval: 'month' } },
+          current_period_start: 1_700_000_000,
+          current_period_end: 1_702_592_000,
+        },
+      ],
+    },
+  })
 const failedInvoice = (sub: Stripe.Subscription, attempt_count: number, details?: Row) =>
-  invoiceEvent('invoice.payment_failed', {
+  stripeEvent('invoice.payment_failed', {
     parent: { subscription_details: { subscription: sub.id } },
     customer: sub.customer,
     attempt_count,
@@ -520,13 +516,8 @@ const failedInvoice = (sub: Stripe.Subscription, attempt_count: number, details?
 function updateEvent(created: Stripe.Event) {
   return { ...created, type: 'customer.subscription.updated' } as Stripe.Event
 }
-function deletionEvent(created: Stripe.Event) {
-  return {
-    ...created,
-    type: 'customer.subscription.deleted',
-    data: { object: { ...stripeObject(created), status: 'canceled' } },
-  } as Stripe.Event
-}
+const deletionEvent = (created: Stripe.Event) =>
+  stripeEvent('customer.subscription.deleted', { ...stripeObject(created), status: 'canceled' })
 
 function expectNoWritesOrMail() {
   expect(f.writes).not.toHaveBeenCalled()
@@ -551,7 +542,7 @@ async function portal(customer: string) {
   expect(f.tables.subscription.every((row) => row.stripeCustomerId === customer)).toBe(true)
 }
 function personal() {
-  Object.assign(f.tables.system_billing_tier[0], {
+  Object.assign(firstTier(), {
     id: 'tier_personal',
     displayName: 'Personal',
     ownerType: 'user',
@@ -594,12 +585,14 @@ async function nativeFixture(userId = 'owner-B') {
       const sub = stripeObject(value)
       f.currentSubscriptions.set(sub.id, structuredClone(sub))
     }
-    f.verify.mockResolvedValue(value)
+    const payload = JSON.stringify(value)
+    const secret = f.failure === 'signature' ? 'whsec_other' : 'whsec_mock'
+    const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret })
     return authPost(
       new Request('http://localhost:3000/api/auth/stripe/webhook', {
         method: 'POST',
-        headers: { 'stripe-signature': 'mock-signature', 'content-type': 'application/json' },
-        body: JSON.stringify(value),
+        headers: { 'stripe-signature': signature, 'content-type': 'application/json' },
+        body: payload,
       })
     )
   }
@@ -621,28 +614,21 @@ async function nativeFixture(userId = 'owner-B') {
     auth,
     headers,
     request,
-    upgrade: (
-      referenceId: string,
-      customerType: 'user' | 'organization',
-      seats?: number,
-      annual?: boolean,
-      plan = f.tables.system_billing_tier[0].id,
-      subscriptionId?: string
-    ) =>
+    upgrade: (customerType: Owner, seats?: number, overrides?: Row) =>
       request({
-        plan,
-        subscriptionId,
-        referenceId,
+        plan: firstTier().id,
         customerType,
         seats,
-        annual,
+        referenceId: customerType === 'user' ? 'user_123' : 'org_123',
         successUrl: '/workspace',
         cancelUrl: '/workspace',
         disableRedirect: true,
+        ...overrides,
       }),
     deliver,
-    async expectDelivery(value: Stripe.Event, status = 200) {
-      expect((await deliver(value)).status).toBe(status)
+    async expectDelivery(value: Stripe.Event | Stripe.Event[], status = 200) {
+      for (const item of Array.isArray(value) ? value : [value])
+        expect((await deliver(item)).status).toBe(status)
     },
   }
 }
@@ -718,7 +704,7 @@ beforeEach(() => {
   })
   f.tail = Promise.resolve()
   f.held = false
-  f.lifecycleHeld = false
+  f.threshold = 10
   f.failCommit = false
   f.afterNativeCancellation.mockReset()
   f.finalInvoices = []
@@ -729,7 +715,6 @@ beforeEach(() => {
     )
     return updateInvoice(id, { status: 'paid', auto_advance: false })
   })
-  f.sessionUserId = 'owner-B'
   f.stripeSubscriptions = []
   f.failure = ''
   f.currentSubscriptions.clear()
@@ -738,20 +723,18 @@ beforeEach(() => {
     if (!current) throw new Error(`Unconfigured provider subscription: ${id}`)
     return current
   })
-  f.verify.mockReset()
+  f.verify.mockImplementation(Stripe.webhooks.constructEventAsync.bind(Stripe.webhooks))
   f.transactionOptions = []
-  f.webhook.mockImplementation(actualWebhook)
-  f.profile.mockImplementation(createProfileAuth)
   f.render.mockReset().mockImplementation(async ({ planName }) => planName)
   f.events = []
   f.queries = []
   f.portal.mockResolvedValue({ url: 'https://billing.example/portal' })
   f.mail.mockImplementation(async () => {
-    f.events.push('send')
+    f.events.push(lifecycle.getStore() ? 'premature' : 'send')
     expect(f.tables.subscription.some((row) => row.metadata?.initializedStripeSubscriptionId)).toBe(
       true
     )
-    return { success: true }
+    return { success: f.failure !== 'transport' }
   })
   f.customerSearch.mockResolvedValue({ data: [] })
   f.customerCreate.mockImplementation(async (data: Row) => ({
@@ -776,12 +759,12 @@ describe('native subscription lifecycle', () => {
     async (customerId) => {
       f.tables.organization[0].stripeCustomerId = customerId
       const native = await nativeFixture()
-      const response = await native.upgrade('org_123', 'organization', 5)
+      const response = await native.upgrade('organization', 5)
       expect(response.status).toBe(200)
       expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
       expect(f.customerCreate).toHaveBeenCalledTimes(customerId ? 0 : 1)
       expect(f.tables.subscription).toHaveLength(1)
-      expect(f.tables.subscription[0]).toMatchObject({
+      expect(contract()).toMatchObject({
         referenceId: 'org_123',
         stripeCustomerId: 'cus_team',
         seats: 5,
@@ -802,21 +785,21 @@ describe('native subscription lifecycle', () => {
 
   it('requires a matching team subject and a persisted grant for private Checkout', async () => {
     const { upgrade } = await nativeFixture()
-    f.tables.system_billing_tier[0].isPublic = false
+    firstTier().isPublic = false
     f.tables.private_tier_access = []
-    expect((await upgrade('org_123', 'organization', 5)).status).toBe(403)
+    expect((await upgrade('organization', 5)).status).toBe(403)
     f.tables.private_tier_access.push({ userId: 'owner-B', billingTierId: 'tier_team' })
-    expect((await upgrade('user_123', 'organization', 5)).status).toBe(403)
+    expect((await upgrade('organization', 5, { referenceId: 'user_123' })).status).toBe(403)
     expect(f.sessions.create).not.toHaveBeenCalled()
-    expect((await upgrade('org_123', 'organization', 5)).status).toBe(200)
+    expect((await upgrade('organization', 5)).status).toBe(200)
     expect(f.sessions.create).toHaveBeenCalledOnce()
   })
 
   it('verifies the current contract and portal before personal plan changes', async () => {
     const { native } = await paidContract('user')
-    const change = (id?: string) => native.upgrade('user_123', 'user', 1, true, 'tier_personal', id)
+    const change = (id?: string) => native.upgrade('user', 1, { annual: true, subscriptionId: id })
     expect((await change('sub_unrelated')).status).toBe(403)
-    const current = f.tables.subscription[0]
+    const current = contract()
     current.status = 'past_due'
     expect((await change()).status).toBe(409)
     current.status = 'active'
@@ -829,14 +812,64 @@ describe('native subscription lifecycle', () => {
     expect(f.sessions.create).not.toHaveBeenCalled()
   })
 
-  it('keeps same-tier seat reductions on the seat-management endpoint', async () => {
-    const { native, sub } = await paidContract()
+  it('holds team admission when a draft personal tier activates as a team tier', async () => {
+    const { upgrade } = await nativeFixture()
+    const tiers = await import('@/lib/billing/tiers')
+    const read = vi.spyOn(tiers, 'getBillingTierById').mockResolvedValueOnce({
+      ...firstTier(),
+      status: 'draft',
+      ownerType: 'user',
+    } as never)
+    try {
+      f.sessions.create.mockImplementationOnce(async () => {
+        expect(f.held).toBe(true)
+        expect(f.events).toEqual(['wait', 'lock', 'wait', 'lock'])
+        return { id: 'checkout_native', url: 'https://checkout.stripe.test/session' }
+      })
+      expect((await upgrade('user', 2, { referenceId: 'org_123' })).status).toBe(200)
+      expect(f.sessions.create).toHaveBeenCalledOnce()
+      expect(f.held).toBe(false)
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it.each([false, true])('only seat management reduces seats (cross-tier %s)', async (change) => {
+    const { native, value, sub } = await creation('organization')
+    const item = sub.items.data[0]
+    firstTier().seatCount = 1
+    item.quantity = 2
+    f.tables.member.pop()
+    await native.expectDelivery(value)
     f.stripeSubscriptions = [sub]
-    expect((await native.upgrade('org_123', 'organization', 2, true)).status).toBe(200)
-    expect(f.portal.mock.calls[0][0].flow_data.subscription_update_confirm.items[0].quantity).toBe(
-      5
-    )
+    const tier = firstTier()
+    const next = {
+      ...tier,
+      id: 'next',
+      seatCount: 1,
+      seatMaximum: 1,
+      stripeMonthlyPriceId: 'next_price',
+      stripeYearlyPriceId: null,
+    }
+    if (change) f.tables.system_billing_tier.push(next)
+    const upgrade = () =>
+      native.upgrade('organization', 1, { annual: !change, plan: change ? next.id : tier.id })
+    if (change) {
+      expect((await upgrade()).status).toBe(409)
+      next.seatMaximum = 2
+    }
+    expect((await upgrade()).status).toBe(200)
+    const [confirmed] = f.portal.mock.calls[0][0].flow_data.subscription_update_confirm.items
+    expect(confirmed.quantity).toBe(2)
     expect(f.sessions.create).not.toHaveBeenCalled()
+    f.tables.invitation.push({ organizationId: 'org_123', status: 'pending' })
+    item.quantity = confirmed.quantity
+    item.price.id = confirmed.price
+    await native.expectDelivery(updateEvent(value))
+    expect(contract()).toMatchObject({
+      seats: 2,
+      billingTierId: change ? next.id : tier.id,
+    })
   })
 
   it('A5 two authenticated owners hold admission until native Customer persistence', async () => {
@@ -860,21 +893,17 @@ describe('native subscription lifecycle', () => {
       await hold
       return { id: 'cus_team' }
     })
-    const first = firstOwner.upgrade('org_123', 'organization', 5)
+    const locks = () => f.events.filter((e) => e === 'lock' || e === 'unlock')
+    const first = firstOwner.upgrade('organization', 5)
     try {
       await vi.waitFor(() => expect(f.customerCreate).toHaveBeenCalledOnce())
-      const second = secondOwner.upgrade('org_123', 'organization', 5)
+      const second = secondOwner.upgrade('organization', 5)
       await vi.waitFor(() => expect(f.events.filter((e) => e === 'wait').length).toBeGreaterThan(1))
-      expect(f.events.filter((e) => e === 'lock' || e === 'unlock')).toEqual(['lock'])
+      expect(locks()).toEqual(['lock'])
       expect(f.tables.organization[0].stripeCustomerId).toBeNull()
       release()
       expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([200, 200])
-      expect(f.events.filter((e) => e === 'lock' || e === 'unlock')).toEqual([
-        'lock',
-        'unlock',
-        'lock',
-        'unlock',
-      ])
+      expect(locks()).toEqual(['lock', 'unlock', 'lock', 'unlock'])
       expect(f.customerCreate).toHaveBeenCalledOnce()
       expect(f.customerSearch).toHaveBeenCalledOnce()
       expect(f.sessions.create.mock.calls.map(([params]) => params.customer)).toEqual([
@@ -898,7 +927,7 @@ describe('native subscription lifecycle', () => {
   )(
     'N2 native %s %s %s team creation uses configured tier and initializes only once',
     async (mode, interval, scope) => {
-      Object.assign(f.tables.system_billing_tier[0], {
+      Object.assign(firstTier(), {
         seatMode: mode,
         seatCount: mode === 'fixed' ? 5 : 2,
         usageScope: scope,
@@ -915,18 +944,17 @@ describe('native subscription lifecycle', () => {
       }
       sub.items.data[0].price.id = interval === 'month' ? 'price_monthly' : 'price_yearly'
       sub.items.data[0].price.recurring!.interval = interval as 'month' | 'year'
-      await native.expectDelivery(value)
-      await native.expectDelivery(value)
+      await native.expectDelivery([value, value])
       expectNativeSubscription('organization', sub)
-      expect(f.tables.subscription[0].billingInterval).toBe(interval)
+      expect(contract().billingInterval).toBe(interval)
       expect(
         getSubscriptionUsageAllowanceUsd({
-          ...f.tables.subscription[0],
-          tier: f.tables.system_billing_tier[0],
+          ...contract(),
+          tier: firstTier(),
         } as never)
       ).toBe(0)
       expect(f.tables.organization[0].orgUsageLimit).toBeNull()
-      expect(f.tables.organization_billing_ledger[0]).toMatchObject({
+      expect(ledger('organization')).toMatchObject({
         currentPeriodCost: '0',
         lastPeriodCost: '12',
       })
@@ -946,7 +974,7 @@ describe('native subscription lifecycle', () => {
       sub.items.data[0].price.id = priceId
       await native.expectDelivery(value)
       expectNativeSubscription('user', sub)
-      expect(f.tables.user_stats[0]).toMatchObject({
+      expect(ledger('user')).toMatchObject({
         grantedOnboardingAllowanceUsd: '10',
         currentPeriodCost: '0',
       })
@@ -968,7 +996,7 @@ async function creation(owner: Owner) {
 function expectNativeSubscription(owner: Owner, sub: Stripe.Subscription) {
   const item = sub.items.data[0]
   expect(f.tables.subscription).toHaveLength(1)
-  expect(f.tables.subscription[0]).toMatchObject({
+  expect(contract()).toMatchObject({
     referenceType: owner,
     referenceId: owner === 'user' ? 'user_123' : 'org_123',
     billingTierId: owner === 'user' ? 'tier_personal' : 'tier_team',
@@ -978,7 +1006,7 @@ function expectNativeSubscription(owner: Owner, sub: Stripe.Subscription) {
     seats: item.quantity,
     periodEnd: new Date(item.current_period_end * 1000),
   })
-  expect(f.tables.subscription[0].metadata?.initializedStripeSubscriptionId).toBe(
+  expect(contract().metadata?.initializedStripeSubscriptionId).toBe(
     sub.status === 'incomplete' ? undefined : sub.id
   )
 }
@@ -991,8 +1019,7 @@ async function deferred(owner: Owner) {
     organization_billing_ledger: f.tables.organization_billing_ledger,
     organization_member_billing_ledger: f.tables.organization_member_billing_ledger,
   })
-  await native.expectDelivery(value)
-  await native.expectDelivery(value)
+  await native.expectDelivery([value, value])
   expectNativeSubscription(owner, sub)
   expect(f.tables).toMatchObject(accounting)
   expect(f.render).not.toHaveBeenCalled()
@@ -1007,6 +1034,8 @@ const ownerStatuses = (...statuses: Stripe.Subscription.Status[]) =>
 type Activation = 'created' | 'checkout' | 'updated'
 const ledgerTable = (owner: Owner) =>
   owner === 'user' ? 'user_stats' : 'organization_billing_ledger'
+const firstTier = () => f.tables.system_billing_tier[0]
+const contract = () => f.tables.subscription[0]
 const ledger = (owner: Owner) => f.tables[ledgerTable(owner)][0]
 const writesTo = (table: string) => f.writes.mock.calls.filter(([, target]) => target === table)
 
@@ -1027,14 +1056,14 @@ async function activation(source: Activation, owner: Owner) {
 
 it('keeps receipts and rotated private tier codes out of personal billing', async () => {
   const { native, value, sub } = await activation('created', 'user')
-  Object.assign(f.tables.system_billing_tier[0], { isPublic: false, accessCode: 'private-before' })
+  Object.assign(firstTier(), { isPublic: false, accessCode: 'private-before' })
   await native.expectDelivery(value)
-  f.tables.system_billing_tier[0].accessCode = 'private-after'
+  firstTier().accessCode = 'private-after'
   const item = sub.items.data[0]
   item.current_period_start = item.current_period_end
   item.current_period_end += 2_592_000
   await native.expectDelivery(updateEvent(value))
-  const { usageSubscription, usageSettlements } = f.tables.subscription[0].metadata
+  const { usageSubscription, usageSettlements } = contract().metadata
   expect(usageSubscription.tier.accessCode).toBe('private-after')
   expect(Object.keys(usageSettlements)).toHaveLength(1)
 
@@ -1051,11 +1080,9 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
     stages.map((failure) => ({ source, owner, failure }))
   const retrieval = ['retrieve-client', 'retrieve-metadata', 'retrieve-client-precedence']
   it.each([
-    ...(['created', 'updated'] as const).flatMap((source) => [
-      ...failures(source, 'user', 'usage', 'locale', 'commit'),
-      ...failures(source, 'organization', 'usage', 'recipients', 'template', 'commit'),
-    ]),
-    ...failures('created', 'organization', 'locale'),
+    ...(['created', 'updated'] as const).flatMap((source) =>
+      owners.flatMap((owner) => failures(source, owner, 'usage', 'commit'))
+    ),
     ...failures('checkout', 'user', 'usage', 'commit'),
     ...owners.flatMap((owner) => failures('checkout', owner, ...retrieval)),
   ])(
@@ -1071,10 +1098,6 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
           session.metadata!.referenceId = 'unrelated-reference'
         f.retrieve.mockRejectedValueOnce(new Error('Subscription retrieval timed out'))
       } else if (failure === 'commit') f.failCommit = true
-      else if (failure === 'template')
-        f.render
-          .mockResolvedValueOnce('owner template')
-          .mockRejectedValueOnce(new Error('Template failed'))
       else f.failure = failure
       f.events = []
       const failed = await native.deliver(value)
@@ -1083,14 +1106,9 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
       expect(f.tables).toEqual(before)
       expect(f.mail).not.toHaveBeenCalled()
       expect(f.events.at(-1)).toBe('rollback')
-      expect(f.info).not.toHaveBeenCalledWith(
-        'Initialized native subscription billing',
-        expect.anything()
-      )
-      if (failure === 'template') expect(f.render).toHaveBeenCalledTimes(2)
+      expect(f.render).not.toHaveBeenCalled()
       if (failure.startsWith('retrieve')) {
         expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(sub.id)
-        expect(f.render).not.toHaveBeenCalled()
         expect(f.writes).not.toHaveBeenCalled()
         const session = value.data.object as Stripe.Checkout.Session
         expect(
@@ -1104,16 +1122,13 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
       f.failCommit = false
       f.failure = ''
       f.writes.mockClear()
-      const changedRecipient =
-        owner === 'organization' && ['recipients', 'locale', 'template'].includes(failure)
-      if (changedRecipient) f.tables.member[1].userId = 'user_123'
       await native.expectDelivery(value)
       expectNativeSubscription(owner, sub)
       expect(ledger(owner)).toMatchObject({
         currentPeriodCost: '0',
         lastPeriodCost: owner === 'user' ? '3' : '12',
       })
-      expect(f.tables.user_stats[0].grantedOnboardingAllowanceUsd).toBe(
+      expect(ledger('user').grantedOnboardingAllowanceUsd).toBe(
         owner === 'user' && source === 'checkout' ? '7' : '10'
       )
       ledger(owner).currentPeriodCost = '4'
@@ -1122,9 +1137,7 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
       expect(f.tables).toEqual(committed)
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
       expect(recipients()).toEqual(
-        owner === 'user'
-          ? ['personal@example.test']
-          : ['b@example.test', changedRecipient ? 'personal@example.test' : 'c@example.test']
+        owner === 'user' ? ['personal@example.test'] : ['b@example.test', 'c@example.test']
       )
       expect(f.mail.mock.calls.every(([message]) => message.emailType === 'updates')).toBe(true)
       expect(f.events.indexOf('send')).toBeGreaterThan(f.events.indexOf('commit'))
@@ -1135,32 +1148,28 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
     }
   )
 
-  it.each(['created', 'updated'] as const)(
-    '%s keeps transport best-effort after committed initialization',
-    async (source) => {
-      const { native, value, sub } = await activation(source, 'user')
-      f.mail.mockImplementation(async () => {
-        expect(f.lifecycleHeld).toBe(false)
-        expect(f.tables.subscription[0].metadata.initializedStripeSubscriptionId).toBe(sub.id)
-        expect(f.tables.user_stats[0].grantedOnboardingAllowanceUsd).toBe('10')
-        return { success: false, message: 'Existing best-effort transport policy' }
-      })
+  it.each(
+    (['created', 'updated'] as const).flatMap((source) => [
+      ...failures(source, 'user', 'locale', 'transport'),
+      ...failures(source, 'organization', 'recipients', 'locale', 'template'),
+    ])
+  )(
+    '$source $owner commits billing despite welcome $failure failure',
+    async ({ source, owner, failure }) => {
+      const { native, value, sub } = await activation(source, owner)
+      f.failure = failure
+      if (failure === 'template') f.render.mockRejectedValueOnce(new Error('Template failed'))
       await native.expectDelivery(value)
+      expectNativeSubscription(owner, sub)
+      expect(ledger(owner).currentPeriodCost).toBe('0')
+      f.failure = ''
       await native.expectDelivery(value)
-      expect(f.mail).toHaveBeenCalledOnce()
+      expect(f.mail).toHaveBeenCalledTimes(failure === 'transport' ? 1 : 0)
+      expect(f.events).not.toContain('premature')
+      expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('10')
+      expect(writesTo(ledgerTable(owner))).toHaveLength(1)
     }
   )
-
-  it('G1.3 invalid native signature preserves its rejection and performs no initialization', async () => {
-    f.tables.organization[0].stripeCustomerId = 'cus_team'
-    const native = await nativeFixture()
-    const before = structuredClone(f.tables)
-    f.verify.mockRejectedValueOnce(new Error('Invalid signature'))
-    await native.expectDelivery(event(), 400)
-    expect(f.tables).toEqual(before)
-    expectNoWritesOrMail()
-    expect(f.events.at(-1)).toBe('rollback')
-  })
 
   it('G1.4 concurrent native creation requests use isolated serializable transactions with one committed initialization', async () => {
     f.tables.organization[0].stripeCustomerId = 'cus_team'
@@ -1176,7 +1185,7 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
 
 function personalPurchase(payg: boolean) {
   const created = personal()
-  Object.assign(f.tables.system_billing_tier[0], {
+  Object.assign(firstTier(), {
     isDefault: payg,
     monthlyPriceUsd: payg ? '0' : '49',
     yearlyPriceUsd: payg ? '0' : '490',
@@ -1184,7 +1193,7 @@ function personalPurchase(payg: boolean) {
   })
   if (!payg)
     f.tables.system_billing_tier.push({
-      ...f.tables.system_billing_tier[0],
+      ...firstTier(),
       id: 'tier_default',
       isDefault: true,
       monthlyPriceUsd: '0',
@@ -1215,26 +1224,20 @@ function completion(created: Stripe.Event) {
   const sub = stripeObject(created)
   sub.metadata = params.subscription_data.metadata
   f.currentSubscriptions.set(sub.id, sub)
-  return {
-    ...created,
-    type: 'checkout.session.completed',
-    data: {
-      object: {
-        mode: 'subscription',
-        customer: sub.customer,
-        subscription: sub.id,
-        client_reference_id: params.client_reference_id,
-        metadata: { ...params.metadata },
-      },
-    },
-  } as unknown as Stripe.Event
+  return stripeEvent('checkout.session.completed', {
+    mode: 'subscription',
+    customer: sub.customer,
+    subscription: sub.id,
+    client_reference_id: params.client_reference_id,
+    metadata: { ...params.metadata },
+  })
 }
 
 async function checkoutFixture(owner: Owner = 'user', payg = true) {
   const user = owner === 'user'
   const created = user ? personalPurchase(payg) : event()
   const native = await nativeFixture(user ? 'user_123' : 'owner-B')
-  const response = await native.upgrade(user ? 'user_123' : 'org_123', owner, user ? 1 : 5)
+  const response = await native.upgrade(owner, user ? 1 : 5)
   expect(response.status).toBe(200)
   const completed = completion(created)
   return { native, created, completed, session: completed.data.object as Stripe.Checkout.Session }
@@ -1299,6 +1302,7 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
       expect(orgPlugin.options.organizationHooks).toBe(hooks)
     }
     expect(f.queries).toHaveLength(queriesBefore)
+    expect(f.transactionOptions).toEqual([])
     expect(f.verify).not.toHaveBeenCalled()
     expect(f.retrieve).not.toHaveBeenCalled()
     expectNoWritesOrMail()
@@ -1330,61 +1334,44 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
     'payment',
     'setup',
     'unmapped-price',
-    'missing-subscription-correlation',
-    'missing-reference-correlation',
+    'missing-subscription-id',
+    'missing-reference',
     'unrelated-event',
-  ])(
-    'H2.2 legitimate native %s completion/no-op keeps HTTP 200 without lifecycle work',
-    async (scenario) => {
-      const { native, created, completed, session } = await checkoutFixture()
-      if (scenario === 'payment' || scenario === 'setup') session.mode = scenario
-      if (scenario === 'unmapped-price')
-        stripeObject(created).items.data[0].price.id = 'price_unmapped'
-      if (scenario === 'missing-subscription-correlation')
-        session.metadata = { referenceId: session.metadata!.referenceId }
-      if (scenario === 'missing-reference-correlation') {
-        session.client_reference_id = null
-        session.metadata = { subscriptionId: session.metadata!.subscriptionId }
-      }
-      const value =
-        scenario === 'unrelated-event'
-          ? ({ ...completed, type: 'customer.created' } as Stripe.Event)
-          : completed
-      const before = structuredClone(f.tables)
-      await native.expectDelivery(value)
-      expect(f.tables).toEqual(before)
-      expectNoWritesOrMail()
-      expect(f.render).not.toHaveBeenCalled()
-      expect(f.retrieve).toHaveBeenCalledTimes(
-        ['payment', 'setup', 'unrelated-event'].includes(scenario) ? 0 : 1
-      )
+    'retrieve-missing-row',
+    'retrieve-different-reference',
+    'retrieve-missing-reference',
+    'retrieve-missing-subscription-id',
+  ])('H2 native %s completion stays a no-op', async (scenario) => {
+    const { native, created, completed, session } = await checkoutFixture()
+    const kind = scenario.replace('retrieve-', '')
+    if (kind === 'payment' || kind === 'setup') session.mode = kind
+    if (kind === 'unmapped-price') stripeObject(created).items.data[0].price.id = 'price_unmapped'
+    if (kind === 'missing-row') session.metadata!.subscriptionId = 'not-a-local-subscription'
+    if (kind === 'different-reference') session.client_reference_id = 'not-the-local-owner'
+    if (kind === 'missing-reference') {
+      session.client_reference_id = null
+      session.metadata = { subscriptionId: session.metadata!.subscriptionId }
     }
-  )
-
-  it.each(['missing-row', 'different-reference', 'missing-reference', 'missing-subscription-id'])(
-    'H2.3 native retrieval failure for %s is not converted into a generic rejection gate',
-    async (scenario) => {
-      const { native, completed, session } = await checkoutFixture()
-      if (scenario === 'missing-row') session.metadata!.subscriptionId = 'not-a-local-subscription'
-      if (scenario === 'different-reference') session.client_reference_id = 'not-the-local-owner'
-      if (scenario === 'missing-reference') {
-        session.client_reference_id = null
-        session.metadata = { subscriptionId: session.metadata!.subscriptionId }
-      }
-      if (scenario === 'missing-subscription-id')
-        session.metadata = { referenceId: session.metadata!.referenceId }
-      const before = structuredClone(f.tables)
+    if (kind === 'missing-subscription-id')
+      session.metadata = { referenceId: session.metadata!.referenceId }
+    if (scenario.startsWith('retrieve-'))
       f.retrieve.mockRejectedValueOnce(new Error('Subscription retrieval timed out'))
-      await native.expectDelivery(completed)
-      expect(f.tables).toEqual(before)
-      expectNoWritesOrMail()
-    }
-  )
+    const before = structuredClone(f.tables)
+    await native.expectDelivery(
+      kind === 'unrelated-event' ? stripeEvent('customer.created', session) : completed
+    )
+    expect(f.tables).toEqual(before)
+    expectNoWritesOrMail()
+    expect(f.render).not.toHaveBeenCalled()
+    expect(f.retrieve).toHaveBeenCalledTimes(
+      ['payment', 'setup', 'unrelated-event'].includes(kind) ? 0 : 1
+    )
+  })
 
   it('H2.4 already initialized duplicate acknowledges native retrieval failure with no repeated settlement or email', async () => {
     const { native, completed } = await checkoutFixture()
     await native.expectDelivery(completed)
-    f.tables.user_stats[0].currentPeriodCost = '4'
+    ledger('user').currentPeriodCost = '4'
     const before = structuredClone(f.tables)
     f.writes.mockClear()
     f.mail.mockClear()
@@ -1392,7 +1379,7 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
     await native.expectDelivery(completed)
     expect(f.tables).toEqual(before)
     expectNoWritesOrMail()
-    expect(f.tables.user_stats[0]).toMatchObject({
+    expect(ledger('user')).toMatchObject({
       grantedOnboardingAllowanceUsd: '7',
       currentPeriodCost: '4',
     })
@@ -1418,21 +1405,25 @@ describe('H1–H2 actual native handler isolation and completion acknowledgment'
     expect(f.tables).toEqual(before)
     expectNoWritesOrMail()
     await native.expectDelivery(completed)
-    expect(f.tables.user_stats[0].grantedOnboardingAllowanceUsd).toBe('7')
+    expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('7')
     expect(f.mail).toHaveBeenCalledOnce()
   })
 
-  it('H2.6 correlated completion signature rejection stays 400 before retrieval or local correlation reads', async () => {
-    const { native, completed } = await checkoutFixture()
-    const before = structuredClone(f.tables)
-    f.queries = []
-    f.verify.mockRejectedValueOnce(new Error('Invalid signature'))
-    await native.expectDelivery(completed, 400)
-    expect(f.tables).toEqual(before)
-    expect(f.queries).toEqual([])
-    expect(f.retrieve).not.toHaveBeenCalled()
-    expectNoWritesOrMail()
-  })
+  it.each(['created', 'checkout'] as const)(
+    'rejects an invalid %s signature before locks and reads',
+    async (source) => {
+      const { native, value } = await activation(source, 'user')
+      const before = structuredClone(f.tables)
+      f.queries = []
+      f.failure = 'signature'
+      await native.expectDelivery(value, 400)
+      expect(f.tables).toEqual(before)
+      expect(f.transactionOptions).toEqual([])
+      expect(f.queries).toEqual([])
+      expect(f.retrieve).not.toHaveBeenCalled()
+      expectNoWritesOrMail()
+    }
+  )
 })
 
 function setupTeamWorkspace() {
@@ -1462,8 +1453,7 @@ it.each(owners)('provisions a delayed %s creation from the live active contract'
   await native.expectDelivery(delayed)
   expectNativeSubscription(owner, sub)
   ledger(owner).currentPeriodCost = '4'
-  await native.expectDelivery(delayed)
-  await native.expectDelivery(updated)
+  await native.expectDelivery([delayed, updated])
   expect(ledger(owner).currentPeriodCost).toBe('4')
   expect(f.mail).toHaveBeenCalledTimes(owner === 'user' ? 1 : 2)
 })
@@ -1491,13 +1481,11 @@ it.each([
     await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'past due' })
     await native.expectDelivery(failedInvoice(sub, 2))
     const updated = updateEvent(value)
-    await native.expectDelivery(delayed)
-    await native.expectDelivery(updated)
+    await native.expectDelivery([delayed, updated])
     expect((await usage()).isExceeded).toBe(true)
     expect(f.mail).not.toHaveBeenCalled()
     sub.status = 'active'
-    await native.expectDelivery(updated)
-    await native.expectDelivery(updated)
+    await native.expectDelivery([updated, updated])
     expect(Number(ledger(owner).currentPeriodCost)).toBe(currentUsage + 1)
     expect(f.mail).toHaveBeenCalledTimes(owner === 'user' ? 1 : 2)
   }
@@ -1517,7 +1505,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       const value = personal()
       f.tables.user[0].stripeCustomerId = 'cus_personal'
       f.tables.system_billing_tier.push({
-        ...f.tables.system_billing_tier[0],
+        ...firstTier(),
         id: 'tier_existing',
         isDefault,
         stripeMonthlyPriceId: 'price_existing',
@@ -1544,8 +1532,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       }
       f.tables.subscription.push(structuredClone(existing))
       const native = await nativeFixture('user_123')
-      await native.expectDelivery(value)
-      await native.expectDelivery(value)
+      await native.expectDelivery([value, value])
       expect(f.tables.subscription).toHaveLength(2)
       const saved = f.tables.subscription.find((row) => row.id === existing.id)!
       if (preserves) expect(saved).toEqual(existing)
@@ -1553,7 +1540,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
         expect(
           saved.metadata.usageSettlements[usagePeriodKey(existing.metadata.usageSubscription)]
         ).toMatchObject({ currentPeriodCost: 3 })
-      expect(f.tables.user_stats[0]).toMatchObject({
+      expect(ledger('user')).toMatchObject({
         currentPeriodCost: preserves ? '3' : '0',
         currentPeriodCopilotCost: preserves ? '1' : '0',
         grantedOnboardingAllowanceUsd: activated ? '10' : '7',
@@ -1580,7 +1567,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       await native.expectDelivery(updated)
       sub.status = 'active'
       await native.expectDelivery(updated)
-      expect(f.tables.subscription[0].status).toBe('active')
+      expect(contract().status).toBe('active')
       expect(ledger(owner).currentPeriodCost).toBe('4')
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
       expect(f.mail).toHaveBeenCalledTimes(owner === 'user' ? 1 : 2)
@@ -1597,14 +1584,12 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       const { native, sub, updated, accounting } = await deferred(owner)
       sub.status = status
       f.retrieve.mockClear()
-      await native.expectDelivery(updated)
-      await native.expectDelivery(updated)
+      await native.expectDelivery([updated, updated])
       if (status === 'canceled' || status === 'incomplete_expired')
         expect(f.retrieve).not.toHaveBeenCalled()
-      expect(f.tables.subscription[0].status).toBe(status)
-      if (status === 'past_due')
-        expect(f.tables.subscription[0].metadata.usageSubscription.status).toBe(status)
-      expect(f.tables.subscription[0].metadata?.initializedStripeSubscriptionId).toBeUndefined()
+      expect(contract().status).toBe(status)
+      if (status === 'past_due') expect(contract().metadata.usageSubscription.status).toBe(status)
+      expect(contract().metadata?.initializedStripeSubscriptionId).toBeUndefined()
       expect(f.tables).toMatchObject(accounting)
       expect(f.render).not.toHaveBeenCalled()
       expect(f.mail).not.toHaveBeenCalled()
@@ -1619,19 +1604,18 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       const sub = stripeObject(created)
       sub.status = 'incomplete'
       await native.expectDelivery(completed)
-      expect(f.tables.subscription[0].status).toBe('incomplete')
-      expect(f.tables.subscription[0].metadata?.initializedStripeSubscriptionId).toBeUndefined()
-      expect(f.tables.user_stats[0].grantedOnboardingAllowanceUsd).toBe('10')
-      expect(f.tables.user_stats[0].currentPeriodCost).toBe('3')
-      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe('12')
+      expect(contract().status).toBe('incomplete')
+      expect(contract().metadata?.initializedStripeSubscriptionId).toBeUndefined()
+      expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('10')
+      expect(ledger('user').currentPeriodCost).toBe('3')
+      expect(ledger('organization').currentPeriodCost).toBe('12')
       expect(f.mail).not.toHaveBeenCalled()
       sub.status = 'active'
       const updated = updateEvent(created)
-      await native.expectDelivery(updated)
-      await native.expectDelivery(updated)
+      await native.expectDelivery([updated, updated])
       await native.expectDelivery(completed)
       expect(f.tables.subscription).toHaveLength(1)
-      expect(f.tables.subscription[0].metadata.initializedStripeSubscriptionId).toBe(sub.id)
+      expect(contract().metadata.initializedStripeSubscriptionId).toBe(sub.id)
       expect(f.mail).toHaveBeenCalledTimes(owner === 'user' ? 1 : 2)
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
     }
@@ -1667,12 +1651,12 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
         url.searchParams.set('checkoutSessionId', '/untrusted.example')
         expect((await redirect()).status).toBe(403)
         expect(f.sessions.retrieve).not.toHaveBeenCalled()
-        expect(f.tables.subscription[0].status).toBe('incomplete')
+        expect(contract().status).toBe('incomplete')
       }
       const pending = await read()
       expect(usagePeriodKey(pending.subscription!)).toBe(key)
       expect(pending.tier.isDefault).toBe(true)
-      expect(f.tables.subscription[0].stripeSubscriptionId).toBe(sub.id)
+      expect(contract().stripeSubscriptionId).toBe(sub.id)
       const charge = { userId: 'user_123', billingContext, cost: 2, reason: 'late usage' }
       await accrueUserUsageCost({ ...charge, billingContext: pending })
       sub.status = status
@@ -1686,7 +1670,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
         sub.status = 'active'
         await native.expectDelivery(updateEvent(created))
         expect(f.mail).toHaveBeenCalledOnce()
-        expect(f.tables.subscription[0].metadata.usageSettlements[key].currentPeriodCost).toBe(7)
+        expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe(7)
         expect(Number(ledger('user').grantedOnboardingAllowanceUsd)).toBe(3)
         expect(ledger('user').currentPeriodCost).toBe('0')
       } else {
@@ -1712,8 +1696,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
         })
       }
       if (kind === 'missing-row') f.tables.subscription = []
-      if (kind === 'invalid-signature')
-        f.verify.mockRejectedValueOnce(new Error('Invalid signature'))
+      if (kind === 'invalid-signature') f.failure = 'signature'
       const before = structuredClone(f.tables)
       f.writes.mockClear()
       const response = await native.deliver(updated)
@@ -1812,7 +1795,7 @@ it.each(owners)(
 it.each(owners)('reconciles %s payment and active recovery in either order', async (owner) => {
   const { native, sub, value } = await paidContract(owner === 'user' ? 'user' : 'pooled')
   const parent = { subscription_details: { subscription: sub.id } }
-  const paid = invoiceEvent('invoice.payment_succeeded', { parent })
+  const paid = stripeEvent('invoice.payment_succeeded', { parent })
   const failed = failedInvoice(sub, 2)
   const update = updateEvent(value)
   f.mail.mockClear()
@@ -1840,13 +1823,12 @@ it.each(owners)('reconciles %s payment and active recovery in either order', asy
     stripeSubscriptionId: 'sub_new',
     periodEnd: new Date('2030-01-01'),
   }
-  f.tables.subscription.push({ ...f.tables.subscription[0], ...replacement })
+  f.tables.subscription.push({ ...contract(), ...replacement })
   await native.expectDelivery(failed)
   expect(ledger(owner).billingBlocked).toBe(false)
   await native.expectDelivery(failedInvoice({ ...sub, id: replacement.stripeSubscriptionId }, 2))
   expect(ledger(owner).billingBlocked).toBe(true)
-  await native.expectDelivery(update)
-  await native.expectDelivery(paid)
+  await native.expectDelivery([update, paid])
   expect(ledger(owner).billingBlocked).toBe(true)
   expect(f.mail).not.toHaveBeenCalled()
 })
@@ -1864,8 +1846,7 @@ it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', asy
   const charge = { userId, billingContext, cost: 2, reason: 'default work' }
   await accrueUserUsageCost(charge)
   sub.status = 'active'
-  await native.expectDelivery(updateEvent(created))
-  await native.expectDelivery(updateEvent(created))
+  await native.expectDelivery([updateEvent(created), updateEvent(created)])
   expect(
     (await resolveWorkspaceBillingContext({ actorUserId: userId })).subscription
       ?.stripeSubscriptionId
@@ -1878,7 +1859,7 @@ it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', asy
   await accrueUserUsageCost(charge)
   expect(ledger('user')).toMatchObject({ currentPeriodCost: '4', grantedOnboardingAllowanceUsd: 3 })
   const key = usagePeriodKey(billingContext.subscription!)
-  expect(f.tables.subscription[0].metadata.usageSettlements[key].currentPeriodCost).toBe(4)
+  expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe(4)
   expect(f.mail).toHaveBeenCalledOnce()
 })
 
@@ -1929,7 +1910,7 @@ async function paidContract(scope: 'user' | 'pooled' | 'individual' = 'pooled') 
   const team = scope !== 'user'
   const owner = team ? 'organization' : 'user'
   const purchase = await creation(owner)
-  if (team) f.tables.system_billing_tier[0].usageScope = scope
+  if (team) firstTier().usageScope = scope
   await purchase.native.expectDelivery(purchase.value)
   if (team) setupTeamWorkspace()
   const userId = team ? 'member-C' : 'user_123'
@@ -1958,7 +1939,7 @@ it.each(owners)('rotates %s usage once per renewal in either webhook order', asy
       parent: { subscription_item_details: { subscription: sub.id, proration: false } },
       period: { start: item.current_period_start },
     }
-    const invoice = invoiceEvent('invoice.finalized', {
+    const invoice = stripeEvent('invoice.finalized', {
       billing_reason: 'subscription_cycle',
       parent: { subscription_details: { subscription: sub.id } },
       lines: { data: [line] },
@@ -1969,7 +1950,7 @@ it.each(owners)('rotates %s usage once per renewal in either webhook order', asy
       await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late work' })
     }
     const events = invoiceFirst ? [invoice, updated] : [updated, invoice]
-    for (const event of [...events, ...events]) await native.expectDelivery(event)
+    await native.expectDelivery([...events, ...events])
     for (const row of balances())
       expect(row).toMatchObject({
         totalCost: 14,
@@ -1988,7 +1969,7 @@ it.each(owners)(
   async (owner) => {
     const { native, created, completed } = await checkoutFixture(owner)
     await native.expectDelivery(completed)
-    const previous = f.tables.subscription[0].metadata.usageSubscription
+    const previous = contract().metadata.usageSubscription
     const item = stripeObject(created).items.data[0]
     if (owner === 'user') {
       f.tables.system_billing_tier.push({
@@ -2009,7 +1990,7 @@ it.each(owners)(
     item.current_period_end = item.current_period_start + (owner === 'user' ? 2592000 : 31536000)
     ledger(owner).currentPeriodCost = String(getSubscriptionUsageAllowanceUsd(previous) + 8)
     const updated = updateEvent(created)
-    const invoice = invoiceEvent('invoice.finalized', {
+    const invoice = stripeEvent('invoice.finalized', {
       billing_reason: 'subscription_update',
       parent: { subscription_details: { subscription: previous.stripeSubscriptionId } },
       lines: { data: [] },
@@ -2030,13 +2011,10 @@ it.each(owners)(
     ledger(owner).currentPeriodCost = '3'
     if (owner === 'organization') await native.expectDelivery(invoice)
     expect(f.finalItems.map((item) => item.amount)).toEqual([800])
-    await native.expectDelivery(updated)
-    await native.expectDelivery(invoice)
+    await native.expectDelivery([updated, invoice])
     expect(ledger(owner).currentPeriodCost).toBe('3')
     expect(f.finalInvoices.map((invoice) => invoice.status)).toEqual(['paid'])
-    expect(
-      f.tables.subscription[0].metadata.usageSettlements[usagePeriodKey(previous)].settled
-    ).toBe(true)
+    expect(contract().metadata.usageSettlements[usagePeriodKey(previous)].settled).toBe(true)
   }
 )
 
@@ -2064,14 +2042,66 @@ async function editAllowance(tier: Row, includedUsageLimitUsd: number) {
   expect(response.status).toBe(200)
 }
 
+it('reports the repaired grant and ledger in the first read of a canceled native default row', async () => {
+  const { native, completed } = await checkoutFixture()
+  await native.expectDelivery(completed)
+  contract().status = 'canceled'
+  Object.assign(ledger('user'), { currentPeriodCost: '4', customUsageLimit: '50' })
+  expect(await getPersonalBillingSnapshot('user_123')).toMatchObject({
+    subscription: { stripeSubscriptionId: null },
+    currentPeriodCost: 0,
+    limit: 7,
+    isExceeded: false,
+  })
+  expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('7')
+})
+it('keeps cumulative sub-cent usage without reporting a phantom threshold invoice', async () => {
+  const { userId, admit } = await paidContract('user')
+  const billingContext = await admit()
+  f.threshold = 0
+  await accrueUserUsageCost({ userId, billingContext, cost: 10.004, reason: 'fractional' })
+  expect(Number(ledger('user').billedOverageThisPeriod)).toBeCloseTo(0.004)
+  expect(f.finalInvoices).toHaveLength(0)
+  expect(f.info).not.toHaveBeenCalledWith(
+    expect.stringContaining('threshold overage invoice'),
+    expect.anything()
+  )
+})
+it.each(['user', 'pooled', 'individual'] as const)(
+  'serializes %s admission with allowance rotation',
+  async (scope) => {
+    const { userId, admit, balances } = await paidContract(scope)
+    const billingContext = await admit()
+    for (const row of balances()) row.currentPeriodCost = '100'
+    const check = () => checkServerSideUsageLimits({ userId, billingContext })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    f.afterLock.mockClear().mockReturnValueOnce(gate)
+    const checking = check()
+    await vi.waitFor(() => expect(f.afterLock).toHaveBeenCalledOnce())
+    const held = f.tail
+    const edit = editAllowance(billingContext.tier, 20)
+    try {
+      await vi.waitFor(() => expect(f.tail).not.toBe(held))
+    } finally {
+      release()
+    }
+    const exhausted = { isExceeded: true, currentUsage: 100 }
+    expect(await checking).toMatchObject(exhausted)
+    await edit
+    expect(await check()).toMatchObject(exhausted)
+    expect(balances().at(-1)?.currentPeriodCost).toBe('0')
+  }
+)
 it('retains earlier admissions when an admin edits an occupied tier allowance', async () => {
   const { userId, admit } = await paidContract()
   const earlier = await admit()
   expect(getSubscriptionUsageAllowanceUsd(earlier.subscription)).toBe(50)
   Object.assign(ledger('organization'), { currentPeriodCost: '58', billedOverageThisPeriod: '4' })
   await editAllowance(earlier.tier, 20)
-  const retained = () =>
-    f.tables.subscription[0].metadata.usageSettlements[usagePeriodKey(earlier.subscription!)]
+  const retained = () => contract().metadata.usageSettlements[usagePeriodKey(earlier.subscription!)]
   expect(retained()).toMatchObject({ currentPeriodCost: 58, billedOverage: 4, settled: false })
   expect(ledger('organization')).toMatchObject({
     currentPeriodCost: '0',
@@ -2164,10 +2194,9 @@ it.each([
       reason: 'before webhook',
     })
     if (delivered) {
-      await native.expectDelivery(updateEvent(changed))
-      await native.expectDelivery(updateEvent(changed))
+      await native.expectDelivery([updateEvent(changed), updateEvent(changed)])
     }
-    expect(f.tables.subscription[0].metadata.usageSettlements).toBeUndefined()
+    expect(contract().metadata.usageSettlements).toBeUndefined()
     expect(Number(ledger('organization').billedOverageThisPeriod)).toBe(billed)
     expect(await checkServerSideUsageLimits({ userId, billingContext: original })).toMatchObject({
       currentUsage: 45,
@@ -2192,8 +2221,7 @@ it.each([
 ] as const)('validates %s seats on initialized updates', async (rule, quantity) => {
   const owner = rule === 'personal' ? 'user' : 'organization'
   const { native, value, sub } = await activation('created', owner)
-  if (rule === 'fixed')
-    Object.assign(f.tables.system_billing_tier[0], { seatMode: 'fixed', seatCount: 5 })
+  if (rule === 'fixed') Object.assign(firstTier(), { seatMode: 'fixed', seatCount: 5 })
   await native.expectDelivery(value)
   if (rule === 'occupied')
     f.tables.invitation.push({ organizationId: 'org_123', status: 'pending' })
@@ -2207,7 +2235,7 @@ it.each([
   expect(f.tables).toEqual(before)
   item.quantity = before.subscription[0].seats
   await native.expectDelivery(updateEvent(value))
-  expect(f.tables.subscription[0].periodEnd).toEqual(new Date(item.current_period_end * 1000))
+  expect(contract().periodEnd).toEqual(new Date(item.current_period_end * 1000))
   expect(ledger(owner).currentPeriodCost).toBe('3')
   expect(f.mail).not.toHaveBeenCalled()
 })
@@ -2223,11 +2251,11 @@ it.each([0, 8])(
   async (overage) => {
     const { native, created, completed } = await checkoutFixture('organization')
     await native.expectDelivery(completed)
-    const captured = f.tables.subscription[0].metadata.usageSubscription
+    const captured = contract().metadata.usageSubscription
     const cost = getSubscriptionUsageAllowanceUsd(captured) + overage
     ledger('organization').currentPeriodCost = String(cost)
     f.afterNativeCancellation.mockImplementationOnce(async () => {
-      expect(f.tables.subscription[0].status).toBe('canceled')
+      expect(contract().status).toBe('canceled')
       const start = f.events.length
       const response = await removeTeam()
       expect(f.events.slice(start)).toEqual([
@@ -2245,9 +2273,10 @@ it.each([0, 8])(
     })
     await native.expectDelivery(deletionEvent(created))
     await f.afterNativeCancellation.mock.results[0].value
-    expect(
-      f.tables.subscription[0].metadata.usageSettlements[usagePeriodKey(captured)]
-    ).toMatchObject({ currentPeriodCost: cost, settled: true })
+    expect(contract().metadata.usageSettlements[usagePeriodKey(captured)]).toMatchObject({
+      currentPeriodCost: cost,
+      settled: true,
+    })
     expect(f.finalItems.map((item) => item.amount)).toEqual(overage ? [800] : [])
     expect((await removeTeam()).status).toBe(200)
   }
@@ -2255,10 +2284,10 @@ it.each([0, 8])(
 
 it('isolates a $0 team replacement before its predecessor settles', async () => {
   const { native, value } = await paidContract()
-  const old = f.tables.subscription[0].metadata.usageSubscription
+  const old = contract().metadata.usageSubscription
   ledger('organization').currentPeriodCost = String(getSubscriptionUsageAllowanceUsd(old) + 8)
   f.afterNativeCancellation.mockImplementationOnce(async () => {
-    Object.assign(f.tables.system_billing_tier[0], { monthlyPriceUsd: '0', yearlyPriceUsd: '0' })
+    Object.assign(firstTier(), { monthlyPriceUsd: '0', yearlyPriceUsd: '0' })
     await native.expectDelivery(event('cus_team', 'sub_replacement'))
     expect(ledger('organization').currentPeriodCost).toBe('0')
     ledger('organization').currentPeriodCost = '3'
@@ -2271,7 +2300,7 @@ it('isolates a $0 team replacement before its predecessor settles', async () => 
 
 it('isolates a past_due replacement after cancellation payment fails', async () => {
   const { native, value, userId, admit } = await paidContract()
-  const key = usagePeriodKey(f.tables.subscription[0].metadata.usageSubscription)
+  const key = usagePeriodKey(contract().metadata.usageSubscription)
   ledger('organization').currentPeriodCost = '58'
   f.pay.mockRejectedValueOnce(new Error('declined'))
   await native.expectDelivery(deletionEvent(value), 400)
@@ -2280,7 +2309,7 @@ it('isolates a past_due replacement after cancellation payment fails', async () 
   stripeObject(replacement).status = 'past_due'
   await native.expectDelivery(replacement)
   expect(ledger('organization').currentPeriodCost).toBe('0')
-  expect(f.tables.subscription[0].metadata.usageSettlements[key]).toMatchObject({
+  expect(contract().metadata.usageSettlements[key]).toMatchObject({
     currentPeriodCost: 58,
     settled: false,
     ledgerReset: true,
@@ -2293,8 +2322,7 @@ it('isolates a past_due replacement after cancellation payment fails', async () 
     reason: 'replacement',
   })
   stripeObject(replacement).status = 'active'
-  await native.expectDelivery(updateEvent(replacement))
-  await native.expectDelivery(updateEvent(replacement))
+  await native.expectDelivery([updateEvent(replacement), updateEvent(replacement)])
   await native.expectDelivery(deletionEvent(value))
   expect(f.mail).toHaveBeenCalledTimes(2)
   expect(ledger('organization')).toMatchObject({ currentPeriodCost: 3, lastPeriodCost: '58' })
@@ -2328,7 +2356,7 @@ describe('Checkout native validation before reconciliation', () => {
       paid.id = 'sub_paid'
       paid.items.data[0].price.id = 'price_paid'
       f.tables.system_billing_tier.push({
-        ...f.tables.system_billing_tier[0],
+        ...firstTier(),
         id: 'tier_paid',
         isDefault: false,
         monthlyPriceUsd: '49',
@@ -2339,7 +2367,7 @@ describe('Checkout native validation before reconciliation', () => {
       ;(paidCompletion.data.object as Stripe.Checkout.Session).subscription = paid.id
       f.retrieve.mockImplementation(async (id: string) => (id === paid.id ? paid : payg))
       await native.expectDelivery(paidCompletion)
-      f.tables.user_stats[0].currentPeriodCost = '17'
+      ledger('user').currentPeriodCost = '17'
       const before = structuredClone(f.tables)
       f.writes.mockClear()
       f.mail.mockClear()
@@ -2356,10 +2384,10 @@ describe('Checkout native validation before reconciliation', () => {
   it.each([false, true])('only accepts a single personal seat (PAYG=%s)', async (payg) => {
     personalPurchase(payg)
     const { upgrade } = await nativeFixture('user_123')
-    expect((await upgrade('user_123', 'user', 2)).status).toBe(400)
+    expect((await upgrade('user', 2)).status).toBe(400)
     expect(f.sessions.create).not.toHaveBeenCalled()
     expect(f.customerCreate).not.toHaveBeenCalled()
-    expect((await upgrade('user_123', 'user')).status).toBe(200)
+    expect((await upgrade('user')).status).toBe(200)
     expect(f.sessions.create.mock.lastCall![0].line_items).toEqual([
       { price: 'price_monthly', quantity: 1 },
     ])
@@ -2383,7 +2411,7 @@ describe('Checkout native validation before reconciliation', () => {
   const rejected: Array<{
     name: string
     headers?: Record<string, string>
-    body?: Record<string, unknown>
+    body?: Row
     raw?: string
     status: number
   }> = [
@@ -2421,10 +2449,10 @@ describe('Checkout native validation before reconciliation', () => {
       {
         ...body,
         ...(input.replacement ? { annual: true } : {}),
-        ...('body' in input ? input.body : {}),
+        ...input.body,
       },
-      'headers' in input ? input.headers : {},
-      'raw' in input ? input.raw : undefined
+      input.headers,
+      input.raw
     )
     expect(response.status).toBe(input.status)
     expect(f.sessions.list).not.toHaveBeenCalled()
@@ -2435,18 +2463,29 @@ describe('Checkout native validation before reconciliation', () => {
     expect(f.mail).not.toHaveBeenCalled()
   })
 
-  it('P1 native defaults permit provisioning and replacement through the authenticated HTTP handler', async () => {
-    const body = { plan: 'tier_personal', referenceId: 'user_123' }
-    const { request, open, params } = await openCheckout(body)
-    expect(params).toMatchObject({
-      cancel_url: 'http://localhost:3000/',
-      line_items: [{ price: 'price_monthly', quantity: 1 }],
-    })
-    expect(new URL(params.success_url).searchParams.get('callbackURL')).toBe('/')
-    expect((await request({ ...body, annual: true })).status).toBe(200)
-    expect(f.sessions.expire).toHaveBeenCalledExactlyOnceWith(open.id)
-    expect(f.sessions.create).toHaveBeenCalledTimes(2)
-    expect(f.customerCreate).toHaveBeenCalledOnce()
-    expect(f.mail).not.toHaveBeenCalled()
-  })
+  it.each(['success', 'expired', 'complete', 'open', 'unreadable'])(
+    'replaces native Checkout only after confirmed expiry (%s)',
+    async (state) => {
+      const body = { plan: 'tier_personal', referenceId: 'user_123' }
+      const { request, open, params } = await openCheckout(body)
+      expect(params).toMatchObject({
+        cancel_url: 'http://localhost:3000/',
+        line_items: [{ price: 'price_monthly', quantity: 1 }],
+      })
+      expect(new URL(params.success_url).searchParams.get('callbackURL')).toBe('/')
+      if (state !== 'success') {
+        f.sessions.expire.mockRejectedValueOnce(new Error('No longer open'))
+        if (state === 'unreadable')
+          f.sessions.retrieve.mockRejectedValueOnce(new Error('read failed'))
+        else f.sessions.retrieve.mockResolvedValueOnce({ status: state })
+      }
+      const expired = state === 'success' || state === 'expired'
+      expect((await request({ ...body, annual: true })).status).toBe(expired ? 200 : 503)
+      if (state !== 'success') expect(f.sessions.retrieve).toHaveBeenCalledExactlyOnceWith(open.id)
+      expect(f.sessions.expire).toHaveBeenCalledExactlyOnceWith(open.id)
+      expect(f.sessions.create).toHaveBeenCalledTimes(expired ? 2 : 1)
+      expect(f.customerCreate).toHaveBeenCalledOnce()
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
 })

@@ -1,14 +1,19 @@
 import { db } from '@tradinggoose/db'
-import { organization, subscription, userStats } from '@tradinggoose/db/schema'
+import {
+  organization,
+  organizationBillingLedger,
+  organizationMemberBillingLedger,
+  userStats,
+} from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import {
-  getOrganizationBillingLedger,
-  getOrganizationMemberBillingLedger,
-} from '@/lib/billing/core/organization'
+  getConfiguredPersonalUsageLimit,
+  getSubscribedPersonalUsageMinimumLimit,
+} from '@/lib/billing/core/subscription'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { getSubscriptionUsageAllowanceUsd, getTierUsageAllowanceUsd } from '@/lib/billing/tiers'
-import { type UsageMetadata, usagePeriodKey } from '@/lib/billing/usage-accrual'
+import { lockUsageSubscription, memberWhere, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
   resolveWorkspaceBillingContext,
@@ -80,74 +85,83 @@ export async function checkServerSideUsageLimits(params: {
             })
           : null)
 
-    const [record] = billingContext?.subscription
-      ? await db
-          .select({ metadata: subscription.metadata, seats: subscription.seats })
-          .from(subscription)
-          .where(eq(subscription.id, billingContext.subscription.id))
-          .limit(1)
-      : []
-    const retained = billingContext?.subscription
-      ? (record?.metadata as UsageMetadata | undefined)?.usageSettlements?.[
-          usagePeriodKey(billingContext.subscription)
-        ]
-      : undefined
-
-    if (billingContext?.scopeType === 'organization' && billingContext.scopeId) {
-      const [billingLedger, orgRows] = await Promise.all([
-        getOrganizationBillingLedger(billingContext.scopeId),
+    const payer = billingContext?.billingUserId ?? userId
+    const sub = billingContext?.subscription
+    const owner = billingContext?.billingOwner
+    if (!sub && owner?.type !== 'organization') {
+      const [usage, [stats]] = await Promise.all([
+        getUserUsageData(payer),
         db
-          .select({ orgUsageLimit: organization.orgUsageLimit })
-          .from(organization)
-          .where(eq(organization.id, billingContext.scopeId))
+          .select({ billingBlocked: userStats.billingBlocked })
+          .from(userStats)
+          .where(eq(userStats.userId, payer))
           .limit(1),
       ])
-
-      const currentUsage = retained?.currentPeriodCost ?? billingLedger?.currentPeriodCost ?? 0
-      const minimumLimit = getSubscriptionUsageAllowanceUsd(
-        retained?.subscription ?? { tier: billingContext.tier, seats: record?.seats }
-      )
-      const limit = Math.max(Number(orgRows[0]?.orgUsageLimit ?? 0), minimumLimit)
-      return usageStatus(currentUsage, limit, billingLedger?.billingBlocked)
+      return usageStatus(usage.currentUsage, usage.limit, stats?.billingBlocked)
     }
 
-    if (
-      billingContext?.scopeType === 'organization_member' &&
-      billingContext.billingOwner.type === 'organization'
-    ) {
-      const organizationId = billingContext.billingOwner.organizationId
-      const [billingLedger, memberLedger] = await Promise.all([
-        getOrganizationBillingLedger(organizationId),
-        getOrganizationMemberBillingLedger(organizationId, billingContext.billingUserId),
-      ])
-
-      const currentUsage = retained
-        ? (retained.memberCosts[billingContext.billingUserId]?.currentPeriodCost ?? 0)
-        : (memberLedger?.currentPeriodCost ?? 0)
-      const limit = getTierUsageAllowanceUsd(
-        billingContext.subscription?.tier ?? billingContext.tier
-      )
-
-      return usageStatus(currentUsage, limit, billingLedger?.billingBlocked)
-    }
-
-    const payer = billingContext?.billingUserId ?? userId
-    const admitted = billingContext?.subscription
-      ? {
-          subscription: billingContext.subscription,
-          currentUsage: retained?.currentPeriodCost,
-          onboardingAllowanceUsd: retained?.onboardingAllowanceUsd,
+    // Rotation locks the subscription before resetting the live balances.
+    return await db.transaction(async (tx) => {
+      const record = sub && (await lockUsageSubscription(tx, sub.id))
+      const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
+      if (owner?.type === 'organization' && billingContext) {
+        const id = owner.organizationId
+        const read = () =>
+          tx
+            .select()
+            .from(organizationBillingLedger)
+            .where(eq(organizationBillingLedger.organizationId, id))
+        let [ledger] = await read()
+        if (!ledger && !retained) {
+          await tx
+            .insert(organizationBillingLedger)
+            .values({ organizationId: id })
+            .onConflictDoNothing()
+          ;[ledger] = await read()
         }
-      : undefined
-    const [usage, [stats]] = await Promise.all([
-      getUserUsageData(payer, admitted),
-      db
-        .select({ billingBlocked: userStats.billingBlocked })
-        .from(userStats)
-        .where(eq(userStats.userId, payer))
-        .limit(1),
-    ])
-    return usageStatus(usage.currentUsage, usage.limit, stats?.billingBlocked)
+        if (billingContext.scopeType === 'organization_member') {
+          const [member] = retained
+            ? []
+            : await tx.select().from(organizationMemberBillingLedger).where(memberWhere(id, payer))
+          const balance = retained ? retained.memberCosts[payer] : member
+          return usageStatus(
+            Number(balance?.currentPeriodCost ?? 0),
+            getTierUsageAllowanceUsd(billingContext.tier),
+            ledger?.billingBlocked
+          )
+        }
+        const [team] = await tx
+          .select({ orgUsageLimit: organization.orgUsageLimit })
+          .from(organization)
+          .where(eq(organization.id, id))
+        const minimum = getSubscriptionUsageAllowanceUsd(
+          retained?.subscription ?? { tier: billingContext.tier, seats: record?.seats }
+        )
+        return usageStatus(
+          retained?.currentPeriodCost ?? Number(ledger?.currentPeriodCost ?? 0),
+          Math.max(Number(team?.orgUsageLimit ?? 0), minimum),
+          ledger?.billingBlocked
+        )
+      }
+      const [stats] = await tx.select().from(userStats).where(eq(userStats.userId, payer))
+      if (!stats) throw new Error('No user stats record found')
+      if (!billingEnabled)
+        return usageStatus(Number(stats.totalCost), Number.MAX_SAFE_INTEGER, stats.billingBlocked)
+      const limit =
+        retained?.onboardingAllowanceUsd ??
+        getConfiguredPersonalUsageLimit(
+          stats.customUsageLimit,
+          getSubscribedPersonalUsageMinimumLimit({
+            subscription: sub!,
+            grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
+          })
+        )
+      return usageStatus(
+        retained?.currentPeriodCost ?? Number(stats.currentPeriodCost),
+        limit,
+        stats.billingBlocked
+      )
+    })
   } catch (error) {
     logger.error('Cannot determine usage limits - blocking execution', {
       userId,

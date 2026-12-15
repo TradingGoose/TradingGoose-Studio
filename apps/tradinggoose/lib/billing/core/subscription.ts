@@ -276,22 +276,20 @@ export async function backfillDefaultUserSubscriptions(): Promise<number> {
 
 export async function getPersonalBillingSnapshot(userId: string): Promise<PersonalBillingSnapshot> {
   try {
-    const [{ billingEnabled }, subscription, statsRecords] = await Promise.all([
+    const [{ billingEnabled }, subscription] = await Promise.all([
       getResolvedBillingSettings(),
-      // Not the raw personal read: this one repairs a user left without an entitled row.
       getEffectiveSubscription(userId),
-      db
-        .select({
-          currentPeriodCost: userStats.currentPeriodCost,
-          customUsageLimit: userStats.customUsageLimit,
-          grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd,
-        })
-        .from(userStats)
-        .where(eq(userStats.userId, userId))
-        .limit(1),
     ])
-
-    const stats = statsRecords[0]
+    // Restoring the default can reset usage and the remaining grant.
+    const [stats] = await db
+      .select({
+        currentPeriodCost: userStats.currentPeriodCost,
+        customUsageLimit: userStats.customUsageLimit,
+        grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd,
+      })
+      .from(userStats)
+      .where(eq(userStats.userId, userId))
+      .limit(1)
     const currentPeriodCost = Number(stats?.currentPeriodCost ?? 0)
 
     if (!billingEnabled) {
@@ -327,17 +325,11 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
   }
 }
 
-/** Prepare every welcome message before committing subscription initialization. */
-export async function prepareBillingTierWelcomeEmail(
-  subscriptionRecord: {
-    id: string
-    referenceType: 'user' | 'organization'
-    referenceId: string
-    tier: SubscriptionWithTier['tier']
-  },
-  store: Pick<typeof db, 'select'>
-): Promise<() => Promise<void>> {
-  const { tier } = subscriptionRecord
+export async function sendBillingTierWelcomeEmail({
+  tier,
+  referenceId,
+  referenceType,
+}: SubscriptionWithTier) {
   const { getPlanWelcomeSubject, renderPlanWelcomeEmail } = await import(
     '@/components/emails/render-email'
   )
@@ -346,35 +338,27 @@ export async function prepareBillingTierWelcomeEmail(
   const baseUrl = getBaseUrl()
   const fields = { id: user.id, email: user.email, name: user.name }
   const recipients =
-    subscriptionRecord.referenceType === 'user'
-      ? await store
-          .select(fields)
-          .from(user)
-          .where(eq(user.id, subscriptionRecord.referenceId))
-          .limit(1)
-      : await store
+    referenceType === 'user'
+      ? await db.select(fields).from(user).where(eq(user.id, referenceId)).limit(1)
+      : await db
           .select(fields)
           .from(member)
           .innerJoin(user, eq(member.userId, user.id))
-          .where(eq(member.organizationId, subscriptionRecord.referenceId))
-  const messages: Parameters<typeof sendEmail>[0][] = []
+          .where(eq(member.organizationId, referenceId))
   for (const recipient of recipients) {
     if (!recipient.email) continue
-    const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email }, store)
+    const locale = await resolveEmailLocale({ userId: recipient.id, email: recipient.email })
     const html = await renderPlanWelcomeEmail({
       planName: getTierDisplayName(tier),
       userName: recipient.name || undefined,
       loginLink: `${baseUrl}/login`,
       locale,
     })
-    messages.push({
+    await sendEmail({
       to: recipient.email,
       subject: getPlanWelcomeSubject(getTierDisplayName(tier), locale),
       html,
       emailType: 'updates',
     })
-  }
-  return async () => {
-    for (const message of messages) await sendEmail(message)
   }
 }

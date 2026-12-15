@@ -7,6 +7,7 @@ import { createAuthClient } from 'better-auth/react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import {
@@ -20,9 +21,8 @@ import { useGeneralStore } from '@/stores/settings/general/store'
 import { Subscription } from './subscription'
 
 const mocks = vi.hoisted(() => ({
-  handleUpgrade: vi.fn(),
   nativeUpgrade: vi.fn(),
-  useNativeUpgrade: false,
+  workspace: null as Record<string, unknown> | null,
   personalBilling: null as Record<string, unknown> | null,
   privateTiers: [] as Array<Record<string, unknown>>,
   privateTierAccessError: null as Error | null,
@@ -30,32 +30,28 @@ const mocks = vi.hoisted(() => ({
   userId: 'user-1',
 }))
 
-vi.mock('next/navigation', () => ({ useParams: () => ({}) }))
-vi.mock('@/hooks/queries/workspace', () => ({ useWorkspaceSettings: () => ({}) }))
+vi.mock('next/navigation', () => ({ useParams: () => ({ workspaceId: 'ws' }) }))
+vi.mock('@/hooks/queries/workspace', () => ({
+  useWorkspaceSettings: () => ({ data: { settings: { workspace: mocks.workspace } } }),
+  workspaceMutationOptions: { updateSettings: () => ({}) },
+}))
+vi.mock('@/hooks/queries/organization', () => ({
+  useOrganizations: () => ({}),
+  useOrganizationBilling: () => ({ data: { organizationId: 'team', userRole: 'admin' } }),
+  organizationMutationOptions: { releaseWorkspace: () => ({}), assignWorkspace: () => ({}) },
+}))
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: mocks.userId, email: 'user@example.com' } } }),
   useSubscription: () => ({ upgrade: mocks.nativeUpgrade }),
 }))
 vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
 
-vi.mock('@/lib/subscription/upgrade', async (original) => {
-  const actual = await original<typeof import('@/lib/subscription/upgrade')>()
-  return {
-    useSubscriptionUpgrade: () =>
-      mocks.useNativeUpgrade
-        ? actual.useSubscriptionUpgrade()
-        : { handleUpgrade: mocks.handleUpgrade },
-  }
-})
-
 vi.mock('@/hooks/queries/subscription', () => ({
   useSubscriptionData: () => ({
     data: mocks.personalBilling,
-    isLoading: false,
-    isError: false,
-    refetch: vi.fn(),
+    isError: !mocks.personalBilling,
   }),
-  useUsageLimitData: () => ({ data: null, isLoading: false, refetch: vi.fn() }),
+  useUsageLimitData: () => ({}),
 }))
 
 vi.mock('@/hooks/queries/public-billing-catalog', () => ({
@@ -90,34 +86,6 @@ vi.mock('@/hooks/queries/private-tier-access', async (importOriginal) => {
   }
 })
 
-vi.mock('./components', async () => {
-  const { PlanCard } = await import('./components/plan-card/plan-card')
-  return {
-    PlanCard: (props: Parameters<typeof PlanCard>[0]) =>
-      mocks.useNativeUpgrade ? (
-        <PlanCard {...props} />
-      ) : (
-        <button
-          type='button'
-          data-testid='plan-card'
-          data-price={props.price}
-          onClick={props.onButtonClick}
-        >
-          {`${props.name}:${props.buttonText}`}
-        </button>
-      ),
-    UsageLimit: () => null,
-  }
-})
-
-vi.mock('../shared/usage-header', async (original) => {
-  const { UsageHeader } = await original<typeof import('../shared/usage-header')>()
-  return {
-    UsageHeader: (props: Parameters<typeof UsageHeader>[0]) =>
-      mocks.useNativeUpgrade ? <UsageHeader {...props} /> : <h1>{props.title}</h1>,
-  }
-})
-
 function SettingsSync({ userId }: { userId: string }) {
   useGeneralSettings({ userId })
   return null
@@ -137,55 +105,20 @@ function tier(
     ownerType,
     isPublic: true,
     hasStripeMonthlyPriceId: true,
+    monthlyPriceUsd: 12.5,
+    usageScope: ownerType === 'organization' ? 'pooled' : 'individual',
+    seatMode: ownerType === 'organization' ? 'adjustable' : 'fixed',
+    seatCount: ownerType === 'organization' ? 2 : null,
     ...overrides,
   }
 }
 
-function personalPayload() {
-  return {
-    data: {
-      isPaid: true,
-      status: 'active',
-      seats: null,
-      stripeSubscriptionId: 'sub-personal',
-      periodEnd: null,
-      tier: tier('tier-personal', 'Personal Pro', 'user'),
-      usage: {
-        current: 2,
-        limit: 20,
-        percentUsed: 10,
-        isWarning: false,
-        isExceeded: false,
-        billingPeriodStart: null,
-        billingPeriodEnd: null,
-        lastPeriodCost: 0,
-      },
-    },
-  }
-}
-
-function catalogTier(
-  id: string,
-  displayName: string,
-  ownerType: 'user' | 'organization',
-  displayOrder: number
-) {
-  return {
-    id,
-    displayName,
-    description: '',
-    ownerType,
-    usageScope: ownerType === 'organization' ? 'pooled' : 'individual',
-    seatMode: ownerType === 'organization' ? 'adjustable' : 'fixed',
-    displayOrder,
-    monthlyPriceUsd: 12.5,
-    yearlyPriceUsd: null,
-    seatCount: ownerType === 'organization' ? 2 : null,
-    seatMaximum: null,
-    canEditUsageLimit: false,
-    pricingFeatures: [],
-    isDefault: false,
-  }
+const personal = {
+  isPaid: true,
+  status: 'active',
+  stripeSubscriptionId: 'sub-personal',
+  tier: tier('tier-personal', 'Personal Pro', 'user'),
+  usage: { current: 2, limit: 20, percentUsed: 10 },
 }
 
 describe('Subscription billing subject', () => {
@@ -194,13 +127,10 @@ describe('Subscription billing subject', () => {
   let root: Root
 
   beforeEach(() => {
-    ;(
-      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
-    ).IS_REACT_ACT_ENVIRONMENT = true
-    mocks.personalBilling = personalPayload()
-    mocks.handleUpgrade.mockReset()
-    mocks.useNativeUpgrade = false
-    mocks.nativeUpgrade.mockReset()
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    mocks.personalBilling = { data: personal }
+    mocks.workspace = null
+    mocks.nativeUpgrade.mockReset().mockResolvedValue({})
     mocks.privateTiers = []
     mocks.privateTierAccessError = null
     mocks.publicTiers = []
@@ -219,6 +149,7 @@ describe('Subscription billing subject', () => {
     container.remove()
     vi.clearAllMocks()
     vi.unstubAllGlobals()
+    window.history.replaceState({}, '', '/')
   })
 
   function render(locale: LocaleCode = 'en', onOpenChange = vi.fn(), children?: ReactNode) {
@@ -241,20 +172,17 @@ describe('Subscription billing subject', () => {
       const current = tier('tier-payg', 'PAYG', 'user', {
         isDefault: true,
         monthlyPriceUsd: 0,
-        seatMode: 'fixed',
-        usageScope: 'individual',
       })
       mocks.publicTiers = [current]
       mocks.personalBilling = {
         data: {
-          ...personalPayload().data,
+          ...personal,
           isPaid: false,
           tier: current,
           stripeSubscriptionId: null,
           hasPaymentMethodOnFile,
         },
       }
-      mocks.useNativeUpgrade = true
       const client = createAuthClient({
         baseURL: window.location.origin,
         plugins: [stripeClient({ subscription: true })],
@@ -279,25 +207,57 @@ describe('Subscription billing subject', () => {
       expect(actions).toHaveLength(2)
       expect(actions.map((action) => action.tagName).sort()).toEqual(['BUTTON', 'DIV'])
       for (const [index, action] of actions.entries()) {
+        window.history.replaceState({}, '', '/')
         expect(action.matches(':disabled')).toBe(false)
         await act(async () => {
           action.click()
           await vi.waitFor(() => expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(index + 1))
           await mocks.nativeUpgrade.mock.results[index].value
         })
+        expect(window.location.hash).toBe('#payg')
       }
       expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(2)
-      expect(window.location.hash).toBe('#payg')
       expect(
         vi
           .mocked(fetch)
-          .mock.calls.some(([url]) => String(url).includes('/api/billing/payg/activate'))
-      ).toBe(false)
-      expect(
-        vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/billing/portal'))
+          .mock.calls.some(([url]) => /api\/billing\/(payg\/activate|portal)/.test(String(url)))
       ).toBe(false)
     }
   )
+
+  it('opens subscription settings only when the personal Customer is missing', async () => {
+    const event = vi.fn()
+    const missing = 'Billing customer not found'
+    window.addEventListener('open-settings', event, { once: true })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ error: missing }, { status: 404 }))
+    )
+    await expect(openBillingPortal('team')).rejects.toThrow(missing)
+    expect(event).not.toHaveBeenCalled()
+    await openBillingPortal()
+    expect(event.mock.calls[0][0].detail).toEqual({ tab: 'subscription' })
+  })
+
+  it.each([
+    { type: 'organization', organizationId: 'team' },
+    { type: 'user', userId: 'other' },
+  ])('keeps the $type payer editor on personal billing failure', (billingOwner) => {
+    mocks.personalBilling = null
+    mocks.workspace = { id: 'ws', permissions: 'admin', billingOwner }
+    expect(render()).not.toHaveBeenCalled()
+    expect(container.querySelector('#workspace-billing-owner')).toBeEnabled()
+    expect(container.querySelector('#private-tier-access-code')).toBeNull()
+    for (const change of [
+      { id: 'other' },
+      { permissions: 'write' },
+      { billingOwner: { type: 'user', userId: 'user-1' } },
+    ]) {
+      mocks.workspace = { id: 'ws', permissions: 'admin', billingOwner, ...change }
+      expect(render()).toHaveBeenCalledExactlyOnceWith(false)
+      expect(container.querySelector('#workspace-billing-owner')).toBeNull()
+    }
+  })
 
   it('keeps billing notification changes independent of a saved telemetry opt-out', async () => {
     const userId = 'user-1'
@@ -396,24 +356,24 @@ describe('Subscription billing subject', () => {
 
   it('offers only personal public and private tiers', async () => {
     mocks.publicTiers = [
-      catalogTier('personal', 'Personal Public', 'user', 0),
-      catalogTier('team', 'Team Public', 'organization', 1),
+      tier('personal', 'Personal Public', 'user'),
+      tier('team', 'Team Public', 'organization', { displayOrder: 1 }),
     ]
     mocks.privateTiers = [
-      catalogTier('private-personal', 'Personal Private', 'user', 2),
-      catalogTier('private-team', 'Team Private', 'organization', 3),
+      tier('private-personal', 'Personal Private', 'user', { displayOrder: 2, isPublic: false }),
+      tier('private-team', 'Team Private', 'organization', { displayOrder: 3, isPublic: false }),
     ]
     render()
     expect(container.textContent).toContain('Personal Public')
     expect(container.textContent).toContain('Personal Private')
     expect(container.textContent).not.toContain('Team Public')
     expect(container.textContent).not.toContain('Team Private')
-    const button = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Personal Private')
+    const card = [...container.querySelectorAll('article')].find((entry) =>
+      entry.textContent?.includes('Personal Private')
     )!
-    await act(async () => button.click())
-    expect(mocks.handleUpgrade).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ id: 'private-personal', ownerType: 'user' })
+    await act(async () => card.querySelector('button')!.click())
+    expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ plan: 'private-personal', customerType: 'user' })
     )
   })
 

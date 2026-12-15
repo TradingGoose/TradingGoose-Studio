@@ -5,7 +5,7 @@ import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
   getSubscriptionByStripeSubscriptionId,
-  prepareBillingTierWelcomeEmail,
+  sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import {
@@ -222,14 +222,13 @@ export async function handleSubscriptionCreated(
     if (startUsage && !outgoing && activate) await resetUsageForSubscription(record, tx)
     metadata = { ...metadata, usageSubscription: nextSubscription }
     if (active && !otherActive) await updateSubscriptionInvoiceBlocking(nextSubscription, false, tx)
-    const send = activate ? await prepareBillingTierWelcomeEmail(record, tx) : null
     if (activate) metadata.initializedStripeSubscriptionId = incoming.id
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
     return async () => {
-      if (send) {
-        logger.info('Initialized native subscription billing', { subscriptionId: record.id })
-        await send()
-      }
+      if (activate)
+        await sendBillingTierWelcomeEmail(record).catch((error) =>
+          logger.warn('Subscription welcome email failed', { subscriptionId: record.id, error })
+        )
       if (initializedId === incoming.id) await settleChangedPeriods({ ...record, metadata })
     }
   }
@@ -251,15 +250,49 @@ export async function settleChangedPeriods(current: SubscriptionWithTier) {
   if (!current.periodStart || !current.stripeSubscriptionId) return
   const start = new Date(current.periodStart).getTime()
   const metadata = current.metadata as UsageMetadata | null
-  for (const { subscription: sub, settled } of Object.values(metadata?.usageSettlements ?? {})) {
-    if (
+  const periods = Object.values(metadata?.usageSettlements ?? {}).filter(
+    ({ subscription: sub, settled }) =>
       !settled &&
       sub.stripeSubscriptionId === current.stripeSubscriptionId &&
       sub.periodStart &&
       new Date(sub.periodStart).getTime() < start &&
       (!sub.periodEnd || new Date(sub.periodEnd).getTime() !== start)
-    )
-      await handleSubscriptionDeleted(sub, 'overage_billing')
+  )
+  await settleUsagePeriods(
+    periods.map((period) => period.subscription),
+    'overage_billing'
+  )
+}
+
+export async function settleUsagePeriods(
+  periods: SubscriptionWithTier[],
+  type?: 'overage_billing'
+) {
+  // Each period commits independently. Keep the first failure retryable after trying the rest.
+  let failure: unknown
+  for (const sub of periods)
+    try {
+      await handleSubscriptionDeleted(sub, type)
+    } catch (error) {
+      failure ??= error
+    }
+  if (failure) throw failure
+}
+
+export async function retryRetainedUsage(metadata: unknown) {
+  for (const [key, period] of Object.entries((metadata as UsageMetadata).usageSettlements ?? {})) {
+    if (period.settled) continue
+    try {
+      await db.transaction(async (tx) => {
+        // A scope edit can restore this balance to the live ledger before cleanup gets the lock.
+        const row = await lockSubscription(tx, period.subscription.id)
+        const retained = (row?.metadata as UsageMetadata | null)?.usageSettlements?.[key]
+        if (retained && !retained.settled)
+          await handleSubscriptionDeleted(retained.subscription, 'final_overage_billing', tx)
+      })
+    } catch (error) {
+      logger.error('Retained usage settlement pending', { key, error })
+    }
   }
 }
 
@@ -348,8 +381,7 @@ export async function handleStripeSubscriptionDeleted(event: Stripe.Event) {
           await syncSubscriptionBillingTierFromStripeSubscription(current, stripeSubscription, tx)
       })
     }
-    for (const sub of await getSubscriptionUsagePeriods(stripeSubscriptionId))
-      await handleSubscriptionDeleted(sub)
+    await settleUsagePeriods(await getSubscriptionUsagePeriods(stripeSubscriptionId))
   } catch (error) {
     settlementError = error
     logger.error('Failed to settle a cancelled subscription', { stripeSubscriptionId, error })

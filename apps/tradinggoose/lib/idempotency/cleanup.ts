@@ -1,5 +1,5 @@
 import { db } from '@tradinggoose/db'
-import { idempotencyKey, verification } from '@tradinggoose/db/schema'
+import { idempotencyKey, subscription, verification } from '@tradinggoose/db/schema'
 import { and, eq, lt, notInArray, or, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -35,6 +35,19 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
       } catch (error) {
         logger.error('Failed to settle measured attempt', { namespace, key, error })
       }
+    }
+  }
+  // Local document markers retire before closeout. Retained balances survive a failed invoice.
+  if (!options.namespace) {
+    const pending = await db
+      .select({ metadata: subscription.metadata })
+      .from(subscription)
+      .where(
+        sql`(${subscription.metadata}->'usageSettlements')::jsonb @? '$.* ? (@.settled == false)'`
+      )
+    if (pending.length) {
+      const { retryRetainedUsage } = await import('@/lib/billing/webhooks/subscription')
+      for (const row of pending) await retryRetainedUsage(row.metadata)
     }
   }
   const maxAgeSeconds = options.maxAgeSeconds ?? 7 * 24 * 60 * 60

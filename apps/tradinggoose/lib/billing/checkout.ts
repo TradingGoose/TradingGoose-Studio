@@ -42,7 +42,11 @@ async function expireOpenCheckouts(
       !nativeIds.has(session.metadata?.subscriptionId ?? '')
     )
       continue
-    await stripe.checkout.sessions.expire(session.id)
+    try {
+      await stripe.checkout.sessions.expire(session.id)
+    } catch (error) {
+      if ((await stripe.checkout.sessions.retrieve(session.id)).status !== 'expired') throw error
+    }
   }
 }
 
@@ -128,15 +132,12 @@ export async function prepareSubscriptionUpgrade(
 
     const occupiedSeats = await getOccupiedSeatCount(referenceId)
     const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
-    const currentTierLicensedSeats =
-      existingSubscription?.tier.id === tier.id
-        ? Math.max(existingSubscription.seats ?? existingSubscription.tier.seatCount ?? 1, 1)
-        : 0
+    // Only the seat-management endpoint may reduce capacity while confirmation is open.
     const authorizedSeats = Math.max(
       requestedSeats,
       tierMinimumSeats,
       occupiedSeats,
-      currentTierLicensedSeats
+      existingSubscription?.seats ?? existingSubscription?.tier.seatCount ?? 1
     )
 
     const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum

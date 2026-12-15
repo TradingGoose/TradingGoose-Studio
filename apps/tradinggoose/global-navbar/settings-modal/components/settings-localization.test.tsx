@@ -304,19 +304,20 @@ describe('settings localization', () => {
     }
   )
 
+  const designTeam: Organization = {
+    id: 'org-1',
+    name: 'Design team',
+    slug: 'design-team',
+    createdAt: '2025-06-15T12:00:00Z',
+    members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
+  }
+
   it.each([
     ['en', 'How this team billing works', 'Owner'],
     ['es', 'Cómo funciona la facturación de este equipo', 'Propietario'],
     ['zh', '此团队计费方式', '拥有者'],
   ] as const)('translates team billing and metadata in %s', async (locale, title, role) => {
-    mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      stripeCustomerId: 'cus_team',
-      slug: 'design-team',
-      createdAt: '2025-06-15T12:00:00Z',
-      members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
-    }
+    mocks.organization = { ...designTeam, stripeCustomerId: 'cus_team' }
     mocks.billing = {
       organizationId: 'org-1',
       billingEnabled: true,
@@ -340,17 +341,10 @@ describe('settings localization', () => {
     vi.stubGlobal('fetch', request)
     await render(locale, <TeamManagement />)
     const portal = getClientMessages(locale).workspace.settingsModal.team.manageBilling
-    await act(async () => {
-      Array.from(container.querySelectorAll('button'))
-        .find((button) => button.textContent === portal)!
-        .click()
-    })
-    expect(request).toHaveBeenCalledWith(
-      '/api/billing/portal',
-      expect.objectContaining({
-        body: JSON.stringify({ organizationId: 'org-1' }),
-      })
-    )
+    const button = [...container.querySelectorAll('button')].find((b) => b.textContent === portal)!
+    await act(async () => button.click())
+    const body = JSON.stringify({ organizationId: 'org-1' })
+    expect(request).toHaveBeenCalledWith('/api/billing/portal', expect.objectContaining({ body }))
     expect(window.location.hash).toBe('#billing-A')
 
     expect(container.textContent).toContain(title)
@@ -365,24 +359,30 @@ describe('settings localization', () => {
       expect(container.textContent).not.toContain('Team ID:')
       expect(container.textContent).not.toContain('licensed seats')
     }
+    let finish!: (response: Response) => void
+    request.mockClear().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    await act(async () => button.click())
+    expect(request).toHaveBeenCalledOnce()
     mocks.retainedDetail = mocks.organization
     mocks.organization = { ...mocks.organization, id: 'org-2', stripeCustomerId: null }
     await render(locale, <TeamManagement />)
     expect(container.textContent).not.toContain(portal)
+    window.history.replaceState({}, '', '#team-B')
+    await act(async () => finish(Response.json({ url: '#stale-A' })))
+    expect(window.location.hash).toBe('#team-B')
     expect(request).toHaveBeenCalledWith(
       '/api/billing/portal',
-      expect.objectContaining({ signal: expect.objectContaining({ aborted: true }) })
+      expect.objectContaining({ body, signal: expect.objectContaining({ aborted: true }) })
     )
   })
 
   it('only submits the team plan after confirming the chosen seat count', async () => {
-    mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      slug: 'design-team',
-      createdAt: '2025-06-15T12:00:00Z',
-      members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
-    }
+    mocks.organization = designTeam
     mocks.billing = { organizationId: 'org-1', billingEnabled: true, subscriptionTier: null }
     mocks.publicTiers = [
       {
@@ -447,11 +447,7 @@ describe('settings localization', () => {
 
   it('keeps the open add-seat dialog within the occupied total and the current tier maximum', async () => {
     mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      slug: 'design-team',
-      createdAt: '2025-06-15',
-      members: [{ id: 'owner', role: 'owner', user: { email: 'ana@example.com' } }],
+      ...designTeam,
       invitations: [{ id: 'invite', email: 'pat@example.com', status: 'pending' }],
     }
     const tier = {

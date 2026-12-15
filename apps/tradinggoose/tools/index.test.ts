@@ -23,7 +23,7 @@ import type { ToolInput } from '@/executor/handlers/agent/types'
 import { GenericBlockHandler } from '@/executor/handlers/generic/generic-handler'
 import { InputResolver } from '@/executor/resolver/resolver'
 import type { ExecutionContext } from '@/executor/types'
-import { createMockFetch, mockEnvironmentVariables } from '@/tools/__test-utils__/test-tools'
+import { createMockFetch } from '@/tools/__test-utils__/test-tools'
 import { gitlabCreateMergeRequestNoteTool } from '@/tools/gitlab/create_merge_request_note'
 import { executeTool } from '@/tools/index'
 import { mistralParserTool } from '@/tools/mistral/parser'
@@ -33,29 +33,14 @@ import { searchTool } from '@/tools/serper/search'
 import type { ToolConfig } from '@/tools/types'
 import { createToolConfig, getTool } from '@/tools/utils'
 
-const dbMocks = vi.hoisted(() => {
-  let rows: unknown[] = []
-  const setRows = (nextRows: unknown[]) => {
-    rows = nextRows
-  }
-  const limit = vi.fn(() => Promise.resolve(rows))
-  const orderBy = vi.fn(() => Promise.resolve(rows))
-  const whereResult = {
-    limit,
-    orderBy,
-    then: (resolve: (value: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
-      Promise.resolve(rows).then(resolve, reject),
-  }
-  const where = vi.fn(() => whereResult)
-  const from = vi.fn(() => ({ where }))
-  const select = vi.fn(() => ({ from }))
-
-  return { from, limit, orderBy, select, setRows, where }
-})
-
+const orderBy = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []))
 vi.mock('@tradinggoose/db', () => ({
   db: {
-    select: dbMocks.select,
+    select: () => ({
+      from: () => ({
+        where: () => Object.assign(Promise.resolve([]), { orderBy, limit: async () => [] }),
+      }),
+    }),
   },
 }))
 
@@ -82,10 +67,16 @@ vi.mock(import('@/lib/permissions/utils'), async (importOriginal) => ({
   checkWorkspaceAccess: permissionMocks.checkWorkspaceAccess,
 }))
 
+afterEach(() => {
+  vi.resetAllMocks()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+})
+
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   permissionMocks.checkWorkspaceAccess.mockResolvedValue({ hasAccess: true, canWrite: true })
-  watchlistMocks.getWatchlist.mockReset()
-  watchlistMocks.listWatchlists.mockReset()
+  vi.mocked(generateInternalToken).mockResolvedValue('mock-internal-token')
 })
 
 // Helper function to create mock ExecutionContext
@@ -238,8 +229,6 @@ describe('Tools Registry', () => {
 })
 
 describe('executeTool Function', () => {
-  let cleanupEnvVars: () => void
-
   async function prepareAgentTool(
     selected: ToolInput,
     context: ExecutionContext,
@@ -268,17 +257,6 @@ describe('executeTool Function', () => {
   }
 
   beforeEach(() => {
-    vi.mocked(generateInternalToken).mockResolvedValue('mock-internal-token')
-    dbMocks.setRows([])
-    dbMocks.select.mockImplementation(() => ({ from: dbMocks.from }))
-    dbMocks.from.mockImplementation(() => ({ where: dbMocks.where }))
-    dbMocks.where.mockImplementation(() => ({
-      limit: dbMocks.limit,
-      orderBy: dbMocks.orderBy,
-      then: (resolve: (value: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
-        Promise.resolve([]).then(resolve, reject),
-    }))
-    dbMocks.limit.mockImplementation(() => Promise.resolve([]))
     yjsMocks.readSavedEntityFieldsForExecution.mockRejectedValue(
       new Error('Saved entity was not found')
     )
@@ -289,18 +267,6 @@ describe('executeTool Function', () => {
         Response.json({ success: true, output: { result: 'Direct request successful' } })
       )
     )
-
-    // Set environment variables
-    process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000'
-    cleanupEnvVars = mockEnvironmentVariables({
-      NEXT_PUBLIC_APP_URL: 'http://localhost:3000',
-    })
-  })
-
-  afterEach(() => {
-    vi.resetAllMocks()
-    vi.unstubAllGlobals()
-    cleanupEnvVars()
   })
 
   it('should execute a tool successfully', async () => {
@@ -425,7 +391,7 @@ describe('executeTool Function', () => {
         codeText: 'return params.value',
         schemaText: JSON.stringify(schema),
       })
-      dbMocks.orderBy.mockResolvedValue([{ id: 'required', name: 'Required value' }])
+      orderBy.mockResolvedValue([{ id: 'required', name: 'Required value' }])
       const variables = { clear: { name: 'clear', type: 'plain', value } }
       const context = createMockExecutionContext({
         isDeployedContext: false,
@@ -522,7 +488,7 @@ describe('executeTool Function', () => {
         codeText: savedCode,
         schemaText: JSON.stringify(schema),
       })
-      dbMocks.orderBy.mockResolvedValue([{ id: 'quote', name: 'Quote' }])
+      orderBy.mockResolvedValue([{ id: 'quote', name: 'Quote' }])
       global.fetch = createMockFetch({
         success: true,
         output: { result: value, stdout: 'private execution envelope' },
@@ -682,36 +648,24 @@ describe('executeTool Function', () => {
     )
   })
 
-  it('should sign internal function execution requests with the acting user id', async () => {
-    const mockContext = createMockExecutionContext({ userId: 'user-123' })
-    const originalWindow = global.window
-
-    Object.defineProperty(global, 'window', {
-      value: undefined,
-      writable: true,
-      configurable: true,
-    })
-
-    try {
-      await executeTool(
+  it.each([false, true])(
+    'signs internal Function requests before dispatch (signing failure: %s)',
+    async (fail) => {
+      vi.stubGlobal('window', undefined)
+      if (fail) vi.mocked(generateInternalToken).mockRejectedValueOnce(new Error('token boom'))
+      const result = await executeTool(
         'function_execute',
-        {
-          code: 'return { result: "hello world" }',
-          language: 'javascript',
-        },
+        { code: 'return { result: "hello world" }', language: 'javascript' },
         false,
-        mockContext
+        createMockExecutionContext({ userId: 'user-123' })
       )
-    } finally {
-      Object.defineProperty(global, 'window', {
-        value: originalWindow,
-        writable: true,
-        configurable: true,
-      })
+      expect(generateInternalToken).toHaveBeenCalledWith('user-123')
+      if (fail) {
+        expect(result).toMatchObject({ success: false, error: 'token boom' })
+        expect(global.fetch).not.toHaveBeenCalled()
+      } else expect(global.fetch).toHaveBeenCalledOnce()
     }
-
-    expect(vi.mocked(generateInternalToken)).toHaveBeenCalledWith('user-123')
-  })
+  )
 
   it.each([false, true])('hydrates post-processing provenance (direct: %s)', async (direct) => {
     const originalTool = (tools as any).test_context_tool
@@ -765,43 +719,8 @@ describe('executeTool Function', () => {
     )
   })
 
-  it('fails internal route execution when internal auth cannot be generated', async () => {
-    const mockContext = createMockExecutionContext({ userId: 'user-123' })
-    const originalWindow = global.window
-    vi.mocked(generateInternalToken).mockRejectedValueOnce(new Error('token boom'))
-
-    Object.defineProperty(global, 'window', {
-      value: undefined,
-      writable: true,
-      configurable: true,
-    })
-
-    try {
-      const result = await executeTool(
-        'function_execute',
-        {
-          code: 'return { result: "hello world" }',
-          language: 'javascript',
-        },
-        false,
-        mockContext
-      )
-
-      expect(result.success).toBe(false)
-      expect(result.error).toBe('token boom')
-      expect(global.fetch).not.toHaveBeenCalled()
-    } finally {
-      Object.defineProperty(global, 'window', {
-        value: originalWindow,
-        writable: true,
-        configurable: true,
-      })
-    }
-  })
-
   it('fails credential token lookup before fetch when internal auth cannot be generated', async () => {
     const mockContext = createMockExecutionContext({ userId: 'user-123' })
-    const originalWindow = global.window
     const originalTool = (tools as any).test_credential_tool
     vi.mocked(generateInternalToken).mockRejectedValueOnce(new Error('token boom'))
     ;(tools as any).test_credential_tool = {
@@ -817,11 +736,7 @@ describe('executeTool Function', () => {
       },
     }
 
-    Object.defineProperty(global, 'window', {
-      value: undefined,
-      writable: true,
-      configurable: true,
-    })
+    vi.stubGlobal('window', undefined)
 
     try {
       const result = await executeTool(
@@ -841,17 +756,11 @@ describe('executeTool Function', () => {
       } else {
         Reflect.deleteProperty(tools as any, 'test_credential_tool')
       }
-      Object.defineProperty(global, 'window', {
-        value: originalWindow,
-        writable: true,
-        configurable: true,
-      })
     }
   })
 
   it('injects a required hidden OAuth token using workflow-scoped auth without user context', async () => {
     const mockContext = createMockExecutionContext({ userId: undefined })
-    const originalWindow = global.window
     const originalTool = (tools as any).test_credential_tool
     const headers = vi.fn(() => ({ 'Content-Type': 'application/json' }))
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ accessToken: 'oauth-token' }))
@@ -868,11 +777,7 @@ describe('executeTool Function', () => {
       },
     }
 
-    Object.defineProperty(global, 'window', {
-      value: undefined,
-      writable: true,
-      configurable: true,
-    })
+    vi.stubGlobal('window', undefined)
 
     try {
       const result = await executeTool(
@@ -911,11 +816,6 @@ describe('executeTool Function', () => {
       } else {
         Reflect.deleteProperty(tools as any, 'test_credential_tool')
       }
-      Object.defineProperty(global, 'window', {
-        value: originalWindow,
-        writable: true,
-        configurable: true,
-      })
     }
   })
 
@@ -1135,20 +1035,6 @@ describe('executeTool Function', () => {
 })
 
 describe('Automatic Internal Route Detection', () => {
-  let cleanupEnvVars: () => void
-
-  beforeEach(() => {
-    process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000'
-    cleanupEnvVars = mockEnvironmentVariables({
-      NEXT_PUBLIC_APP_URL: 'http://localhost:3000',
-    })
-  })
-
-  afterEach(() => {
-    vi.resetAllMocks()
-    cleanupEnvVars()
-  })
-
   it.each<{
     name: string
     url: ToolConfig['request']['url']
@@ -1219,128 +1105,76 @@ describe('Automatic Internal Route Detection', () => {
 })
 
 describe('Centralized Error Handling', () => {
-  let cleanupEnvVars: () => void
-
-  beforeEach(() => {
-    process.env.NEXT_PUBLIC_APP_URL = 'http://localhost:3000'
-    cleanupEnvVars = mockEnvironmentVariables({
-      NEXT_PUBLIC_APP_URL: 'http://localhost:3000',
+  const complexError = { code: 500, type: 'ServerError', context: { requestId: '123' } }
+  it.each([
+    [{ errors: [{ message: 'Invalid query field' }] }, 'Invalid query field'],
+    [{ errors: [{ detail: 'Rate limit exceeded' }] }, 'Rate limit exceeded'],
+    [{ errors: [{ details: 'Invalid API key' }] }, 'Invalid API key'],
+    [{ errors: ['Network timeout'] }, 'Network timeout'],
+    [{ errors: [{ message: 'Validation failed' }] }, 'Validation failed'],
+    [{ error_description: 'Invalid grant' }, 'Invalid grant'],
+    [{ fault: { faultstring: 'Server unavailable' } }, 'Server unavailable'],
+    [{ faultstring: 'Authentication failed' }, 'Authentication failed'],
+    [{ message: 'Page not found' }, 'Page not found'],
+    [{ error: { message: 'Invalid table ID' } }, 'Invalid table ID'],
+    [{ error: 'Simple error message' }, 'Simple error message'],
+    [
+      { error: { code: 400, message: 'Complex validation error', details: 'Field X is invalid' } },
+      'Complex validation error',
+    ],
+    [{ errors: [{ message: 'First error' }, { message: 'Second error' }] }, 'First error'],
+    [{ error: complexError }, JSON.stringify(complexError)],
+  ] as const)('extracts the error from %j', async (body, error) => {
+    vi.stubGlobal('fetch', async () =>
+      Response.json(body, { status: 400, statusText: 'Bad Request' })
+    )
+    expect(await executeTool('function_execute', { code: 'return 1' })).toMatchObject({
+      success: false,
+      error,
     })
   })
 
-  afterEach(() => {
-    vi.resetAllMocks()
-    cleanupEnvVars()
-  })
-
-  const testErrorFormat = async (errorResponse: unknown, expectedError: string) => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => Response.json(errorResponse, { status: 400, statusText: 'Bad Request' }))
-    )
-
-    const result = await executeTool('function_execute', { code: 'return { result: "test" }' })
-
-    expect(result.success).toBe(false)
-    expect(result.error).toBe(expectedError)
-  }
-
-  it('should extract GraphQL error format (Linear API)', async () => {
-    await testErrorFormat({ errors: [{ message: 'Invalid query field' }] }, 'Invalid query field')
-  })
-
-  it('should extract X/Twitter API error format', async () => {
-    await testErrorFormat({ errors: [{ detail: 'Rate limit exceeded' }] }, 'Rate limit exceeded')
-  })
-
-  it('should extract Hunter API error format', async () => {
-    await testErrorFormat({ errors: [{ details: 'Invalid API key' }] }, 'Invalid API key')
-  })
-
-  it('should extract direct errors array (string)', async () => {
-    await testErrorFormat({ errors: ['Network timeout'] }, 'Network timeout')
-  })
-
-  it('should extract direct errors array (object)', async () => {
-    await testErrorFormat({ errors: [{ message: 'Validation failed' }] }, 'Validation failed')
-  })
-
-  it('should extract OAuth error description', async () => {
-    await testErrorFormat({ error_description: 'Invalid grant' }, 'Invalid grant')
-  })
-
-  it('should extract SOAP fault error', async () => {
-    await testErrorFormat({ fault: { faultstring: 'Server unavailable' } }, 'Server unavailable')
-  })
-
-  it('should extract simple SOAP faultstring', async () => {
-    await testErrorFormat({ faultstring: 'Authentication failed' }, 'Authentication failed')
-  })
-
-  it('should extract Notion/Discord message format', async () => {
-    await testErrorFormat({ message: 'Page not found' }, 'Page not found')
-  })
-
-  it('should extract Airtable error object format', async () => {
-    await testErrorFormat({ error: { message: 'Invalid table ID' } }, 'Invalid table ID')
-  })
-
-  it('should extract simple error string format', async () => {
-    await testErrorFormat({ error: 'Simple error message' }, 'Simple error message')
+  it.each([413, 'transport'])('normalizes a size failure from %s', async (mode) => {
+    vi.stubGlobal('fetch', async () => {
+      if (mode === 413) return new Response(null, { status: 413 })
+      throw new Error('payload too large')
+    })
+    const failure = await executeTool('function_execute', { code: 'return 1' })
+    expect(failure.error).toContain('Request body size limit exceeded')
   })
 
   it.each(['function', 'custom'])(
-    'preserves %s invocation IDs through accounting errors and explicit recovery',
+    'preserves %s invocation errors and IDs through recovery',
     async (kind) => {
+      const code = 'return 1'
+      const parameters = { type: 'object', properties: { code: { type: 'string' } } }
+      const custom = { code, title: 'Custom', schema: { function: { parameters } } }
       const tool =
-        kind === 'function'
-          ? tools.function_execute
-          : createToolConfig(
-              {
-                code: 'return 1',
-                title: 'Custom',
-                schema: {
-                  function: {
-                    parameters: { type: 'object', properties: { code: { type: 'string' } } },
-                  },
-                },
-              },
-              'custom_fixture'
-            )
-      const fetch = vi
-        .fn()
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              success: false,
-              requestId: 'measured-id',
-              error: 'Accounting failed',
-            }),
-            { status: 500 }
+        kind === 'function' ? tools.function_execute : createToolConfig(custom, 'custom_fixture')
+      const params = { code, _context: { userId: 'actor', workspaceId: 'workspace' } }
+      for (const error of ['Accounting failed', 'payload too large']) {
+        const requestId = 'measured-id'
+        const fetch = vi
+          .fn()
+          .mockResolvedValueOnce(
+            Response.json({ success: false, requestId, error }, { status: 500 })
           )
-        )
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              success: true,
-              requestId: 'measured-id',
-              output: { result: 1, stdout: '' },
-            })
+          .mockResolvedValueOnce(
+            Response.json({ success: true, requestId, output: { result: 1, stdout: '' } })
           )
-        )
-      vi.stubGlobal('fetch', fetch)
-      const params = { code: 'return 1', _context: { userId: 'actor', workspaceId: 'workspace' } }
-      const failed = await executeTool(tool, params)
-      expect(failed).toMatchObject({ success: false, requestId: 'measured-id' })
-      const recovered = await executeTool(tool, {
-        ...params,
-        _context: { ...params._context, requestId: failed.requestId },
-      })
-      expect(recovered).toMatchObject({ success: true, requestId: 'measured-id' })
-      expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({
-        requestId: 'measured-id',
-        workspaceId: 'workspace',
-      })
+        vi.stubGlobal('fetch', fetch)
+        const failed = await executeTool(tool, params)
+        expect(failed).toMatchObject({ success: false, requestId, error })
+        const recovered = await executeTool(tool, {
+          ...params,
+          _context: { ...params._context, requestId: failed.requestId },
+        })
+        expect(recovered).toMatchObject({ success: true, requestId })
+        expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({
+          requestId,
+          workspaceId: 'workspace',
+        })
+      }
     }
   )
 
@@ -1361,41 +1195,14 @@ describe('Centralized Error Handling', () => {
     expect(result.success).toBe(false)
     expect(result.error).toBe('Internal Server Error')
   })
-
-  it('should handle complex nested error objects', async () => {
-    await testErrorFormat(
-      { error: { code: 400, message: 'Complex validation error', details: 'Field X is invalid' } },
-      'Complex validation error'
-    )
-  })
-
-  it('should handle error arrays with multiple entries (take first)', async () => {
-    await testErrorFormat(
-      { errors: [{ message: 'First error' }, { message: 'Second error' }] },
-      'First error'
-    )
-  })
-
-  it('should stringify complex error objects when no message found', async () => {
-    const complexError = { code: 500, type: 'ServerError', context: { requestId: '123' } }
-    await testErrorFormat({ error: complexError }, JSON.stringify(complexError))
-  })
 })
 
 describe('MCP Tool Execution', () => {
   const serverId = '550e8400-e29b-41d4-a716-446655440000'
   const output = { content: [{ type: 'text', text: 'MCP result' }] }
-  let cleanupEnvVars: () => void
 
   beforeEach(() => {
-    cleanupEnvVars = mockEnvironmentVariables({ NEXT_PUBLIC_APP_URL: 'http://localhost:3000' })
-    vi.mocked(generateInternalToken).mockResolvedValue('mock-internal-token')
     vi.stubGlobal('fetch', createMockFetch({ success: true, data: { success: true, output } }))
-  })
-  afterEach(() => {
-    vi.resetAllMocks()
-    vi.unstubAllGlobals()
-    cleanupEnvVars()
   })
 
   it('executes the canonical MCP response with authenticated workflow scope', async () => {

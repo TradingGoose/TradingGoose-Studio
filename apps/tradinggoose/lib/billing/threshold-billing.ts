@@ -76,6 +76,7 @@ export async function createAndFinalizeOverageInvoice(
         params.customerId
     )
       throw new Error('Overage invoice identity or amount does not match')
+    if (invoice.status === 'void') throw new Error('Overage invoice is not finalized')
     let hasItem = false
     for await (const line of stripe.invoices.listLineItems(invoice.id, { limit: 100 })) {
       if (line.metadata?.settlementKey !== metadata.settlementKey) continue
@@ -128,7 +129,8 @@ export async function createAndFinalizeOverageInvoice(
     const cumulative = Number(invoice.metadata?.totalCents)
     if (!Number.isSafeInteger(cumulative) || cumulative < 0)
       throw new Error('Overage invoice total is invalid')
-    if (invoice.status !== 'paid' || cumulative > params.billedCents) await finish(invoice)
+    if (cumulative > params.billedCents || (invoice.status !== 'paid' && invoice.status !== 'void'))
+      await finish(invoice)
     if (cumulative >= billed) invoiceId = id
     billed = Math.max(billed, cumulative)
   }
@@ -162,6 +164,7 @@ export async function checkAndBillOverageThreshold(params: {
   workspaceId?: string | null
   workflowId?: string | null
   billingContext?: WorkspaceBillingContext
+  strict?: boolean
 }): Promise<void> {
   const { userId, workspaceId, workflowId } = params
   let retainedPeriod = false
@@ -321,15 +324,17 @@ export async function checkAndBillOverageThreshold(params: {
         })
         .where(owner)
 
-      logger.info('Successfully created and finalized threshold overage invoice', {
-        ...scope,
-        amountBilled: unbilledOverage,
-        invoiceId,
-        newBilledTotal: billedOverageThisPeriod + unbilledOverage,
-      })
+      if (invoiceId)
+        logger.info('Successfully created and finalized threshold overage invoice', {
+          ...scope,
+          amountBilled: unbilledOverage,
+          invoiceId,
+          newBilledTotal: billedOverageThisPeriod + unbilledOverage,
+        })
     })
   } catch (error) {
-    if (retainedPeriod && !(error instanceof UnsettledSubscriptionWorkError)) throw error
+    if ((params.strict || retainedPeriod) && !(error instanceof UnsettledSubscriptionWorkError))
+      throw error
     logger.error('Error in threshold billing check', {
       userId,
       workspaceId,

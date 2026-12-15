@@ -65,6 +65,7 @@ async function writeWorkflowModelUsage(
 ) {
   const { workflowId, workspaceId, executionId } = scope
   if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
+  const owner = scope.requestLease?.stop
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -98,7 +99,12 @@ async function writeWorkflowModelUsage(
       if (result === 'renew') scope.requestLease?.stop?.(attemptId)
       return { cost: previous.cost!, needsSettlement: Boolean(execution.endedAt || data.pause) }
     }
-    if (result === 'renew' && (previous?.pendingUntil ?? 0) <= Date.now()) return
+    if (
+      result === 'renew' &&
+      (owner !== scope.requestLease?.stop ||
+        (previous?.pendingUntil ?? 0) <= Date.now() + REQUEST_RENEWAL_MS)
+    )
+      return
     const completed = result === 'renew' ? undefined : result
     const cost: NativeCost = {
       ...(completed?.cost ?? { status: 'unavailable' }),

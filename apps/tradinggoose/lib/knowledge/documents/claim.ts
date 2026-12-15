@@ -286,7 +286,11 @@ async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: stri
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
     return rows
   })
-  for (const row of retired) await closeDocumentUsage(boundPayload(row)?.billingContext)
+  const results = await Promise.allSettled(
+    retired.map((row) => closeDocumentUsage(boundPayload(row)?.billingContext))
+  )
+  const failure = results.find((result) => result.status === 'rejected')
+  if (failure) throw failure.reason
   return retired.length
 }
 

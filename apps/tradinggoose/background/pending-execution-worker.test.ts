@@ -216,26 +216,6 @@ const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number
     signal: new AbortController().signal,
   })
 
-it.each(['workload', 'supervisor', 'failure'])(
-  'reaches retained settlement on a repeated %s completion after capacity is gone',
-  async (path) => {
-    mocks.getProcessingPendingExecution.mockResolvedValue(null)
-    const billingContext = { actorUserId: 'actor', scopeId: 'original' } as any
-    const payload = {
-      pendingExecutionId: 'retired',
-      executionType: 'workflow' as const,
-      billingScopeId: 'original',
-      billingScopeType: 'user',
-      billingContext,
-    }
-    const worker = await import('./pending-execution-worker')
-    if (path === 'workload') await worker.executePendingExecutionRun(payload)
-    else if (path === 'supervisor') await worker.executePendingExecution(payload)
-    else await worker.finalizePendingExecutionRunFailure(payload, new Error('retry'), Date.now())
-    expect(mocks.completePendingExecution).toHaveBeenCalledWith({ ...payload, wake: false })
-  }
-)
-
 describe('pending execution worker', () => {
   it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
     'O2 acknowledges a cancelled %s supervisor before child dispatch while its owner read is held',
@@ -379,6 +359,27 @@ describe('pending execution worker', () => {
     mocks.recoverWorkflowCheckpointSegment.mockResolvedValue(false)
     mocks.reconcileWorkflowCheckpointChildren.mockResolvedValue(undefined)
   })
+
+  it.each(['workload', 'supervisor', 'failure'])(
+    'reaches retained settlement on a repeated %s completion after capacity is gone',
+    async (path) => {
+      const payload = {
+        pendingExecutionId: 'retired',
+        executionType: 'workflow' as const,
+        billingScopeId: 'original',
+        billingScopeType: 'user',
+        billingContext: { actorUserId: 'actor', scopeId: 'original' } as any,
+      }
+      const worker = await import('./pending-execution-worker')
+      if (path === 'workload') await executePendingExecutionRun(payload)
+      else if (path === 'supervisor') await worker.executePendingExecution(payload)
+      else await worker.finalizePendingExecutionRunFailure(payload, new Error('retry'), Date.now())
+      expect(mocks.completePendingExecution).toHaveBeenCalledExactlyOnceWith({
+        ...payload,
+        wake: false,
+      })
+    }
+  )
 
   it('executes exactly the claimed row and releases capacity', async () => {
     const row = processingRow()
