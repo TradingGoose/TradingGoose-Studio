@@ -14,6 +14,7 @@ import {
   accrueUserUsageCost,
   assertSubscriptionWorkSettled,
   getSubscriptionUsagePeriods,
+  snapshotSubscriptionUsage,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
@@ -22,6 +23,7 @@ import { handleCopilotWorkerOperation } from '@/lib/copilot/agent/worker-server'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { completePendingExecution } from '@/lib/execution/pending-execution'
 import { executeFunctionRequest, recoverFunctionRequest } from '@/lib/function/execution'
+import { executionLogger } from '@/lib/logs/execution/logger'
 import type { NativeCost } from '@/lib/mastra/usage'
 import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the-loop/notifications'
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
@@ -1342,6 +1344,8 @@ it.each([undefined, 'parallel-2', 'approval-2'])(
     const block = ctx.workflow.blocks[1]
     ctx.workflow.loops.loop = { id: 'loop', nodes: [block.id], iterations: 3 }
     ctx.loopIterations.set('loop', 2)
+    const rollback = !currentVirtualBlockId
+    const payment = currentVirtualBlockId === 'parallel-2'
     const context = {
       ...actorContext(),
       workspaceId: 'ws',
@@ -1350,6 +1354,7 @@ it.each([undefined, 'parallel-2', 'approval-2'])(
     f.tables.workflow_execution_logs.push({
       id: 'log',
       executionId: ctx.executionId,
+      endedAt: payment ? new Date() : null,
       workflowId: 'wf',
       workspaceId: 'ws',
       trigger: 'manual',
@@ -1358,7 +1363,7 @@ it.each([undefined, 'parallel-2', 'approval-2'])(
         billing: {
           context,
           counted: true,
-          quote: { enabled: true, baseCharge: 0, modelMultiplier: 1 },
+          quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
         },
       },
     })
@@ -1379,18 +1384,18 @@ it.each([undefined, 'parallel-2', 'approval-2'])(
     )
     vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
     vi.stubEnv('INTERNAL_API_SECRET', 'test-function-block-signature-secret')
+    if (rollback) f.failure = 'commit'
+    if (payment) {
+      await db.transaction((tx) => snapshotSubscriptionUsage(f.tables.subscription[0], tx))
+      f.tables.user_stats[0].currentPeriodCost = '4'
+      f.failure = 'payment'
+    }
+    let request!: NextRequest
+    let response!: Response
     const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const request = new NextRequest(new Request(input, init))
-      expect(request.nextUrl.pathname).toBe('/api/function/execute')
-      const token = await verifyInternalTokenDetailed(
-        request.headers.get('authorization')!.slice(7)
-      )
-      expect(token.workflowExecution).toMatchObject({
-        parentWorkflowId: 'wf',
-        parentExecutionId: 'parent',
-        parentBlockId: currentVirtualBlockId ?? 'block1:loop:2',
-      })
-      return functionPost(request)
+      request = new NextRequest(new Request(input, init))
+      response = await functionPost(new NextRequest(request.clone()))
+      return response.clone()
     })
     try {
       if (currentVirtualBlockId === 'approval-2') {
@@ -1415,12 +1420,64 @@ it.each([undefined, 'parallel-2', 'approval-2'])(
           ]
         )
       } else await new FunctionBlockHandler().execute(block, { code: 'return 1' }, ctx)
-      expect(f.tables.workflow_execution_logs[0].executionData.billing.accountedFunctionCost).toBe(
-        0.2
+      expect(request.nextUrl.pathname).toBe('/api/function/execute')
+      const token = await verifyInternalTokenDetailed(
+        request.headers.get('authorization')!.slice(7)
       )
-      expect(f.tables.user_stats[0].currentPeriodCost).toBeCloseTo(13.2)
+      expect(token.workflowExecution).toMatchObject({
+        parentWorkflowId: 'wf',
+        parentExecutionId: 'parent',
+        parentBlockId: currentVirtualBlockId ?? 'block1:loop:2',
+      })
+      const result = await response.json()
+      expect(result).toMatchObject({
+        success: true,
+        requestId: expect.any(String),
+        output: { result: { completed: 1 }, stdout: 'saved output' },
+      })
+      const saved = () => f.tables.idempotency_key[0].result
+      expect(saved()).toMatchObject({
+        accounted: !rollback,
+        settled: !rollback && !payment,
+        cost: 0.2,
+        response: { statusCode: 200, body: result },
+      })
+      const body = JSON.stringify({ ...(await request.json()), requestId: result.requestId })
+      const replay = () =>
+        functionPost(
+          new NextRequest(request.url, {
+            method: 'POST',
+            headers: request.headers,
+            body,
+          })
+        )
+      f.tables.workflow = []
+      f.canWrite = false
+      expect((await replay()).status).toBe(409)
+      expect(saved().accounted).toBe(!rollback)
+      if (rollback) {
+        vi.mocked(checkInternalAuth).mockImplementationOnce(auth.checkInternalAuth)
+        expect(await (await replay()).json()).toEqual(result)
+        expect(saved().accounted).toBe(false)
+        f.failure = ''
+        await executionLogger.settleWorkflowExecutionUsage('parent')
+        expect(f.tables.workflow_execution_logs[0].executionData.billing.accountedCost).toBe(0.25)
+        f.tables.workflow_execution_logs = []
+        await recover()
+        expect(saved().settled).toBe(true)
+      }
+      vi.mocked(checkInternalAuth).mockImplementationOnce(auth.checkInternalAuth)
+      const [retry] = await Promise.all([replay(), recover()])
+      expect(await retry.json()).toEqual(result)
+      expect(saved().settled).toBe(true)
+      expect(f.tables.user_stats[0].totalCost).toBeCloseTo(13.45)
+      if (payment) {
+        expect(f.items.map((item) => item.amount)).toEqual([845])
+        expect(receipt().settled).toBe(true)
+        expect(f.tables.user_stats[0].currentPeriodCost).toBe('4')
+      } else expect(f.tables.user_stats[0].currentPeriodCost).toBeCloseTo(13.45)
       expect(f.tables.organization_billing_ledger).toEqual([])
-      expect(f.tables.idempotency_key).toEqual([])
+      expect(f.runtime).toHaveBeenCalledOnce()
     } finally {
       transport.mockRestore()
       vi.unstubAllEnvs()

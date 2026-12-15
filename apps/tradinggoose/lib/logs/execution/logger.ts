@@ -316,49 +316,11 @@ export class ExecutionLogger {
     return completedLog
   }
 
-  async recordWorkflowFunctionUsage(
-    executionId: string,
-    actorUserId: string,
-    requestId: string,
-    cost: number
-  ) {
-    await db.transaction(async (tx) => {
-      const [row] = await tx
-        .select()
-        .from(workflowExecutionLogs)
-        .where(
-          and(
-            eq(workflowExecutionLogs.executionId, executionId),
-            sql`${workflowExecutionLogs.executionData}->'environment'->>'userId' = ${actorUserId}`
-          )
-        )
-        .for('update')
-      if (!row) throw new Error('Workflow function billing receipt not found')
-      const data = row.executionData as Record<string, any>
-      const billing = data.billing as ExecutionBilling
-      const previous = billing.functionUsage?.[requestId]
-      if (previous !== undefined && previous !== cost)
-        throw new Error('Function charge identity changed')
-      await tx
-        .update(workflowExecutionLogs)
-        .set({
-          executionData: {
-            ...data,
-            billing: {
-              ...billing,
-              functionUsage: { ...billing.functionUsage, [requestId]: cost },
-            },
-          },
-        })
-        .where(eq(workflowExecutionLogs.id, row.id))
-    })
-    await this.settleWorkflowExecutionUsage(executionId)
-  }
-
   /** Settle cumulative work, never execution state. Caller-owned transactions notify after commit. */
   async settleWorkflowExecutionUsage(
     executionId: string,
-    transaction?: UsageTransaction
+    transaction?: UsageTransaction,
+    functionActorId?: string
   ): Promise<UsageReceipt | undefined> {
     const settle = async (tx: UsageTransaction): Promise<UsageReceipt | undefined> => {
       const [row] = await tx
@@ -367,8 +329,13 @@ export class ExecutionLogger {
         .where(eq(workflowExecutionLogs.executionId, executionId))
         .limit(1)
         .for('update')
+      // A measured Function can outlive its parent log. Its own receipt still owns the charge.
+      if (!row && functionActorId) return
       if (!row) throw new Error(`Workflow log not found for execution ${executionId}`)
       const data = row.executionData as Record<string, any>
+      const actor = readExecutionActorUserId(data)
+      if (functionActorId && actor !== functionActorId)
+        throw new Error('Workflow function billing receipt not found')
       const billing: ExecutionBilling = data.billing
       const context = restoreBillingContext(billing.context)
       const quote = billing.quote!
@@ -378,19 +345,10 @@ export class ExecutionLogger {
       const charge = cost.baseExecutionCharge + (cost.modelCost ?? 0)
       const costDelta = Math.max(0, charge - (billing.accountedCost ?? 0))
       const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
-      const functionCost = Object.values(billing.functionUsage ?? {}).reduce(
-        (sum, value) => sum + value,
-        0
-      )
-      const functionDelta = Math.max(0, functionCost - (billing.accountedFunctionCost ?? 0))
       let receipt: UsageReceipt | undefined = context
         ? { context, workflowId: row.workflowId }
         : undefined
-      if (
-        context &&
-        quote.enabled &&
-        (costDelta > 0 || functionDelta > 0 || tokenDelta > 0 || !billing.counted)
-      ) {
+      if (context && quote.enabled && (costDelta > 0 || tokenDelta > 0 || !billing.counted)) {
         const counters = {
           manual: ['totalManualExecutions', 'total_manual_executions'],
           api: ['totalApiCalls', 'total_api_calls'],
@@ -401,7 +359,7 @@ export class ExecutionLogger {
         const [counter, column] = counters[row.trigger as ExecutionTrigger['type']]
         const accrued = await accrueUserUsageCost(
           {
-            userId: readExecutionActorUserId(data) ?? context.billingUserId,
+            userId: actor ?? context.billingUserId,
             workspaceId: row.workspaceId,
             workflowId: row.workflowId,
             billingContext: context,
@@ -420,30 +378,13 @@ export class ExecutionLogger {
           tx
         )
         if (!accrued) throw new Error('Workflow usage billing ledger is missing')
-        if (functionDelta > 0) {
-          const functionUsage = await accrueUserUsageCost(
-            {
-              userId: context.actorUserId!,
-              workspaceId: row.workspaceId,
-              workflowId: row.workflowId,
-              billingContext: context,
-              cost: functionDelta,
-              skipThresholdBilling: true,
-              reason: 'function_execution',
-            },
-            tx
-          )
-          if (!functionUsage) throw new Error('Function usage billing ledger is missing')
-          accrued.currentUsageAfter = functionUsage.currentUsageAfter
-          billing.accountedFunctionCost = functionCost
-        }
         billing.accountedCost = (billing.accountedCost ?? 0) + costDelta
         billing.accountedTokens = (billing.accountedTokens ?? 0) + tokenDelta
         billing.counted = true
         receipt = {
           context,
           workflowId: row.workflowId,
-          accrued: { costDelta: costDelta + functionDelta, ...accrued },
+          accrued: { costDelta, ...accrued },
         }
       }
       await tx

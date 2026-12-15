@@ -1058,53 +1058,36 @@ describe('canonical workflow usage settlement', () => {
   })
 })
 
-it('retains a separately measured Function charge through a failed workflow settlement and retry', async () => {
-  state.failLedger = true
+it('rejects Function settlement for another workflow actor', async () => {
   await expect(
-    logger.recordWorkflowFunctionUsage('execution', 'actor', 'function-request', 0.5)
-  ).rejects.toThrow('ledger unavailable')
-  expect(state.log.executionData.billing.functionUsage).toEqual({ 'function-request': 0.5 })
-  expect(state.log.executionData.billing.accountedFunctionCost).toBeUndefined()
-  state.failLedger = false
-  await logger.settleWorkflowExecutionUsage('execution')
-  await logger.recordWorkflowFunctionUsage('execution', 'actor', 'function-request', 0.5)
-  expect(state.log.executionData.billing.accountedFunctionCost).toBe(0.5)
-  expect(state.log.executionData.billing.accountedCost).toBe(2.25)
-  expect(state.ledgers.user).toMatchObject({ totalCost: 2.75 })
-  await expect(
-    logger.recordWorkflowFunctionUsage('execution', 'other', 'function-request', 1)
+    db.transaction((tx) => logger.settleWorkflowExecutionUsage('execution', tx, 'other'))
   ).rejects.toThrow('receipt not found')
 })
 
-it.each(['model', 'Function'])(
-  'retains measured %s charges when final payment fails and retries without accruing twice',
-  async (source) => {
-    state.context.subscription = {
-      id: 'subscription',
-      stripeSubscriptionId: 'sub_original',
-      tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
-    }
-    state.log.executionData.billing.context = structuredClone(state.context)
-    if (source === 'model') await beginWorkflowModelUsage(usageScope, 'late')
-    state.log.endedAt = new Date()
-    state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
-    const complete = () =>
-      source === 'model'
-        ? recordModelUsage(
-            usageScope,
-            { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
-            { total: 0.5, status: 'reported' },
-            'late'
-          )
-        : logger.recordWorkflowFunctionUsage('execution', 'actor', 'late', 0.5)
-    await expect(complete()).rejects.toThrow('final payment failed')
-    const accounted = structuredClone(state.ledgers)
-    await complete()
-    expect(state.ledgers).toEqual(accounted)
-    expect(state.ledgers.user?.totalCost).toBe(2.75)
-    expect(state.threshold).toHaveBeenCalledTimes(2)
-    expect(
-      state.threshold.mock.lastCall?.[0].billingContext.subscription.stripeSubscriptionId
-    ).toBe('sub_original')
+it('retains measured model charges when final payment fails and retries without accruing twice', async () => {
+  state.context.subscription = {
+    id: 'subscription',
+    stripeSubscriptionId: 'sub_original',
+    tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
   }
-)
+  state.log.executionData.billing.context = structuredClone(state.context)
+  await beginWorkflowModelUsage(usageScope, 'late')
+  state.log.endedAt = new Date()
+  state.threshold.mockRejectedValueOnce(new Error('final payment failed'))
+  const complete = () =>
+    recordModelUsage(
+      usageScope,
+      { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
+      { total: 0.5, status: 'reported' },
+      'late'
+    )
+  await expect(complete()).rejects.toThrow('final payment failed')
+  const accounted = structuredClone(state.ledgers)
+  await complete()
+  expect(state.ledgers).toEqual(accounted)
+  expect(state.ledgers.user?.totalCost).toBe(2.75)
+  expect(state.threshold).toHaveBeenCalledTimes(2)
+  expect(state.threshold.mock.lastCall?.[0].billingContext.subscription.stripeSubscriptionId).toBe(
+    'sub_original'
+  )
+})

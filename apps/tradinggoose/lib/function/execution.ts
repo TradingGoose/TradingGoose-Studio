@@ -19,6 +19,7 @@ import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/opera
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
+import { executionLogger } from '@/lib/logs/execution/logger'
 import { resolveCodeVariables } from '@/app/api/function/code-resolution'
 import { executeFunctionWithRuntimeGate } from '@/app/api/function/e2b-execution'
 import {
@@ -68,6 +69,7 @@ export type FunctionExecutionResponse = {
 
 type FunctionReceipt = {
   fingerprint: string
+  executionId?: string
   workflowId?: string | null
   billingContext: WorkspaceBillingContext
   cost: number
@@ -99,26 +101,49 @@ function invocationFingerprint({
     .digest('hex')
 }
 
-export function recoverFunctionRequest(payload: FunctionExecutionPayload) {
-  return settleFunctionUsage(receiptKey(payload), payload)
+const receiptWhere = (key: string) =>
+  and(eq(idempotencyKey.namespace, 'function-execution'), eq(idempotencyKey.key, key))
+
+async function deliverFunctionResult(key: string, receipt: FunctionReceipt) {
+  if (!receipt.settled) {
+    try {
+      await settleFunctionUsage(key)
+    } catch (error) {
+      if (!receipt.executionId) throw error
+      // The scheduled retry owns outstanding billing. The block must not repeat its side effects.
+      logger.error('Workflow Function settlement pending', {
+        requestId: receipt.response.body.requestId,
+        error,
+      })
+    }
+  }
+  return receipt.response
 }
 
-/** Scheduled recovery has only the receipt key. Client replays must also match the invocation. */
-export async function settleFunctionUsage(key: string, payload?: FunctionExecutionPayload) {
-  const where = and(eq(idempotencyKey.namespace, 'function-execution'), eq(idempotencyKey.key, key))
+export async function recoverFunctionRequest(payload: FunctionExecutionPayload) {
+  const key = receiptKey(payload)
+  const [row] = await db.select().from(idempotencyKey).where(receiptWhere(key)).limit(1)
+  if (!row) return null
+  const receipt = row.result as FunctionReceipt
+  if (payload.workflowId && !payload.workspaceId) {
+    if (!receipt.billingContext.workspaceId) return null
+    payload = { ...payload, workspaceId: receipt.billingContext.workspaceId }
+  }
+  if (receipt.fingerprint !== invocationFingerprint(payload))
+    throw Object.assign(new Error('Function request ID belongs to another invocation'), {
+      status: 409,
+    })
+  return deliverFunctionResult(key, receipt)
+}
+
+export async function settleFunctionUsage(key: string) {
+  const where = receiptWhere(key)
   const receipt = await db.transaction(async (tx) => {
     const [row] = await tx.select().from(idempotencyKey).where(where).for('update')
-    if (!row) return null
+    if (!row) return
     const recorded = row.result as FunctionReceipt
+    if (recorded.settled) return
     const billingContext = restoreBillingContext(recorded.billingContext)!
-    if (payload?.workflowId && !payload.workspaceId) {
-      if (!billingContext.workspaceId) return null
-      payload = { ...payload, workspaceId: billingContext.workspaceId }
-    }
-    if (payload && recorded.fingerprint !== invocationFingerprint(payload))
-      throw Object.assign(new Error('Function request ID belongs to another invocation'), {
-        status: 409,
-      })
     const scope = {
       userId: billingContext.actorUserId ?? billingContext.billingUserId,
       workspaceId: billingContext.workspaceId,
@@ -126,6 +151,9 @@ export async function settleFunctionUsage(key: string, payload?: FunctionExecuti
       billingContext,
     }
     if (recorded.accounted) return { result: recorded, scope }
+    const parent = recorded.executionId
+      ? await executionLogger.settleWorkflowExecutionUsage(recorded.executionId, tx, scope.userId)
+      : undefined
     const accrued = await accrueUserUsageCost(
       { ...scope, cost: recorded.cost, reason: 'function_execution', skipThresholdBilling: true },
       tx
@@ -133,18 +161,29 @@ export async function settleFunctionUsage(key: string, payload?: FunctionExecuti
     if (!accrued) throw new Error('Function usage billing ledger is missing')
     const result = { ...recorded, accounted: true }
     await tx.update(idempotencyKey).set({ result }).where(where)
-    return { result, scope }
+    return {
+      result,
+      scope,
+      accrued: {
+        ...accrued,
+        currentUsageBefore: parent?.accrued?.currentUsageBefore ?? accrued.currentUsageBefore,
+        costDelta: (parent?.accrued?.costDelta ?? 0) + recorded.cost,
+      },
+    }
   })
-  if (!receipt) return null
-  const { result, scope } = receipt
-  if (!result.settled) {
-    await checkAndBillOverageThreshold(scope)
-    await db
-      .update(idempotencyKey)
-      .set({ result: { ...result, settled: true } })
-      .where(where)
-  }
-  return result.response
+  if (!receipt) return
+  const { result, scope, accrued } = receipt
+  if (result.executionId && accrued)
+    await executionLogger.notifyWorkflowUsage({
+      context: scope.billingContext,
+      workflowId: scope.workflowId ?? null,
+      accrued,
+    })
+  else await checkAndBillOverageThreshold(scope)
+  await db
+    .update(idempotencyKey)
+    .set({ result: { ...result, settled: true } })
+    .where(where)
 }
 
 function calculateFunctionExecutionCost(params: {
@@ -338,33 +377,20 @@ export async function executeFunctionRequest(
       })
     }
     const complete = async (response: FunctionExecutionResponse) => {
-      if (billingContext && functionExecutionCost > 0) {
-        if (payload.executionId) {
-          const { executionLogger } = await import('@/lib/logs/execution/logger')
-          await executionLogger.recordWorkflowFunctionUsage(
-            payload.executionId,
-            payload.userId,
-            requestId,
-            functionExecutionCost
-          )
-        } else {
-          await db.insert(idempotencyKey).values({
-            namespace: 'function-execution',
-            key: receiptKey(payload),
-            result: {
-              fingerprint: invocationFingerprint(payload),
-              workflowId,
-              billingContext,
-              cost: functionExecutionCost,
-              response,
-              accounted: false,
-              settled: false,
-            } satisfies FunctionReceipt,
-          })
-          await recoverFunctionRequest(payload)
-        }
+      if (!billingContext || functionExecutionCost <= 0) return response
+      const key = receiptKey(payload)
+      const result: FunctionReceipt = {
+        fingerprint: invocationFingerprint(payload),
+        executionId: payload.executionId,
+        workflowId,
+        billingContext,
+        cost: functionExecutionCost,
+        response,
+        accounted: false,
+        settled: false,
       }
-      return response
+      await db.insert(idempotencyKey).values({ namespace: 'function-execution', key, result })
+      return deliverFunctionResult(key, result)
     }
 
     if (!runtimeExecution.success) {

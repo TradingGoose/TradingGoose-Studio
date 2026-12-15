@@ -292,8 +292,8 @@ describe('logs cleanup route', () => {
         executionData: {
           billing: {
             context: { billingUserId: 'user-1' },
-            functionUsage: { late: 4 },
-            accountedFunctionCost: 0,
+            nativeUsage: { late: { cost: { total: 4, status: 'reported' } } },
+            accountedCost: 0,
           },
         },
         files: [
@@ -309,7 +309,7 @@ describe('logs cleanup route', () => {
       mockOldLogsLimit.mockImplementation(async () => (retained ? [log] : []))
       mockFreshLog.mockImplementation(async () => structuredClone([log]))
       mockSettle.mockImplementation(async () => {
-        log.executionData.billing.accountedFunctionCost = 4
+        log.executionData.billing.accountedCost = 4
       })
       mockDeleteReturning.mockImplementation(async () => {
         retained = false
@@ -331,7 +331,7 @@ describe('logs cleanup route', () => {
         expect(mockNativeCleanup).not.toHaveBeenCalled()
       if (failure === 'settlement') {
         expect(mockDeleteFile).not.toHaveBeenCalled()
-        expect(log.executionData.billing.accountedFunctionCost).toBe(0)
+        expect(log.executionData.billing.accountedCost).toBe(0)
       }
 
       const second = await GET(new NextRequest('http://localhost/api/logs/cleanup'))
@@ -340,7 +340,7 @@ describe('logs cleanup route', () => {
       expect(finished.complete).toBe(true)
       expect(retained).toBe(false)
       expect(mockSettle.mock.calls).toEqual([['execution-1'], ['execution-1']])
-      expect(log.executionData.billing.accountedFunctionCost).toBe(4)
+      expect(log.executionData.billing.accountedCost).toBe(4)
       expect(mockDeleteFile.mock.calls).toEqual(
         Array.from({ length: failure === 'settlement' ? 1 : 2 }, () => [
           { key, context: 'execution' },
@@ -361,19 +361,19 @@ describe('logs cleanup route', () => {
         executionData: {
           billing: {
             context: { billingUserId: 'user-1' },
-            functionUsage: { late: 0 },
-            accountedFunctionCost: 0,
+            nativeUsage: { late: { cost: { total: 0, status: 'reported' } } },
+            accountedCost: 0,
           },
         },
       }
       const recordCharge = () => {
-        log.executionData.billing.functionUsage.late = 4
+        log.executionData.billing.nativeUsage.late.cost.total = 4
       }
       mockOldLogsLimit.mockImplementation(async () => structuredClone([log]))
       mockFreshLog.mockImplementation(async () => structuredClone([log]))
       mockSettle.mockImplementation(async () => {
-        log.executionData.billing.accountedFunctionCost =
-          log.executionData.billing.functionUsage.late
+        log.executionData.billing.accountedCost =
+          log.executionData.billing.nativeUsage.late.cost.total
       })
       if (timing === 'before snapshot')
         mockFreshLog.mockImplementationOnce(async () => {
@@ -396,10 +396,10 @@ describe('logs cleanup route', () => {
       expect(result.results.enhancedLogs.deleted).toBe(0)
       expect(result.complete).toBe(false)
       if (timing === 'before snapshot') expect(mockNativeCleanup).not.toHaveBeenCalled()
-      expect(log.executionData.billing.accountedFunctionCost).toBe(0)
+      expect(log.executionData.billing.accountedCost).toBe(0)
       const retry = await GET(new NextRequest('http://localhost/api/logs/cleanup'))
       expect((await retry.json()).results.enhancedLogs.deleted).toBe(1)
-      expect(log.executionData.billing.accountedFunctionCost).toBe(4)
+      expect(log.executionData.billing.accountedCost).toBe(4)
     }
   )
 })

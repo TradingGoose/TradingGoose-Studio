@@ -147,8 +147,6 @@ export type ExecutionBilling = {
   accountedTokens?: number
   counted?: boolean
   nativeUsage?: Record<string, InferenceFacts & { pendingUntil?: number }>
-  functionUsage?: Record<string, number>
-  accountedFunctionCost?: number
 }
 export function executionCost(billing: ExecutionBilling) {
   const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
@@ -203,8 +201,6 @@ export function hasUnsettledWorkflowUsage(row: { endedAt: Date | null; execution
     Object.values(billing.nativeUsage ?? {}).some(
       (attempt) => !Object.hasOwn(attempt, 'tokens') && (attempt.pendingUntil ?? 0) > Date.now()
     ) ||
-    (executionCost(billing).availableTotal ?? 0) > (billing.accountedCost ?? 0) ||
-    Object.values(billing.functionUsage ?? {}).reduce((sum, cost) => sum + cost, 0) >
-      (billing.accountedFunctionCost ?? 0)
+    (executionCost(billing).availableTotal ?? 0) > (billing.accountedCost ?? 0)
   )
 }
