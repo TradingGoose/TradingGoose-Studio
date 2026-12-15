@@ -1,14 +1,10 @@
 import { db, member, permissions, user, workspace } from '@tradinggoose/db'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import {
-  buildWorkspaceAccessScope,
-  getManageableWorkspaces,
-  hasWorkspaceAdminAccess,
-} from '@/lib/permissions/utils'
+import { buildWorkspaceAccessScope, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
 import { toWorkspaceApiRecord, updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 
@@ -74,62 +70,23 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         )
       }
 
-      const manageableWorkspaces = await getManageableWorkspaces(session.user.id)
-      if (manageableWorkspaces.length === 0) {
-        return NextResponse.json({
-          success: true,
-          data: {
-            workspaces: [],
-            totalCount: 0,
-            filter: 'available',
-          },
+      const rows = await db
+        .select({
+          id: workspace.id,
+          name: workspace.name,
+          ownerId: workspace.ownerId,
+          billingOwnerType: workspace.billingOwnerType,
+          billingOwnerUserId: workspace.billingOwnerUserId,
+          billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
+          createdAt: workspace.createdAt,
         })
-      }
-
-      const manageableWorkspaceIds = manageableWorkspaces.map((item) => item.id)
-      const manageableWorkspaceOwnerIds = Array.from(
-        new Set(manageableWorkspaces.map((item) => item.ownerId))
-      )
-
-      const [workspaceRows, organizationOwnerMemberships] = await Promise.all([
-        db
-          .select({
-            id: workspace.id,
-            name: workspace.name,
-            ownerId: workspace.ownerId,
-            billingOwnerType: workspace.billingOwnerType,
-            billingOwnerUserId: workspace.billingOwnerUserId,
-            billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
-            createdAt: workspace.createdAt,
-          })
-          .from(workspace)
-          .where(inArray(workspace.id, manageableWorkspaceIds)),
-        db
-          .select({ userId: member.userId })
-          .from(member)
-          .where(
-            and(
-              eq(member.organizationId, organizationId),
-              inArray(member.userId, manageableWorkspaceOwnerIds)
-            )
-          ),
-      ])
-
-      const organizationOwnerIds = new Set(organizationOwnerMemberships.map((row) => row.userId))
-
-      const availableWorkspaces = workspaceRows
-        .filter((workspaceRow) => {
-          if (!organizationOwnerIds.has(workspaceRow.ownerId)) {
-            return false
-          }
-
-          return workspaceRow.billingOwnerType === 'user'
-        })
-        .map((workspaceRow) => ({
-          ...toWorkspaceApiRecord(workspaceRow),
-          isOwner: workspaceRow.ownerId === session.user.id,
-          canInvite: true,
-        }))
+        .from(workspace)
+        .where(and(eq(workspace.ownerId, session.user.id), eq(workspace.billingOwnerType, 'user')))
+      const availableWorkspaces = rows.map((row) => ({
+        ...toWorkspaceApiRecord(row),
+        isOwner: true,
+        canInvite: true,
+      }))
 
       logger.info('Retrieved organization-assignable workspaces', {
         organizationId,

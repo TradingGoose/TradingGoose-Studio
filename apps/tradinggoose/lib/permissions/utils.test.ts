@@ -6,7 +6,6 @@ import {
   assertActiveWorkspaceAccess,
   buildWorkspaceAccessScope,
   checkWorkspaceAccess,
-  getManageableWorkspaces,
   getUserEntityPermissions,
   getUsersWithPermissions,
   getWorkspaceById,
@@ -155,16 +154,6 @@ it.each(["a' OR 1=1", '', 'x'.repeat(10000), '🏢'])(
     if (userId) expect(sql).not.toContain(userId)
   }
 )
-
-it('uses the same admin rule to discover manageable workspaces', async () => {
-  const db = drizzle.mock()
-  select.mockImplementation((fields) => db.select(fields))
-  const { sql, params } = getManageableWorkspaces('A').toSQL()
-  expect(sql).toContain(`"workspace"."billing_owner_type" = 'user'`)
-  expect(sql).toContain("in ('owner', 'admin')")
-  expect(sql).toContain('else "permissions"."permission_type" end =')
-  expect(params).toContain('admin')
-})
 
 it('lists authority source from deduplicated workspace candidates without a global ON TRUE join', async () => {
   const store = drizzle.mock()

@@ -47,7 +47,6 @@ export async function getWorkspacePermission(
   userId: string,
   connection: PermissionStore = db
 ): Promise<PermissionType | null> {
-  if (ws.billingOwnerType === 'user' && ws.ownerId === userId) return 'admin'
   if (ws.billingOwnerType === 'organization') {
     const [membership] = await connection
       .select({ role: member.role })
@@ -58,6 +57,15 @@ export async function getWorkspacePermission(
       .limit(1)
     if (membership?.role === 'owner' || membership?.role === 'admin') return 'admin'
   }
+  return getIndependentWorkspacePermission(ws, userId, connection)
+}
+
+export async function getIndependentWorkspacePermission(
+  ws: Pick<WorkspaceRecord, 'id' | 'ownerId' | 'billingOwnerType'>,
+  userId: string,
+  connection: PermissionStore = db
+): Promise<PermissionType | null> {
+  if (ws.billingOwnerType === 'user' && ws.ownerId === userId) return 'admin'
   return getExplicitPermission(userId, 'workspace', ws.id, connection)
 }
 
@@ -201,19 +209,4 @@ export async function hasWorkspaceAdminAccess(
   connection: PermissionStore = db
 ): Promise<boolean> {
   return (await getUserEntityPermissions(userId, 'workspace', workspaceId, connection)) === 'admin'
-}
-
-export function getManageableWorkspaces(userId: string) {
-  const scope = buildWorkspaceAccessScope(userId, workspace.id)
-  return db
-    .select({
-      id: workspace.id,
-      name: workspace.name,
-      ownerId: workspace.ownerId,
-      accessType: sql<'owner' | 'direct'>`case when ${workspace.billingOwnerType} = 'user'
-        and ${workspace.ownerId} = ${userId} then 'owner' else 'direct' end`,
-    })
-    .from(workspace)
-    .leftJoin(permissions, scope.permissionJoin)
-    .where(eq(scope.permissionType, 'admin'))
 }

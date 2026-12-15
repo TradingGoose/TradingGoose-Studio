@@ -1,17 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMockRequest, mockAuth, mockConsoleLogger } from '@/app/api/__test-utils__/utils'
+import { createMockRequest, mockConsoleLogger } from '@/app/api/__test-utils__/utils'
 
 describe('Workspace Invitations API Route', () => {
-  const mockWorkspace = { id: 'workspace-1', name: 'Test Workspace' }
+  const mockWorkspace = {
+    id: 'workspace-1',
+    name: 'Test Workspace',
+    ownerId: 'creator',
+    billingOwnerType: 'organization' as const,
+    billingOwnerOrganizationId: 'team',
+  }
   const mockUser = { id: 'user-1', email: 'test@example.com' }
   const mockInvitation = { id: 'invitation-1', status: 'pending' }
 
-  let mockDbResults: any[] = []
+  let mockDbResults: unknown[][] = []
   let mockGetSession: any
   let mockInsertValues: any
   let mockSendEmail: any
   let mockHasWorkspaceAdminAccess: any
-  let mockCheckWorkspaceAccess: any
+  const grant = vi.fn()
+  const from = vi.fn()
 
   beforeEach(() => {
     vi.resetModules()
@@ -19,7 +26,6 @@ describe('Workspace Invitations API Route', () => {
 
     mockDbResults = []
     mockConsoleLogger()
-    mockAuth(mockUser)
 
     vi.doMock('crypto', () => ({
       randomUUID: vi.fn().mockReturnValue('mock-uuid-1234'),
@@ -32,12 +38,11 @@ describe('Workspace Invitations API Route', () => {
 
     mockInsertValues = vi.fn().mockResolvedValue(undefined)
     mockHasWorkspaceAdminAccess = vi.fn().mockResolvedValue(true)
-    mockCheckWorkspaceAccess = vi.fn().mockResolvedValue({ hasAccess: false })
+    vi.doMock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
     const mockDbChain = {
       select: vi.fn().mockReturnThis(),
-      from: vi.fn().mockReturnThis(),
+      from: from.mockReturnThis(),
       where: vi.fn().mockReturnThis(),
-      innerJoin: vi.fn().mockReturnThis(),
       leftJoin: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
       then: vi.fn().mockImplementation((callback: any) => {
@@ -46,35 +51,11 @@ describe('Workspace Invitations API Route', () => {
       }),
       insert: vi.fn().mockReturnThis(),
       values: mockInsertValues,
+      transaction: (write: (tx: object) => Promise<void>) => write({}),
     }
 
     vi.doMock('@tradinggoose/db', () => ({
       db: mockDbChain,
-    }))
-
-    vi.doMock('@tradinggoose/db/schema', () => ({
-      user: { id: 'user_id', email: 'user_email', name: 'user_name', image: 'user_image' },
-      workspace: { id: 'workspace_id', name: 'workspace_name', ownerId: 'owner_id' },
-      permissions: {
-        userId: 'user_id',
-        entityId: 'entity_id',
-        entityType: 'entity_type',
-        permissionType: 'permission_type',
-      },
-      workspaceInvitation: {
-        id: 'invitation_id',
-        workspaceId: 'workspace_id',
-        email: 'invitation_email',
-        status: 'invitation_status',
-        token: 'invitation_token',
-        inviterId: 'inviter_id',
-        role: 'invitation_role',
-        permissions: 'invitation_permissions',
-        expiresAt: 'expires_at',
-        createdAt: 'created_at',
-        updatedAt: 'updated_at',
-      },
-      permissionTypeEnum: { enumValues: ['admin', 'write', 'read'] as const },
     }))
 
     mockSendEmail = vi.fn().mockResolvedValue({
@@ -98,20 +79,75 @@ describe('Workspace Invitations API Route', () => {
       getBaseUrl: vi.fn().mockReturnValue('https://test.tradinggoose.ai'),
     }))
 
-    vi.doMock('@/lib/permissions/utils', () => ({
-      buildWorkspaceAccessScope: vi.fn(() => ({
-        permissionJoin: 'permission-join',
-        accessFilter: 'access-filter',
-      })),
-      checkWorkspaceAccess: mockCheckWorkspaceAccess,
+    vi.doMock('@/lib/permissions/utils', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('@/lib/permissions/utils')>()),
       hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
     }))
+  })
 
-    vi.doMock('drizzle-orm', () => ({
-      and: vi.fn().mockImplementation((...args) => ({ type: 'and', conditions: args })),
-      eq: vi.fn().mockImplementation((field, value) => ({ type: 'eq', field, value })),
-      inArray: vi.fn().mockImplementation((field, values) => ({ type: 'inArray', field, values })),
-    }))
+  it.each(['members', 'invitations'])(
+    'allows a derived admin without a stored row through %s POST',
+    async (route) => {
+      mockGetSession.mockResolvedValue({ user: { id: 'manager', name: 'Manager' } })
+      const { getWorkspacePermission } = await import('@/lib/permissions/utils')
+      mockDbResults = [[{ role: 'admin' }]]
+      expect(await getWorkspacePermission(mockWorkspace, mockUser.id)).toBe('admin')
+      const direct = route === 'members'
+      const { POST } = direct ? await import('../members/route') : await import('./route')
+      mockDbResults = [
+        [mockWorkspace],
+        ...(direct ? [[{ role: 'admin' }]] : []),
+        [mockUser],
+        [],
+        [],
+      ]
+      const response = await POST(
+        createMockRequest('POST', {
+          workspaceId: mockWorkspace.id,
+          [direct ? 'userEmail' : 'email']: mockUser.email,
+          permission: 'write',
+        })
+      )
+      expect(response.status).toBe(200)
+      const { permissions } = await import('@tradinggoose/db/schema')
+      expect(from).toHaveBeenCalledWith(permissions)
+      if (direct) {
+        expect(grant).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+          workspaceId: mockWorkspace.id,
+          userId: mockUser.id,
+          permissionType: 'write',
+        })
+        expect(mockInsertValues).not.toHaveBeenCalled()
+      } else {
+        expect(mockInsertValues).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            workspaceId: mockWorkspace.id,
+            email: mockUser.email,
+            permissions: 'write',
+          })
+        )
+        expect(mockSendEmail).toHaveBeenCalledOnce()
+        expect(grant).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it('rejects non-admin callers, existing grants and personal owners on direct add', async () => {
+    mockGetSession.mockResolvedValue({ user: { id: 'manager' } })
+    const { POST } = await import('../members/route')
+    const add = () =>
+      POST(createMockRequest('POST', { workspaceId: mockWorkspace.id, userEmail: mockUser.email }))
+    mockDbResults = [[mockWorkspace], [{ role: 'member' }], [{ permissionType: 'write' }]]
+    expect((await add()).status).toBe(403)
+    mockDbResults = [[mockWorkspace], [{ role: 'owner' }], [mockUser], [{ permissionType: 'read' }]]
+    expect((await add()).status).toBe(400)
+    mockDbResults = [
+      [{ ...mockWorkspace, billingOwnerType: 'user', ownerId: mockUser.id }],
+      [{ permissionType: 'admin' }],
+      [mockUser],
+    ]
+    expect((await add()).status).toBe(400)
+    expect(grant).not.toHaveBeenCalled()
   })
 
   describe('GET /api/workspaces/invitations', () => {
@@ -160,169 +196,74 @@ describe('Workspace Invitations API Route', () => {
   })
 
   describe('POST /api/workspaces/invitations', () => {
-    it('should return 401 when user is not authenticated', async () => {
+    const invitation = { workspaceId: mockWorkspace.id, email: mockUser.email }
+    const invite = async (body: object = invitation) => {
+      const { POST } = await import('./route')
+      return POST(createMockRequest('POST', body))
+    }
+
+    beforeEach(() => {
+      mockGetSession.mockResolvedValue({ user: { id: 'user-123', name: 'Test User' } })
+    })
+
+    it('rejects unauthenticated invitations', async () => {
       mockGetSession.mockResolvedValue(null)
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
+      const response = await invite()
       expect(response.status).toBe(401)
-      expect(data).toEqual({ error: 'Unauthorized' })
+      expect(await response.json()).toEqual({ error: 'Unauthorized' })
     })
 
-    it('should return 400 when workspaceId is missing', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', { email: 'test@example.com' })
-      const response = await POST(req)
-      const data = await response.json()
-
+    it.each([
+      [{ email: mockUser.email }, 'Workspace ID and email are required'],
+      [{ workspaceId: mockWorkspace.id }, 'Workspace ID and email are required'],
+      [
+        { ...invitation, permission: 'invalid' },
+        'Invalid permission: must be one of admin, write, read',
+      ],
+    ] as const)('rejects invalid invitation %j', async (body, error) => {
+      const response = await invite(body)
       expect(response.status).toBe(400)
-      expect(data).toEqual({ error: 'Workspace ID and email are required' })
+      expect(await response.json()).toEqual({ error })
     })
 
-    it('should return 400 when email is missing', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', { workspaceId: 'workspace-1' })
-      const response = await POST(req)
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
-      expect(data).toEqual({ error: 'Workspace ID and email are required' })
-    })
-
-    it('should return 400 when permission type is invalid', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-        permission: 'invalid-permission',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
-      expect(data).toEqual({
-        error: 'Invalid permission: must be one of admin, write, read',
-      })
-    })
-
-    it('should return 403 when user does not have admin permissions', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
+    it('requires workspace admin access', async () => {
       mockHasWorkspaceAdminAccess.mockResolvedValue(false)
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
+      const response = await invite()
       expect(response.status).toBe(403)
-      expect(data).toEqual({ error: 'You need admin permissions to invite users' })
+      expect(await response.json()).toEqual({ error: 'You need admin permissions to invite users' })
     })
 
-    it('should return 404 when workspace is not found', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-      mockDbResults = [
-        [], // Workspace not found
-      ]
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
+    it('returns 404 when the workspace is missing', async () => {
+      const response = await invite()
       expect(response.status).toBe(404)
-      expect(data).toEqual({ error: 'Workspace not found' })
+      expect(await response.json()).toEqual({ error: 'Workspace not found' })
     })
 
-    it('should return 400 when user already has workspace access', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-      mockCheckWorkspaceAccess.mockResolvedValue({ hasAccess: true })
-      mockDbResults = [
-        [mockWorkspace], // Workspace exists
-        [mockUser], // User exists
-      ]
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
+    it.each([
+      ['already has access to this workspace', [mockUser], [{ permissionType: 'read' }]],
+      ['has already been invited to this workspace', [], [mockInvitation]],
+    ] as const)('rejects duplicate invitations when the user %s', async (reason, users, rows) => {
+      mockDbResults = [[mockWorkspace], [...users], [...rows]]
+      const response = await invite()
       expect(response.status).toBe(400)
-      expect(data).toEqual({
-        error: 'test@example.com already has access to this workspace',
-        email: 'test@example.com',
+      expect(await response.json()).toEqual({
+        error: `${mockUser.email} ${reason}`,
+        email: mockUser.email,
       })
+      expect(mockInsertValues).not.toHaveBeenCalled()
+      expect(mockSendEmail).not.toHaveBeenCalled()
     })
 
-    it('should return 400 when invitation already exists', async () => {
-      mockGetSession.mockResolvedValue({ user: { id: 'user-123' } })
-      mockDbResults = [
-        [mockWorkspace], // Workspace exists
-        [], // User doesn't exist
-        [mockInvitation], // Invitation exists
-      ]
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
-      expect(response.status).toBe(400)
-      expect(data).toEqual({
-        error: 'test@example.com has already been invited to this workspace',
-        email: 'test@example.com',
-      })
-    })
-
-    it('should successfully create invitation and send email', async () => {
-      mockGetSession.mockResolvedValue({
-        user: { id: 'user-123', name: 'Test User', email: 'sender@example.com' },
-      })
-      mockDbResults = [
-        [mockWorkspace], // Workspace exists
-        [], // User doesn't exist
-        [], // No existing invitation
-      ]
-
-      const { POST } = await import('@/app/api/workspaces/invitations/route')
-      const req = createMockRequest('POST', {
-        workspaceId: 'workspace-1',
-        email: 'test@example.com',
-        permission: 'read',
-      })
-      const response = await POST(req)
-      const data = await response.json()
-
+    it('creates an invitation and emails the new user', async () => {
+      mockDbResults = [[mockWorkspace], [], []]
+      const response = await invite({ ...invitation, permission: 'read' })
       expect(response.status).toBe(200)
-      expect(data.success).toBe(true)
-      expect(data.invitation).toBeDefined()
-      expect(data.invitation.email).toBe('test@example.com')
-      expect(data.invitation.permissions).toBe('read')
-      expect(data.invitation.token).toBe('mock-uuid-1234')
-      expect(mockInsertValues).toHaveBeenCalled()
+      expect(await response.json()).toMatchObject({
+        success: true,
+        invitation: { email: mockUser.email, permissions: 'read', token: 'mock-uuid-1234' },
+      })
+      expect(mockInsertValues).toHaveBeenCalledOnce()
+      expect(mockSendEmail).toHaveBeenCalledOnce()
     })
   })
 })

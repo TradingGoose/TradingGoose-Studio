@@ -3,14 +3,16 @@ import { drizzle } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { getWorkspacePermission } from '@/lib/permissions/utils'
-import { DELETE } from './route'
+import { PATCH } from '@/app/api/workspaces/[id]/route'
+import { DELETE, GET, POST } from './route'
 
 const f = vi.hoisted(() => ({
   transaction: vi.fn(),
   socket: vi.fn(),
   query: vi.fn(),
   events: [] as string[],
-  currentTeam: 'team',
+  actor: 'manager',
+  currentTeam: 'team' as string | null,
   role: 'admin',
 }))
 vi.mock('@tradinggoose/db', async () => ({
@@ -18,15 +20,25 @@ vi.mock('@tradinggoose/db', async () => ({
   db: (await import('drizzle-orm/pg-proxy')).drizzle(f.query),
   organizationAdmissionDb: { transaction: f.transaction },
 }))
-vi.mock('@/lib/auth', () => ({ getSession: () => ({ user: { id: 'manager' } }) }))
-vi.mock('@/lib/billing/core/billing', () => ({}))
-vi.mock('@/lib/billing/tiers', () => ({}))
+vi.mock('@/lib/auth', () => ({ getSession: () => ({ user: { id: f.actor } }) }))
+vi.mock('@/lib/logs/execution/cleanup', () => ({}))
+vi.mock('@/lib/logs/execution/logger', () => ({}))
+vi.mock('@/lib/mastra/workflow-memory', () => ({}))
+vi.mock('@/lib/execution/pending-execution', () => ({}))
+vi.mock('@/lib/workspaces/service', () => ({}))
+vi.mock('@/lib/billing/core/billing', () => ({ getOrganizationSubscription: () => ({}) }))
+vi.mock('@/lib/billing/tiers', () => ({ isOrganizationSubscription: () => true }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'fixture' },
   getInternalRealtimeUrl: () => 'http://socket.test',
 }))
 
-const initial = ['ws', 'Workspace', 'original', 'organization', null, 'team']
+const workspace = () => [
+  'ws',
+  'Workspace',
+  'original',
+  ...(f.currentTeam ? ['organization', null, f.currentTeam] : ['user', 'original', null]),
+]
 const tx = drizzle(async (sql, params) => {
   if (sql.includes('pg_try_advisory_xact_lock')) {
     f.events.push(params[1])
@@ -38,25 +50,33 @@ const tx = drizzle(async (sql, params) => {
   }
   if (sql.includes('from "member"')) {
     f.events.push('authorize')
-    return { rows: [['manager', f.role]] }
+    expect(params).toEqual(['team', f.actor, 1])
+    return { rows: [[f.role]] }
   }
   if (sql.includes('from "workspace"')) {
     expect(sql).toContain('for update')
     f.events.push('lock')
-    return { rows: [[...initial.slice(0, 5), f.currentTeam]] }
+    return { rows: [workspace()] }
   }
   expect(sql).toContain('update "workspace"')
-  expect(params.slice(0, 3)).toEqual(['user', 'original', null])
-  f.events.push('release')
-  return { rows: [[...initial.slice(0, 3), ...params.slice(0, 3)]] }
+  expect(params.slice(0, 3)).toEqual(
+    f.currentTeam ? ['user', 'original', null] : ['organization', null, 'team']
+  )
+  f.events.push(f.currentTeam ? 'release' : 'assign')
+  f.currentTeam = f.currentTeam ? null : 'team'
+  return { rows: [workspace()] }
 })
 
 beforeEach(() => {
-  Object.assign(f, { events: [], currentTeam: 'team', role: 'admin' })
+  Object.assign(f, { events: [], actor: 'manager', currentTeam: 'team', role: 'admin' })
   f.query.mockImplementation(async (sql: string, params: unknown[]) => {
-    if (sql.includes('from "permissions"'))
+    if (sql.includes('from "permissions"')) {
+      if (params[0] === 'delegate') return { rows: [['admin']] }
       return { rows: params[0] === 'granted' ? [['write']] : [] }
-    return { rows: sql.includes('from "member"') ? [['id', 'admin']] : [initial] }
+    }
+    if (sql.includes('from "member"'))
+      return { rows: sql.startsWith('select "role"') ? [[f.role]] : [['id', f.role]] }
+    return { rows: [workspace()] }
   })
   f.transaction.mockImplementation(async (write) => {
     const result = await write(tx)
@@ -71,6 +91,57 @@ beforeEach(() => {
   vi.stubGlobal('fetch', f.socket)
 })
 afterEach(() => vi.unstubAllGlobals())
+
+it('lists only personal sources owned by the requesting team administrator', async () => {
+  const result = await GET(new NextRequest('http://localhost/workspaces?available=true'), {
+    params: Promise.resolve({ id: 'team' }),
+  })
+  expect(result.status).toBe(200)
+  const [sql, params] = f.query.mock.calls.at(-1)!
+  expect(sql).toContain('"workspace"."owner_id" =')
+  expect(sql).toContain('"workspace"."billing_owner_type" =')
+  expect(params).toEqual(['manager', 'user'])
+})
+
+it.each(['POST', 'PATCH'])(
+  '%s transfers only the acting team administrator’s own workspace',
+  async (method) => {
+    f.currentTeam = null
+    f.actor = 'delegate'
+    const assign = method === 'POST'
+    const transfer = () =>
+      (assign ? POST : PATCH)(
+        new NextRequest('http://localhost/workspaces', {
+          method,
+          body: JSON.stringify(
+            assign
+              ? { workspaceId: 'ws' }
+              : { billingOwner: { type: 'organization', organizationId: 'team' } }
+          ),
+        }),
+        { params: Promise.resolve({ id: assign ? 'team' : 'ws' }) }
+      )
+    const result = await transfer()
+    expect(result.status).toBe(400)
+    expect((await result.json()).error).toMatch(/own personal workspace/)
+    expect(f.socket).not.toHaveBeenCalled()
+    expect(f.events).toEqual([])
+    f.actor = 'original'
+    const assigned = await transfer()
+    expect(assigned.status).toBe(200)
+    if (!assign) expect((await assigned.json()).workspace.permissions).toBe('admin')
+    expect(f.events).toEqual([
+      'team',
+      'authorize',
+      'workspace:ws',
+      'drain',
+      'lock',
+      'authorize',
+      'assign',
+      'commit',
+    ])
+  }
+)
 
 const release = () =>
   DELETE(

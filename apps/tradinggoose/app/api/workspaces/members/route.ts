@@ -3,7 +3,11 @@ import { type permissionTypeEnum, user } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
-import { checkWorkspaceAccess, hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import {
+  getIndependentWorkspacePermission,
+  getWorkspaceById,
+  getWorkspacePermission,
+} from '@/lib/permissions/utils'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 
 type PermissionType = (typeof permissionTypeEnum.enumValues)[number]
@@ -35,10 +39,8 @@ export async function POST(req: Request) {
       )
     }
 
-    // Check if current user has admin permission for the workspace
-    const hasAdmin = await hasWorkspaceAdminAccess(session.user.id, workspaceId)
-
-    if (!hasAdmin) {
+    const workspace = await getWorkspaceById(workspaceId)
+    if (!workspace || (await getWorkspacePermission(workspace, session.user.id)) !== 'admin') {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
     }
 
@@ -53,8 +55,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 })
     }
 
-    const existingAccess = await checkWorkspaceAccess(workspaceId, targetUser.id)
-    if (existingAccess.hasAccess) {
+    if (await getIndependentWorkspacePermission(workspace, targetUser.id)) {
       return NextResponse.json(
         { error: 'User already has access to this workspace' },
         { status: 400 }

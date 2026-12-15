@@ -213,7 +213,7 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
       const target = await authorize()
       if (target instanceof NextResponse) return target
 
-      const mutate = async () => {
+      const mutate = async (workspaceIds: string[] = []) => {
         if (remove) {
           const [removed] = await tx
             .delete(member)
@@ -227,6 +227,7 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
               removedMemberId: memberId,
               removedBy: actorId,
               removedAt: new Date().toISOString(),
+              workspaceIds,
             },
           })
         }
@@ -239,7 +240,7 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
         return NextResponse.json({
           success: true,
           message: 'Member role updated successfully',
-          data: { id: updated.id, userId: updated.userId, role: updated.role, updatedBy: actorId },
+          data: { ...updated, updatedBy: actorId, workspaceIds },
         })
       }
       if (target.role !== 'admin' || role === 'admin') return mutate()
@@ -256,24 +257,26 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
         )
         .for('share')
       const rows = await tx
-        .select({ id: workspace.id })
+        .select({ id: workspace.id, needsDrain: notExists(retained) })
         .from(workspace)
         .where(
           and(
             eq(workspace.billingOwnerType, 'organization'),
-            eq(workspace.billingOwnerOrganizationId, organizationId),
-            notExists(retained)
+            eq(workspace.billingOwnerOrganizationId, organizationId)
           )
         )
-      if (!rows.length) return mutate()
+      // A retained writer keeps the socket, but still loses team administration.
+      const affected = rows.map((row) => row.id)
+      const workspaceIds = rows.filter((row) => row.needsDrain).map((row) => row.id)
+      if (!workspaceIds.length) return mutate(affected)
       return runYjsDrainFencedTransaction(
-        { workspaceIds: rows.map((row) => row.id) },
+        { workspaceIds },
         async () => {
           const current = await authorize()
           if (current instanceof NextResponse) return current
           if (current.id !== target.id)
             return NextResponse.json({ error: 'Membership changed' }, { status: 409 })
-          return mutate()
+          return mutate(affected)
         },
         tx
       )

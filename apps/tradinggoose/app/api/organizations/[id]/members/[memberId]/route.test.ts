@@ -44,8 +44,8 @@ const tx = drizzle(async (sql, params) => {
     expect(sql).toContain('not exists')
     expect(sql).toContain('"permissions"."entity_id" = "workspace"."id"')
     expect(sql).toContain('for share')
-    expect(params).toEqual(['organization', 'team', 'target', 'workspace', 'write', 'admin'])
-    return { rows: f.grant && params.slice(-2).includes(f.grant) ? [] : [['ws']] }
+    expect(params).toEqual(['target', 'workspace', 'write', 'admin', 'organization', 'team'])
+    return { rows: [['ws', !params.slice(2, 4).includes(f.grant)]] }
   }
   if (sql.startsWith('select')) {
     f.events.push('authorize')
@@ -96,6 +96,7 @@ it.each(['PUT', 'DELETE'] as const)(
       Object.assign(f, { role: 'admin', grant, events: [] })
       const result = await change(method)
       expect(result.status).toBe(200)
+      expect((await result.json()).data.workspaceIds).toEqual(['ws'])
       expect(f.events).toEqual([
         'organization',
         'authorize',

@@ -28,10 +28,7 @@ describe('workspace billing owner helpers', () => {
     billingOwnerUserId: 'owner',
     billingOwnerOrganizationId: null,
   }
-  const team = [
-    { userId: 'actor', role: 'admin' },
-    { userId: 'owner', role: 'member' },
-  ]
+  const team = [{ role: 'admin' }]
   const tx = {
     select: () => ({
       from: () => ({
@@ -71,6 +68,7 @@ describe('workspace billing owner helpers', () => {
   const transfer = () =>
     updateWorkspaceBillingOwner({
       ...identity,
+      actingUserId: initial.ownerId,
       billingOwner: { type: 'organization', organizationId: 'team' },
       updates: { name: 'Shared', allowPersonalApiKeys: false },
     })
@@ -105,16 +103,24 @@ describe('workspace billing owner helpers', () => {
       tx
     )
     expect(f.subscription).toHaveBeenCalledExactlyOnceWith('team', tx)
-    expect(f.access).toHaveBeenCalledExactlyOnceWith(initial, 'actor', tx)
+    expect(f.access).not.toHaveBeenCalled()
   })
 
-  it('rejects a nonmember owner, lost workspace authority or inactive team tier', async () => {
-    results.push([team[0]], team, [initial], team, team, [initial], team)
-    await expect(transfer()).rejects.toThrow(
-      'Workspace owner must belong to the billing organization'
+  it('rejects a missing or lost team role, stale ownership and inactive tier', async () => {
+    results.push(
+      [],
+      team,
+      [initial],
+      [{ role: 'member' }],
+      team,
+      [{ ...initial, ownerId: 'other' }],
+      team,
+      [initial],
+      team
     )
-    f.access.mockResolvedValueOnce('read')
-    await expect(transfer()).rejects.toThrow('Workspace admin access required')
+    await expect(transfer()).rejects.toThrow('Team owner or admin')
+    await expect(transfer()).rejects.toThrow('Team owner or admin')
+    await expect(transfer()).rejects.toThrow('Workspace ownership changed')
     f.subscription.mockResolvedValueOnce(null)
     await expect(transfer()).rejects.toThrow(
       'Organization must have an active organization billing tier'

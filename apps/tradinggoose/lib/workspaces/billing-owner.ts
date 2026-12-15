@@ -1,5 +1,5 @@
 import { member, subscription, workspace } from '@tradinggoose/db'
-import { and, eq, inArray, or } from 'drizzle-orm'
+import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
@@ -200,30 +200,23 @@ export async function updateWorkspaceBillingOwner(args: {
       'Only team admins can release a workspace to its original owner'
     )
 
+  if (billingOwner.type === 'organization' && workspaceOwnerId !== actingUserId)
+    throw new WorkspaceBillingOwnerUpdateError(
+      'Only your own personal workspace can be moved into a team'
+    )
+
   const organizationId =
     billingOwner.type === 'organization' ? billingOwner.organizationId : sourceOrganizationId
   return withOrganizationAdmission({ organizationId: organizationId ?? undefined }, async (tx) => {
     const requireTeamAccess = async () => {
       if (!organizationId) return
-      const members = await tx
-        .select({ userId: member.userId, role: member.role })
+      const [actor] = await tx
+        .select({ role: member.role })
         .from(member)
-        .where(
-          and(
-            eq(member.organizationId, organizationId),
-            inArray(member.userId, [actingUserId, workspaceOwnerId])
-          )
-        )
-      const actor = members.find((row) => row.userId === actingUserId)
+        .where(and(eq(member.organizationId, organizationId), eq(member.userId, actingUserId)))
+        .limit(1)
       if (!actor || !['owner', 'admin'].includes(actor.role))
         throw new WorkspaceBillingOwnerUpdateError('Team owner or admin access required')
-      if (
-        billingOwner.type === 'organization' &&
-        !members.some((row) => row.userId === workspaceOwnerId)
-      )
-        throw new WorkspaceBillingOwnerUpdateError(
-          'Workspace owner must belong to the billing organization'
-        )
     }
     const mutate = async () => {
       const [current] = await tx
@@ -234,17 +227,13 @@ export async function updateWorkspaceBillingOwner(args: {
       if (
         !current ||
         current.ownerId !== workspaceOwnerId ||
+        current.billingOwnerType !== (sourceOrganizationId ? 'organization' : 'user') ||
         current.billingOwnerOrganizationId !== sourceOrganizationId
       )
         throw new WorkspaceBillingOwnerUpdateError(
           'Workspace ownership changed; retry the operation'
         )
       await requireTeamAccess()
-      if (
-        !sourceOrganizationId &&
-        (await getWorkspacePermission(current, actingUserId, tx)) !== 'admin'
-      )
-        throw new WorkspaceBillingOwnerUpdateError('Workspace admin access required')
       if (billingOwner.type === 'organization') {
         if (
           !isOrganizationSubscription(
@@ -254,13 +243,13 @@ export async function updateWorkspaceBillingOwner(args: {
           throw new WorkspaceBillingOwnerUpdateError(
             'Organization must have an active organization billing tier before workspaces can bill to it'
           )
-      } else if (
-        !sourceOrganizationId &&
-        (await getWorkspacePermission(current, billingOwner.userId, tx)) !== 'admin'
-      ) {
-        throw new WorkspaceBillingOwnerUpdateError(
-          'Workspace billing owner user must have admin access'
-        )
+      } else if (!sourceOrganizationId) {
+        if ((await getWorkspacePermission(current, actingUserId, tx)) !== 'admin')
+          throw new WorkspaceBillingOwnerUpdateError('Workspace admin access required')
+        if ((await getWorkspacePermission(current, billingOwner.userId, tx)) !== 'admin')
+          throw new WorkspaceBillingOwnerUpdateError(
+            'Workspace billing owner user must have admin access'
+          )
       }
 
       const [updated] = await tx

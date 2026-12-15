@@ -17,7 +17,7 @@ import { sendEmail } from '@/lib/email/mailer'
 import { createLogger } from '@/lib/logs/console/logger'
 import {
   buildWorkspaceAccessScope,
-  checkWorkspaceAccess,
+  getIndependentWorkspacePermission,
   hasWorkspaceAdminAccess,
 } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -108,25 +108,23 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
 
-    // Check if the user is already a member
-    // First find if a user with this email exists
     const existingUser = await db
       .select()
       .from(user)
       .where(eq(user.email, email))
       .then((rows) => rows[0])
 
-    if (existingUser) {
-      const existingAccess = await checkWorkspaceAccess(workspaceId, existingUser.id)
-      if (existingAccess.hasAccess) {
-        return NextResponse.json(
-          {
-            error: `${email} already has access to this workspace`,
-            email,
-          },
-          { status: 400 }
-        )
-      }
+    if (
+      existingUser &&
+      (await getIndependentWorkspacePermission(workspaceDetails, existingUser.id))
+    ) {
+      return NextResponse.json(
+        {
+          error: `${email} already has access to this workspace`,
+          email,
+        },
+        { status: 400 }
+      )
     }
 
     // Check if there's already a pending invitation
