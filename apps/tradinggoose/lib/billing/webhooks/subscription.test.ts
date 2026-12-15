@@ -452,17 +452,16 @@ function fail(stage: string) {
     throw new Error(`${stage} failed`)
   }
 }
+const invoiceById = (id: string) => f.invoices.find((row) => row.id === id)
 function updateInvoice(id: string, values: Record<string, unknown>) {
-  const row = Object.assign(
-    f.invoices.find((invoice) => invoice.id === id),
-    values
-  )
+  const row = Object.assign(invoiceById(id), values)
   if (row.auto_advance)
     f.calls.push(
       row.collection_method === 'send_invoice' ? 'native notification' : 'automatic collection'
     )
   return row
 }
+const periodQuery = { customer: 'cus', created: { gte: 1767225600 }, limit: 100 }
 const stripe = {
   subscriptions: { retrieve: f.retrieve, list: async function* () {} },
   checkout: { sessions: { list: async function* () {} } },
@@ -470,13 +469,13 @@ const stripe = {
     retrieve: async () => ({ invoice_settings: { default_payment_method: f.customerMethod } }),
   },
   invoices: {
-    list: async function* () {
-      yield* f.invoices
-    },
-    retrieve: async (id: string) => f.invoices.find((row) => row.id === id),
+    list: vi.fn(({ customer, created }) =>
+      f.invoices.filter((i) => i.customer === customer && (!created || i.created >= created.gte))
+    ),
+    retrieve: vi.fn(invoiceById),
     create: async (values: any) => {
       fail('invoice')
-      const row = { id: `in_${f.invoices.length}`, status: 'draft', ...values }
+      const row = { id: `in_${f.invoices.length}`, status: 'draft', created: 1767225600, ...values }
       f.invoices.push(row)
       f.calls.push('invoice')
       fail('invoice acknowledgement')
@@ -624,6 +623,7 @@ beforeEach(() => {
     return {
       customer: 'cus',
       status: 'canceled',
+      items: { data: [{ current_period_start: 1772323200 }] },
       collection_method: 'charge_automatically',
       default_payment_method: f.method,
     }
@@ -913,23 +913,27 @@ it('closes a period with no unbilled overage without a payment lookup', async ()
   expect(receipt().settled).toBe(true)
 })
 
-it('skips acknowledged paid invoices while reconciling an unacknowledged payment', async () => {
+it('excludes older history and skips acknowledged invoices while recovering a late payment', async () => {
   f.tables.user_stats[0].billedOverageThisPeriod = '1'
   f.failure = 'payment acknowledgement'
   await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+  const late = f.invoices[0]
+  late.created = 1769904001
+  f.invoices.push({ ...late, id: 'prior', created: 1767225599 })
   for (let i = 1; i <= 100; i++) {
     const id = `paid_${i}`
     const metadata = {
-      ...f.invoices[0].metadata,
+      ...late.metadata,
       settlementKey: id,
       totalCents: String(i),
       amountCents: '1',
     }
-    f.invoices.push({ id, customer: 'cus', status: 'paid', metadata })
+    f.invoices.unshift({ ...late, id, metadata })
     f.items.push({ invoice: id, metadata, amount: 1 })
   }
   f.lines.mockClear()
   await handleStripeSubscriptionDeleted(event)
+  expect(stripe.invoices.list).toHaveBeenLastCalledWith(periodQuery)
   expect(f.lines).toHaveBeenCalledExactlyOnceWith('in_0')
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 8, invoiceId: 'in_0' })
 })
@@ -960,7 +964,9 @@ it.each([true, false])(
       expect(f.items).toHaveLength(1)
       return
     }
+    stripe.invoices.list.mockReturnValueOnce([])
     await handleStripeSubscriptionDeleted(event)
+    expect(stripe.invoices.retrieve).toHaveBeenCalledExactlyOnceWith('in_0')
     expect(f.items.map((i) => i.amount)).toEqual([800, 200])
     expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
   }
@@ -1588,6 +1594,7 @@ it.each([undefined, 'workflow', 'copilot'])(
     }
     expect(f.tables.user_stats[0].totalCost).toBe(15)
     expect(f.items.map((item) => item.amount)).toEqual([1000])
+    expect(stripe.invoices.list).toHaveBeenLastCalledWith(periodQuery)
     expect(f.invoices.map((invoice) => invoice.status)).toEqual(['paid'])
   }
 )

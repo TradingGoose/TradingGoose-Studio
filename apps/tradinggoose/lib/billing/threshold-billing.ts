@@ -1,10 +1,5 @@
 import { db } from '@tradinggoose/db'
-import {
-  organizationBillingLedger,
-  organizationMemberBillingLedger,
-  subscription as subscriptionTable,
-  userStats,
-} from '@tradinggoose/db/schema'
+import { organizationBillingLedger, organizationMemberBillingLedger } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
@@ -17,8 +12,9 @@ import {
   usesIndividualBillingLedger,
 } from '@/lib/billing/tiers'
 import {
+  lockUsageSubscription,
+  payerLedger,
   UnsettledSubscriptionWorkError,
-  type UsageMetadata,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import {
@@ -48,7 +44,13 @@ export async function createAndFinalizeOverageInvoice(
     invoiceId?: string
   }
 ): Promise<string> {
-  const stripeSub = await stripe.subscriptions.retrieve(params.stripeSubscriptionId)
+  // Standalone invoices can be created long after the captured usage period ends.
+  const { billingPeriod } = params.metadata
+  const [, subscriptionId, start] = /^([^:]+):([^Z]+Z):/.exec(billingPeriod) ?? []
+  const gte = Math.floor(Date.parse(start) / 1000)
+  if (subscriptionId !== params.stripeSubscriptionId || !Number.isFinite(gte))
+    throw new Error('Invalid overage billing period')
+  const stripeSub = await stripe.subscriptions.retrieve(subscriptionId)
   const method = stripeSub.default_payment_method
   let defaultPaymentMethod = typeof method === 'string' ? method : method?.id
   if (!defaultPaymentMethod) {
@@ -72,8 +74,7 @@ export async function createAndFinalizeOverageInvoice(
       !invoice.id ||
       !Number.isSafeInteger(amount) ||
       amount < 0 ||
-      (typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id) !==
-        params.customerId
+      (typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id) !== customer
     )
       throw new Error('Overage invoice identity or amount does not match')
     if (invoice.status === 'void') throw new Error('Overage invoice is not finalized')
@@ -86,7 +87,7 @@ export async function createAndFinalizeOverageInvoice(
     if (!hasItem)
       await stripe.invoiceItems.create(
         {
-          customer: params.customerId,
+          customer,
           invoice: invoice.id,
           amount,
           currency: 'usd',
@@ -112,12 +113,12 @@ export async function createAndFinalizeOverageInvoice(
   // Reconcile every known operation for this period before billing a newer measured total.
   // Native state survives an ambiguous response or a rolled-back local acknowledgement.
   const invoices = new Map<string, Stripe.Invoice>()
-  for await (const invoice of stripe.invoices.list({ customer: params.customerId, limit: 100 })) {
+  for await (const invoice of stripe.invoices.list({ customer, created: { gte }, limit: 100 })) {
     if (
       invoice.id &&
       invoice.metadata?.settlementKey &&
-      invoice.metadata.subscriptionId === params.stripeSubscriptionId &&
-      invoice.metadata.billingPeriod === params.metadata.billingPeriod
+      invoice.metadata.subscriptionId === subscriptionId &&
+      invoice.metadata.billingPeriod === billingPeriod
     )
       invoices.set(invoice.id, invoice)
   }
@@ -135,7 +136,7 @@ export async function createAndFinalizeOverageInvoice(
     billed = Math.max(billed, cumulative)
   }
   if (billed >= params.totalCents) return invoiceId
-  const key = `overage:${params.customerId}:${params.metadata.billingPeriod}:${params.totalCents}`
+  const key = `overage:${customer}:${billingPeriod}:${params.totalCents}`
   const metadata = {
     ...params.metadata,
     settlementKey: key,
@@ -144,7 +145,7 @@ export async function createAndFinalizeOverageInvoice(
   }
   const invoice = await stripe.invoices.create(
     {
-      customer: params.customerId,
+      customer,
       collection_method: stripeSub.collection_method,
       ...(stripeSub.collection_method === 'send_invoice'
         ? { days_until_due: stripeSub.days_until_due! }
@@ -204,13 +205,7 @@ export async function checkAndBillOverageThreshold(params: {
     const stripeSubscriptionId = subscription.stripeSubscriptionId
 
     await db.transaction(async (tx) => {
-      const [record] = await tx
-        .select()
-        .from(subscriptionTable)
-        .where(eq(subscriptionTable.id, subscription.id))
-        .for('update')
-      if (!record) throw new Error('Billing subscription disappeared')
-      const metadata = (record.metadata ?? {}) as UsageMetadata
+      const { metadata, seats } = await lockUsageSubscription(tx, subscription.id)
       const periodKey = usagePeriodKey(subscription)
       const retained = metadata.usageSettlements?.[periodKey]
       if (retained) {
@@ -232,10 +227,10 @@ export async function checkAndBillOverageThreshold(params: {
         billingContext.billingOwner.type === 'organization'
           ? billingContext.billingOwner.organizationId
           : null
-      const ledger = organizationId ? organizationBillingLedger : userStats
-      const owner = organizationId
-        ? eq(organizationBillingLedger.organizationId, organizationId)
-        : eq(userStats.userId, billingContext.billingUserId)
+      const { table: ledger, where: owner } = payerLedger(
+        organizationId ?? billingContext.billingUserId,
+        organizationId !== null
+      )
       const readLedger = () => tx.select().from(ledger).where(owner).limit(1).for('update')
       let [statsRecord] = await readLedger()
       if (!statsRecord && organizationId) {
@@ -264,7 +259,7 @@ export async function checkAndBillOverageThreshold(params: {
       // The locked subscription has the live pool size, even for work admitted before a seat edit.
       const usageAllowance = members
         ? getTierUsageAllowanceUsd(subscription.tier)
-        : getSubscriptionUsageAllowanceUsd({ tier: subscription.tier, seats: record.seats })
+        : getSubscriptionUsageAllowanceUsd({ tier: subscription.tier, seats })
       const currentPeriodCost = members
         ? members.reduce((total, row) => total + parseDecimal(row.currentPeriodCost), 0)
         : parseDecimal(statsRecord.currentPeriodCost)
