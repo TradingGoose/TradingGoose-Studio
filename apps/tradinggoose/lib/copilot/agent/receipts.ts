@@ -13,6 +13,7 @@ import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
+import { getNativeWorkflowsStore } from '@/lib/mastra/runtime'
 import type { NativeCost, NativeUsage } from '@/lib/mastra/usage'
 import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
@@ -91,6 +92,23 @@ export async function claimCopilotAdmission(
     ))
   )
     throw new NativeTargetError('This Copilot request was already admitted', 409)
+}
+
+/** Permanent admissions only hold their payer while the matching turn owns the thread. */
+export async function hasLiveCopilotUsage(organizationId: string, tx: Pick<typeof db, 'select'>) {
+  const admissions = await tx
+    .select({ id: verification.id, identifier: verification.identifier })
+    .from(verification)
+    .where(sql`case when ${verification.id} like 'copilot:admission:%' then
+      ${verification.value}::json->'billingContext'->'billingOwner'->>'organizationId' end = ${organizationId}`)
+  if (!admissions.length) return false
+  const workflows = await getNativeWorkflowsStore()
+  const threads = new Map(admissions.map(({ id, identifier }) => [id, identifier]))
+  for (const runId of new Set(threads.values())) {
+    const owner = await workflows.getRunOwnership({ runId })
+    if (owner?.live && threads.get(receiptId('admission', owner.ownerId)) === runId) return true
+  }
+  return false
 }
 
 /** Admission survives native snapshot cleanup and a successor conversation turn. */

@@ -1,5 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { RunFenceConflictError } from '@mastra/core/storage'
+import { db, organization } from '@tradinggoose/db'
+import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 import type { ModelUsageScope } from '@/lib/billing/model-usage'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
@@ -530,10 +532,20 @@ export async function handleCopilotWorkerOperation(
     return ownStudioTool(identity, CopilotWorkerToolInputSchema.parse(fields), signal)
   }
   if (operation === 'usage.allow') {
-    const usage = createModelUsageAccounting(await workerUsageScope(identity, signal))
+    const admitted = await workerUsageScope(identity, signal)
     await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
     assertCopilotAcceptingWork()
-    await usage.assertAllowed()
+    const payer = admitted.billingContext?.billingOwner
+    if (payer?.type === 'organization') {
+      // Wait for an earlier deletion. Later deletions will see this live thread owner.
+      const [team] = await db
+        .select({ id: organization.id })
+        .from(organization)
+        .where(eq(organization.id, payer.organizationId))
+        .for('share')
+      if (!team) throw new NativeTargetError('Copilot billing team no longer exists', 409)
+    }
+    await createModelUsageAccounting(admitted).assertAllowed()
     assertCopilotAcceptingWork()
   }
 }

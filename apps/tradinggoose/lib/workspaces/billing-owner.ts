@@ -35,7 +35,7 @@ export const workspaceBillingOwnerSchema = z.discriminatedUnion('type', [
   }),
 ])
 
-type WorkspaceBillingOwnerInput = z.infer<typeof workspaceBillingOwnerSchema>
+export type WorkspaceBillingOwner = z.infer<typeof workspaceBillingOwnerSchema>
 
 export class WorkspaceBillingOwnerUpdateError extends Error {
   constructor(message: string) {
@@ -43,16 +43,6 @@ export class WorkspaceBillingOwnerUpdateError extends Error {
     this.name = 'WorkspaceBillingOwnerUpdateError'
   }
 }
-
-export type WorkspaceBillingOwner =
-  | {
-      type: 'user'
-      userId: string
-    }
-  | {
-      type: 'organization'
-      organizationId: string
-    }
 
 export type WorkspacePermissionUpdate = {
   userId: string
@@ -63,24 +53,12 @@ export function serializeWorkspaceBillingOwner(
   record: WorkspaceBillingOwnerRecord
 ): WorkspaceBillingOwner {
   if (record.billingOwnerType === 'organization') {
-    if (!record.billingOwnerOrganizationId) {
+    if (!record.billingOwnerOrganizationId)
       throw new Error('Workspace billing owner is missing organizationId')
-    }
-
-    return {
-      type: 'organization',
-      organizationId: record.billingOwnerOrganizationId,
-    }
+    return { type: 'organization', organizationId: record.billingOwnerOrganizationId }
   }
-
-  if (!record.billingOwnerUserId) {
-    throw new Error('Workspace billing owner is missing userId')
-  }
-
-  return {
-    type: 'user',
-    userId: record.billingOwnerUserId,
-  }
+  if (!record.billingOwnerUserId) throw new Error('Workspace billing owner is missing userId')
+  return { type: 'user', userId: record.billingOwnerUserId }
 }
 
 export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
@@ -93,28 +71,7 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
     ...rest
   } = record
 
-  return {
-    ...rest,
-    billingOwner: serializeWorkspaceBillingOwner(record),
-  }
-}
-
-async function hasOrganizationBilledWorkspaces(
-  organizationId: string,
-  tx: OrganizationTransaction
-): Promise<boolean> {
-  const rows = await tx
-    .select({ id: workspace.id })
-    .from(workspace)
-    .where(
-      and(
-        eq(workspace.billingOwnerType, 'organization'),
-        eq(workspace.billingOwnerOrganizationId, organizationId)
-      )
-    )
-    .limit(1)
-
-  return rows.length > 0
+  return { ...rest, billingOwner: serializeWorkspaceBillingOwner(record) }
 }
 
 async function hasUnresolvedOrganizationBilling(
@@ -127,10 +84,8 @@ async function hasUnresolvedOrganizationBilling(
     records.flatMap((row) => (row.stripeSubscriptionId ? [row.stripeSubscriptionId] : []))
   )
   const stripe = requireStripeClient()
-  for await (const session of stripe.checkout.sessions.list({
-    customer,
-    limit: 100,
-  })) {
+  const page = { customer, limit: 100 }
+  for await (const session of stripe.checkout.sessions.list(page)) {
     if (
       session.mode !== 'subscription' ||
       session.metadata?.referenceId !== organizationId ||
@@ -150,17 +105,10 @@ async function hasUnresolvedOrganizationBilling(
       return true
   }
   // Native outside-Checkout subscriptions can precede their first webhook and local row.
-  for await (const remote of stripe.subscriptions.list({
-    customer,
-    status: 'all',
-    limit: 100,
-  })) {
+  for await (const remote of stripe.subscriptions.list({ ...page, status: 'all' })) {
     if (!['canceled', 'incomplete_expired'].includes(remote.status)) return true
   }
-  for await (const invoice of stripe.invoices.list({
-    customer,
-    limit: 100,
-  })) {
+  for await (const invoice of stripe.invoices.list(page)) {
     if (
       invoice.status === 'open' ||
       invoice.status === 'uncollectible' ||
@@ -175,7 +123,17 @@ export async function assertOrganizationCanBeDeleted(
   organizationId: string,
   tx: OrganizationTransaction
 ): Promise<void> {
-  if (await hasOrganizationBilledWorkspaces(organizationId, tx)) {
+  const [billedWorkspace] = await tx
+    .select({ id: workspace.id })
+    .from(workspace)
+    .where(
+      and(
+        eq(workspace.billingOwnerType, 'organization'),
+        eq(workspace.billingOwnerOrganizationId, organizationId)
+      )
+    )
+    .limit(1)
+  if (billedWorkspace) {
     throw new Error('Cannot delete an organization while workspaces are billed to it')
   }
 
@@ -225,6 +183,9 @@ export async function assertOrganizationCanBeDeleted(
     )
   const { hasUnsettledWorkflowUsage } = await import('@/lib/logs/execution/logging-factory')
   const { unaccountedUsage, usagePeriodKey } = await import('@/lib/billing/usage-accrual')
+  // Check ownership before measurements so a finishing request cannot fall between reads.
+  const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
+  const liveCopilot = await hasLiveCopilotUsage(organizationId, tx)
   const [measurement] = await tx
     .select({ key: idempotencyKey.key })
     .from(idempotencyKey)
@@ -237,6 +198,7 @@ export async function assertOrganizationCanBeDeleted(
     .limit(1)
   if (
     pending ||
+    liveCopilot ||
     measurement ||
     logs.some(hasUnsettledWorkflowUsage) ||
     records.some((row) => {
@@ -312,7 +274,7 @@ export async function updateWorkspaceBillingOwner(args: {
   workspaceId: string
   workspaceOwnerId: string
   sourceOrganizationId: string | null
-  billingOwner: WorkspaceBillingOwnerInput
+  billingOwner: WorkspaceBillingOwner
   updates?: { name?: string; allowPersonalApiKeys?: boolean }
 }) {
   const { actingUserId, workspaceId, workspaceOwnerId, sourceOrganizationId, billingOwner } = args
