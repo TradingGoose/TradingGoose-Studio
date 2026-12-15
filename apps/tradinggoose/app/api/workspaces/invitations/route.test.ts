@@ -16,7 +16,7 @@ describe('Workspace Invitations API Route', () => {
   let mockGetSession: any
   let mockInsertValues: any
   let mockSendEmail: any
-  let mockHasWorkspaceAdminAccess: any
+  const team = [[mockWorkspace], [mockWorkspace], [{ role: 'admin' }]]
   const grant = vi.fn()
   const from = vi.fn()
 
@@ -37,7 +37,6 @@ describe('Workspace Invitations API Route', () => {
     }))
 
     mockInsertValues = vi.fn().mockResolvedValue(undefined)
-    mockHasWorkspaceAdminAccess = vi.fn().mockResolvedValue(true)
     vi.doMock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
     const mockDbChain = {
       select: vi.fn().mockReturnThis(),
@@ -45,17 +44,20 @@ describe('Workspace Invitations API Route', () => {
       where: vi.fn().mockReturnThis(),
       leftJoin: vi.fn().mockReturnThis(),
       limit: vi.fn().mockReturnThis(),
+      for: vi.fn().mockReturnThis(),
+      execute: vi.fn().mockResolvedValue([{ acquired: true }]),
       then: vi.fn().mockImplementation((callback: any) => {
         const result = mockDbResults.shift() || []
         return callback ? callback(result) : Promise.resolve(result)
       }),
       insert: vi.fn().mockReturnThis(),
       values: mockInsertValues,
-      transaction: (write: (tx: object) => Promise<void>) => write({}),
+      transaction: (write: (tx: object) => Promise<void>) => write(mockDbChain),
     }
 
     vi.doMock('@tradinggoose/db', () => ({
       db: mockDbChain,
+      organizationAdmissionDb: mockDbChain,
     }))
 
     mockSendEmail = vi.fn().mockResolvedValue({
@@ -79,14 +81,11 @@ describe('Workspace Invitations API Route', () => {
       getBaseUrl: vi.fn().mockReturnValue('https://test.tradinggoose.ai'),
     }))
 
-    vi.doMock('@/lib/permissions/utils', async (importOriginal) => ({
-      ...(await importOriginal<typeof import('@/lib/permissions/utils')>()),
-      hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
-    }))
+    vi.doMock('@/lib/yjs/server/snapshot-bridge', () => ({}))
   })
 
   it.each(['members', 'invitations'])(
-    'allows a derived admin without a stored row through %s POST',
+    'allows an explicit admin outside the team to grant a derived admin access through %s POST',
     async (route) => {
       mockGetSession.mockResolvedValue({ user: { id: 'manager', name: 'Manager' } })
       const { getWorkspacePermission } = await import('@/lib/permissions/utils')
@@ -96,7 +95,9 @@ describe('Workspace Invitations API Route', () => {
       const { POST } = direct ? await import('../members/route') : await import('./route')
       mockDbResults = [
         [mockWorkspace],
-        ...(direct ? [[{ role: 'admin' }]] : []),
+        [mockWorkspace],
+        [],
+        [{ permissionType: 'admin' }],
         [mockUser],
         [],
         [],
@@ -110,7 +111,7 @@ describe('Workspace Invitations API Route', () => {
       )
       expect(response.status).toBe(200)
       const { permissions } = await import('@tradinggoose/db/schema')
-      expect(from).toHaveBeenCalledWith(permissions)
+      expect(from.mock.calls.filter(([table]) => table === permissions)).toHaveLength(2)
       if (direct) {
         expect(grant).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
           workspaceId: mockWorkspace.id,
@@ -137,15 +138,28 @@ describe('Workspace Invitations API Route', () => {
     const { POST } = await import('../members/route')
     const add = () =>
       POST(createMockRequest('POST', { workspaceId: mockWorkspace.id, userEmail: mockUser.email }))
-    mockDbResults = [[mockWorkspace], [{ role: 'member' }], [{ permissionType: 'write' }]]
-    expect((await add()).status).toBe(403)
-    mockDbResults = [[mockWorkspace], [{ role: 'owner' }], [mockUser], [{ permissionType: 'read' }]]
-    expect((await add()).status).toBe(400)
     mockDbResults = [
-      [{ ...mockWorkspace, billingOwnerType: 'user', ownerId: mockUser.id }],
-      [{ permissionType: 'admin' }],
-      [mockUser],
+      [mockWorkspace],
+      [mockWorkspace],
+      [{ role: 'member' }],
+      [{ permissionType: 'write' }],
     ]
+    expect((await add()).status).toBe(403)
+    mockDbResults = [
+      [mockWorkspace],
+      [mockWorkspace],
+      [{ role: 'owner' }],
+      [mockUser],
+      [{ permissionType: 'read' }],
+    ]
+    expect((await add()).status).toBe(400)
+    const personal = {
+      ...mockWorkspace,
+      billingOwnerType: 'user',
+      billingOwnerOrganizationId: null,
+      ownerId: mockUser.id,
+    }
+    mockDbResults = [[personal], [personal], [{ permissionType: 'admin' }], [mockUser]]
     expect((await add()).status).toBe(400)
     expect(grant).not.toHaveBeenCalled()
   })
@@ -227,7 +241,7 @@ describe('Workspace Invitations API Route', () => {
     })
 
     it('requires workspace admin access', async () => {
-      mockHasWorkspaceAdminAccess.mockResolvedValue(false)
+      mockDbResults = [[mockWorkspace], [mockWorkspace], [], []]
       const response = await invite()
       expect(response.status).toBe(403)
       expect(await response.json()).toEqual({ error: 'You need admin permissions to invite users' })
@@ -243,7 +257,7 @@ describe('Workspace Invitations API Route', () => {
       ['already has access to this workspace', [mockUser], [{ permissionType: 'read' }]],
       ['has already been invited to this workspace', [], [mockInvitation]],
     ] as const)('rejects duplicate invitations when the user %s', async (reason, users, rows) => {
-      mockDbResults = [[mockWorkspace], [...users], [...rows]]
+      mockDbResults = [...team, [...users], [...rows]]
       const response = await invite()
       expect(response.status).toBe(400)
       expect(await response.json()).toEqual({
@@ -255,7 +269,7 @@ describe('Workspace Invitations API Route', () => {
     })
 
     it('creates an invitation and emails the new user', async () => {
-      mockDbResults = [[mockWorkspace], [], []]
+      mockDbResults = [...team, [], []]
       const response = await invite({ ...invitation, permission: 'read' })
       expect(response.status).toBe(200)
       expect(await response.json()).toMatchObject({

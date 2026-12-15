@@ -1,4 +1,4 @@
-import { permissions, permissionTypeEnum, workspace } from '@tradinggoose/db'
+import { permissions, permissionTypeEnum } from '@tradinggoose/db'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
@@ -8,12 +8,13 @@ import {
   assertActiveWorkspaceAccess,
   getUserEntityPermissions,
   getUsersWithPermissions,
-  hasWorkspaceAdminAccess,
+  getWorkspaceById,
+  getWorkspacePermission,
 } from '@/lib/permissions/utils'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
-import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
 import { assertWorkspaceBillingOwnerRetainsAdminAccess } from '../../../../../lib/workspaces/billing-owner'
+import { withWorkspaceAccessMutation } from '../../access-mutation'
 
 const logger = createLogger('WorkspacesPermissionsAPI')
 
@@ -101,9 +102,8 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
       return NextResponse.json({ error: 'Authentication required' }, { status: 401 })
     }
 
-    const hasAdminAccess = await hasWorkspaceAdminAccess(session.user.id, workspaceId)
-
-    if (!hasAdminAccess) {
+    const initial = await getWorkspaceById(workspaceId)
+    if (!initial || (await getWorkspacePermission(initial, session.user.id)) !== 'admin') {
       return NextResponse.json(
         { error: 'Admin access required to update permissions' },
         { status: 403 }
@@ -118,26 +118,10 @@ export async function PATCH(request: NextRequest, { params }: { params: Promise<
     const body = bodyParse.data
 
     const selfUpdate = body.updates.find((update) => update.userId === session.user.id)
-    const fencedResponse = await runYjsDrainFencedTransaction(
-      { workspaceIds: [workspaceId] },
-      async (tx) => {
-        const [workspaceRow] = await tx
-          .select({
-            ownerId: workspace.ownerId,
-            billingOwnerType: workspace.billingOwnerType,
-            billingOwnerUserId: workspace.billingOwnerUserId,
-          })
-          .from(workspace)
-          .where(eq(workspace.id, workspaceId))
-          .limit(1)
-
-        if (!workspaceRow) {
-          return NextResponse.json(
-            { error: 'Workspace not found or access denied' },
-            { status: 404 }
-          )
-        }
-
+    const fencedResponse = await withWorkspaceAccessMutation(
+      initial,
+      'drain',
+      async (tx, workspaceRow) => {
         const members = new Map(
           (await getUsersWithPermissions(workspaceId, tx)).map((row) => [row.userId, row])
         )

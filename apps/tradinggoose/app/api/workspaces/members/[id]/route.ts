@@ -1,13 +1,17 @@
-import { db, permissions, workspace } from '@tradinggoose/db'
+import { permissions } from '@tradinggoose/db'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { hasWorkspaceAdminAccess } from '@/lib/permissions/utils'
+import {
+  getIndependentWorkspacePermission,
+  getWorkspaceById,
+  getWorkspacePermission,
+} from '@/lib/permissions/utils'
 import { assertWorkspaceBillingOwnerCanBeRemoved } from '@/lib/workspaces/billing-owner'
-import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
+import { withWorkspaceAccessMutation } from '../../access-mutation'
 
 const logger = createLogger('WorkspaceMemberAPI')
 
@@ -31,35 +35,24 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     }
     const workspaceId = bodyParse.data.workspaceId
 
-    const workspaceRow = await db
-      .select({
-        ownerId: workspace.ownerId,
-        billingOwnerType: workspace.billingOwnerType,
-        billingOwnerUserId: workspace.billingOwnerUserId,
-      })
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .limit(1)
-
-    if (workspaceRow.length === 0) {
+    const initial = await getWorkspaceById(workspaceId)
+    if (!initial) {
       return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
     }
 
-    const hasAdminAccess = await hasWorkspaceAdminAccess(session.user.id, workspaceId)
     const isSelf = userId === session.user.id
-
-    if (!hasAdminAccess && !isSelf) {
+    if (!isSelf && (await getWorkspacePermission(initial, session.user.id)) !== 'admin') {
       return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
     }
 
-    if (workspaceRow[0].billingOwnerType === 'user' && workspaceRow[0].ownerId === userId) {
+    if (initial.billingOwnerType === 'user' && initial.ownerId === userId) {
       return NextResponse.json({ error: 'Cannot remove the workspace owner' }, { status: 400 })
     }
 
     try {
       assertWorkspaceBillingOwnerCanBeRemoved({
-        billingOwnerType: workspaceRow[0].billingOwnerType,
-        billingOwnerUserId: workspaceRow[0].billingOwnerUserId,
+        billingOwnerType: initial.billingOwnerType,
+        billingOwnerUserId: initial.billingOwnerUserId,
         userId,
       })
     } catch (error) {
@@ -69,25 +62,14 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
       throw error
     }
 
-    // Check if the user to be removed actually has permissions for this workspace
-    const userPermission = await db
-      .select()
-      .from(permissions)
-      .where(
-        and(
-          eq(permissions.userId, userId),
-          eq(permissions.entityType, 'workspace'),
-          eq(permissions.entityId, workspaceId)
-        )
-      )
-      .then((rows) => rows[0])
+    const missingGrant = () =>
+      NextResponse.json({ error: 'User not found in workspace' }, { status: 404 })
+    if (!(await getIndependentWorkspacePermission(initial, userId))) return missingGrant()
 
-    if (!userPermission) {
-      return NextResponse.json({ error: 'User not found in workspace' }, { status: 404 })
-    }
-
-    await runYjsDrainFencedTransaction({ workspaceIds: [workspaceId] }, (tx) =>
-      tx
+    return await withWorkspaceAccessMutation(initial, 'drain', async (tx, current) => {
+      if (!isSelf && (await getWorkspacePermission(current, session.user.id, tx)) !== 'admin')
+        return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
+      const [removed] = await tx
         .delete(permissions)
         .where(
           and(
@@ -96,9 +78,9 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
             eq(permissions.entityId, workspaceId)
           )
         )
-    )
-
-    return NextResponse.json({ success: true })
+        .returning({ id: permissions.id })
+      return removed ? NextResponse.json({ success: true }) : missingGrant()
+    })
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)
     if (realtimeResponse) return realtimeResponse

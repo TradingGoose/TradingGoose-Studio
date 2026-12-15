@@ -18,10 +18,12 @@ import { createLogger } from '@/lib/logs/console/logger'
 import {
   buildWorkspaceAccessScope,
   getIndependentWorkspacePermission,
-  hasWorkspaceAdminAccess,
+  getWorkspaceById,
+  getWorkspacePermission,
 } from '@/lib/permissions/utils'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { localizeUrl } from '@/i18n/utils'
+import { withWorkspaceAccessMutation } from '../access-mutation'
 
 export const dynamic = 'force-dynamic'
 
@@ -89,97 +91,82 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const hasAdminAccess = await hasWorkspaceAdminAccess(session.user.id, workspaceId)
-    if (!hasAdminAccess) {
-      return NextResponse.json(
-        { error: 'You need admin permissions to invite users' },
-        { status: 403 }
-      )
-    }
+    const initial = await getWorkspaceById(workspaceId)
+    if (!initial) return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
 
-    // Get the workspace details for the email
-    const workspaceDetails = await db
-      .select()
-      .from(workspace)
-      .where(eq(workspace.id, workspaceId))
-      .then((rows) => rows[0])
-
-    if (!workspaceDetails) {
-      return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
-    }
-
-    const existingUser = await db
-      .select()
-      .from(user)
-      .where(eq(user.email, email))
-      .then((rows) => rows[0])
-
-    if (
-      existingUser &&
-      (await getIndependentWorkspacePermission(workspaceDetails, existingUser.id))
-    ) {
-      return NextResponse.json(
-        {
-          error: `${email} already has access to this workspace`,
-          email,
-        },
-        { status: 400 }
-      )
-    }
-
-    // Check if there's already a pending invitation
-    const existingInvitation = await db
-      .select()
-      .from(workspaceInvitation)
-      .where(
-        and(
-          eq(workspaceInvitation.workspaceId, workspaceId),
-          eq(workspaceInvitation.email, email),
-          eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus)
+    const result = await withWorkspaceAccessMutation(initial, 'grant', async (tx, current) => {
+      if ((await getWorkspacePermission(current, session.user.id, tx)) !== 'admin')
+        return NextResponse.json(
+          { error: 'You need admin permissions to invite users' },
+          { status: 403 }
         )
-      )
-      .then((rows) => rows[0])
+      const [existingUser] = await tx
+        .select({ id: user.id })
+        .from(user)
+        .where(eq(user.email, email))
+        .limit(1)
+      if (existingUser && (await getIndependentWorkspacePermission(current, existingUser.id, tx))) {
+        return NextResponse.json(
+          {
+            error: `${email} already has access to this workspace`,
+            email,
+          },
+          { status: 400 }
+        )
+      }
 
-    if (existingInvitation) {
-      return NextResponse.json(
-        {
-          error: `${email} has already been invited to this workspace`,
-          email,
-        },
-        { status: 400 }
-      )
-    }
+      const [existingInvitation] = await tx
+        .select({ id: workspaceInvitation.id })
+        .from(workspaceInvitation)
+        .where(
+          and(
+            eq(workspaceInvitation.workspaceId, workspaceId),
+            eq(workspaceInvitation.email, email),
+            eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus)
+          )
+        )
+        .limit(1)
 
-    // Generate a unique token and set expiry date (1 week from now)
-    const token = randomUUID()
-    const expiresAt = new Date()
-    expiresAt.setDate(expiresAt.getDate() + 7) // 7 days expiry
+      if (existingInvitation) {
+        return NextResponse.json(
+          {
+            error: `${email} has already been invited to this workspace`,
+            email,
+          },
+          { status: 400 }
+        )
+      }
 
-    // Create the invitation
-    const invitationData = {
-      id: randomUUID(),
-      workspaceId,
-      email,
-      inviterId: session.user.id,
-      role,
-      status: 'pending' as WorkspaceInvitationStatus,
-      token,
-      permissions: permission,
-      expiresAt,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }
+      // Generate a unique token and set expiry date (1 week from now)
+      const token = randomUUID()
+      const expiresAt = new Date()
+      expiresAt.setDate(expiresAt.getDate() + 7) // 7 days expiry
 
-    // Create invitation
-    await db.insert(workspaceInvitation).values(invitationData)
+      const invitationData = {
+        id: randomUUID(),
+        workspaceId,
+        email,
+        inviterId: session.user.id,
+        role,
+        status: 'pending' as WorkspaceInvitationStatus,
+        token,
+        permissions: permission,
+        expiresAt,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }
 
-    // Send the invitation email
+      await tx.insert(workspaceInvitation).values(invitationData)
+      return { invitationData, workspaceName: current.name }
+    })
+    if (result instanceof NextResponse) return result
+    const { invitationData, workspaceName } = result
     await sendInvitationEmail({
       to: email,
       inviterName: session.user.name || session.user.email || 'A user',
-      workspaceName: workspaceDetails.name,
+      workspaceName,
       invitationId: invitationData.id,
-      token: token,
+      token: invitationData.token,
       fallbackLocale: locale,
     })
 

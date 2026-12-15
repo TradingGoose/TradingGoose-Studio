@@ -16,33 +16,23 @@ const patchPermissions = async (body: unknown) => {
 }
 
 describe('Workspace permissions PATCH route', () => {
-  const selectResults: any[][] = []
+  const selectResults: unknown[][] = []
   const selectMock = vi.fn(() => ({
-    from: vi.fn(() => ({
-      where: vi.fn(() => {
-        const rows = selectResults.shift() ?? []
-        return {
-          limit: vi.fn(() => rows),
-          then: (
-            onFulfilled: (value: any[]) => unknown,
-            onRejected?: (reason: unknown) => unknown
-          ) => Promise.resolve(rows).then(onFulfilled, onRejected),
-        }
-      }),
-    })),
+    from: () => ({ where: () => ({ for: () => selectResults.shift() }) }),
   }))
   const updateWhereMock = vi.fn().mockResolvedValue(undefined)
   const updateSetMock = vi.fn(() => ({ where: updateWhereMock }))
   const updateMock = vi.fn(() => ({ set: updateSetMock }))
   const mockAssertActiveWorkspaceAccess = vi.fn()
   const mockGetUserEntityPermissions = vi.fn()
-  const mockHasWorkspaceAdminAccess = vi.fn()
+  const mockGetWorkspaceById = vi.fn()
   const mockGetUsersWithPermissions = vi.fn()
   const grant = vi.fn()
   const mockAssertWorkspaceBillingOwnerRetainsAdminAccess = vi.fn()
   const mockRunYjsDrainFencedTransaction = vi.fn()
   const mockCreateSavedEntityErrorResponse = vi.fn()
   const workspaceRow = {
+    id: 'workspace-1',
     ownerId: 'owner-1',
     billingOwnerType: 'user',
     billingOwnerUserId: 'owner-1',
@@ -50,6 +40,7 @@ describe('Workspace permissions PATCH route', () => {
   const adminMember = { userId: 'user-1', permissionType: 'admin' }
   const targetMember = { userId: 'user-2', permissionType: 'read' }
   const queueFencedState = (members: unknown[], currentWorkspace = workspaceRow) => {
+    mockGetWorkspaceById.mockResolvedValue(currentWorkspace)
     selectResults.push([currentWorkspace])
     mockGetUsersWithPermissions.mockResolvedValueOnce(members)
   }
@@ -59,24 +50,7 @@ describe('Workspace permissions PATCH route', () => {
     vi.clearAllMocks()
     selectResults.length = 0
 
-    vi.doMock('@tradinggoose/db', () => ({
-      permissionTypeEnum: {
-        enumValues: ['admin', 'write', 'read'] as const,
-      },
-      permissions: {
-        entityId: 'permissions.entityId',
-        entityType: 'permissions.entityType',
-        userId: 'permissions.userId',
-        permissionType: 'permissions.permissionType',
-        updatedAt: 'permissions.updatedAt',
-      },
-      workspace: {
-        id: 'workspace.id',
-        ownerId: 'workspace.ownerId',
-        billingOwnerType: 'workspace.billingOwnerType',
-        billingOwnerUserId: 'workspace.billingOwnerUserId',
-      },
-    }))
+    vi.doMock('@tradinggoose/db', async () => ({ ...(await import('@tradinggoose/db/schema')) }))
 
     vi.doMock('@/lib/workspaces/service', () => ({ grantWorkspaceAccessInTx: grant }))
     vi.doMock('@/lib/auth', () => ({
@@ -102,7 +76,8 @@ describe('Workspace permissions PATCH route', () => {
       assertActiveWorkspaceAccess: mockAssertActiveWorkspaceAccess,
       getUserEntityPermissions: mockGetUserEntityPermissions,
       getUsersWithPermissions: mockGetUsersWithPermissions,
-      hasWorkspaceAdminAccess: mockHasWorkspaceAdminAccess,
+      getWorkspaceById: mockGetWorkspaceById,
+      getWorkspacePermission: vi.fn().mockResolvedValue('admin'),
     }))
 
     vi.doMock('../../../../../lib/workspaces/billing-owner', () => ({
@@ -121,7 +96,7 @@ describe('Workspace permissions PATCH route', () => {
     mockAssertActiveWorkspaceAccess.mockResolvedValue({})
     mockGetUserEntityPermissions.mockResolvedValue('admin')
     mockGetUsersWithPermissions.mockResolvedValue([])
-    mockHasWorkspaceAdminAccess.mockResolvedValue(true)
+    mockGetWorkspaceById.mockResolvedValue(workspaceRow)
     mockAssertWorkspaceBillingOwnerRetainsAdminAccess.mockImplementation(() => {})
     mockRunYjsDrainFencedTransaction.mockImplementation(
       async (_target: unknown, operation: (tx: unknown) => Promise<unknown>) =>
@@ -216,7 +191,8 @@ describe('Workspace permissions PATCH route', () => {
     expect(response.status).toBe(200)
     expect(mockRunYjsDrainFencedTransaction).toHaveBeenCalledWith(
       { workspaceIds: ['workspace-1'] },
-      expect.any(Function)
+      expect.any(Function),
+      undefined
     )
     expect(updateSetMock).toHaveBeenCalledWith({
       permissionType: 'write',
