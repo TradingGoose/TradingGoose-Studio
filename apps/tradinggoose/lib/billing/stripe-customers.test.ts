@@ -464,8 +464,8 @@ vi.mock('@/lib/billing/stripe-client', () => ({
       },
     },
     invoices: {
-      list: ({ status }: Row) =>
-        f.finalInvoices.filter((invoice) => !status || invoice.status === status),
+      list: ({ customer, status }: Row) =>
+        f.finalInvoices.filter((i) => i.customer === customer && (!status || i.status === status)),
       retrieve: async (id: string) => f.finalInvoices.find((invoice) => invoice.id === id),
       create: async (data: Row) => {
         const invoice = { id: `final_${f.finalInvoices.length}`, status: 'draft', ...data }
@@ -930,7 +930,8 @@ describe('native subscription lifecycle', () => {
       expect(f.customerCreate).toHaveBeenCalledOnce()
       expect(contract().stripeCustomerId).toBe('cus_team')
       expect(f.portalConfiguration).not.toHaveBeenCalled()
-      const replacement = stripeObject(event('cus_new', 'sub_new'))
+      const next = event('cus_new', 'sub_new')
+      const replacement = stripeObject(next)
       replacement.items.data[0].quantity = 3
       if (state === 'resource_missing') {
         await native.expectDelivery(cancel)
@@ -950,10 +951,16 @@ describe('native subscription lifecycle', () => {
       expect(f.finalInvoices.map((invoice) => invoice.customer)).toEqual(cost ? ['cus_team'] : [])
       expect(f.finalItems.map((item) => item.amount)).toEqual(cost ? [800] : [])
       expect(ledger('organization').currentPeriodCost).toBe('0')
+      await native.expectDelivery(deletionEvent(next))
+      const outstanding = stripeObject(event('cus_team', 'sub_pending'))
+      f.stripeSubscriptions.push(outstanding)
+      expect((await removeTeam()).status).toBe(409)
+      outstanding.status = 'canceled'
+      expect((await removeTeam()).status).toBe(200)
     }
   )
 
-  it('uses native metadata lookup after cancellation and a deleted team portal Customer', async () => {
+  it('allows deletion after native Customer recovery once both Customers are settled', async () => {
     const { native, value } = await creation('organization')
     await native.expectDelivery([value, deletionEvent(value)])
     f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
@@ -964,6 +971,23 @@ describe('native subscription lifecycle', () => {
     expect(f.sessions.create.mock.lastCall![0].customer).toBe('cus_recovered')
     expect(f.tables.organization[0].stripeCustomerId).toBe('cus_recovered')
     expect(contract().stripeCustomerId).toBe('cus_team')
+    const session = { ...f.sessions.create.mock.lastCall![0], status: 'open' }
+    f.sessions.list.mockImplementation(({ customer }) =>
+      customer === session.customer ? [session] : []
+    )
+    expect((await removeTeam()).status).toBe(409)
+    session.status = 'expired'
+    const canceled = f.currentSubscriptions.get(stripeObject(value).id)!
+    f.retrieve.mockResolvedValueOnce({ ...canceled, customer: 'cus_recovered' })
+    expect((await removeTeam()).status).toBe(409)
+    f.retrieve.mockRejectedValueOnce(new Error('Cannot verify subscription'))
+    expect((await (await removeTeam()).json()).error).toContain('Cannot verify')
+    for (const customer of ['cus_team', 'cus_recovered']) {
+      f.finalInvoices.push({ customer, status: 'open' })
+      expect((await removeTeam()).status).toBe(409)
+      f.finalInvoices.at(-1)!.status = 'paid'
+    }
+    expect((await removeTeam()).status).toBe(200)
   })
 
   it.each(['annual', 'adjustable', 'fixed', 'fixed after joins', 'fixed to adjustable'])(
@@ -2052,7 +2076,14 @@ it.each(owners)('reconciles %s payment and active recovery in either order', asy
     sub.status = 'unpaid'
     await native.expectDelivery(update)
     if (paymentFirst) await native.expectDelivery(paid)
-    else f.finalInvoices.push({ parent, status: 'open', amount_remaining: 100, attempt_count: 1 })
+    else
+      f.finalInvoices.push({
+        customer: sub.customer,
+        parent,
+        status: 'open',
+        amount_remaining: 100,
+        attempt_count: 1,
+      })
     expect(ledger(owner).billingBlocked).toBe(true)
     sub.status = 'active'
     await native.expectDelivery(update)
@@ -2288,6 +2319,7 @@ it.each(['pooled', 'individual'] as const)(
       await native.expectDelivery([paidInvoice(loser.id), updateEvent(tie ? other : value)])
       expect((await limits()).isExceeded).toBe(true)
       f.finalInvoices = ['open', 'uncollectible'].map((status) => ({
+        customer: winner.customer,
         status,
         attempt_count: 1,
         amount_remaining: 100,

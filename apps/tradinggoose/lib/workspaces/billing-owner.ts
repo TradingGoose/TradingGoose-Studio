@@ -77,12 +77,9 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
 async function hasUnresolvedOrganizationBilling(
   organizationId: string,
   customer: string,
-  records: Pick<typeof subscription.$inferSelect, 'id' | 'stripeSubscriptionId'>[]
+  nativeIds: Set<string>,
+  stripeIds: Set<string>
 ): Promise<boolean> {
-  const nativeIds = new Set(records.map((row) => row.id))
-  const stripeIds = new Set(
-    records.flatMap((row) => (row.stripeSubscriptionId ? [row.stripeSubscriptionId] : []))
-  )
   const stripe = requireStripeClient()
   const page = { customer, limit: 100 }
   for await (const session of stripe.checkout.sessions.list(page)) {
@@ -146,6 +143,7 @@ export async function assertOrganizationCanBeDeleted(
   const records = await tx
     .select({
       id: subscription.id,
+      stripeCustomerId: subscription.stripeCustomerId,
       stripeSubscriptionId: subscription.stripeSubscriptionId,
       referenceType: subscription.referenceType,
       status: subscription.status,
@@ -222,21 +220,36 @@ export async function assertOrganizationCanBeDeleted(
     })
   )
     throw new Error('Cannot delete an organization with unfinished work or charges')
-  if (!team?.stripeCustomerId) return
-  let unresolved: boolean
-  try {
-    unresolved = await hasUnresolvedOrganizationBilling(
-      organizationId,
-      team.stripeCustomerId,
-      records
-    )
-  } catch {
-    throw new Error('Cannot verify organization billing; try deleting again later')
+
+  // Native recovery can replace the Customer and reuse a row with retained periods.
+  const nativeIds = new Set(records.map((row) => row.id))
+  const customers = new Map<string, Set<string>>()
+  if (team?.stripeCustomerId) customers.set(team.stripeCustomerId, new Set())
+  for (const row of records) {
+    const { usageSettlements = {} } = (row.metadata ?? {}) as UsageMetadata
+    const history = Object.values(usageSettlements).map((receipt) => receipt.subscription)
+    for (const { stripeCustomerId, stripeSubscriptionId } of [row, ...history]) {
+      if (!stripeCustomerId) {
+        if (stripeSubscriptionId) throw new Error('Cannot verify subscription Customer')
+        continue
+      }
+      const ids = customers.get(stripeCustomerId) ?? new Set<string>()
+      if (stripeSubscriptionId) ids.add(stripeSubscriptionId)
+      customers.set(stripeCustomerId, ids)
+    }
   }
-  if (unresolved)
-    throw new Error(
-      'Cannot delete an organization while Checkout or subscription payment is unresolved'
-    )
+  for (const [customer, ids] of customers) {
+    let unresolved: boolean
+    try {
+      unresolved = await hasUnresolvedOrganizationBilling(organizationId, customer, nativeIds, ids)
+    } catch {
+      throw new Error('Cannot verify organization billing; try deleting again later')
+    }
+    if (unresolved)
+      throw new Error(
+        'Cannot delete an organization while Checkout or subscription payment is unresolved'
+      )
+  }
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {
