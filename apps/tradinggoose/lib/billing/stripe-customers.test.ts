@@ -38,7 +38,7 @@ const f = vi.hoisted(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   return {
     tables: {} as Tables,
-    sessionUserId: 'owner-B',
+    getSession: vi.fn(),
     stripeSubscriptions: [] as Stripe.Subscription[],
     currentSubscriptions: new Map<string, Stripe.Subscription>(),
     tail: Promise.resolve(),
@@ -394,7 +394,9 @@ vi.mock('@/lib/admin/billing/authorization', () => ({
   requireAdminBillingUserId: async () => 'admin',
 }))
 vi.mock('@/lib/auth', () => ({
-  getSession: async () => ({ user: { id: f.sessionUserId } }),
+  getSession: f.getSession,
+  authorizeUpgradeTier: (...args: Parameters<typeof authorizeUpgradeTier>) =>
+    authorizeUpgradeTier(...args),
   auth: { handler: f.native },
   createProfileAuth: (tx: Parameters<typeof createProfileAuth>[0]) => createProfileAuth(tx),
   createOAuthAuth: vi.fn(),
@@ -497,6 +499,7 @@ vi.mock('@/lib/env', async (original) => ({
 // Import the actual configured native hook graph outside individual test deadlines.
 const {
   auth: configuredAuth,
+  authorizeUpgradeTier,
   createOAuthAuth,
   createProfileAuth,
   handleStripeWebhookWithAuth: actualWebhook,
@@ -547,18 +550,14 @@ function expectNoWritesOrMail() {
 
 const recipients = () => f.mail.mock.calls.map(([message]) => message.to)
 
+function openPortal(organizationId?: string) {
+  const body = JSON.stringify({ organizationId })
+  return portalRoute(new Request('http://localhost/api/billing/portal', { method: 'POST', body }))
+}
+
 async function portal(customer: string) {
-  const response = await portalRoute(
-    new Request('http://localhost/api/billing/portal', {
-      method: 'POST',
-      body: JSON.stringify({ organizationId: 'org_123' }),
-    })
-  )
-  expect(response.status).toBe(200)
-  expect(f.portal).toHaveBeenLastCalledWith(
-    expect.anything(),
-    expect.objectContaining({ customer })
-  )
+  expect((await openPortal('org_123')).status).toBe(200)
+  expect(f.portal.mock.lastCall![1]).toMatchObject({ customer })
   expect(f.tables.organization[0].stripeCustomerId).toBe(customer)
   expect(f.tables.subscription.every((row) => row.stripeCustomerId === customer)).toBe(true)
 }
@@ -594,7 +593,6 @@ const upgradeBody = (customerType: Owner, seats?: number) => ({
   disableRedirect: true,
 })
 async function nativeFixture(userId = 'owner-B') {
-  f.sessionUserId = userId
   const auth = betterAuth({
     ...configuredAuth.options,
     advanced: {
@@ -614,6 +612,9 @@ async function nativeFixture(userId = 'owner-B') {
     secret: 'mock-only-native-lifecycle-test-secret',
   })
   const { headers } = await (await auth.$context).test.login({ userId })
+  f.getSession.mockImplementation((headers?: Headers) =>
+    headers ? auth.api.getSession({ headers }) : { user: { id: userId } }
+  )
   f.native.mockImplementation((request: Request) => auth.handler(request))
   async function deliver(value: Stripe.Event) {
     if (value.type.startsWith('customer.subscription.')) {
@@ -712,7 +713,7 @@ beforeEach(() => {
     ],
   })
   f.tail = Promise.resolve()
-  f.sessionUserId = 'owner-B'
+  f.getSession.mockResolvedValue({ user: { id: 'owner-B' } })
   f.held = false
   f.threshold = 10
   f.failCommit = false
@@ -796,8 +797,30 @@ describe('native subscription lifecycle', () => {
     f.tables.private_tier_access.push({ userId: 'owner-B', billingTierId: 'tier_team' })
     expect((await upgrade('organization', 5, { referenceId: 'user_123' })).status).toBe(403)
     expect(f.sessions.create).not.toHaveBeenCalled()
+    expect(f.events).toEqual([])
     expect((await upgrade('organization', 5)).status).toBe(200)
     expect(f.sessions.create).toHaveBeenCalledOnce()
+  })
+
+  it('only clears a confirmed stale personal portal mapping and preserves a racing replacement', async () => {
+    const user = f.tables.user[0]
+    user.stripeCustomerId = 'cus_stale'
+    await nativeFixture(user.id)
+    f.customerRetrieve.mockRejectedValueOnce(new Error('unavailable'))
+    expect((await openPortal()).status).toBe(500)
+    expect(user.stripeCustomerId).toBe('cus_stale')
+    f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+    expect((await openPortal()).status).toBe(404)
+    expect(user.stripeCustomerId).toBeNull()
+    user.stripeCustomerId = 'cus_stale'
+    f.customerRetrieve.mockImplementationOnce(async () => {
+      user.stripeCustomerId = 'cus_replacement'
+      throw Object.assign(new Error(), { code: 'resource_missing' })
+    })
+    expect((await openPortal()).status).toBe(404)
+    expect(user.stripeCustomerId).toBe('cus_replacement')
+    expect(f.portal).not.toHaveBeenCalled()
+    expect(f.customerCreate).not.toHaveBeenCalled()
   })
 
   it('verifies the current contract and portal before personal plan changes', async () => {
@@ -812,32 +835,50 @@ describe('native subscription lifecycle', () => {
     expect((await change()).status).toBe(403)
     current.stripeCustomerId = 'cus_personal'
     f.portalConfiguration.mockRejectedValueOnce(new Error('unavailable'))
-    expect((await change()).status).toBe(503)
+    const unavailable = await change()
+    expect(unavailable.status).toBe(503)
+    expect(await unavailable.json()).toEqual({ error: 'Stripe Billing Portal is unavailable' })
     expect(f.portal).not.toHaveBeenCalled()
     expect(f.sessions.create).not.toHaveBeenCalled()
   })
 
-  it('holds team admission when a draft personal tier activates as a team tier', async () => {
-    const { upgrade } = await nativeFixture()
-    const tiers = await import('@/lib/billing/tiers')
-    const read = vi.spyOn(tiers, 'getBillingTierById').mockResolvedValueOnce({
-      ...firstTier(),
-      status: 'draft',
-      ownerType: 'user',
-    } as never)
-    try {
-      f.sessions.create.mockImplementationOnce(async () => {
-        expect(f.held).toBe(true)
-        expect(f.events).toEqual(['wait', 'lock', 'wait', 'lock'])
-        return checkoutResponse
-      })
-      expect((await upgrade('user', 2, { referenceId: 'org_123' })).status).toBe(200)
-      expect(f.sessions.create).toHaveBeenCalledOnce()
-      expect(f.held).toBe(false)
-    } finally {
-      read.mockRestore()
-    }
+  it('only locks an authenticated, authorized subject of an active tier', async () => {
+    const { auth, request, upgrade } = await nativeFixture()
+    const body = upgradeBody('organization', 2)
+    expect((await request(body, { cookie: '' })).status).toBe(401)
+    expect((await upgrade('user', 1)).status).toBe(403)
+    Object.assign(firstTier(), { status: 'draft', ownerType: 'user' })
+    expect((await request(body)).status).toBe(403)
+    firstTier().status = 'active'
+    expect((await upgrade('user', 1)).status).toBe(403)
+    expect(f.events).toEqual([])
+    Object.assign(firstTier(), { status: 'active', ownerType: 'organization' })
+    expect((await request({ ...body, customerType: 'user' })).status).toBe(200)
+    expect(f.events).toEqual(['wait', 'lock', 'commit', 'unlock'])
+    f.native.mockImplementationOnce((req: Request) => {
+      f.tables.member[0].role = 'admin'
+      return auth.handler(req)
+    })
+    expect((await request(body)).status).toBe(403)
+    expect(f.sessions.create).toHaveBeenCalledOnce()
   })
+
+  it.each(['deleted', 'resource_missing'])(
+    'recovers a %s personal Customer via native Checkout',
+    async (state) => {
+      personalPurchase(true)
+      const owner = f.tables.user[0]
+      owner.stripeCustomerId = 'cus_old'
+      const { upgrade } = await nativeFixture(owner.id)
+      const snapshot = structuredClone(contract())
+      if (state === 'deleted') f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+      else f.customerRetrieve.mockRejectedValueOnce(Object.assign(new Error(), { code: state }))
+      expect((await upgrade('user')).status).toBe(200)
+      expect(f.sessions.create.mock.lastCall![0].customer).toBe('cus_personal')
+      expect(f.tables.user[0].stripeCustomerId).toBe('cus_personal')
+      expect(contract()).toEqual(snapshot)
+    }
+  )
 
   it.each(['annual', 'adjustable', 'fixed', 'fixed after joins', 'fixed to adjustable'])(
     'checks hosted capacity for %s changes',

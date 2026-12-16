@@ -22,6 +22,7 @@ vi.mock('@/lib/auth', () => ({
   handleStripeWebhookWithAuth: f.webhook,
   handleProfileWriteWithAuth: f.auth,
   getSession: f.session,
+  authorizeUpgradeTier: async () => ({ tier: { ownerType: 'organization' } }),
 }))
 vi.mock('@/lib/oauth', () => ({
   isSignInOAuthProviderId: (id: string) => ['github', 'google'].includes(id),
@@ -132,9 +133,6 @@ describe('/api/auth/[...all] route', () => {
 })
 
 vi.hoisted(() => vi.stubEnv('DATABASE_URL', 'postgres://mock-only/no-network'))
-vi.mock('@/lib/billing/tiers', () => ({
-  getBillingTierById: async () => ({ status: 'active', ownerType: 'organization' }),
-}))
 vi.mock('@tradinggoose/db', (original) => original())
 vi.mock('drizzle-orm/postgres-js', () => ({ drizzle: (client: unknown) => client }))
 const locks = new Set<string>()

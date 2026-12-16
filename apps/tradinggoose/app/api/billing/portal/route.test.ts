@@ -1,27 +1,19 @@
-/**
- * @vitest-environment node
- */
-
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+/** @vitest-environment node */
+import { beforeEach, expect, it, vi } from 'vitest'
 
 const session = vi.fn()
 const authorize = vi.fn()
-const team = vi.fn()
-const personal = vi.fn()
+const customer = vi.fn()
 const createSession = vi.fn()
 const createConfig = vi.fn()
 const stripe = vi.fn()
 vi.mock('@/lib/billing/authorization', () => ({ authorizeSubscriptionReference: authorize }))
-vi.mock('@tradinggoose/db', async () => ({
-  organization: (await import('@tradinggoose/db/schema')).organization,
-  db: { select: () => ({ from: () => ({ where: () => ({ limit: team }) }) }) },
-}))
 vi.mock('@/lib/auth', () => ({ getSession: session }))
 vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: async () => ({ billingEnabled: true }),
 }))
 vi.mock('@/lib/billing/stripe-client', () => ({ requireStripeClient: stripe }))
-vi.mock('@/lib/billing/stripe-customers', () => ({ getStoredStripeUserCustomerId: personal }))
+vi.mock('@/lib/billing/stripe-customers', () => ({ getBillingCustomerId: customer }))
 vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => ({ error: vi.fn() }) }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://example.com' }))
 
@@ -35,115 +27,83 @@ async function postPortal(body?: unknown) {
   )
 }
 
-function expectPortalSession(customer: string) {
+beforeEach(() => {
+  vi.clearAllMocks()
+  session.mockResolvedValue({ user: { id: 'owner-B' } })
+  stripe.mockReturnValue({
+    billingPortal: {
+      sessions: { create: createSession },
+      configurations: {
+        create: createConfig,
+        list: () => [
+          {
+            is_default: true,
+            business_profile: {},
+            features: { subscription_update: { enabled: true } },
+          },
+        ],
+      },
+    },
+  })
+  authorize.mockResolvedValue(true)
+  createSession.mockResolvedValue({ url: 'https://billing.stripe.test/session' })
+  createConfig.mockResolvedValue({ id: 'bpc_management' })
+})
+
+it.each(['null', '[]', 'true', '42', '"team"', '{'])(
+  'rejects invalid body %s before portal lookup',
+  async (body) => {
+    expect((await postPortal(body)).status).toBe(400)
+    for (const call of [authorize, customer, stripe]) expect(call).not.toHaveBeenCalled()
+  }
+)
+
+const team = { organizationId: 'team' }
+it.each([undefined, '', '{}', team])('A2 opens the canonical portal for %j', async (body) => {
+  const isTeam = body === team
+  const reference = isTeam
+    ? { referenceType: 'organization', referenceId: 'team' }
+    : { referenceType: 'user', referenceId: 'owner-B' }
+  const id = isTeam ? 'cus_team' : 'cus_user_123'
+  customer.mockResolvedValueOnce(id)
+  const response = await postPortal(body)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ url: 'https://billing.stripe.test/session' })
+  if (isTeam) expect(authorize).toHaveBeenCalledWith('owner-B', reference)
+  expect(customer).toHaveBeenCalledExactlyOnceWith(expect.anything(), reference)
   expect(createSession).toHaveBeenCalledWith({
-    customer,
+    customer: id,
     return_url: 'https://example.com/workspace',
     configuration: 'bpc_management',
   })
-}
-
-describe('/api/billing/portal route', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-
-    session.mockResolvedValue({ user: { id: 'user-1' } })
-    stripe.mockReturnValue({
-      billingPortal: {
-        sessions: { create: createSession },
-        configurations: {
-          create: createConfig,
-          list: () => [
-            {
-              is_default: true,
-              business_profile: {},
-              features: { subscription_update: { enabled: true } },
-            },
-          ],
-        },
-      },
-    })
-    personal.mockResolvedValue('cus_user_123')
-    createSession.mockResolvedValue({ url: 'https://billing.stripe.test/session' })
-    createConfig.mockResolvedValue({ id: 'bpc_management' })
-  })
-
-  it.each(['null', '[]', 'true', '42', '"team"', '{'])(
-    'rejects invalid body %s before portal lookup',
-    async (body) => {
-      expect((await postPortal(body)).status).toBe(400)
-      for (const call of [authorize, team, personal, stripe]) expect(call).not.toHaveBeenCalled()
-    }
+  expect(createConfig).toHaveBeenCalledWith(
+    expect.objectContaining({
+      features: expect.objectContaining({ subscription_update: { enabled: false } }),
+    }),
+    expect.objectContaining({ idempotencyKey: 'billing-portal:management-configuration' })
   )
+})
 
-  it.each([undefined, '', '{}'])(
-    'opens the existing personal Customer portal for %j',
-    async (body) => {
-      const response = await postPortal(body)
-      const payload = await response.json()
-
-      expect(response.status).toBe(200)
-      expect(payload.url).toBe('https://billing.stripe.test/session')
-      expect(personal).toHaveBeenCalledWith('user-1')
-      expectPortalSession('cus_user_123')
-    }
-  )
-
-  it('A2 another current owner opens the canonical team Customer portal with plan updates disabled', async () => {
-    session.mockResolvedValue({ user: { id: 'owner-B' } })
-    authorize.mockResolvedValueOnce(true)
-    team.mockResolvedValueOnce([{ stripeCustomerId: 'cus_team' }])
-    expect((await postPortal({ organizationId: 'team' })).status).toBe(200)
-    expect(authorize).toHaveBeenCalledWith('owner-B', {
-      referenceType: 'organization',
-      referenceId: 'team',
-    })
-    expectPortalSession('cus_team')
-    expect(personal).not.toHaveBeenCalled()
-    expect(createConfig).toHaveBeenCalledWith(
-      expect.objectContaining({
-        features: expect.objectContaining({ subscription_update: { enabled: false } }),
-      }),
-      expect.objectContaining({ idempotencyKey: 'billing-portal:management-configuration' })
-    )
-  })
-
-  it.each(['admin', 'member', 'departed-owner'])(
-    'A2 refuses the team portal for %s',
-    async (role) => {
-      session.mockResolvedValue({ user: { id: role } })
-      authorize.mockResolvedValueOnce(false)
-      expect((await postPortal({ organizationId: 'team' })).status).toBe(403)
-      expect(team).not.toHaveBeenCalled()
-      expect(createSession).not.toHaveBeenCalled()
-    }
-  )
-
-  it.each(['personal', 'team'])(
-    'returns 404 when the %s has no canonical Customer',
-    async (context) => {
-      if (context === 'team') {
-        authorize.mockResolvedValueOnce(true)
-        team.mockResolvedValueOnce([{ stripeCustomerId: null }])
-      } else personal.mockResolvedValueOnce(null)
-
-      const response = await postPortal(context === 'team' ? { organizationId: 'team' } : {})
-      const payload = await response.json()
-
-      expect(response.status).toBe(404)
-      expect(payload.error).toBe('Billing customer not found')
-      expect(createSession).not.toHaveBeenCalled()
-    }
-  )
-
-  it('returns 500 when canonical personal Customer lookup fails', async () => {
-    personal.mockRejectedValueOnce(new Error('Database unavailable'))
-
-    const response = await postPortal()
-    const payload = await response.json()
-
-    expect(response.status).toBe(500)
-    expect(payload.error).toBe('Failed to create billing portal session')
+it.each(['admin', 'member', 'departed-owner'])(
+  'A2 refuses the team portal for %s',
+  async (role) => {
+    session.mockResolvedValue({ user: { id: role } })
+    authorize.mockResolvedValueOnce(false)
+    expect((await postPortal(team)).status).toBe(403)
+    expect(customer).not.toHaveBeenCalled()
     expect(createSession).not.toHaveBeenCalled()
-  })
+  }
+)
+
+it.each([
+  [team, 404, 'Billing customer not found'],
+  [{}, 404, 'Billing customer not found'],
+  [{}, 500, 'Failed to create billing portal session'],
+] as const)('handles a failed lookup for %j with %i', async (body, status, error) => {
+  if (status === 500) customer.mockRejectedValueOnce(new Error('Database unavailable'))
+  else customer.mockResolvedValueOnce(null)
+  const response = await postPortal(body)
+  expect(response.status).toBe(status)
+  expect(await response.json()).toEqual({ error })
+  expect(createSession).not.toHaveBeenCalled()
 })

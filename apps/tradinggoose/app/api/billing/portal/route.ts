@@ -1,11 +1,9 @@
-import { db, organization } from '@tradinggoose/db'
-import { eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { getStoredStripeUserCustomerId } from '@/lib/billing/stripe-customers'
+import { getBillingCustomerId } from '@/lib/billing/stripe-customers'
 import { createBillingManagementPortalSession } from '@/lib/billing/stripe-portal'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getBaseUrl } from '@/lib/urls/utils'
@@ -33,27 +31,20 @@ export async function POST(request: Request) {
     if (!body || typeof body !== 'object' || Array.isArray(body))
       return NextResponse.json({ error: 'Invalid billing portal request' }, { status: 400 })
 
+    const team = body.organizationId !== undefined
+    const reference = team
+      ? { referenceType: 'organization' as const, referenceId: body.organizationId }
+      : { referenceType: 'user' as const, referenceId: session.user.id }
+    if (
+      team &&
+      (typeof reference.referenceId !== 'string' ||
+        !reference.referenceId ||
+        !(await authorizeSubscriptionReference(session.user.id, reference)))
+    )
+      return NextResponse.json({ error: 'Team owner access required' }, { status: 403 })
+
     const stripe = requireStripeClient()
-    let customerId: string | null | undefined
-    if (body.organizationId !== undefined) {
-      if (
-        typeof body.organizationId !== 'string' ||
-        !body.organizationId ||
-        !(await authorizeSubscriptionReference(session.user.id, {
-          referenceType: 'organization',
-          referenceId: body.organizationId,
-        }))
-      )
-        return NextResponse.json({ error: 'Team owner access required' }, { status: 403 })
-      const [team] = await db
-        .select({ stripeCustomerId: organization.stripeCustomerId })
-        .from(organization)
-        .where(eq(organization.id, body.organizationId))
-        .limit(1)
-      customerId = team?.stripeCustomerId
-    } else {
-      customerId = await getStoredStripeUserCustomerId(session.user.id)
-    }
+    const customerId = await getBillingCustomerId(stripe, reference)
     if (!customerId)
       return NextResponse.json({ error: 'Billing customer not found' }, { status: 404 })
 

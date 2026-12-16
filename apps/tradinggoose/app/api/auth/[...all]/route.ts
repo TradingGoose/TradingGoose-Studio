@@ -2,11 +2,12 @@ import { getAuthStateVerificationIdentifier, type StateData } from 'better-auth'
 import { toNextJsHandler } from 'better-auth/next-js'
 import {
   auth,
+  authorizeUpgradeTier,
   createOAuthAuth,
+  getSession,
   handleProfileWriteWithAuth,
   handleStripeWebhookWithAuth,
 } from '@/lib/auth'
-import { getBillingTierById } from '@/lib/billing/tiers'
 import { isSignInOAuthProviderId } from '@/lib/oauth'
 import { ROBINHOOD_OAUTH_CALLBACK_PATH } from '@/lib/oauth/robinhood-constants'
 import {
@@ -69,14 +70,12 @@ export const handleAuthRequest = async (request: Request) => {
       .catch(() => null)
     const id = typeof body?.referenceId === 'string' && body.referenceId.trim()
     if (!id || typeof body.plan !== 'string') return auth.handler(request)
-    const tier = await getBillingTierById(body.plan.trim())
-    // Only activated tiers have immutable owners. Drafts can activate before native dispatch.
-    const owner = tier?.status === 'active' ? tier.ownerType : undefined
+    const session = await getSession(request.headers)
+    const target = await authorizeUpgradeTier(session?.user.id, body.plan.trim(), id)
+    if (target instanceof Response) return target
+    // Active tier ownership is immutable. Recheck authority inside the native handler.
     return withOrganizationAdmission(
-      {
-        userId: owner === 'organization' ? undefined : id,
-        organizationId: owner === 'user' ? undefined : id,
-      },
+      target.tier.ownerType === 'user' ? { userId: id } : { organizationId: id },
       () => auth.handler(request)
     )
   }

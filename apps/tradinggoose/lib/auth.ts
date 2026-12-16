@@ -40,14 +40,10 @@ import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { getStoredStripeUserCustomerId } from '@/lib/billing/stripe-customers'
+import { getBillingCustomerId } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
 import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import {
-  type BillingReference,
-  getBillingTierById,
-  type SubscriptionWithTier,
-} from '@/lib/billing/tiers'
+import { getBillingTierById, type SubscriptionWithTier } from '@/lib/billing/tiers'
 import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
@@ -544,16 +540,11 @@ const isActiveOrTrialing = (status: string | null) =>
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
 async function prepareCheckout(
-  { referenceType, referenceId }: BillingReference,
+  stripe: Stripe,
+  customer: string,
+  referenceId: string,
   current: SubscriptionWithTier | null
 ) {
-  const table = referenceType === 'organization' ? schema.organization : schema.user
-  const [owner] = await db
-    .select({ stripeCustomerId: table.stripeCustomerId })
-    .from(table)
-    .where(eq(table.id, referenceId))
-    .limit(1)
-  if (!owner?.stripeCustomerId) return
   const { subscription } = schema
   const { id, stripeSubscriptionId, status } = subscription
   const records = await db
@@ -564,9 +555,8 @@ async function prepareCheckout(
   const byId = new Map(records.map((row) => [row.id, row]))
   const nativeRow = (metadata: Stripe.Metadata | null) =>
     metadata?.referenceId === referenceId && byId.get(metadata.subscriptionId)
-  const stripe = requireStripeClient()
   const { sessions } = stripe.checkout
-  const page = { customer: owner.stripeCustomerId, limit: 100 }
+  const page = { customer, limit: 100 }
   for await (const session of sessions.list({ ...page, status: 'open' })) {
     if (session.mode !== 'subscription' || !nativeRow(session.metadata)) continue
     try {
@@ -593,15 +583,12 @@ async function prepareCheckout(
 
 const reject = (status: number, error: string) => Response.json({ error }, { status })
 
-async function prepareSubscriptionUpgrade(
-  body: ReturnType<typeof nativeStripePlugin.endpoints.upgradeSubscription.options.body.parse>,
-  userId?: string
+export async function authorizeUpgradeTier(
+  userId: string | undefined,
+  billingTierId: string,
+  referenceId: string
 ) {
-  const billingTierId = body.plan.trim()
-  const referenceId = body.referenceId?.trim() ?? ''
-  const subscriptionId = body.subscriptionId?.trim()
   if (!billingTierId) return reject(400, 'Billing tier is required')
-
   if (!userId) return reject(401, 'Unauthorized')
 
   const tier = await getBillingTierById(billingTierId)
@@ -610,10 +597,22 @@ async function prepareSubscriptionUpgrade(
   const reference = { referenceType: tier.ownerType, referenceId }
   if (!referenceId || !(await authorizeSubscriptionReference(userId, reference)))
     return reject(403, 'Billing subject does not match the tier')
-
   if (!tier.isPublic && !(await hasPrivateBillingTierAccess(userId, tier.id)))
     return reject(403, 'Billing tier is unavailable')
 
+  return { tier, reference }
+}
+
+async function prepareSubscriptionUpgrade(
+  body: ReturnType<typeof nativeStripePlugin.endpoints.upgradeSubscription.options.body.parse>,
+  ctx: Parameters<typeof getAuthoritativeSessionFromCtx>[0]
+) {
+  const session = await getAuthoritativeSessionFromCtx(ctx)
+  const referenceId = body.referenceId?.trim() ?? ''
+  const target = await authorizeUpgradeTier(session?.user.id, body.plan.trim(), referenceId)
+  if (target instanceof Response) return target
+  const { tier, reference } = target
+  const subscriptionId = body.subscriptionId?.trim()
   if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
     return reject(400, 'Personal subscriptions require exactly one seat')
 
@@ -624,11 +623,6 @@ async function prepareSubscriptionUpgrade(
   if (current?.stripeSubscriptionId) {
     if (!isActiveOrTrialing(current.status))
       return reject(409, 'Resolve the current subscription before changing plans')
-    if (
-      tier.ownerType === 'user' &&
-      current.stripeCustomerId !== (await getStoredStripeUserCustomerId(userId))
-    )
-      return reject(403, 'Subscription billing customer does not match user')
     preparedBody.subscriptionId = current.stripeSubscriptionId
   }
   if (tier.ownerType === 'organization') {
@@ -650,17 +644,24 @@ async function prepareSubscriptionUpgrade(
 
     preparedBody.seats = authorizedSeats
   }
-  if (current?.stripeSubscriptionId) {
-    try {
-      await ensurePlanChangePortalConfiguration(requireStripeClient())
-    } catch {
-      return reject(503, 'Stripe Billing Portal is unavailable')
-    }
-  }
   const price = body.annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
-  if (!price) return preparedBody
   try {
-    return (await prepareCheckout(reference, current)) ?? preparedBody
+    const stripe = requireStripeClient()
+    const customer = await getBillingCustomerId(stripe, reference)
+    if (current?.stripeSubscriptionId) {
+      if (tier.ownerType === 'user' && (!customer || current.stripeCustomerId !== customer))
+        return reject(403, 'Subscription billing customer does not match user')
+      try {
+        await ensurePlanChangePortalConfiguration(stripe)
+      } catch {
+        return reject(503, 'Stripe Billing Portal is unavailable')
+      }
+    }
+    // Native Checkout reads the cached session user when choosing its Customer.
+    if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
+      await getAuthoritativeSessionFromCtx(ctx)
+    if (!price || !customer) return preparedBody
+    return (await prepareCheckout(stripe, customer, referenceId, current)) ?? preparedBody
   } catch {
     return reject(503, 'Stripe Checkout is unavailable')
   }
@@ -932,8 +933,7 @@ export const auth = betterAuth({
           context.body.cancelUrl,
           context.body.returnUrl,
         ])(ctx)
-        const session = await getAuthoritativeSessionFromCtx(ctx)
-        const prepared = await prepareSubscriptionUpgrade(parsed.data, session?.user.id)
+        const prepared = await prepareSubscriptionUpgrade(parsed.data, ctx)
         return prepared instanceof Response ? prepared : { context: { body: prepared } }
       }
 
