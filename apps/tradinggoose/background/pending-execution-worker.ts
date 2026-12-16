@@ -229,8 +229,11 @@ export async function executePendingExecution(
     }
   }
   if (!row) {
-    await settlePendingExecutionReceipt({ ...payload, wake: false })
-    await wakePendingExecutionUntilSuccessful(payload)
+    try {
+      await settlePendingExecutionReceipt({ ...payload, wake: false })
+    } finally {
+      await wakePendingExecutionUntilSuccessful(payload)
+    }
     return { success: true, skipped: 'not_processing' as const }
   }
   if (typeof row.payload.ownerCompletedAt === 'string') {

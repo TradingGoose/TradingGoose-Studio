@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   isWorkflowPendingExecution: vi.fn(),
   listChildPendingWorkflowExecutions: vi.fn(),
   settlePendingExecutionOwner: vi.fn(),
+  settlePendingExecutionReceipt: vi.fn(),
   logLimit: vi.fn(),
   loggerError: vi.fn(),
   loggingComplete: vi.fn(),
@@ -86,7 +87,7 @@ vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
   isWorkflowPendingExecution: mocks.isWorkflowPendingExecution,
   listChildPendingWorkflowExecutions: mocks.listChildPendingWorkflowExecutions,
   settlePendingExecutionOwner: mocks.settlePendingExecutionOwner,
-  settlePendingExecutionReceipt: vi.fn(),
+  settlePendingExecutionReceipt: mocks.settlePendingExecutionReceipt,
   wakePendingExecution: mocks.wakePendingExecution,
 }))
 
@@ -409,6 +410,16 @@ describe('pending execution worker', () => {
     expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
   })
 
+  it('wakes the queue when the owner is gone and receipt settlement fails', async () => {
+    const row = processingRow()
+    const error = new Error('Retained invoice failed')
+    mocks.settlePendingExecutionReceipt.mockRejectedValueOnce(error)
+    await expect(runSupervisor(row)).rejects.toBe(error)
+    expect(mocks.wakePendingExecution).toHaveBeenCalledExactlyOnceWith(supervisorPayload(row))
+    expect(mocks.triggerAndWait).not.toHaveBeenCalled()
+    expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+  })
+
   it('keeps retrying a post-completion wake without repeating the completed execution', async () => {
     const row = processingRow()
     mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
@@ -427,14 +438,18 @@ describe('pending execution worker', () => {
     expect(pendingExecutionTask).toMatchObject({ retry: { maxAttempts: 10 } })
   })
 
-  it('reuses the same child run when the supervisor retries before completion', async () => {
+  it.each([undefined, 45])('retries the same child with duration %s', async (duration) => {
     const row = processingRow()
     mocks.getProcessingPendingExecution.mockResolvedValue(row)
     mocks.triggerAndWait.mockRejectedValueOnce(new Error('Trigger wait interrupted'))
 
-    await expect(runSupervisor(row)).rejects.toThrow('Trigger wait interrupted')
-    await expect(runSupervisor(row)).resolves.toMatchObject({ success: true })
+    await expect(runSupervisor(row, duration)).rejects.toThrow('Trigger wait interrupted')
+    await expect(runSupervisor(row, duration)).resolves.toEqual({
+      success: true,
+      pendingExecutionId: row.id,
+    })
 
+    expect(pendingExecutionTask).toMatchObject({ maxDuration: 2_147_483_647 })
     expect(mocks.triggerAndWait.mock.calls[1]).toEqual(mocks.triggerAndWait.mock.calls[0])
     expect(mocks.triggerAndWait).toHaveBeenCalledWith(
       'workflow-execution',
@@ -444,7 +459,7 @@ describe('pending execution worker', () => {
         billingScopeType: row.billingScopeType,
         source: row.source,
       },
-      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: 2_147_483_647 }
+      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: duration ?? 2_147_483_647 }
     )
     expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
   })
@@ -476,29 +491,6 @@ describe('pending execution worker', () => {
     mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
     await expect(runExecution(row.id)).resolves.toMatchObject({ skipped: 'owner_completed' })
     expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()
-  })
-
-  it('runs the supervisor without a deadline and applies the tier duration only to the child', async () => {
-    mocks.getProcessingPendingExecution.mockResolvedValueOnce(processingRow())
-
-    await expect(runSupervisor(processingRow(), 45)).resolves.toEqual({
-      success: true,
-      pendingExecutionId: 'pending-workflow-1',
-    })
-
-    expect(pendingExecutionTask).toMatchObject({
-      maxDuration: 2_147_483_647,
-    })
-    expect(mocks.triggerAndWait).toHaveBeenCalledWith(
-      'workflow-execution',
-      {
-        pendingExecutionId: 'pending-workflow-1',
-        billingScopeId: 'scope-1',
-        billingScopeType: 'user',
-        source: 'workflow_api',
-      },
-      { idempotencyKey: 'workflow-execution:pending-workflow-1', maxDuration: 45 }
-    )
   })
 
   it.each(['workflow', 'monitor'] as const)(
