@@ -39,7 +39,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('StripeSubscriptionWebhooks')
 
-function isTerminal({ status }: Stripe.Subscription) {
+export function isTerminalSubscription({ status }: Stripe.Subscription) {
   return status === 'canceled' || status === 'incomplete_expired'
 }
 
@@ -169,10 +169,10 @@ export async function handleSubscriptionCreated(
     const session = event.type === 'checkout.session.completed' ? event.data.object : null
     const current = session
       ? incoming
-      : isTerminal(incoming)
+      : isTerminalSubscription(incoming)
         ? null
         : await requireStripeClient().subscriptions.retrieve(incoming.id)
-    if (current && isTerminal(current)) throw Response.json({ success: true })
+    if (current && isTerminalSubscription(current)) throw Response.json({ success: true })
     // Native creation omits cancellation fields even when the event matches Stripe.
     const firstCreation = event.type === 'customer.subscription.created' && !initializedId
     if (
@@ -197,7 +197,7 @@ export async function handleSubscriptionCreated(
       // Native Checkout reuses the restored row. Its unpaid predecessor owns only retained debt.
       const established = await requireStripeClient().subscriptions.retrieve(initializedId)
       const restored = established.status === 'unpaid' && isOnboardingSubscription(previous ?? null)
-      if (!isTerminal(established) && !restored)
+      if (!isTerminalSubscription(established) && !restored)
         throw new Error('Native event conflicts with the initialized subscription')
     }
     const synced = await syncSubscriptionBillingTierFromStripeSubscription(

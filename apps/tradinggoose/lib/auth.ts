@@ -43,7 +43,12 @@ import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { getStoredStripeUserCustomerId } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
 import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import { type BillingTierRecord, getBillingTierById } from '@/lib/billing/tiers'
+import {
+  type BillingReference,
+  getBillingTierById,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
+import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
@@ -53,6 +58,7 @@ import {
 import {
   handleStripeSubscriptionDeleted,
   handleSubscriptionCreated,
+  isTerminalSubscription,
   lockOrganizationBillingAccount,
   lockSubscriptionCatalog,
 } from '@/lib/billing/webhooks/subscription'
@@ -534,15 +540,14 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
 }
 
 const nativeStripePlugin = stripePlugin()
+const isActiveOrTrialing = (status: string | null) =>
+  BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
-async function expireOpenCheckouts(
-  tier: BillingTierRecord,
-  annual: boolean | undefined,
-  referenceId: string
+async function prepareCheckout(
+  { referenceType, referenceId }: BillingReference,
+  current: SubscriptionWithTier | null
 ) {
-  const price = annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
-  if (!price) return
-  const table = tier.ownerType === 'organization' ? schema.organization : schema.user
+  const table = referenceType === 'organization' ? schema.organization : schema.user
   const [owner] = await db
     .select({ stripeCustomerId: table.stripeCustomerId })
     .from(table)
@@ -550,28 +555,39 @@ async function expireOpenCheckouts(
     .limit(1)
   if (!owner?.stripeCustomerId) return
   const { subscription } = schema
+  const { id, stripeSubscriptionId, status } = subscription
   const records = await db
-    .select({ id: subscription.id })
+    .select({ id, stripeSubscriptionId, status })
     .from(subscription)
     .where(eq(subscription.referenceId, referenceId))
-  const nativeIds = new Set(records.map((row) => row.id))
-  const { sessions } = requireStripeClient().checkout
-  for await (const session of sessions.list({
-    customer: owner.stripeCustomerId,
-    status: 'open',
-    limit: 100,
-  })) {
-    if (
-      session.mode !== 'subscription' ||
-      session.metadata?.referenceId !== referenceId ||
-      !nativeIds.has(session.metadata?.subscriptionId ?? '')
-    )
-      continue
+  if (!records.length) return
+  const byId = new Map(records.map((row) => [row.id, row]))
+  const nativeRow = (metadata: Stripe.Metadata | null) =>
+    metadata?.referenceId === referenceId && byId.get(metadata.subscriptionId)
+  const stripe = requireStripeClient()
+  const { sessions } = stripe.checkout
+  const page = { customer: owner.stripeCustomerId, limit: 100 }
+  for await (const session of sessions.list({ ...page, status: 'open' })) {
+    if (session.mode !== 'subscription' || !nativeRow(session.metadata)) continue
     try {
       await sessions.expire(session.id)
     } catch (error) {
       if ((await sessions.retrieve(session.id)).status !== 'expired') throw error
     }
+  }
+  // A replacement can complete against the same native row before either webhook arrives.
+  for await (const sub of stripe.subscriptions.list(page)) {
+    const row = nativeRow(sub.metadata)
+    if (!row || isTerminalSubscription(sub)) continue
+    if (row.stripeSubscriptionId === sub.id) {
+      if (isActiveOrTrialing(row.status) && isActiveOrTrialing(sub.status)) continue
+      if (row.status === 'unpaid' && sub.status === 'unpaid') continue
+    } else if (sub.status === 'unpaid' && current?.referenceType === 'user') {
+      const retained = (current.metadata as UsageMetadata | null)?.usageSettlements
+      if (Object.values(retained ?? {}).some((r) => r.subscription.stripeSubscriptionId === sub.id))
+        continue
+    }
+    return reject(409, 'A subscription for this account is awaiting confirmation')
   }
 }
 
@@ -606,7 +622,7 @@ async function prepareSubscriptionUpgrade(
   if (subscriptionId && subscriptionId !== current?.stripeSubscriptionId)
     return reject(403, 'Subscription does not match the billing subject')
   if (current?.stripeSubscriptionId) {
-    if (!BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === current.status))
+    if (!isActiveOrTrialing(current.status))
       return reject(409, 'Resolve the current subscription before changing plans')
     if (
       tier.ownerType === 'user' &&
@@ -641,13 +657,13 @@ async function prepareSubscriptionUpgrade(
       return reject(503, 'Stripe Billing Portal is unavailable')
     }
   }
+  const price = body.annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
+  if (!price) return preparedBody
   try {
-    await expireOpenCheckouts(tier, body.annual, referenceId)
+    return (await prepareCheckout(reference, current)) ?? preparedBody
   } catch {
     return reject(503, 'Stripe Checkout is unavailable')
   }
-
-  return preparedBody
 }
 
 export const auth = betterAuth({
