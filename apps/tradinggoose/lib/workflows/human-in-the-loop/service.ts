@@ -190,6 +190,8 @@ export async function claimWorkflowCheckpoint(args: {
       checkpoint.activeJobId !== args.jobId
     )
       return null
+    if (await isPendingWorkflowExecutionCancellationRequested(args.jobId, tx))
+      throw new WorkflowCheckpointError(PENDING_EXECUTION_CANCELLATION_ERROR)
     const access = await authorizeWorkflowScope(
       { success: true, userId: data.environment?.userId },
       row.workflowId,
@@ -338,7 +340,7 @@ async function submitCheckpoint(args: {
           403
         )
       }
-      if (isSubmitted(point)) return Boolean(data?.pause && checkpoint.activeJobId)
+      if (isSubmitted(point)) return Boolean(data?.pause && checkpoint.activeJobId === jobId)
       if (!data?.pause && args.childExecutionId) return false
       if (!data?.pause || checkpoint.activeJobId)
         throw new WorkflowCheckpointError('Execution is no longer awaiting input')

@@ -18,7 +18,7 @@ import {
   snapshotSubscriptionUsage,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
-import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
+import { admittedWorkflow, resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { copilotThreadOwnerId } from '@/lib/copilot/agent/ownership'
 import { claimCopilotAdmission } from '@/lib/copilot/agent/receipts'
 import { handleCopilotWorkerOperation } from '@/lib/copilot/agent/worker-server'
@@ -34,6 +34,7 @@ import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 import { POST as functionPost } from '@/app/api/function/execute/route'
 import { GET as cleanup } from '@/app/api/webhooks/cleanup/idempotency/route'
 import { DELETE as deleteWorkflow } from '@/app/api/workflows/[id]/route'
+import * as workers from '@/background/pending-execution-worker'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { saveExecutionContext } from '@/executor/checkpoint'
 import { FunctionBlockHandler } from '@/executor/handlers/function/function-handler'
@@ -47,7 +48,8 @@ const f = vi.hoisted(() => ({
   invoices: [] as any[],
   lines: vi.fn(),
   payerLock: vi.fn(),
-  enqueue: vi.fn(),
+  logLock: vi.fn(),
+  resume: vi.fn(),
   owners: new Map<string, () => void>(),
   live: true,
   items: [] as any[],
@@ -249,6 +251,7 @@ function connection(acquire?: (key: string) => void) {
         leftJoin: () => q,
         for: (mode: string) => {
           if (table === 'organization') f.payerLock(mode)
+          if (table === 'workflow_execution_logs' && mode === 'update') f.logLock()
           if (table === 'subscription' && mode === 'update') locked = true
           return q
         },
@@ -297,12 +300,13 @@ function connection(acquire?: (key: string) => void) {
         const insert = () => {
           const table = getTableName(value)
           const rows = f.tables[table]
+          if (table === 'pending_execution') fail('resume insert')
           if (row.namespace === 'function-execution') {
             f.receiptWrite(locked, row)
             value.result.mapToDriverValue(row.result)
           }
-          const key =
-            table === 'verification' ? 'id' : table === 'idempotency_key' ? 'key' : 'userId'
+          const byId = table === 'verification' || table === 'pending_execution'
+          const key = byId ? 'id' : table === 'idempotency_key' ? 'key' : 'userId'
           if (rows.some((r) => r[key] === row[key] && r.namespace === row.namespace)) {
             if (ignore) return []
             throw new Error('Duplicate key')
@@ -373,6 +377,7 @@ vi.mock('@tradinggoose/db', async () => ({
         }
       })
       const result = Promise.race([callback, closed.promise]).then((value) => {
+        if (value?.mode === 'local') fail('dispatch')
         if (value?.fingerprint) fail('receipt acknowledgement')
         return value
       })
@@ -391,9 +396,17 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
   }),
 }))
 vi.mock('@/lib/redis', () => ({ getRedisClient: () => null, getRedisStorageMode: () => 'local' }))
-vi.mock('@/lib/execution/pending-execution', async (original) => ({
+vi.mock('@/lib/workflows/execution-runner', () => ({
+  runPreparedWorkflowExecution: f.resume,
+  runWorkflowExecution: vi.fn(),
+}))
+vi.mock('@/lib/trigger/settings', async (original) => ({
   ...(await original<object>()),
-  enqueuePendingExecution: f.enqueue,
+  getTriggerExecutionState: async () => ({ mode: 'local' }),
+}))
+vi.mock('@/lib/utils-server', async (original) => ({
+  ...(await original<object>()),
+  decryptSecret: async (decrypted: string) => ({ decrypted }),
 }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'actor' } }) }))
 vi.mock('@/lib/workflows/db-helpers', () => ({ refreshWorkflowList: vi.fn() }))
@@ -411,6 +424,7 @@ vi.mock('@/lib/permissions/utils', () => ({
 }))
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
 vi.mock('@/lib/auth/hybrid', () => ({
+  AuthType: { API_KEY: 'api_key', INTERNAL_JWT: 'internal_jwt' },
   checkInternalAuth: vi.fn(async () => ({ success: true, userId: f.actor })),
 }))
 vi.mock('@/lib/billing', () => ({
@@ -986,9 +1000,47 @@ function workflowLog(
   })
   f.tables.workflow.push({ id: workflowId, workspaceId, workspacePermission: 'admin' })
 }
+it.each(['before read', 'before claim'])(
+  'a newer checkpoint %s retires a delayed local resume once without replay',
+  async (timing) => {
+    workflowLog(null, 0)
+    const pause = { revision: 2 }
+    const checkpoint = { ...pause, activeJobId: null, pausePoints: [{ id: 'next', kind: 'human' }] }
+    const [log] = f.tables.workflow_execution_logs
+    Object.assign(log.executionData, { pause, checkpoint })
+    const saved = structuredClone(log)
+    const job = { pendingExecutionId: 'parent:resume:1', executionType: 'workflow' } as const
+    if (timing === 'before claim') {
+      log.executionData.pause = undefined
+      log.executionData.checkpoint = { revision: 1, activeJobId: job.pendingExecutionId }
+      f.logLock.mockImplementationOnce(() =>
+        Object.assign(log.executionData, { pause, checkpoint })
+      )
+    }
+    const scope = { workflowId: 'wf', workspaceId: 'ws', userId: 'actor' }
+    const resume = { resumeExecutionId: 'parent', checkpointRevision: 1 }
+    f.tables.pending_execution.push({
+      ...scope,
+      id: job.pendingExecutionId,
+      executionType: job.executionType,
+      source: 'human_in_the_loop',
+      billingScopeType: 'local',
+      status: 'processing',
+      payload: { ...scope, ...resume, billingContext: null },
+    })
+    const deliver = () => workers.executePendingExecutionRun(job)
+    expect(await deliver()).toEqual({ success: true, pendingExecutionId: job.pendingExecutionId })
+    expect(f.tables.pending_execution).toEqual([])
+    expect(await deliver()).toEqual({ success: true, skipped: 'not_processing' })
+    expect(f.logLock).toHaveBeenCalledTimes(timing === 'before claim' ? 1 : 0)
+    expect(f.tables.workflow_execution_logs).toEqual([saved])
+    expect(f.resume).not.toHaveBeenCalled()
+  }
+)
 it('retries paused child settlement and parent resume after workflow DELETE without double billing', async () => {
-  workflowLog(teamContext('pooled', '13'), 2, null, 'child')
-  workflowLog(null, 0, null, 'parent', 'other')
+  const payer = teamContext('pooled', '13')
+  workflowLog(payer, 2, null, 'child')
+  workflowLog(payer, 1, null, 'parent', 'other')
   f.tables.workspace.push({ id: 'ws' })
   const log = () => f.tables.workflow_execution_logs[0]
   const pause = { revision: 1 }
@@ -997,14 +1049,20 @@ it('retries paused child settlement and parent resume after workflow DELETE with
   const trigger = { data: { queuedExecution } }
   Object.assign(log().executionData, { pause, checkpoint: pause, trigger })
   const parent = () => f.tables.workflow_execution_logs[1].executionData
-  Object.assign(parent(), { pause, checkpoint: { ...pause, pausePoints: [point] } })
-  const resumed: string[] = []
-  f.enqueue.mockImplementation(async ({ beforeEnqueue, pendingExecutionId }) => {
-    if (await db.transaction(beforeEnqueue)) {
-      fail('dispatch')
-      resumed.push(pendingExecutionId)
-      parent().pause = undefined
-    }
+  const snapshot = { executor: {}, blueprint: { workflowId: 'other' }, workflowLogId: 'parent' }
+  const checkpoint = { ...pause, pausePoints: [point], encryptedSnapshot: JSON.stringify(snapshot) }
+  Object.assign(parent(), { pause, checkpoint })
+  const release = deferred()
+  const job = 'parent:resume:1'
+  const execute = workers.executePendingExecutionRun
+  const worker = vi.spyOn(workers, 'executePendingExecutionRun')
+  let admission: unknown
+  f.resume.mockImplementation(async () => {
+    admission = admittedWorkflow.getStore()
+    await release.promise
+    f.tables.workflow_execution_logs[1].endedAt = new Date()
+    await executionLogger.settleWorkflowExecutionUsage('parent')
+    return { result: { success: true, output: {} } }
   })
   const measured = { tokens: { total: 2 }, cost: { total: 2, status: 'reported' } }
   Object.assign(log().executionData.billing, { accountedCost: 2, nativeUsage: { measured } })
@@ -1016,7 +1074,7 @@ it('retries paused child settlement and parent resume after workflow DELETE with
   f.failure = 'commit'
   expect((await recover()).status).toBe(200)
   expect(log().endedAt).toBeNull()
-  expect(f.enqueue).not.toHaveBeenCalled()
+  expect(worker).not.toHaveBeenCalled()
   expect(f.items).toEqual([])
   await expect(canDelete()).rejects.toThrow('unfinished work')
   f.failure = ''
@@ -1029,8 +1087,8 @@ it('retries paused child settlement and parent resume after workflow DELETE with
     tokens: { total: 3 },
     cost: { total: 1, status: 'reported' },
   }
-  expect(f.enqueue).not.toHaveBeenCalled()
-  f.enqueue.mockRejectedValueOnce(new Error('Interrupted before parent input'))
+  expect(worker).not.toHaveBeenCalled()
+  f.failure = 'resume insert'
   await recover()
   expect(log().endedAt).toBeInstanceOf(Date)
   expect(parent().checkpoint.pausePoints[0].input).toBeUndefined()
@@ -1039,13 +1097,43 @@ it('retries paused child settlement and parent resume after workflow DELETE with
   const result = parent().checkpoint.pausePoints[0].input
   const error = 'Workflow execution was cancelled'
   expect(result).toMatchObject({ success: false, error, output: {} })
-  expect(parent().checkpoint.activeJobId).toBe('parent:resume:1')
-  expect(resumed).toEqual([])
+  expect(parent().checkpoint.activeJobId).toBe(job)
+  const [owner] = structuredClone(f.tables.pending_execution)
+  expect(owner).toMatchObject({ id: job, status: 'processing', billingScopeType: 'local' })
+  expect(worker).not.toHaveBeenCalled()
+  f.canWrite = true
+  for (const stale of [{ checkpointRevision: 2 }, { ownerCompletedAt: 'done' }]) {
+    f.tables.pending_execution[0].payload = { ...owner.payload, ...stale }
+    await recover()
+    expect(worker).not.toHaveBeenCalled()
+  }
+  f.tables.pending_execution[0].payload = structuredClone(owner.payload)
+  const dispatch = deferred()
+  worker.mockImplementationOnce((...args) => dispatch.promise.then(() => execute(...args)))
+  await Promise.all([recover(), recover()])
+  dispatch.resolve()
+  await vi.waitFor(() => expect(f.resume).toHaveBeenCalledOnce())
+  await vi.waitFor(() =>
+    expect(worker.mock.settledResults).toContainEqual({
+      type: 'fulfilled',
+      value: { success: true, skipped: 'checkpoint_already_claimed' },
+    })
+  )
   await recover()
+  expect(parent().pause).toBeUndefined()
+  expect(f.tables.pending_execution).toEqual([owner])
+  await expect(canDelete()).rejects.toThrow('unfinished work')
+  release.resolve()
+  await Promise.all(worker.mock.results.map(({ value }) => value))
+  expect(f.tables.pending_execution).toEqual([])
   await recover()
-  expect(f.enqueue).toHaveBeenCalledTimes(3)
-  expect(resumed).toEqual(['parent:resume:1'])
-  expect(parent().checkpoint.pausePoints[0].input).toEqual(result)
+  expect(worker).toHaveBeenCalledTimes(2)
+  expect(f.resume).toHaveBeenCalledOnce()
+  expect(f.resume.mock.calls[0][0].resume.pausePoints[0].input).toEqual(result)
+  expect(admission).toMatchObject({
+    id: job,
+    context: { scopeId: 'team', subscription: { stripeSubscriptionId: 'sub_old' } },
+  })
   expect(log()).toMatchObject({
     endedAt: expect.any(Date),
     level: 'error',
@@ -1053,8 +1141,8 @@ it('retries paused child settlement and parent resume after workflow DELETE with
   })
   expect(log().executionData).not.toHaveProperty('pause')
   expect(log().executionData).not.toHaveProperty('checkpoint')
-  expect(receipt()).toMatchObject({ currentPeriodCost: 16, settled: true })
-  expect(f.items.map((item) => item.amount)).toEqual([1100])
+  expect(receipt()).toMatchObject({ currentPeriodCost: 17, settled: true })
+  expect(f.items.map((item) => item.amount)).toEqual([1200])
   await expect(canDelete()).resolves.toBeUndefined()
 })
 it('does not close a measured workflow receipt whose ledger settlement failed', async () => {

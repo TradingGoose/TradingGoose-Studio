@@ -79,7 +79,8 @@ async function dispatch(job: BackgroundJob, signal?: AbortSignal, localDocumentN
         './workflow-execution'
       )
       if (!isWorkflowExecutionPayload(payload)) throw new Error('Invalid workflow pending payload')
-      await executeWorkflowJob(payload, signal)
+      const result = await executeWorkflowJob(payload, signal)
+      if (result && 'skipped' in result) return result.skipped
       break
     }
     case 'webhook': {

@@ -329,6 +329,7 @@ export async function enqueuePendingExecution(
   const disarm = () => {
     if (nonce) heartbeat?.disarmLocalDocument(params.pendingExecutionId, nonce)
   }
+  const skipped = { mode: 'skipped', inserted: false } as const
   const admission = db.transaction(async (tx) => {
     await lockPendingExecutionMode(tx)
     const triggerState = await getTriggerExecutionState(tx)
@@ -368,10 +369,10 @@ export async function enqueuePendingExecution(
         .from(pendingExecution)
         .where(eq(pendingExecution.id, params.pendingExecutionId))
         .limit(1)
-      if (existing) return { mode: 'skipped' as const, inserted: false }
+      if (existing) return skipped
     }
     if (params.beforeEnqueue && !(await params.beforeEnqueue(tx))) {
-      return { mode: 'skipped' as const, inserted: false }
+      return skipped
     }
     const execution = {
       id: params.pendingExecutionId,
@@ -388,9 +389,7 @@ export async function enqueuePendingExecution(
       },
     }
     if (triggerState.mode === 'local') {
-      if (await hasWorkflowExecutionLog(tx, params)) {
-        return { mode: 'local' as const, inserted: false, billingContext }
-      }
+      if (await hasWorkflowExecutionLog(tx, params)) return skipped
       const [inserted] = await tx
         .insert(pendingExecution)
         .values({
@@ -403,10 +402,34 @@ export async function enqueuePendingExecution(
         })
         .onConflictDoNothing({ target: pendingExecution.id })
         .returning({ id: pendingExecution.id })
-      if (params.executionType === 'document' && params.beforeEnqueue && !inserted)
+      if (inserted) {
+        await params.afterInsert?.(tx)
+        return { mode: 'local' as const, inserted: true, billingContext }
+      }
+      if (params.executionType === 'document' && params.beforeEnqueue)
         throw new Error('Document retry admission collided')
-      if (inserted) await params.afterInsert?.(tx)
-      return { mode: 'local' as const, inserted: Boolean(inserted), billingContext }
+      // The checkpoint is still locked and paused. A previous commit may have missed dispatch.
+      if (!params.continuation || !params.beforeEnqueue) return skipped
+      const row = await getProcessingPendingExecution(execution.id, tx)
+      if (
+        row?.billingScopeType !== 'local' ||
+        row.executionType !== 'workflow' ||
+        row.source !== 'human_in_the_loop' ||
+        row.userId !== execution.userId ||
+        row.workflowId !== execution.workflowId ||
+        row.workspaceId !== execution.workspaceId ||
+        row.payload.resumeExecutionId !== params.payload.resumeExecutionId ||
+        row.payload.checkpointRevision !== params.payload.checkpointRevision ||
+        row.payload.ownerCompletedAt
+      )
+        return skipped
+      return {
+        mode: 'local' as const,
+        inserted: false,
+        billingContext: restoreBillingContext(
+          row.payload.billingContext as WorkspaceBillingContext | null
+        ),
+      }
     }
 
     const billingScopeId = billingContext ? billingContext.scopeId : params.userId
@@ -521,23 +544,13 @@ export async function enqueuePendingExecution(
   })
 
   if (!queueResult.inserted) disarm()
-  if (queueResult.mode === 'skipped') {
-    return { pendingExecutionId: params.pendingExecutionId, inserted: false }
-  }
-
-  if (queueResult.mode === 'local') {
-    if (queueResult.inserted) {
-      const job = {
-        pendingExecutionId: params.pendingExecutionId,
-        executionType: params.executionType,
-        billingContext: queueResult.billingContext,
-      }
+  if (queueResult.mode !== 'trigger') {
+    const { pendingExecutionId, executionType } = params
+    if (queueResult.mode === 'local') {
+      const job = { pendingExecutionId, executionType, billingContext: queueResult.billingContext }
       await dispatchBackgroundExecution(job, 'local', nonce)
     }
-    return {
-      pendingExecutionId: params.pendingExecutionId,
-      inserted: queueResult.inserted,
-    }
+    return { pendingExecutionId, inserted: queueResult.inserted }
   }
 
   const { billingScopeId, billingScopeType, inserted, triggerState } = queueResult
@@ -658,9 +671,10 @@ async function claimNextPendingExecutionWithStore(
 }
 
 export async function getProcessingPendingExecution(
-  pendingExecutionId: string
+  pendingExecutionId: string,
+  store: Pick<typeof db, 'select'> = db
 ): Promise<PendingExecutionClaim | null> {
-  const [row] = await db
+  const [row] = await store
     .select()
     .from(pendingExecution)
     .where(

@@ -4,64 +4,37 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const {
-  transactionMock,
-  triggerMock,
-  detachedTriggerMock,
-  wakeDelayMock,
-  runsListMock,
-  runsRetrieveMock,
-  runsCancelMock,
-  idempotencyCreateMock,
-  deleteWhereMock,
-  failLockedDocumentMock,
-  getTriggerExecutionStateMock,
-  resolveServerExecutionBillingContextMock,
-  admittedTier,
-  andMock,
-  eqMock,
-  selectLimitMock,
-  txExecuteMock,
-  updateReturningMock,
-  deleteReturningMock,
-  finalizePendingExecutionFailureMock,
-  terminalizeWorkflowExecutionMock,
-  cancelPendingExecutionDescendantsMock,
-  readWorkflowCheckpointChildrenMock,
-  authorizeWorkflowScopeMock,
-  checkWorkspaceAccessMock,
-  sqlMock,
-} = vi.hoisted(() => ({
-  transactionMock: vi.fn(),
-  triggerMock: vi.fn(),
-  detachedTriggerMock: vi.fn(),
-  wakeDelayMock: vi.fn(),
-  runsListMock: vi.fn(),
-  runsRetrieveMock: vi.fn(),
-  runsCancelMock: vi.fn(),
-  idempotencyCreateMock: vi.fn(),
-  deleteWhereMock: vi.fn(),
-  failLockedDocumentMock: vi.fn(),
-  getTriggerExecutionStateMock: vi.fn(),
-  resolveServerExecutionBillingContextMock: vi.fn(),
-  admittedTier: vi.fn(),
-  andMock: vi.fn((...args) => ({ args })),
-  eqMock: vi.fn((field, value) => ({ field, value })),
-  selectLimitMock: vi.fn(),
-  txExecuteMock: vi.fn(),
-  updateReturningMock: vi.fn(),
-  deleteReturningMock: vi.fn(),
-  finalizePendingExecutionFailureMock: vi.fn(),
-  terminalizeWorkflowExecutionMock: vi.fn(),
-  cancelPendingExecutionDescendantsMock: vi.fn(),
-  readWorkflowCheckpointChildrenMock: vi.fn(),
-  authorizeWorkflowScopeMock: vi.fn(),
-  checkWorkspaceAccessMock: vi.fn(),
-  sqlMock: vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => ({
+const transactionMock = vi.hoisted(() => vi.fn())
+const triggerMock = vi.hoisted(() => vi.fn())
+const detachedTriggerMock = vi.hoisted(() => vi.fn())
+const wakeDelayMock = vi.hoisted(() => vi.fn())
+const runsListMock = vi.hoisted(() => vi.fn())
+const runsRetrieveMock = vi.hoisted(() => vi.fn())
+const runsCancelMock = vi.hoisted(() => vi.fn())
+const idempotencyCreateMock = vi.hoisted(() => vi.fn())
+const deleteWhereMock = vi.fn()
+const failLockedDocumentMock = vi.hoisted(() => vi.fn())
+const getTriggerExecutionStateMock = vi.hoisted(() => vi.fn())
+const resolveServerExecutionBillingContextMock = vi.hoisted(() => vi.fn())
+const admittedTier = vi.fn()
+const andMock = vi.hoisted(() => vi.fn((...args) => ({ args })))
+const eqMock = vi.hoisted(() => vi.fn((field, value) => ({ field, value })))
+const selectLimitMock = vi.fn()
+const txExecuteMock = vi.fn()
+const updateReturningMock = vi.fn()
+const deleteReturningMock = vi.fn()
+const finalizePendingExecutionFailureMock = vi.hoisted(() => vi.fn())
+const terminalizeWorkflowExecutionMock = vi.hoisted(() => vi.fn())
+const cancelPendingExecutionDescendantsMock = vi.hoisted(() => vi.fn())
+const readWorkflowCheckpointChildrenMock = vi.hoisted(() => vi.fn())
+const authorizeWorkflowScopeMock = vi.hoisted(() => vi.fn())
+const checkWorkspaceAccessMock = vi.hoisted(() => vi.fn())
+const sqlMock = vi.hoisted(() =>
+  vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => ({
     strings: [...strings],
     values,
-  })),
-}))
+  }))
+)
 
 const txSelectLimitMock = vi.fn()
 const txSelectRowsMock = vi.fn().mockResolvedValue([])
@@ -159,20 +132,10 @@ vi.mock('@trigger.dev/sdk', async (importOriginal) => ({
     tasks = { trigger: detachedTriggerMock }
   },
   wait: { for: wakeDelayMock },
-  idempotencyKeys: {
-    create: idempotencyCreateMock,
-  },
-  tasks: {
-    trigger: triggerMock,
-  },
-  runs: {
-    cancel: runsCancelMock,
-    list: runsListMock,
-    retrieve: runsRetrieveMock,
-  },
-  timeout: {
-    None: 2_147_483_647,
-  },
+  idempotencyKeys: { create: idempotencyCreateMock },
+  tasks: { trigger: triggerMock },
+  runs: { cancel: runsCancelMock, list: runsListMock, retrieve: runsRetrieveMock },
+  timeout: { None: 2_147_483_647 },
 }))
 
 vi.mock('drizzle-orm', () => ({
@@ -237,12 +200,8 @@ import {
 } from './pending-execution'
 
 const TIMEOUT_NONE = 2_147_483_647
-const triggerEnabledState = {
-  mode: 'trigger',
-}
-const directExecutionState = {
-  mode: 'local',
-}
+const triggerEnabledState = { mode: 'trigger' }
+const directExecutionState = { mode: 'local' }
 
 const starterTier = {
   concurrencyLimit: 1,
@@ -1971,12 +1930,8 @@ describe('enqueuePendingExecution', () => {
 
     const beforeEnqueue = vi.fn(async () => true)
     const admission = enqueuePendingExecution({
-      executionType: 'workflow',
+      ...workflowAdmission,
       pendingExecutionId: 'pending-b',
-      workflowId: 'workflow-1',
-      workspaceId: 'workspace-1',
-      userId: 'user-1',
-      source: 'workflow_api',
       payload: { executionId: 'pending-b' },
       beforeEnqueue,
     })
@@ -2345,10 +2300,18 @@ describe('settlePendingExecutionOwner', () => {
 
 describe('cancelPendingWorkflowExecution', () => {
   const pausedCancellation = { pendingExecutionId: 'paused-1', userId: 'user-1' }
-  const scopedCancellation = {
-    ...pausedCancellation,
-    workflowId: 'workflow-1',
-  }
+  const scopedCancellation = { ...pausedCancellation, workflowId: 'workflow-1' }
+  const resumeRow = (status: PendingExecutionClaim['status'] = 'pending') =>
+    createPendingRow({
+      id: 'paused-1:resume:1',
+      source: 'human_in_the_loop',
+      status,
+      payload: { resumeExecutionId: 'paused-1' },
+    })
+  const processingOwner = (resumed: boolean) =>
+    resumed
+      ? resumeRow('processing')
+      : createPendingRow({ id: 'paused-1', status: 'processing', payload: {} })
   it('holds parent Stop across a timeout and retry until the resumed child owner retires', async () => {
     const target = { ...scopedCancellation, workspaceId: 'workspace-1' }
     const child = {
@@ -2573,11 +2536,7 @@ describe('cancelPendingWorkflowExecution', () => {
   )
 
   it('finalizes the newer pause when a queued resume retires before Stop locks the log', async () => {
-    const resume = createPendingRow({
-      id: 'paused-1:resume:1',
-      source: 'human_in_the_loop',
-      payload: { resumeExecutionId: 'paused-1' },
-    })
+    const resume = resumeRow()
     selectLimitMock
       .mockResolvedValueOnce([resume])
       .mockResolvedValueOnce([checkpoint({ activeJobId: resume.id })])
@@ -2641,17 +2600,7 @@ describe('cancelPendingWorkflowExecution', () => {
   it.each(['paused', 'pending', 'processing'] as const)(
     'rejects %s cancellation before writes when workflow access is revoked',
     async (status) => {
-      selectLimitMock.mockResolvedValueOnce(
-        status === 'paused'
-          ? []
-          : [
-              createPendingRow({
-                id: 'paused-1:resume:1',
-                status,
-                payload: { resumeExecutionId: 'paused-1' },
-              }),
-            ]
-      )
+      selectLimitMock.mockResolvedValueOnce(status === 'paused' ? [] : [resumeRow(status)])
       selectLimitMock.mockResolvedValue([checkpoint()])
       authorizeWorkflowScopeMock.mockResolvedValueOnce({ ok: false, status: 403 })
       expect(await cancelPendingWorkflowExecution(pausedCancellation)).toEqual({
@@ -2668,17 +2617,7 @@ describe('cancelPendingWorkflowExecution', () => {
     async (directAttempt) => {
       const paused = checkpoint({ activeJobId: 'paused-1:resume:1' })
       selectLimitMock
-        .mockResolvedValueOnce(
-          directAttempt
-            ? [
-                createPendingRow({
-                  id: 'paused-1:resume:1',
-                  status: 'processing',
-                  payload: { resumeExecutionId: 'paused-1' },
-                }),
-              ]
-            : []
-        )
+        .mockResolvedValueOnce(directAttempt ? [resumeRow('processing')] : [])
         .mockResolvedValueOnce([checkpoint()])
       txSelectLimitMock.mockResolvedValueOnce([paused])
       updateReturningMock.mockResolvedValueOnce([{ id: 'paused-1:resume:1' }])
@@ -2701,17 +2640,10 @@ describe('cancelPendingWorkflowExecution', () => {
   it.each([false, true])(
     'returns the processing owner even when its log already finished (resumed: %s)',
     async (resumed) => {
-      const pendingExecutionId = resumed ? 'paused-1:resume:1' : 'paused-1'
+      const owner = processingOwner(resumed)
+      const pendingExecutionId = owner.id
       const finished = { ...checkpoint(), endedAt: new Date() }
-      selectLimitMock
-        .mockResolvedValueOnce([
-          createPendingRow({
-            id: pendingExecutionId,
-            status: 'processing',
-            payload: resumed ? { resumeExecutionId: 'paused-1' } : {},
-          }),
-        ])
-        .mockResolvedValueOnce([finished])
+      selectLimitMock.mockResolvedValueOnce([owner]).mockResolvedValueOnce([finished])
       txSelectLimitMock.mockResolvedValueOnce([finished])
       updateReturningMock.mockResolvedValueOnce([{ id: pendingExecutionId }])
 
@@ -2725,16 +2657,9 @@ describe('cancelPendingWorkflowExecution', () => {
   it.each([false, true])(
     'cancels a committed pause even after activeJobId is cleared (resumed: %s)',
     async (resumed) => {
-      const pendingExecutionId = resumed ? 'paused-1:resume:1' : 'paused-1'
-      selectLimitMock
-        .mockResolvedValueOnce([
-          createPendingRow({
-            id: pendingExecutionId,
-            status: 'processing',
-            payload: resumed ? { resumeExecutionId: 'paused-1' } : {},
-          }),
-        ])
-        .mockResolvedValueOnce([checkpoint()])
+      const owner = processingOwner(resumed)
+      const pendingExecutionId = owner.id
+      selectLimitMock.mockResolvedValueOnce([owner]).mockResolvedValueOnce([checkpoint()])
       txSelectLimitMock.mockResolvedValueOnce([checkpoint()])
       updateReturningMock.mockResolvedValueOnce([{ id: pendingExecutionId }])
       await cancelPendingWorkflowExecution({ pendingExecutionId, userId: 'user-1' })
@@ -2905,10 +2830,7 @@ describe('cancelPendingWorkflowExecution', () => {
   it.each(['before flag', 'after flag'])(
     'retains asynchronous cancellation when a queued resume starts %s',
     async (started) => {
-      const row = createPendingRow({
-        id: 'paused-1:resume:1',
-        payload: { resumeExecutionId: 'paused-1' },
-      })
+      const row = resumeRow()
       const paused = checkpoint({ activeJobId: row.id })
       selectLimitMock.mockResolvedValueOnce([row]).mockResolvedValueOnce([paused])
       txSelectLimitMock.mockResolvedValueOnce([paused])
@@ -2928,11 +2850,7 @@ describe('cancelPendingWorkflowExecution', () => {
   )
 
   it('keeps a cancelled pending resume retryable when its shared finalizer fails', async () => {
-    const row = createPendingRow({
-      id: 'paused-1:resume:1',
-      source: 'human_in_the_loop',
-      payload: { resumeExecutionId: 'paused-1' },
-    })
+    const row = resumeRow()
     const paused = checkpoint({ activeJobId: row.id })
     selectLimitMock.mockResolvedValueOnce([]).mockResolvedValueOnce([paused])
     txSelectLimitMock.mockResolvedValueOnce([paused])

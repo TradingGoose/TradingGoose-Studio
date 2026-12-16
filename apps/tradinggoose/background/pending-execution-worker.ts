@@ -98,8 +98,16 @@ export async function executePendingExecutionRun(
   if (row.executionType !== payload.executionType) throw new Error('Execution task type differs')
   if (typeof row.payload.ownerCompletedAt === 'string')
     return { success: true, pendingExecutionId: row.id, skipped: 'owner_completed' as const }
+  const localResume =
+    row.billingScopeType === 'local' &&
+    row.executionType === 'workflow' &&
+    row.source === 'human_in_the_loop'
   if (!(await recoverPendingExecutionCheckpoint(row))) {
-    if (typeof row.payload.cancelRequestedAt === 'string' && isWorkflowPendingExecution(row))
+    if (
+      !localResume &&
+      typeof row.payload.cancelRequestedAt === 'string' &&
+      isWorkflowPendingExecution(row)
+    )
       throw new Error(PENDING_EXECUTION_CANCELLATION_ERROR)
     if (
       row.executionType === 'document' &&
@@ -107,8 +115,12 @@ export async function executePendingExecutionRun(
         row.payload.localDocumentNonce !== localDocumentNonce)
     )
       throw new Error('Document execution owner differs')
-    await executeBackgroundExecution(row, signal, localDocumentNonce)
-    if (isWorkflowPendingExecution(row)) {
+    const result = await executeBackgroundExecution(row, signal, localDocumentNonce)
+    if (localResume && result === 'checkpoint_already_claimed') {
+      // The checkpoint may have advanced while we waited for the claim lock.
+      if (!(await recoverPendingExecutionCheckpoint(row)))
+        return { success: true, skipped: result } as const
+    } else if (isWorkflowPendingExecution(row)) {
       const { reconcileWorkflowCheckpointChildren } = await import(
         '@/lib/workflows/human-in-the-loop/service'
       )
