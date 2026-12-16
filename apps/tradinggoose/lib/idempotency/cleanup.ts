@@ -43,26 +43,34 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     }
   }
   if (!options.namespace) {
-    // Workflow DELETE clears the FK. A paused run then has no resume owner to settle it.
+    // Settle deleted pauses first. Their parents keep the retry point until resume is claimed.
+    const { executionId, workflowId, endedAt, executionData } = workflowExecutionLogs
+    const hasDeletedChild = sql`exists (
+      select 1 from jsonb_array_elements(${executionData}->'checkpoint'->'pausePoints') point
+      join ${workflowExecutionLogs} child on child.execution_id = point->>'childExecutionId'
+      where child.workflow_id is null
+    )`
     const paused = await db
-      .select({ executionId: workflowExecutionLogs.executionId })
+      .select({ executionId, workflowId })
       .from(workflowExecutionLogs)
       .where(
         and(
-          isNull(workflowExecutionLogs.workflowId),
-          isNull(workflowExecutionLogs.endedAt),
-          sql`${workflowExecutionLogs.executionData} ?& array['pause','checkpoint']`
+          isNull(endedAt),
+          sql`${executionData} ?& array['pause','checkpoint']`,
+          or(isNull(workflowId), hasDeletedChild)
         )
       )
+      .orderBy(sql`${workflowId} nulls first`)
     if (paused.length) {
-      const { cancelDeletedWorkflowPause } = await import(
+      const { cancelDeletedWorkflowPause, reconcileWorkflowCheckpointChildren } = await import(
         '@/lib/workflows/human-in-the-loop/service'
       )
-      for (const { executionId } of paused) {
+      for (const { executionId, workflowId } of paused) {
         try {
-          await cancelDeletedWorkflowPause(executionId)
+          if (workflowId === null) await cancelDeletedWorkflowPause(executionId)
+          else await reconcileWorkflowCheckpointChildren(executionId)
         } catch (error) {
-          logger.error('Failed to settle deleted workflow', { executionId, error })
+          logger.error('Failed to reconcile workflow pause', { executionId, error })
         }
       }
     }

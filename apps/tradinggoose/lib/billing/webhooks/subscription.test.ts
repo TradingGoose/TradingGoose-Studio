@@ -47,6 +47,7 @@ const f = vi.hoisted(() => ({
   invoices: [] as any[],
   lines: vi.fn(),
   payerLock: vi.fn(),
+  enqueue: vi.fn(),
   owners: new Map<string, () => void>(),
   live: true,
   items: [] as any[],
@@ -85,13 +86,17 @@ const camel = (key: string) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase(
 const matches = (row: any, condition?: SQL) => {
   if (!condition) return true
   const query = dialect.sqlToQuery(condition)
-  if (query.sql.includes('"workflow_id" is null'))
-    return (
-      row.workflowId === null &&
-      !row.endedAt &&
-      row.executionData.pause &&
-      row.executionData.checkpoint
-    )
+  const points = row.executionData?.checkpoint?.pausePoints ?? []
+  const waitsFor = (id: string) => points.some((p: any) => p.childExecutionId === id)
+  if (query.sql.includes('"workflow_id" is null')) {
+    if (row.endedAt || !row.executionData.pause || !row.executionData.checkpoint) return false
+    const deleted = (child: any) => child.workflowId === null && waitsFor(child.executionId)
+    return row.workflowId === null || f.tables.workflow_execution_logs.some(deleted)
+  }
+  if (query.sql.includes("->'pausePoints' @>"))
+    return !row.endedAt && waitsFor(JSON.parse(String(query.params[0]))[0].childExecutionId)
+  if (query.sql.includes("->'context'->'billingOwner'->>'organizationId'"))
+    return contextOf(row)?.billingOwner?.organizationId === query.params[0]
   const period = query.sql.includes("->>'stripeSubscriptionId'")
   if (query.sql.includes('copilot:admission:%')) {
     if (!row.id.startsWith('copilot:admission:')) return false
@@ -209,6 +214,13 @@ function project(row: any, fields?: Record<string, any>) {
     ])
   )
 }
+function mutation(write: (fields?: Record<string, any>) => any[]) {
+  const returning = async (fields?: Record<string, any>) => write(fields)
+  return {
+    returning,
+    then: (resolve: any, reject: any) => returning().then(resolve, reject),
+  }
+}
 function connection(acquire?: (key: string) => void) {
   let locked = false
   return {
@@ -259,7 +271,7 @@ function connection(acquire?: (key: string) => void) {
             if (f.failure === 'renew') throw new Error('Renewal failed')
             if (f.failure === 'stall') return f.stalled()
           }
-          const write = () => {
+          return mutation(() => {
             const rows = f.tables[getTableName(value)].filter((row) => matches(row, condition))
             for (const row of rows)
               for (const [key, entry] of Object.entries(updates)) {
@@ -273,16 +285,9 @@ function connection(acquire?: (key: string) => void) {
                         : row[camel([...query.sql.matchAll(/"(\w+)"/g)].at(-1)![1])]
                 } else row[key] = structuredClone(entry)
               }
+            if (updates.result?.started) f.start(rows[0])
             return rows
-          }
-          return {
-            then: (resolve: any) => Promise.resolve().then(write).then(resolve),
-            returning: async () => {
-              const rows = write()
-              if (updates.result?.started) f.start(rows[0])
-              return rows
-            },
-          }
+          })
         },
       }),
     }),
@@ -311,20 +316,18 @@ function connection(acquire?: (key: string) => void) {
           }
           return [row]
         }
-        const q = {
-          returning: async () => insert(),
-          then: (resolve: any, reject: any) => Promise.resolve().then(insert).then(resolve, reject),
+        return {
+          ...mutation(insert),
           onConflictDoNothing() {
             ignore = true
-            return q
+            return this
           },
         }
-        return q
       },
     }),
     delete: (value: any) => ({
-      where: (condition: SQL) => {
-        const remove = (fields?: Record<string, any>) => {
+      where: (condition: SQL) =>
+        mutation((fields) => {
           const table = getTableName(value)
           fail('cleanup')
           const removed = f.tables[table].filter((row) => matches(row, condition))
@@ -333,15 +336,7 @@ function connection(acquire?: (key: string) => void) {
             for (const log of f.tables.workflow_execution_logs)
               if (removed.some((row) => row.id === log.workflowId)) log.workflowId = null
           return removed.map((row) => project(row, fields))
-        }
-        return {
-          returning: async (fields: Record<string, any>) => remove(fields),
-          then: (resolve: any, reject: any) =>
-            Promise.resolve()
-              .then(() => remove())
-              .then(resolve, reject),
-        }
-      },
+        }),
     }),
   }
 }
@@ -394,6 +389,11 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
       function: { parameters: { type: 'object', properties: {} } },
     }),
   }),
+}))
+vi.mock('@/lib/redis', () => ({ getRedisClient: () => null, getRedisStorageMode: () => 'local' }))
+vi.mock('@/lib/execution/pending-execution', async (original) => ({
+  ...(await original<object>()),
+  enqueuePendingExecution: f.enqueue,
 }))
 vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'actor' } }) }))
 vi.mock('@/lib/workflows/db-helpers', () => ({ refreshWorkflowList: vi.fn() }))
@@ -580,17 +580,16 @@ async function cancel() {
   await settle()
 }
 const receipt = () => Object.values(f.tables.subscription[0].metadata.usageSettlements)[0] as any
-function actorContext() {
-  return {
+const actorContext = (userId = 'actor') =>
+  ({
     subscription: original(),
     tier,
-    billingOwner: { type: 'user', userId: 'actor' },
-    billingUserId: 'actor',
-    actorUserId: 'actor',
+    billingOwner: { type: 'user', userId },
+    billingUserId: userId,
+    actorUserId: userId,
     scopeType: 'user',
-    scopeId: 'actor',
-  } as const
-}
+    scopeId: userId,
+  }) as const
 
 const savedOutput = {
   success: true,
@@ -770,72 +769,28 @@ it.each([false, true])(
   async (resumed) => {
     const parentId = resumed ? 'parent:resume:2' : 'parent'
     const childId = resumed ? 'child:resume:3' : 'child'
-    const parentContext: any = actorContext()
-    const childContext: any = {
-      ...parentContext,
-      subscription: null,
-      billingOwner: { type: 'user', userId: 'other' },
-      billingUserId: 'other',
-      actorUserId: 'other',
-      scopeId: 'other',
-    }
-    const parent = {
-      source: 'workflow_block',
-      parentPendingExecutionId: parentId,
-      parentExecutionId: 'parent',
-    }
-    const ancestor = resumed
-      ? {
-          source: 'workflow_block',
-          parentPendingExecutionId: 'ancestor:resume:1',
-          parentExecutionId: 'ancestor',
-        }
-      : null
-    const parentBilling = resumed ? childContext : parentContext
-    if (ancestor)
-      f.tables.pending_execution.push({
-        id: ancestor.parentPendingExecutionId,
-        executionType: 'workflow',
-        status: 'processing',
-        payload: { billingContext: parentContext, ownerCompletedAt: 'done' },
-      })
-    f.tables.pending_execution.push(
-      {
-        id: parentId,
-        executionType: 'workflow',
-        status: 'processing',
-        source: 'workflow_block',
-        payload: { billingContext: parentBilling, ownerCompletedAt: 'done', metadata: ancestor },
-      },
-      {
-        id: childId,
-        executionType: 'workflow',
-        source: 'workflow_block',
-        payload: { billingContext: childContext, metadata: parent },
-      }
-    )
-    for (const [executionId, pendingExecutionId, context, metadata] of [
-      ...(ancestor
-        ? ([['ancestor', ancestor.parentPendingExecutionId, parentContext, null]] as const)
-        : []),
-      ['parent', parentId, parentBilling, ancestor],
-      ['child', childId, childContext, parent],
-    ] as const)
-      f.tables.workflow_execution_logs.push({
-        executionId,
-        endedAt: new Date(),
-        executionData: {
-          billing: { context, pendingExecutionId, quote: { baseCharge: 0 }, accountedCost: 0 },
-          trigger: { data: { queuedExecution: metadata } },
-        },
-      })
-    await expectPendingCancellation()
-    f.tables.pending_execution.push({
-      id: 'sibling',
-      executionType: 'workflow',
-      source: 'workflow_block',
-      payload: { billingContext: childContext, metadata: parent },
+    const childContext: any = { ...actorContext('other'), subscription: null }
+    const chain = resumed ? ['ancestor:resume:1', parentId, childId] : [parentId, childId]
+    const jobs = chain.map((id, index) => {
+      const executionId = id.split(':')[0]
+      const context = index ? childContext : actorContext()
+      const source = executionId === 'ancestor' ? undefined : 'workflow_block'
+      const parentPendingExecutionId = chain[index - 1]
+      const parentExecutionId = parentPendingExecutionId?.split(':')[0]
+      const metadata = index ? { source, parentPendingExecutionId, parentExecutionId } : null
+      const quote = { baseCharge: 0 }
+      const billing = { context, pendingExecutionId: id, quote, accountedCost: 0 }
+      const trigger = { data: { queuedExecution: metadata } }
+      const executionData = { billing, trigger }
+      f.tables.workflow_execution_logs.push({ executionId, endedAt: new Date(), executionData })
+      const ownerCompletedAt = id === childId ? undefined : 'done'
+      const payload = { billingContext: context, metadata, ownerCompletedAt }
+      const status = id === childId ? undefined : 'processing'
+      return { id, executionType: 'workflow', source, status, payload }
     })
+    f.tables.pending_execution.push(...jobs)
+    await expectPendingCancellation()
+    f.tables.pending_execution.push({ ...jobs.at(-1), id: 'sibling' })
     await completePendingExecution({ pendingExecutionId: 'sibling', wake: false })
     expect(f.tables.pending_execution.some((row) => row.id === parentId)).toBe(true)
     expect(f.invoices).toEqual([])
@@ -1008,25 +963,49 @@ it('reconciles an ambiguous earlier invoice before charging additional late usag
   await cancel()
   expect(f.items).toHaveLength(2)
 })
-function workflowLog(context: unknown, baseCharge: number, endedAt: Date | null = null) {
+function workflowLog(
+  context: unknown,
+  baseCharge: number,
+  endedAt: Date | null = null,
+  executionId = 'parent',
+  workflowId = 'wf'
+) {
   const quote = { enabled: true, baseCharge, modelMultiplier: 1 }
   const billing = { context, counted: true, quote }
+  const workspaceId = 'ws'
   f.tables.workflow_execution_logs.push({
-    id: 'log',
-    executionId: 'parent',
+    id: executionId,
+    executionId,
     trigger: 'manual',
     endedAt,
-    workflowId: 'wf',
-    workspaceId: 'ws',
+    workflowId,
+    workspaceId,
     executionData: { environment: { userId: 'actor' }, billing },
+    startedAt: new Date(),
+    workflowSummary: { id: workflowId },
   })
-  f.tables.workflow.push({ id: 'wf', workspaceId: 'ws', workspacePermission: 'admin' })
+  f.tables.workflow.push({ id: workflowId, workspaceId, workspacePermission: 'admin' })
 }
-it('retries cancelled paused work after workflow DELETE before releasing the team payer', async () => {
-  workflowLog(teamContext('pooled', '13'), 2)
+it('retries paused child settlement and parent resume after workflow DELETE without double billing', async () => {
+  workflowLog(teamContext('pooled', '13'), 2, null, 'child')
+  workflowLog(null, 0, null, 'parent', 'other')
   f.tables.workspace.push({ id: 'ws' })
   const log = () => f.tables.workflow_execution_logs[0]
-  Object.assign(log().executionData, { pause: { revision: 1 }, checkpoint: { revision: 1 } })
+  const pause = { revision: 1 }
+  const point = { id: 'block', kind: 'child', childExecutionId: 'child', childWorkflowId: 'wf' }
+  const queuedExecution = { source: 'workflow_block', parentExecutionId: 'parent' }
+  const trigger = { data: { queuedExecution } }
+  Object.assign(log().executionData, { pause, checkpoint: pause, trigger })
+  const parent = () => f.tables.workflow_execution_logs[1].executionData
+  Object.assign(parent(), { pause, checkpoint: { ...pause, pausePoints: [point] } })
+  const resumed: string[] = []
+  f.enqueue.mockImplementation(async ({ beforeEnqueue, pendingExecutionId }) => {
+    if (await db.transaction(beforeEnqueue)) {
+      fail('dispatch')
+      resumed.push(pendingExecutionId)
+      parent().pause = undefined
+    }
+  })
   const measured = { tokens: { total: 2 }, cost: { total: 2, status: 'reported' } }
   Object.assign(log().executionData.billing, { accountedCost: 2, nativeUsage: { measured } })
   await expectPendingCancellation()
@@ -1037,6 +1016,7 @@ it('retries cancelled paused work after workflow DELETE before releasing the tea
   f.failure = 'commit'
   expect((await recover()).status).toBe(200)
   expect(log().endedAt).toBeNull()
+  expect(f.enqueue).not.toHaveBeenCalled()
   expect(f.items).toEqual([])
   await expect(canDelete()).rejects.toThrow('unfinished work')
   f.failure = ''
@@ -1049,8 +1029,23 @@ it('retries cancelled paused work after workflow DELETE before releasing the tea
     tokens: { total: 3 },
     cost: { total: 1, status: 'reported' },
   }
+  expect(f.enqueue).not.toHaveBeenCalled()
+  f.enqueue.mockRejectedValueOnce(new Error('Interrupted before parent input'))
+  await recover()
+  expect(log().endedAt).toBeInstanceOf(Date)
+  expect(parent().checkpoint.pausePoints[0].input).toBeUndefined()
+  f.failure = 'dispatch'
+  await recover()
+  const result = parent().checkpoint.pausePoints[0].input
+  const error = 'Workflow execution was cancelled'
+  expect(result).toMatchObject({ success: false, error, output: {} })
+  expect(parent().checkpoint.activeJobId).toBe('parent:resume:1')
+  expect(resumed).toEqual([])
   await recover()
   await recover()
+  expect(f.enqueue).toHaveBeenCalledTimes(3)
+  expect(resumed).toEqual(['parent:resume:1'])
+  expect(parent().checkpoint.pausePoints[0].input).toEqual(result)
   expect(log()).toMatchObject({
     endedAt: expect.any(Date),
     level: 'error',
@@ -1063,21 +1058,15 @@ it('retries cancelled paused work after workflow DELETE before releasing the tea
   await expect(canDelete()).resolves.toBeUndefined()
 })
 it('does not close a measured workflow receipt whose ledger settlement failed', async () => {
-  const billing = {
-    context: { subscription: original() },
-    quote: { enabled: true, baseCharge: 1, modelMultiplier: 1 },
-    accountedCost: 0,
-  }
-  f.tables.workflow_execution_logs.push({
-    id: 'known',
-    endedAt: new Date(),
-    executionData: { billing },
-  })
+  const billingContext = { subscription: original() } as any
+  workflowLog(billingContext, 1, new Date(), 'known')
+  const check = () => checkAndBillOverageThreshold({ userId: 'actor', billingContext })
+  f.tables.workflow_execution_logs[0].executionData.billing.accountedCost = 0
   await expectPendingCancellation()
-  await checkAndBillOverageThreshold({ userId: 'actor', billingContext: billing.context as any })
+  await check()
   expect(receipt().settled).toBe(false)
   f.tables.workflow_execution_logs[0].executionData.billing.accountedCost = 1
-  await checkAndBillOverageThreshold({ userId: 'actor', billingContext: billing.context as any })
+  await check()
   expect(receipt().settled).toBe(true)
 })
 it('does not let unrelated-contract work hold the original final invoice', async () => {

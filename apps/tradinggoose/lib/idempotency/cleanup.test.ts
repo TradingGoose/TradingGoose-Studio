@@ -51,7 +51,14 @@ vi.mock('@tradinggoose/db', () => ({
             expect(sql).toContain('"workflow_id" is null')
             expect(sql).toContain('"ended_at" is null')
             expect(sql).toContain("?& array['pause','checkpoint']")
-            return []
+            expect(sql).toContain("child.execution_id = point->>'childExecutionId'")
+            expect(sql).toContain('child.workflow_id is null')
+            return {
+              orderBy: (order: SQL) => {
+                expect(dialect.sqlToQuery(order).sql).toContain('"workflow_id" nulls first')
+                return []
+              },
+            }
           }
           if (getTableName(table) === 'subscription') {
             expect(sql).toContain('@.settled == false')
