@@ -1,6 +1,20 @@
 /** @vitest-environment node */
+import { subscription, systemBillingTier, userStats } from '@tradinggoose/db/schema'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  ensureDefaultUserSubscription,
+  getSubscribedPersonalUsageMinimumLimit,
+} from '@/lib/billing/core/subscription'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
+import {
+  accrueUserUsageCost,
+  switchSubscriptionUsage,
+  type UsageTransaction,
+  usagePeriodKey,
+} from '@/lib/billing/usage-accrual'
+import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { POST } from '../route'
 import * as route from './route'
 
 const f = vi.hoisted(() => ({
@@ -12,7 +26,19 @@ const f = vi.hoisted(() => ({
   set: vi.fn(),
   where: vi.fn(),
 }))
-const tx = { select: () => ({ from: () => ({ where: f.count }) }), update: f.update }
+const data = new Map<unknown, unknown>()
+const tx = {
+  select: (fields?: { count?: unknown }) => ({
+    from: (table: unknown) => {
+      const rows = data.has(table) ? [data.get(table)] : []
+      const read = () =>
+        Object.assign(rows, { for: () => rows, limit: () => rows, orderBy: () => rows })
+      return { where: fields?.count ? f.count : read }
+    },
+  }),
+  update: f.update,
+  insert: () => ({ values: f.set }),
+} as unknown as UsageTransaction
 
 vi.mock('@tradinggoose/db', () => ({ db: { transaction: f.transaction } }))
 vi.mock('@/lib/admin/billing/authorization', () => ({
@@ -24,68 +50,68 @@ vi.mock('@/lib/admin/billing/stripe-identifiers', () => ({
   validateBillingTierStripeMutation: f.tier,
 }))
 vi.mock('@/lib/billing/settings', () => ({
+  getResolvedBillingSettings: async () => ({}),
   getBillingGateState: async () => ({ stripeConfigured: true }),
   isBillingEnabledForRuntime: f.enabled,
 }))
 
-const tier = {
+const personal = {
   ...EMPTY_BILLING_TIER_SUMMARY,
-  displayName: 'Pro',
-  description: 'Paid tier',
+  description: 'Personal',
   accessCode: null,
   status: 'active',
+  monthlyPriceUsd: 0,
+  includedUsageLimitUsd: 100,
+  storageLimitGb: 100,
+  concurrencyLimit: 10,
+  workflowExecutionTimeLimitSeconds: null,
+  stripeMonthlyPriceId: 'price_monthly',
+  stripeYearlyPriceId: null,
+  stripeProductId: null,
+  syncRateLimitPerMinute: 120,
+  asyncRateLimitPerMinute: 60,
+  apiEndpointRateLimitPerMinute: 300,
+  isPublic: true,
+  isDefault: true,
+}
+const tier = {
+  ...personal,
   ownerType: 'organization',
   usageScope: 'pooled',
   seatMode: 'adjustable',
   monthlyPriceUsd: 49,
   yearlyPriceUsd: 499,
-  includedUsageLimitUsd: 100,
-  storageLimitGb: 100,
-  concurrencyLimit: 10,
-  workflowExecutionTimeLimitSeconds: null,
   seatCount: 5,
   seatMaximum: 20,
-  stripeMonthlyPriceId: 'price_monthly',
   stripeYearlyPriceId: 'price_yearly',
-  stripeProductId: null,
-  syncRateLimitPerMinute: 120,
-  asyncRateLimitPerMinute: 60,
-  apiEndpointRateLimitPerMinute: 300,
   canConfigureSso: true,
-  workflowModelCostMultiplier: 1.5,
   pricingFeatures: [{ icon: 'headphones', text: 'Priority support' }],
-  isPublic: true,
   isDefault: false,
 }
 
-function patchTier(changes: Record<string, unknown>, id = 'tier-pro') {
-  return route.PATCH(
-    new Request(`http://localhost/api/admin/billing/tiers/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ ...tier, ...changes }),
-    }),
-    { params: Promise.resolve({ id }) }
-  )
+function saveTier(changes: Record<string, unknown>, id = 'tier-pro', method = 'PATCH') {
+  const body = JSON.stringify({ ...tier, ...changes })
+  const url = 'http://localhost/api/admin/billing/tiers'
+  if (method === 'POST') return POST(new Request(url, { method, body }))
+  return route.PATCH(new Request(`${url}/${id}`, { method, body }), {
+    params: Promise.resolve({ id }),
+  })
 }
 
 async function rejected(changes: Record<string, unknown>, id?: string) {
-  const response = await patchTier(changes, id)
+  const response = await saveTier(changes, id)
   expect(response.status).toBe(409)
   expect(f.transaction).toHaveBeenCalledOnce()
   expect(f.update).not.toHaveBeenCalled()
   return (await response.json()).error
 }
 
-describe('PATCH /api/admin/billing/tiers/[id]', () => {
+describe('Admin billing tiers', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    f.tier.mockResolvedValue({
-      ...tier,
-      id: 'tier-pro',
-      includedUsageLimitUsd: '100',
-      monthlyPriceUsd: '49',
-      yearlyPriceUsd: '499',
-    })
+    data.clear()
+    f.where.mockReset()
+    f.tier.mockResolvedValue({ ...tier, monthlyPriceUsd: '49', yearlyPriceUsd: '499' })
     f.set.mockReturnValue({ where: f.where })
     f.update.mockReturnValue({ set: f.set })
     f.transaction.mockImplementation(async (callback) => callback(tx))
@@ -95,7 +121,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     ['stripeMonthlyPriceId', 'Stripe yearly prices require a Stripe monthly price ID'],
     ['includedUsageLimitUsd', 'Billing tiers must configure an included usage limit'],
   ])('rejects a missing %s before starting a transaction', async (field, error) => {
-    const response = await patchTier({ [field]: null })
+    const response = await saveTier({ [field]: null })
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error })
     expect(f.tier).not.toHaveBeenCalled()
@@ -112,7 +138,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
   )
 
   it('archives a tier that still has subscriptions', async () => {
-    const response = await patchTier({ status: 'archived' })
+    const response = await saveTier({ status: 'archived' })
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ success: true })
     expect(f.count).toHaveBeenCalled()
@@ -153,7 +179,7 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     ['active', { seatMaximum: null }],
   ] as const)('allows compatible %s seat edits %j', async (status, edit) => {
     f.tier.mockResolvedValueOnce({ ...tier, status })
-    expect((await patchTier(edit)).status).toBe(200)
+    expect((await saveTier(edit)).status).toBe(200)
     expect(f.set).toHaveBeenCalledWith(expect.objectContaining(edit))
   })
 
@@ -161,22 +187,70 @@ describe('PATCH /api/admin/billing/tiers/[id]', () => {
     const existing = kind === 'existing'
     f.enabled.mockResolvedValueOnce(existing)
     if (existing) f.tier.mockResolvedValueOnce({ id: 'tier-default', isDefault: true })
-    const changes = existing
-      ? {}
-      : {
-          ownerType: 'user',
-          usageScope: 'individual',
-          seatMode: 'fixed',
-          monthlyPriceUsd: 0,
-          yearlyPriceUsd: null,
-          seatCount: null,
-          seatMaximum: null,
-          canConfigureSso: false,
-          isDefault: true,
-        }
+    const changes = existing ? {} : personal
     expect(
       await rejected({ ...changes, status: 'archived' }, existing ? 'tier-default' : undefined)
     ).toBe('The default tier cannot be archived')
     expect(f.count).toHaveBeenCalledOnce()
   })
+
+  it.each(['POST', 'PATCH'])(
+    '%s preserves the admitted onboarding period when replacing the default',
+    async (method) => {
+      const userId = 'actor'
+      const row = {
+        id: 'sub',
+        billingTierId: 'old',
+        referenceType: 'user',
+        referenceId: userId,
+        stripeSubscriptionId: null,
+        periodStart: new Date(),
+      }
+      const stats = { currentPeriodCost: 2, grantedOnboardingAllowanceUsd: '7' }
+      data.set(userStats, stats)
+      data.set(subscription, row)
+      data.set(systemBillingTier, { ...personal, id: 'old', stripeMonthlyPriceId: 'price_old' })
+      const admit = () => resolveWorkspaceBillingContext({ actorUserId: userId }, tx)
+      const before = await admit()
+      data.set(subscription, { ...row, metadata: { usageSubscription: before.subscription } })
+
+      f.tier.mockResolvedValueOnce(method === 'PATCH' ? { ...personal, isDefault: false } : null)
+      const response = await saveTier(personal, 'replacement', method)
+      expect(response.status).toBe(method === 'POST' ? 201 : 200)
+      const [[clear], [selected]] = f.set.mock.calls
+      expect(selected.isDefault).toBe(true)
+      expect(f.set).toHaveBeenCalledTimes(2)
+      data.set(systemBillingTier, { ...before.tier, ...clear })
+
+      const fresh = await admit()
+      const sub = fresh.subscription!
+      expect(sub.tier.isDefault).toBe(false)
+      f.where.mockReturnValue({
+        returning: () => {
+          const { params } = new PgDialect().sqlToQuery(f.set.mock.lastCall![0].currentPeriodCost)
+          stats.currentPeriodCost += Number(params[0])
+          return [stats]
+        },
+      })
+      for (const billingContext of [fresh, before])
+        await accrueUserUsageCost({ userId, cost: 1, reason: 'usage', billingContext }, tx)
+      expect(getSubscribedPersonalUsageMinimumLimit({ subscription: sub, ...stats })).toBe(7)
+      const paid = { ...sub, stripeSubscriptionId: 'sub_paid' }
+      const next = await switchSubscriptionUsage(sub, paid, tx)
+      expect(next.usageSettlements![usagePeriodKey(before.subscription!)]).toMatchObject({
+        settled: true,
+        onboardingAllowanceUsd: 7,
+        currentPeriodCost: 4,
+      })
+      expect(f.set.mock.lastCall![0]).toMatchObject({ grantedOnboardingAllowanceUsd: '3' })
+
+      data.delete(subscription)
+      const replacement = { id: 'replacement', ...selected }
+      data.set(systemBillingTier, replacement)
+      f.set.mockImplementationOnce((values) => ({
+        onConflictDoNothing: () => data.set(subscription, values),
+      }))
+      expect((await ensureDefaultUserSubscription('new', tx)).billingTierId).toBe(replacement.id)
+    }
+  )
 })

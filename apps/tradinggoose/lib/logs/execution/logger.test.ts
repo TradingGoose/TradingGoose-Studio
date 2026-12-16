@@ -399,7 +399,9 @@ describe('durable native observations', () => {
         expectUserUsage(4.25, 300)
       } else expectUserUsage(2.25, 150, 0)
       expect(state.ledgers.organization).toMatchObject({ totalCost: 0 })
-      expect(state.contextLookup).toHaveBeenCalledTimes(billingContext ? 0 : 1)
+      expect(state.contextLookup.mock.calls.map(([call]) => call.pendingExecutionId)).toEqual(
+        billingContext ? [] : ['execution']
+      )
     }
   )
 

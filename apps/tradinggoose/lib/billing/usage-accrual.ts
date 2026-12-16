@@ -17,6 +17,7 @@ import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierUsageAllowanceUsd,
+  isOnboardingSubscription,
   type SubscriptionWithTier,
   usesIndividualBillingLedger,
 } from '@/lib/billing/tiers'
@@ -149,11 +150,9 @@ export async function accrueUserUsageCost(
       retained?.onboardingAllowanceUsd === undefined
         ? 0
         : Math.min(cost, Math.max(0, retained.onboardingAllowanceUsd - retained.currentPeriodCost))
-    const currentPersonalSubscription =
-      onboardingDebit > 0 ? await getPersonalEffectiveSubscription(billingUserId, tx) : null
     const updateDefaultLimit =
-      currentPersonalSubscription?.tier.isDefault &&
-      !currentPersonalSubscription.stripeSubscriptionId
+      onboardingDebit > 0 &&
+      isOnboardingSubscription(await getPersonalEffectiveSubscription(billingUserId, tx))
     const remaining = sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${onboardingDebit})`
     for (const target of targets) {
       const [updated] = await tx
@@ -223,8 +222,7 @@ export const usagePeriodKey = (
     tier.ownerType === 'organization' && tier.usageScope === 'pooled'
       ? `pooled:${tier.id}`
       : tier.usageScope
-  const allowance =
-    !sub.stripeSubscriptionId && tier.isDefault ? 'onboarding' : getTierUsageAllowanceUsd(tier)
+  const allowance = isOnboardingSubscription(sub) ? 'onboarding' : getTierUsageAllowanceUsd(tier)
   return `${sub.stripeSubscriptionId}:${sub.periodStart ? new Date(sub.periodStart).toISOString() : ''}:${tier.ownerType}:${scope}:${allowance}`
 }
 
@@ -235,15 +233,23 @@ export async function switchSubscriptionUsage(
   tx: UsageTransaction
 ) {
   const { resetUsageForSubscription } = await import('@/lib/billing/webhooks/invoices')
-  const metadata = await snapshotSubscriptionUsage(previous, tx)
-  const receipts = metadata.usageSettlements!
+  let metadata = await snapshotSubscriptionUsage(previous, tx)
   if (previous.stripeSubscriptionId)
-    await resetUsageForSubscription(previous, tx, receipts[usagePeriodKey(previous)])
-  else if (previous.tier.isDefault && previous.referenceType === 'user')
+    await resetUsageForSubscription(
+      previous,
+      tx,
+      metadata.usageSettlements![usagePeriodKey(previous)]
+    )
+  else if (isOnboardingSubscription(previous))
     await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
-  // Close the outgoing period before resuming an earlier balance on the same ledger.
+  // Each native row retains only its own periods. The incoming row may be resuming one.
+  if (previous.id !== next.id) {
+    metadata.usageSubscription = undefined
+    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, previous.id))
+    metadata = (next.metadata ?? {}) as UsageMetadata
+  }
   const key = usagePeriodKey(next)
-  const resumed = receipts[key]
+  const resumed = metadata.usageSettlements?.[key]
   if (resumed) {
     const { table, where } = payerLedger(next.referenceId, next.tier.ownerType === 'organization')
     await tx
@@ -255,7 +261,7 @@ export async function switchSubscriptionUsage(
         .update(organizationMemberBillingLedger)
         .set(ledgerValues(balance))
         .where(memberWhere(next.referenceId, userId))
-    delete receipts[key]
+    delete metadata.usageSettlements![key]
   }
   return metadata
 }
@@ -281,8 +287,7 @@ export async function snapshotSubscriptionUsage(
           .orderBy(organizationMemberBillingLedger.userId)
           .for('update')
       : []
-  const defaultPeriod =
-    !sub.stripeSubscriptionId && sub.referenceType === 'user' && sub.tier.isDefault
+  const defaultPeriod = isOnboardingSubscription(sub)
   // A seat edit can commit before its webhook. Never borrow seats from a later period or plan.
   const captured = { ...sub, metadata: null }
   if (

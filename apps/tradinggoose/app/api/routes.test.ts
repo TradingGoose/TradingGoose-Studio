@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { NextRequest } from 'next/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { formatWebhookInput } from '@/lib/webhooks/utils'
 import {
   createTeamsSubscription,
@@ -22,6 +23,7 @@ import {
   WebhookRevisionConflictError,
 } from '@/lib/webhooks/webhook-helpers'
 import { EnvironmentVariables } from '@/app/workspace/[workspaceId]/environment/components/environment-variables'
+import { executeBackgroundExecution } from '@/background/execution-job'
 import { executeWebhookJob } from '@/background/webhook-execution'
 import { useWebhookManagement } from '@/hooks/use-webhook-management'
 import { PUT as putPersonal } from './environment/route'
@@ -260,8 +262,12 @@ vi.mock('@/lib/execution/pending-execution', () => ({
 }))
 vi.mock('@/lib/logs/execution/logging-session', () => ({
   LoggingSession: class {
+    constructor(
+      _workflowId: string,
+      private id: string
+    ) {}
     complete = loggingCompleteMock
-    start = loggingStartMock
+    start = (params: Row) => loggingStartMock(params, this.id)
   },
 }))
 vi.mock('@/lib/permissions/utils', () => ({ getUserEntityPermissions: () => 'write' }))
@@ -584,6 +590,7 @@ describe('Airtable payload durability', () => {
     })
     runWorkflowMock.mockReset()
     loggingCompleteMock.mockReset().mockResolvedValue(undefined)
+    loggingStartMock.mockReset()
     vi.stubGlobal('fetch', fetchMock)
   })
 
@@ -608,18 +615,23 @@ describe('Airtable payload durability', () => {
         workflowContext: { workspaceId: 'workspace-1', billingOwnerOrganizationId },
         workflowData: { blocks: {}, edges: [], loops: {}, parallels: {} },
       })
-      loggingStartMock.mockClear()
+      const { id, payload } = pending('execution-a')
+      loggingStartMock.mockImplementationOnce(({ userId }, pendingExecutionId) =>
+        resolveExecutionBillingContext({ pendingExecutionId, actorUserId: userId })
+      )
       if (branch === 'skipped') fetchMock.mockResolvedValue(page([], 1, false))
       else fetchMock.mockResolvedValue(new Response(null, { status: 401 }))
-      const result = execute({ billingContext })
-      await expect(result).resolves.toMatchObject({ success: branch === 'skipped' })
+      await executeBackgroundExecution({
+        id,
+        executionType: 'webhook',
+        userId: payload.userId,
+        payload: { ...payload, billingContext },
+      })
       expect(loggingStartMock).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          userId: 'user-1',
-          workspaceId: 'workspace-1',
-          billingContext,
-        })
+        expect.objectContaining({ userId: 'user-1', workspaceId: 'workspace-1' }),
+        id
       )
+      await expect(loggingStartMock.mock.results[0].value).resolves.toEqual(billingContext)
       expect(loggingCompleteMock).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ success: branch === 'skipped' })
       )

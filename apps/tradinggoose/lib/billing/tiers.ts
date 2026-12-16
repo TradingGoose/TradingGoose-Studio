@@ -48,12 +48,7 @@ type SubscriptionScopeRecord = {
 }
 
 export function parseBillingAmount(value: string | number | null | undefined): number {
-  if (value === null || value === undefined) {
-    return 0
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) ? Math.max(parsed, 0) : 0
+  return parseBillingAmountWithFallback(value, 0)
 }
 
 function parseOptionalBillingAmount(value: string | number | null | undefined): number | null {
@@ -118,15 +113,8 @@ export function getSubscriptionUsageAllowanceUsd(
     source && 'tier' in source ? source.tier : (source as BillingTierRecord | null | undefined)
   const seats = source && 'tier' in source ? Math.max(source.seats || 1, 1) : 1
 
-  if (!tier) {
-    return 0
-  }
-
-  if (tier.ownerType === 'organization') {
-    return seats * getTierUsageAllowanceUsd(tier)
-  }
-
-  return getTierUsageAllowanceUsd(tier)
+  const allowance = getTierUsageAllowanceUsd(tier)
+  return tier?.ownerType === 'organization' ? seats * allowance : allowance
 }
 
 export function getTierDisplayName(tier: BillingTierRecord | null | undefined): string {
@@ -248,6 +236,13 @@ export function selectEffectiveSubscription<T extends SubscriptionWithTier>(
       ? candidate
       : effectiveSubscription
   }, null)
+}
+
+// The catalog default can move while an existing personal grant is still in use.
+export function isOnboardingSubscription(
+  sub: Pick<SubscriptionWithTier, 'tier' | 'stripeSubscriptionId'> | null
+) {
+  return sub?.tier.ownerType === 'user' && !sub.stripeSubscriptionId
 }
 
 export function isOrganizationSubscription(

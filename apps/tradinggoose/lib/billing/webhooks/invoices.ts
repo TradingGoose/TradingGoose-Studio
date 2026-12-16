@@ -46,7 +46,7 @@ function invoiceSubscriptionId(invoice: Stripe.Invoice) {
     : stripeId(invoice.parent?.subscription_details?.subscription)
 }
 
-async function updateInvoiceBlocking(stripeSubscriptionId: string, billingBlocked: boolean) {
+async function updateInvoiceBlocking(stripeSubscriptionId: string, action: 'failed' | 'recover') {
   const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
   if (!sub) return null
   await db.transaction(async (tx) => {
@@ -54,43 +54,53 @@ async function updateInvoiceBlocking(stripeSubscriptionId: string, billingBlocke
     if (sub.referenceType === 'organization' && sub.stripeCustomerId)
       await lockOrganizationBillingAccount(sub.stripeCustomerId, tx)
     await lockSubscription(tx, sub.id)
-    await updateSubscriptionInvoiceBlocking(sub, billingBlocked, tx)
+    const current = await readEffectiveSubscription(sub, tx)
+    if (current?.id === sub.id && current.stripeSubscriptionId === stripeSubscriptionId)
+      await updateSubscriptionInvoiceBlocking(current, action, tx)
   })
   return sub
 }
 
-export async function updateSubscriptionInvoiceBlocking(
-  sub: SubscriptionWithTier,
-  billingBlocked: boolean,
-  tx: UsageTransaction
-) {
-  const team = sub.referenceType === 'organization'
-  const { table, where } = payerLedger(sub.referenceId, team)
-  if (!billingBlocked) {
-    const [ledger] = await tx
-      .select({ billingBlocked: table.billingBlocked })
-      .from(table)
-      .where(where)
-      .for('update')
-    if (!ledger?.billingBlocked) return
-  }
-  const current = await readEffectiveSubscription(sub, tx)
-  if (!current || current.stripeSubscriptionId !== sub.stripeSubscriptionId) return
-  if (!billingBlocked) {
-    if (!current.stripeCustomerId) throw new Error('Billing subscription Customer is missing')
-    for await (const invoice of requireStripeClient().invoices.list({
-      customer: current.stripeCustomerId,
+async function hasUnpaidInvoice(sub: SubscriptionWithTier) {
+  if (!sub.stripeCustomerId) throw new Error('Billing subscription Customer is missing')
+  const { invoices } = requireStripeClient()
+  for (const status of ['open', 'uncollectible'] as const) {
+    for await (const invoice of invoices.list({
+      customer: sub.stripeCustomerId,
+      status,
       limit: 100,
     })) {
       if (
         invoiceSubscriptionId(invoice) === sub.stripeSubscriptionId &&
-        (invoice.status === 'open' || invoice.status === 'uncollectible') &&
         invoice.attempt_count > 0 &&
         invoice.amount_remaining > 0
       )
-        return
+        return true
     }
   }
+  return false
+}
+
+export async function updateSubscriptionInvoiceBlocking(
+  sub: SubscriptionWithTier,
+  action: 'failed' | 'recover' | 'reconcile',
+  tx: UsageTransaction
+) {
+  const team = sub.referenceType === 'organization'
+  const { table, where } = payerLedger(sub.referenceId, team)
+  const [ledger] = await tx
+    .select({ billingBlocked: table.billingBlocked })
+    .from(table)
+    .where(where)
+    .for('update')
+  if (!ledger && team)
+    await tx
+      .insert(organizationBillingLedger)
+      .values({ organizationId: sub.referenceId })
+      .onConflictDoNothing()
+  if (action === 'recover' && !ledger?.billingBlocked) return
+  const billingBlocked = action === 'failed' || (await hasUnpaidInvoice(sub))
+  if (Boolean(ledger?.billingBlocked) === billingBlocked) return
   await tx
     .update(table)
     .set({ billingBlocked, ...(team && { updatedAt: new Date() }) })
@@ -233,7 +243,7 @@ export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
   const invoice = event.data.object as Stripe.Invoice
   const stripeSubscriptionId = invoiceSubscriptionId(invoice)
   if (!stripeSubscriptionId) return
-  await updateInvoiceBlocking(stripeSubscriptionId, false)
+  await updateInvoiceBlocking(stripeSubscriptionId, 'recover')
   const billingPeriod = invoice.metadata?.billingPeriod
   if (!billingPeriod || !OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')) return
   const customerId = stripeId(invoice.customer)
@@ -271,7 +281,7 @@ export async function handleInvoicePaymentFailed(event: Stripe.Event) {
     attemptCount,
   })
   if (attemptCount < 1) return
-  const sub = await updateInvoiceBlocking(stripeSubscriptionId, true)
+  const sub = await updateInvoiceBlocking(stripeSubscriptionId, 'failed')
   if (attemptCount !== 1) return
 
   // A retained contract still identifies the recipient after a replacement.

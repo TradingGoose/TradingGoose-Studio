@@ -8,6 +8,8 @@ import {
   getSubscriptionUsageAllowanceUsd,
   getTierDisplayName,
   hydrateSubscriptionsWithTiers,
+  isOnboardingSubscription,
+  parseBillingAmount,
   requireDefaultBillingTier,
   selectEffectiveSubscription,
   toBillingTierSummary,
@@ -34,44 +36,22 @@ export interface PersonalBillingSnapshot {
   isExceeded: boolean
 }
 
-function parseOptionalNumber(value: string | number | null | undefined): number | null {
-  if (value === null || value === undefined) {
-    return null
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-function getGrantedOnboardingAllowance(value: string | number | null | undefined): number {
-  const parsed = parseOptionalNumber(value)
-  return parsed === null ? 0 : Math.max(parsed, 0)
-}
-
 export function getSubscribedPersonalUsageMinimumLimit(params: {
   subscription: SubscriptionWithTier | null
   grantedOnboardingAllowanceUsd: string | number | null | undefined
 }): number {
-  if (!params.subscription) {
-    return 0
-  }
-
-  // Default users spend a one-time grant; the tier must not replenish its balance.
-  return params.subscription.tier.isDefault
-    ? getGrantedOnboardingAllowance(params.grantedOnboardingAllowanceUsd)
-    : getSubscriptionUsageAllowanceUsd(params.subscription)
+  const { subscription, grantedOnboardingAllowanceUsd } = params
+  if (!subscription) return 0
+  return isOnboardingSubscription(subscription) || subscription.tier.isDefault
+    ? parseBillingAmount(grantedOnboardingAllowanceUsd)
+    : getSubscriptionUsageAllowanceUsd(subscription)
 }
 
 export function getConfiguredPersonalUsageLimit(
   customUsageLimit: string | number | null | undefined,
   minimumLimit: number
 ): number {
-  const parsedCustomUsageLimit = parseOptionalNumber(customUsageLimit)
-  if (parsedCustomUsageLimit === null) {
-    return minimumLimit
-  }
-
-  return Math.max(parsedCustomUsageLimit, minimumLimit)
+  return Math.max(parseBillingAmount(customUsageLimit), minimumLimit)
 }
 
 export async function getActiveSubscriptionForReference(
@@ -131,6 +111,7 @@ export async function readEffectiveSubscription(
         inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
       )
     )
+    .orderBy(subscription.id)
   return selectEffectiveSubscription(await hydrateSubscriptionsWithTiers(rows, dbClient))
 }
 
@@ -141,14 +122,15 @@ export async function ensureDefaultUserSubscription(
 ): Promise<SubscriptionWithTier> {
   if (dbClient === db)
     return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
+  const id = `sub_default_${userId}`
   const [previous] = await dbClient
     .select()
     .from(subscription)
-    .where(eq(subscription.id, `sub_default_${userId}`))
+    .where(eq(subscription.id, id))
     .for('update')
   const existing = await getPersonalEffectiveSubscription(userId, dbClient)
   if (existing) {
-    if (!reason || existing.stripeSubscriptionId || !existing.tier.isDefault) return existing
+    if (!reason || !isOnboardingSubscription(existing)) return existing
     // A separate paid row can leave the default active with its old period already captured.
     const receipts = (existing.metadata as UsageMetadata | null)?.usageSettlements
     const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
@@ -159,7 +141,7 @@ export async function ensureDefaultUserSubscription(
   const outgoing = metadata?.usageSubscription
   // Checkout reuses the default row. Its grant stays live until activation closes the period.
   let continuedStart: Date | undefined
-  if (outgoing?.tier.isDefault && !outgoing.stripeSubscriptionId && outgoing.periodStart) {
+  if (outgoing?.periodStart && isOnboardingSubscription(outgoing)) {
     const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
     if (!metadata?.usageSettlements?.[usagePeriodKey(outgoing)]) {
       continuedStart = new Date(outgoing.periodStart)
@@ -193,12 +175,7 @@ export async function ensureDefaultUserSubscription(
     trialEnd: null,
   }
 
-  const usageSubscription = {
-    ...defaultValues,
-    id: `sub_default_${userId}`,
-    metadata: null,
-    tier: defaultTier,
-  }
+  const usageSubscription = { ...defaultValues, id, metadata: null, tier: defaultTier }
   if (previous) {
     await dbClient
       .update(subscription)
@@ -212,7 +189,7 @@ export async function ensureDefaultUserSubscription(
       .insert(subscription)
       .values({
         ...defaultValues,
-        id: `sub_default_${userId}`,
+        id,
         stripeCustomerId: null,
         metadata: { source: 'default-tier', usageSubscription },
       })
@@ -244,17 +221,9 @@ export async function backfillDefaultUserSubscriptions(): Promise<number> {
 
   const subscribedUserIds = new Set(entitledSubscriptions.map((row) => row.referenceId))
   const usageLimit = onboardingAllowanceUsd.toString()
-  const usageLimitSeed = {
-    grantedOnboardingAllowanceUsd: usageLimit,
-    customUsageLimit: usageLimit,
-  }
   let createdCount = 0
-
   for (const row of userRows) {
-    if (subscribedUserIds.has(row.id)) {
-      continue
-    }
-
+    if (subscribedUserIds.has(row.id)) continue
     await ensureDefaultUserSubscription(row.id)
     // Provision missing stats without replacing grants or custom limits with today's default.
     await db
@@ -262,11 +231,10 @@ export async function backfillDefaultUserSubscriptions(): Promise<number> {
       .values({
         id: crypto.randomUUID(),
         userId: row.id,
-        ...usageLimitSeed,
+        grantedOnboardingAllowanceUsd: usageLimit,
+        customUsageLimit: usageLimit,
       })
-      .onConflictDoNothing({
-        target: userStats.userId,
-      })
+      .onConflictDoNothing({ target: userStats.userId })
     createdCount += 1
   }
 

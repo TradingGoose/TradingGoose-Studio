@@ -6,12 +6,12 @@ import {
   organization,
   organizationMemberBillingLedger,
   user,
-  type WorkspaceInvitationStatus,
   workspaceInvitation,
 } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
+import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
@@ -67,15 +67,6 @@ export async function PUT(
 ) {
   const { id: organizationId, invitationId } = await params
 
-  logger.info(
-    '[PUT /api/organizations/[id]/invitations/[invitationId]] Invitation acceptance request',
-    {
-      organizationId,
-      invitationId,
-      path: req.url,
-    }
-  )
-
   const session = await getSession()
 
   if (!session?.user?.id) {
@@ -95,14 +86,13 @@ export async function PUT(
     const result = await withOrganizationAdmission(
       { organizationId, userId: status === 'accepted' ? session.user.id : undefined },
       async (tx) => {
-        const orgInvitation = await tx
+        const [orgInvitation] = await tx
           .select()
           .from(invitation)
           .where(
             and(eq(invitation.id, invitationId), eq(invitation.organizationId, organizationId))
           )
           .for('update')
-          .then((rows) => rows[0])
 
         if (!orgInvitation) {
           return NextResponse.json({ error: 'Invitation not found' }, { status: 404 })
@@ -113,11 +103,10 @@ export async function PUT(
         }
 
         if (status === 'accepted') {
-          const userData = await tx
-            .select()
+          const [userData] = await tx
+            .select({ email: user.email })
             .from(user)
             .where(eq(user.id, session.user.id))
-            .then((rows) => rows[0])
 
           if (!userData || userData.email.toLowerCase() !== orgInvitation.email.toLowerCase()) {
             return NextResponse.json(
@@ -128,57 +117,26 @@ export async function PUT(
               { status: 403 }
             )
           }
-        }
 
-        if (status === 'cancelled') {
-          const isAdmin = await tx
-            .select()
-            .from(member)
-            .where(
-              and(
-                eq(member.organizationId, organizationId),
-                eq(member.userId, session.user.id),
-                eq(member.role, 'admin')
-              )
-            )
-            .then((rows) => rows.length > 0)
+          const seats = await validateSeatAvailability(organizationId, 'accept', tx)
+          if (!seats.canInvite) return NextResponse.json({ error: seats.reason }, { status: 409 })
 
-          if (!isAdmin) {
-            return NextResponse.json(
-              { error: 'Only organization admins can cancel invitations' },
-              { status: 403 }
-            )
-          }
-        }
-
-        // Enforce: user can only be part of a single organization
-        if (status === 'accepted') {
-          // Check if user is already a member of ANY organization
-          const existingOrgMemberships = await tx
+          const memberships = await tx
             .select({ organizationId: member.organizationId })
             .from(member)
             .where(eq(member.userId, session.user.id))
 
-          if (existingOrgMemberships.length > 0) {
-            // Check if already a member of THIS specific organization
-            const alreadyMemberOfThisOrg = existingOrgMemberships.some(
-              (m) => m.organizationId === organizationId
-            )
-
-            if (alreadyMemberOfThisOrg) {
+          if (memberships.length > 0) {
+            if (memberships.some((m) => m.organizationId === organizationId)) {
               return NextResponse.json(
                 { error: 'You are already a member of this organization' },
                 { status: 400 }
               )
             }
 
-            // Member of a different organization
-            // Mark the invitation as rejected since they can't accept it
             await tx
               .update(invitation)
-              .set({
-                status: 'rejected',
-              })
+              .set({ status: 'rejected' })
               .where(eq(invitation.id, invitationId))
 
             return NextResponse.json(
@@ -187,6 +145,24 @@ export async function PUT(
                   'You are already a member of an organization. Leave your current organization before accepting a new invitation.',
               },
               { status: 409 }
+            )
+          }
+        } else if (status === 'cancelled') {
+          const [admin] = await tx
+            .select({ id: member.id })
+            .from(member)
+            .where(
+              and(
+                eq(member.organizationId, organizationId),
+                eq(member.userId, session.user.id),
+                eq(member.role, 'admin')
+              )
+            )
+
+          if (!admin) {
+            return NextResponse.json(
+              { error: 'Only organization admins can cancel invitations' },
+              { status: 403 }
             )
           }
         }
@@ -216,7 +192,7 @@ export async function PUT(
             .where(
               and(
                 eq(workspaceInvitation.orgInvitationId, invitationId),
-                eq(workspaceInvitation.status, 'pending' as WorkspaceInvitationStatus)
+                eq(workspaceInvitation.status, 'pending')
               )
             )
 
@@ -224,7 +200,7 @@ export async function PUT(
             await tx
               .update(workspaceInvitation)
               .set({
-                status: 'accepted' as WorkspaceInvitationStatus,
+                status: 'accepted',
                 updatedAt: new Date(),
               })
               .where(eq(workspaceInvitation.id, wsInvitation.id))
@@ -238,25 +214,24 @@ export async function PUT(
         } else if (status === 'cancelled') {
           await tx
             .update(workspaceInvitation)
-            .set({ status: 'cancelled' as WorkspaceInvitationStatus })
+            .set({ status: 'cancelled' })
             .where(eq(workspaceInvitation.orgInvitationId, invitationId))
         }
         return orgInvitation
       }
     )
     if (result instanceof Response) return result
-    const orgInvitation = result
     logger.info(`Organization invitation ${status}`, {
       organizationId,
       invitationId,
       userId: session.user.id,
-      email: orgInvitation.email,
+      email: result.email,
     })
 
     return NextResponse.json({
       success: true,
       message: `Invitation ${status} successfully`,
-      invitation: { ...orgInvitation, status },
+      invitation: { ...result, status },
     })
   } catch (error) {
     logger.error(`Error updating organization invitation:`, error)

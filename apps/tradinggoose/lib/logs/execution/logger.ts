@@ -76,6 +76,7 @@ export class ExecutionLogger {
     const context =
       params.billingContext === undefined
         ? await resolveExecutionBillingContext({
+            pendingExecutionId: executionId,
             workspaceId: environment.workspaceId,
             actorUserId: environment.userId!,
           })

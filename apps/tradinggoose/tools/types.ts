@@ -24,7 +24,6 @@ export type ParameterVisibility =
   | 'hidden' // Not shown to user or LLM
 
 export interface ToolResponse {
-  requestId?: string // Completed Function invocation identity for accounting recovery
   success: boolean // Whether the tool execution was successful
   output: Record<string, any> // The structured output from the tool
   error?: string // Error message if success is false

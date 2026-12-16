@@ -31,10 +31,20 @@ import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { hasOrganizationMembership } from '@/lib/billing/core/organization'
-import { ensureDefaultUserSubscription } from '@/lib/billing/core/subscription'
+import {
+  ensureDefaultUserSubscription,
+  getActiveSubscriptionForReference,
+} from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig, getPlans } from '@/lib/billing/plans'
+import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { getBillingGateState } from '@/lib/billing/settings'
+import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { getStoredStripeUserCustomerId } from '@/lib/billing/stripe-customers'
+import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
+import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
+import { type BillingTierRecord, getBillingTierById } from '@/lib/billing/tiers'
+import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
   handleInvoicePaymentFailed,
@@ -542,6 +552,119 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
 
 const nativeStripePlugin = stripePlugin()
 
+async function expireOpenCheckouts(
+  tier: BillingTierRecord,
+  annual: boolean | undefined,
+  referenceId: string
+) {
+  const price = annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
+  if (!price) return
+  const table = tier.ownerType === 'organization' ? schema.organization : schema.user
+  const [owner] = await db
+    .select({ stripeCustomerId: table.stripeCustomerId })
+    .from(table)
+    .where(eq(table.id, referenceId))
+    .limit(1)
+  if (!owner?.stripeCustomerId) return
+  const { subscription } = schema
+  const records = await db
+    .select({ id: subscription.id })
+    .from(subscription)
+    .where(eq(subscription.referenceId, referenceId))
+  const nativeIds = new Set(records.map((row) => row.id))
+  const { sessions } = requireStripeClient().checkout
+  for await (const session of sessions.list({
+    customer: owner.stripeCustomerId,
+    status: 'open',
+    limit: 100,
+  })) {
+    if (
+      session.mode !== 'subscription' ||
+      session.metadata?.referenceId !== referenceId ||
+      !nativeIds.has(session.metadata?.subscriptionId ?? '')
+    )
+      continue
+    try {
+      await sessions.expire(session.id)
+    } catch (error) {
+      if ((await sessions.retrieve(session.id)).status !== 'expired') throw error
+    }
+  }
+}
+
+const reject = (status: number, error: string) => Response.json({ error }, { status })
+
+async function prepareSubscriptionUpgrade(
+  body: ReturnType<typeof nativeStripePlugin.endpoints.upgradeSubscription.options.body.parse>,
+  userId?: string
+) {
+  const billingTierId = body.plan.trim()
+  const referenceId = body.referenceId?.trim() ?? ''
+  const subscriptionId = body.subscriptionId?.trim()
+  if (!billingTierId) return reject(400, 'Billing tier is required')
+
+  if (!userId) return reject(401, 'Unauthorized')
+
+  const tier = await getBillingTierById(billingTierId)
+  if (!tier || tier.status !== 'active') return reject(403, 'Billing tier is unavailable')
+
+  const reference = { referenceType: tier.ownerType, referenceId }
+  if (!referenceId || !(await authorizeSubscriptionReference(userId, reference)))
+    return reject(403, 'Billing subject does not match the tier')
+
+  if (!tier.isPublic && !(await hasPrivateBillingTierAccess(userId, tier.id)))
+    return reject(403, 'Billing tier is unavailable')
+
+  if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
+    return reject(400, 'Personal subscriptions require exactly one seat')
+
+  const preparedBody = { ...body, plan: tier.id, referenceId, customerType: tier.ownerType }
+  const current = await getActiveSubscriptionForReference(reference)
+  if (subscriptionId && subscriptionId !== current?.stripeSubscriptionId)
+    return reject(403, 'Subscription does not match the billing subject')
+  if (current?.stripeSubscriptionId) {
+    if (!BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === current.status))
+      return reject(409, 'Resolve the current subscription before changing plans')
+    if (
+      tier.ownerType === 'user' &&
+      current.stripeCustomerId !== (await getStoredStripeUserCustomerId(userId))
+    )
+      return reject(403, 'Subscription billing customer does not match user')
+    preparedBody.subscriptionId = current.stripeSubscriptionId
+  }
+  if (tier.ownerType === 'organization') {
+    if (!body.seats || !Number.isSafeInteger(body.seats) || body.seats < 1)
+      return reject(400, 'Organization seat count is required')
+
+    const occupiedSeats = await getOccupiedSeatCount(referenceId)
+    const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
+    // Only a different fixed tier requires replacing the purchased quantity.
+    const purchased = current?.seats ?? current?.tier.seatCount ?? 1
+    const floor = tier.seatMode === 'fixed' && tier.id !== current?.tier.id ? 0 : purchased
+    const authorizedSeats = Math.max(body.seats, tierMinimumSeats, occupiedSeats, floor)
+
+    const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum
+    if (tierMaximumSeats !== null && authorizedSeats > tierMaximumSeats)
+      return reject(409, `Organization plan supports at most ${tierMaximumSeats} seats`)
+
+    preparedBody.seats = authorizedSeats
+  }
+  if (current?.stripeSubscriptionId) {
+    try {
+      await ensurePlanChangePortalConfiguration(requireStripeClient())
+    } catch {
+      return reject(503, 'Stripe Billing Portal is unavailable')
+    }
+  }
+  try {
+    await expireOpenCheckouts(tier, body.annual, referenceId)
+  } catch {
+    return reject(503, 'Stripe Checkout is unavailable')
+  }
+
+  return preparedBody
+}
+
 export const auth = betterAuth({
   baseURL: getBaseUrl(),
   disabledPaths: ['/sign-in/email-otp', '/sign-in/username'],
@@ -809,7 +932,6 @@ export const auth = betterAuth({
           context.body.returnUrl,
         ])(ctx)
         const session = await getAuthoritativeSessionFromCtx(ctx)
-        const { prepareSubscriptionUpgrade } = await import('@/lib/billing/checkout')
         const prepared = await prepareSubscriptionUpgrade(parsed.data, session?.user.id)
         return prepared instanceof Response ? prepared : { context: { body: prepared } }
       }
@@ -1072,6 +1194,15 @@ export async function handleStripeWebhookWithAuth(request: Request) {
     const { response, send } = await db.transaction(
       async (tx) => {
         await lockSubscriptionCatalog(tx)
+        // Native updates can select a row by Customer and replace its Stripe ID before the callback.
+        const { subscription } = schema
+        const [bound] =
+          event.type === 'customer.subscription.updated'
+            ? await tx
+                .select({ id: subscription.id })
+                .from(subscription)
+                .where(eq(subscription.stripeSubscriptionId, event.data.object.id))
+            : []
         const lifecycle: {
           pending?: Promise<void>
           send?: () => Promise<void>
@@ -1094,6 +1225,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
               (input) => {
                 lifecycle.pending = handleSubscriptionCreated(input, {
                   transaction: tx,
+                  establishedId: bound?.id,
                   afterCommit: (dispatch) => {
                     lifecycle.send = dispatch
                   },
@@ -1130,12 +1262,12 @@ export async function handleStripeWebhookWithAuth(request: Request) {
           ) {
             const [record] = await tx
               .select({
-                referenceId: schema.subscription.referenceId,
-                stripeSubscriptionId: schema.subscription.stripeSubscriptionId,
-                metadata: schema.subscription.metadata,
+                referenceId: subscription.referenceId,
+                stripeSubscriptionId: subscription.stripeSubscriptionId,
+                metadata: subscription.metadata,
               })
-              .from(schema.subscription)
-              .where(eq(schema.subscription.id, subscriptionId))
+              .from(subscription)
+              .where(eq(subscription.id, subscriptionId))
               .limit(1)
             if (
               record?.referenceId === referenceId &&

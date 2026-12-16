@@ -359,7 +359,7 @@ export async function executeTool(
   skipPostProcess = false,
   executionContext?: ExecutionContext,
   options?: ToolExecutionOptions
-): Promise<ToolResponse> {
+): Promise<ToolResponse & { requestId?: string }> {
   const toolId = typeof toolOrId === 'string' ? toolOrId : toolOrId.id
   // Capture start time for precise timing
   const startTime = new Date()

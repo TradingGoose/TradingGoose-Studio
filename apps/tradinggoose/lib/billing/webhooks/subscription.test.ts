@@ -441,6 +441,9 @@ vi.mock('@/lib/billing/settings', () => ({
 vi.mock('@/lib/billing/core/subscription', () => ({
   getSubscriptionByStripeSubscriptionId: async (id: string) =>
     f.tables.subscription.find((row) => row.stripeSubscriptionId === id) ?? null,
+  readEffectiveSubscription: async () =>
+    f.tables.subscription.find((row) => ['active', 'trialing', 'past_due'].includes(row.status)) ??
+    null,
   ensureDefaultUserSubscription: f.restore,
 }))
 vi.mock('@/lib/billing/tiers/persistence', () => ({

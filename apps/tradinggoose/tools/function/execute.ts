@@ -102,7 +102,7 @@ export const functionExecuteTool: ToolConfig<
     },
   },
 
-  transformResponse: async (response: Response): Promise<CodeExecutionOutput> => {
+  transformResponse: async (response) => {
     const result = await response.json()
 
     if (!result.success) {

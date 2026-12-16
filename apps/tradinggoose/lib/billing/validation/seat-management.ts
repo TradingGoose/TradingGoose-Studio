@@ -1,15 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import {
-  invitation,
-  member,
-  organization,
-  subscription,
-  user,
-  userStats,
-} from '@tradinggoose/db/schema'
+import { invitation, member, organization, user, userStats } from '@tradinggoose/db/schema'
 import { and, count, eq } from 'drizzle-orm'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { getBillingGateState } from '@/lib/billing/settings'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { createLogger } from '@/lib/logs/console/logger'
 import type { OrganizationTransaction } from '@/lib/organization/admission'
@@ -24,28 +18,9 @@ interface SeatValidationResult {
   availableSeats: number
 }
 
-interface OrganizationSeatInfo {
-  organizationId: string
-  organizationName: string
-  currentSeats: number
-  memberSeats: number
-  pendingInvitations: number
-  maxSeats: number
-  availableSeats: number
-  subscriptionTierName: string
-  canAddSeats: boolean
-}
-
 type SeatReader = Pick<typeof db, 'select'>
 
-export async function getSeatOccupancy(
-  organizationId: string,
-  store: SeatReader = db
-): Promise<{
-  members: number
-  pending: number
-  occupied: number
-}> {
+export async function getSeatOccupancy(organizationId: string, store: SeatReader = db) {
   const [memberCount, pendingInvitationCount] = await Promise.all([
     store.select({ count: count() }).from(member).where(eq(member.organizationId, organizationId)),
     store
@@ -57,11 +32,7 @@ export async function getSeatOccupancy(
   const members = memberCount[0]?.count || 0
   const pending = pendingInvitationCount[0]?.count || 0
 
-  return {
-    members,
-    pending,
-    occupied: members + pending,
-  }
+  return { members, pending, occupied: members + pending }
 }
 
 export async function getOccupiedSeatCount(organizationId: string): Promise<number> {
@@ -69,104 +40,66 @@ export async function getOccupiedSeatCount(organizationId: string): Promise<numb
   return occupied
 }
 
-/**
- * Validate if an organization can invite new members based on seat limits
- */
 export async function validateSeatAvailability(
   organizationId: string,
-  additionalSeats = 1,
+  request: number | 'accept' = 1,
   store: SeatReader = db
 ): Promise<SeatValidationResult> {
+  const deny = (reason: string, currentSeats = 0) => ({
+    canInvite: false,
+    reason,
+    currentSeats,
+    maxSeats: 0,
+    availableSeats: 0,
+  })
   try {
-    // Get organization subscription directly (referenceId = organizationId)
-    const subscription = await getOrganizationSubscription(organizationId, store)
+    const { billingEnabled } = await getBillingGateState(store)
+    const subscription = billingEnabled
+      ? await getOrganizationSubscription(
+          organizationId,
+          store,
+          store === db ? undefined : 'admission'
+        )
+      : null
+    if (billingEnabled && !subscription && request !== 'accept')
+      return deny('No active subscription found')
 
-    if (!subscription) {
-      return {
-        canInvite: false,
-        reason: 'No active subscription found',
-        currentSeats: 0,
-        maxSeats: 0,
-        availableSeats: 0,
-      }
-    }
+    const { members, occupied } = await getSeatOccupancy(organizationId, store)
+    if (subscription && subscription.tier.ownerType !== 'organization')
+      return deny('Seat limits are only available for organization subscriptions', occupied)
 
-    const { occupied: currentSeats } = await getSeatOccupancy(organizationId, store)
-
-    if (subscription.tier.ownerType !== 'organization') {
-      return {
-        canInvite: false,
-        reason: 'Seat limits are only available for organization subscriptions',
-        currentSeats,
-        maxSeats: 0,
-        availableSeats: 0,
-      }
-    }
-
-    const maxSeats = Math.max(subscription.seats || subscription.tier.seatCount || 1, 1)
-
+    // Acceptance trades an existing reservation for membership.
+    const currentSeats = request === 'accept' ? members : occupied
+    const additionalSeats = request === 'accept' ? 1 : request
+    const maxSeats = subscription
+      ? Math.max(subscription.seats || subscription.tier.seatCount || 1, 1)
+      : Number.MAX_SAFE_INTEGER
     const availableSeats = Math.max(0, maxSeats - currentSeats)
     const canInvite = availableSeats >= additionalSeats
-
-    const result: SeatValidationResult = {
-      canInvite,
-      currentSeats,
-      maxSeats,
-      availableSeats,
-    }
-
+    const result: SeatValidationResult = { canInvite, currentSeats, maxSeats, availableSeats }
     if (!canInvite) {
-      if (additionalSeats === 1) {
-        result.reason = `No available seats. Currently using ${currentSeats} of ${maxSeats} seats.`
-      } else {
-        result.reason = `Not enough available seats. Need ${additionalSeats} seats, but only ${availableSeats} available.`
-      }
+      result.reason =
+        additionalSeats === 1
+          ? `No available seats. Currently using ${currentSeats} of ${maxSeats} seats.`
+          : `Not enough available seats. Need ${additionalSeats} seats, but only ${availableSeats} available.`
     }
-
-    logger.debug('Seat validation result', {
-      organizationId,
-      additionalSeats,
-      result,
-    })
-
     return result
   } catch (error) {
-    logger.error('Failed to validate seat availability', { organizationId, additionalSeats, error })
-    return {
-      canInvite: false,
-      reason: 'Failed to check seat availability',
-      currentSeats: 0,
-      maxSeats: 0,
-      availableSeats: 0,
-    }
+    logger.error('Failed to validate seat availability', { organizationId, request, error })
+    return deny('Failed to check seat availability')
   }
 }
 
-/**
- * Get comprehensive seat information for an organization
- */
-export async function getOrganizationSeatInfo(
-  organizationId: string
-): Promise<OrganizationSeatInfo | null> {
+export async function getOrganizationSeatInfo(organizationId: string) {
   try {
-    const organizationData = await db
-      .select({
-        id: organization.id,
-        name: organization.name,
-      })
+    const [team] = await db
+      .select({ name: organization.name })
       .from(organization)
       .where(eq(organization.id, organizationId))
       .limit(1)
-
-    if (organizationData.length === 0) {
-      return null
-    }
-
+    if (!team) return null
     const subscription = await getOrganizationSubscription(organizationId)
-
-    if (!subscription) {
-      return null
-    }
+    if (!subscription) return null
 
     const seatOccupancy = await getSeatOccupancy(organizationId)
     const currentSeats = seatOccupancy.occupied
@@ -180,7 +113,7 @@ export async function getOrganizationSeatInfo(
 
     return {
       organizationId,
-      organizationName: organizationData[0].name,
+      organizationName: team.name,
       currentSeats,
       memberSeats: seatOccupancy.members,
       pendingInvitations: seatOccupancy.pending,
@@ -195,23 +128,11 @@ export async function getOrganizationSeatInfo(
   }
 }
 
-/**
- * Inspect seats for bulk invitations
- */
 export async function validateBulkInvitations(
   organizationId: string,
   emailList: string[],
   store: SeatReader = db
-): Promise<{
-  canInviteAll: boolean
-  validEmails: string[]
-  duplicateEmails: string[]
-  existingMembers: string[]
-  pendingInvitations: string[]
-  seatsNeeded: number
-  seatsAvailable: number
-  validationResult: SeatValidationResult
-}> {
+) {
   try {
     const normalized = emailList.map((email) => email.trim().toLowerCase())
     const uniqueEmails = [...new Set(normalized)]
@@ -299,134 +220,6 @@ export async function reserveOrganizationInvitations(
   return { validation, invitations }
 }
 
-/**
- * Update organization seat count in subscription
- */
-export async function updateOrganizationSeats(
-  organizationId: string,
-  newSeatCount: number,
-  updatedBy: string
-): Promise<{ success: boolean; error?: string }> {
-  try {
-    const subscriptionRecord = await getOrganizationSubscription(organizationId)
-
-    if (!subscriptionRecord) {
-      return { success: false, error: 'No active subscription found' }
-    }
-
-    if (
-      subscriptionRecord.tier.ownerType !== 'organization' ||
-      subscriptionRecord.tier.seatMode !== 'adjustable'
-    ) {
-      return {
-        success: false,
-        error: 'Seat changes are only available for adjustable organization tiers',
-      }
-    }
-
-    const occupiedSeats = await getOccupiedSeatCount(organizationId)
-
-    if (newSeatCount < occupiedSeats) {
-      return {
-        success: false,
-        error: `Cannot reduce seats below current occupied seat count (${occupiedSeats})`,
-      }
-    }
-
-    await db
-      .update(subscription)
-      .set({
-        seats: newSeatCount,
-      })
-      .where(eq(subscription.id, subscriptionRecord.id))
-
-    logger.info('Organization seat count updated', {
-      organizationId,
-      oldSeatCount: subscriptionRecord.seats,
-      newSeatCount,
-      updatedBy,
-    })
-
-    return { success: true }
-  } catch (error) {
-    logger.error('Failed to update organization seats', {
-      organizationId,
-      newSeatCount,
-      updatedBy,
-      error,
-    })
-
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : 'Unknown error',
-    }
-  }
-}
-
-/**
- * Check if a user can be removed from an organization
- */
-export async function validateMemberRemoval(
-  organizationId: string,
-  userIdToRemove: string,
-  removedBy: string
-): Promise<{ canRemove: boolean; reason?: string }> {
-  try {
-    const memberRecord = await db
-      .select({ role: member.role })
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, userIdToRemove)))
-      .limit(1)
-
-    if (memberRecord.length === 0) {
-      return { canRemove: false, reason: 'Member not found in organization' }
-    }
-
-    if (memberRecord[0].role === 'owner') {
-      return { canRemove: false, reason: 'Cannot remove organization owner' }
-    }
-
-    const removerMemberRecord = await db
-      .select({ role: member.role })
-      .from(member)
-      .where(and(eq(member.organizationId, organizationId), eq(member.userId, removedBy)))
-      .limit(1)
-
-    if (removerMemberRecord.length === 0) {
-      return { canRemove: false, reason: 'You are not a member of this organization' }
-    }
-
-    const removerRole = removerMemberRecord[0].role
-    const targetRole = memberRecord[0].role
-
-    if (removerRole === 'owner') {
-      return userIdToRemove === removedBy
-        ? { canRemove: false, reason: 'Cannot remove yourself as owner' }
-        : { canRemove: true }
-    }
-
-    if (removerRole === 'admin') {
-      return targetRole === 'member'
-        ? { canRemove: true }
-        : { canRemove: false, reason: 'Insufficient permissions to remove this member' }
-    }
-
-    return { canRemove: false, reason: 'Insufficient permissions' }
-  } catch (error) {
-    logger.error('Failed to validate member removal', {
-      organizationId,
-      userIdToRemove,
-      removedBy,
-      error,
-    })
-
-    return { canRemove: false, reason: 'Validation failed' }
-  }
-}
-
-/**
- * Get seat usage analytics for an organization
- */
 export async function getOrganizationSeatAnalytics(organizationId: string) {
   try {
     const seatInfo = await getOrganizationSeatInfo(organizationId)
@@ -463,58 +256,10 @@ export async function getOrganizationSeatAnalytics(organizationId: string) {
       utilizationRate: Math.round(utilizationRate * 100) / 100,
       activeMembers: recentlyActive,
       inactiveMembers: Math.max(0, seatInfo.memberSeats - recentlyActive),
-      pendingInvitations: seatInfo.pendingInvitations,
       memberActivity,
     }
   } catch (error) {
     logger.error('Failed to get organization seat analytics', { organizationId, error })
     return null
-  }
-}
-
-/**
- * Sync seat count from Stripe subscription quantity.
- * Used by webhook handlers to keep local DB in sync with Stripe.
- */
-export async function syncSeatsFromStripeQuantity(
-  subscriptionId: string,
-  currentSeats: number | null,
-  stripeQuantity: number
-): Promise<{ synced: boolean; previousSeats: number | null; newSeats: number }> {
-  const effectiveCurrentSeats = currentSeats ?? 0
-
-  // Only update if quantity differs
-  if (stripeQuantity === effectiveCurrentSeats) {
-    return {
-      synced: false,
-      previousSeats: effectiveCurrentSeats,
-      newSeats: stripeQuantity,
-    }
-  }
-
-  try {
-    await db
-      .update(subscription)
-      .set({ seats: stripeQuantity })
-      .where(eq(subscription.id, subscriptionId))
-
-    logger.info('Synced seat count from Stripe', {
-      subscriptionId,
-      previousSeats: effectiveCurrentSeats,
-      newSeats: stripeQuantity,
-    })
-
-    return {
-      synced: true,
-      previousSeats: effectiveCurrentSeats,
-      newSeats: stripeQuantity,
-    }
-  } catch (error) {
-    logger.error('Failed to sync seat count from Stripe', {
-      subscriptionId,
-      stripeQuantity,
-      error,
-    })
-    throw error
   }
 }

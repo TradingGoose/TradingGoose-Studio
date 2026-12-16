@@ -1,15 +1,16 @@
 import { db } from '@tradinggoose/db'
-import { subscription, userStats } from '@tradinggoose/db/schema'
-import { and, eq, inArray } from 'drizzle-orm'
-import { getEffectiveSubscription } from '@/lib/billing/core/subscription'
+import { organization, userStats } from '@tradinggoose/db/schema'
+import { eq } from 'drizzle-orm'
+import {
+  getEffectiveSubscription,
+  readEffectiveSubscription,
+} from '@/lib/billing/core/subscription'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
 import {
   type BillingTierRecord,
   getSubscriptionUsageAllowanceUsd,
   getTierBasePrice,
-  hydrateSubscriptionsWithTiers,
   isFreeBillingTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
@@ -19,22 +20,22 @@ const logger = createLogger('Billing')
 
 export async function getOrganizationSubscription(
   organizationId: string,
-  store: Pick<typeof db, 'select'> = db
+  store: Pick<typeof db, 'select'> = db,
+  mode?: 'admission'
 ) {
-  const orgSubs = await store
-    .select()
-    .from(subscription)
-    .where(
-      and(
-        eq(subscription.referenceType, 'organization'),
-        eq(subscription.referenceId, organizationId),
-        inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-      )
-    )
-    .limit(1)
-
-  const hydrated = await hydrateSubscriptionsWithTiers(orgSubs, store)
-  return hydrated[0] ?? null
+  if (mode === 'admission') {
+    // Admission serializes writers. Share the webhook's team row until admission commits.
+    const [team] = await store
+      .select({ id: organization.id })
+      .from(organization)
+      .where(eq(organization.id, organizationId))
+      .for('share')
+    if (!team) return null
+  }
+  return readEffectiveSubscription(
+    { referenceType: 'organization', referenceId: organizationId },
+    store
+  )
 }
 
 export function getBillingTierPricing(
