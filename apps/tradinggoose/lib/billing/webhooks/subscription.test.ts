@@ -2,7 +2,7 @@
 
 import { db } from '@tradinggoose/db'
 import { subscription } from '@tradinggoose/db/schema'
-import { eq, getTableName, SQL, sql } from 'drizzle-orm'
+import { eq, getTableName, SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
@@ -49,6 +49,7 @@ const f = vi.hoisted(() => ({
   lines: vi.fn(),
   payerLock: vi.fn(),
   logLock: vi.fn(),
+  pendingRead: vi.fn(),
   resume: vi.fn(),
   owners: new Map<string, () => void>(),
   live: true,
@@ -61,7 +62,6 @@ const f = vi.hoisted(() => ({
   restore: vi.fn(),
   sync: vi.fn(),
   context: null as any,
-  canWrite: false,
   actor: 'actor',
   runtime: vi.fn(),
   gate: vi.fn(),
@@ -106,8 +106,11 @@ const matches = (row: any, condition?: SQL) => {
       return JSON.parse(row.value).billingContext?.billingOwner.organizationId === query.params[0]
   }
   if (period) {
+    expect.soft(query.sql).toContain("->>'stripeSubscriptionId' = $1 and ")
+    expect.soft(query.sql).toContain("->>'periodStart' is not distinct from $2")
     const sub = contextOf(row)?.subscription
     if (
+      query.params[0] == null ||
       sub?.stripeSubscriptionId !== query.params[0] ||
       (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) !== query.params[1]
     )
@@ -258,11 +261,13 @@ function connection(acquire?: (key: string) => void) {
         orderBy: () => q,
         then: (resolve: any, reject: any) =>
           Promise.resolve()
-            .then(() =>
-              (f.tables[table] ?? [])
+            .then(() => {
+              const rows = (f.tables[table] ?? [])
                 .filter((row) => matches(row, where))
                 .map((row) => project(row, fields))
-            )
+              if (table === 'pending_execution') f.pendingRead()
+              return rows
+            })
             .then(resolve, reject),
       }
       return q
@@ -417,10 +422,6 @@ vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
 vi.mock('@/lib/yjs/server/entity-loaders', () => ({
   lockSavedEntityList: vi.fn(),
   readEntityListMembersFromDb: async () => [{ id: 'notify', name: 'Notify' }],
-}))
-vi.mock('@/lib/permissions/utils', () => ({
-  buildWorkspaceAccessScope: () => ({ permissionType: sql`'admin'` }),
-  checkWorkspaceAccess: async () => ({ hasAccess: f.canWrite, canWrite: f.canWrite }),
 }))
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
 vi.mock('@/lib/auth/hybrid', () => ({
@@ -617,7 +618,6 @@ beforeEach(() => {
   f.live = true
   f.failure = ''
   f.context = null
-  f.canWrite = false
   f.actor = 'actor'
   f.gate.mockImplementation(async (args) => {
     await args.beforeRun?.()
@@ -650,7 +650,10 @@ beforeEach(() => {
     organization_member_billing_ledger: [],
     pending_execution: [],
     workflow_execution_logs: [],
-    workspace: [],
+    workspace: [{ id: 'workspace', billingOwnerType: 'user' }],
+    permissions: [
+      { userId: 'actor', entityType: 'workspace', entityId: 'workspace', permissionType: 'write' },
+    ],
     workflow: [],
     document: [],
     embedding: [],
@@ -756,6 +759,7 @@ it.each([0, 2])(
     const context = teamContext()
     f.tables.pending_execution.push({
       id: 'pending',
+      status: 'processing',
       billingScopeId: 'team',
       billingScopeType: 'organization',
       payload: { billingContext: context },
@@ -799,8 +803,7 @@ it.each([false, true])(
       f.tables.workflow_execution_logs.push({ executionId, endedAt: new Date(), executionData })
       const ownerCompletedAt = id === childId ? undefined : 'done'
       const payload = { billingContext: context, metadata, ownerCompletedAt }
-      const status = id === childId ? undefined : 'processing'
-      return { id, executionType: 'workflow', source, status, payload }
+      return { id, executionType: 'workflow', source, status: 'processing', payload }
     })
     f.tables.pending_execution.push(...jobs)
     await expectPendingCancellation()
@@ -809,18 +812,25 @@ it.each([false, true])(
     expect(f.tables.pending_execution.some((row) => row.id === parentId)).toBe(true)
     expect(f.invoices).toEqual([])
     f.failure = 'payment'
-    const complete = () =>
-      completePendingExecution({
-        pendingExecutionId: childId,
-        billingContext: childContext,
-        wake: false,
-      })
-    await expect(complete()).rejects.toThrow('payment failed')
+    const child = {
+      pendingExecutionId: childId,
+      billingContext: childContext,
+      executionType: 'workflow',
+    } as const
+    await expect(completePendingExecution({ ...child, wake: false })).rejects.toThrow(
+      'payment failed'
+    )
     expect(f.tables.pending_execution).toEqual([])
     expect(receipt().settled).toBe(false)
     f.tables.user_stats[0].currentPeriodCost = '3'
-    await complete()
-    await complete()
+    await workers.executePendingExecutionRun(child)
+    const parent = { id: parentId, status: 'pending' }
+    f.tables.pending_execution.push(parent)
+    f.pendingRead.mockReturnValueOnce(undefined).mockImplementationOnce(() => {
+      parent.status = 'processing'
+    })
+    await workers.executePendingExecutionRun(child)
+    expect(f.tables.pending_execution).toEqual([{ id: parentId, status: 'processing' }])
     expect(receipt().settled).toBe(true)
     expect(f.invoices).toHaveLength(1)
     expect(f.invoices[0]).toMatchObject({
@@ -834,11 +844,34 @@ it.each([false, true])(
   }
 )
 
-it.each(['invoice acknowledgement', 'payment', 'payment acknowledgement'])(
-  'retries %s through completion after capacity release without charging the replacement period',
-  async (failure) => {
-    const context: any = actorContext()
-    f.tables.pending_execution.push({ id: 'pending', payload: { billingContext: context } })
+it.each([
+  ['workload', 'invoice acknowledgement'],
+  ['failure', 'payment'],
+  ['supervisor', 'payment acknowledgement'],
+  ['document', 'payment'],
+])(
+  'a missed %s lookup preserves pending and reclaimed work and retries %s after retirement',
+  async (path, failure) => {
+    const billingContext: any = actorContext()
+    const id = 'pending'
+    const scope = { billingScopeId: 'actor', billingScopeType: 'user', billingContext }
+    const job = { ...scope, pendingExecutionId: id, executionType: 'workflow' } as const
+    const retry = () => {
+      if (path === 'workload') return workers.executePendingExecutionRun(job)
+      if (path === 'failure') return workers.finalizePendingExecutionRunFailure(job, Error(), 0)
+      if (path === 'document')
+        return workers.executePendingExecution({ ...job, documentRecoveryRunId: 'doc' })
+      return workers.executePendingExecution(job)
+    }
+    const row = { id, status: 'pending', payload: { billingContext } }
+    f.tables.pending_execution.push(row)
+    await retry()
+    expect(f.tables.pending_execution).toEqual([row])
+    f.pendingRead.mockImplementationOnce(() => {
+      row.status = 'processing'
+    })
+    await retry()
+    expect(f.tables.pending_execution).toEqual([{ ...row, status: 'processing' }])
     await expectPendingCancellation()
     f.failure = failure
     await expect(
@@ -848,9 +881,8 @@ it.each(['invoice acknowledgement', 'payment', 'payment acknowledgement'])(
     expect(f.tables.pending_execution).toEqual([])
     expect(f.restore).toHaveBeenCalledOnce()
     f.tables.user_stats[0].currentPeriodCost = '3'
-    const retry = { pendingExecutionId: 'pending', billingContext: context, wake: false }
-    await completePendingExecution(retry)
-    await completePendingExecution(retry)
+    await retry()
+    await retry()
     expect(receipt().settled).toBe(true)
     expect(f.invoices).toHaveLength(1)
     expect(f.items).toHaveLength(1)
@@ -1000,6 +1032,57 @@ function workflowLog(
   })
   f.tables.workflow.push({ id: workflowId, workspaceId, workspacePermission: 'admin' })
 }
+const job = { pendingExecutionId: 'parent:resume:1', executionType: 'workflow' } as const
+function localResume(billingContext: unknown = null) {
+  const scope = { workflowId: 'wf', workspaceId: 'ws', userId: 'actor' }
+  const resume = { resumeExecutionId: 'parent', checkpointRevision: 1 }
+  f.tables.pending_execution.push({
+    ...scope,
+    id: job.pendingExecutionId,
+    executionType: job.executionType,
+    source: 'human_in_the_loop',
+    billingScopeType: 'local',
+    status: 'processing',
+    payload: { ...scope, ...resume, billingContext },
+  })
+  return () => workers.executePendingExecutionRun(job)
+}
+it.each(['before read', 'before claim'])(
+  'settles a local resume ended %s and retries parent delivery before retirement',
+  async (timing) => {
+    const payer = teamContext()
+    workflowLog(payer, 2, timing === 'before read' ? new Date() : null)
+    workflowLog(payer, 0, null, 'waiting')
+    const [ended, waiting] = f.tables.workflow_execution_logs
+    ended.executionData.billing.pendingExecutionId = job.pendingExecutionId
+    ended.executionData.finalOutput = { value: 42 }
+    const point = { kind: 'child', id: 'child', childExecutionId: ended.executionId }
+    const pause = { revision: 1 }
+    const pausePoints = [point, { kind: 'human', id: 'review' }]
+    Object.assign(waiting.executionData, { pause, checkpoint: { ...pause, pausePoints } })
+    const deliver = localResume(payer)
+    if (timing === 'before claim')
+      f.logLock.mockImplementationOnce(() => {
+        ended.endedAt = new Date()
+      })
+    f.logLock.mockReturnValueOnce(undefined).mockImplementationOnce(() => {
+      throw Error('parent unavailable')
+    })
+    await expect(deliver()).rejects.toThrow('parent unavailable')
+    expect(f.tables.pending_execution).toHaveLength(1)
+    await deliver()
+    await deliver()
+    const [child, parent] = f.tables.workflow_execution_logs
+    expect(child.executionData.billing.accountedCost).toBe(2)
+    expect(parent.executionData.checkpoint.pausePoints[0].input).toMatchObject({
+      success: true,
+      output: { value: 42 },
+    })
+    expect(f.tables.organization_billing_ledger[0].totalCost).toBe(3)
+    expect(f.tables.pending_execution).toEqual([])
+    expect(f.resume).not.toHaveBeenCalled()
+  }
+)
 it.each(['before read', 'before claim'])(
   'a newer checkpoint %s retires a delayed local resume once without replay',
   async (timing) => {
@@ -1009,7 +1092,6 @@ it.each(['before read', 'before claim'])(
     const [log] = f.tables.workflow_execution_logs
     Object.assign(log.executionData, { pause, checkpoint })
     const saved = structuredClone(log)
-    const job = { pendingExecutionId: 'parent:resume:1', executionType: 'workflow' } as const
     if (timing === 'before claim') {
       log.executionData.pause = undefined
       log.executionData.checkpoint = { revision: 1, activeJobId: job.pendingExecutionId }
@@ -1017,18 +1099,7 @@ it.each(['before read', 'before claim'])(
         Object.assign(log.executionData, { pause, checkpoint })
       )
     }
-    const scope = { workflowId: 'wf', workspaceId: 'ws', userId: 'actor' }
-    const resume = { resumeExecutionId: 'parent', checkpointRevision: 1 }
-    f.tables.pending_execution.push({
-      ...scope,
-      id: job.pendingExecutionId,
-      executionType: job.executionType,
-      source: 'human_in_the_loop',
-      billingScopeType: 'local',
-      status: 'processing',
-      payload: { ...scope, ...resume, billingContext: null },
-    })
-    const deliver = () => workers.executePendingExecutionRun(job)
+    const deliver = localResume()
     expect(await deliver()).toEqual({ success: true, pendingExecutionId: job.pendingExecutionId })
     expect(f.tables.pending_execution).toEqual([])
     expect(await deliver()).toEqual({ success: true, skipped: 'not_processing' })
@@ -1101,7 +1172,7 @@ it('retries paused child settlement and parent resume after workflow DELETE with
   const [owner] = structuredClone(f.tables.pending_execution)
   expect(owner).toMatchObject({ id: job, status: 'processing', billingScopeType: 'local' })
   expect(worker).not.toHaveBeenCalled()
-  f.canWrite = true
+  f.tables.permissions[0].entityId = 'ws'
   for (const stale of [{ checkpointRevision: 2 }, { ownerCompletedAt: 'done' }]) {
     f.tables.pending_execution[0].payload = { ...owner.payload, ...stale }
     await recover()
@@ -1341,6 +1412,19 @@ const fence = {
   generation: 1,
 }
 const allowCopilot = () => handleCopilotWorkerOperation(copilot, 'usage.allow', { fence })
+it.each([null, new Date(0)])(
+  'holds pending work only for the matching period start %s',
+  async (periodStart) => {
+    const subscription = { ...f.tables.subscription[0], periodStart }
+    const payload = { billingContext: { subscription } }
+    f.tables.pending_execution.push({ payload })
+    await expect(assertSubscriptionWorkSettled(subscription, db)).rejects.toThrow('unfinished work')
+    await assertSubscriptionWorkSettled(
+      { ...subscription, periodStart: periodStart ? null : new Date(0) },
+      db
+    )
+  }
+)
 async function expectPendingCancellation() {
   await expect(cancel()).rejects.toThrow('unfinished work')
   const { subscription: sub, settled } = receipt()
@@ -1532,6 +1616,14 @@ it('propagates failed final payment for a late charge after successful cancellat
 const post = (payload: unknown, headers?: Headers) => {
   const init = { method: 'POST', headers, body: JSON.stringify(payload) }
   return functionPost(new NextRequest('http://localhost/api/function/execute', init))
+}
+async function expectDenied(response: Response) {
+  expect(response.status).toBe(403)
+  expect(await response.json()).toMatchObject({
+    success: false,
+    error: 'Access denied',
+    output: { result: null, stdout: '' },
+  })
 }
 const standalone = {
   userId: 'actor',
@@ -1983,7 +2075,6 @@ it.each(
       scopeType,
       rates: { functionExecutionChargeUsd: 0.1 },
     }
-    f.canWrite = true
     if (workflowId) f.tables.workflow.push({ id: workflowId, workspaceId: 'workspace' })
     const params = {
       code: 'return { completed: 1 }',
@@ -2044,14 +2135,14 @@ it.each(
     const payer = () => (team ? f.tables.organization_billing_ledger[0] : f.tables.user_stats[0])
     payer().currentPeriodCost = '4'
     f.context = null
-    f.canWrite = false
+    f.tables.permissions[0].permissionType = 'read'
     const retryBody = tool.request.body!({
       ...params,
       _context: { ...params._context, requestId },
     }) as Record<string, unknown>
     expect((await post({ ...retryBody, code: 'different' })).status).toBe(409)
     f.actor = 'other'
-    expect((await post(retryBody)).status).toBe(404)
+    expect((await post({ ...retryBody, userId: 'actor' })).status).toBe(404)
     f.actor = 'actor'
     const otherScope = workflowId ? { workflowId: 'other' } : { workspaceId: 'other' }
     expect((await post({ ...retryBody, ...otherScope })).status).toBe(404)
@@ -2060,16 +2151,23 @@ it.each(
         (await post({ ...retryBody, workflowId: undefined, workspaceId: 'workspace' })).status
       ).toBe(404)
     expect((await post({ ...retryBody, requestId: 'unknown' })).status).toBe(404)
+    await expectDenied(await post(retryBody))
+    expect((await post(body)).status).toBe(workflowId ? 404 : 403)
     expect(f.tables.idempotency_key[0].result.accounted).toBe(false)
     f.failure = 'payment'
     if (workflowId) expect((await recover()).status).toBe(200)
-    else expect((await post(retryBody)).status).toBe(500)
+    else {
+      f.tables.permissions[0].permissionType = 'write'
+      expect((await post(retryBody)).status).toBe(500)
+    }
     expect(f.tables.idempotency_key[0].result).toMatchObject({ accounted: true, settled: false })
     expect(receipt().currentPeriodCost).toBe(13.4)
     if (workflowId) {
       await Promise.all([recover(), recover()])
       expect(f.tables.idempotency_key[0].result.settled).toBe(true)
       expect(receipt().settled).toBe(true)
+      await expectDenied(await post(retryBody))
+      f.tables.permissions[0].permissionType = 'write'
     }
     const results = await Promise.all([post(retryBody), post(retryBody)])
     for (const response of results) {
@@ -2086,7 +2184,8 @@ it.each(
     expect(payer()).toMatchObject({ totalCost: 13.4, currentPeriodCost: '4' })
     expect(f.items.map((item) => item.amount)).toEqual([840])
     expect(f.invoices).toHaveLength(1)
-    expect((await post(body)).status).toBe(workflowId ? 404 : 403)
+    f.tables.permissions = []
+    await expectDenied(await post(retryBody))
     expect(f.runtime).toHaveBeenCalledOnce()
   }
 )
@@ -2148,12 +2247,12 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
       rates: { functionExecutionChargeUsd: 0.1 },
     }
     workflowLog(context, 0.25, payment ? new Date() : null)
+    f.tables.member = [{ organizationId: 'team', userId: 'actor', role: 'admin' }]
     f.tables.workspace.push({
       id: 'ws',
       billingOwnerType: 'organization',
       billingOwnerOrganizationId: 'team',
     })
-    f.canWrite = true
     const auth = await vi.importActual<typeof import('@/lib/auth/hybrid')>('@/lib/auth/hybrid')
     const billing = await vi.importActual<typeof import('@/lib/billing/workspace-billing')>(
       '@/lib/billing/workspace-billing'
@@ -2238,7 +2337,6 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
       const body = { ...(await request.json()), requestId: result.requestId }
       const replay = () => post(body, request.headers)
       f.tables.workflow = []
-      f.canWrite = false
       expect((await replay()).status).toBe(409)
       expect(saved().accounted).toBe(!rollback)
       if (rollback) {
@@ -2252,9 +2350,10 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
         await recover()
         expect(saved().settled).toBe(true)
       }
+      f.tables.member = []
       vi.mocked(checkInternalAuth).mockImplementationOnce(auth.checkInternalAuth)
       const [retry] = await Promise.all([replay(), recover()])
-      expect(await retry.json()).toEqual(result)
+      await expectDenied(retry)
       expect(saved().settled).toBe(true)
       expect(f.runtime).toHaveBeenCalledOnce()
       if (team) {

@@ -27,6 +27,7 @@ import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runt
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
 import { executionLogger } from '@/lib/logs/execution/logger'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { resolveCodeVariables } from '@/app/api/function/code-resolution'
 import { executeFunctionWithRuntimeGate } from '@/app/api/function/e2b-execution'
 import {
@@ -229,6 +230,8 @@ export async function recoverFunctionRequest(payload: FunctionExecutionPayload) 
     throw Object.assign(new Error('Function request ID belongs to another invocation'), {
       status: 409,
     })
+  if (!(await checkWorkspaceAccess(payload.workspaceId, payload.userId)).canWrite)
+    throw Object.assign(new Error('Access denied'), { status: 403 })
   return deliverFunctionResult(key, receipt)
 }
 

@@ -450,23 +450,36 @@ export async function reconcileWorkflowCheckpointChildren(executionId: string) {
   }
 }
 
-/** A newer checkpoint proves this queue owner already finished its execution segment. */
+/** Recover a terminal local resume or a segment superseded by a newer checkpoint. */
 export async function recoverWorkflowCheckpointSegment(args: {
   executionId: string
   userId: string
   workflowId: string | null
   checkpointRevision: number
+  localResume?: { id: string; workspaceId: string | null }
 }) {
   const [row] = await executionLogQuery(args.executionId)
-  if (!row || row.endedAt) return false
+  if (!row) return false
   const data = dataOf(row)
   if (
     data.environment?.userId !== args.userId ||
-    (args.workflowId && row.workflowId !== args.workflowId) ||
-    !data.checkpoint ||
-    data.checkpoint.revision <= args.checkpointRevision
+    (args.workflowId && row.workflowId !== args.workflowId)
   )
     return false
+  if (row.endedAt) {
+    const owner = args.localResume
+    if (
+      owner?.workspaceId !== row.workspaceId ||
+      owner.id !== workflowResumeJobId(args.executionId, args.checkpointRevision)
+    )
+      return false
+    const { settleCompletedWorkflowExecution } = await import(
+      '@/background/pending-execution-worker'
+    )
+    await settleCompletedWorkflowExecution(row.executionId, row)
+    return true
+  }
+  if (!data.checkpoint || data.checkpoint.revision <= args.checkpointRevision) return false
   await reconcileWorkflowCheckpointChildren(args.executionId)
   return true
 }

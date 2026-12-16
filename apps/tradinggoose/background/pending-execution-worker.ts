@@ -12,7 +12,6 @@ import {
   waitForBackgroundExecution,
 } from '@/lib/execution/background-execution'
 import {
-  completePendingExecution,
   finalizeCancelledPendingWorkflow,
   finishTriggerDocumentRecovery,
   getProcessingPendingExecution,
@@ -25,6 +24,7 @@ import {
   type PendingExecutionType,
   prepareWorkflowDispatch,
   settlePendingExecutionOwner,
+  settlePendingExecutionReceipt,
   wakePendingExecution,
 } from '@/lib/execution/pending-execution'
 import { createWorkflowExecutionResultFromLog } from '@/lib/execution/workflow-execution-events'
@@ -91,17 +91,14 @@ export async function executePendingExecutionRun(
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
   if (!row) {
-    await completePendingExecution({ ...payload, wake: false })
+    await settlePendingExecutionReceipt({ ...payload, wake: false })
     return { success: true, skipped: 'not_processing' as const }
   }
 
   if (row.executionType !== payload.executionType) throw new Error('Execution task type differs')
   if (typeof row.payload.ownerCompletedAt === 'string')
     return { success: true, pendingExecutionId: row.id, skipped: 'owner_completed' as const }
-  const localResume =
-    row.billingScopeType === 'local' &&
-    row.executionType === 'workflow' &&
-    row.source === 'human_in_the_loop'
+  const localResume = isLocalResume(row)
   if (!(await recoverPendingExecutionCheckpoint(row))) {
     if (
       !localResume &&
@@ -156,7 +153,7 @@ export async function finalizePendingExecutionRunFailure(
   startedAt: number
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
-  if (!row) return completePendingExecution({ ...payload, wake: false })
+  if (!row) return settlePendingExecutionReceipt({ ...payload, wake: false })
 
   const message = getPendingExecutionFailureMessage(error)
   const durationMs =
@@ -232,7 +229,7 @@ export async function executePendingExecution(
     }
   }
   if (!row) {
-    await completePendingExecution({ ...payload, wake: false })
+    await settlePendingExecutionReceipt({ ...payload, wake: false })
     await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, skipped: 'not_processing' as const }
   }
@@ -420,6 +417,14 @@ export async function cancelPendingExecutionDescendants(
   })
 }
 
+function isLocalResume(row: PendingExecutionClaim) {
+  return (
+    row.billingScopeType === 'local' &&
+    row.executionType === 'workflow' &&
+    row.source === 'human_in_the_loop'
+  )
+}
+
 async function recoverPendingExecutionCheckpoint(row: PendingExecutionClaim) {
   if (!isWorkflowPendingExecution(row)) return false
   const { recoverWorkflowCheckpointSegment } = await import(
@@ -427,6 +432,7 @@ async function recoverPendingExecutionCheckpoint(row: PendingExecutionClaim) {
   )
   if (
     await recoverWorkflowCheckpointSegment({
+      localResume: isLocalResume(row) ? row : undefined,
       executionId:
         typeof row.payload.resumeExecutionId === 'string' ? row.payload.resumeExecutionId : row.id,
       userId: row.userId,

@@ -232,7 +232,7 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
           processingStartedAt: null,
           updatedAt: new Date(),
         })
-        .where(and(eq(pendingExecution.id, row.id), eq(pendingExecution.status, 'processing')))
+        .where(processingOwner(row.id))
     }
     if (retryableAdmissionError) {
       throw new TriggerExecutionUnavailableError(
@@ -670,6 +670,10 @@ async function claimNextPendingExecutionWithStore(
   return { status: 'claimed', row: asPendingExecutionClaim(claimed) }
 }
 
+function processingOwner(id: string) {
+  return and(eq(pendingExecution.id, id), eq(pendingExecution.status, 'processing'))
+}
+
 export async function getProcessingPendingExecution(
   pendingExecutionId: string,
   store: Pick<typeof db, 'select'> = db
@@ -677,9 +681,7 @@ export async function getProcessingPendingExecution(
   const [row] = await store
     .select()
     .from(pendingExecution)
-    .where(
-      and(eq(pendingExecution.id, pendingExecutionId), eq(pendingExecution.status, 'processing'))
-    )
+    .where(processingOwner(pendingExecutionId))
     .limit(1)
 
   return row ? asPendingExecutionClaim(row) : null
@@ -881,7 +883,8 @@ export async function finalizeCancelledPendingWorkflow(
       .returning()
     return row && asPendingExecutionClaim(row)
   })
-  if (!stopped) return completePendingExecution({ pendingExecutionId, billingContext, wake: false })
+  if (!stopped)
+    return settlePendingExecutionReceipt({ pendingExecutionId, billingContext, wake: false })
   if (typeof stopped.payload.ownerCompletedAt === 'string') {
     await settlePendingExecutionOwner(stopped, { wake: false })
   } else {
@@ -1078,7 +1081,7 @@ export async function finishTriggerDocumentRecovery(
 ) {
   const row = await getProcessingPendingExecution(pendingExecutionId)
   if (!row)
-    return completePendingExecution({
+    return settlePendingExecutionReceipt({
       pendingExecutionId,
       billingContext: scope.billingContext ?? null,
       wake: false,
@@ -1278,7 +1281,7 @@ export async function settlePendingExecutionOwner(
       payload: sql`${pendingExecution.payload} || jsonb_build_object('ownerCompletedAt', ${ownerCompletedAt}::text)`,
       updatedAt: new Date(),
     })
-    .where(and(eq(pendingExecution.id, row.id), eq(pendingExecution.status, 'processing')))
+    .where(processingOwner(row.id))
 
   await completeOwnerWithoutChildren(row.id, options)
 }
@@ -1315,16 +1318,17 @@ export async function listChildPendingWorkflowExecutions(parent: WorkflowParent)
   return rows.map(asPendingExecutionClaim)
 }
 
-export async function completePendingExecution(params: {
+type PendingCompletion = {
   pendingExecutionId: string
   executionId?: string
   billingContext?: WorkspaceBillingContext | null
   wake?: boolean
-}) {
-  // The queue row is the active capacity marker; terminal state belongs to the execution owner.
+}
+
+export async function completePendingExecution(params: PendingCompletion) {
   const [deleted] = await db
     .delete(pendingExecution)
-    .where(eq(pendingExecution.id, params.pendingExecutionId))
+    .where(processingOwner(params.pendingExecutionId))
     .returning({
       billingScopeId: pendingExecution.billingScopeId,
       billingScopeType: pendingExecution.billingScopeType,
@@ -1334,6 +1338,17 @@ export async function completePendingExecution(params: {
       >`case when ${pendingExecution.source} = ${WORKFLOW_BLOCK_SOURCE} then ${pendingExecution.payload}->'metadata'->>'parentPendingExecutionId' else null end`,
     })
 
+  return settlePendingExecutionReceipt(params, deleted)
+}
+
+// A lookup miss cannot authorize deletion, even if another worker has since claimed the row.
+export async function settlePendingExecutionReceipt(
+  params: PendingCompletion,
+  deleted?: WorkflowBillingScope & {
+    billingContext: WorkspaceBillingContext | null
+    parentPendingExecutionId: string | null
+  }
+) {
   const [receipt] = deleted
     ? []
     : await db
@@ -1362,12 +1377,7 @@ export async function completePendingExecution(params: {
   const billingContext = restoreBillingContext(
     deleted?.billingContext ?? receipt?.billingContext ?? params.billingContext ?? null
   )
-  if (deleted?.billingScopeId && params.wake !== false) {
-    await wakePendingExecution({
-      billingScopeId: deleted.billingScopeId,
-      billingScopeType: deleted.billingScopeType,
-    })
-  }
+  if (deleted?.billingScopeId && params.wake !== false) await wakePendingExecution(deleted)
 
   const parent = receipt?.parent?.source === WORKFLOW_BLOCK_SOURCE ? receipt.parent : null
   const parentPendingExecutionId =
@@ -1396,5 +1406,6 @@ async function completeOwnerWithoutChildren(
   const owner = await getProcessingPendingExecution(pendingExecutionId)
   if (owner ? typeof owner.payload.ownerCompletedAt !== 'string' : !executionId) return
   if ((await listChildPendingWorkflowExecutions({ pendingExecutionId })).length > 0) return
-  await completePendingExecution({ pendingExecutionId, executionId, wake: options.wake })
+  const settle = owner ? completePendingExecution : settlePendingExecutionReceipt
+  await settle({ pendingExecutionId, executionId, wake: options.wake })
 }

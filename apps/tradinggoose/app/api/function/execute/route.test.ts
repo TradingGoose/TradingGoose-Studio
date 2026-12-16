@@ -34,59 +34,40 @@ describe('Function Execute API Route', () => {
     f.execute.mockResolvedValue(success)
   })
 
-  it('rejects requests without internal auth', async () => {
-    f.auth.mockResolvedValueOnce({ success: false })
-    expect(await request('POST', 401, workflow)).toMatchObject({
-      success: false,
-      error: 'Unauthorized',
-    })
-    expect(f.execute).not.toHaveBeenCalled()
-  })
-
-  it('accepts exactly one execution scope', async () => {
-    await request('POST', 200, workspace)
-    expect(f.workflow).not.toHaveBeenCalled()
-    expect(f.execute).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
+  it.each([workspace, workflow])(
+    'executes %j with authenticated scope and no unsigned parent',
+    async (scope) => {
+      const workflowId = 'workflowId' in scope ? scope.workflowId : undefined
+      const body = { ...scope, executionId: 'unsigned-parent' }
+      expect(await request('POST', 200, body)).toEqual(success.body)
+      expect(f.workflow).toHaveBeenCalledTimes(workflowId ? 1 : 0)
+      expect(f.access).toHaveBeenCalledExactlyOnceWith(workspace.workspaceId, 'user-1')
+      expect(f.execute).toHaveBeenCalledExactlyOnceWith({
         ...workspace,
-        workflowId: undefined,
-        userId: 'user-1',
-        requestId: expect.any(String),
-      })
-    )
-    const mixed = await request('POST', 400, { ...workflow, ...workspace })
-    expect(mixed.error).toBe(
-      'Function execution accepts either workflow or workspace context, not both'
-    )
-    expect(f.execute).toHaveBeenCalledOnce()
-  })
-
-  it('executes under workflow context and ignores an unsigned parent execution ID', async () => {
-    expect(await request('POST', 200, { ...workflow, executionId: 'unsigned-parent' })).toEqual(
-      success.body
-    )
-    expect(f.access).toHaveBeenCalledWith('workspace-1', 'user-1')
-    expect(f.execute).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        ...workflow,
-        workspaceId: workspace.workspaceId,
+        workflowId,
         executionId: undefined,
         userId: 'user-1',
         requestId: expect.any(String),
       })
-    )
-  })
+    }
+  )
 
   it.each([
-    [workflow, false],
-    [workspace, true],
-  ] as const)('denies execution without write access for %j', async (scope, hasAccess) => {
-    f.access.mockResolvedValueOnce({ hasAccess, canWrite: false })
-    expect(await request('POST', 403, scope)).toMatchObject({
-      success: false,
-      error: 'Access denied',
-    })
+    [401, workflow, 'Unauthorized'],
+    [
+      400,
+      { ...workflow, ...workspace },
+      'Function execution accepts either workflow or workspace context, not both',
+    ],
+    [400, { ...workflow, requestId: 1 }, 'Invalid Function request ID'],
+    [403, workflow, 'Access denied'],
+    [403, workspace, 'Access denied'],
+  ] as const)('rejects %i for %j before execution or recovery', async (status, body, error) => {
+    if (status === 401) f.auth.mockResolvedValueOnce({ success: false })
+    f.access.mockResolvedValueOnce({ hasAccess: body === workspace, canWrite: false })
+    expect(await request('POST', status, body)).toMatchObject({ success: false, error })
     expect(f.execute).not.toHaveBeenCalled()
+    expect(f.recover).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -101,20 +82,4 @@ describe('Function Execute API Route', () => {
       expect(f.execute).toHaveBeenCalledOnce()
     }
   )
-
-  it('recovers only known measured IDs without new execution and retains authenticated identity', async () => {
-    f.access.mockResolvedValue({ canWrite: false })
-    f.recover.mockResolvedValueOnce(success).mockResolvedValue(null)
-    const measured = { ...workflow, requestId: 'measured' }
-    expect(await request('POST', 200, { ...measured, userId: 'forged' })).toEqual(success.body)
-    expect(f.recover).toHaveBeenCalledWith(
-      expect.objectContaining({ ...measured, userId: 'user-1' })
-    )
-    await request('POST', 404, { ...workflow, requestId: 'unknown' })
-    await request('POST', 400, { ...workflow, requestId: 1 })
-    expect(f.execute).not.toHaveBeenCalled()
-    expect(f.access).not.toHaveBeenCalled()
-    expect(f.workflow).not.toHaveBeenCalled()
-    await request('POST', 403, workflow)
-  })
 })

@@ -87,9 +87,13 @@ function matching(table: string, condition: SQL | undefined, tables: Tables) {
     if (measured || expression.includes("->>'stripeSubscriptionId'")) {
       if (measured && (!query.params.slice(2, 4).includes(row.namespace) || row.result?.accounted))
         return false
+      // A thrown assertion would look like an expected webhook failure.
+      expect.soft(expression).toContain("->>'stripeSubscriptionId' = $1 and ")
+      expect.soft(expression).toContain("->>'periodStart' is not distinct from $2")
       const sub = captured(row)
       const [id, start] = query.params
       return (
+        id != null &&
         sub?.stripeSubscriptionId === id &&
         (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === start
       )
