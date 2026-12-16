@@ -36,7 +36,7 @@ import {
   getActiveSubscriptionForReference,
 } from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
-import { getBetterAuthPlansConfig, getPlans } from '@/lib/billing/plans'
+import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
@@ -415,18 +415,16 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
 }
 
 const stripeClient = createStripeClientProxy()
-const stripeEventHandlers = new Map([
+const invoiceHandlers = new Map([
   ['invoice.payment_succeeded', handleInvoicePaymentSucceeded],
   ['invoice.payment_failed', handleInvoicePaymentFailed],
   ['invoice.finalized', handleInvoiceFinalized],
-  ['customer.subscription.deleted', handleStripeSubscriptionDeleted],
 ])
 
 function stripePlugin(
   store: Pick<typeof db, 'select' | 'update'> = db,
   initialize: (input: Parameters<typeof handleSubscriptionCreated>[0]) => Promise<void> = (input) =>
-    handleSubscriptionCreated(input),
-  plans = getBetterAuthPlansConfig(store)
+    handleSubscriptionCreated(input)
 ) {
   // Stripe is deployment-owned and env-backed; update it through deployment secrets.
   return stripe({
@@ -440,7 +438,7 @@ function stripePlugin(
     organization: { enabled: true },
     subscription: {
       enabled: true,
-      plans,
+      plans: getBetterAuthPlansConfig(store),
       authorizeReference: async ({ user, referenceId }, context) => {
         const customerType = context.body?.customerType ?? context.query?.customerType
         return authorizeSubscriptionReference(user.id, {
@@ -458,22 +456,7 @@ function stripePlugin(
       onSubscriptionCreated: initialize,
       onSubscriptionUpdate: initialize,
     },
-    onEvent: async (event: Stripe.Event) => {
-      const details = { eventId: event.id, eventType: event.type }
-      logger.info('[onEvent] Received Stripe webhook', details)
-      const handle = stripeEventHandlers.get(event.type)
-      if (!handle) {
-        logger.info('[onEvent] Ignoring unsupported webhook event', details)
-        return
-      }
-      try {
-        await handle(event)
-        logger.info('[onEvent] Successfully processed webhook', details)
-      } catch (error) {
-        logger.error('[onEvent] Failed to process webhook', { ...details, error })
-        throw error
-      }
-    },
+    onEvent: async (event) => invoiceHandlers.get(event.type)?.(event),
   })
 }
 
@@ -1185,6 +1168,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
   if (
     event.type !== 'customer.subscription.created' &&
     event.type !== 'customer.subscription.updated' &&
+    event.type !== 'customer.subscription.deleted' &&
     event.type !== 'checkout.session.completed'
   ) {
     return auth.handler(request)
@@ -1194,6 +1178,10 @@ export async function handleStripeWebhookWithAuth(request: Request) {
     const { response, send } = await db.transaction(
       async (tx) => {
         await lockSubscriptionCatalog(tx)
+        // Deletion writes the native row without resolving plans.
+        const customer = event.data.object.customer
+        if (typeof customer === 'string' || typeof customer?.id === 'string')
+          await lockOrganizationBillingAccount(customer, tx)
         // Native updates can select a row by Customer and replace its Stripe ID before the callback.
         const { subscription } = schema
         const [bound] =
@@ -1220,30 +1208,24 @@ export async function handleStripeWebhookWithAuth(request: Request) {
           plugins: auth.options.plugins.map((plugin) => {
             if (plugin.id === 'organization') return organizationPlugin()
             if (plugin.id !== 'stripe') return plugin
-            return stripePlugin(
-              tx,
-              (input) => {
-                lifecycle.pending = handleSubscriptionCreated(input, {
-                  transaction: tx,
-                  establishedId: bound?.id,
-                  afterCommit: (dispatch) => {
-                    lifecycle.send = dispatch
-                  },
-                })
-                return lifecycle.pending
-              },
-              async () => {
-                // Native plan resolution runs after signature verification and before subscription writes.
-                const customer = event.data.object.customer
-                if (typeof customer === 'string' || typeof customer?.id === 'string')
-                  await lockOrganizationBillingAccount(customer, tx)
-                return getPlans(tx)
-              }
-            )
+            return stripePlugin(tx, (input) => {
+              lifecycle.pending = handleSubscriptionCreated(input, {
+                transaction: tx,
+                establishedId: bound?.id,
+                afterCommit: (dispatch) => {
+                  lifecycle.send = dispatch
+                },
+              })
+              return lifecycle.pending
+            })
           }),
         })
         const response = await scoped.handler(request)
         if (!response.ok) throw response
+        if (event.type === 'customer.subscription.deleted') {
+          if (lifecycle.nativeError) throw lifecycle.nativeError
+          return { response, send: await handleStripeSubscriptionDeleted(event.data.object, tx) }
+        }
         await lifecycle.pending
         // Native retrieval errors are logged before the completion callback can be registered.
         if (
@@ -1287,7 +1269,9 @@ export async function handleStripeWebhookWithAuth(request: Request) {
     return response
   } catch (error) {
     if (error instanceof Response) return error
-    logger.error('Native subscription webhook initialization failed', { error })
+    logger.error('Native subscription webhook failed', { eventId: event.id, error })
+    if (event.type === 'customer.subscription.deleted')
+      return Response.json(nativeStripePlugin.$ERROR_CODES.STRIPE_WEBHOOK_ERROR, { status: 400 })
     return Response.json({ error: 'Subscription initialization failed' }, { status: 500 })
   }
 }

@@ -42,7 +42,7 @@ const f = vi.hoisted(() => {
     afterLock: vi.fn(),
     held: false,
     failCommit: false,
-    afterNativeCancellation: vi.fn(),
+    afterCommit: vi.fn(),
     finalInvoices: [] as Row[],
     finalItems: [] as Row[],
     pay: vi.fn(),
@@ -290,20 +290,26 @@ function store(read: () => Tables, scope: string) {
     }),
   }
 }
+function createBarrier() {
+  let release!: () => void
+  const promise = new Promise<void>((done) => {
+    release = done
+  })
+  return { promise, release }
+}
 const lifecycle = new AsyncLocalStorage<boolean>()
 async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, options?: unknown) {
   f.transactionOptions.push(options)
-  let release!: () => void
   const previous = f.tail
-  f.tail = new Promise<void>((done) => {
-    release = done
-  })
+  const { promise, release } = createBarrier()
+  f.tail = promise
   await previous
   const wasHeld = f.held
   f.held = true
   const draft = structuredClone(f.tables)
+  let result
   try {
-    const result = await lifecycle.run(true, write, {
+    result = await lifecycle.run(true, write, {
       ...store(() => draft, 'transaction'),
       tables: draft,
       execute: async (statement: SQL) => {
@@ -315,7 +321,6 @@ async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, option
     if (f.failCommit) throw new Error('Commit failed')
     Object.assign(f.tables, draft)
     f.events.push('commit')
-    return result
   } catch (error) {
     f.events.push('rollback')
     throw error
@@ -323,6 +328,8 @@ async function lifecycleTransaction(write: (tx: any) => Promise<unknown>, option
     f.held = wasHeld
     release()
   }
+  await f.afterCommit()
+  return result
 }
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
@@ -368,18 +375,7 @@ vi.mock('@tradinggoose/db', async () => ({
 vi.mock('@/lib/auth/database', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')
   return {
-    authDatabase: (options: Parameters<ReturnType<typeof memoryAdapter>>[0]) => {
-      const adapter = memoryAdapter(f.tables)(options)
-      return {
-        ...adapter,
-        update: async (args: Parameters<typeof adapter.update>[0]) => {
-          const result = await adapter.update(args)
-          if (args.model === 'subscription' && (args.update as Row).status === 'canceled')
-            await f.afterNativeCancellation()
-          return result
-        },
-      }
-    },
+    authDatabase: memoryAdapter(f.tables),
     nativeAuthDatabase: (tx: { tables: Tables }) => memoryAdapter(tx.tables),
   }
 })
@@ -717,7 +713,7 @@ beforeEach(() => {
   f.held = false
   f.threshold = 10
   f.failCommit = false
-  f.afterNativeCancellation.mockReset()
+  f.afterCommit.mockReset()
   f.finalInvoices = []
   f.finalItems = []
   f.pay.mockReset().mockImplementation(async (id: string) => {
@@ -937,10 +933,7 @@ describe('native subscription lifecycle', () => {
     const session = vi
       .spyOn(await import('@/lib/auth'), 'getSession')
       .mockImplementation((headers) => secondOwner.auth.api.getSession({ headers: headers! }))
-    let release!: () => void
-    const hold = new Promise<void>((resolve) => {
-      release = resolve
-    })
+    const { promise: hold, release } = createBarrier()
     f.customerCreate.mockImplementation(async () => {
       expect(f.held).toBe(true)
       await hold
@@ -2311,11 +2304,8 @@ it.each(['user', 'pooled', 'individual'] as const)(
     const billingContext = await admit()
     for (const row of balances()) row.currentPeriodCost = '100'
     const check = () => checkServerSideUsageLimits({ userId, billingContext })
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    f.afterLock.mockClear().mockReturnValueOnce(gate)
+    const { promise, release } = createBarrier()
+    f.afterLock.mockClear().mockReturnValueOnce(promise)
     const checking = check()
     await vi.waitFor(() => expect(f.afterLock).toHaveBeenCalledOnce())
     const held = f.tail
@@ -2488,7 +2478,7 @@ it.each([0, 8])(
     const captured = contract().metadata.usageSubscription
     const cost = getSubscriptionUsageAllowanceUsd(captured) + overage
     ledger('organization').currentPeriodCost = String(cost)
-    f.afterNativeCancellation.mockImplementationOnce(async () => {
+    f.afterCommit.mockImplementationOnce(async () => {
       expect(contract().status).toBe('canceled')
       const start = f.events.length
       const response = await removeTeam()
@@ -2506,7 +2496,6 @@ it.each([0, 8])(
       expect(f.tables.organization).toHaveLength(1)
     })
     await native.expectDelivery(deletionEvent(created))
-    await f.afterNativeCancellation.mock.results[0].value
     expect(contract().metadata.usageSettlements[usagePeriodKey(captured)]).toMatchObject({
       currentPeriodCost: cost,
       settled: true,
@@ -2515,6 +2504,52 @@ it.each([0, 8])(
     expect((await removeTeam()).status).toBe(200)
   }
 )
+
+it.each([20, 60])('BR5 hands over $%i atomically before final settlement', async (cost) => {
+  const { native, value, sub, userId, admit } = await paidContract()
+  const extra = event('cus_team', 'sub_extra')
+  stripeObject(extra).items.data[0].current_period_end--
+  await native.expectDelivery(extra)
+  ledger('organization').currentPeriodCost = String(cost)
+  const cancel = deletionEvent(value)
+  const before = structuredClone(f.tables)
+  f.failure = 'usage'
+  await native.expectDelivery(cancel, 400)
+  expect(f.tables).toEqual(before)
+  f.failure = ''
+  const { promise, release } = createBarrier()
+  f.afterLock.mockClear().mockReturnValueOnce(promise)
+  f.afterCommit.mockImplementationOnce(async () => {
+    const billingContext = await admit()
+    expect(billingContext.subscription?.stripeSubscriptionId).toBe('sub_extra')
+    expect(await checkServerSideUsageLimits({ userId, billingContext })).toMatchObject({
+      currentUsage: 0,
+      limit: 50,
+      isExceeded: false,
+    })
+    await accrueUserUsageCost({ userId, billingContext, cost: 3, reason: 'successor' })
+  })
+  if (cost > 50) f.pay.mockRejectedValueOnce(new Error('declined'))
+  const delivery = native.deliver(cancel)
+  await vi.waitFor(() => expect(f.afterLock).toHaveBeenCalledOnce())
+  const original = await admit().finally(release)
+  expect(original.subscription?.stripeSubscriptionId).toBe(sub.id)
+  expect((await delivery).status).toBe(cost > 50 ? 400 : 200)
+  if (cost > 50) expect(f.finalInvoices).toMatchObject([{ status: 'open' }])
+  expect(await checkServerSideUsageLimits({ userId, billingContext: original })).toMatchObject({
+    currentUsage: cost,
+    limit: 50,
+    isExceeded: cost >= 50,
+  })
+  if (cost < 50)
+    await accrueUserUsageCost({ userId, billingContext: original, cost: 1, reason: 'late' })
+  await native.expectDelivery(cancel)
+  const retained = contract().metadata.usageSettlements[usagePeriodKey(original.subscription!)]
+  expect(retained).toMatchObject({ currentPeriodCost: cost < 50 ? 21 : 60, settled: true })
+  expect(f.finalInvoices.map((i) => i.status)).toEqual(cost > 50 ? ['paid'] : [])
+  expect(ledger('organization').currentPeriodCost).toBe(3)
+  expect(f.finalItems.map((item) => item.amount)).toEqual(cost > 50 ? [1000] : [])
+})
 
 it.each(owners.flatMap((owner) => [true, false].map((first) => ({ owner, first }))))(
   'BR1 charges overlapping $owner contracts once (original canceled first: $first)',
@@ -2568,14 +2603,13 @@ it('isolates a $0 team replacement before its predecessor settles', async () => 
   const { native, value } = await paidContract()
   const old = contract().metadata.usageSubscription
   ledger('organization').currentPeriodCost = String(getSubscriptionUsageAllowanceUsd(old) + 8)
-  f.afterNativeCancellation.mockImplementationOnce(async () => {
+  f.afterCommit.mockImplementationOnce(async () => {
     Object.assign(firstTier(), { monthlyPriceUsd: '0', yearlyPriceUsd: '0' })
     await native.expectDelivery(event('cus_team', 'sub_replacement'))
     expect(ledger('organization').currentPeriodCost).toBe('0')
     ledger('organization').currentPeriodCost = '3'
   })
   await native.expectDelivery(deletionEvent(value))
-  await f.afterNativeCancellation.mock.results[0].value
   expect(f.finalItems.map((item) => item.amount)).toEqual([800])
   expect(ledger('organization').currentPeriodCost).toBe('3')
 })

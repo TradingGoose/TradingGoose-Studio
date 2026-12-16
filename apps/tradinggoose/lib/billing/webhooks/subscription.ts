@@ -4,7 +4,6 @@ import { and, eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
-  getSubscriptionByStripeSubscriptionId,
   readEffectiveSubscription,
   sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
@@ -347,54 +346,37 @@ export async function handleSubscriptionDeleted(
   else await db.transaction(settle)
 }
 
-export async function handleStripeSubscriptionDeleted(event: Stripe.Event) {
-  const stripeSubscription = event.data.object as Stripe.Subscription
-  const stripeSubscriptionId = stripeSubscription.id
-
-  const resolvedSubscription = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-
-  if (resolvedSubscription) {
-    await db.transaction(async (tx) => {
-      if (resolvedSubscription.referenceType === 'organization')
-        await lockOrganizationBillingAccount(stripeSubscription.customer, tx)
-      const current = await lockSubscription(tx, resolvedSubscription.id)
-      if (current?.stripeSubscriptionId !== stripeSubscriptionId) return
-      const captured = (current.metadata as UsageMetadata | null)?.usageSubscription
-      await tx
-        .update(subscription)
-        .set({ status: 'canceled', cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end })
-        .where(eq(subscription.id, current.id))
-      if (captured?.stripeSubscriptionId === stripeSubscriptionId) {
-        await snapshotSubscriptionUsage(captured, tx)
-        await reconcileUsage(current, tx)
-      }
-    })
+export async function handleStripeSubscriptionDeleted(
+  remote: Stripe.Subscription,
+  tx: UsageTransaction
+) {
+  const [current] = await tx
+    .select()
+    .from(subscription)
+    .where(eq(subscription.stripeSubscriptionId, remote.id))
+    .for('update')
+  const captured = (current?.metadata as UsageMetadata | null)?.usageSubscription
+  if (captured?.stripeSubscriptionId === remote.id) {
+    await snapshotSubscriptionUsage(captured, tx)
+    await reconcileUsage(current, tx)
   }
 
-  // Final settlement may fail; entitlement restoration must still proceed.
-  let settlementError: unknown = null
-
-  try {
-    if (resolvedSubscription) {
-      await db.transaction(async (tx) => {
-        const current = await lockSubscription(tx, resolvedSubscription.id)
-        if (current?.stripeSubscriptionId === stripeSubscriptionId)
-          await syncSubscriptionBillingTierFromStripeSubscription(current, stripeSubscription, tx)
-      })
+  // Final charges must remain retryable without rolling back native cancellation or handover.
+  return async () => {
+    try {
+      if (current)
+        await db.transaction(async (tx) => {
+          const row = await lockSubscription(tx, current.id)
+          if (row?.stripeSubscriptionId === remote.id)
+            await syncSubscriptionBillingTierFromStripeSubscription(row, remote, tx)
+        })
+      await settleUsagePeriods(await getSubscriptionUsagePeriods(remote.id))
+    } finally {
+      if (current?.referenceType === 'user')
+        await db.transaction(async (tx) => {
+          const row = await lockSubscription(tx, current.id)
+          if (row?.stripeSubscriptionId === remote.id) await restorePersonalUsage(row, tx)
+        })
     }
-    await settleUsagePeriods(await getSubscriptionUsagePeriods(stripeSubscriptionId))
-  } catch (error) {
-    settlementError = error
-    logger.error('Failed to settle a cancelled subscription', { stripeSubscriptionId, error })
   }
-
-  if (resolvedSubscription?.referenceType === 'user') {
-    await db.transaction(async (tx) => {
-      const beforeRestore = await lockSubscription(tx, resolvedSubscription.id)
-      if (beforeRestore?.stripeSubscriptionId !== stripeSubscriptionId) return
-      await restorePersonalUsage(beforeRestore, tx)
-    })
-  }
-
-  if (settlementError) throw settlementError
 }

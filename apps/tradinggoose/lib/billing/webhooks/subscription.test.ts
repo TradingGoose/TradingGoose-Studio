@@ -2,9 +2,10 @@
 
 import { db } from '@tradinggoose/db'
 import { subscription } from '@tradinggoose/db/schema'
-import { getTableName, SQL } from 'drizzle-orm'
+import { eq, getTableName, SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
+import type Stripe from 'stripe'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { checkInternalAuth } from '@/lib/auth/hybrid'
 import { verifyInternalTokenDetailed } from '@/lib/auth/internal-token'
@@ -38,7 +39,7 @@ import { FunctionBlockHandler } from '@/executor/handlers/function/function-hand
 import { functionExecuteTool } from '@/tools/function/execute'
 import { createToolConfig } from '@/tools/utils'
 import { handleInvoiceFinalized } from './invoices'
-import { handleStripeSubscriptionDeleted } from './subscription'
+import { handleStripeSubscriptionDeleted, lockOrganizationBillingAccount } from './subscription'
 
 const f = vi.hoisted(() => ({
   tables: {} as Record<string, any[]>,
@@ -541,18 +542,17 @@ const original = () => {
   }
   return { ...sub, metadata: { usageSubscription: sub } }
 }
-const event: any = {
-  id: 'event',
-  type: 'customer.subscription.deleted',
-  data: {
-    object: {
-      id: 'sub_old',
-      customer: 'cus',
-      status: 'canceled',
-      cancel_at_period_end: false,
-      items: { data: [{ current_period_start: 1767225600, current_period_end: 1769904000 }] },
-    },
-  },
+async function cancel() {
+  const remote = { id: 'sub_old', customer: 'cus', status: 'canceled' } as Stripe.Subscription
+  const settle = await db.transaction(async (tx) => {
+    await lockOrganizationBillingAccount(remote.customer, tx)
+    await tx
+      .update(subscription)
+      .set({ status: remote.status })
+      .where(eq(subscription.stripeSubscriptionId, remote.id))
+    return handleStripeSubscriptionDeleted(remote, tx)
+  })
+  await settle()
 }
 const receipt = () => Object.values(f.tables.subscription[0].metadata.usageSettlements)[0] as any
 function actorContext() {
@@ -652,13 +652,13 @@ it.each(['pm_subscription', { id: 'pm_subscription' }, null])(
   'final invoices preserve native payment-method precedence: %j',
   async (method) => {
     f.method = method
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(f.invoices[0].default_payment_method).toBe(method ? 'pm_subscription' : 'pm_customer')
     expect(f.items).toHaveLength(1)
     expect(f.items[0].amount).toBe(800)
     expect(f.calls).toEqual(['invoice', 'item', 'finalize', 'automatic collection', 'pay'])
     expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_0', billedOverage: 8 })
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(f.invoices).toHaveLength(1)
     expect(f.items).toHaveLength(1)
   }
@@ -667,7 +667,7 @@ it.each(['invoice', 'invoice acknowledgement', 'item', 'item acknowledgement', '
   'reconciles native %s failure before closing the receipt, even after row reuse',
   async (stage) => {
     f.failure = stage
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+    await expect(cancel()).rejects.toThrow('failed')
     expect(f.tables.subscription[0]).toMatchObject({ status: 'active', stripeSubscriptionId: null })
     expect(receipt().settled).toBe(false)
     Object.assign(f.tables.subscription[0], {
@@ -676,7 +676,7 @@ it.each(['invoice', 'invoice acknowledgement', 'item', 'item acknowledgement', '
       periodEnd: new Date('2026-03-01'),
     })
     f.tables.user_stats[0].currentPeriodCost = '4'
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(f.invoices).toHaveLength(1)
     expect(f.items).toHaveLength(1)
     expect(receipt().settled).toBe(true)
@@ -722,7 +722,7 @@ it.each([0, 2])(
       billingScopeType: 'organization',
       payload: { billingContext: context },
     })
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('unfinished work')
+    await expect(cancel()).rejects.toThrow('unfinished work')
     await accrueUserUsageCost({
       userId: 'actor',
       cost,
@@ -804,7 +804,7 @@ it.each([false, true])(
           trigger: { data: { queuedExecution: metadata } },
         },
       })
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('unfinished work')
+    await expect(cancel()).rejects.toThrow('unfinished work')
     f.tables.pending_execution.push({
       id: 'sibling',
       executionType: 'workflow',
@@ -845,7 +845,7 @@ it.each(['invoice acknowledgement', 'payment', 'payment acknowledgement'])(
   async (failure) => {
     const context: any = actorContext()
     f.tables.pending_execution.push({ id: 'pending', payload: { billingContext: context } })
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('unfinished work')
+    await expect(cancel()).rejects.toThrow('unfinished work')
     f.failure = failure
     await expect(
       completePendingExecution({ pendingExecutionId: 'pending', wake: false })
@@ -871,7 +871,7 @@ it.each(['retrieve', 'sync', 'payment', 'payment acknowledgement'])(
   'keeps a retryable %s failure without leaving personal entitlement canceled',
   async (stage) => {
     f.failure = stage
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+    await expect(cancel()).rejects.toThrow('failed')
     expect(f.restore).toHaveBeenCalledOnce()
     expect(f.invoices).toHaveLength(stage.startsWith('payment') ? 1 : 0)
     expect(receipt().settled).toBe(false)
@@ -903,14 +903,14 @@ it('settles individual team actors without inventing seats or personal charges',
     { organizationId: 'team', userId: 'guest', currentPeriodCost: '13' },
     { organizationId: 'team', userId: 'former', currentPeriodCost: '5' }
   )
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(f.items[0].amount).toBe(800)
   expect(f.restore).not.toHaveBeenCalled()
   expect(f.tables.user_stats[0].currentPeriodCost).toBe('13')
 })
 it('closes a period with no unbilled overage without a payment lookup', async () => {
   f.tables.user_stats[0].billedOverageThisPeriod = '8'
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(f.retrieve).not.toHaveBeenCalled()
   expect(f.invoices).toEqual([])
   expect(receipt().settled).toBe(true)
@@ -919,7 +919,7 @@ it('closes a period with no unbilled overage without a payment lookup', async ()
 it('excludes older history and skips acknowledged invoices while recovering a late payment', async () => {
   f.tables.user_stats[0].billedOverageThisPeriod = '1'
   f.failure = 'payment acknowledgement'
-  await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+  await expect(cancel()).rejects.toThrow('failed')
   const late = f.invoices[0]
   late.created = 1769904001
   f.invoices.push({ ...late, id: 'prior', created: 1767225599 })
@@ -935,7 +935,7 @@ it('excludes older history and skips acknowledged invoices while recovering a la
     f.items.push({ invoice: id, metadata, amount: 1 })
   }
   f.lines.mockClear()
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(stripe.invoices.list).toHaveBeenLastCalledWith(periodQuery)
   expect(f.lines).toHaveBeenCalledExactlyOnceWith('in_0')
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 8, invoiceId: 'in_0' })
@@ -951,24 +951,22 @@ it.each([true, false])(
   'honors the recorded balance after invoice void (acknowledged=%s)',
   async (acknowledged) => {
     f.retrieve.mockResolvedValue(sendInvoice)
-    if (acknowledged) await handleStripeSubscriptionDeleted(event)
+    if (acknowledged) await cancel()
     else {
       f.failure = 'finalize acknowledgement'
-      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow(
-        'finalize acknowledgement'
-      )
+      await expect(cancel()).rejects.toThrow('finalize acknowledgement')
     }
     expect(f.invoices[0].status).toBe('open')
     f.invoices[0].status = 'void'
     Object.assign(receipt(), { currentPeriodCost: 15, settled: false })
     if (!acknowledged) {
-      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('not finalized')
+      await expect(cancel()).rejects.toThrow('not finalized')
       expect(receipt().settled).toBe(false)
       expect(f.items).toHaveLength(1)
       return
     }
     stripe.invoices.list.mockReturnValueOnce([])
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(stripe.invoices.retrieve).toHaveBeenCalledExactlyOnceWith('in_0')
     expect(f.items.map((i) => i.amount)).toEqual([800, 200])
     expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
@@ -977,12 +975,12 @@ it.each([true, false])(
 
 it('reconciles an ambiguous earlier invoice before charging additional late usage', async () => {
   f.failure = 'invoice acknowledgement'
-  await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('failed')
+  await expect(cancel()).rejects.toThrow('failed')
   receipt().currentPeriodCost += 2
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(f.items.map((item) => item.amount)).toEqual([800, 200])
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(f.items).toHaveLength(2)
 })
 it('does not close a measured workflow receipt whose ledger settlement failed', async () => {
@@ -996,7 +994,7 @@ it('does not close a measured workflow receipt whose ledger settlement failed', 
     endedAt: new Date(),
     executionData: { billing },
   })
-  await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('unfinished work')
+  await expect(cancel()).rejects.toThrow('unfinished work')
   expect(f.invoices).toEqual([])
   await checkAndBillOverageThreshold({ userId: 'actor', billingContext: billing.context as any })
   expect(receipt().settled).toBe(false)
@@ -1011,7 +1009,7 @@ it('does not let unrelated-contract work hold the original final invoice', async
       billingContext: { subscription: { ...original(), stripeSubscriptionId: 'sub_new' } },
     },
   })
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(receipt().settled).toBe(true)
 })
 it.each(['first delivery', 'finalize acknowledgement', 'advance acknowledgement'])(
@@ -1020,15 +1018,15 @@ it.each(['first delivery', 'finalize acknowledgement', 'advance acknowledgement'
     f.retrieve.mockResolvedValue(sendInvoice)
     if (stage === 'advance acknowledgement') {
       f.failure = 'finalize'
-      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('finalize failed')
+      await expect(cancel()).rejects.toThrow('finalize failed')
       // A native Dashboard finalization can leave the same invoice open with advancement off.
       await stripe.invoices.finalizeInvoice('in_0', { auto_advance: false })
     }
     if (stage !== 'first delivery') {
       f.failure = stage
-      await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow(`${stage} failed`)
+      await expect(cancel()).rejects.toThrow(`${stage} failed`)
     }
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(f.invoices[0]).toMatchObject({
       collection_method: 'send_invoice',
       days_until_due: 14,
@@ -1125,7 +1123,7 @@ it.each(['cancel', 'renew', 'update'])(
     if (kind === 'update') row.periodStart = new Date('2026-01-16')
     const deliver = () =>
       kind === 'cancel'
-        ? handleStripeSubscriptionDeleted(event)
+        ? cancel()
         : renewal(undefined, kind === 'update' ? 'subscription_update' : 'subscription_cycle')
     f.failure = 'payment'
     await expect(deliver()).rejects.toThrow('payment failed')
@@ -1206,7 +1204,7 @@ async function admitCopilot() {
 it('releases an expired unmeasured Copilot admission and refuses work after payer deletion', async () => {
   f.context = teamContext()
   await admitCopilot()
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   f.live = false
   await expect(canDelete()).resolves.toBeUndefined()
   expect(f.payerLock).toHaveBeenLastCalledWith('no key update')
@@ -1233,7 +1231,7 @@ it.each([
       totalCopilotTokens: 0,
     })
     await admitCopilot()
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(receipt().settled).toBe(true)
     await expect(canDelete()).rejects.toThrow('unfinished work')
     f.failure = 'commit'
@@ -1258,7 +1256,7 @@ it.each(['payment', 'commit', 'duplicate', 'partial', 'unavailable', 'disabled']
   async (mode) => {
     f.context = mode === 'disabled' ? null : actorContext()
     await admitCopilot()
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     // The original period is retained on a row now serving a different live contract.
     Object.assign(f.tables.subscription[0], {
       stripeSubscriptionId: 'sub_new',
@@ -1333,7 +1331,7 @@ it.each(['payment', 'commit', 'duplicate', 'partial', 'unavailable', 'disabled']
 
 it('propagates failed final payment for a late charge after successful cancellation, then reuses its invoice on completion retry', async () => {
   const context: any = actorContext()
-  await handleStripeSubscriptionDeleted(event)
+  await cancel()
   expect(receipt().settled).toBe(true)
   f.failure = 'payment'
   await expect(
@@ -1401,7 +1399,7 @@ it.each(
     f.runtime.mockReturnValueOnce(runtime.promise)
     const work = executeFunctionRequest(standalone)
     await vi.waitFor(() => expect(f.tables.idempotency_key[0]?.result.started).toBeTruthy())
-    await handleStripeSubscriptionDeleted(event)
+    await cancel()
     expect(receipt()).toMatchObject({ settled: true, billedOverage: 8 })
     const [[, disconnect]] = f.owners
     disconnect()
@@ -1640,7 +1638,7 @@ it.each(['live ledger', 'original period', 'customer'])(
   async (fault) => {
     f.context = standaloneTeam()
     f.runtime.mockImplementationOnce(async () => {
-      await handleStripeSubscriptionDeleted(event)
+      await cancel()
       if (fault === 'live ledger') f.tables.organization_billing_ledger = []
       if (fault === 'original period') receipt().subscription.periodStart = new Date(0)
       if (fault === 'customer') receipt().subscription.stripeCustomerId = 'replacement'
@@ -1693,7 +1691,7 @@ it.each([
       expect(f.owners.size, 'live calls share one workload lock').toBe(1)
       const [[originalOwner, disconnect]] = f.owners
       vi.setSystemTime(Date.now() + 240_000)
-      await handleStripeSubscriptionDeleted(event)
+      await cancel()
       expect(receipt().settled).toBe(true)
       await expect(canDelete()).rejects.toThrow('unfinished work')
       await vi.advanceTimersByTimeAsync(240_000)
@@ -1846,7 +1844,7 @@ it.each(
     })
     f.tables.workflow = []
     f.failure = ''
-    await expect(handleStripeSubscriptionDeleted(event)).rejects.toThrow('unfinished work')
+    await expect(cancel()).rejects.toThrow('unfinished work')
     if (team) {
       // Isolate the measured-result hold from the retained-period hold.
       receipt().settled = true
@@ -2020,7 +2018,7 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
         f.tables.workspace = []
         f.tables.workflow_execution_logs[0].endedAt = new Date()
         await executionLogger.settleWorkflowExecutionUsage(ctx.executionId)
-        await handleStripeSubscriptionDeleted(event)
+        await cancel()
         expect(receipt().settled).toBe(true)
         await expect(canDelete()).rejects.toThrow('unfinished work')
         return savedOutput
