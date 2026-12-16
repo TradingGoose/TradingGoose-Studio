@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const transactionMock = vi.hoisted(() => vi.fn())
+const billUsage = vi.hoisted(() => vi.fn())
 const triggerMock = vi.hoisted(() => vi.fn())
 const detachedTriggerMock = vi.hoisted(() => vi.fn())
 const wakeDelayMock = vi.hoisted(() => vi.fn())
@@ -77,6 +78,7 @@ const deleteChain = {
   returning: deleteReturningMock,
 }
 
+vi.mock('@/lib/billing/threshold-billing', () => ({ checkAndBillOverageThreshold: billUsage }))
 vi.mock('@/lib/knowledge/documents/local-heartbeat', () => ({
   armLocalDocument: vi.fn(async () => 'local-nonce'),
   disarmLocalDocument: vi.fn(),
@@ -1089,6 +1091,58 @@ describe('processing-row reconciliation', () => {
       expect(detachedTriggerMock).toHaveBeenCalledTimes(settled ? 1 : 0)
       expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
       expect(deleteWhereMock).not.toHaveBeenCalled()
+    }
+  )
+
+  const cancellation = {
+    pendingExecutionId: 'retired',
+    ...userBillingScope,
+    cancelledWorkflowDurationMs: 17,
+  }
+  it('keeps the queue blocked until cancellation drains and deletes the owner', async () => {
+    txExecuteMock.mockResolvedValueOnce([{ acquired: false }])
+    await expect(executePendingExecution(cancellation)).rejects.toThrow('still draining')
+    const owner = completedOwner(cancellation.pendingExecutionId)
+    txExecuteMock.mockResolvedValueOnce([{ acquired: true }])
+    updateReturningMock.mockResolvedValueOnce([owner])
+    deleteReturningMock.mockRejectedValueOnce(new Error('delete failed'))
+    selectLimitMock.mockResolvedValueOnce([owner])
+    await expect(executePendingExecution(cancellation)).rejects.toThrow('delete failed')
+    expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
+    expect(billUsage).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'completed', 'stopped'])(
+    'wakes after cancellation settlement fails for a %s owner',
+    async (state) => {
+      const receipt = { ...userBillingScope, billingContext: { actorUserId: 'actor' } }
+      txExecuteMock.mockResolvedValueOnce([{ acquired: true }])
+      if (state === 'missing') {
+        updateReturningMock.mockResolvedValueOnce([])
+        selectLimitMock.mockResolvedValueOnce([receipt])
+      } else {
+        const owner = completedOwner(cancellation.pendingExecutionId)
+        if (state === 'stopped') {
+          owner.payload.ownerCompletedAt = undefined
+          finalizePendingExecutionFailureMock.mockImplementationOnce((row) =>
+            settlePendingExecutionOwner(row, { wake: false })
+          )
+        }
+        updateReturningMock.mockResolvedValueOnce([owner])
+        deleteReturningMock.mockResolvedValueOnce([receipt])
+      }
+      const error = new Error('Retained invoice failed')
+      billUsage.mockRejectedValueOnce(error)
+      const next = createPendingRow({ id: 'next' })
+      mockClaimableRow(next)
+      await expect(executePendingExecution(cancellation)).rejects.toBe(error)
+      expect(billUsage).toHaveBeenCalledOnce()
+      expect(deleteWhereMock).toHaveBeenCalledTimes(state === 'missing' ? 0 : 1)
+      expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
+        'pending-execution',
+        createSupervisorPayload(next, TIMEOUT_NONE),
+        expect.anything()
+      )
     }
   )
 
@@ -3099,26 +3153,52 @@ describe('terminal Trigger document recovery', () => {
     }
   )
 
-  it('dispatches the next job from the saved scope after retirement and a failed wake', async () => {
-    runsListMock.mockResolvedValue({ data: [terminal] })
-    finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
-    getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
-    await expect(recoverTriggerDocumentOwner(row, terminal.id)).rejects.toThrow('scope wake failed')
-    const [, payload] = detachedTriggerMock.mock.calls[0]
-    expect(payload).toEqual(retry)
-    const next = createPendingRow({ id: 'queued-successor' })
-    mockClaimableRow(next)
-    await executePendingExecution(payload)
-    expect(deleteWhereMock).not.toHaveBeenCalled()
-    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledOnce()
-    expect(runsListMock).toHaveBeenCalledOnce()
-    expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
-      'pending-execution',
-      createSupervisorPayload(next, TIMEOUT_NONE),
-      expect.anything()
-    )
-    expect(detachedTriggerMock).toHaveBeenCalledOnce()
-  })
+  it.each([false, true])(
+    'dispatches from the saved scope after document retirement (billing failure: %s)',
+    async (fail) => {
+      runsListMock.mockResolvedValue({ data: [terminal] })
+      finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+      getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
+      await expect(recoverTriggerDocumentOwner(row, terminal.id)).rejects.toThrow(
+        'scope wake failed'
+      )
+      const [, payload] = detachedTriggerMock.mock.calls[0]
+      expect(payload).toEqual(retry)
+      const next = createPendingRow({ id: 'queued-successor' })
+      mockClaimableRow(next)
+      if (fail) {
+        const error = new Error('Retained invoice failed')
+        selectLimitMock
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ billingContext: { actorUserId: 'actor' } }])
+        billUsage.mockRejectedValueOnce(error)
+        await expect(executePendingExecution(payload)).rejects.toBe(error)
+        expect(billUsage).toHaveBeenCalledOnce()
+      } else await executePendingExecution(payload)
+      expect(deleteWhereMock).not.toHaveBeenCalled()
+      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledOnce()
+      expect(runsListMock).toHaveBeenCalledOnce()
+      expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
+        'pending-execution',
+        createSupervisorPayload(next, TIMEOUT_NONE),
+        expect.anything()
+      )
+      expect(detachedTriggerMock).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.each([true, false])(
+    'only wakes on document cleanup failure after retirement (retired: %s)',
+    async (retired) => {
+      const error = new Error('Document cleanup failed')
+      runsListMock.mockResolvedValue({ data: [terminal] })
+      selectLimitMock.mockResolvedValueOnce([row]).mockResolvedValueOnce(retired ? [] : [row])
+      finalizePendingExecutionFailureMock.mockRejectedValueOnce(error)
+      await expect(executePendingExecution(retry)).rejects.toBe(error)
+      expect(getTriggerExecutionStateMock).toHaveBeenCalledTimes(retired ? 1 : 0)
+      expect(billUsage).not.toHaveBeenCalled()
+    }
+  )
 
   it.each(['original', 'foreign scope', 'different supervisor'])(
     'binds settlement to its saved document and eight-day-old supervisor (%s)',

@@ -310,6 +310,7 @@ describe('pending execution worker', () => {
     )
     mocks.listChildPendingWorkflowExecutions.mockResolvedValue([])
     mocks.settlePendingExecutionOwner.mockResolvedValue(undefined)
+    mocks.settlePendingExecutionReceipt.mockResolvedValue(undefined)
     mocks.logLimit.mockResolvedValue([])
     mocks.loggingComplete.mockResolvedValue(undefined)
     mocks.settleWorkflowExecutionUsage.mockResolvedValue(undefined)
@@ -418,6 +419,15 @@ describe('pending execution worker', () => {
     expect(mocks.wakePendingExecution).toHaveBeenCalledExactlyOnceWith(supervisorPayload(row))
     expect(mocks.triggerAndWait).not.toHaveBeenCalled()
     expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+  })
+
+  it('preserves a receipt failure when the wake also exhausts retries', async () => {
+    const error = new Error('Retained invoice failed')
+    mocks.settlePendingExecutionReceipt.mockRejectedValueOnce(error)
+    mocks.wakePendingExecution.mockRejectedValue(new Error('Wake failed'))
+    await expect(runSupervisor(processingRow())).rejects.toBe(error)
+    expect(mocks.settlePendingExecutionReceipt).toHaveBeenCalledOnce()
+    expect(mocks.wakePendingExecution).toHaveBeenCalledTimes(10)
   })
 
   it('keeps retrying a post-completion wake without repeating the completed execution', async () => {

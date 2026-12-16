@@ -858,10 +858,19 @@ export async function requestCancelledWorkflowSettlement(
   )
 }
 
+// Settlement can reject after deletion commits. Only a released slot is safe to wake.
+async function finishRetirement(id: string, settlement: Promise<unknown>) {
+  try {
+    await settlement
+  } catch (error) {
+    if (!(await releasedPendingExecutionCapacity(id))) throw error
+    return { error }
+  }
+}
+
 export async function finalizeCancelledPendingWorkflow(
   pendingExecutionId: string,
-  durationMs: number,
-  billingContext?: WorkspaceBillingContext | null
+  durationMs: number
 ) {
   const stopped = await db.transaction(async (tx) => {
     const [lock] = await tx.execute<{ acquired: boolean }>(
@@ -883,16 +892,14 @@ export async function finalizeCancelledPendingWorkflow(
       .returning()
     return row && asPendingExecutionClaim(row)
   })
-  if (!stopped)
-    return settlePendingExecutionReceipt({ pendingExecutionId, billingContext, wake: false })
-  if (typeof stopped.payload.ownerCompletedAt === 'string') {
-    await settlePendingExecutionOwner(stopped, { wake: false })
-  } else {
-    const { finalizePendingExecutionFailure } = await import(
-      '@/background/pending-execution-worker'
-    )
-    await finalizePendingExecutionFailure(stopped, PENDING_EXECUTION_CANCELLATION_ERROR, durationMs)
-  }
+  if (!stopped) return 'not_processing' as const
+  if (typeof stopped.payload.ownerCompletedAt === 'string')
+    return finishRetirement(stopped.id, settlePendingExecutionOwner(stopped, { wake: false }))
+  const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
+  return finishRetirement(
+    stopped.id,
+    finalizePendingExecutionFailure(stopped, PENDING_EXECUTION_CANCELLATION_ERROR, durationMs)
+  )
 }
 
 async function hasWorkflowSettlementReceipt(
@@ -1076,16 +1083,11 @@ export async function recoverTriggerDocumentOwners(
 
 export async function finishTriggerDocumentRecovery(
   pendingExecutionId: string,
-  scope: WorkflowBillingScope & { billingContext?: WorkspaceBillingContext | null },
+  scope: WorkflowBillingScope,
   runId: string
 ) {
   const row = await getProcessingPendingExecution(pendingExecutionId)
-  if (!row)
-    return settlePendingExecutionReceipt({
-      pendingExecutionId,
-      billingContext: scope.billingContext ?? null,
-      wake: false,
-    })
+  if (!row) return 'not_processing' as const
   if (
     !isTriggerDocumentOwner(row) ||
     row.billingScopeId !== scope.billingScopeId ||
@@ -1094,7 +1096,7 @@ export async function finishTriggerDocumentRecovery(
     throw new Error('Document recovery owner differs')
   const run = await terminalDocumentSupervisor(row, runId)
   if (!run) throw new Error('Terminal document supervisor could not be verified')
-  await retireTerminalDocument(row, run, { wakeScheduled: true })
+  return finishRetirement(row.id, retireTerminalDocument(row, run, { wakeScheduled: true }))
 }
 
 async function reconcileProcessingPendingExecution(

@@ -192,24 +192,41 @@ async function wakePendingExecutionUntilSuccessful(payload: PendingExecutionTask
   }
 }
 
+async function wakeAfterRetirement(
+  payload: PendingExecutionTaskPayload,
+  result: Awaited<ReturnType<typeof finalizeCancelledPendingWorkflow>>
+) {
+  const failure =
+    result === 'not_processing'
+      ? await settlePendingExecutionReceipt({ ...payload, wake: false }).catch((error) => ({
+          error,
+        }))
+      : result
+  try {
+    await wakePendingExecutionUntilSuccessful(payload)
+  } catch (error) {
+    // Exhausted wake retries are logged above. Preserve the original settlement failure.
+    if (!failure) throw error
+  }
+  if (failure) throw failure.error
+}
+
 export async function executePendingExecution(
   payload: PendingExecutionTaskPayload,
   dispatch?: { attempt: string; signal: AbortSignal }
 ) {
   if (payload.documentRecoveryRunId || payload.cancelledWorkflowDurationMs !== undefined) {
-    if (payload.documentRecoveryRunId)
-      await finishTriggerDocumentRecovery(
-        payload.pendingExecutionId,
-        payload,
-        payload.documentRecoveryRunId
-      )
-    else
-      await finalizeCancelledPendingWorkflow(
-        payload.pendingExecutionId,
-        payload.cancelledWorkflowDurationMs!,
-        payload.billingContext
-      )
-    await wakePendingExecutionUntilSuccessful(payload)
+    const result = payload.documentRecoveryRunId
+      ? await finishTriggerDocumentRecovery(
+          payload.pendingExecutionId,
+          payload,
+          payload.documentRecoveryRunId
+        )
+      : await finalizeCancelledPendingWorkflow(
+          payload.pendingExecutionId,
+          payload.cancelledWorkflowDurationMs!
+        )
+    await wakeAfterRetirement(payload, result)
     return { success: true, pendingExecutionId: payload.pendingExecutionId }
   }
   const startedAt = Date.now()
@@ -229,11 +246,7 @@ export async function executePendingExecution(
     }
   }
   if (!row) {
-    try {
-      await settlePendingExecutionReceipt({ ...payload, wake: false })
-    } finally {
-      await wakePendingExecutionUntilSuccessful(payload)
-    }
+    await wakeAfterRetirement(payload, 'not_processing')
     return { success: true, skipped: 'not_processing' as const }
   }
   if (typeof row.payload.ownerCompletedAt === 'string') {
