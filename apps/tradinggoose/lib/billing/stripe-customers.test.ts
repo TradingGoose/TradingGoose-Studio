@@ -42,6 +42,7 @@ const f = vi.hoisted(() => {
     stripeSubscriptions: [] as Stripe.Subscription[],
     currentSubscriptions: new Map<string, Stripe.Subscription>(),
     tail: Promise.resolve(),
+    billingEnabled: true,
     threshold: 10,
     info: vi.fn(),
     afterLock: vi.fn(),
@@ -414,16 +415,16 @@ vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ error: vi.fn(), info: f.info, warn: vi.fn(), debug: vi.fn() }),
 }))
 vi.mock('@/lib/billing/settings', () => ({
-  getBillingGateState: async () => ({ billingEnabled: true, stripeConfigured: true }),
+  getBillingGateState: async () => ({ billingEnabled: f.billingEnabled, stripeConfigured: true }),
   ADMIN_BILLING_UNAVAILABLE_ERROR: 'Unavailable',
   getResolvedBillingSettings: async () => ({
-    billingEnabled: true,
+    billingEnabled: f.billingEnabled,
     overageThresholdDollars: f.threshold,
     usageWarningThresholdPercent: 80,
     workflowExecutionChargeUsd: 1,
     functionExecutionChargeUsd: 1,
   }),
-  isBillingEnabledForRuntime: async () => true,
+  isBillingEnabledForRuntime: async () => f.billingEnabled,
   BILLING_DISABLED_ERROR: 'Disabled',
 }))
 vi.mock('@/lib/system-services/stripe-runtime', () => ({
@@ -715,6 +716,7 @@ beforeEach(() => {
   f.tail = Promise.resolve()
   f.getSession.mockResolvedValue({ user: { id: 'owner-B' } })
   f.held = false
+  f.billingEnabled = true
   f.threshold = 10
   f.failCommit = false
   f.afterCommit.mockReset()
@@ -2961,6 +2963,42 @@ describe('Checkout native validation before reconciliation', () => {
       await native.expectDelivery(paidCompletion)
       expect(f.tables).toEqual(before)
       expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['open settings', 'direct POST'])(
+    'rejects PAYG activation while billing is disabled (%s)',
+    async (source) => {
+      personal()
+      Object.assign(firstTier(), { isDefault: true, monthlyPriceUsd: '0', yearlyPriceUsd: '0' })
+      if (source === 'open settings') {
+        f.tables.user[0].stripeCustomerId = 'cus_personal'
+        await getPersonalBillingSnapshot('user_123')
+        expect(contract().stripeSubscriptionId).toBeNull()
+      }
+      const { upgrade } = await nativeFixture('user_123')
+      f.billingEnabled = false
+      vi.clearAllMocks()
+      const before = structuredClone(f.tables)
+      const response = await upgrade('user')
+      expect(response.status).toBe(409)
+      expect(await response.json()).toEqual({ error: 'Disabled' })
+      expect(f.tables).toEqual(before)
+      expectNoWritesOrMail()
+      for (const call of [
+        f.customerRetrieve,
+        f.customerSearch,
+        f.customerCreate,
+        f.customerUpdate,
+        ...Object.values(f.sessions),
+        f.pay,
+        f.portal,
+      ])
+        expect(call).not.toHaveBeenCalled()
+
+      f.billingEnabled = true
+      expect((await upgrade('user')).status).toBe(200)
+      expect(f.sessions.create).toHaveBeenCalledOnce()
     }
   )
 

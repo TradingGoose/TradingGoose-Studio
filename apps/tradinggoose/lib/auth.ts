@@ -38,12 +38,16 @@ import {
 import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
-import { getBillingGateState } from '@/lib/billing/settings'
+import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { getBillingCustomerId } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
 import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import { getBillingTierById, type SubscriptionWithTier } from '@/lib/billing/tiers'
+import {
+  getBillingTierById,
+  isFreeBillingTier,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
 import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
@@ -620,6 +624,14 @@ async function prepareSubscriptionUpgrade(
   let current = await getActiveSubscriptionForReference(reference)
   if (subscriptionId && subscriptionId !== current?.stripeSubscriptionId)
     return reject(403, 'Subscription does not match the billing subject')
+  if (
+    tier.ownerType === 'user' &&
+    !current?.stripeSubscriptionId &&
+    tier.stripeMonthlyPriceId &&
+    isFreeBillingTier(tier) &&
+    !(await getBillingGateState()).billingEnabled
+  )
+    return reject(409, BILLING_DISABLED_ERROR)
 
   let stripe: Stripe
   let customer: string | null | undefined
