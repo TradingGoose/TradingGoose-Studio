@@ -8,7 +8,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
 import { and, asc, eq, inArray, isNotNull, lte, ne, or, type SQL, sql } from 'drizzle-orm'
-import type { BillingTierRecord } from '@/lib/billing/tiers'
+import { type BillingTierRecord, getBillingTierById } from '@/lib/billing/tiers'
 import {
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -168,13 +168,23 @@ function getPendingExecutionTriggerKey(pendingExecutionId: string) {
   return `${PENDING_EXECUTION_TASK_ID}:${digest}`
 }
 
+// Execution limits follow edits to the admitted tier. Charges keep the original snapshot.
+async function getExecutionTier(payload: unknown, store: Pick<typeof db, 'select'> = db) {
+  if (!isPendingExecutionPayload(payload)) return null
+  const context = payload.billingContext as WorkspaceBillingContext | null
+  if (!context) return null
+  const tier = await getBillingTierById(context.tier.id, store)
+  if (!tier) throw new Error(`Billing tier ${context.tier.id} not found`)
+  return tier
+}
+
 async function triggerPendingExecution(row: PendingExecutionClaim) {
   const startedAt = Date.now()
   let admissionStarted = false
   try {
     const triggerKey = getPendingExecutionTriggerKey(row.id)
     const idempotencyKey = await idempotencyKeys.create(triggerKey, { scope: 'global' })
-    const tier = (row.payload.billingContext as WorkspaceBillingContext | null)?.tier
+    const tier = await getExecutionTier(row.payload)
 
     admissionStarted = true
     await tasks.trigger(
@@ -620,9 +630,7 @@ async function claimNextPendingExecutionWithStore(
     return { status: 'empty' }
   }
 
-  const tier = isPendingExecutionPayload(candidate.payload)
-    ? (candidate.payload.billingContext as WorkspaceBillingContext | null)?.tier
-    : null
+  const tier = await getExecutionTier(candidate.payload, store)
   const concurrencyLimit = tier?.concurrencyLimit ?? null
   if (concurrencyLimit !== null && concurrencyLimit < 0)
     throw new Error(`Billing tier ${tier?.displayName} is missing concurrencyLimit`)
