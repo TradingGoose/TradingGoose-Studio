@@ -1004,19 +1004,14 @@ describe('native subscription lifecycle', () => {
       await native.expectDelivery([value, value])
       expectNativeSubscription('organization', sub)
       expect(contract().billingInterval).toBe(interval)
-      expect(
-        getSubscriptionUsageAllowanceUsd({
-          ...contract(),
-          tier: firstTier(),
-        } as never)
-      ).toBe(0)
+      expect(getSubscriptionUsageAllowanceUsd(contract().metadata.usageSubscription)).toBe(0)
       expect(f.tables.organization[0].orgUsageLimit).toBeNull()
       expect(ledger('organization')).toMatchObject({
         currentPeriodCost: '0',
         lastPeriodCost: '12',
       })
       expect(f.tables.organization_member_billing_ledger[0].currentPeriodCost).toBe('0')
-      expect(recipients()).toEqual(['b@example.test', 'c@example.test'])
+      expect(recipients()).toEqual(welcomeRecipients('organization'))
       expect(writesTo('organization_billing_ledger')).toHaveLength(1)
       expect(
         f.writes.mock.calls.some(([, table]) => table === 'organization' || table === 'user')
@@ -1085,6 +1080,8 @@ async function deferred(owner: Owner) {
 }
 
 const owners = ['user', 'organization'] as const
+const welcomeRecipients = (owner: Owner) =>
+  owner === 'user' ? ['personal@example.test'] : ['b@example.test', 'c@example.test']
 type Owner = (typeof owners)[number]
 const ownerStatuses = (...statuses: Stripe.Subscription.Status[]) =>
   owners.flatMap((owner) => statuses.map((status) => ({ owner, status })))
@@ -1193,9 +1190,7 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
       await native.expectDelivery(value)
       expect(f.tables).toEqual(committed)
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
-      expect(recipients()).toEqual(
-        owner === 'user' ? ['personal@example.test'] : ['b@example.test', 'c@example.test']
-      )
+      expect(recipients()).toEqual(welcomeRecipients(owner))
       expect(f.mail.mock.calls.every(([message]) => message.emailType === 'updates')).toBe(true)
       expect(f.events.indexOf('send')).toBeGreaterThan(f.events.indexOf('commit'))
       expect(f.transactionOptions).toEqual(
@@ -1228,14 +1223,18 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
     }
   )
 
-  it('G1.4 concurrent native creation requests use isolated serializable transactions with one committed initialization', async () => {
-    f.tables.organization[0].stripeCustomerId = 'cus_team'
-    const native = await nativeFixture()
-    const responses = await Promise.all([native.deliver(event()), native.deliver(event())])
-    expect(responses.map((response) => response.status)).toEqual([200, 200])
-    expect(f.tables.subscription).toHaveLength(1)
-    expect(writesTo('organization_billing_ledger')).toHaveLength(1)
-    expect(recipients()).toEqual(['b@example.test', 'c@example.test'])
+  it.each(owners)('BR6 concurrent %s creations retain scheduled cancellation', async (owner) => {
+    const { native, value, sub } = await creation(owner)
+    sub.cancel_at_period_end = true
+    sub.cancel_at = sub.items.data[0].current_period_end
+    await Promise.all([native.expectDelivery(value), native.expectDelivery(value)])
+    expectNativeSubscription(owner, sub)
+    expect(contract()).toMatchObject({
+      cancelAtPeriodEnd: true,
+      cancelAt: new Date(sub.cancel_at * 1000),
+    })
+    expect(writesTo(ledgerTable(owner))).toHaveLength(1)
+    expect(recipients()).toEqual(welcomeRecipients(owner))
     expect(f.transactionOptions).toEqual(Array(2).fill({ isolationLevel: 'serializable' }))
   })
 })

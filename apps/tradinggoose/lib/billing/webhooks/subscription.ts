@@ -169,12 +169,14 @@ export async function handleSubscriptionCreated(
         ? null
         : await requireStripeClient().subscriptions.retrieve(incoming.id)
     if (current && isTerminal(current)) throw Response.json({ success: true })
-    // Updates cannot insert a missing row. Reconcile a delayed first creation before commit.
-    const changed =
-      current !== null &&
+    // Native creation omits cancellation fields even when the event matches Stripe.
+    const firstCreation = event.type === 'customer.subscription.created' && !initializedId
+    if (
+      current &&
+      !firstCreation &&
       stableStringifyJsonValue(billingContract(current)) !==
         stableStringifyJsonValue(billingContract(incoming))
-    if (changed && (event.type !== 'customer.subscription.created' || initializedId))
+    )
       throw Response.json({ success: true })
     if (session || (event.type === 'customer.subscription.updated' && !context?.establishedId)) {
       const ids = session ? session.metadata : incoming.metadata
@@ -199,7 +201,7 @@ export async function handleSubscriptionCreated(
       native,
       current ?? incoming,
       tx,
-      changed
+      firstCreation
     )
     const { tier } = synced
     const record = { ...native, ...synced }
