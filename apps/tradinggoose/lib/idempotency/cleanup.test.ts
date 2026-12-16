@@ -47,6 +47,12 @@ vi.mock('@tradinggoose/db', () => ({
       from: (table: any) => ({
         where: (condition: SQL) => {
           const { sql, params } = dialect.sqlToQuery(condition)
+          if (getTableName(table) === 'workflow_execution_logs') {
+            expect(sql).toContain('"workflow_id" is null')
+            expect(sql).toContain('"ended_at" is null')
+            expect(sql).toContain("?& array['pause','checkpoint']")
+            return []
+          }
           if (getTableName(table) === 'subscription') {
             expect(sql).toContain('@.settled == false')
             return []

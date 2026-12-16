@@ -1,6 +1,11 @@
 import { db } from '@tradinggoose/db'
-import { idempotencyKey, subscription, verification } from '@tradinggoose/db/schema'
-import { and, eq, lt, notInArray, or, sql } from 'drizzle-orm'
+import {
+  idempotencyKey,
+  subscription,
+  verification,
+  workflowExecutionLogs,
+} from '@tradinggoose/db/schema'
+import { and, eq, isNull, lt, notInArray, or, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
@@ -37,8 +42,30 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
       }
     }
   }
-  // Local document markers retire before closeout. Retained balances survive a failed invoice.
   if (!options.namespace) {
+    // Workflow DELETE clears the FK. A paused run then has no resume owner to settle it.
+    const paused = await db
+      .select({ executionId: workflowExecutionLogs.executionId })
+      .from(workflowExecutionLogs)
+      .where(
+        and(
+          isNull(workflowExecutionLogs.workflowId),
+          isNull(workflowExecutionLogs.endedAt),
+          sql`${workflowExecutionLogs.executionData} ?& array['pause','checkpoint']`
+        )
+      )
+    if (paused.length) {
+      const { cancelDeletedWorkflowPause } = await import(
+        '@/lib/workflows/human-in-the-loop/service'
+      )
+      for (const { executionId } of paused) {
+        try {
+          await cancelDeletedWorkflowPause(executionId)
+        } catch (error) {
+          logger.error('Failed to settle deleted workflow', { executionId, error })
+        }
+      }
+    }
     const pending = await db
       .select({ metadata: subscription.metadata })
       .from(subscription)

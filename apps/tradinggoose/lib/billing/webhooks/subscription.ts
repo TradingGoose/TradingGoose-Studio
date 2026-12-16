@@ -13,7 +13,11 @@ import {
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
 } from '@/lib/billing/subscriptions/utils'
 import { createAndFinalizeOverageInvoice } from '@/lib/billing/threshold-billing'
-import type { SubscriptionRecord, SubscriptionWithTier } from '@/lib/billing/tiers'
+import {
+  isOnboardingSubscription,
+  type SubscriptionRecord,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
 import {
   assertSubscriptionWorkSettled,
@@ -190,12 +194,11 @@ export async function handleSubscriptionCreated(
       throw new Error('Native update does not match the established subscription')
     }
     if (typeof initializedId === 'string' && initializedId !== incoming.id) {
-      // Native events update this row before the callback. Preserve its live contract by
-      // rejecting the scoped transaction before tier, allowance or notification effects.
+      // Native Checkout reuses the restored row. Its unpaid predecessor owns only retained debt.
       const established = await requireStripeClient().subscriptions.retrieve(initializedId)
-      if (!isTerminal(established)) {
+      const restored = established.status === 'unpaid' && isOnboardingSubscription(previous ?? null)
+      if (!isTerminal(established) && !restored)
         throw new Error('Native event conflicts with the initialized subscription')
-      }
     }
     const synced = await syncSubscriptionBillingTierFromStripeSubscription(
       native,

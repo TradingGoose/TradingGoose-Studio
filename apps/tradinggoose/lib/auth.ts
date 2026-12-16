@@ -621,9 +621,11 @@ async function prepareSubscriptionUpgrade(
 
     const occupiedSeats = await getOccupiedSeatCount(referenceId)
     const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
-    // Only a different fixed tier requires replacing the purchased quantity.
-    const purchased = current?.seats ?? current?.tier.seatCount ?? 1
-    const floor = tier.seatMode === 'fixed' && tier.id !== current?.tier.id ? 0 : purchased
+    const retainSeats =
+      current &&
+      (current.tier.id === tier.id ||
+        (current.tier.seatMode === 'adjustable' && tier.seatMode === 'adjustable'))
+    const floor = retainSeats ? (current.seats ?? current.tier.seatCount ?? 1) : 0
     const authorizedSeats = Math.max(body.seats, tierMinimumSeats, occupiedSeats, floor)
 
     const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum

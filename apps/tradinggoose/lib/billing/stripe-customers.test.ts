@@ -852,15 +852,18 @@ describe('native subscription lifecycle', () => {
     }
   })
 
-  it.each(['annual', 'adjustable', 'fixed', 'fixed after joins'])(
+  it.each(['annual', 'adjustable', 'fixed', 'fixed after joins', 'fixed to adjustable'])(
     'checks hosted capacity for %s changes',
     async (mode) => {
       const fixed = mode.startsWith('fixed')
       const change = mode !== 'annual'
       const { native, value, sub } = await creation('organization')
       const item = sub.items.data[0]
-      if (fixed) Object.assign(firstTier(), { seatMode: 'fixed', seatCount: 5 })
-      else {
+      const downsizing = mode === 'fixed to adjustable'
+      if (fixed) {
+        item.quantity = downsizing ? 100 : 5
+        Object.assign(firstTier(), { seatMode: 'fixed', seatCount: item.quantity })
+      } else {
         firstTier().seatCount = 1
         item.quantity = 2
         f.tables.member.pop()
@@ -871,8 +874,9 @@ describe('native subscription lifecycle', () => {
       const next = {
         ...tier,
         id: 'next',
-        seatCount: fixed ? 3 : 1,
-        seatMaximum: fixed ? null : 1,
+        seatMode: downsizing ? 'adjustable' : tier.seatMode,
+        seatCount: downsizing ? 2 : fixed ? 3 : 1,
+        seatMaximum: downsizing ? 50 : fixed ? null : 1,
         stripeMonthlyPriceId: 'next_price',
         stripeYearlyPriceId: null,
       }
@@ -888,13 +892,17 @@ describe('native subscription lifecycle', () => {
       }
       expect((await upgrade()).status).toBe(200)
       const [confirmed] = f.portal.mock.calls[0][0].flow_data.subscription_update_confirm.items
-      expect(confirmed.quantity).toBe(fixed ? 3 : 2)
+      expect(confirmed.quantity).toBe(fixed ? next.seatCount : 2)
       expect(f.sessions.create).not.toHaveBeenCalled()
       f.tables.invitation.push({ organizationId: 'org_123', status: 'pending' })
       const stale = structuredClone(updateEvent(value))
       item.quantity = confirmed.quantity
       item.price.id = confirmed.price
-      if (fixed) {
+      if (downsizing) {
+        next.seatMaximum = 2
+        expect((await upgrade()).status).toBe(409)
+        next.seatMaximum = 50
+      } else if (fixed) {
         f.tables.invitation.push({ organizationId: 'org_123', status: 'pending' })
         expect((await upgrade()).status).toBe(409)
         expect(contract()).toMatchObject({ seats: 5, billingTierId: tier.id })
@@ -925,7 +933,7 @@ describe('native subscription lifecycle', () => {
         seats: confirmed.quantity,
         billingTierId: change ? next.id : tier.id,
       })
-      if (fixed) {
+      if (fixed && !downsizing) {
         await native.expectDelivery([deletionEvent(value), deletionEvent(value)])
         expect(f.finalItems.map((item) => item.amount)).toEqual([1000])
       }
@@ -1944,7 +1952,9 @@ it.each(owners)('reconciles %s payment and active recovery in either order', asy
   expect(f.mail).not.toHaveBeenCalled()
 })
 
-it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', async (payg) => {
+const unpaidModes = ['PAYG', 'paid', 'replacement', 'update first']
+it.each(unpaidModes)('retains usage after unpaid %s', async (mode) => {
+  const payg = mode === 'PAYG'
   const { native, created, completed } = await checkoutFixture('user', payg)
   await native.expectDelivery(completed)
   const sub = stripeObject(created)
@@ -1957,12 +1967,31 @@ it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', asy
     isExceeded: false,
     limit: 7,
   })
-  await native.expectDelivery([failed, paidInvoice(sub.id)])
+  const replacing = mode === 'replacement' || mode === 'update first'
+  if (!replacing) await native.expectDelivery([failed, paidInvoice(sub.id)])
   expect(ledger('user').billingBlocked).toBe(false)
   const billingContext = await resolveWorkspaceBillingContext({ actorUserId: userId })
   expect(billingContext.subscription?.stripeSubscriptionId).toBeNull()
   const charge = { userId, billingContext, cost: 2, reason: 'default work' }
   await accrueUserUsageCost(charge)
+  if (replacing) {
+    expect((await native.upgrade('user', 1)).status).toBe(200)
+    const replacement = structuredClone(created)
+    Object.assign(stripeObject(replacement), { id: 'sub_new', status: 'active' })
+    const checkout = completion(replacement)
+    if (mode === 'update first') await native.expectDelivery(updateEvent(replacement))
+    await native.expectDelivery([checkout, checkout])
+    expectNativeSubscription('user', stripeObject(replacement))
+    expect(ledger('user')).toMatchObject({
+      currentPeriodCost: '0',
+      grantedOnboardingAllowanceUsd: '5',
+    })
+    expect(Object.values(contract().metadata.usageSettlements)).toContainEqual(
+      expect.objectContaining({ currentPeriodCost: 4, billedOverage: 1, settled: false })
+    )
+    expect(f.mail).toHaveBeenCalledTimes(2)
+    return
+  }
   sub.status = 'active'
   await native.expectDelivery([updateEvent(created), updateEvent(created)])
   expect(

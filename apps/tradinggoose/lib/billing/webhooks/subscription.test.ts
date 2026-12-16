@@ -2,7 +2,7 @@
 
 import { db } from '@tradinggoose/db'
 import { subscription } from '@tradinggoose/db/schema'
-import { eq, getTableName, SQL } from 'drizzle-orm'
+import { eq, getTableName, SQL, sql } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
@@ -33,6 +33,7 @@ import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the
 import { assertOrganizationCanBeDeleted } from '@/lib/workspaces/billing-owner'
 import { POST as functionPost } from '@/app/api/function/execute/route'
 import { GET as cleanup } from '@/app/api/webhooks/cleanup/idempotency/route'
+import { DELETE as deleteWorkflow } from '@/app/api/workflows/[id]/route'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { saveExecutionContext } from '@/executor/checkpoint'
 import { FunctionBlockHandler } from '@/executor/handlers/function/function-handler'
@@ -84,6 +85,13 @@ const camel = (key: string) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase(
 const matches = (row: any, condition?: SQL) => {
   if (!condition) return true
   const query = dialect.sqlToQuery(condition)
+  if (query.sql.includes('"workflow_id" is null'))
+    return (
+      row.workflowId === null &&
+      !row.endedAt &&
+      row.executionData.pause &&
+      row.executionData.checkpoint
+    )
   const period = query.sql.includes("->>'stripeSubscriptionId'")
   if (query.sql.includes('copilot:admission:%')) {
     if (!row.id.startsWith('copilot:admission:')) return false
@@ -187,6 +195,7 @@ function project(row: any, fields?: Record<string, any>) {
   if (!fields) return structuredClone(row)
   const billingContext = contextOf(row)
   const expressions: Record<string, unknown> = {
+    workspacePermission: row.workspacePermission,
     billingContext,
     captured: billingContext?.subscription,
     parent: row.executionData?.trigger?.data?.queuedExecution,
@@ -320,6 +329,9 @@ function connection(acquire?: (key: string) => void) {
           fail('cleanup')
           const removed = f.tables[table].filter((row) => matches(row, condition))
           f.tables[table] = f.tables[table].filter((row) => !removed.includes(row))
+          if (table === 'workflow')
+            for (const log of f.tables.workflow_execution_logs)
+              if (removed.some((row) => row.id === log.workflowId)) log.workflowId = null
           return removed.map((row) => project(row, fields))
         }
         return {
@@ -383,10 +395,18 @@ vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
     }),
   }),
 }))
+vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'actor' } }) }))
+vi.mock('@/lib/workflows/db-helpers', () => ({ refreshWorkflowList: vi.fn() }))
+vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: vi.fn() }))
+vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
+  runYjsDrainFencedTransaction: (_: unknown, write: any) => db.transaction(write),
+}))
 vi.mock('@/lib/yjs/server/entity-loaders', () => ({
+  lockSavedEntityList: vi.fn(),
   readEntityListMembersFromDb: async () => [{ id: 'notify', name: 'Notify' }],
 }))
 vi.mock('@/lib/permissions/utils', () => ({
+  buildWorkspaceAccessScope: () => ({ permissionType: sql`'admin'` }),
   checkWorkspaceAccess: async () => ({ hasAccess: f.canWrite, canWrite: f.canWrite }),
 }))
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
@@ -987,6 +1007,60 @@ it('reconciles an ambiguous earlier invoice before charging additional late usag
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
   await cancel()
   expect(f.items).toHaveLength(2)
+})
+function workflowLog(context: unknown, baseCharge: number, endedAt: Date | null = null) {
+  const quote = { enabled: true, baseCharge, modelMultiplier: 1 }
+  const billing = { context, counted: true, quote }
+  f.tables.workflow_execution_logs.push({
+    id: 'log',
+    executionId: 'parent',
+    trigger: 'manual',
+    endedAt,
+    workflowId: 'wf',
+    workspaceId: 'ws',
+    executionData: { environment: { userId: 'actor' }, billing },
+  })
+  f.tables.workflow.push({ id: 'wf', workspaceId: 'ws', workspacePermission: 'admin' })
+}
+it('retries cancelled paused work after workflow DELETE before releasing the team payer', async () => {
+  workflowLog(teamContext('pooled', '13'), 2)
+  f.tables.workspace.push({ id: 'ws' })
+  const log = () => f.tables.workflow_execution_logs[0]
+  Object.assign(log().executionData, { pause: { revision: 1 }, checkpoint: { revision: 1 } })
+  const measured = { tokens: { total: 2 }, cost: { total: 2, status: 'reported' } }
+  Object.assign(log().executionData.billing, { accountedCost: 2, nativeUsage: { measured } })
+  await expectPendingCancellation()
+  const request = new NextRequest('http://localhost/api/workflows/wf', { method: 'DELETE' })
+  const response = await deleteWorkflow(request, { params: Promise.resolve({ id: 'wf' }) })
+  expect(response.status).toBe(200)
+  expect(log().workflowId).toBeNull()
+  f.failure = 'commit'
+  expect((await recover()).status).toBe(200)
+  expect(log().endedAt).toBeNull()
+  expect(f.items).toEqual([])
+  await expect(canDelete()).rejects.toThrow('unfinished work')
+  f.failure = ''
+  expect(log().executionData.billing.accountedCost).toBe(2)
+  log().executionData.billing.nativeUsage.live = { pendingUntil: Date.now() + 90_000 }
+  await recover()
+  expect(log().endedAt).toBeNull()
+  await expect(canDelete()).rejects.toThrow('unfinished work')
+  log().executionData.billing.nativeUsage.live = {
+    tokens: { total: 3 },
+    cost: { total: 1, status: 'reported' },
+  }
+  await recover()
+  await recover()
+  expect(log()).toMatchObject({
+    endedAt: expect.any(Date),
+    level: 'error',
+    executionData: { billing: { accountedCost: 5, accountedTokens: 5 } },
+  })
+  expect(log().executionData).not.toHaveProperty('pause')
+  expect(log().executionData).not.toHaveProperty('checkpoint')
+  expect(receipt()).toMatchObject({ currentPeriodCost: 16, settled: true })
+  expect(f.items.map((item) => item.amount)).toEqual([1100])
+  await expect(canDelete()).resolves.toBeUndefined()
 })
 it('does not close a measured workflow receipt whose ledger settlement failed', async () => {
   const billing = {
@@ -1996,23 +2070,7 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
       workspaceId: 'ws',
       rates: { functionExecutionChargeUsd: 0.1 },
     }
-    f.tables.workflow_execution_logs.push({
-      id: 'log',
-      executionId: ctx.executionId,
-      endedAt: payment ? new Date() : null,
-      workflowId: 'wf',
-      workspaceId: 'ws',
-      trigger: 'manual',
-      executionData: {
-        environment: { userId: 'actor' },
-        billing: {
-          context,
-          counted: true,
-          quote: { enabled: true, baseCharge: 0.25, modelMultiplier: 1 },
-        },
-      },
-    })
-    f.tables.workflow.push({ id: 'wf', workspaceId: 'ws' })
+    workflowLog(context, 0.25, payment ? new Date() : null)
     f.tables.workspace.push({
       id: 'ws',
       billingOwnerType: 'organization',

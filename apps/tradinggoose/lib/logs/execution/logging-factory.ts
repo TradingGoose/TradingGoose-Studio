@@ -194,13 +194,17 @@ export function executionCost(billing: ExecutionBilling) {
   }
 }
 
+export function hasLiveModelUsage(billing: ExecutionBilling) {
+  return Object.values(billing.nativeUsage ?? {}).some(
+    (attempt) => !Object.hasOwn(attempt, 'tokens') && (attempt.pendingUntil ?? 0) > Date.now()
+  )
+}
+
 export function hasUnsettledWorkflowUsage(row: { endedAt: Date | null; executionData: unknown }) {
   const billing = (row.executionData as { billing: ExecutionBilling }).billing
   return (
     row.endedAt === null ||
-    Object.values(billing.nativeUsage ?? {}).some(
-      (attempt) => !Object.hasOwn(attempt, 'tokens') && (attempt.pendingUntil ?? 0) > Date.now()
-    ) ||
+    hasLiveModelUsage(billing) ||
     (executionCost(billing).availableTotal ?? 0) > (billing.accountedCost ?? 0)
   )
 }

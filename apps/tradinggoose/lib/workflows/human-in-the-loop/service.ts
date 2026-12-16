@@ -10,7 +10,7 @@ import {
 } from '@/lib/execution/pending-execution'
 import { readWorkflowExecutionEventState } from '@/lib/execution/workflow-execution-events'
 import { executionLogger } from '@/lib/logs/execution/logger'
-import type { ExecutionBilling } from '@/lib/logs/execution/logging-factory'
+import { type ExecutionBilling, hasLiveModelUsage } from '@/lib/logs/execution/logging-factory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
 import { decryptSecret, encryptSecret } from '@/lib/utils-server'
 import { validateWorkflowPauseInput } from '@/lib/workflows/human-in-the-loop/form'
@@ -145,6 +145,31 @@ export async function saveWorkflowCheckpoint(args: {
   })
   await executionLogger.notifyWorkflowUsage(saved.usage)
   return { revision: saved.revision, pausePoints: saved.pausePoints }
+}
+
+export async function cancelDeletedWorkflowPause(executionId: string) {
+  const usage = await db.transaction(async (tx) => {
+    const [row] = await executionLogQuery(executionId, tx).for('update')
+    if (!row || row.endedAt || row.workflowId !== null) return
+    // A resumed writer keeps the checkpoint but clears pause under this same lock.
+    const { pause, checkpoint, ...data } = dataOf(row)
+    const billing = data.billing as ExecutionBilling
+    if (!pause || !checkpoint || hasLiveModelUsage(billing)) return
+    await tx
+      .update(workflowExecutionLogs)
+      .set({
+        endedAt: new Date(),
+        level: 'error',
+        executionData: {
+          ...data,
+          errorMessage: PENDING_EXECUTION_CANCELLATION_ERROR,
+          billing: { ...billing, pendingExecutionId: checkpoint.activeJobId ?? executionId },
+        },
+      })
+      .where(eq(workflowExecutionLogs.id, row.id))
+    return executionLogger.settleWorkflowExecutionUsage(executionId, tx)
+  })
+  await executionLogger.notifyWorkflowUsage(usage)
 }
 
 export async function claimWorkflowCheckpoint(args: {
