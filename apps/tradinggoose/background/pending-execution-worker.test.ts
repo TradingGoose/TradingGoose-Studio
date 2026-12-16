@@ -204,6 +204,7 @@ const supervisorCtx = {
 }
 const supervisorPayload = (row: PendingExecutionClaim, executionMaxDuration?: number) => ({
   pendingExecutionId: row.id,
+  billingContext: row.payload.billingContext,
   billingScopeId: row.billingScopeId,
   billingScopeType: row.billingScopeType,
   executionType: row.executionType,
@@ -419,6 +420,43 @@ describe('pending execution worker', () => {
     expect(mocks.wakePendingExecution).toHaveBeenCalledExactlyOnceWith(supervisorPayload(row))
     expect(mocks.triggerAndWait).not.toHaveBeenCalled()
     expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+  })
+
+  it('wakes after a failed child retired its owner even when the receipt fails', async () => {
+    const billingContext = { actorUserId: 'actor', billingUserId: 'payer' }
+    const row = processingRow({ payload: { billingContext } })
+    const error = new Error('Retained invoice failed')
+    mocks.getProcessingPendingExecution.mockResolvedValueOnce(row).mockResolvedValueOnce(null)
+    mocks.triggerAndWait.mockResolvedValueOnce({ ok: false, error: new Error('Child failed') })
+    mocks.settlePendingExecutionReceipt.mockRejectedValueOnce(error)
+    mocks.wakePendingExecution.mockRejectedValueOnce(new Error('Wake failed'))
+
+    await expect(runSupervisor(row)).rejects.toBe(error)
+    expect(mocks.settlePendingExecutionReceipt).toHaveBeenCalledExactlyOnceWith({
+      ...supervisorPayload(row),
+      wake: false,
+    })
+    expect(mocks.wakePendingExecution).toHaveBeenCalledTimes(2)
+    expect(mocks.wakePendingExecution).toHaveBeenLastCalledWith(supervisorPayload(row))
+    await expect(runSupervisor(row)).resolves.toMatchObject({ skipped: 'not_processing' })
+    expect(mocks.settlePendingExecutionReceipt).toHaveBeenCalledTimes(2)
+    expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+    expect(mocks.triggerAndWait).toHaveBeenCalledExactlyOnceWith(
+      'workflow-execution',
+      expect.objectContaining({ pendingExecutionId: row.id, billingContext }),
+      expect.objectContaining({ idempotencyKey: `workflow-execution:${row.id}` })
+    )
+  })
+
+  it('wakes after document retirement if closing usage fails', async () => {
+    const row = processingRow({ executionType: 'document', source: 'document_processing' })
+    const error = new Error('Usage settlement failed')
+    mocks.getProcessingPendingExecution.mockResolvedValueOnce(row).mockResolvedValueOnce(row)
+    mocks.triggerAndWait.mockResolvedValueOnce({ ok: false, error: new Error('Child failed') })
+    mocks.failDocumentAttempt.mockRejectedValueOnce(error)
+    await expect(runSupervisor(row)).rejects.toBe(error)
+    expect(mocks.wakePendingExecution).toHaveBeenCalledExactlyOnceWith(supervisorPayload(row))
+    expect(mocks.failDocumentAttempt).toHaveBeenCalledOnce()
   })
 
   it('preserves a receipt failure when the wake also exhausts retries', async () => {

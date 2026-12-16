@@ -255,11 +255,17 @@ export async function executePendingExecution(
   }
   const result = await waitForBackgroundExecution(row, payload.executionMaxDuration ?? timeout.None)
 
-  const failureMessage = result.ok
+  const failure = result.ok
     ? undefined
-    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt)
-  await wakePendingExecutionUntilSuccessful(payload)
-  if (failureMessage) throw new AbortTaskRunError(failureMessage)
+    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt).catch(
+        async (error) => {
+          // Receipt settlement can fail after the child or its finalizer releases the slot.
+          if (await getProcessingPendingExecution(row.id)) throw error
+          return { error }
+        }
+      )
+  await wakeAfterRetirement(payload, typeof failure === 'object' ? failure : undefined)
+  if (typeof failure === 'string') throw new AbortTaskRunError(failure)
   return result.ok ? result.output : { success: true, skipped: 'not_processing' as const }
 }
 
