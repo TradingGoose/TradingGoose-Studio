@@ -821,9 +821,11 @@ describe('native subscription lifecycle', () => {
         record.stripeCustomerId = 'cus_replacement'
         throw Object.assign(new Error(), { code: 'resource_missing' })
       })
-      expect((await open()).status).toBe(404)
+      expect((await open()).status).toBe(200)
       expect(record.stripeCustomerId).toBe('cus_replacement')
-      expect(f.portal).not.toHaveBeenCalled()
+      expect(f.customerRetrieve).toHaveBeenLastCalledWith('cus_replacement')
+      expect(f.portal).toHaveBeenCalledOnce()
+      expect(f.portal.mock.lastCall![1]).toMatchObject({ customer: 'cus_replacement' })
       expect(f.customerCreate).not.toHaveBeenCalled()
     }
   )
@@ -2136,6 +2138,34 @@ it.each(unpaidModes)('retains usage after unpaid %s', async (mode) => {
   expect(f.mail).toHaveBeenCalledOnce()
 })
 
+it.each([null, 'cus_replacement'])(
+  'settles the canceled personal contract after the portal clears its Customer (now %s)',
+  async (replacement) => {
+    const { native, created, completed } = await checkoutFixture('user', false)
+    await native.expectDelivery(completed)
+    const key = usagePeriodKey(contract().metadata.usageSubscription)
+    ledger('user').currentPeriodCost = replacement ? '14' : '0'
+    f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+    expect((await openPortal()).status).toBe(404)
+    expect(f.tables.user[0].stripeCustomerId).toBeNull()
+    if (replacement) f.tables.user[0].stripeCustomerId = replacement
+
+    const cancel = deletionEvent(created)
+    await native.expectDelivery(cancel)
+    expect(contract()).toMatchObject({ billingTierId: 'tier_default', stripeSubscriptionId: null })
+    expect(contract().metadata.usageSettlements[key]).toMatchObject({
+      settled: true,
+      subscription: { stripeCustomerId: 'cus_personal' },
+    })
+    await native.expectDelivery(cancel)
+    expect(f.tables.user[0].stripeCustomerId).toBe(replacement)
+    expect(f.finalInvoices.map((invoice) => invoice.customer)).toEqual(
+      replacement ? ['cus_personal'] : []
+    )
+    expect(f.finalItems.map((item) => item.amount)).toEqual(replacement ? [400] : [])
+  }
+)
+
 it.each(['existing default', 'open', 'paid'])(
   'preserves usage on a delayed cancellation retry (%s)',
   async (retry) => {
@@ -2700,7 +2730,7 @@ const removeTeam = () =>
   )
 
 it.each([0, 8])(
-  'holds deletion between native cancellation and settlement of $%i overage',
+  'holds deletion until $%i overage settles and replays cancellation after team deletion',
   async (overage) => {
     const { native, created, completed } = await checkoutFixture('organization')
     await native.expectDelivery(completed)
@@ -2724,13 +2754,21 @@ it.each([0, 8])(
       expect(ledger('organization').currentPeriodCost).toBe(String(cost))
       expect(f.tables.organization).toHaveLength(1)
     })
-    await native.expectDelivery(deletionEvent(created))
-    expect(contract().metadata.usageSettlements[usagePeriodKey(captured)]).toMatchObject({
+    const cancellation = deletionEvent(created)
+    await native.expectDelivery(cancellation)
+    const receipt = () => contract().metadata.usageSettlements[usagePeriodKey(captured)]
+    expect(receipt()).toMatchObject({
       currentPeriodCost: cost,
       settled: true,
     })
-    expect(f.finalItems.map((item) => item.amount)).toEqual(overage ? [800] : [])
+    const settled = structuredClone(receipt())
     expect((await removeTeam()).status).toBe(200)
+    await native.expectDelivery(cancellation)
+    expect(f.tables.organization).toHaveLength(0)
+    expect(f.tables.organization_billing_ledger).toHaveLength(0)
+    expect(receipt()).toEqual(settled)
+    expect(f.finalItems.map((item) => item.amount)).toEqual(overage ? [800] : [])
+    expect(f.pay).toHaveBeenCalledTimes(overage ? 1 : 0)
   }
 )
 

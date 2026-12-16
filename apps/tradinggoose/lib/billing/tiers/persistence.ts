@@ -41,26 +41,27 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   if (items.length !== 1)
     throw new Error(`Stripe subscription ${remote.id} must have one tier price item`)
 
-  const team = tier.ownerType === 'organization'
-  const owner = team ? organization : user
-  const [reference] = await store
-    .select({ stripeCustomerId: owner.stripeCustomerId })
-    .from(owner)
-    .where(eq(owner.id, record.referenceId))
-    .limit(1)
-  if (!reference)
-    throw new Error(
-      `Subscription ${record.id} does not reference ${team ? 'an organization' : 'a user'}`
-    )
+  // Cancellation can be redelivered after Customer replacement or organization deletion.
+  let expectedCustomer = record.stripeCustomerId
+  if (source === 'deletion') {
+    if (record.referenceType !== tier.ownerType || record.stripeSubscriptionId !== remote.id)
+      throw new Error('Cancellation does not match the original subscription')
+  } else {
+    const team = tier.ownerType === 'organization'
+    const owner = team ? organization : user
+    const [reference] = await store
+      .select({ stripeCustomerId: owner.stripeCustomerId })
+      .from(owner)
+      .where(eq(owner.id, record.referenceId))
+      .limit(1)
+    if (!reference)
+      throw new Error(
+        `Subscription ${record.id} does not reference ${team ? 'an organization' : 'a user'}`
+      )
+    expectedCustomer = reference.stripeCustomerId
+  }
   const stripeCustomerId =
     typeof remote.customer === 'string' ? remote.customer : remote.customer.id
-  // Cancellation can precede a tier update. The original Customer still owns this contract's debt.
-  const closedTeam =
-    source === 'deletion' &&
-    team &&
-    record.referenceType === tier.ownerType &&
-    record.stripeSubscriptionId === remote.id
-  const expectedCustomer = closedTeam ? record.stripeCustomerId : reference.stripeCustomerId
   if (!stripeCustomerId || stripeCustomerId !== expectedCustomer)
     throw new Error('Subscription Customer does not match native canonical Customer')
 

@@ -6,8 +6,9 @@ import type { BillingReference } from '@/lib/billing/tiers'
 
 export async function getBillingCustomerId(
   stripe: Stripe,
-  { referenceId, referenceType }: BillingReference
-) {
+  reference: BillingReference
+): Promise<string | null | undefined> {
+  const { referenceId, referenceType } = reference
   const owner = referenceType === 'organization' ? organization : user
   const [record] = await db
     .select({ stripeCustomerId: owner.stripeCustomerId })
@@ -21,12 +22,13 @@ export async function getBillingCustomerId(
   } catch (error) {
     if ((error as Stripe.errors.StripeError)?.code !== 'resource_missing') throw error
   }
-  // Only native Checkout can replace this mapping. Keep any concurrent replacement.
-  await db
+  // If native Checkout replaced the mapping during retrieval, validate its Customer.
+  const [cleared] = await db
     .update(owner)
     .set({ stripeCustomerId: null, updatedAt: new Date() })
     .where(and(eq(owner.id, referenceId), eq(owner.stripeCustomerId, id)))
-  return null
+    .returning({ id: owner.id })
+  return cleared ? null : getBillingCustomerId(stripe, reference)
 }
 
 export function getStripeCustomerDefaultPaymentMethodId(customer: Stripe.Customer) {

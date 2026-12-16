@@ -38,9 +38,10 @@ const record = {
   stripeSubscriptionId: 'sub_stripe',
   stripeCustomerId: 'cus_previous',
 } as const
-const sync = (stripeSubscription = value(), source: 'update' | 'deletion' = 'update') =>
-  syncSubscriptionBillingTierFromStripeSubscription(record, stripeSubscription as never, db, source)
+const sync = (remote = value(), source: 'creation' | 'update' | 'deletion' = 'update') =>
+  syncSubscriptionBillingTierFromStripeSubscription(record, remote as never, db, source)
 it.each([
+  ['creation', record.stripeCustomerId],
   ['update', record.stripeCustomerId],
   ['deletion', 'customer_signed'],
 ] as const)('rejects the wrong team Customer for %s', async (source, customer) => {
@@ -55,16 +56,29 @@ it('uses the signed recurring price and canonical Customer', async () => {
     stripeCustomerId: 'customer_signed',
   })
 })
+it.each(['creation', 'update'] as const)('requires a live organization for %s', async (source) => {
+  f.rows[1] = []
+  await expect(sync(value(), source)).rejects.toThrow('does not reference an organization')
+  expect(f.set).not.toHaveBeenCalled()
+})
+it.each(['subscription', 'owner type'])('rejects a different %s on cancellation', async (field) => {
+  const remote = value()
+  if (field === 'subscription') remote.id = 'sub_other'
+  else {
+    remote.customer = record.stripeCustomerId
+    f.rows[0] = [{ ...tier, ownerType: 'user' }]
+  }
+  await expect(sync(remote, 'deletion')).rejects.toThrow('original subscription')
+  expect(f.set).not.toHaveBeenCalled()
+})
 it.each([
   ['unmapped', 'matched 0 billing tiers'],
   ['ambiguous', 'matched 2 billing tiers'],
   ['one-time', 'has no recurring price'],
   ['multi-item', 'one tier price item'],
-  ['non-organization', 'does not reference an organization'],
 ])('rejects %s subscription shape without persistence', async (kind, error) => {
   if (kind === 'unmapped') f.rows[0] = []
   if (kind === 'ambiguous') f.rows[0].push({ ...tier, id: 'tier_other' })
-  if (kind === 'non-organization') f.rows[1] = []
   const input =
     kind === 'one-time'
       ? value([item('price_monthly', false)])
