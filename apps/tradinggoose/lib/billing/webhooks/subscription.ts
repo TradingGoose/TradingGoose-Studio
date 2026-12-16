@@ -338,7 +338,8 @@ export async function handleSubscriptionDeleted(
         (type === 'overage_billing' && owner.stripeSubscriptionId === sub.stripeSubscriptionId)
       )
         await resetUsageForSubscription(sub, tx, receipt)
-      if (!owner) metadata.usageSubscription = undefined
+      // Personal restoration needs the outgoing identity even if a read beats the callback.
+      if (!owner && sub.referenceType === 'organization') metadata.usageSubscription = undefined
     }
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
   }

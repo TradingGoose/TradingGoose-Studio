@@ -4,6 +4,8 @@ import { idempotencyKey, verification } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
 import { type ModelUsageScope, recordModelUsage } from '@/lib/billing/model-usage'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
+import type { SubscriptionWithTier } from '@/lib/billing/tiers'
+import { matchesSubscriptionPeriod, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import {
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -90,15 +92,31 @@ export async function claimCopilotAdmission(
 }
 
 /** Permanent admissions only hold their payer while the matching turn owns the thread. */
-export async function hasLiveCopilotUsage(organizationId: string, tx: Pick<typeof db, 'select'>) {
+export async function hasLiveCopilotUsage(
+  target: string | SubscriptionWithTier,
+  tx: Pick<typeof db, 'select'>
+) {
+  const context = sql`(case when ${verification.id} like 'copilot:admission:%' then ${verification.value}::json->'billingContext' end)`
+  const captured = sql<SubscriptionWithTier>`${context}->'subscription'`
+  const team = typeof target === 'string'
   const admissions = await tx
-    .select({ id: verification.id, identifier: verification.identifier })
+    .select({
+      id: verification.id,
+      identifier: verification.identifier,
+      captured: team ? sql<null>`null` : captured,
+    })
     .from(verification)
-    .where(sql`case when ${verification.id} like 'copilot:admission:%' then
-      ${verification.value}::json->'billingContext'->'billingOwner'->>'organizationId' end = ${organizationId}`)
-  if (!admissions.length) return false
+    .where(
+      team
+        ? sql`${context}->'billingOwner'->>'organizationId' = ${target}`
+        : matchesSubscriptionPeriod(captured, target)
+    )
+  const threads = new Map<string, string>()
+  for (const row of admissions)
+    if (team || (row.captured && usagePeriodKey(row.captured) === usagePeriodKey(target)))
+      threads.set(row.id, row.identifier)
+  if (!threads.size) return false
   const workflows = await getNativeWorkflowsStore()
-  const threads = new Map(admissions.map(({ id, identifier }) => [id, identifier]))
   for (const runId of new Set(threads.values())) {
     const owner = await workflows.getRunOwnership({ runId })
     if (owner?.live && threads.get(receiptId('admission', owner.ownerId)) === runId) return true

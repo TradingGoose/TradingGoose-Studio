@@ -1222,17 +1222,10 @@ export async function handleStripeWebhookWithAuth(request: Request) {
         })
         const response = await scoped.handler(request)
         if (!response.ok) throw response
-        if (event.type === 'customer.subscription.deleted') {
-          if (lifecycle.nativeError) throw lifecycle.nativeError
-          return { response, send: await handleStripeSubscriptionDeleted(event.data.object, tx) }
-        }
         await lifecycle.pending
-        // Native retrieval errors are logged before the completion callback can be registered.
-        if (
-          lifecycle.nativeError &&
-          !lifecycle.pending &&
-          event.type === 'checkout.session.completed'
-        ) {
+        // Native hooks log exceptions before initialization. Deliberate skips only warn.
+        if (lifecycle.nativeError && !lifecycle.pending) {
+          if (event.type !== 'checkout.session.completed') throw lifecycle.nativeError
           const checkout = event.data.object
           const subscriptionId = checkout.metadata?.subscriptionId
           const referenceId = checkout.client_reference_id || checkout.metadata?.referenceId
@@ -1261,6 +1254,8 @@ export async function handleStripeWebhookWithAuth(request: Request) {
             }
           }
         }
+        if (event.type === 'customer.subscription.deleted')
+          lifecycle.send = await handleStripeSubscriptionDeleted(event.data.object, tx)
         return { response, send: lifecycle.send }
       },
       { isolationLevel: 'serializable' }

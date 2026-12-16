@@ -149,6 +149,28 @@ it.each(['complete', 'failure', 'recovery', 'rollback'])(
   }
 )
 
+it('serializes closeouts and still recovers remote work on reads after a billing failure', async () => {
+  const rows = ['first', 'second'].map((requestId) => ({
+    ...marker,
+    id: `document_processing:doc:${requestId}`,
+    payload: { ...payload, requestId, billingContext: { actorUserId: 'actor' } },
+  }))
+  selection.for.mockResolvedValueOnce(rows)
+  remoteRows.mockResolvedValueOnce([{ id: 'remote' }])
+  remoteRecovery.mockResolvedValueOnce(1)
+  let fail!: () => void
+  const first = new Promise<void>((_, reject) => {
+    fail = () => reject(new Error('billing pending'))
+  })
+  closeout.mockReturnValueOnce(first).mockResolvedValueOnce(undefined)
+  const read = recoverInterruptedDocumentsOnRead('kb')
+  await vi.waitFor(() => expect(closeout).toHaveBeenCalled())
+  fail()
+  expect(closeout).toHaveBeenCalledOnce()
+  await expect(read).resolves.toBe(3)
+  expect(closeout).toHaveBeenCalledTimes(2)
+})
+
 it('batches synchronous remote recovery for Retry and mode changes', async () => {
   const rows = [{ id: 'first' }, { id: 'second' }]
   remoteRows.mockResolvedValueOnce(rows)

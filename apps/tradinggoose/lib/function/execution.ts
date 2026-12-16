@@ -413,8 +413,8 @@ export async function executeFunctionRequest(
     }
 
     const transpiledCode = await transpileTypeScriptCode(resolvedCode)
-    const billingOwner = billingContext?.billingOwner
-    if (billingOwner?.type === 'organization') {
+    if (billingContext?.billingOwner.type === 'organization') {
+      const { billingOwner, subscription } = billingContext
       owner = functionOwner ??= startFunctionOwner()
       owner.active++
       await owner.ready
@@ -422,7 +422,10 @@ export async function executeFunctionRequest(
       activeFunctions.set(key, billingOwner.organizationId)
       registered = true
       const ownerId = owner.id
-      const result = { ownerId, billingContext: { billingOwner } }
+      const result = {
+        ownerId,
+        billingContext: { billingOwner, subscription: { ...subscription, metadata: null } },
+      }
       // Publish under the team lock, then let cancellation proceed during execution.
       const admitted = await db.transaction(async (tx) => {
         const [team] = await tx

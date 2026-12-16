@@ -25,6 +25,7 @@ import { ExecutionLogger } from './logger'
 import { hasUnsettledWorkflowUsage } from './logging-factory'
 
 const transactionContext = new AsyncLocalStorage<boolean>()
+const effectContext = vi.fn()
 
 const state = vi.hoisted(() => ({
   log: {} as Record<string, any>,
@@ -214,12 +215,19 @@ vi.mock('@/lib/billing/tiers', async (original) => ({
 vi.mock('@/lib/billing/core/billing', () => ({
   getBillingTierPricing: () => ({ usageAllowance: 100 }),
 }))
+function observeEffect(effect: typeof state.email) {
+  return async (...args: unknown[]) => {
+    effectContext(transactionContext.getStore())
+    return effect(...args)
+  }
+}
+
 vi.mock('@/lib/billing/core/usage', () => ({
   getUserUsageLimit: async () => 100,
-  maybeSendUsageThresholdEmail: state.email,
+  maybeSendUsageThresholdEmail: observeEffect(state.email),
 }))
 vi.mock('@/lib/billing/threshold-billing', () => ({
-  checkAndBillOverageThreshold: state.threshold,
+  checkAndBillOverageThreshold: observeEffect(state.threshold),
 }))
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: state.emit }))
 vi.mock('@/lib/logs/execution/snapshot/service', () => ({
@@ -324,10 +332,6 @@ beforeEach(async () => {
       throw new Error(`Workflow ${workflowId} not found`)
     return state.context
   })
-  for (const effect of [state.threshold, state.email])
-    effect.mockImplementation(async () => {
-      expect(transactionContext.getStore()).toBeUndefined()
-    })
   state.emit.mockResolvedValue(undefined)
   const empty = { totalCost: 0, currentPeriodCost: 0, totalTokensUsed: 0, totalApiCalls: 0 }
   state.ledgers = { user: { ...empty }, organization: { ...empty }, member: { ...empty } }
@@ -358,7 +362,10 @@ beforeEach(async () => {
   logger = new ExecutionLogger()
   await observe('native-initial')
 })
-afterEach(() => vi.useRealTimers().unstubAllGlobals())
+afterEach(() => {
+  vi.useRealTimers().unstubAllGlobals().unstubAllEnvs()
+  expect(effectContext).not.toHaveBeenCalledWith(true)
+})
 
 describe('durable native observations', () => {
   it.each(['queued', 'local', 'duplicate'])(
@@ -463,6 +470,7 @@ describe('durable native observations', () => {
   )(
     'settles completed retrieval after pre-response cancellation ($funding, unpriced=$unpriced)',
     async ({ funding, unpriced }) => {
+      vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
       const cancelled = new AbortController()
       const retrieval = { ...usageScope, purpose: 'embedding', model: 'native/embedding', funding }
       const scoring = { ...usageScope, model: 'native/scoring' }

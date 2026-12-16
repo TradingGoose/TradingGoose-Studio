@@ -178,6 +178,8 @@ function mockAcceptance() {
                 const invite = { email, role: 'member', status: decisions.get(id) ?? 'pending' }
                 return { where: () => ({ for: () => [invite] }) }
               }
+              if (table === member && !fields?.count && id === 'existing')
+                return { where: () => [{ organizationId: 'org' }] }
               if (table === workspaceInvitation)
                 return { where: () => [{ id, workspaceId: 'workspace' }] }
               return select(fields).from(table)
@@ -218,6 +220,17 @@ function mockAcceptance() {
   }
   return { accept, decisions, ledger }
 }
+
+it('reports duplicate membership before capacity on a full team', async () => {
+  const { accept, decisions, ledger } = mockAcceptance()
+  members = 3
+  const response = await accept('existing')
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({ error: 'You are already a member of this organization' })
+  expect(decisions.size).toBe(0)
+  expect(ledger).not.toHaveBeenCalled()
+  expect(f.grant).not.toHaveBeenCalled()
+})
 
 it('accepts an invitation reserved before subscription cancellation', async () => {
   const { accept, ledger } = mockAcceptance()

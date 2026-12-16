@@ -11,6 +11,11 @@ import Stripe from 'stripe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
 import { getPersonalBillingSnapshot } from '@/lib/billing/core/subscription'
+import {
+  getUserUsageData,
+  getUserUsageLimit,
+  getUserUsageLimitInfo,
+} from '@/lib/billing/core/usage'
 import { recordModelUsage } from '@/lib/billing/model-usage'
 import { EMPTY_BILLING_TIER_SUMMARY, getSubscriptionUsageAllowanceUsd } from '@/lib/billing/tiers'
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
@@ -80,10 +85,10 @@ function matching(table: string, condition: SQL | undefined, tables: Tables) {
   const matches = (row: Row, expression: string): boolean => {
     const measured = expression.includes("->>'accounted'")
     if (measured || expression.includes("->>'stripeSubscriptionId'")) {
-      if (measured && (!query.params.slice(0, 2).includes(row.namespace) || row.result?.accounted))
+      if (measured && (!query.params.slice(2, 4).includes(row.namespace) || row.result?.accounted))
         return false
       const sub = captured(row)
-      const [id, start] = query.params.slice(measured ? 2 : 0)
+      const [id, start] = query.params
       return (
         sub?.stripeSubscriptionId === id &&
         (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === start
@@ -141,6 +146,8 @@ function store(read: () => Tables, scope: string) {
       const rows = () => {
         if (lifecycle.getStore() && scope === 'global')
           throw new Error('Global DB read while transaction held')
+        if (f.failure === 'plans' && table === 'system_billing_tier')
+          throw new Error('Plan read failed')
         if (f.failure === 'recipients' && table === 'member' && fields?.email) {
           throw new Error('Recipient query failed')
         }
@@ -511,6 +518,10 @@ const event = (customer = 'cus_team', id = 'sub_stripe') =>
         },
       ],
     },
+  })
+const paidInvoice = (id: string) =>
+  stripeEvent('invoice.payment_succeeded', {
+    parent: { subscription_details: { subscription: id } },
   })
 const failedInvoice = (sub: Stripe.Subscription, attempt_count: number, details?: Row) =>
   stripeEvent('invoice.payment_failed', {
@@ -1127,7 +1138,7 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
   const retrieval = ['retrieve-client', 'retrieve-metadata', 'retrieve-client-precedence']
   it.each([
     ...(['created', 'updated'] as const).flatMap((source) =>
-      owners.flatMap((owner) => failures(source, owner, 'usage', 'commit'))
+      owners.flatMap((owner) => failures(source, owner, 'plans', 'usage', 'commit'))
     ),
     ...failures('checkout', 'user', 'usage', 'commit'),
     ...owners.flatMap((owner) => failures('checkout', owner, ...retrieval)),
@@ -1302,8 +1313,7 @@ it.each(owners)('BR1 binds %s updates preceding Checkout to both prepared IDs', 
   )
   expect(f.tables).toEqual(before)
   stripeObject(invalid).metadata = {}
-  // The default user row has no Customer to match. The prepared team row does.
-  await native.expectDelivery(updateEvent(invalid), owner === 'user' ? 200 : 500)
+  await native.expectDelivery(updateEvent(invalid), 500)
   expect(f.tables).toEqual(before)
   await native.expectDelivery([updateEvent(created), created, completed, updateEvent(created)])
   expectNativeSubscription(owner, stripeObject(created))
@@ -1342,9 +1352,9 @@ it('BR1 selects the new personal contract beside onboarding without duplicate Ch
 
 describe('H1–H2 actual native handler isolation and completion acknowledgment', () => {
   it('H1 scoped webhook and OAuth initialization leave global hooks and profile Stripe effects isolated', async () => {
-    expect(
-      existsSync(new URL('../../../app/api/auth/stripe/webhook/route.ts', import.meta.url))
-    ).toBe(false)
+    expect(existsSync(new URL('../../app/api/auth/stripe/webhook/route.ts', import.meta.url))).toBe(
+      false
+    )
     f.tables.organization[0].stripeCustomerId = 'cus_team'
     const context = await configuredAuth.$context
     const loginAuth = betterAuth({
@@ -1534,7 +1544,7 @@ function setupTeamWorkspace() {
   ]
 }
 
-it.each(owners)('provisions a delayed %s creation from the live active contract', async (owner) => {
+it.each(owners)('retries a missing-row %s update after delayed native creation', async (owner) => {
   const { native, value, sub } = await creation(owner)
   const delayed = structuredClone(value)
   stripeObject(delayed).status = 'incomplete'
@@ -1542,7 +1552,9 @@ it.each(owners)('provisions a delayed %s creation from the live active contract'
   item.current_period_end += 100
   if (owner === 'organization') item.quantity = 6
   const updated = updateEvent(value)
-  if (owner === 'user') await native.expectDelivery(updated)
+  await native.expectDelivery(updated, 500)
+  expect(f.tables.subscription).toHaveLength(0)
+  expectNoWritesOrMail()
   f.retrieve.mockRejectedValueOnce(new Error('Subscription retrieval timed out'))
   await native.expectDelivery(delayed, 500)
   expect(f.tables.subscription).toHaveLength(0)
@@ -1550,7 +1562,9 @@ it.each(owners)('provisions a delayed %s creation from the live active contract'
   await native.expectDelivery(delayed)
   expectNativeSubscription(owner, sub)
   ledger(owner).currentPeriodCost = '4'
+  f.retrieve.mockClear()
   await native.expectDelivery([delayed, updated])
+  expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(sub.id)
   expect(ledger(owner).currentPeriodCost).toBe('4')
   expect(f.mail).toHaveBeenCalledTimes(owner === 'user' ? 1 : 2)
 })
@@ -1797,9 +1811,9 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       if (kind === 'invalid-signature') f.failure = 'signature'
       const before = structuredClone(f.tables)
       f.writes.mockClear()
-      const response = await native.deliver(updated)
-      expect(response.status).toBe(
-        kind === 'invalid-signature' ? 400 : kind === 'unmapped-single-item' ? 500 : 200
+      await native.expectDelivery(
+        updated,
+        kind === 'invalid-signature' ? 400 : kind === 'unmapped-items' ? 200 : 500
       )
       expect(f.tables).toEqual(before)
       expectNoWritesOrMail()
@@ -1893,7 +1907,7 @@ it.each(owners)(
 it.each(owners)('reconciles %s payment and active recovery in either order', async (owner) => {
   const { native, sub, value } = await paidContract(owner === 'user' ? 'user' : 'pooled')
   const parent = { subscription_details: { subscription: sub.id } }
-  const paid = stripeEvent('invoice.payment_succeeded', { parent })
+  const paid = paidInvoice(sub.id)
   const failed = failedInvoice(sub, 2)
   const update = updateEvent(value)
   f.mail.mockClear()
@@ -1936,9 +1950,16 @@ it.each([false, true])('retains default usage on unpaid recovery (PAYG %s)', asy
   await native.expectDelivery(completed)
   const sub = stripeObject(created)
   Object.assign(ledger('user'), { currentPeriodCost: '4', billedOverageThisPeriod: '1' })
+  const failed = failedInvoice(sub, 2)
   sub.status = 'unpaid'
-  await native.expectDelivery(updateEvent(created))
+  await native.expectDelivery([failed, updateEvent(created)])
   const userId = 'user_123'
+  expect(await checkServerSideUsageLimits({ userId })).toMatchObject({
+    isExceeded: false,
+    limit: 7,
+  })
+  await native.expectDelivery([failed, paidInvoice(sub.id)])
+  expect(ledger('user').billingBlocked).toBe(false)
   const billingContext = await resolveWorkspaceBillingContext({ actorUserId: userId })
   expect(billingContext.subscription?.stripeSubscriptionId).toBeNull()
   const charge = { userId, billingContext, cost: 2, reason: 'default work' }
@@ -1981,7 +2002,13 @@ it.each(['existing default', 'open', 'paid'])(
         currentPeriodCost: fail ? '14' : '4',
         customUsageLimit: '50',
       })
+      await native.expectDelivery(failedInvoice(stripeObject(created), 2))
+      expect(ledger('user').billingBlocked).toBe(true)
       await native.expectDelivery(deletionEvent(created), fail ? 400 : 200)
+      expect(await checkServerSideUsageLimits({ userId: 'user_123' })).toMatchObject({
+        isExceeded: false,
+        limit: Number(grant),
+      })
       if (fail) {
         expect(f.finalInvoices).toMatchObject([{ status: 'open', auto_advance: true }])
         updateInvoice('final_0', { status: retry, auto_advance: false })
@@ -2072,11 +2099,7 @@ it.each(['pooled', 'individual'] as const)(
       await native.expectDelivery(failedInvoice(loser, 2))
       expect(await limits()).toMatchObject({ currentUsage: count, isExceeded: false })
       await native.expectDelivery(failedInvoice(winner, 2))
-      const paid = (id: string) =>
-        stripeEvent('invoice.payment_succeeded', {
-          parent: { subscription_details: { subscription: id } },
-        })
-      await native.expectDelivery([paid(loser.id), updateEvent(tie ? other : value)])
+      await native.expectDelivery([paidInvoice(loser.id), updateEvent(tie ? other : value)])
       expect((await limits()).isExceeded).toBe(true)
       f.finalInvoices = ['open', 'uncollectible'].map((status) => ({
         status,
@@ -2084,12 +2107,12 @@ it.each(['pooled', 'individual'] as const)(
         amount_remaining: 100,
         parent: { subscription_details: { subscription: winner.id } },
       }))
-      await native.expectDelivery(paid(winner.id))
+      await native.expectDelivery(paidInvoice(winner.id))
       f.finalInvoices.shift()
       await native.expectDelivery(updateEvent(tie ? value : other))
       expect((await limits()).isExceeded).toBe(true)
       f.finalInvoices = []
-      await native.expectDelivery(paid(winner.id))
+      await native.expectDelivery(paidInvoice(winner.id))
       expect((await limits()).isExceeded).toBe(false)
     }
     if (tie) {
@@ -2273,18 +2296,47 @@ async function editAllowance(tier: Row, includedUsageLimitUsd: number) {
 }
 
 it('reports the repaired grant and ledger in the first read of a canceled native default row', async () => {
-  const { native, completed } = await checkoutFixture()
+  const { native, created, completed } = await checkoutFixture()
+  const subscription = contract().metadata.usageSubscription
+  const admitted = { subscription, currentUsage: 3, onboardingAllowanceUsd: 10 }
   await native.expectDelivery(completed)
-  contract().status = 'canceled'
   Object.assign(ledger('user'), { currentPeriodCost: '4', customUsageLimit: '50' })
-  expect(await getPersonalBillingSnapshot('user_123')).toMatchObject({
+  const key = usagePeriodKey(contract().metadata.usageSubscription)
+  let firstRead
+  f.afterCommit.mockImplementation(async () => {
+    if (!contract().metadata.usageSettlements?.[key]?.settled) return
+    f.afterCommit.mockReset()
+    firstRead = await getPersonalBillingSnapshot('user_123')
+  })
+  await native.expectDelivery(deletionEvent(created))
+  expect(firstRead).toMatchObject({
     subscription: { stripeSubscriptionId: null },
     currentPeriodCost: 0,
     limit: 7,
     isExceeded: false,
   })
   expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('7')
+  expect(await getUserUsageData('user_123', admitted)).toMatchObject({
+    currentUsage: 3,
+    limit: 10,
+    billingPeriodStart: admitted.subscription.periodStart,
+  })
 })
+it.each([
+  { read: getUserUsageData, expected: expect.objectContaining({ currentUsage: 0, limit: 7 }) },
+  {
+    read: getUserUsageLimitInfo,
+    expected: expect.objectContaining({ currentLimit: 7, minimumLimit: 7 }),
+  },
+  { read: getUserUsageLimit, expected: 7 },
+])('reads post-restoration stats in $read.name', async ({ read, expected }) => {
+  const { native, completed } = await checkoutFixture()
+  await native.expectDelivery(completed)
+  contract().status = 'canceled'
+  Object.assign(ledger('user'), { currentPeriodCost: '4', customUsageLimit: '50' })
+  expect(await read('user_123')).toEqual(expected)
+})
+
 it('keeps cumulative sub-cent usage without reporting a phantom threshold invoice', async () => {
   const { userId, admit } = await paidContract('user')
   const billingContext = await admit()

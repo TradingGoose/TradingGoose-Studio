@@ -60,43 +60,27 @@ export async function checkServerSideUsageLimits(params: {
   try {
     const { billingEnabled } = await getResolvedBillingSettings()
 
-    if (params.billingContext === null || (!params.billingContext && !billingEnabled)) {
-      return {
-        isExceeded: false,
-        currentUsage: 0,
-        limit: Number.MAX_SAFE_INTEGER,
-      }
-    }
-
-    logger.info('Server-side checking usage limits for user', {
-      userId,
-      workspaceId,
-      workflowId,
-    })
+    if (params.billingContext === null || (!params.billingContext && !billingEnabled))
+      return { isExceeded: false, currentUsage: 0, limit: Number.MAX_SAFE_INTEGER }
 
     const billingContext =
       params.billingContext ??
       (workflowId
         ? await resolveWorkflowBillingContext({ workflowId, actorUserId: userId })
         : workspaceId
-          ? await resolveWorkspaceBillingContext({
-              workspaceId,
-              actorUserId: userId,
-            })
+          ? await resolveWorkspaceBillingContext({ workspaceId, actorUserId: userId })
           : null)
 
     const payer = billingContext?.billingUserId ?? userId
     const sub = billingContext?.subscription
     const owner = billingContext?.billingOwner
     if (!sub && owner?.type !== 'organization') {
-      const [usage, [stats]] = await Promise.all([
-        getUserUsageData(payer),
-        db
-          .select({ billingBlocked: userStats.billingBlocked })
-          .from(userStats)
-          .where(eq(userStats.userId, payer))
-          .limit(1),
-      ])
+      const usage = await getUserUsageData(payer)
+      const [stats] = await db
+        .select({ billingBlocked: userStats.billingBlocked })
+        .from(userStats)
+        .where(eq(userStats.userId, payer))
+        .limit(1)
       return usageStatus(usage.currentUsage, usage.limit, stats?.billingBlocked)
     }
 

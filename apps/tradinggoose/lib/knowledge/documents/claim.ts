@@ -12,8 +12,10 @@ import type {
   PendingExecutionClaim,
   PendingExecutionTransaction,
 } from '@/lib/execution/pending-execution'
+import { createLogger } from '@/lib/logs/console/logger'
 import { lockWorkspaceWriteAccess } from '@/lib/yjs/server/revocation-fence'
 
+const logger = createLogger('DocumentRecovery')
 const READ_RECOVERY_INTERVAL_SECONDS = 30
 const readRecoveries = new Map<string, Promise<number>>()
 
@@ -286,12 +288,14 @@ async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: stri
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
     return rows
   })
-  const results = await Promise.allSettled(
-    retired.map((row) => closeDocumentUsage(boundPayload(row)?.billingContext))
-  )
-  const failure = results.find((result) => result.status === 'rejected')
-  if (failure) throw failure.reason
-  return retired.length
+  let failure: { error: unknown } | undefined
+  for (const row of retired)
+    try {
+      await closeDocumentUsage(boundPayload(row)?.billingContext)
+    } catch (error) {
+      failure ??= { error }
+    }
+  return { recovered: retired.length, failure }
 }
 
 async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: string) {
@@ -310,7 +314,8 @@ async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: str
 }
 
 export async function recoverInterruptedDocuments(knowledgeBaseId?: string, documentId?: string) {
-  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  const { recovered, failure } = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  if (failure) throw failure.error
   return recovered + (await recoverRemoteDocuments(knowledgeBaseId, documentId))
 }
 
@@ -318,7 +323,9 @@ export async function recoverInterruptedDocumentsOnRead(
   knowledgeBaseId: string,
   documentId?: string
 ) {
-  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  const { recovered, failure } = await recoverLocalDocuments(knowledgeBaseId, documentId)
+  if (failure)
+    logger.warn('Retired document billing pending cleanup', { knowledgeBaseId, ...failure })
   const key = `knowledge:document-recovery:${knowledgeBaseId}`
   const pending = readRecoveries.get(key)
   if (pending) return recovered + (await pending)

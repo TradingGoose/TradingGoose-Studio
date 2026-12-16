@@ -129,6 +129,7 @@ const context: ExecutionContext = {
 beforeEach(() => {
   managedServices.credentials.openai = { defaultApiKey: 'fixture-key' }
   vi.stubEnv('INTERNAL_API_SECRET', 'test-internal-signing-secret-123456')
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
   vi.clearAllMocks()
   boundary.requests.length = 0
   boundary.finishReason = 'stop'

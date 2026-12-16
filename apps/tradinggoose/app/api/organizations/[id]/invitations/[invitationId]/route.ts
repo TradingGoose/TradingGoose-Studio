@@ -118,22 +118,22 @@ export async function PUT(
             )
           }
 
-          const seats = await validateSeatAvailability(organizationId, 'accept', tx)
-          if (!seats.canInvite) return NextResponse.json({ error: seats.reason }, { status: 409 })
-
           const memberships = await tx
             .select({ organizationId: member.organizationId })
             .from(member)
             .where(eq(member.userId, session.user.id))
 
-          if (memberships.length > 0) {
-            if (memberships.some((m) => m.organizationId === organizationId)) {
-              return NextResponse.json(
-                { error: 'You are already a member of this organization' },
-                { status: 400 }
-              )
-            }
+          if (memberships.some((m) => m.organizationId === organizationId)) {
+            return NextResponse.json(
+              { error: 'You are already a member of this organization' },
+              { status: 400 }
+            )
+          }
 
+          const seats = await validateSeatAvailability(organizationId, 'accept', tx)
+          if (!seats.canInvite) return NextResponse.json({ error: seats.reason }, { status: 409 })
+
+          if (memberships.length > 0) {
             await tx
               .update(invitation)
               .set({ status: 'rejected' })

@@ -84,11 +84,25 @@ const camel = (key: string) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase(
 const matches = (row: any, condition?: SQL) => {
   if (!condition) return true
   const query = dialect.sqlToQuery(condition)
-  if (query.sql.includes('copilot:admission:%'))
-    return (
-      row.id.startsWith('copilot:admission:') &&
-      JSON.parse(row.value).billingContext?.billingOwner.organizationId === query.params[0]
+  const period = query.sql.includes("->>'stripeSubscriptionId'")
+  if (query.sql.includes('copilot:admission:%')) {
+    if (!row.id.startsWith('copilot:admission:')) return false
+    if (!period)
+      return JSON.parse(row.value).billingContext?.billingOwner.organizationId === query.params[0]
+  }
+  if (period) {
+    const sub = contextOf(row)?.subscription
+    if (
+      sub?.stripeSubscriptionId !== query.params[0] ||
+      (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) !== query.params[1]
     )
+      return false
+    if (row.namespace !== 'function-admission')
+      return (
+        !row.namespace ||
+        (query.params.slice(2, 4).includes(row.namespace) && row.result.accounted === false)
+      )
+  }
   if (query.sql.includes("->'billing'->>'pendingExecutionId'"))
     return (
       Boolean(row.endedAt) &&
@@ -125,7 +139,8 @@ const matches = (row: any, condition?: SQL) => {
   if (query.sql.includes('not pg_try_advisory_xact_lock')) {
     const [first, ...params] = query.params
     const cleanup = query.sql.includes('"created_at" <')
-    if (!cleanup && row.result?.billingContext?.billingOwner?.organizationId !== first) return false
+    if (!cleanup && !period && row.result?.billingContext?.billingOwner?.organizationId !== first)
+      return false
     if (row.namespace !== 'function-admission')
       return (
         !cleanup &&
@@ -151,21 +166,6 @@ const matches = (row: any, condition?: SQL) => {
     )
   if (query.sql.includes("->>'settled' = 'false'"))
     return row.namespace === query.params[0] && row.result.settled === false
-  if (query.sql.includes("->>'stripeSubscriptionId'")) {
-    const measured = query.sql.includes("->>'accounted'")
-    if (measured && (!query.params.slice(0, 2).includes(row.namespace) || row.result.accounted))
-      return false
-    const [id, start] = query.params.slice(measured ? 2 : 0)
-    const sub = (
-      row.payload?.billingContext ??
-      row.executionData?.billing?.context ??
-      row.result?.billingContext
-    )?.subscription
-    return (
-      sub?.stripeSubscriptionId === id &&
-      (sub.periodStart ? new Date(sub.periodStart).toISOString() : null) === start
-    )
-  }
   if (query.sql.includes('exists (select 1 from "knowledge_base"'))
     return (
       row.id === query.params[0] &&
@@ -177,10 +177,15 @@ const matches = (row: any, condition?: SQL) => {
   const terms = [...query.sql.matchAll(/"(\w+)"\."(\w+)" = \$(\d+)/g)]
   return terms.every(([, , field, n]) => row[camel(field)] === query.params[Number(n) - 1])
 }
+const contextOf = (row: any) =>
+  row.id?.startsWith('copilot:admission:')
+    ? JSON.parse(row.value).billingContext
+    : (row.payload?.billingContext ??
+      row.executionData?.billing?.context ??
+      row.result?.billingContext)
 function project(row: any, fields?: Record<string, any>) {
   if (!fields) return structuredClone(row)
-  const billingContext =
-    row.payload?.billingContext ?? row.executionData?.billing?.context ?? row.result?.billingContext
+  const billingContext = contextOf(row)
   const expressions: Record<string, unknown> = {
     billingContext,
     captured: billingContext?.subscription,
@@ -722,7 +727,7 @@ it.each([0, 2])(
       billingScopeType: 'organization',
       payload: { billingContext: context },
     })
-    await expect(cancel()).rejects.toThrow('unfinished work')
+    await expectPendingCancellation()
     await accrueUserUsageCost({
       userId: 'actor',
       cost,
@@ -804,7 +809,7 @@ it.each([false, true])(
           trigger: { data: { queuedExecution: metadata } },
         },
       })
-    await expect(cancel()).rejects.toThrow('unfinished work')
+    await expectPendingCancellation()
     f.tables.pending_execution.push({
       id: 'sibling',
       executionType: 'workflow',
@@ -845,7 +850,7 @@ it.each(['invoice acknowledgement', 'payment', 'payment acknowledgement'])(
   async (failure) => {
     const context: any = actorContext()
     f.tables.pending_execution.push({ id: 'pending', payload: { billingContext: context } })
-    await expect(cancel()).rejects.toThrow('unfinished work')
+    await expectPendingCancellation()
     f.failure = failure
     await expect(
       completePendingExecution({ pendingExecutionId: 'pending', wake: false })
@@ -994,8 +999,7 @@ it('does not close a measured workflow receipt whose ledger settlement failed', 
     endedAt: new Date(),
     executionData: { billing },
   })
-  await expect(cancel()).rejects.toThrow('unfinished work')
-  expect(f.invoices).toEqual([])
+  await expectPendingCancellation()
   await checkAndBillOverageThreshold({ userId: 'actor', billingContext: billing.context as any })
   expect(receipt().settled).toBe(false)
   f.tables.workflow_execution_logs[0].executionData.billing.accountedCost = 1
@@ -1186,6 +1190,16 @@ const fence = {
   generation: 1,
 }
 const allowCopilot = () => handleCopilotWorkerOperation(copilot, 'usage.allow', { fence })
+async function expectPendingCancellation() {
+  await expect(cancel()).rejects.toThrow('unfinished work')
+  const { subscription: sub, settled } = receipt()
+  expect(settled).toBe(false)
+  expect(f.invoices).toHaveLength(0)
+  await assertSubscriptionWorkSettled({ ...sub, stripeSubscriptionId: 'sub_other' }, db)
+  await assertSubscriptionWorkSettled({ ...sub, periodStart: new Date(0) }, db)
+  const tier = { ...sub.tier, includedUsageLimitUsd: '99' }
+  await assertSubscriptionWorkSettled({ ...sub, tier }, db)
+}
 async function admitCopilot() {
   await claimCopilotAdmission(
     { ...copilot, scope: copilotScope },
@@ -1204,8 +1218,9 @@ async function admitCopilot() {
 it('releases an expired unmeasured Copilot admission and refuses work after payer deletion', async () => {
   f.context = teamContext()
   await admitCopilot()
-  await cancel()
+  await expectPendingCancellation()
   f.live = false
+  await cleanupExpiredIdempotencyKeys()
   await expect(canDelete()).resolves.toBeUndefined()
   expect(f.payerLock).toHaveBeenLastCalledWith('no key update')
   f.payerLock.mockImplementationOnce((mode) => {
@@ -1231,8 +1246,7 @@ it.each([
       totalCopilotTokens: 0,
     })
     await admitCopilot()
-    await cancel()
-    expect(receipt().settled).toBe(true)
+    await expectPendingCancellation()
     await expect(canDelete()).rejects.toThrow('unfinished work')
     f.failure = 'commit'
     await expect(copilotRecord()).rejects.toThrow('commit failed')
@@ -1256,7 +1270,10 @@ it.each(['payment', 'commit', 'duplicate', 'partial', 'unavailable', 'disabled']
   async (mode) => {
     f.context = mode === 'disabled' ? null : actorContext()
     await admitCopilot()
-    await cancel()
+    if (f.context) await expectPendingCancellation()
+    else await cancel()
+    f.live = false
+    await cleanupExpiredIdempotencyKeys()
     // The original period is retained on a row now serving a different live contract.
     Object.assign(f.tables.subscription[0], {
       stripeSubscriptionId: 'sub_new',
@@ -1399,8 +1416,7 @@ it.each(
     f.runtime.mockReturnValueOnce(runtime.promise)
     const work = executeFunctionRequest(standalone)
     await vi.waitFor(() => expect(f.tables.idempotency_key[0]?.result.started).toBeTruthy())
-    await cancel()
-    expect(receipt()).toMatchObject({ settled: true, billedOverage: 8 })
+    await expectPendingCancellation()
     const [[, disconnect]] = f.owners
     disconnect()
     const [row] = f.tables.idempotency_key
@@ -1409,6 +1425,8 @@ it.each(
     expect(await purge()).toBe(0)
     activeFunctions.delete(row.key) // A second process has no in-memory owner.
     expect(await purge()).toBe(1)
+    await cleanupExpiredIdempotencyKeys()
+    expect(receipt()).toMatchObject({ settled: true, billedOverage: 8 })
     await expect(canDelete()).resolves.toBeUndefined()
     if (deletionFirst) {
       f.tables.organization = []
@@ -1638,7 +1656,7 @@ it.each(['live ledger', 'original period', 'customer'])(
   async (fault) => {
     f.context = standaloneTeam()
     f.runtime.mockImplementationOnce(async () => {
-      await cancel()
+      await expectPendingCancellation()
       if (fault === 'live ledger') f.tables.organization_billing_ledger = []
       if (fault === 'original period') receipt().subscription.periodStart = new Date(0)
       if (fault === 'customer') receipt().subscription.stripeCustomerId = 'replacement'
@@ -1691,8 +1709,7 @@ it.each([
       expect(f.owners.size, 'live calls share one workload lock').toBe(1)
       const [[originalOwner, disconnect]] = f.owners
       vi.setSystemTime(Date.now() + 240_000)
-      await cancel()
-      expect(receipt().settled).toBe(true)
+      await expectPendingCancellation()
       await expect(canDelete()).rejects.toThrow('unfinished work')
       await vi.advanceTimersByTimeAsync(240_000)
       disconnect()
@@ -1754,7 +1771,8 @@ it.each([
           expect(result).toMatchObject({ cost: charge, accounted: true, settled: true })
       const total = 1 + (charge ?? 0) * calls.length
       expect(Number(f.tables.organization_billing_ledger[0].totalCost)).toBe(total)
-      expect(receipt().currentPeriodCost).toBe(total)
+      if (!charge) await cleanupExpiredIdempotencyKeys()
+      expect(receipt()).toMatchObject({ currentPeriodCost: total, settled: true })
       await expect(canDelete()).resolves.toBeUndefined()
       expect(f.owners.size).toBe(0)
     } finally {
@@ -1844,7 +1862,7 @@ it.each(
     })
     f.tables.workflow = []
     f.failure = ''
-    await expect(cancel()).rejects.toThrow('unfinished work')
+    await expectPendingCancellation()
     if (team) {
       // Isolate the measured-result hold from the retained-period hold.
       receipt().settled = true
@@ -2018,8 +2036,7 @@ it.each([undefined, 'parallel-2', 'approval-2', 'canceled-block', 'canceled-appr
         f.tables.workspace = []
         f.tables.workflow_execution_logs[0].endedAt = new Date()
         await executionLogger.settleWorkflowExecutionUsage(ctx.executionId)
-        await cancel()
-        expect(receipt().settled).toBe(true)
+        await expectPendingCancellation()
         await expect(canDelete()).rejects.toThrow('unfinished work')
         return savedOutput
       })

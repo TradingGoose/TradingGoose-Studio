@@ -342,47 +342,47 @@ export function unaccountedUsage() {
   )
 }
 
+export function matchesSubscriptionPeriod(captured: SQL, sub: SubscriptionWithTier) {
+  const start = sub.periodStart ? new Date(sub.periodStart).toISOString() : null
+  return sql`${captured}->>'stripeSubscriptionId' = ${sub.stripeSubscriptionId} and ${captured}->>'periodStart' is not distinct from ${start}`
+}
+
 export async function assertSubscriptionWorkSettled(
   sub: SubscriptionWithTier,
   tx: Pick<UsageTransaction, 'select'>
 ) {
-  const pending = await tx
-    .select({
-      captured: sql<SubscriptionWithTier>`${pendingExecution.payload}->'billingContext'->'subscription'`,
-    })
+  const sameContract = ({ captured }: { captured: SubscriptionWithTier }) =>
+    usagePeriodKey(captured) === usagePeriodKey(sub)
+  const pending = sql<SubscriptionWithTier>`${pendingExecution.payload}->'billingContext'->'subscription'`
+  const log = sql<SubscriptionWithTier>`${workflowExecutionLogs.executionData}->'billing'->'context'->'subscription'`
+  const charge = sql<SubscriptionWithTier>`${idempotencyKey.result}->'billingContext'->'subscription'`
+  const jobs = await tx
+    .select({ captured: pending })
     .from(pendingExecution)
-    .where(
-      sql`${pendingExecution.payload}->'billingContext'->'subscription'->>'stripeSubscriptionId' = ${sub.stripeSubscriptionId} and ${pendingExecution.payload}->'billingContext'->'subscription'->>'periodStart' is not distinct from ${sub.periodStart ? new Date(sub.periodStart).toISOString() : null}`
-    )
+    .where(matchesSubscriptionPeriod(pending, sub))
+  if (jobs.some(sameContract)) throw new UnsettledSubscriptionWorkError()
   const logs = await tx
     .select({
-      captured: sql<SubscriptionWithTier>`${workflowExecutionLogs.executionData}->'billing'->'context'->'subscription'`,
+      captured: log,
       endedAt: workflowExecutionLogs.endedAt,
       executionData: workflowExecutionLogs.executionData,
     })
     .from(workflowExecutionLogs)
-    .where(
-      sql`${workflowExecutionLogs.executionData}->'billing'->'context'->'subscription'->>'stripeSubscriptionId' = ${sub.stripeSubscriptionId} and ${workflowExecutionLogs.executionData}->'billing'->'context'->'subscription'->>'periodStart' is not distinct from ${sub.periodStart ? new Date(sub.periodStart).toISOString() : null}`
-    )
-  const measurements = await tx
-    .select({
-      captured: sql<SubscriptionWithTier>`${idempotencyKey.result}->'billingContext'->'subscription'`,
-    })
+    .where(matchesSubscriptionPeriod(log, sub))
+  if (logs.filter(sameContract).some(hasUnsettledWorkflowUsage))
+    throw new UnsettledSubscriptionWorkError()
+
+  // A finishing turn publishes its measurement before it releases ownership.
+  const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
+  if (await hasLiveCopilotUsage(sub, tx)) throw new UnsettledSubscriptionWorkError()
+  const { liveFunctionAdmission } = await import('@/lib/execution/pending-execution')
+  const charges = await tx
+    .select({ captured: charge })
     .from(idempotencyKey)
     .where(
-      and(
-        unaccountedUsage(),
-        sql`${idempotencyKey.result}->'billingContext'->'subscription'->>'stripeSubscriptionId' = ${sub.stripeSubscriptionId} and ${idempotencyKey.result}->'billingContext'->'subscription'->>'periodStart' is not distinct from ${sub.periodStart ? new Date(sub.periodStart).toISOString() : null}`
-      )
+      and(matchesSubscriptionPeriod(charge, sub), or(unaccountedUsage(), liveFunctionAdmission()))
     )
-  const sameContract = ({ captured }: { captured: SubscriptionWithTier }) =>
-    usagePeriodKey(captured) === usagePeriodKey(sub)
-  if (
-    pending.some(sameContract) ||
-    measurements.some(sameContract) ||
-    logs.filter(sameContract).some(hasUnsettledWorkflowUsage)
-  )
-    throw new UnsettledSubscriptionWorkError()
+  if (charges.some(sameContract)) throw new UnsettledSubscriptionWorkError()
 }
 
 /** Find retained periods after native personal-row reuse without changing its current contract. */

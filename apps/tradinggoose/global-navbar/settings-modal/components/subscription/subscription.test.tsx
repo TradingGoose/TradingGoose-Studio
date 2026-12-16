@@ -225,6 +225,17 @@ describe('Subscription billing subject', () => {
     }
   )
 
+  it.each(['fetch', 'body'])('ignores team portal cancellation during %s', async (stage) => {
+    const controller = new AbortController()
+    const abort = async () => {
+      controller.abort()
+      controller.signal.throwIfAborted()
+    }
+    vi.stubGlobal('fetch', stage === 'fetch' ? abort : async () => ({ json: abort }))
+    await expect(openBillingPortal('team', controller.signal)).resolves.toBeUndefined()
+    expect(controller.signal.aborted).toBe(true)
+  })
+
   it('opens subscription settings only when the personal Customer is missing', async () => {
     const event = vi.fn()
     const missing = 'Billing customer not found'
