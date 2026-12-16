@@ -204,7 +204,7 @@ export async function handleSubscriptionCreated(
       native,
       current ?? incoming,
       tx,
-      firstCreation
+      firstCreation ? 'creation' : 'update'
     )
     const { tier } = synced
     const record = { ...native, ...synced }
@@ -374,7 +374,7 @@ export async function handleStripeSubscriptionDeleted(
         await db.transaction(async (tx) => {
           const row = await lockSubscription(tx, current.id)
           if (row?.stripeSubscriptionId === remote.id)
-            await syncSubscriptionBillingTierFromStripeSubscription(row, remote, tx)
+            await syncSubscriptionBillingTierFromStripeSubscription(row, remote, tx, 'deletion')
         })
       await settleUsagePeriods(await getSubscriptionUsagePeriods(remote.id))
     } finally {

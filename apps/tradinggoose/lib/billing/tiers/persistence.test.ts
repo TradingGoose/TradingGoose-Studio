@@ -31,12 +31,22 @@ beforeEach(() => {
   }))
   f.set.mockReturnValue({ where: async () => {} })
 })
-const sync = (stripeSubscription = value()) =>
-  syncSubscriptionBillingTierFromStripeSubscription(
-    { id: 'sub_local', referenceId: 'org_team' },
-    stripeSubscription as never,
-    db
-  )
+const record = {
+  id: 'sub_local',
+  referenceId: 'org_team',
+  referenceType: 'organization',
+  stripeSubscriptionId: 'sub_stripe',
+  stripeCustomerId: 'cus_previous',
+} as const
+const sync = (stripeSubscription = value(), source: 'update' | 'deletion' = 'update') =>
+  syncSubscriptionBillingTierFromStripeSubscription(record, stripeSubscription as never, db, source)
+it.each([
+  ['update', record.stripeCustomerId],
+  ['deletion', 'customer_signed'],
+] as const)('rejects the wrong team Customer for %s', async (source, customer) => {
+  await expect(sync({ ...value(), customer }, source)).rejects.toThrow('Customer')
+  expect(f.set).not.toHaveBeenCalled()
+})
 it('uses the signed recurring price and canonical Customer', async () => {
   await expect(sync()).resolves.toMatchObject({ tier })
   expect(f.set).toHaveBeenCalledWith({

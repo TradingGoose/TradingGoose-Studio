@@ -12,7 +12,11 @@ import {
 } from '@/lib/billing/core/subscription'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { getSubscriptionUsageAllowanceUsd, getTierUsageAllowanceUsd } from '@/lib/billing/tiers'
+import {
+  getSubscriptionUsageAllowanceUsd,
+  getTierUsageAllowanceUsd,
+  isOnboardingSubscription,
+} from '@/lib/billing/tiers'
 import { lockUsageSubscription, memberWhere, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
@@ -131,15 +135,25 @@ export async function checkServerSideUsageLimits(params: {
       if (!stats) throw new Error('No user stats record found')
       if (!billingEnabled)
         return usageStatus(Number(stats.totalCost), Number.MAX_SAFE_INTEGER, stats.billingBlocked)
-      const limit =
-        retained?.onboardingAllowanceUsd ??
-        getConfiguredPersonalUsageLimit(
-          stats.customUsageLimit,
-          getSubscribedPersonalUsageMinimumLimit({
-            subscription: sub!,
-            grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
-          })
+      if (retained?.onboardingAllowanceUsd !== undefined) {
+        // Closed periods have already debited the grant. Only a live onboarding period spends it too.
+        const liveUsage = isOnboardingSubscription(record?.metadata.usageSubscription ?? null)
+          ? Number(stats.currentPeriodCost)
+          : 0
+        const remaining = Math.max(0, Number(stats.grantedOnboardingAllowanceUsd) - liveUsage)
+        return usageStatus(
+          retained.currentPeriodCost,
+          Math.min(retained.onboardingAllowanceUsd, retained.currentPeriodCost + remaining),
+          stats.billingBlocked
         )
+      }
+      const limit = getConfiguredPersonalUsageLimit(
+        stats.customUsageLimit,
+        getSubscribedPersonalUsageMinimumLimit({
+          subscription: sub!,
+          grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
+        })
+      )
       return usageStatus(
         retained?.currentPeriodCost ?? Number(stats.currentPeriodCost),
         limit,

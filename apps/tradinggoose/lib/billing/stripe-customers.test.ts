@@ -752,7 +752,7 @@ beforeEach(() => {
     id: data.metadata?.customerType === 'organization' ? 'cus_team' : 'cus_personal',
     ...data,
   }))
-  f.customerRetrieve.mockImplementation(async (id: string) => ({ id, deleted: false }))
+  f.customerRetrieve.mockReset().mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
   f.sessions.list.mockReset().mockReturnValue([])
   f.sessions.expire.mockReset().mockResolvedValue({ status: 'expired' })
@@ -802,26 +802,31 @@ describe('native subscription lifecycle', () => {
     expect(f.sessions.create).toHaveBeenCalledOnce()
   })
 
-  it('only clears a confirmed stale personal portal mapping and preserves a racing replacement', async () => {
-    const user = f.tables.user[0]
-    user.stripeCustomerId = 'cus_stale'
-    await nativeFixture(user.id)
-    f.customerRetrieve.mockRejectedValueOnce(new Error('unavailable'))
-    expect((await openPortal()).status).toBe(500)
-    expect(user.stripeCustomerId).toBe('cus_stale')
-    f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
-    expect((await openPortal()).status).toBe(404)
-    expect(user.stripeCustomerId).toBeNull()
-    user.stripeCustomerId = 'cus_stale'
-    f.customerRetrieve.mockImplementationOnce(async () => {
-      user.stripeCustomerId = 'cus_replacement'
-      throw Object.assign(new Error(), { code: 'resource_missing' })
-    })
-    expect((await openPortal()).status).toBe(404)
-    expect(user.stripeCustomerId).toBe('cus_replacement')
-    expect(f.portal).not.toHaveBeenCalled()
-    expect(f.customerCreate).not.toHaveBeenCalled()
-  })
+  it.each(['user', 'organization'] as const)(
+    'only clears a confirmed stale %s portal mapping and preserves a racing replacement',
+    async (owner) => {
+      const team = owner === 'organization'
+      const record = f.tables[owner][0]
+      const open = () => openPortal(team ? record.id : undefined)
+      record.stripeCustomerId = 'cus_stale'
+      await nativeFixture(team ? 'owner-B' : record.id)
+      f.customerRetrieve.mockRejectedValueOnce(new Error('unavailable'))
+      expect((await open()).status).toBe(500)
+      expect(record.stripeCustomerId).toBe('cus_stale')
+      f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+      expect((await open()).status).toBe(404)
+      expect(record.stripeCustomerId).toBeNull()
+      record.stripeCustomerId = 'cus_stale'
+      f.customerRetrieve.mockImplementationOnce(async () => {
+        record.stripeCustomerId = 'cus_replacement'
+        throw Object.assign(new Error(), { code: 'resource_missing' })
+      })
+      expect((await open()).status).toBe(404)
+      expect(record.stripeCustomerId).toBe('cus_replacement')
+      expect(f.portal).not.toHaveBeenCalled()
+      expect(f.customerCreate).not.toHaveBeenCalled()
+    }
+  )
 
   it('verifies the current contract and portal before personal plan changes', async () => {
     const { native } = await paidContract('user')
@@ -879,6 +884,83 @@ describe('native subscription lifecycle', () => {
       expect(contract()).toEqual(snapshot)
     }
   )
+
+  it.each([
+    ['deleted', 58, false],
+    ['resource_missing', 58, false],
+    ['resource_missing', 0, true],
+    ['resource_missing', 58, true],
+  ] as const)(
+    'resubscribes a team after %s with $%i outstanding usage (delayed tier change: %s)',
+    async (state, cost, changed) => {
+      const { native, value, sub } = await creation('organization')
+      await native.expectDelivery(value)
+      const key = usagePeriodKey(contract().metadata.usageSubscription)
+      ledger('organization').currentPeriodCost = String(cost)
+      const cancel = deletionEvent(structuredClone(value))
+      if (changed) {
+        f.tables.system_billing_tier.push({
+          ...firstTier(),
+          id: 'next',
+          stripeMonthlyPriceId: 'next_price',
+          stripeYearlyPriceId: null,
+          includedUsageLimitUsd: '1',
+        })
+        stripeObject(cancel).items.data[0].price.id = 'next_price'
+      }
+      f.currentSubscriptions.set(sub.id, stripeObject(cancel))
+      const buy = () => native.upgrade('organization', 3, { subscriptionId: sub.id })
+      f.customerRetrieve.mockRejectedValueOnce(new Error('unavailable'))
+      expect((await buy()).status).toBe(503)
+      expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      if (state === 'deleted') f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+      else f.customerRetrieve.mockRejectedValueOnce(Object.assign(new Error(), { code: state }))
+      f.customerCreate.mockResolvedValueOnce({ id: 'cus_new' })
+      expect((await buy()).status).toBe(200)
+      expect(f.sessions.create.mock.lastCall![0]).toMatchObject({
+        customer: 'cus_new',
+        line_items: [{ quantity: 3 }],
+      })
+      expect(f.tables.organization[0].stripeCustomerId).toBe('cus_new')
+      expect(f.customerCreate).toHaveBeenCalledOnce()
+      expect(contract().stripeCustomerId).toBe('cus_team')
+      expect(f.portalConfiguration).not.toHaveBeenCalled()
+      const replacement = stripeObject(event('cus_new', 'sub_new'))
+      replacement.items.data[0].quantity = 3
+      if (state === 'resource_missing') {
+        await native.expectDelivery(cancel)
+        expect(contract().metadata.usageSettlements[key]).toMatchObject({
+          settled: true,
+          currentPeriodCost: cost,
+          subscription: { billingTierId: 'tier_team', stripeCustomerId: 'cus_team' },
+        })
+        await native.expectDelivery(cancel)
+      }
+      const completed = completion(replacement)
+      await native.expectDelivery([completed, cancel, completed])
+      expectNativeSubscription('organization', replacement)
+      expect(contract().metadata.usageSettlements[key].subscription.stripeCustomerId).toBe(
+        'cus_team'
+      )
+      expect(f.finalInvoices.map((invoice) => invoice.customer)).toEqual(cost ? ['cus_team'] : [])
+      expect(f.finalItems.map((item) => item.amount)).toEqual(cost ? [800] : [])
+      expect(ledger('organization').currentPeriodCost).toBe('0')
+    }
+  )
+
+  it('uses native metadata lookup after cancellation and a deleted team portal Customer', async () => {
+    const { native, value } = await creation('organization')
+    await native.expectDelivery([value, deletionEvent(value)])
+    f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+    expect((await openPortal('org_123')).status).toBe(404)
+    f.customerSearch.mockResolvedValueOnce({ data: [{ id: 'cus_recovered' }] })
+    expect((await native.upgrade('organization', 3)).status).toBe(200)
+    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create.mock.lastCall![0].customer).toBe('cus_recovered')
+    expect(f.tables.organization[0].stripeCustomerId).toBe('cus_recovered')
+    expect(contract().stripeCustomerId).toBe('cus_team')
+  })
 
   it.each(['annual', 'adjustable', 'fixed', 'fixed after joins', 'fixed to adjustable'])(
     'checks hosted capacity for %s changes',
@@ -2366,6 +2448,29 @@ async function editAllowance(tier: Row, includedUsageLimitUsd: number) {
   )
   expect(response.status).toBe(200)
 }
+
+it('shares the remaining onboarding grant across retained workflow and restored usage', async () => {
+  const userId = 'user_123'
+  const { native, created, completed } = await checkoutFixture()
+  const admit = () => resolveWorkspaceBillingContext({ actorUserId: userId })
+  const billingContext = await admit()
+  const check = () => checkServerSideUsageLimits({ userId, billingContext })
+  const key = usagePeriodKey(billingContext.subscription!)
+  await native.expectDelivery(completed)
+  ledger('user').currentPeriodCost = '9'
+  expect(await check()).toMatchObject({ isExceeded: false, currentUsage: 3, limit: 10 })
+  await native.expectDelivery(deletionEvent(created))
+  const live = { userId, billingContext: await admit(), reason: 'restored default' }
+  await accrueUserUsageCost({ ...live, cost: 5 })
+  expect(await check()).toMatchObject({ isExceeded: false, currentUsage: 3, limit: 5 })
+  await accrueUserUsageCost({ ...live, cost: 2 })
+  expect(await check()).toMatchObject({ isExceeded: true, currentUsage: 3 })
+  await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late workflow charge' })
+  expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe(4)
+  expect(ledger('user').currentPeriodCost).toBe(7)
+  expect((await check()).isExceeded).toBe(true)
+  expect((await checkServerSideUsageLimits(live)).isExceeded).toBe(true)
+})
 
 it('reports the repaired grant and ledger in the first read of a canceled native default row', async () => {
   const { native, created, completed } = await checkoutFixture()

@@ -15,7 +15,7 @@ export async function getBillingCustomerId(
     .where(eq(owner.id, referenceId))
     .limit(1)
   const id = record?.stripeCustomerId
-  if (!id || referenceType === 'organization') return id
+  if (!id) return id
   try {
     if (!isDeletedStripeCustomer(await stripe.customers.retrieve(id))) return id
   } catch (error) {
@@ -23,9 +23,9 @@ export async function getBillingCustomerId(
   }
   // Only native Checkout can replace this mapping. Keep any concurrent replacement.
   await db
-    .update(user)
+    .update(owner)
     .set({ stripeCustomerId: null, updatedAt: new Date() })
-    .where(and(eq(user.id, referenceId), eq(user.stripeCustomerId, id)))
+    .where(and(eq(owner.id, referenceId), eq(owner.stripeCustomerId, id)))
   return null
 }
 

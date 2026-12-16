@@ -617,12 +617,32 @@ async function prepareSubscriptionUpgrade(
     return reject(400, 'Personal subscriptions require exactly one seat')
 
   const preparedBody = { ...body, plan: tier.id, referenceId, customerType: tier.ownerType }
-  const current = await getActiveSubscriptionForReference(reference)
+  let current = await getActiveSubscriptionForReference(reference)
   if (subscriptionId && subscriptionId !== current?.stripeSubscriptionId)
     return reject(403, 'Subscription does not match the billing subject')
+
+  let stripe: Stripe
+  let customer: string | null | undefined
+  try {
+    stripe = requireStripeClient()
+    customer = await getBillingCustomerId(stripe, reference)
+  } catch {
+    return reject(503, 'Stripe Checkout is unavailable')
+  }
+  if (
+    tier.ownerType === 'organization' &&
+    current &&
+    (!customer || current.stripeCustomerId !== customer)
+  ) {
+    // Better Auth prefers the submitted subscription's Customer and merges the original body.
+    preparedBody.subscriptionId = ''
+    current = null
+  }
   if (current?.stripeSubscriptionId) {
     if (!isActiveOrTrialing(current.status))
       return reject(409, 'Resolve the current subscription before changing plans')
+    if (tier.ownerType === 'user' && (!customer || current.stripeCustomerId !== customer))
+      return reject(403, 'Subscription billing customer does not match user')
     preparedBody.subscriptionId = current.stripeSubscriptionId
   }
   if (tier.ownerType === 'organization') {
@@ -631,12 +651,13 @@ async function prepareSubscriptionUpgrade(
 
     const occupiedSeats = await getOccupiedSeatCount(referenceId)
     const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
-    const retainSeats =
+    const retainedSeats =
       current &&
       (current.tier.id === tier.id ||
         (current.tier.seatMode === 'adjustable' && tier.seatMode === 'adjustable'))
-    const floor = retainSeats ? (current.seats ?? current.tier.seatCount ?? 1) : 0
-    const authorizedSeats = Math.max(body.seats, tierMinimumSeats, occupiedSeats, floor)
+        ? (current.seats ?? current.tier.seatCount ?? 1)
+        : 0
+    const authorizedSeats = Math.max(body.seats, tierMinimumSeats, occupiedSeats, retainedSeats)
 
     const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum
     if (tierMaximumSeats !== null && authorizedSeats > tierMaximumSeats)
@@ -645,18 +666,14 @@ async function prepareSubscriptionUpgrade(
     preparedBody.seats = authorizedSeats
   }
   const price = body.annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
-  try {
-    const stripe = requireStripeClient()
-    const customer = await getBillingCustomerId(stripe, reference)
-    if (current?.stripeSubscriptionId) {
-      if (tier.ownerType === 'user' && (!customer || current.stripeCustomerId !== customer))
-        return reject(403, 'Subscription billing customer does not match user')
-      try {
-        await ensurePlanChangePortalConfiguration(stripe)
-      } catch {
-        return reject(503, 'Stripe Billing Portal is unavailable')
-      }
+  if (current?.stripeSubscriptionId) {
+    try {
+      await ensurePlanChangePortalConfiguration(stripe)
+    } catch {
+      return reject(503, 'Stripe Billing Portal is unavailable')
     }
+  }
+  try {
     // Native Checkout reads the cached session user when choosing its Customer.
     if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
       await getAuthoritativeSessionFromCtx(ctx)

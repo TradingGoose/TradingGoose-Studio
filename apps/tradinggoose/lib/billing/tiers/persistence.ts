@@ -7,10 +7,13 @@ import type { SubscriptionRecord } from '@/lib/billing/tiers'
 const timestamp = (seconds: number | null) => (seconds == null ? null : new Date(seconds * 1000))
 
 export async function syncSubscriptionBillingTierFromStripeSubscription(
-  record: Pick<SubscriptionRecord, 'id' | 'referenceId'>,
+  record: Pick<
+    SubscriptionRecord,
+    'id' | 'referenceId' | 'referenceType' | 'stripeCustomerId' | 'stripeSubscriptionId'
+  >,
   remote: Stripe.Subscription,
   store: Pick<typeof db, 'select' | 'update'>,
-  refreshCreation = false
+  source: 'creation' | 'deletion' | 'update'
 ) {
   const recurring = remote.items.data.filter((item) => item.price.recurring)
   const prices = recurring.map((item) => item.price.id)
@@ -51,7 +54,14 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
     )
   const stripeCustomerId =
     typeof remote.customer === 'string' ? remote.customer : remote.customer.id
-  if (!stripeCustomerId || reference.stripeCustomerId !== stripeCustomerId)
+  // Cancellation can precede a tier update. The original Customer still owns this contract's debt.
+  const closedTeam =
+    source === 'deletion' &&
+    team &&
+    record.referenceType === tier.ownerType &&
+    record.stripeSubscriptionId === remote.id
+  const expectedCustomer = closedTeam ? record.stripeCustomerId : reference.stripeCustomerId
+  if (!stripeCustomerId || stripeCustomerId !== expectedCustomer)
     throw new Error('Subscription Customer does not match native canonical Customer')
 
   const [item] = items
@@ -59,7 +69,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
     billingTierId: tier.id,
     referenceType: tier.ownerType,
     stripeCustomerId,
-    ...(refreshCreation && {
+    ...(source === 'creation' && {
       plan: tier.id,
       status: remote.status,
       seats: item.quantity ?? 1,
