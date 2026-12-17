@@ -9,7 +9,7 @@ import {
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import {
   accrueUserUsageCost,
-  switchSubscriptionUsage,
+  closeUsagePeriod,
   type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
@@ -155,32 +155,19 @@ describe('Admin billing tiers', () => {
   })
 
   it.each([
-    ['stripeMonthlyPriceId', 'price_replacement', {}],
-    ['monthlyPriceUsd', 1, {}],
-    ['seatCount', 6, { seatMode: 'fixed', seatMaximum: null }],
-    ['seatCount', 6, {}],
-    ['seatMaximum', 19, { status: 'archived' }],
-    ['seatMaximum', 20, { seatMaximum: null }],
-  ] as const)(
-    'protects activated %s from incompatible edits (%j, %j)',
-    async (field, value, current) => {
-      if (field === 'seatCount' || field === 'seatMaximum')
-        f.tier.mockResolvedValueOnce({ ...tier, ...current })
-      else f.count.mockResolvedValueOnce([{ count: 0 }])
-      expect(await rejected({ ...current, [field]: value })).toBe(
-        `Cannot change ${field} after a tier has been activated. Duplicate the tier and archive the old tier instead.`
-      )
-    }
-  )
+    ['stripeMonthlyPriceId', 'price_replacement'],
+    ['monthlyPriceUsd', 1],
+  ] as const)('protects activated %s from incompatible edits', async (field, value) => {
+    f.count.mockResolvedValueOnce([{ count: 0 }])
+    expect(await rejected({ [field]: value })).toBe(
+      `Cannot change ${field} after a tier has been activated. Duplicate the tier and archive the old tier instead.`
+    )
+  })
 
-  it.each([
-    ['draft', { seatCount: 6, seatMaximum: 10 }],
-    ['active', { seatCount: 3, seatMaximum: 25 }],
-    ['active', { seatMaximum: null }],
-  ] as const)('allows compatible %s seat edits %j', async (status, edit) => {
-    f.tier.mockResolvedValueOnce({ ...tier, status })
+  it('updates configured seat limits and allowance without rewriting subscriptions', async () => {
+    const edit = { seatCount: 6, seatMaximum: 10, includedUsageLimitUsd: 50 }
     expect((await saveTier(edit)).status).toBe(200)
-    expect(f.set).toHaveBeenCalledWith(expect.objectContaining(edit))
+    expect(f.update).toHaveBeenCalledExactlyOnceWith(systemBillingTier)
   })
 
   it.each(['existing', 'new'])('does not archive the %s default tier', async (kind) => {
@@ -235,8 +222,7 @@ describe('Admin billing tiers', () => {
       for (const billingContext of [fresh, before])
         await accrueUserUsageCost({ userId, cost: 1, reason: 'usage', billingContext }, tx)
       expect(getSubscribedPersonalUsageMinimumLimit({ subscription: sub, ...stats })).toBe(7)
-      const paid = { ...sub, stripeSubscriptionId: 'sub_paid' }
-      const next = await switchSubscriptionUsage(sub, paid, tx)
+      const next = await closeUsagePeriod(sub, tx)
       expect(next.usageSettlements![usagePeriodKey(before.subscription!)]).toMatchObject({
         settled: true,
         onboardingAllowanceUsd: 7,

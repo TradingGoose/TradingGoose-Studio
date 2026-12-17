@@ -10,8 +10,6 @@ const f = vi.hoisted(() => ({
   context: vi.fn(),
   usage: vi.fn(),
   accrue: vi.fn(),
-  threshold: vi.fn(),
-  notify: vi.fn(),
   service: vi.fn(),
   local: vi.fn(),
   sandbox: vi.fn(),
@@ -24,10 +22,6 @@ vi.mock('@/lib/workflows/utils', () => ({ readWorkflowById: f.workflow }))
 vi.mock('@/lib/billing', () => ({ checkServerSideUsageLimits: f.usage }))
 vi.mock('@/lib/billing/workspace-billing', () => ({ resolveExecutionBillingContext: f.context }))
 vi.mock('@/lib/billing/usage-accrual', () => ({ accrueUserUsageCost: f.accrue }))
-vi.mock('@/lib/billing/threshold-billing', () => ({ checkAndBillOverageThreshold: f.threshold }))
-vi.mock('@/lib/logs/execution/logger', () => ({
-  executionLogger: { notifyWorkflowUsage: f.notify },
-}))
 vi.mock('@/lib/indicators/custom/operations', () => ({
   listCustomIndicatorRuntimeEntries: () => [],
 }))
@@ -56,13 +50,11 @@ describe('Function Execute API Route', () => {
   })
 
   it.each([
-    ['standalone', workspace, undefined, 2, null],
-    ['workflow', workflow, workflow.workflowId, 2, null],
-    ['custom', workflow, 'different-workflow', 2, null],
-    ['free', workspace, undefined, 0, null],
-    ['standalone', workspace, undefined, 2, 'accrue'],
-    ['workflow', workflow, workflow.workflowId, 2, 'notify'],
-    ['custom', workflow, 'different-workflow', 2, 'threshold'],
+    ['standalone', workspace, undefined, 2, false],
+    ['workflow', workflow, workflow.workflowId, 2, false],
+    ['custom', workflow, 'different-workflow', 2, false],
+    ['free', workspace, undefined, 0, false],
+    ['standalone', workspace, undefined, 2, true],
   ] as const)(
     'keeps the %s result and attempts billing once (failure=$4)',
     async (kind, scope, parentWorkflowId, rate, failure) => {
@@ -82,7 +74,7 @@ describe('Function Execute API Route', () => {
       f.context.mockResolvedValue(admitted)
       f.accrue.mockResolvedValue({ currentUsageBefore: 0, currentUsageAfter: 3 })
       const error = new Error('Billing failed')
-      if (failure) f[failure].mockRejectedValueOnce(error)
+      if (failure) f.accrue.mockRejectedValueOnce(error)
       const execute = vi.fn(async () => {
         f.context.mockResolvedValue({
           billingOwner: { type: 'user' },
@@ -129,8 +121,6 @@ describe('Function Execute API Route', () => {
           cost: 3,
           reason: 'function_execution',
         })
-      expect(f.notify).toHaveBeenCalledTimes(signed ? 1 : 0)
-      expect(f.threshold).toHaveBeenCalledTimes(rate && !signed && failure !== 'accrue' ? 1 : 0)
       if (failure)
         expect(mockLogger.error).toHaveBeenCalledWith(
           expect.stringContaining('Failed to record function execution billing'),

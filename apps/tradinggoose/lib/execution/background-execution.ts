@@ -1,5 +1,4 @@
 import { tasks } from '@trigger.dev/sdk'
-import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import type { createBackgroundExecutionTask } from '@/background/execution-job'
 import type { copilotExecutionTask } from '@/background/tasks/copilot-execution'
 import type {
@@ -20,11 +19,7 @@ export const backgroundTaskIds = {
 } as const satisfies Record<PendingExecutionType | 'copilot', string>
 
 export type BackgroundExecutionTaskPayload =
-  | {
-      pendingExecutionId: string
-      executionType: PendingExecutionType
-      billingContext?: WorkspaceBillingContext | null
-    }
+  | { pendingExecutionId: string; executionType: PendingExecutionType }
   | { id: string; executionType: 'copilot'; payload: PendingExecutionPayload }
 
 type PendingTask = ReturnType<typeof createBackgroundExecutionTask>
@@ -32,7 +27,7 @@ type PendingTask = ReturnType<typeof createBackgroundExecutionTask>
 export function waitForBackgroundExecution(
   job: Pick<
     PendingExecutionClaim,
-    'id' | 'executionType' | 'source' | 'billingScopeId' | 'billingScopeType' | 'payload'
+    'id' | 'executionType' | 'source' | 'billingScopeId' | 'billingScopeType'
   >,
   maxDuration?: number
 ) {
@@ -42,7 +37,6 @@ export function waitForBackgroundExecution(
     {
       pendingExecutionId: job.id,
       source: job.source,
-      billingContext: job.payload.billingContext as WorkspaceBillingContext | null,
       billingScopeId: job.billingScopeId,
       billingScopeType: job.billingScopeType,
     },
@@ -92,12 +86,7 @@ export async function dispatchBackgroundExecution(
       } else if (payload.executionType === 'document') {
         if (!localDocumentNonce) throw new Error('Missing local document claim')
         const { failDocumentAttempt } = await import('@/lib/knowledge/documents/claim')
-        await failDocumentAttempt(
-          { id, localDocumentNonce },
-          message,
-          undefined,
-          payload.billingContext
-        )
+        await failDocumentAttempt({ id, localDocumentNonce }, message)
       } else {
         const { finalizePendingExecutionRunFailure } = await import(
           '@/background/pending-execution-worker'

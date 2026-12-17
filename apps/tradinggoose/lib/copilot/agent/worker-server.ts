@@ -1,7 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { RunFenceConflictError } from '@mastra/core/storage'
 import { z } from 'zod'
-import type { ModelUsageScope } from '@/lib/billing/model-usage'
 import { ChatContextSchema } from '@/lib/copilot/chat-context-schema'
 import { validateNativeBrowserAssertion } from '@/lib/copilot/native/browser-assertion'
 import { authorizeNativeBusinessResult } from '@/lib/copilot/native/business-access'
@@ -37,10 +36,10 @@ import {
   assertCopilotRunActive,
   cancelCopilotRun,
   claimCopilotEffect,
+  claimCopilotUsage,
   readCopilotAdmission,
   readCopilotBillingContext,
   readCopilotCancellation,
-  recordCopilotUsage,
 } from './receipts'
 import {
   COPILOT_CANCELLATION_POLL_INTERVAL,
@@ -56,32 +55,27 @@ import {
 } from './worker-contract'
 
 type WorkerContext = CopilotJob | CopilotWorkerIdentity
+
 const scopeOf = ({ actorUserId, workspaceId }: CopilotWorkerIdentity): Scope => ({
   actorUserId,
   workspaceId,
 })
 
-async function workerUsageScope(
-  identity: CopilotWorkerIdentity,
-  signal?: AbortSignal
-): Promise<ModelUsageScope> {
+async function workerUsage(identity: CopilotWorkerIdentity, signal?: AbortSignal) {
   const { actorUserId, workspaceId, model, runId, threadId } = identity
   if (!model) throw new NativeTargetError('The admitted model is required', 403)
-  return {
+  const run = { scope: scopeOf(identity), threadId, runId, model }
+  return createModelUsageAccounting({
     actorUserId,
     workspaceId: workspaceId ?? undefined,
     model,
     runId,
     purpose: 'copilot',
     funding: 'account',
-    billingContext: await readCopilotBillingContext({
-      scope: scopeOf(identity),
-      threadId,
-      runId,
-      model,
-    }),
+    billingContext: await readCopilotBillingContext(run),
+    claimUsage: (tx, attemptId) => claimCopilotUsage(run, attemptId, tx),
     signal,
-  }
+  })
 }
 
 async function validateJob(context: WorkerContext, scope: Scope) {
@@ -493,9 +487,9 @@ export async function handleCopilotWorkerOperation(
     const attemptId = z.string().min(1).parse(fields.attemptId)
     if (!attemptId.startsWith(`${identity.runId}:`))
       throw new NativeTargetError('Model attempt belongs to another run', 403)
-    const usage = z.record(z.string(), z.unknown()).parse(fields.usage)
-    return createModelUsageAccounting(await workerUsageScope(identity), recordCopilotUsage).record(
-      usage,
+    const accounting = await workerUsage(identity)
+    return accounting.record(
+      z.record(z.string(), z.unknown()).parse(fields.usage),
       fields.providerMetadata as Record<string, unknown> | undefined,
       attemptId
     )
@@ -532,7 +526,7 @@ export async function handleCopilotWorkerOperation(
   if (operation === 'usage.allow') {
     await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
     assertCopilotAcceptingWork()
-    await createModelUsageAccounting(await workerUsageScope(identity, signal)).assertAllowed()
+    await (await workerUsage(identity, signal)).assertAllowed()
     assertCopilotAcceptingWork()
   }
 }

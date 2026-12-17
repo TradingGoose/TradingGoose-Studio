@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { getPersonalEffectiveSubscription } from '@/lib/billing/core/subscription'
+import { db } from '@tradinggoose/db'
+import { readEffectiveSubscription } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -74,7 +75,10 @@ export async function checkApiEndpointRateLimit(
       }
     }
 
-    const subscription = await getPersonalEffectiveSubscription(userId)
+    const subscription = await readEffectiveSubscription(
+      { referenceType: 'user', referenceId: userId },
+      db
+    )
     const billingScope = getApiEndpointRateLimitScope(userId, endpoint)
 
     const result = await rateLimiter.checkRateLimitWithSubscription(

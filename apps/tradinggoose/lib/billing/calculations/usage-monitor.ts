@@ -12,12 +12,18 @@ import {
 } from '@/lib/billing/core/subscription'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
+import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierUsageAllowanceUsd,
   isOnboardingSubscription,
 } from '@/lib/billing/tiers'
-import { lockUsageSubscription, memberWhere, usagePeriodKey } from '@/lib/billing/usage-accrual'
+import {
+  lockUsageSubscription,
+  memberWhere,
+  readUsageTier,
+  usagePeriodKey,
+} from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
   resolveWorkspaceBillingContext,
@@ -85,28 +91,29 @@ export async function checkServerSideUsageLimits(params: {
         .from(userStats)
         .where(eq(userStats.userId, payer))
         .limit(1)
-      return usageStatus(usage.currentUsage, usage.limit, stats?.billingBlocked)
+      return usageStatus(
+        usage.currentUsage,
+        usage.limit,
+        requireBillingLedger(stats, 'personal usage').billingBlocked
+      )
     }
 
     // Rotation locks the subscription before resetting the live balances.
     return await db.transaction(async (tx) => {
       const record = sub && (await lockUsageSubscription(tx, sub.id))
       const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
+      const live = record?.metadata.usageSubscription
+      const tier =
+        retained?.subscription.tier ?? (live ? await readUsageTier(live, tx) : billingContext!.tier)
       if (owner?.type === 'organization' && billingContext) {
         const id = owner.organizationId
-        const read = () =>
-          tx
-            .select()
-            .from(organizationBillingLedger)
-            .where(eq(organizationBillingLedger.organizationId, id))
-        let [ledger] = await read()
-        if (!ledger && !retained) {
-          await tx
-            .insert(organizationBillingLedger)
-            .values({ organizationId: id })
-            .onConflictDoNothing()
-          ;[ledger] = await read()
-        }
+        const [ledger] = await tx
+          .select()
+          .from(organizationBillingLedger)
+          .where(eq(organizationBillingLedger.organizationId, id))
+        const currentUsage =
+          retained?.currentPeriodCost ??
+          Number(requireBillingLedger(ledger, 'team usage').currentPeriodCost)
         if (billingContext.scopeType === 'organization_member') {
           const [member] = retained
             ? []
@@ -114,7 +121,7 @@ export async function checkServerSideUsageLimits(params: {
           const balance = retained ? retained.memberCosts[payer] : member
           return usageStatus(
             Number(balance?.currentPeriodCost ?? 0),
-            getTierUsageAllowanceUsd(billingContext.tier),
+            getTierUsageAllowanceUsd(tier),
             ledger?.billingBlocked
           )
         }
@@ -122,22 +129,23 @@ export async function checkServerSideUsageLimits(params: {
           .select({ orgUsageLimit: organization.orgUsageLimit })
           .from(organization)
           .where(eq(organization.id, id))
-        const minimum = getSubscriptionUsageAllowanceUsd(
-          retained?.subscription ?? { tier: billingContext.tier, seats: record?.seats }
-        )
+        const minimum = getSubscriptionUsageAllowanceUsd({
+          tier,
+          seats: retained ? retained.subscription.seats : record?.seats,
+        })
         return usageStatus(
-          retained?.currentPeriodCost ?? Number(ledger?.currentPeriodCost ?? 0),
+          currentUsage,
           Math.max(Number(team?.orgUsageLimit ?? 0), minimum),
           ledger?.billingBlocked
         )
       }
-      const [stats] = await tx.select().from(userStats).where(eq(userStats.userId, payer))
-      if (!stats) throw new Error('No user stats record found')
+      const [row] = await tx.select().from(userStats).where(eq(userStats.userId, payer))
+      const stats = requireBillingLedger(row, 'personal usage')
       if (!billingEnabled)
         return usageStatus(Number(stats.totalCost), Number.MAX_SAFE_INTEGER, stats.billingBlocked)
       if (retained?.onboardingAllowanceUsd !== undefined) {
         // Closed periods have already debited the grant. Only a live onboarding period spends it too.
-        const liveUsage = isOnboardingSubscription(record?.metadata.usageSubscription ?? null)
+        const liveUsage = isOnboardingSubscription(live ?? null)
           ? Number(stats.currentPeriodCost)
           : 0
         const remaining = Math.max(0, Number(stats.grantedOnboardingAllowanceUsd) - liveUsage)
@@ -150,7 +158,7 @@ export async function checkServerSideUsageLimits(params: {
       const limit = getConfiguredPersonalUsageLimit(
         stats.customUsageLimit,
         getSubscribedPersonalUsageMinimumLimit({
-          subscription: sub!,
+          subscription: { ...sub!, tier },
           grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
         })
       )
@@ -171,7 +179,8 @@ export async function checkServerSideUsageLimits(params: {
       currentUsage: 0,
       limit: 0, // Zero limit forces blocking
       message:
-        error instanceof Error && error.message.includes('No user stats record found')
+        error instanceof Error &&
+        error.message.includes('billing ledger is missing for personal usage')
           ? 'User account not properly initialized. Please contact support.'
           : 'Unable to determine usage limits. Execution blocked for security. Please contact support.',
     }

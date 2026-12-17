@@ -1,8 +1,17 @@
 import { db } from '@tradinggoose/db'
-import { member, subscription, user, userStats } from '@tradinggoose/db/schema'
-import { and, eq, inArray, or, sql } from 'drizzle-orm'
+import {
+  member,
+  organizationBillingLedger,
+  subscription,
+  user,
+  userStats,
+} from '@tradinggoose/db/schema'
+import { and, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
+import {
+  BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
+  requireBillingLedger,
+} from '@/lib/billing/subscriptions/utils'
 import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   getSubscriptionUsageAllowanceUsd,
@@ -28,7 +37,7 @@ export class MissingBillingSubscriptionError extends Error {
   }
 }
 
-export interface PersonalBillingSnapshot {
+interface PersonalBillingSnapshot {
   subscription: SubscriptionWithTier | null
   tier: BillingTierSummary
   currentPeriodCost: number
@@ -83,20 +92,6 @@ export async function getSubscriptionByStripeSubscriptionId(
   return hydratedSubscriptions[0] ?? null
 }
 
-export async function getEffectiveSubscription(
-  userId: string
-): Promise<SubscriptionWithTier | null> {
-  return getActiveSubscriptionForReference({ referenceType: 'user', referenceId: userId })
-}
-
-// Read-only callers must never restore a default under their own ledger locks.
-export function getPersonalEffectiveSubscription(
-  userId: string,
-  dbClient: Pick<typeof db, 'select'> = db
-) {
-  return readEffectiveSubscription({ referenceType: 'user', referenceId: userId }, dbClient)
-}
-
 const defaultSubscriptionId = (userId: string) => `sub_default_${userId}`
 
 // Checkout reuses the default row. Its grant stays live until activation closes the period.
@@ -106,6 +101,60 @@ async function openOnboardingPeriod(metadata: UsageMetadata | null) {
   const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
   if (metadata?.usageSettlements?.[usagePeriodKey(grant)]) return null
   return { ...grant, periodStart: new Date(grant.periodStart) }
+}
+
+export async function getOrganizationBillingLedger(
+  organizationId: string,
+  store: Pick<typeof db, 'select' | 'insert'>,
+  initializingId?: string
+) {
+  const read = () =>
+    store
+      .select()
+      .from(organizationBillingLedger)
+      .where(eq(organizationBillingLedger.organizationId, organizationId))
+      .limit(1)
+  const [ledger] = await read()
+  if (ledger) return ledger
+
+  // Cancellation clears the current owner. A retained period still proves prior billing.
+  const [history] = await store
+    .select({ id: subscription.id })
+    .from(subscription)
+    .where(
+      and(
+        eq(subscription.referenceType, 'organization'),
+        eq(subscription.referenceId, organizationId),
+        or(
+          sql`${subscription.metadata}->>'usageSubscription' is not null`,
+          sql`${subscription.metadata}->>'usageSettlements' is not null`,
+          sql`${subscription.metadata}->>'initializedStripeSubscriptionId' is not null`,
+          and(
+            inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES]),
+            initializingId ? ne(subscription.id, initializingId) : undefined
+          )
+        )
+      )
+    )
+    .limit(1)
+  if (!history)
+    await store.insert(organizationBillingLedger).values({ organizationId }).onConflictDoNothing()
+  const [payer] = await read()
+  return requireBillingLedger(payer, 'team billing')
+}
+
+export function selectUsageOwner(record: BillingReference, store: Pick<typeof db, 'select'>) {
+  return store
+    .select({ status: subscription.status, metadata: subscription.metadata })
+    .from(subscription)
+    .where(
+      and(
+        eq(subscription.referenceType, record.referenceType),
+        eq(subscription.referenceId, record.referenceId),
+        sql`${subscription.metadata}->>'usageSubscription' is not null`
+      )
+    )
+    .limit(1)
 }
 
 export async function readEffectiveSubscription(
@@ -148,13 +197,14 @@ export async function ensureDefaultUserSubscription(
 ): Promise<SubscriptionWithTier> {
   if (dbClient === db)
     return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
+  const reference = { referenceType: 'user', referenceId: userId } as const
   const id = defaultSubscriptionId(userId)
   const [previous] = await dbClient
     .select()
     .from(subscription)
     .where(eq(subscription.id, id))
     .for('update')
-  const existing = await getPersonalEffectiveSubscription(userId, dbClient)
+  const existing = await readEffectiveSubscription(reference, dbClient)
   if (existing) {
     if (!reason || !isOnboardingSubscription(existing)) return existing
     // A separate paid row can leave the default active with its old period already captured.
@@ -182,8 +232,7 @@ export async function ensureDefaultUserSubscription(
   const defaultValues = {
     plan: defaultTier.id,
     billingTierId: defaultTier.id,
-    referenceType: 'user' as const,
-    referenceId: userId,
+    ...reference,
     stripeSubscriptionId: null,
     status: 'active',
     periodStart: grant?.periodStart ?? new Date(),
@@ -215,7 +264,7 @@ export async function ensureDefaultUserSubscription(
       .onConflictDoNothing({ target: subscription.id })
   }
 
-  const defaultSubscription = await getPersonalEffectiveSubscription(userId, dbClient)
+  const defaultSubscription = await readEffectiveSubscription(reference, dbClient)
   if (!defaultSubscription) {
     throw new Error(`Failed to provision default subscription for user ${userId}`)
   }
@@ -223,52 +272,17 @@ export async function ensureDefaultUserSubscription(
   return defaultSubscription
 }
 
-export async function backfillDefaultUserSubscriptions(): Promise<number> {
-  const [{ onboardingAllowanceUsd }, userRows, entitledSubscriptions] = await Promise.all([
-    getResolvedBillingSettings(),
-    db.select({ id: user.id }).from(user),
-    db
-      .select({ referenceId: subscription.referenceId })
-      .from(subscription)
-      .where(
-        and(
-          eq(subscription.referenceType, 'user'),
-          inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-        )
-      ),
-  ])
-
-  const subscribedUserIds = new Set(entitledSubscriptions.map((row) => row.referenceId))
-  const usageLimit = onboardingAllowanceUsd.toString()
-  let createdCount = 0
-  for (const row of userRows) {
-    if (subscribedUserIds.has(row.id)) continue
-    await ensureDefaultUserSubscription(row.id)
-    // Provision missing stats without replacing grants or custom limits with today's default.
-    await db
-      .insert(userStats)
-      .values({
-        id: crypto.randomUUID(),
-        userId: row.id,
-        grantedOnboardingAllowanceUsd: usageLimit,
-        customUsageLimit: usageLimit,
-      })
-      .onConflictDoNothing({ target: userStats.userId })
-    createdCount += 1
-  }
-
-  logger.info('Backfilled default user subscriptions', { createdCount })
-  return createdCount
-}
-
 export async function getPersonalBillingSnapshot(userId: string): Promise<PersonalBillingSnapshot> {
   try {
-    const [{ billingEnabled }, subscription] = await Promise.all([
+    const [{ billingEnabled }, current] = await Promise.all([
       getResolvedBillingSettings(),
-      getEffectiveSubscription(userId),
+      getActiveSubscriptionForReference({ referenceType: 'user', referenceId: userId }),
     ])
+    const subscription = billingEnabled ? current : null
+    if (billingEnabled && !subscription)
+      throw new Error(`No active personal subscription found for billed user ${userId}`)
     // Restoring the default can reset usage and the remaining grant.
-    const [stats] = await db
+    const [payer] = await db
       .select({
         currentPeriodCost: userStats.currentPeriodCost,
         customUsageLimit: userStats.customUsageLimit,
@@ -277,34 +291,23 @@ export async function getPersonalBillingSnapshot(userId: string): Promise<Person
       .from(userStats)
       .where(eq(userStats.userId, userId))
       .limit(1)
-    const currentPeriodCost = Number(stats?.currentPeriodCost ?? 0)
-
-    if (!billingEnabled) {
-      return {
-        subscription: null,
-        tier: toBillingTierSummary(null),
-        currentPeriodCost,
-        limit: Number.MAX_SAFE_INTEGER,
-        isExceeded: false,
-      }
-    }
-
-    if (!subscription) {
-      throw new Error(`No active personal subscription found for billed user ${userId}`)
-    }
+    const stats = requireBillingLedger(payer, 'personal billing snapshot')
+    const currentPeriodCost = Number(stats.currentPeriodCost)
 
     const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
       subscription,
-      grantedOnboardingAllowanceUsd: stats?.grantedOnboardingAllowanceUsd,
+      grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
     })
-    const limit = getConfiguredPersonalUsageLimit(stats?.customUsageLimit, minimumLimit)
+    const limit = billingEnabled
+      ? getConfiguredPersonalUsageLimit(stats.customUsageLimit, minimumLimit)
+      : Number.MAX_SAFE_INTEGER
 
     return {
       subscription,
-      tier: toBillingTierSummary(subscription.tier),
+      tier: toBillingTierSummary(subscription?.tier),
       currentPeriodCost,
       limit,
-      isExceeded: currentPeriodCost >= limit,
+      isExceeded: billingEnabled && currentPeriodCost >= limit,
     }
   } catch (error) {
     logger.error('Error getting personal billing snapshot', { error, userId })

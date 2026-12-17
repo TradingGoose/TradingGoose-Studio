@@ -1,10 +1,12 @@
 import { db } from '@tradinggoose/db'
-import { organization, subscription, systemBillingTier } from '@tradinggoose/db/schema'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { organization, subscription, userStats } from '@tradinggoose/db/schema'
+import { eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
+  getOrganizationBillingLedger,
   readEffectiveSubscription,
+  selectUsageOwner,
   sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
@@ -12,31 +14,27 @@ import {
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES,
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
   isTerminalSubscription,
-  stripeId,
 } from '@/lib/billing/subscriptions/utils'
-import { createAndFinalizeOverageInvoice } from '@/lib/billing/threshold-billing'
+import { getSettlementAmounts } from '@/lib/billing/threshold-billing'
 import {
-  getSubscriptionUsageAllowanceUsd,
   isOnboardingSubscription,
   type SubscriptionRecord,
   type SubscriptionWithTier,
 } from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
 import {
-  assertSubscriptionWorkSettled,
+  closeUsagePeriod,
   getSubscriptionUsagePeriods,
-  settlementOverage,
+  ledgerBilledOverage,
+  resetUsageForSubscription,
+  settleUsagePeriods,
   snapshotSubscriptionUsage,
-  switchSubscriptionUsage,
   type UsageMetadata,
   type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import { getSeatOccupancy } from '@/lib/billing/validation/seat-management'
-import {
-  resetUsageForSubscription,
-  updateSubscriptionInvoiceBlocking,
-} from '@/lib/billing/webhooks/invoices'
+import { updateSubscriptionInvoiceBlocking } from '@/lib/billing/webhooks/invoices'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -65,21 +63,13 @@ function billingContract(value: Stripe.Subscription) {
   }
 }
 
-export class StaleEntitledSubscriptionError extends Error {}
-
 const isEntitled = (status: string | null) =>
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
 type InitializationContext = {
-  establishedId?: string
-  effectiveBefore: SubscriptionWithTier | null
+  established?: Pick<SubscriptionRecord, 'id' | 'seats'>
   transaction: UsageTransaction
   afterCommit: (send: () => Promise<void>) => void
-}
-
-// LOCK precedes the first snapshot, even when a serializable webhook waits behind a tier edit.
-export function lockSubscriptionCatalog(tx: UsageTransaction) {
-  return tx.execute(sql`lock table ${systemBillingTier} in share mode`)
 }
 
 export async function lockOrganizationBillingAccount(
@@ -111,28 +101,13 @@ async function restorePersonalUsage(record: SubscriptionRecord, tx: UsageTransac
   }
 }
 
-// Native activation and the live payer are independent when eligible contracts overlap.
-async function reconcileUsage(
-  record: SubscriptionRecord,
-  tx: UsageTransaction,
-  effectiveBefore?: SubscriptionWithTier | null
-) {
-  const rows = await tx
-    .select({ metadata: subscription.metadata })
-    .from(subscription)
-    .where(
-      and(
-        eq(subscription.referenceType, record.referenceType),
-        eq(subscription.referenceId, record.referenceId)
-      )
-    )
-    .orderBy(subscription.id)
-    .for('update')
-  const previous = rows
-    .map((row) => (row.metadata as UsageMetadata | null)?.usageSubscription)
-    .find(Boolean)
+async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) {
   const next = await readEffectiveSubscription(record, tx)
-  if (!next || (record.id !== next.id && previous?.id !== record.id)) return record.metadata
+  if (!next) return record.metadata
+  const [owner] = await selectUsageOwner(record, tx).for('update')
+  const prior = owner?.metadata as UsageMetadata | undefined
+  const previous = prior?.usageSubscription
+  if (record.id !== next.id && previous?.id !== record.id) return record.metadata
   // A separate onboarding row resumes the remaining grant, never its spent period.
   if (!next.stripeSubscriptionId) {
     if (previous?.stripeSubscriptionId && previous.id === record.id) {
@@ -146,18 +121,61 @@ async function reconcileUsage(
   const switched = previous?.stripeSubscriptionId !== next.stripeSubscriptionId
   const active = BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === next.status)
   let metadata = (next.metadata ?? {}) as UsageMetadata
-  if (previous && (previous.id !== next.id || usagePeriodKey(previous) !== usagePeriodKey(next)))
-    metadata = await switchSubscriptionUsage(previous, next, tx)
-  else if (!previous && active) {
-    // A missing owner marker alone does not start a new billing period.
-    const continuing =
-      effectiveBefore?.periodStart &&
-      effectiveBefore.id === next.id &&
-      effectiveBefore.referenceId === next.referenceId &&
-      effectiveBefore.referenceType === next.referenceType &&
-      effectiveBefore.stripeCustomerId === next.stripeCustomerId &&
-      usagePeriodKey(effectiveBefore) === usagePeriodKey(next)
-    if (!continuing) await resetUsageForSubscription(next, tx)
+  const key = usagePeriodKey(next)
+  if (previous && usagePeriodKey(previous) !== key) {
+    const returning = metadata.usageSettlements?.[key]
+    // A Price change can revisit the other scope without moving the billing anchor.
+    const resumed =
+      previous.id === next.id && usagePeriodKey({ ...previous, tier: next.tier }) === key
+        ? returning
+        : undefined
+    // A returning period still shares the account ledger when the higher-ranked contract ends.
+    const carry =
+      previous.id !== next.id &&
+      previous.stripeSubscriptionId &&
+      previous.stripeCustomerId === next.stripeCustomerId &&
+      previous.tier.usageScope === next.tier.usageScope &&
+      (isEntitled(owner.status) || !!returning)
+    const closed = carry
+      ? await snapshotSubscriptionUsage(previous, tx)
+      : await closeUsagePeriod(previous, tx, resumed)
+    if (previous.id === next.id) metadata = closed
+    else {
+      closed.usageSubscription = undefined
+      await tx
+        .update(subscription)
+        .set({ metadata: closed })
+        .where(eq(subscription.id, previous.id))
+    }
+    // Payment recovery can return a personal grant to the same interrupted paid period.
+    if (returning && isOnboardingSubscription(previous)) {
+      await tx
+        .update(userStats)
+        .set({
+          currentPeriodCost: String(returning.currentPeriodCost),
+          currentPeriodCopilotCost: String(returning.currentPeriodCopilotCost),
+          billedOverageThisPeriod: String(returning.billedOverage),
+        })
+        .where(eq(userStats.userId, next.referenceId))
+    } else if (resumed) {
+      metadata.usageOpening = resumed.opening
+    } else if (carry || returning) {
+      const shared = carry ? closed.usageSettlements![usagePeriodKey(previous)] : undefined
+      metadata.usageOpening = {
+        cost: shared?.currentPeriodCost ?? 0,
+        members: Object.fromEntries(
+          Object.entries(shared?.memberCosts ?? {}).map(([id, cost]) => [
+            id,
+            cost.currentPeriodCost,
+          ])
+        ),
+        overage: returning ? getSettlementAmounts(returning).currentOverage : 0,
+        billedOffset: (returning?.billedOverage ?? 0) - ledgerBilledOverage(shared),
+      }
+    }
+    if (returning) delete metadata.usageSettlements![key]
+  } else if (!previous && active) {
+    await resetUsageForSubscription(next, tx)
   }
 
   metadata.usageSubscription = { ...next, metadata: null }
@@ -176,41 +194,6 @@ function matchesPreparedSubscription(
     metadata?.subscriptionId === row.id &&
     (clientReference || metadata.referenceId) === row.referenceId
   )
-}
-
-// Better Auth skips the creation callback when a redelivery finds the committed row.
-export async function wakeSubscriptionTeam(
-  event:
-    | Stripe.CustomerSubscriptionCreatedEvent
-    | Stripe.CustomerSubscriptionUpdatedEvent
-    | Stripe.CheckoutSessionCompletedEvent
-) {
-  const session = event.type === 'checkout.session.completed' ? event.data.object : null
-  const id = session ? session.subscription : event.data.object.id
-  const customer = stripeId(event.data.object.customer)
-  if (typeof id !== 'string' || !customer || (session && session.mode !== 'subscription')) return
-  const [team] = await db
-    .select({
-      id: subscription.id,
-      referenceId: subscription.referenceId,
-      customer: organization.stripeCustomerId,
-    })
-    .from(subscription)
-    .innerJoin(organization, eq(organization.id, subscription.referenceId))
-    .where(
-      and(
-        eq(subscription.referenceType, 'organization'),
-        eq(subscription.stripeSubscriptionId, id),
-        eq(subscription.stripeCustomerId, customer),
-        inArray(subscription.status, BILLING_ENTITLED_SUBSCRIPTION_STATUSES)
-      )
-    )
-    .limit(1)
-  if (team?.customer !== customer) return
-  if (session && !matchesPreparedSubscription(team, session.metadata, session.client_reference_id))
-    return
-  const { wakePendingOrganizationExecutions } = await import('@/lib/execution/pending-execution')
-  await wakePendingOrganizationExecutions(team.referenceId)
 }
 
 /** Initialize Studio billing effects for a subscription already persisted by Better Auth. */
@@ -246,18 +229,17 @@ export async function handleSubscriptionCreated(
       stableStringifyJsonValue(billingContract(current)) !==
         stableStringifyJsonValue(billingContract(incoming))
     ) {
-      if (isEntitled(current.status) && stripeId(current.customer) === stripeId(incoming.customer))
-        throw new StaleEntitledSubscriptionError('Ignoring stale subscription update')
       throw Response.json({ success: true })
     }
-    if (session || (event.type === 'customer.subscription.updated' && !context?.establishedId)) {
-      const ids = session ? session.metadata : incoming.metadata
-      if (
-        (session && session.subscription !== incoming.id) ||
-        !matchesPreparedSubscription(native, ids, session?.client_reference_id)
-      )
+    const prepared = matchesPreparedSubscription(
+      native,
+      session ? session.metadata : incoming.metadata,
+      session?.client_reference_id
+    )
+    if (session || (event.type === 'customer.subscription.updated' && !context?.established)) {
+      if ((session && session.subscription !== incoming.id) || !prepared)
         throw new Error('Native Checkout does not match the prepared subscription')
-    } else if (context?.establishedId && context.establishedId !== native.id) {
+    } else if (context?.established && context.established.id !== native.id) {
       throw new Error('Native update does not match the established subscription')
     }
     if (typeof initializedId === 'string' && initializedId !== incoming.id) {
@@ -280,10 +262,21 @@ export async function handleSubscriptionCreated(
       metadata.initializedStripeSubscriptionId !== incoming.id
     if (isEntitled(record.status)) {
       const seats = record.seats ?? 1
-      const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
-      const maximum =
-        tier.ownerType === 'user' || tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
-      if (!Number.isSafeInteger(seats) || seats < minimum || (maximum !== null && seats > maximum))
+      const minimum = Math.max(tier.seatCount ?? 1, 1)
+      const maximum = tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
+      // Checkout, portal changes and committed seat purchases predate the current catalog.
+      const purchased =
+        session ||
+        (previous?.stripeSubscriptionId === incoming.id
+          ? previous.billingTierId !== tier.id || context?.established?.seats === seats
+          : prepared)
+      if (
+        !Number.isSafeInteger(seats) ||
+        seats < 1 ||
+        (tier.ownerType === 'user'
+          ? seats !== 1
+          : !purchased && (seats < minimum || (maximum !== null && seats > maximum)))
+      )
         throw new Error('Native subscription quantity does not satisfy configured tier seats')
       if (
         tier.ownerType === 'organization' &&
@@ -293,12 +286,14 @@ export async function handleSubscriptionCreated(
         const { occupied } = await getSeatOccupancy(record.referenceId, tx)
         if (seats < occupied) throw new Error('Native subscription has fewer seats than occupied')
       }
+      if (tier.ownerType === 'organization' && !previous)
+        await getOrganizationBillingLedger(record.referenceId, tx, record.id)
     }
     if (activate) {
       metadata.initializedStripeSubscriptionId = incoming.id
       await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
     }
-    const reconciledMetadata = await reconcileUsage(record, tx, context?.effectiveBefore)
+    const reconciledMetadata = await reconcileUsage(record, tx)
     return async () => {
       if (activate)
         await sendBillingTierWelcomeEmail(record).catch((error) =>
@@ -312,7 +307,6 @@ export async function handleSubscriptionCreated(
     context.afterCommit(await initialize(context.transaction))
   } else {
     const send = await db.transaction(async (tx) => {
-      await lockSubscriptionCatalog(tx)
       await lockOrganizationBillingAccount(input.stripeSubscription.customer, tx)
       return initialize(tx)
     })
@@ -337,97 +331,6 @@ export async function settleChangedPeriods(current: SubscriptionWithTier) {
     periods.map((period) => period.subscription),
     'overage_billing'
   )
-}
-
-export async function settleUsagePeriods(
-  periods: SubscriptionWithTier[],
-  type?: 'overage_billing'
-) {
-  // Each period commits independently. Keep the first failure retryable after trying the rest.
-  let failure: unknown
-  for (const sub of periods)
-    try {
-      await handleSubscriptionDeleted(sub, type)
-    } catch (error) {
-      failure ??= error
-    }
-  if (failure) throw failure
-}
-
-export async function retryRetainedUsage(metadata: unknown) {
-  for (const [key, period] of Object.entries((metadata as UsageMetadata).usageSettlements ?? {})) {
-    if (period.settled) continue
-    try {
-      await db.transaction(async (tx) => {
-        // A scope edit can restore this balance to the live ledger before cleanup gets the lock.
-        const row = await lockSubscription(tx, period.subscription.id)
-        const retained = (row?.metadata as UsageMetadata | null)?.usageSettlements?.[key]
-        if (retained && !retained.settled)
-          await handleSubscriptionDeleted(retained.subscription, 'final_overage_billing', tx)
-      })
-    } catch (error) {
-      logger.error('Retained usage settlement pending', { key, error })
-    }
-  }
-}
-
-export async function handleSubscriptionDeleted(
-  sub: SubscriptionWithTier,
-  type: 'final_overage_billing' | 'overage_billing' = 'final_overage_billing',
-  transaction?: UsageTransaction
-) {
-  const settle = async (tx: UsageTransaction) => {
-    const metadata = await snapshotSubscriptionUsage(sub, tx)
-    const receipt = metadata.usageSettlements![usagePeriodKey(sub)]
-    if (receipt.settled) return
-    receipt.subscription.tier = sub.tier
-    await assertSubscriptionWorkSettled(sub, tx)
-    const totalOverage = settlementOverage(receipt)
-    const unbilled = totalOverage > receipt.billedOverage
-    // A smaller pool may already have crossed the threshold in this same period.
-    const { tier } = sub
-    const minimumAllowance = getSubscriptionUsageAllowanceUsd({ tier, seats: tier.seatCount })
-    const possibleInvoice =
-      !receipt.invoiceId &&
-      tier.usageScope === 'pooled' &&
-      receipt.currentPeriodCost - minimumAllowance > receipt.billedOverage
-    if (unbilled || possibleInvoice) {
-      const stripe = requireStripeClient()
-      const customerId = sub.stripeCustomerId
-      if (!customerId) throw new Error('Original subscription Customer is missing')
-      const period = usagePeriodKey(sub)
-      const totalCents = Math.round(totalOverage * 100)
-      const previousCents = Math.round(receipt.billedOverage * 100)
-      const { invoiceId, billedCents } = await createAndFinalizeOverageInvoice(stripe, {
-        customerId,
-        stripeSubscriptionId: sub.stripeSubscriptionId!,
-        totalCents,
-        billedCents: previousCents,
-        invoiceId: receipt.invoiceId,
-        description: `Final overage charges for ${sub.tier.displayName}`,
-        itemDescription: 'Final usage overage',
-        metadata: { type, subscriptionId: sub.stripeSubscriptionId!, billingPeriod: period },
-      })
-      if (invoiceId) receipt.invoiceId = invoiceId
-      if (unbilled || billedCents > previousCents)
-        receipt.billedOverage = billedCents === totalCents ? totalOverage : billedCents / 100
-    }
-    receipt.settled = true
-    const captured = metadata.usageSubscription
-    if (captured && usagePeriodKey(captured) === usagePeriodKey(sub)) {
-      const owner = await readEffectiveSubscription(sub, tx)
-      if (
-        !owner ||
-        (type === 'overage_billing' && owner.stripeSubscriptionId === sub.stripeSubscriptionId)
-      )
-        await resetUsageForSubscription(sub, tx, receipt)
-      // Personal restoration needs the outgoing identity even if a read beats the callback.
-      if (!owner && sub.referenceType === 'organization') metadata.usageSubscription = undefined
-    }
-    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
-  }
-  if (transaction) await settle(transaction)
-  else await db.transaction(settle)
 }
 
 export async function handleStripeSubscriptionDeleted(

@@ -542,8 +542,12 @@ export function TeamManagement() {
     [activeOrgId, releaseWorkspaceFromOrganizationMutation, runAction]
   )
 
-  const purchaseTier = async (tier: PublicBillingTierDisplay, seats?: number) => {
+  const purchaseTier = async (tier: PublicBillingTierDisplay, selectedSeats?: number) => {
     if (!activeOrgId) return
+    const seats =
+      isAdjustableSeatTier && tier.seatMode === 'adjustable'
+        ? subscriptionData?.seats
+        : selectedSeats
     if (tier.seatMode === 'adjustable' && seats === undefined) {
       setSeatSelection({ tier, organizationId: activeOrgId })
       return

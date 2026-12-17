@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import { idempotencyKey, verification } from '@tradinggoose/db/schema'
+import { verification } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
-import { type ModelUsageScope, recordModelUsage } from '@/lib/billing/model-usage'
-import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import {
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -12,7 +10,6 @@ import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
-import type { NativeCost, NativeUsage } from '@/lib/mastra/usage'
 import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
 
@@ -47,8 +44,17 @@ type ScopedRun = Pick<CopilotRun, 'runId' | 'threadId' | 'scope'>
 type EffectPhase = 'execute' | 'review' | 'browser'
 
 const runOwner = (run: ScopedRun) => copilotThreadOwnerId(run.scope, run.threadId)
-const effectReceiptId = (run: ScopedRun, toolCallId: string, phase: EffectPhase) =>
-  receiptId('effect', [run.runId, toolCallId, phase])
+const effectReceiptId = (run: ScopedRun, id: string, phase: EffectPhase | 'usage') =>
+  receiptId('effect', [run.runId, id, phase])
+
+// A completed call remains billable after Stop. Claim it in the ledger transaction.
+export function claimCopilotUsage(
+  run: ScopedRun,
+  attemptId: string,
+  tx: Pick<typeof db, 'insert'>
+) {
+  return insertReceipt(effectReceiptId(run, attemptId, 'usage'), runOwner(run), 'true', tx)
+}
 
 export async function readCopilotAdmission(
   run: ScopedRun,
@@ -104,72 +110,6 @@ export async function readCopilotBillingContext(run: ScopedRun & { model: string
   if (admitted.model !== run.model || admitted.billingContext === undefined)
     throw new NativeTargetError('Copilot billing admission does not match this run', 403)
   return restoreBillingContext(admitted.billingContext)
-}
-
-type CopilotMeasurement = ModelUsageScope & {
-  billingContext: WorkspaceBillingContext | null
-  usage: NativeUsage
-  cost: NativeCost
-  accounted: boolean
-  settled: false
-}
-
-/** The authenticated attempt ID starts with the admitted run ID. First measurement wins. */
-export async function recordCopilotUsage(
-  scope: ModelUsageScope,
-  usage: NativeUsage,
-  cost: NativeCost,
-  key: string
-) {
-  await db
-    .insert(idempotencyKey)
-    .values({
-      namespace: 'copilot-usage',
-      key,
-      result: { ...scope, usage, cost, accounted: false, settled: false },
-    })
-    .onConflictDoNothing()
-  return settleCopilotUsage(key)
-}
-
-export async function settleCopilotUsage(key: string) {
-  const where = and(eq(idempotencyKey.namespace, 'copilot-usage'), eq(idempotencyKey.key, key))
-  const receipt = await db.transaction(async (tx) => {
-    const [row] = await tx.select().from(idempotencyKey).where(where).limit(1).for('update')
-    const measurement = row.result as CopilotMeasurement | { cost: NativeCost; settled: true }
-    if (measurement.settled) return measurement
-    measurement.billingContext = restoreBillingContext(measurement.billingContext)
-    if (measurement.accounted) return measurement
-    const { usage, cost, accounted, settled, ...scope } = measurement
-    const charged = await recordModelUsage(scope, usage, cost, key, tx)
-    const result = { ...measurement, cost: charged, accounted: true }
-    await tx.update(idempotencyKey).set({ result }).where(where)
-    return result
-  })
-  if (receipt.settled) return receipt.cost
-  const { cost, actorUserId, workspaceId, billingContext } = receipt
-  if (
-    billingContext &&
-    cost.total !== undefined &&
-    cost.status !== 'partial' &&
-    cost.status !== 'unavailable' &&
-    (cost.currency === undefined || cost.currency === 'USD')
-  )
-    await checkAndBillOverageThreshold({
-      userId: actorUserId,
-      workspaceId,
-      billingContext,
-      strict: true,
-    })
-  // Keep only the replay result for as long as the original admission can authorize it.
-  const result = {
-    cost,
-    accounted: true,
-    settled: true,
-    admissionId: receiptId('admission', receipt.runId),
-  }
-  await db.update(idempotencyKey).set({ result }).where(where)
-  return cost
 }
 
 export async function cancelCopilotRun(

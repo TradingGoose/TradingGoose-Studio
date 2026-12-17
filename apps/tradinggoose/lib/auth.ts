@@ -34,18 +34,16 @@ import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
-  readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { getBillingCustomerId, reconcileNativeCheckout } from '@/lib/billing/stripe-customers'
+import { reconcileNativeCheckout, resolveBillingCustomer } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
 import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
 import { getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
-import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
@@ -56,9 +54,6 @@ import {
   handleStripeSubscriptionDeleted,
   handleSubscriptionCreated,
   lockOrganizationBillingAccount,
-  lockSubscriptionCatalog,
-  StaleEntitledSubscriptionError,
-  wakeSubscriptionTeam,
 } from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { addVerifiedUserEmailToAudience, sendEmail } from '@/lib/email/mailer'
@@ -588,27 +583,36 @@ async function prepareSubscriptionUpgrade(
     return reject(409, BILLING_DISABLED_ERROR)
 
   let stripe: Stripe
-  let customer: string | null | undefined
+  let customer: string | null
   try {
     stripe = requireStripeClient()
-    customer = await getBillingCustomerId(stripe, reference)
+    const { customerId, deletedCustomerId } = await resolveBillingCustomer(
+      stripe,
+      reference,
+      current?.stripeCustomerId
+    )
+    customer = customerId
+    if (
+      tier.ownerType === 'organization' &&
+      deletedCustomerId &&
+      current?.stripeCustomerId === deletedCustomerId
+    ) {
+      // Stripe cancels subscriptions on Customer deletion. Allow native replacement before its webhook.
+      preparedBody.subscriptionId = ''
+      current = null
+    }
   } catch {
     return reject(503, 'Stripe Checkout is unavailable')
   }
+  if (current?.stripeSubscriptionId && !isActiveOrTrialing(current.status))
+    return reject(409, 'Resolve the current subscription before changing plans')
   if (
-    tier.ownerType === 'organization' &&
     current &&
+    (tier.ownerType === 'organization' || current.stripeSubscriptionId) &&
     (!customer || current.stripeCustomerId !== customer)
-  ) {
-    // Better Auth prefers the submitted subscription's Customer and merges the original body.
-    preparedBody.subscriptionId = ''
-    current = null
-  }
+  )
+    return reject(403, 'Subscription billing customer does not match the billing subject')
   if (current?.stripeSubscriptionId) {
-    if (!isActiveOrTrialing(current.status))
-      return reject(409, 'Resolve the current subscription before changing plans')
-    if (tier.ownerType === 'user' && (!customer || current.stripeCustomerId !== customer))
-      return reject(403, 'Subscription billing customer does not match user')
     preparedBody.subscriptionId = current.stripeSubscriptionId
   }
   if (tier.ownerType === 'organization') {
@@ -617,16 +621,18 @@ async function prepareSubscriptionUpgrade(
 
     const occupiedSeats = await getOccupiedSeatCount(referenceId)
     const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
-    const retainedSeats =
-      current &&
-      (current.tier.id === tier.id ||
-        (current.tier.seatMode === 'adjustable' && tier.seatMode === 'adjustable'))
-        ? (current.seats ?? current.tier.seatCount ?? 1)
-        : 0
-    const authorizedSeats = Math.max(body.seats, tierMinimumSeats, occupiedSeats, retainedSeats)
-
+    const sameTier = current?.tier.id === tier.id
+    const retain =
+      sameTier || (current?.tier.seatMode === 'adjustable' && tier.seatMode === 'adjustable')
+    const authorizedSeats = retain
+      ? current?.seats
+      : Math.max(body.seats, tierMinimumSeats, occupiedSeats)
+    if (!authorizedSeats || authorizedSeats < occupiedSeats)
+      return reject(409, 'Purchased seats cannot cover current members and invitations')
+    if (!sameTier && authorizedSeats < tierMinimumSeats)
+      return reject(409, `Organization plan requires at least ${tierMinimumSeats} seats`)
     const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum
-    if (tierMaximumSeats !== null && authorizedSeats > tierMaximumSeats)
+    if (!sameTier && tierMaximumSeats !== null && authorizedSeats > tierMaximumSeats)
       return reject(409, `Organization plan supports at most ${tierMaximumSeats} seats`)
 
     preparedBody.seats = authorizedSeats
@@ -1158,7 +1164,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
   const signature = request.headers.get('stripe-signature')
   const { webhookSecret } = getStripeServiceConfig()
   if (!signature || !webhookSecret) return auth.handler(request)
-  // Only signed events can reserve the lifecycle transaction and catalog lock.
+  // Only signed events can reserve the lifecycle transaction.
   let event: Stripe.Event
   try {
     event = await stripeClient.webhooks.constructEventAsync(
@@ -1181,9 +1187,8 @@ export async function handleStripeWebhookWithAuth(request: Request) {
   }
 
   try {
-    const delivery = db.transaction(
+    const { response, send } = await db.transaction(
       async (tx) => {
-        await lockSubscriptionCatalog(tx)
         // Deletion writes the native row without resolving plans.
         const customer = event.data.object.customer
         if (typeof customer === 'string' || typeof customer?.id === 'string')
@@ -1200,14 +1205,10 @@ export async function handleStripeWebhookWithAuth(request: Request) {
         const [bound] =
           typeof stripeSubscriptionId === 'string'
             ? await tx
-                .select()
+                .select({ id: subscription.id, seats: subscription.seats })
                 .from(subscription)
                 .where(eq(subscription.stripeSubscriptionId, stripeSubscriptionId))
             : []
-        const effectiveBefore =
-          bound && !(bound.metadata as UsageMetadata | null)?.usageSubscription
-            ? await readEffectiveSubscription(bound, tx)
-            : null
         const lifecycle: {
           pending?: Promise<void>
           send?: () => Promise<void>
@@ -1228,8 +1229,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
             return stripePlugin(tx, (input) => {
               lifecycle.pending = handleSubscriptionCreated(input, {
                 transaction: tx,
-                establishedId: bound?.id,
-                effectiveBefore,
+                established: bound,
                 afterCommit: (dispatch) => {
                   lifecycle.send = dispatch
                 },
@@ -1278,16 +1278,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
       },
       { isolationLevel: 'serializable' }
     )
-    // Roll back the stale native write before retrying the wake against committed state.
-    const { response, send } = await delivery.catch((error: unknown) => {
-      if (!(error instanceof StaleEntitledSubscriptionError)) throw error
-      return { response: Response.json({ success: true }), send: undefined }
-    })
-    try {
-      if (send) await send()
-    } finally {
-      if (event.type !== 'customer.subscription.deleted') await wakeSubscriptionTeam(event)
-    }
+    if (send) await send()
     return response
   } catch (error) {
     if (error instanceof Response) return error

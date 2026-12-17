@@ -460,7 +460,7 @@ describe('durable workflow checkpoint lifecycle', () => {
   })
 
   it.each(['owner', 'write', 'read', 'none'])(
-    'authorizes %s access on checkpoint save and claim without borrowing from an exhausted pool',
+    'checks %s access within the checkpoint save and claim transactions',
     async (permission) => {
       await save()
       await submit()
@@ -470,9 +470,7 @@ describe('durable workflow checkpoint lifecycle', () => {
       if (permission === 'read' || permission === 'write') {
         state.authorizationRows.set(permissions, [workspaceGrant(permission)])
       }
-      const pool = vi.spyOn(db, 'select').mockImplementation(() => {
-        throw new Error('No pool connections available outside the claim transaction')
-      })
+      const select = vi.spyOn(db, 'select')
       try {
         if (permission === 'owner' || permission === 'write') {
           await expect(save()).resolves.toMatchObject({ revision: 1 })
@@ -481,9 +479,9 @@ describe('durable workflow checkpoint lifecycle', () => {
           await expect(save()).rejects.toThrow('no longer has workflow access')
           await expect(claim()).rejects.toThrow('no longer has workflow access')
         }
-        expect(pool).not.toHaveBeenCalled()
+        expect(select).not.toHaveBeenCalled()
       } finally {
-        pool.mockRestore()
+        select.mockRestore()
       }
       if (permission === 'read' || permission === 'none') {
         expect((await readWorkflowCheckpoint('execution', 'workflow'))?.status).toBe('queued')

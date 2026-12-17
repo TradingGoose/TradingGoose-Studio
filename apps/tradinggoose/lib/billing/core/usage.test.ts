@@ -30,7 +30,6 @@ vi.mock('@tradinggoose/db', () => ({
 vi.mock('@/components/emails/render-email', () => ({ getEmailSubject: vi.fn() }))
 vi.mock('@/lib/billing/core/subscription', () => ({}))
 vi.mock('@/lib/billing/settings', () => ({ getResolvedBillingSettings: f.settings }))
-vi.mock('@/lib/billing/subscriptions/utils', () => ({}))
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: vi.fn() }))
 vi.mock('@/lib/email/unsubscribe', () => ({ getEmailPreferences: vi.fn() }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: vi.fn() }))

@@ -312,28 +312,9 @@ describe('settings localization', () => {
     members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
   }
 
-  it.each([
-    ['en', 'How this team billing works', 'Owner'],
-    ['es', 'Cómo funciona la facturación de este equipo', 'Propietario'],
-    ['zh', '此团队计费方式', '拥有者'],
-  ] as const)('translates team billing and metadata in %s', async (locale, title, role) => {
+  it.each(['en', 'es', 'zh'] as const)('opens the team portal in %s', async (locale) => {
     mocks.organization = { ...designTeam, stripeCustomerId: 'cus_team' }
-    mocks.billing = {
-      organizationId: 'org-1',
-      billingEnabled: true,
-      subscriptionTier: {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'org-tier',
-        displayName: 'Organization Pro',
-        ownerType: 'organization',
-        usageScope: 'pooled',
-        seatMode: 'adjustable',
-        monthlyPriceUsd: 12.5,
-      },
-      totalSeats: 2,
-      totalCurrentUsage: 0,
-      totalUsageLimit: 25,
-    }
+    mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
 
     const request = vi.fn(async () =>
       Response.json({ url: `${window.location.origin}/#billing-A` })
@@ -347,18 +328,6 @@ describe('settings localization', () => {
     expect(request).toHaveBeenCalledWith('/api/billing/portal', expect.objectContaining({ body }))
     expect(window.location.hash).toBe('#billing-A')
 
-    expect(container.textContent).toContain(title)
-    expect(
-      Array.from(container.querySelectorAll('span')).filter((span) => span.textContent === role)
-    ).toHaveLength(2)
-    expect(container.textContent).toContain(
-      new Date(mocks.organization.createdAt).toLocaleDateString(locale)
-    )
-    if (locale !== 'en') {
-      expect(container.textContent).not.toContain('Organization plans')
-      expect(container.textContent).not.toContain('Team ID:')
-      expect(container.textContent).not.toContain('licensed seats')
-    }
     let finish!: (response: Response) => void
     request.mockClear().mockImplementationOnce(
       () =>
@@ -401,17 +370,20 @@ describe('settings localization', () => {
       },
     ]
     await render('en', <TeamManagement />)
-    const plan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Design plan')
-    )!
-    await act(async () => plan.click())
+    const choosePlan = () =>
+      act(async () => {
+        Array.from(container.querySelectorAll('button'))
+          .find((button) => button.textContent?.includes('Design plan'))!
+          .click()
+      })
+    await choosePlan()
     const cancel = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')
     ).find((button) => button.textContent === 'Cancel')!
     await act(async () => cancel.click())
     expect(mocks.mutate).not.toHaveBeenCalled()
 
-    await act(async () => plan.click())
+    await choosePlan()
     const dialog = document.querySelector('[role="dialog"]')!
     expect(dialog.textContent).not.toContain('$')
     const seats = dialog.querySelector('input')!
@@ -430,9 +402,23 @@ describe('settings localization', () => {
       { organizationId: 'org-1', seats: 5, signal: expect.any(AbortSignal) }
     )
 
-    mocks.billing = { ...mocks.billing, usedSeats: 6 }
+    const initial = mocks.billing
+    mocks.billing = {
+      ...initial,
+      subscriptionTier: { ...mocks.publicTiers[0], id: 'current', hasStripeMonthlyPriceId: true },
+      totalSeats: 4,
+    }
     await render('en', <TeamManagement />)
-    await act(async () => plan.click())
+    await choosePlan()
+    expect(mocks.mutate).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'adjustable' }), {
+      organizationId: 'org-1',
+      seats: 4,
+      signal: expect.any(AbortSignal),
+    })
+
+    mocks.billing = { ...initial, usedSeats: 6 }
+    await render('en', <TeamManagement />)
+    await choosePlan()
     const unavailable = document.querySelector('[role="dialog"]')!
     expect(unavailable).toHaveTextContent(
       'This plan supports up to 5 seats. Your team already uses 6.'

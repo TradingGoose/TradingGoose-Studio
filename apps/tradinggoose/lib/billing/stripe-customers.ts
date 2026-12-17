@@ -7,10 +7,11 @@ import { isActiveOrTrialing, isTerminalSubscription } from '@/lib/billing/subscr
 import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
 import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 
-export async function getBillingCustomerId(
+export async function resolveBillingCustomer(
   stripe: Stripe,
-  reference: BillingReference
-): Promise<string | null | undefined> {
+  reference: BillingReference,
+  contractCustomerId?: string | null
+): Promise<{ customerId: string | null; deletedCustomerId?: string }> {
   const { referenceId, referenceType } = reference
   const owner = referenceType === 'organization' ? organization : user
   const [record] = await db
@@ -18,20 +19,26 @@ export async function getBillingCustomerId(
     .from(owner)
     .where(eq(owner.id, referenceId))
     .limit(1)
-  const id = record?.stripeCustomerId
-  if (!id) return id
+  // After portal cleanup, only use the old team contract to verify deletion.
+  const id =
+    record?.stripeCustomerId ?? (referenceType === 'organization' ? contractCustomerId : null)
+  if (!record || !id) return { customerId: null }
   try {
-    if (!isDeletedStripeCustomer(await stripe.customers.retrieve(id))) return id
+    if (!isDeletedStripeCustomer(await stripe.customers.retrieve(id)))
+      return { customerId: record.stripeCustomerId }
   } catch (error) {
     if ((error as Stripe.errors.StripeError)?.code !== 'resource_missing') throw error
   }
+  if (!record.stripeCustomerId) return { customerId: null, deletedCustomerId: id }
   // If native Checkout replaced the mapping during retrieval, validate its Customer.
   const [cleared] = await db
     .update(owner)
     .set({ stripeCustomerId: null, updatedAt: new Date() })
     .where(and(eq(owner.id, referenceId), eq(owner.stripeCustomerId, id)))
     .returning({ id: owner.id })
-  return cleared ? null : getBillingCustomerId(stripe, reference)
+  return cleared
+    ? { customerId: null, deletedCustomerId: id }
+    : resolveBillingCustomer(stripe, reference, contractCustomerId)
 }
 
 export function getStripeCustomerDefaultPaymentMethodId(customer: Stripe.Customer) {
@@ -68,12 +75,9 @@ export async function reconcileNativeCheckout(
   const page = { customer, limit: 100 }
   for await (const session of sessions.list({ ...page, status: 'open' })) {
     if (session.mode !== 'subscription' || !nativeRow(session.metadata)) continue
-    if (action.type === 'delete') return 'Cannot delete an organization while Checkout is open'
-    try {
-      await sessions.expire(session.id)
-    } catch (error) {
-      if ((await sessions.retrieve(session.id)).status !== 'expired') throw error
-    }
+    return action.type === 'delete'
+      ? 'Cannot delete an organization while Checkout is open'
+      : 'A Checkout for this account is already open'
   }
   // A replacement can complete against the same native row before either webhook arrives.
   for await (const sub of stripe.subscriptions.list(page)) {

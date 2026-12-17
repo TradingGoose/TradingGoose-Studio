@@ -45,14 +45,10 @@ describe('shared background dispatch', () => {
     'dispatches %s from %s with its admitted ID, tier duration and machine',
     (executionType, source, taskId, machine) => {
       const scope = { billingScopeId: 'scope', billingScopeType: 'user' }
-      const billingContext = { scopeId: 'original' } as any
-      waitForBackgroundExecution(
-        { id: 'row', executionType, source, ...scope, payload: { billingContext } },
-        1800
-      )
+      waitForBackgroundExecution({ id: 'row', executionType, source, ...scope }, 1800)
       expect(m.triggerAndWait).toHaveBeenCalledWith(
         taskId,
-        { pendingExecutionId: 'row', source, ...scope, billingContext },
+        { pendingExecutionId: 'row', source, ...scope },
         { idempotencyKey: `${taskId}:row`, maxDuration: 1800, machine }
       )
     }
@@ -111,9 +107,7 @@ describe('shared background dispatch', () => {
       else if ('pendingExecutionId' in job) {
         expect(m.failDocument).toHaveBeenCalledWith(
           { id: job.pendingExecutionId, localDocumentNonce: nonce },
-          error.message,
-          undefined,
-          job.billingContext
+          error.message
         )
         expect(m.disarm).toHaveBeenCalledWith(job.pendingExecutionId, nonce)
       }

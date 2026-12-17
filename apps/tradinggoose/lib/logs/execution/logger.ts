@@ -3,8 +3,8 @@ import { organization, user as userTable, workflowExecutionLogs } from '@trading
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import { getUserUsageLimit, maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
-import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import {
+  getSubscriptionUsageAllowanceUsd,
   getTierDisplayName,
   getTierUsageAllowanceUsd,
   getTierWorkflowExecutionMultiplier,
@@ -13,6 +13,7 @@ import {
 } from '@/lib/billing/tiers'
 import {
   accrueUserUsageCost,
+  checkAndBillOverageThreshold,
   type UsageAccrual,
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
@@ -23,7 +24,11 @@ import {
 } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { emitWorkflowExecutionCompleted } from '@/lib/logs/events'
-import { type ExecutionBilling, executionCost } from '@/lib/logs/execution/logging-factory'
+import {
+  type ExecutionBilling,
+  executionCost,
+  workflowUsageDelta,
+} from '@/lib/logs/execution/logging-factory'
 import { snapshotService } from '@/lib/logs/execution/snapshot/service'
 import type {
   BlockOutputData,
@@ -39,7 +44,6 @@ import { extractExecutionFiles } from '@/lib/uploads/contexts/execution/executio
 const logger = createLogger('ExecutionLogger')
 
 type UsageReceipt = {
-  strict?: boolean
   context: WorkspaceBillingContext
   workflowId: string | null
   accrued?: UsageAccrual & { costDelta: number }
@@ -265,7 +269,7 @@ export class ExecutionLogger {
       models: cost.models,
     }
 
-    // Keep terminal state and resumed capacity identity for settlement after marker retirement.
+    // Terminal state survives a pricing/ledger outage; settlement retries only accounting.
     const [updatedLog] = await db
       .update(workflowExecutionLogs)
       .set({
@@ -273,7 +277,7 @@ export class ExecutionLogger {
         endedAt: new Date(endedAt),
         totalDurationMs,
         files: executionFiles.length > 0 ? executionFiles : null,
-        executionData: sql`(coalesce(${workflowExecutionLogs.executionData}, '{}'::jsonb) || ${JSON.stringify(completedExecutionData)}::jsonb || jsonb_build_object('billing', coalesce(${workflowExecutionLogs.executionData}->'billing', '{}'::jsonb) || ${JSON.stringify({ billable, pendingExecutionId: existingData.checkpoint?.activeJobId ?? executionId })}::jsonb)) - 'checkpoint' - 'pause'`,
+        executionData: sql`(coalesce(${workflowExecutionLogs.executionData}, '{}'::jsonb) || ${JSON.stringify(completedExecutionData)}::jsonb || jsonb_build_object('billing', coalesce(${workflowExecutionLogs.executionData}->'billing', '{}'::jsonb) || ${JSON.stringify({ billable })}::jsonb)) - 'checkpoint' - 'pause'`,
         cost,
       })
       .where(and(workflowLogWhere, isNull(workflowExecutionLogs.endedAt)))
@@ -335,17 +339,13 @@ export class ExecutionLogger {
       const actor = readExecutionActorUserId(data)
       const billing: ExecutionBilling = data.billing
       const context = restoreBillingContext(billing.context)
-      const quote = billing.quote!
-      const cost = executionCost({ ...billing, quote })
-      // Functions settle their own product charges. Only known model amounts and this
-      // workflow's configured execution charge belong to its usage ledger.
-      const charge = cost.baseExecutionCharge + (cost.modelCost ?? 0)
-      const costDelta = Math.max(0, charge - (billing.accountedCost ?? 0))
-      const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
+      const cost = executionCost(billing)
+      const delta = workflowUsageDelta(billing, cost)
       let receipt: UsageReceipt | undefined = context
         ? { context, workflowId: row.workflowId }
         : undefined
-      if (context && quote.enabled && (costDelta > 0 || tokenDelta > 0 || !billing.counted)) {
+      if (context && delta) {
+        const { costDelta, tokenDelta } = delta
         const counters = {
           manual: ['totalManualExecutions', 'total_manual_executions'],
           api: ['totalApiCalls', 'total_api_calls'],
@@ -369,19 +369,17 @@ export class ExecutionLogger {
                   }
                 : {}),
             },
-            skipThresholdBilling: true,
             reason: 'workflow_execution',
           },
           tx
         )
-        if (!accrued) throw new Error('Workflow usage billing ledger is missing')
         billing.accountedCost = (billing.accountedCost ?? 0) + costDelta
         billing.accountedTokens = (billing.accountedTokens ?? 0) + tokenDelta
         billing.counted = true
         receipt = {
           context,
           workflowId: row.workflowId,
-          accrued: { costDelta, ...accrued },
+          accrued: accrued && { costDelta, ...accrued },
         }
       }
       await tx
@@ -390,7 +388,7 @@ export class ExecutionLogger {
           cost,
           executionData: {
             ...data,
-            billing: { ...billing, quote },
+            billing,
             tokenBreakdown: cost.tokens,
             models: cost.models,
           },
@@ -406,12 +404,11 @@ export class ExecutionLogger {
 
   async notifyWorkflowUsage(receipt?: UsageReceipt): Promise<void> {
     if (!receipt) return
-    const { context, workflowId, accrued, strict } = receipt
+    const { context, workflowId, accrued } = receipt
     const warn = accrued && accrued.costDelta > 0
     if (!warn && !context.subscription?.stripeSubscriptionId) return
     try {
       await checkAndBillOverageThreshold({
-        strict,
         userId: context.actorUserId ?? context.billingUserId,
         workspaceId: context.workspaceId,
         workflowId,
@@ -438,8 +435,7 @@ export class ExecutionLogger {
           .from(organization)
           .where(eq(organization.id, context.scopeId))
           .limit(1)
-        const { getBillingTierPricing } = await import('@/lib/billing/core/billing')
-        const { usageAllowance } = getBillingTierPricing(context.subscription)
+        const usageAllowance = getSubscriptionUsageAllowanceUsd(context.subscription)
         limit = Math.max(Number(org?.orgUsageLimit ?? 0), usageAllowance)
       } else if (context.scopeType === 'organization_member') {
         limit = getTierUsageAllowanceUsd(context.subscription?.tier ?? context.tier)

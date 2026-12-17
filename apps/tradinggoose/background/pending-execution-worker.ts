@@ -24,7 +24,6 @@ import {
   type PendingExecutionType,
   prepareWorkflowDispatch,
   settlePendingExecutionOwner,
-  settlePendingExecutionReceipt,
   wakePendingExecution,
 } from '@/lib/execution/pending-execution'
 import { createWorkflowExecutionResultFromLog } from '@/lib/execution/workflow-execution-events'
@@ -37,7 +36,6 @@ const DESCENDANT_CANCELLATION_CONCURRENCY = 5
 const PENDING_EXECUTION_WAKE_RETRY_SECONDS = 30
 
 export type PendingExecutionTaskPayload = {
-  billingContext?: WorkspaceBillingContext | null
   pendingExecutionId: string
   billingScopeId: string
   billingScopeType: string
@@ -91,7 +89,6 @@ export async function executePendingExecutionRun(
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
   if (!row) {
-    await settlePendingExecutionReceipt({ ...payload, wake: false })
     return { success: true, skipped: 'not_processing' as const }
   }
 
@@ -136,15 +133,12 @@ function getPendingExecutionFailureMessage(error: unknown) {
 }
 
 export async function finalizePendingExecutionRunFailure(
-  payload: Pick<
-    PendingExecutionTaskPayload,
-    'pendingExecutionId' | 'executionMaxDuration' | 'billingContext'
-  >,
+  payload: Pick<PendingExecutionTaskPayload, 'pendingExecutionId' | 'executionMaxDuration'>,
   error: unknown,
   startedAt: number
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
-  if (!row) return settlePendingExecutionReceipt({ ...payload, wake: false })
+  if (!row) return
 
   const message = getPendingExecutionFailureMessage(error)
   const durationMs =
@@ -183,41 +177,23 @@ async function wakePendingExecutionUntilSuccessful(payload: PendingExecutionTask
   }
 }
 
-async function wakeAfterRetirement(
-  payload: PendingExecutionTaskPayload,
-  result: Awaited<ReturnType<typeof finalizeCancelledPendingWorkflow>>
-) {
-  const failure =
-    result === 'not_processing'
-      ? await settlePendingExecutionReceipt({ ...payload, wake: false }).catch((error) => ({
-          error,
-        }))
-      : result
-  try {
-    await wakePendingExecutionUntilSuccessful(payload)
-  } catch (error) {
-    // Exhausted wake retries are logged above. Preserve the original settlement failure.
-    if (!failure) throw error
-  }
-  if (failure) throw failure.error
-}
-
 export async function executePendingExecution(
   payload: PendingExecutionTaskPayload,
   dispatch?: { attempt: string; signal: AbortSignal }
 ) {
   if (payload.documentRecoveryRunId || payload.cancelledWorkflowDurationMs !== undefined) {
-    const result = payload.documentRecoveryRunId
-      ? await finishTriggerDocumentRecovery(
-          payload.pendingExecutionId,
-          payload,
-          payload.documentRecoveryRunId
-        )
-      : await finalizeCancelledPendingWorkflow(
-          payload.pendingExecutionId,
-          payload.cancelledWorkflowDurationMs!
-        )
-    await wakeAfterRetirement(payload, result)
+    if (payload.documentRecoveryRunId)
+      await finishTriggerDocumentRecovery(
+        payload.pendingExecutionId,
+        payload,
+        payload.documentRecoveryRunId
+      )
+    else
+      await finalizeCancelledPendingWorkflow(
+        payload.pendingExecutionId,
+        payload.cancelledWorkflowDurationMs!
+      )
+    await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, pendingExecutionId: payload.pendingExecutionId }
   }
   const startedAt = Date.now()
@@ -237,7 +213,7 @@ export async function executePendingExecution(
     }
   }
   if (!row) {
-    await wakeAfterRetirement(payload, 'not_processing')
+    await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, skipped: 'not_processing' as const }
   }
   if (typeof row.payload.ownerCompletedAt === 'string') {
@@ -246,17 +222,11 @@ export async function executePendingExecution(
   }
   const result = await waitForBackgroundExecution(row, payload.executionMaxDuration ?? timeout.None)
 
-  const failure = result.ok
+  const failureMessage = result.ok
     ? undefined
-    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt).catch(
-        async (error) => {
-          // Receipt settlement can fail after the child or its finalizer releases the slot.
-          if (await getProcessingPendingExecution(row.id)) throw error
-          return { error }
-        }
-      )
-  await wakeAfterRetirement(payload, typeof failure === 'object' ? failure : undefined)
-  if (typeof failure === 'string') throw new AbortTaskRunError(failure)
+    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt)
+  await wakePendingExecutionUntilSuccessful(payload)
+  if (failureMessage) throw new AbortTaskRunError(failureMessage)
   return result.ok ? result.output : { success: true, skipped: 'not_processing' as const }
 }
 
@@ -350,11 +320,11 @@ export async function terminalizeWorkflowExecution(
       userId: row.userId,
       workspaceId: row.workspaceId,
       workflowState: getWorkflowState(row),
-      billable,
-      triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
       billingContext: restoreBillingContext(
         row.payload.billingContext as WorkspaceBillingContext | null
       ),
+      billable,
+      triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
     })
   }
 

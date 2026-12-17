@@ -12,10 +12,8 @@ import type {
   PendingExecutionClaim,
   PendingExecutionTransaction,
 } from '@/lib/execution/pending-execution'
-import { createLogger } from '@/lib/logs/console/logger'
 import { lockWorkspaceWriteAccess } from '@/lib/yjs/server/revocation-fence'
 
-const logger = createLogger('DocumentRecovery')
 const READ_RECOVERY_INTERVAL_SECONDS = 30
 const readRecoveries = new Map<string, Promise<number>>()
 
@@ -120,17 +118,6 @@ async function retireMarker(tx: PendingExecutionTransaction, id: string) {
   if (!retired) throw new Error('Document attempt retirement failed')
 }
 
-export async function closeDocumentUsage(
-  billingContext: WorkspaceBillingContext | null | undefined
-) {
-  if (!billingContext) return
-  const { checkAndBillOverageThreshold } = await import('@/lib/billing/threshold-billing')
-  await checkAndBillOverageThreshold({
-    userId: billingContext.actorUserId ?? billingContext.billingUserId,
-    billingContext,
-  })
-}
-
 // Match authority changes and deletion: workspace, attempt, then document.
 export async function writeDocumentAttempt(
   attempt: DocumentAttempt,
@@ -138,8 +125,7 @@ export async function writeDocumentAttempt(
   stage: 'prepare' | 'batch' | 'complete',
   write: (tx: PendingExecutionTransaction, doc: typeof document.$inferSelect) => Promise<void>
 ) {
-  const retirement: { payload?: DocumentProcessingPayload } = {}
-  const written = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     if (!(await lockWorkspaceWriteAccess(tx, payload)))
       throw new Error('Document processing requires current workspace write access')
     const [row] = await tx
@@ -160,7 +146,6 @@ export async function writeDocumentAttempt(
     if (!doc || doc.deletedAt) {
       if (doc?.deletedAt) await tx.delete(embedding).where(eq(embedding.documentId, doc.id))
       await retireMarker(tx, row.id)
-      retirement.payload = saved
       return false
     }
     if (
@@ -171,18 +156,14 @@ export async function writeDocumentAttempt(
     )
       throw new Error('Document is no longer pending processing')
     await write(tx, doc)
-    if (stage === 'complete') {
-      await retireMarker(tx, row.id)
-      retirement.payload = saved
-    } else if (attempt.localDocumentNonce)
+    if (stage === 'complete') await retireMarker(tx, row.id)
+    else if (attempt.localDocumentNonce)
       await tx
         .update(pendingExecution)
         .set({ updatedAt: utcNow })
         .where(eq(pendingExecution.id, row.id))
     return true
   })
-  await closeDocumentUsage(retirement.payload?.billingContext)
-  return written
 }
 
 export async function checkDocumentAttempt(attempt: DocumentAttempt) {
@@ -217,22 +198,20 @@ export async function failLockedDocument(
     }
   }
   await retireMarker(tx, row.id)
-  return p
 }
 
 export async function failDocumentAttempt(
   attempt: DocumentAttempt,
   message: string,
-  expected?: PendingExecutionClaim,
-  billingContext?: WorkspaceBillingContext | null
+  expected?: PendingExecutionClaim
 ) {
-  const retired = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const [row] = await tx
       .select()
       .from(pendingExecution)
       .where(ownerPredicate(attempt))
       .for('update')
-    if (!row) return null
+    if (!row) return false
     if (
       expected &&
       (row.billingScopeId !== expected.billingScopeId ||
@@ -243,19 +222,10 @@ export async function failDocumentAttempt(
           (boundPayload(row)?.knowledgeBaseId !== expected.payload.knowledgeBaseId ||
             boundPayload(row)?.documentId !== expected.payload.documentId)))
     )
-      return null
+      return false
     await failLockedDocument(tx, row, message)
-    return row
+    return true
   })
-  await closeDocumentUsage(
-    retired
-      ? boundPayload(retired)?.billingContext
-      : (billingContext ??
-          (expected && isDocumentProcessingPayload(expected.payload)
-            ? expected.payload.billingContext
-            : undefined))
-  )
-  return Boolean(retired)
 }
 
 function documentRecoveryScope(knowledgeBaseId?: string, documentId?: string) {
@@ -271,7 +241,7 @@ function documentRecoveryScope(knowledgeBaseId?: string, documentId?: string) {
 }
 
 async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: string) {
-  const retired = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     const rows = await tx
       .select()
       .from(pendingExecution)
@@ -286,16 +256,8 @@ async function recoverLocalDocuments(knowledgeBaseId?: string, documentId?: stri
       .for('update', { skipLocked: true })
     for (const row of rows)
       await failLockedDocument(tx, row, 'Local document processing was interrupted.')
-    return rows
+    return rows.length
   })
-  let failure: { error: unknown } | undefined
-  for (const row of retired)
-    try {
-      await closeDocumentUsage(boundPayload(row)?.billingContext)
-    } catch (error) {
-      failure ??= { error }
-    }
-  return { recovered: retired.length, failure }
 }
 
 async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: string) {
@@ -314,8 +276,7 @@ async function recoverRemoteDocuments(knowledgeBaseId?: string, documentId?: str
 }
 
 export async function recoverInterruptedDocuments(knowledgeBaseId?: string, documentId?: string) {
-  const { recovered, failure } = await recoverLocalDocuments(knowledgeBaseId, documentId)
-  if (failure) throw failure.error
+  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
   return recovered + (await recoverRemoteDocuments(knowledgeBaseId, documentId))
 }
 
@@ -323,9 +284,7 @@ export async function recoverInterruptedDocumentsOnRead(
   knowledgeBaseId: string,
   documentId?: string
 ) {
-  const { recovered, failure } = await recoverLocalDocuments(knowledgeBaseId, documentId)
-  if (failure)
-    logger.warn('Retired document billing pending cleanup', { knowledgeBaseId, ...failure })
+  const recovered = await recoverLocalDocuments(knowledgeBaseId, documentId)
   const key = `knowledge:document-recovery:${knowledgeBaseId}`
   const pending = readRecoveries.get(key)
   if (pending) return recovered + (await pending)

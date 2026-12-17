@@ -11,7 +11,6 @@ const f = vi.hoisted(() => ({
   select: vi.fn(),
   remove: vi.fn(),
   candidates: vi.fn(),
-  fresh: vi.fn(),
   settle: vi.fn(),
   returning: vi.fn(),
   history: vi.fn(),
@@ -23,14 +22,14 @@ vi.mock('@tradinggoose/db', async () => {
   return {
     ...schema,
     db: {
-      select: (fields?: unknown) => ({
+      select: () => ({
         from: (table: unknown) =>
           table === schema.workspace
             ? [{ id: 'workspace-1', ownerId: 'user-1' }]
             : {
                 where: (condition: SQL) => {
-                  if (fields) f.select(dialect.sqlToQuery(condition))
-                  return { limit: fields ? f.candidates : f.fresh }
+                  f.select(dialect.sqlToQuery(condition))
+                  return { limit: f.candidates }
                 },
               },
       }),
@@ -45,18 +44,17 @@ vi.mock('@tradinggoose/db', async () => {
 })
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
-vi.mock('@/lib/billing/tiers', () => ({ getTierLogRetentionDays: () => 30 }))
 vi.mock('@/lib/billing/workspace-billing', () => ({
-  resolveWorkspaceBillingContext: async () => ({ tier: 'free' }),
+  resolveWorkspaceBillingContext: async () => ({ tier: { logRetentionDays: 30 } }),
 }))
 vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ error: vi.fn(), info: vi.fn(), warn: vi.fn() }),
 }))
-vi.mock('@/lib/logs/execution/snapshot/service', () => ({
-  snapshotService: { cleanupOrphanedSnapshots: async () => 0 },
-}))
 vi.mock('@/lib/logs/execution/logger', () => ({
   executionLogger: { settleWorkflowExecutionUsage: f.settle },
+}))
+vi.mock('@/lib/logs/execution/snapshot/service', () => ({
+  snapshotService: { cleanupOrphanedSnapshots: async () => 0 },
 }))
 vi.mock('@/lib/mastra/agent-history', () => ({ deleteAgentHistory: f.history }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: f.file }))
@@ -64,7 +62,6 @@ vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: f.file }))
 describe('logs cleanup route', () => {
   beforeEach(() => {
     vi.resetAllMocks()
-    f.fresh.mockResolvedValue([])
     f.candidates.mockResolvedValue([])
     f.returning.mockResolvedValue([{ id: 'finished-log' }])
   })
@@ -112,7 +109,6 @@ describe('logs cleanup route', () => {
           context: null,
           nativeUsage: { disabled: { cost: { total: 2, status: 'reported' } } },
         }
-        f.fresh.mockResolvedValueOnce([structuredClone(log)])
       }
       f.candidates.mockResolvedValue(ready)
       const response = await cleanup()
@@ -132,6 +128,7 @@ describe('logs cleanup route', () => {
         ? ['parent-log', 'finished-log', 'child-log']
         : ['finished-log']
       expect(removed.map((log) => log.id)).toEqual(expectedIds)
+      expect(f.settle).not.toHaveBeenCalled()
       expect(JSON.stringify(removed)).not.toContain('secret')
       for (const [index, [{ sql, params }]] of f.remove.mock.calls.entries()) {
         expect(sql).toContain('"workflow_execution_logs"."id" = $1')
@@ -145,8 +142,11 @@ describe('logs cleanup route', () => {
   function finishedLog(total: number) {
     const billing = {
       context: { billingUserId: 'user-1' },
-      nativeUsage: { late: { cost: { total, status: 'reported' } } },
+      quote: { enabled: true, baseCharge: 0, modelMultiplier: 1 },
+      nativeUsage: { late: { cost: { total, status: 'reported' }, tokens: { total: 0 } } },
       accountedCost: 0,
+      accountedTokens: 0,
+      counted: true,
     }
     const log = {
       id: 'finished-log',
@@ -157,19 +157,14 @@ describe('logs cleanup route', () => {
       executionData: { billing },
       files: [] as { key: string }[],
     }
-    f.candidates.mockImplementation(async () => structuredClone([log]))
-    f.fresh.mockImplementation(async () => structuredClone([log]))
-    f.settle.mockImplementation(async () => {
-      billing.accountedCost = billing.nativeUsage.late.cost.total
-    })
     return log
   }
 
-  it.each(['settlement', 'file', 'history', 'log'])(
+  it.each(['file', 'history', 'log'])(
     'retains cleanup ownership after a %s failure and retries next run',
     async (failure) => {
       const key = 'workspace-1/workflow-1/execution-1/report.pdf'
-      const log = finishedLog(4)
+      const log = finishedLog(0)
       log.files = [
         { key },
         { key },
@@ -185,7 +180,6 @@ describe('logs cleanup route', () => {
         return [{ id: log.id }]
       })
       const unavailable = new Error('Temporary cleanup outage')
-      if (failure === 'settlement') f.settle.mockRejectedValueOnce(unavailable)
       if (failure === 'file') f.file.mockRejectedValueOnce(unavailable)
       if (failure === 'history') f.history.mockRejectedValueOnce(unavailable)
       if (failure === 'log') f.returning.mockRejectedValueOnce(unavailable)
@@ -194,54 +188,72 @@ describe('logs cleanup route', () => {
       expect(failed.complete).toBe(false)
       expect(retained).toBe(true)
       if (failure !== 'log') expect(f.returning).not.toHaveBeenCalled()
-      if (failure === 'file' || failure === 'settlement') expect(f.history).not.toHaveBeenCalled()
-      if (failure === 'settlement') {
-        expect(f.file).not.toHaveBeenCalled()
-        expect(log.executionData.billing.accountedCost).toBe(0)
-      }
+      if (failure === 'file') expect(f.history).not.toHaveBeenCalled()
 
       const finished = await (await cleanup()).json()
       expect(finished.results.enhancedLogs).toMatchObject({ deleted: 1, deleteFailed: 0 })
       expect(finished.complete).toBe(true)
       expect(retained).toBe(false)
-      expect(f.settle.mock.calls).toEqual([['execution-1'], ['execution-1']])
-      expect(log.executionData.billing.accountedCost).toBe(4)
-      expect(f.file.mock.calls).toEqual(
-        Array.from({ length: failure === 'settlement' ? 1 : 2 }, () => [
-          { key, context: 'execution' },
-        ])
-      )
+      expect(f.file).toHaveBeenCalledTimes(2)
+      expect(f.file).toHaveBeenCalledWith({ key, context: 'execution' })
       expect(f.history).toHaveBeenLastCalledWith(log)
+      expect(f.settle).not.toHaveBeenCalled()
     }
   )
 
-  it.each(['before snapshot', 'before delete'])(
-    'retains a charge recorded %s and settles it on the next run',
+  it.each(['execution', 'tokens'])('retains a zero-cost log with unaccounted %s', async (kind) => {
+    const log = finishedLog(0)
+    const { billing } = log.executionData
+    billing.counted = kind === 'tokens'
+    if (billing.counted) {
+      billing.accountedTokens = 3
+      billing.nativeUsage.late.tokens.total = 7
+    }
+    f.candidates.mockImplementation(async () => structuredClone([log]))
+    expect((await (await cleanup()).json()).complete).toBe(false)
+    expect(f.history).not.toHaveBeenCalled()
+    expect(f.remove).not.toHaveBeenCalled()
+    f.settle.mockImplementationOnce(async () => {
+      billing.counted = true
+      billing.accountedTokens = billing.nativeUsage.late.tokens.total
+    })
+    expect((await (await cleanup()).json()).results.enhancedLogs.deleted).toBe(1)
+    expect(f.settle).toHaveBeenCalledTimes(2)
+    expect(f.settle).toHaveBeenCalledWith(log.executionId)
+  })
+
+  it.each(['ledger failure', 'late measurement', 'deletion race'])(
+    'retries recorded usage before removing the log after a %s',
     async (timing) => {
-      const log = finishedLog(0)
-      const recordCharge = () => {
-        log.executionData.billing.nativeUsage.late.cost.total = 4
-      }
-      if (timing === 'before snapshot')
-        f.fresh.mockImplementationOnce(async () => {
-          recordCharge()
-          return structuredClone([log])
+      const log = finishedLog(timing === 'deletion race' ? 0 : 4)
+      const { billing } = log.executionData
+      f.candidates.mockImplementation(async () => structuredClone([log]))
+      f.settle.mockImplementation(async () => {
+        billing.accountedCost = billing.nativeUsage.late.cost.total
+      })
+      if (timing === 'ledger failure') f.settle.mockRejectedValueOnce(new Error('unavailable'))
+      if (timing === 'late measurement')
+        f.settle.mockImplementationOnce(async () => {
+          billing.accountedCost = 4
+          billing.nativeUsage.late.cost.total = 6
         })
-      else f.history.mockImplementationOnce(recordCharge)
+      if (timing === 'deletion race')
+        f.history.mockImplementationOnce(() => {
+          billing.nativeUsage.late.cost.total = 4
+        })
       f.returning.mockImplementation(async () => {
         const { sql, params } = f.remove.mock.lastCall![0]
         expect(sql).toContain('"execution_data" = $2')
         return params[1] === JSON.stringify(log.executionData) ? [{ id: log.id }] : []
       })
-      const first = await cleanup()
-      const result = await first.json()
-      expect(result.results.enhancedLogs.deleted).toBe(0)
-      expect(result.complete).toBe(false)
-      if (timing === 'before snapshot') expect(f.history).not.toHaveBeenCalled()
-      expect(log.executionData.billing.accountedCost).toBe(0)
-      const retry = await cleanup()
-      expect((await retry.json()).results.enhancedLogs.deleted).toBe(1)
-      expect(log.executionData.billing.accountedCost).toBe(4)
+      const first = await (await cleanup()).json()
+      expect(first.results.enhancedLogs.deleted).toBe(0)
+      expect(first.complete).toBe(false)
+      if (timing !== 'deletion race') expect(f.history).not.toHaveBeenCalled()
+      expect((await (await cleanup()).json()).results.enhancedLogs.deleted).toBe(1)
+      expect(f.settle).toHaveBeenLastCalledWith(log.executionId)
+      expect(f.settle).toHaveBeenCalledTimes(timing === 'deletion race' ? 1 : 2)
+      expect(billing.accountedCost).toBe(billing.nativeUsage.late.cost.total)
     }
   )
 })

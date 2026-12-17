@@ -44,7 +44,6 @@ vi.mock('@/lib/billing/core/subscription', () => ({
   getActiveSubscriptionForReference: async () => f.subscription,
   MissingBillingSubscriptionError: class extends Error {},
 }))
-vi.mock('@/lib/billing/threshold-billing', () => ({ checkAndBillOverageThreshold: vi.fn() }))
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => true,
   getResolvedBillingSettings: async () => ({
@@ -166,7 +165,6 @@ it('A18 new individual team work resolves B for workspace/workflow/rate scope ev
         cost: 1,
         reason: 'model',
         billingContext: context,
-        skipThresholdBilling: true,
       },
       transaction as any
     )
@@ -182,7 +180,6 @@ it('A18 incurred A usage still settles to A team ledger after departure, indepen
       cost: 1,
       reason: 'settlement',
       billingContext: incurred,
-      skipThresholdBilling: true,
     },
     transaction as any
   )
@@ -196,7 +193,7 @@ it('A18 pooled and personal billing preserve their original ledger scopes', asyn
   const pooled = await resolveWorkspaceBillingContext({ workspaceId: 'ws', actorUserId: 'B' })
   expect(pooled.scopeId).toBe('team')
   await accrueUserUsageCost(
-    { userId: 'B', cost: 1, reason: 'pooled', billingContext: pooled, skipThresholdBilling: true },
+    { userId: 'B', cost: 1, reason: 'pooled', billingContext: pooled },
     transaction as any
   )
   expect(f.writes).toEqual([{ table: 'organization_billing_ledger', ids: ['team'] }])

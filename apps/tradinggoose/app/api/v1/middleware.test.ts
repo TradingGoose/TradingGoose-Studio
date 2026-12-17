@@ -7,11 +7,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockAuthenticateV1Request = vi.fn()
 const mockIsBillingEnabledForRuntime = vi.fn()
-const mockGetPersonalEffectiveSubscription = vi.fn()
+const mockReadEffectiveSubscription = vi.fn()
 
+vi.mock('@tradinggoose/db', () => ({ db: {} }))
 vi.mock('@/lib/billing/core/subscription', () => ({
-  getPersonalEffectiveSubscription: (...args: any[]) =>
-    mockGetPersonalEffectiveSubscription(...args),
+  readEffectiveSubscription: (...args: any[]) => mockReadEffectiveSubscription(...args),
 }))
 
 vi.mock('@/lib/billing/settings', () => ({
@@ -62,7 +62,7 @@ describe('v1 rate-limit middleware', () => {
       userId: 'user-1',
     })
     mockIsBillingEnabledForRuntime.mockResolvedValue(true)
-    mockGetPersonalEffectiveSubscription.mockResolvedValue({
+    mockReadEffectiveSubscription.mockResolvedValue({
       id: 'subscription-1',
       referenceType: 'user',
       referenceId: 'user-1',
@@ -73,14 +73,16 @@ describe('v1 rate-limit middleware', () => {
   })
 
   it('fails closed with a 503 when subscription lookup throws', async () => {
-    mockGetPersonalEffectiveSubscription.mockRejectedValueOnce(
-      new Error('subscription lookup failed')
-    )
+    mockReadEffectiveSubscription.mockRejectedValueOnce(new Error('subscription lookup failed'))
 
     const { checkRateLimit, createRateLimitResponse } = await import('@/app/api/v1/middleware')
     const result = await checkRateLimit(createRequest(), 'logs')
 
     expect(result.allowed).toBe(false)
+    expect(mockReadEffectiveSubscription).toHaveBeenCalledWith(
+      { referenceType: 'user', referenceId: 'user-1' },
+      expect.anything()
+    )
     expect(result.failureKind).toBe('dependency')
     expect(result.limit).toBe(0)
     expect(result.remaining).toBe(0)

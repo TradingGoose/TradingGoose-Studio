@@ -2,17 +2,15 @@ import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { pendingExecution, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
-import { and, asc, eq, inArray, isNotNull, lte, ne, or, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, lte, ne, or, sql } from 'drizzle-orm'
 import {
   MissingBillingSubscriptionError,
   readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import {
-  restoreBillingContext,
-  type WorkspaceBillingContext,
-} from '@/lib/billing/workspace-billing'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { env } from '@/lib/env'
+import { isProd } from '@/lib/environment'
 import {
   backgroundTaskIds,
   dispatchBackgroundExecution,
@@ -85,7 +83,7 @@ export type PendingExecutionClaim = PendingExecutionRow & {
 
 type PendingExecutionClaimResult =
   | { status: 'claimed'; row: PendingExecutionClaim }
-  | { status: 'capacity_blocked' | 'pending'; pendingExecutionId: string }
+  | { status: 'capacity_blocked'; pendingExecutionId: string }
   | { status: 'empty' }
 
 export class PendingExecutionLimitError extends Error {
@@ -160,28 +158,26 @@ function getPendingExecutionTriggerKey(pendingExecutionId: string) {
 }
 
 // Only limits follow the current subscription. Charges keep the admitted quote.
-async function getExecutionTier(payload: unknown, store: Pick<typeof db, 'select'> = db) {
-  if (!isPendingExecutionPayload(payload)) return null
-  const context = payload.billingContext as WorkspaceBillingContext | null
-  if (!context || !(await isBillingEnabledForRuntime(store))) return null
-  const { subscription } = context
-  const current =
-    subscription && (await readEffectiveSubscription(subscription, store, 'execution'))
+async function getExecutionTier(
+  { billingScopeType, billingScopeId }: WorkflowBillingScope,
+  store: Pick<typeof db, 'select'> = db
+) {
+  if (!(await isBillingEnabledForRuntime(store))) return null
+  const member = billingScopeType === 'organization_member'
+  const referenceType = member ? 'organization' : billingScopeType
+  if (referenceType !== 'user' && referenceType !== 'organization')
+    throw new Error(`Unsupported billing scope type: ${billingScopeType}`)
+  const [referenceId, actor] = member ? billingScopeId.split(':') : [billingScopeId]
+  if (member && (!referenceId || !actor))
+    throw new Error(`Invalid organization member billing scope: ${billingScopeId}`)
+  const current = await readEffectiveSubscription(
+    { referenceType, referenceId },
+    store,
+    'execution'
+  )
   if (current) return current.tier
-  if (subscription?.referenceType === 'organization') return 'pending' as const
+  if (!isProd) return null
   throw new MissingBillingSubscriptionError('No active subscription for queued execution')
-}
-
-async function requeue(row: PendingExecutionClaim, recheckEntitlement = false) {
-  const [pending] = await db
-    .update(pendingExecution)
-    .set({ status: 'pending', processingStartedAt: null, updatedAt: new Date() })
-    .where(processingOwner(row.id))
-    .returning({ id: pendingExecution.id })
-  // A restoration wake may have missed this row while it was processing.
-  if (pending && recheckEntitlement && (await getExecutionTier(row.payload)) !== 'pending')
-    await wakePendingExecution(row)
-  return { status: 'pending' as const, pendingExecutionId: row.id }
 }
 
 async function triggerPendingExecution(row: PendingExecutionClaim) {
@@ -190,8 +186,7 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
   try {
     const triggerKey = getPendingExecutionTriggerKey(row.id)
     const idempotencyKey = await idempotencyKeys.create(triggerKey, { scope: 'global' })
-    const tier = await getExecutionTier(row.payload)
-    if (tier === 'pending') return requeue(row, true)
+    const tier = await getExecutionTier(row)
 
     admissionStarted = true
     await tasks.trigger(
@@ -202,7 +197,6 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
         billingScopeType: row.billingScopeType,
         executionType: row.executionType,
         source: row.source,
-        billingContext: row.payload.billingContext,
         executionMaxDuration: tier?.workflowExecutionTimeLimitSeconds ?? timeout.None,
       },
       {
@@ -241,7 +235,12 @@ async function triggerPendingExecution(row: PendingExecutionClaim) {
       throw error
     }
 
-    if (!admissionStarted || status === 429) await requeue(row)
+    if (!admissionStarted || status === 429) {
+      await db
+        .update(pendingExecution)
+        .set({ status: 'pending', processingStartedAt: null, updatedAt: new Date() })
+        .where(processingOwner(row.id))
+    }
     if (retryableAdmissionError) {
       throw new TriggerExecutionUnavailableError(
         'Trigger.dev rejected execution admission. Retry the request.'
@@ -321,21 +320,6 @@ export async function wakePendingExecution(params: {
   }
 }
 
-export async function wakePendingOrganizationExecutions(organizationId: string) {
-  const { billingScopeId, billingScopeType, payload, status } = pendingExecution
-  const scopes = await db
-    .selectDistinct({ billingScopeId, billingScopeType })
-    .from(pendingExecution)
-    .where(
-      and(
-        eq(status, 'pending'),
-        ne(billingScopeType, 'local'),
-        sql`${payload}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
-      )
-    )
-  await Promise.all(scopes.map(wakePendingExecution))
-}
-
 export async function enqueuePendingExecution(
   params: PendingExecutionInsert
 ): Promise<PendingExecutionHandle> {
@@ -384,7 +368,7 @@ export async function enqueuePendingExecution(
             },
             tx
           )
-        : restoreBillingContext(params.billingContext)
+        : params.billingContext
 
     if (params.executionType === 'document' && params.beforeEnqueue) {
       const [existing] = await tx
@@ -431,12 +415,16 @@ export async function enqueuePendingExecution(
         return skipped
       }
       await params.afterInsert?.(tx)
-      return { mode: 'local' as const, inserted: true, billingContext }
+      return { mode: 'local' as const, inserted: true }
     }
 
     const billingScopeId = billingContext ? billingContext.scopeId : params.userId
     const billingScopeType = billingContext ? billingContext.scopeType : 'user'
-    const { maxPendingAgeSeconds = null, maxPendingCount = null } = billingContext?.tier ?? {}
+    const tier =
+      params.billingContext === undefined
+        ? billingContext?.tier
+        : await getExecutionTier({ billingScopeId, billingScopeType }, tx)
+    const { maxPendingAgeSeconds = null, maxPendingCount = null } = tier ?? {}
     const queueResult = (inserted: boolean) => ({
       mode: 'trigger' as const,
       billingScopeId,
@@ -544,8 +532,7 @@ export async function enqueuePendingExecution(
   if (queueResult.mode !== 'trigger') {
     const { pendingExecutionId, executionType } = params
     if (queueResult.mode === 'local') {
-      const job = { pendingExecutionId, executionType, billingContext: queueResult.billingContext }
-      await dispatchBackgroundExecution(job, 'local', nonce)
+      await dispatchBackgroundExecution({ pendingExecutionId, executionType }, 'local', nonce)
     }
     return { pendingExecutionId, inserted: queueResult.inserted }
   }
@@ -617,8 +604,7 @@ async function claimNextPendingExecutionWithStore(
     return { status: 'empty' }
   }
 
-  const tier = await getExecutionTier(candidate.payload, store)
-  if (tier === 'pending') return { status: 'pending', pendingExecutionId: candidate.id }
+  const tier = await getExecutionTier(candidate, store)
   const concurrencyLimit = tier?.concurrencyLimit ?? null
   if (concurrencyLimit !== null && concurrencyLimit < 0)
     throw new Error(`Billing tier ${tier?.displayName} is missing concurrencyLimit`)
@@ -720,8 +706,8 @@ async function releasedPendingExecutionCapacity(capacityOwnerId: string) {
   return (await getProcessingPendingExecution(capacityOwnerId)) === null
 }
 
-function workloadLock(id: string) {
-  return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${id})`
+function workflowWorkloadLock(pendingExecutionId: string) {
+  return sql`${WORKFLOW_WORKLOAD_LOCK_NAMESPACE}, hashtext(${pendingExecutionId})`
 }
 
 export function pendingExecutionCancellationUpdate() {
@@ -734,8 +720,7 @@ export function pendingExecutionCancellationUpdate() {
 
 export async function withPendingWorkflowExecution<T>(
   pendingExecutionId: string,
-  execute: () => Promise<T>,
-  onClose?: () => void
+  execute: () => Promise<T>
 ) {
   let execution: Promise<T> | undefined
   let closed = false
@@ -744,14 +729,13 @@ export async function withPendingWorkflowExecution<T>(
       await tx.execute(sql`select
         set_config('idle_in_transaction_session_timeout', '0', true),
         set_config('transaction_timeout', '0', true),
-        pg_advisory_xact_lock_shared(${workloadLock(pendingExecutionId)})`)
+        pg_advisory_xact_lock_shared(${workflowWorkloadLock(pendingExecutionId)})`)
       if (closed) throw new Error('Workflow lock connection closed before execution')
       execution = execute()
       return execution
     })
   } finally {
     closed = true
-    onClose?.()
     // Postgres.js can reject the transaction while its callback is still running.
     await execution?.catch(() => undefined)
   }
@@ -796,7 +780,7 @@ export async function prepareWorkflowDispatch(
 
 export async function requestCancelledWorkflowSettlement(
   pendingExecutionId: string,
-  scope: WorkflowBillingScope & { billingContext?: WorkspaceBillingContext | null },
+  scope: WorkflowBillingScope,
   cancelledWorkflowDurationMs: number,
   drainedRunId?: string,
   undispatchedAttempt?: string
@@ -834,20 +818,9 @@ export async function requestCancelledWorkflowSettlement(
       billingScopeId: scope.billingScopeId,
       billingScopeType: scope.billingScopeType,
       cancelledWorkflowDurationMs,
-      billingContext: scope.billingContext ?? null,
     },
     { idempotencyKey: `${getPendingExecutionTriggerKey(pendingExecutionId)}:cancel` }
   )
-}
-
-// Settlement can reject after deletion commits. Only a released slot is safe to wake.
-async function finishRetirement(id: string, settlement: Promise<unknown>) {
-  try {
-    await settlement
-  } catch (error) {
-    if (!(await releasedPendingExecutionCapacity(id))) throw error
-    return { error }
-  }
 }
 
 export async function finalizeCancelledPendingWorkflow(
@@ -856,7 +829,7 @@ export async function finalizeCancelledPendingWorkflow(
 ) {
   const stopped = await db.transaction(async (tx) => {
     const [lock] = await tx.execute<{ acquired: boolean }>(
-      sql`select pg_try_advisory_xact_lock(${workloadLock(pendingExecutionId)}) as acquired`
+      sql`select pg_try_advisory_xact_lock(${workflowWorkloadLock(pendingExecutionId)}) as acquired`
     )
     if (!lock.acquired) throw new Error('Workflow execution is still draining')
     // Commit Stop before releasing the lock so a late workload cannot start during cleanup.
@@ -874,14 +847,15 @@ export async function finalizeCancelledPendingWorkflow(
       .returning()
     return row && asPendingExecutionClaim(row)
   })
-  if (!stopped) return 'not_processing' as const
-  if (typeof stopped.payload.ownerCompletedAt === 'string')
-    return finishRetirement(stopped.id, settlePendingExecutionOwner(stopped, { wake: false }))
-  const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
-  return finishRetirement(
-    stopped.id,
-    finalizePendingExecutionFailure(stopped, PENDING_EXECUTION_CANCELLATION_ERROR, durationMs)
-  )
+  if (!stopped) return
+  if (typeof stopped.payload.ownerCompletedAt === 'string') {
+    await settlePendingExecutionOwner(stopped, { wake: false })
+  } else {
+    const { finalizePendingExecutionFailure } = await import(
+      '@/background/pending-execution-worker'
+    )
+    await finalizePendingExecutionFailure(stopped, PENDING_EXECUTION_CANCELLATION_ERROR, durationMs)
+  }
 }
 
 async function hasWorkflowSettlementReceipt(
@@ -988,7 +962,6 @@ async function retireTerminalDocument(
         billingScopeId: row.billingScopeId,
         billingScopeType: row.billingScopeType,
         documentRecoveryRunId: run.id,
-        billingContext: row.payload.billingContext,
       },
       { idempotencyKey: `${getPendingExecutionTriggerKey(row.id)}:document-recovery` }
     )
@@ -1065,11 +1038,11 @@ export async function recoverTriggerDocumentOwners(
 
 export async function finishTriggerDocumentRecovery(
   pendingExecutionId: string,
-  scope: WorkflowBillingScope,
+  scope: Pick<PendingExecutionClaim, 'billingScopeId' | 'billingScopeType'>,
   runId: string
 ) {
   const row = await getProcessingPendingExecution(pendingExecutionId)
-  if (!row) return 'not_processing' as const
+  if (!row) return
   if (
     !isTriggerDocumentOwner(row) ||
     row.billingScopeId !== scope.billingScopeId ||
@@ -1078,7 +1051,7 @@ export async function finishTriggerDocumentRecovery(
     throw new Error('Document recovery owner differs')
   const run = await terminalDocumentSupervisor(row, runId)
   if (!run) throw new Error('Terminal document supervisor could not be verified')
-  return finishRetirement(row.id, retireTerminalDocument(row, run, { wakeScheduled: true }))
+  await retireTerminalDocument(row, run, { wakeScheduled: true })
 }
 
 async function reconcileProcessingPendingExecution(
@@ -1100,11 +1073,7 @@ async function reconcileProcessingPendingExecution(
     (run?.isCompleted && run.status === 'COMPLETED')
   ) {
     if (isWorkflowPendingExecution(row) && run?.status === 'CANCELED')
-      await requestCancelledWorkflowSettlement(
-        row.id,
-        { ...row, billingContext: row.payload.billingContext as WorkspaceBillingContext | null },
-        run.durationMs
-      )
+      await requestCancelledWorkflowSettlement(row.id, row, run.durationMs)
     else await settlePendingExecutionOwner(row, { wake: false })
     return releasedPendingExecutionCapacity(capacityOwnerId)
   }
@@ -1155,11 +1124,7 @@ async function reconcileProcessingPendingExecution(
   }
   if (run.status === 'CANCELED' && isWorkflowPendingExecution(row)) {
     stopSignal?.throwIfAborted()
-    await requestCancelledWorkflowSettlement(
-      row.id,
-      { ...row, billingContext: row.payload.billingContext as WorkspaceBillingContext | null },
-      cancelledWorkflowDurationMs
-    )
+    await requestCancelledWorkflowSettlement(row.id, row, cancelledWorkflowDurationMs)
     return releasedPendingExecutionCapacity(capacityOwnerId)
   }
 
@@ -1245,16 +1210,11 @@ export async function isPendingWorkflowExecutionCancellationRequested(
 }
 
 export async function settlePendingExecutionOwner(
-  row: { id: string; payload: unknown },
+  row: Pick<PendingExecutionClaim, 'id'>,
   options: { wake?: boolean }
 ) {
   if ((await listChildPendingWorkflowExecutions({ pendingExecutionId: row.id })).length === 0) {
-    await completePendingExecution({
-      pendingExecutionId: row.id,
-      billingContext: (row.payload as PendingExecutionPayload)
-        .billingContext as WorkspaceBillingContext | null,
-      wake: options.wake,
-    })
+    await completePendingExecution({ pendingExecutionId: row.id, wake: options.wake })
     return
   }
 
@@ -1302,66 +1262,31 @@ export async function listChildPendingWorkflowExecutions(parent: WorkflowParent)
   return rows.map(asPendingExecutionClaim)
 }
 
-type PendingCompletion = {
+export async function completePendingExecution(params: {
   pendingExecutionId: string
-  billingContext?: WorkspaceBillingContext | null
   wake?: boolean
-}
-
-export async function completePendingExecution(params: PendingCompletion) {
+}) {
+  // The queue row is the active capacity marker; terminal state belongs to the execution owner.
   const [deleted] = await db
     .delete(pendingExecution)
     .where(processingOwner(params.pendingExecutionId))
     .returning({
       billingScopeId: pendingExecution.billingScopeId,
       billingScopeType: pendingExecution.billingScopeType,
-      billingContext: sql<WorkspaceBillingContext | null>`${pendingExecution.payload}->'billingContext'`,
       parentPendingExecutionId: sql<
         string | null
       >`case when ${pendingExecution.source} = ${WORKFLOW_BLOCK_SOURCE} then ${pendingExecution.payload}->'metadata'->>'parentPendingExecutionId' else null end`,
     })
 
-  return settlePendingExecutionReceipt(params, deleted)
-}
-
-// A lookup miss cannot authorize deletion, even if another worker has since claimed the row.
-export async function settlePendingExecutionReceipt(
-  params: PendingCompletion,
-  deleted?: WorkflowBillingScope & {
-    billingContext: WorkspaceBillingContext | null
-    parentPendingExecutionId: string | null
-  }
-) {
-  const [receipt] = deleted
-    ? []
-    : await db
-        .select({
-          billingContext: sql<WorkspaceBillingContext | null>`${workflowExecutionLogs.executionData}->'billing'->'context'`,
-        })
-        .from(workflowExecutionLogs)
-        .where(
-          and(
-            isNotNull(workflowExecutionLogs.endedAt),
-            or(
-              eq(workflowExecutionLogs.executionId, params.pendingExecutionId),
-              sql`${workflowExecutionLogs.executionData}->'billing'->>'pendingExecutionId' = ${params.pendingExecutionId}`
-            )
-          )
-        )
-        .limit(1)
-  const billingContext = restoreBillingContext(
-    deleted?.billingContext ?? receipt?.billingContext ?? params.billingContext ?? null
-  )
-  if (deleted?.billingScopeId && params.wake !== false) await wakePendingExecution(deleted)
-
-  if (deleted?.parentPendingExecutionId)
-    await completeOwnerWithoutChildren(deleted.parentPendingExecutionId, { wake: params.wake })
-  if (billingContext) {
-    const { checkAndBillOverageThreshold } = await import('@/lib/billing/threshold-billing')
-    await checkAndBillOverageThreshold({
-      userId: billingContext.actorUserId!,
-      billingContext,
+  if (deleted?.billingScopeId && params.wake !== false) {
+    await wakePendingExecution({
+      billingScopeId: deleted.billingScopeId,
+      billingScopeType: deleted.billingScopeType,
     })
+  }
+
+  if (deleted?.parentPendingExecutionId) {
+    await completeOwnerWithoutChildren(deleted.parentPendingExecutionId, { wake: params.wake })
   }
 }
 

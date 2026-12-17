@@ -169,6 +169,10 @@ vi.mock('@tradinggoose/db', () => {
   return {
     db: {
       ...connection,
+      select: () => {
+        expect(transactionContext.getStore()).toBeUndefined()
+        return connection.select()
+      },
       transaction: async (callback: (tx: typeof connection) => Promise<unknown>) => {
         const previous = state.lock
         let release = () => {}
@@ -201,8 +205,6 @@ vi.mock('@/lib/billing/settings', () => ({
 vi.mock('@/lib/billing/workspace-billing', () => ({
   restoreBillingContext: (context: unknown) => context,
   resolveExecutionBillingContext: state.contextLookup,
-  resolveWorkspaceBillingContext: state.contextLookup,
-  resolveWorkflowBillingContext: state.contextLookup,
 }))
 vi.mock('@/lib/billing/tiers', async (original) => ({
   ...(await original<object>()),
@@ -210,10 +212,8 @@ vi.mock('@/lib/billing/tiers', async (original) => ({
   getTierWorkflowModelCostMultiplier: state.modelMultiplier,
   getTierDisplayName: () => 'Plan',
   getTierUsageAllowanceUsd: () => 100,
+  getSubscriptionUsageAllowanceUsd: () => 100,
   isFreeBillingTier: () => false,
-}))
-vi.mock('@/lib/billing/core/billing', () => ({
-  getBillingTierPricing: () => ({ usageAllowance: 100 }),
 }))
 function observeEffect(effect: typeof state.email) {
   return async (...args: unknown[]) => {
@@ -226,7 +226,8 @@ vi.mock('@/lib/billing/core/usage', () => ({
   getUserUsageLimit: async () => 100,
   maybeSendUsageThresholdEmail: observeEffect(state.email),
 }))
-vi.mock('@/lib/billing/threshold-billing', () => ({
+vi.mock('@/lib/billing/usage-accrual', async (original) => ({
+  ...(await original<object>()),
   checkAndBillOverageThreshold: observeEffect(state.threshold),
 }))
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: state.emit }))
@@ -574,7 +575,7 @@ describe('durable native observations', () => {
       for (const field of ['actorUserId', 'workspaceId', 'executionId']) {
         await expect(
           recordModelUsage({ ...usageScope, [field]: 'foreign' }, {}, { total: 999 }, 'late')
-        ).rejects.toThrow('Model billing context was not admitted')
+        ).rejects.toThrow('Workflow execution is not accepting model requests')
       }
     }
     expect(state.ledgers.user?.totalCost).toBeCloseTo(6.28, 12)
@@ -764,7 +765,6 @@ describe('canonical workflow usage settlement', () => {
         untouched: 'preserve',
         finalOutput: { done: true },
         environment: { userId: 'actor', variables: { next: 'value' } },
-        billing: { pendingExecutionId: 'execution:resume:2' },
       })
       expect(result.executionData).not.toHaveProperty('checkpoint')
       expect(result.executionData).not.toHaveProperty('pause')
@@ -940,6 +940,7 @@ describe('canonical workflow usage settlement', () => {
     state.log.executionData.billing.quote.baseCharge = 0
     state.log.executionData.traceSpans = [span(0, tokens)]
     await replaceObservations(span(0, tokens).inference)
+    expect(hasUnsettledWorkflowUsage(state.log.executionData.billing)).toBe(false)
     await logger.settleWorkflowExecutionUsage('execution')
     await logger.completeWorkflowExecution({ ...completion, traceSpans: [span(0, tokens)] })
     expectUserUsage(0, tokens)
@@ -1028,8 +1029,7 @@ describe('canonical workflow usage settlement', () => {
     const receipt = await db.transaction((tx) =>
       logger.settleWorkflowExecutionUsage('execution', tx)
     )
-    await expect(logger.notifyWorkflowUsage({ ...receipt!, strict: true })).rejects.toBe(failure)
-    expect(state.threshold.mock.calls[0][0].strict).toBe(true)
+    await expect(logger.notifyWorkflowUsage(receipt)).rejects.toBe(failure)
     expect(state.email).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ percentBefore: 79, percentAfter: 81.25, currentUsageAfter: 81.25 })
     )
@@ -1043,6 +1043,8 @@ describe('canonical workflow usage settlement', () => {
 function failPayment() {
   state.context.subscription = {
     id: 'subscription',
+    referenceType: 'user',
+    referenceId: 'owner',
     stripeSubscriptionId: 'sub_original',
     tier: { ownerType: 'user', usageScope: 'individual', includedUsageLimitUsd: '100' },
   }

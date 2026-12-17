@@ -41,7 +41,6 @@ import { validateCopilotModel } from '@/lib/copilot/settings.server'
 import { assertAcceptedServerToolReviewBase } from '@/lib/copilot/tools/server/base-tool'
 import { readSseData } from '@/lib/events/stream'
 import type { BackgroundExecutionTaskPayload } from '@/lib/execution/background-execution'
-import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency/cleanup'
 import { createNativeModel } from '@/lib/mastra/native-reasoning'
 import * as runtime from '@/lib/mastra/runtime'
 import { type NativeUsage, sumNativeUsage } from '@/lib/mastra/usage'
@@ -104,7 +103,6 @@ const m = vi.hoisted(() => ({
   admit: vi.fn(),
   billingContext: vi.fn(),
   accrue: vi.fn(),
-  forUpdate: vi.fn(),
   threshold: vi.fn(),
   accept: vi.fn(),
   route: vi.fn(),
@@ -225,9 +223,7 @@ vi.mock('@/lib/billing/workspace-billing', async (original) => ({
   resolveExecutionBillingContext: (...args: unknown[]) => m.billingContext(...args),
 }))
 vi.mock('@/lib/billing/usage-accrual', () => ({
-  accrueUserUsageCost: (...args: unknown[]) => m.accrue(...args),
-}))
-vi.mock('@/lib/billing/threshold-billing', () => ({
+  accrueUserUsageCost: m.accrue,
   checkAndBillOverageThreshold: m.threshold,
 }))
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
@@ -250,25 +246,17 @@ vi.mock('@/lib/copilot/tools/server/router', () => ({
   routeExecution: (...args: unknown[]) => m.route(...args),
 }))
 vi.mock('@tradinggoose/db', () => {
-  const connection = (
-    lock: (key: string) => Promise<void> = async () => {},
-    remember: (map: Map<string, any>, key: string) => void = () => {}
-  ) => ({
-    execute: () => lock('workflow-admission'),
+  const connection = (inserted?: string[]) => ({
+    execute: vi.fn(),
     select: () => ({
       from: () => ({
         where: (matches: (row: unknown) => boolean) => {
-          const read = () => [...m.receipts.values(), ...m.mutations.values()].filter(matches)
-          return Object.assign(Promise.resolve(read()), {
-            limit: (n: number) =>
-              Object.assign(Promise.resolve(read().slice(0, n)), {
-                for: async () => {
-                  m.forUpdate()
-                  for (const row of read().slice(0, n))
-                    await lock('id' in row ? row.id : `${row.namespace}:${row.key}`)
-                  return read().slice(0, n)
-                },
-              }),
+          const rows = [...m.receipts.values(), ...m.mutations.values()].filter(matches)
+          return Object.assign(Promise.resolve(rows), {
+            limit: (n: number) => {
+              const result = Promise.resolve(rows.slice(0, n))
+              return Object.assign(result, { for: () => result })
+            },
           })
         },
       }),
@@ -277,15 +265,11 @@ vi.mock('@tradinggoose/db', () => {
       set: (values: { value?: string; result?: unknown }) => ({
         where: async (matches: (row: unknown) => boolean) => {
           for (const row of m.receipts.values())
-            if (matches(row) && values.value !== undefined) {
-              remember(m.receipts, row.id)
+            if (matches(row) && values.value !== undefined)
               m.receipts.set(row.id, { ...row, value: values.value })
-            }
           for (const [key, row] of m.mutations)
-            if (matches(row) && 'result' in values) {
-              remember(m.mutations, key)
+            if (matches(row) && 'result' in values)
               m.mutations.set(key, { ...row, result: values.result })
-            }
         },
       }),
     }),
@@ -299,16 +283,13 @@ vi.mock('@tradinggoose/db', () => {
           const returning = async () => {
             if ('key' in row) {
               const key = `${row.namespace}:${row.key}`
-              await lock(key)
               if (m.mutations.has(key)) return []
-              remember(m.mutations, key)
               m.mutations.set(key, row)
               return [{ key: row.key }]
             }
-            await lock(row.id)
             if (row.id.startsWith('copilot:cancel:')) await m.cancelInsert()
             if (m.receipts.has(row.id)) return []
-            remember(m.receipts, row.id)
+            inserted?.push(row.id)
             m.receipts.set(row.id, row)
             return [{ id: row.id }]
           }
@@ -321,43 +302,23 @@ vi.mock('@tradinggoose/db', () => {
       }),
     }),
   })
-  const locks = new Map<string, Promise<void>>()
+  const store = connection()
+  let previous: Promise<unknown> = Promise.resolve()
   return {
     db: {
-      ...connection(),
-      transaction: async <T>(operation: (tx: ReturnType<typeof connection>) => Promise<T>) => {
-        const held = new Map<string, () => void>()
-        const undo = new Map<string, () => void>()
-        try {
-          return await operation(
-            connection(
-              async (key) => {
-                if (held.has(key)) return
-                const previous = locks.get(key)
-                locks.set(
-                  key,
-                  new Promise<void>((resolve) => {
-                    held.set(key, resolve)
-                  })
-                )
-                await previous
-              },
-              (map, key) => {
-                if (undo.has(key)) return
-                const before = map.get(key)
-                undo.set(key, () => {
-                  if (before) map.set(key, before)
-                  else map.delete(key)
-                })
-              }
-            )
-          )
-        } catch (error) {
-          for (const restore of undo.values()) restore()
-          throw error
-        } finally {
-          for (const release of held.values()) release()
-        }
+      ...store,
+      transaction: <T>(operation: (tx: typeof store) => Promise<T>) => {
+        const result = previous.then(async () => {
+          const inserted: string[] = []
+          try {
+            return await operation(connection(inserted))
+          } catch (error) {
+            for (const id of inserted) m.receipts.delete(id)
+            throw error
+          }
+        })
+        previous = result.catch(() => {})
+        return result
       },
     },
   }
@@ -369,9 +330,7 @@ vi.mock('drizzle-orm', async (original) => ({
   and:
     (...conditions: ((row: unknown) => boolean)[]) =>
     (row: unknown) =>
-      conditions.every((condition) =>
-        typeof condition === 'function' ? condition(row) : (row as any).result?.settled === false
-      ),
+      conditions.every((condition) => condition(row)),
 }))
 
 const scope: Scope = { actorUserId: 'actor', workspaceId: 'workspace' }
@@ -785,8 +744,7 @@ describe('Copilot background execution and native history', () => {
           expect.objectContaining({ ...scope, runId: result.runId, model: 'openai/gpt-5' }),
           usage,
           expect.objectContaining({ currency: 'USD', total: expect.closeTo(0.000045, 12) }),
-          expect.stringMatching(new RegExp(`^${result.runId}:[0-9a-f-]{36}:\\d+:0$`)),
-          expect.objectContaining({ insert: expect.any(Function) })
+          expect.stringMatching(new RegExp(`^${result.runId}:[0-9a-f-]{36}:\\d+:0$`))
         )
         expect(finished).not.toHaveBeenCalled()
       } finally {
@@ -1159,140 +1117,6 @@ describe('Copilot background execution and native history', () => {
         await (await m.storage.getStore('workflows'))!.getWorkflowRunById({ runId: initial.runId })
       ).toBeNull()
       expect(m.route).not.toHaveBeenCalled()
-    }
-  )
-
-  it('recovers the failed worker charge after restart without another model request', async () => {
-    m.billingContext.mockResolvedValue({
-      billingUserId: 'payer',
-      tier: { copilotCostMultiplier: '3' },
-    })
-    const real = await vi.importActual<typeof import('@/lib/billing/model-usage')>(
-      '@/lib/billing/model-usage'
-    )
-    m.accept.mockImplementation(real.recordModelUsage)
-    m.accrue.mockRejectedValueOnce(new Error('Ledger failed'))
-    setModel({ text: 'Measured' })
-    expect((await message({ model: 'openai/gpt-5' })).result.status).toBe('failed')
-    expect(m.accrue).toHaveBeenCalledOnce()
-    restart()
-    m.receipts.clear()
-    await cleanupExpiredIdempotencyKeys({ namespace: 'copilot-usage' })
-    await cleanupExpiredIdempotencyKeys({ namespace: 'copilot-usage' })
-    expect(m.contacts).toHaveLength(1)
-    expect(m.accept.mock.calls[1][3]).toEqual(m.accept.mock.calls[0][3])
-    expect(m.accrue).toHaveBeenCalledTimes(2)
-    expect(m.accrue.mock.calls[1][0]).toEqual(m.accrue.mock.calls[0][0])
-    expect(m.threshold).toHaveBeenCalledOnce()
-  })
-
-  it.each([true, false])(
-    'retains admitted billing (enabled=%s) across transfer, cancellation and record retry',
-    async (enabled) => {
-      const context = {
-        workspaceId: scope.workspaceId,
-        actorUserId: scope.actorUserId,
-        billingUserId: 'original-owner',
-        billingOwner: { type: 'user', userId: 'original-owner' },
-        subscription: null,
-        tier: { copilotCostMultiplier: '3' },
-        scopeId: 'original-owner',
-        scopeType: 'user',
-        rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
-      }
-      m.billingContext.mockResolvedValue(enabled ? context : null)
-      const real = await vi.importActual<typeof import('@/lib/billing/model-usage')>(
-        '@/lib/billing/model-usage'
-      )
-      m.admit.mockImplementation(real.assertModelUsageAllowed)
-      m.accept.mockImplementation(real.recordModelUsage)
-      setModel({
-        text: (async function* () {
-          // Transfer after usage.allow, before the independent usage.record request.
-          m.billingContext.mockResolvedValue({
-            ...context,
-            billingUserId: 'new-owner',
-            scopeId: 'new-owner',
-          })
-          yield 'Completed answer'
-        })(),
-      })
-      const model = 'openai/gpt-5'
-      const initial = (await message({ model })).result
-      if (initial.status !== 'success') throw new Error(JSON.stringify(initial))
-      const thread = (await m.memory.getThreadById({ threadId: initial.threadId }))!
-      const job = thread.metadata!.copilotJob as { id: string }
-      const identity = {
-        ...scope,
-        threadId: initial.threadId,
-        runId: initial.runId,
-        jobId: job.id,
-        model,
-      }
-      await cancelCopilotRun({ scope, threadId: initial.threadId, runId: initial.runId })
-      await (await m.storage.getStore('memory'))!.updateThread({
-        id: initial.threadId,
-        metadata: {
-          ...thread.metadata,
-          copilotJob: { id: 'successor', runId: 'successor', status: 'success' },
-        },
-      })
-      const fence = { runId: 'expired-owner', ownerId: initial.runId, generation: 1 }
-      const count = m.accept.mock.calls.length
-      await handleCopilotWorkerOperation(identity, 'usage.record', {
-        attemptId: `${initial.runId}:delayed-attempt:0:0`,
-        usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
-      })
-      expect(m.accept).toHaveBeenCalledTimes(count + 1)
-      expect(m.accept).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          runId: initial.runId,
-          actorUserId: scope.actorUserId,
-          workspaceId: scope.workspaceId,
-        }),
-        { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
-        expect.any(Object),
-        `${initial.runId}:delayed-attempt:0:0`,
-        expect.objectContaining({ insert: expect.any(Function), select: expect.any(Function) })
-      )
-      await expect(
-        handleCopilotWorkerOperation(identity, 'usage.allow', { fence })
-      ).rejects.toMatchObject({ status: 409 })
-      if (enabled) {
-        m.accrue.mockRejectedValueOnce(new Error('Ledger commit failed'))
-        const recording = () =>
-          handleCopilotWorkerOperation(identity, 'usage.record', {
-            attemptId: `${initial.runId}:retry:0:0`,
-            usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 },
-          })
-        await expect(recording()).rejects.toThrow('Ledger commit failed')
-        const before = m.accrue.mock.calls.length
-        const pause = deferred()
-        m.forUpdate.mockClear()
-        m.accrue.mockImplementationOnce(async () => {
-          await pause.promise
-          return { currentUsageBefore: 0, currentUsageAfter: 1 }
-        })
-        const retries = Promise.all([recording(), recording()])
-        try {
-          await vi.waitFor(() => expect(m.forUpdate).toHaveBeenCalledTimes(2))
-        } finally {
-          pause.resolve()
-        }
-        const [first, second] = await retries
-        expect(first).toMatchObject({ currency: 'USD' })
-        expect(m.mutations.get(`copilot-usage:${initial.runId}:retry:0:0`)?.result).toMatchObject({
-          cost: first,
-          settled: true,
-        })
-        expect(second).toEqual(first)
-        expect(m.accrue).toHaveBeenCalledTimes(before + 1)
-        for (const [charge] of m.accrue.mock.calls)
-          expect(charge.billingContext).toMatchObject(context)
-      } else expect(m.accrue).not.toHaveBeenCalled()
-      expect(m.billingContext).toHaveBeenCalledOnce()
-      for (const [admitted] of m.admit.mock.calls)
-        expect(admitted.billingContext).toEqual(enabled ? context : null)
     }
   )
 
@@ -3017,10 +2841,7 @@ describe('Copilot background execution and native history', () => {
     expect(m.admit).toHaveBeenCalledTimes(admissions)
     expect(m.accept).toHaveBeenCalledTimes(charges)
     expect(m.route).not.toHaveBeenCalled()
-    expect([...m.receipts.keys()].filter((id) => id.startsWith('copilot:effect:'))).toEqual([])
-    expect(
-      [...m.mutations.values()].filter((row) => row.namespace === 'copilot-usage')
-    ).toHaveLength(charges)
+    expect([...m.receipts.keys()].every((id) => id.startsWith('copilot:admission:'))).toBe(true)
     expect(await threadClaims()).toHaveLength(0)
     expect(
       (await command({ command: 'thread.observe', threadId: initial.threadId })).result
@@ -5969,4 +5790,137 @@ describe('Copilot background execution and native history', () => {
       spy.mockRestore()
     }
   })
+
+  it.each([true, false])(
+    'records a repeated attempt once across replicas after transfer and cancellation (billing enabled=%s)',
+    async (enabled) => {
+      const context = {
+        workspaceId: scope.workspaceId,
+        actorUserId: scope.actorUserId,
+        billingUserId: 'original-owner',
+        billingOwner: { type: 'user', userId: 'original-owner' },
+        subscription: null,
+        tier: { copilotCostMultiplier: '3' },
+        scopeId: 'original-owner',
+        scopeType: 'user',
+        rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
+      }
+      m.billingContext.mockResolvedValue(enabled ? context : null)
+      const real = await vi.importActual<typeof import('@/lib/billing/model-usage')>(
+        '@/lib/billing/model-usage'
+      )
+      m.admit.mockImplementation(real.assertModelUsageAllowed)
+      m.accept.mockImplementation(real.recordModelUsage)
+      // Deliver the same signed worker request to two Studio instances sharing only the mocks.
+      vi.resetModules()
+      const { POST: replica } = await import('@/app/api/copilot/native/tool/route')
+      expect(replica).not.toBe(handleWorkerRequest)
+      const studio = globalThis.fetch
+      const duplicate = vi.fn(replica)
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit) => {
+        if (JSON.parse(init.body as string).operation !== 'usage.record') return studio(input, init)
+        const [first, second] = await Promise.all([
+          studio(input, init),
+          duplicate(new Request(input, init)),
+        ])
+        expect(await second.json()).toEqual(await first.clone().json())
+        return first
+      })
+      const usage = { inputTokens: 12, outputTokens: 3, totalTokens: 15 }
+      setModel({
+        usage,
+        text: (async function* () {
+          // Transfer after usage.allow, before the independent usage.record request.
+          m.billingContext.mockResolvedValue({
+            ...context,
+            billingUserId: 'new-owner',
+            scopeId: 'new-owner',
+          })
+          yield 'Completed answer'
+        })(),
+      })
+      const model = 'openai/gpt-5'
+      const initial = (await message({ model })).result
+      if (initial.status !== 'success') throw new Error(JSON.stringify(initial))
+      expect(duplicate).toHaveBeenCalledOnce()
+      expect(m.accrue).toHaveBeenCalledTimes(enabled ? 1 : 0)
+      const thread = (await m.memory.getThreadById({ threadId: initial.threadId }))!
+      const job = thread.metadata!.copilotJob as { id: string }
+      const identity = {
+        ...scope,
+        threadId: initial.threadId,
+        runId: initial.runId,
+        jobId: job.id,
+        model,
+      }
+      await cancelCopilotRun({ scope, threadId: initial.threadId, runId: initial.runId })
+      await (await m.storage.getStore('memory'))!.updateThread({
+        id: initial.threadId,
+        metadata: {
+          ...thread.metadata,
+          copilotJob: { id: 'successor', runId: 'successor', status: 'success' },
+        },
+      })
+      const fence = { runId: 'expired-owner', ownerId: initial.runId, generation: 1 }
+      const measurement = {
+        attemptId: `${initial.runId}:delayed-attempt:0:0`,
+        usage,
+      }
+      const record = () => handleCopilotWorkerOperation(identity, 'usage.record', measurement)
+      if (enabled) {
+        m.accrue.mockRejectedValueOnce(new Error('Ledger rollback'))
+        await expect(record()).rejects.toThrow('Ledger rollback')
+        m.threshold.mockRejectedValueOnce(new Error('Settlement failed'))
+        await expect(record()).rejects.toThrow('Settlement failed')
+      }
+      const first = await record()
+      expect(first).toMatchObject({
+        currency: 'USD',
+        total: expect.closeTo(enabled ? 0.000135 : 0.000045, 12),
+      })
+      expect(await record()).toEqual(first)
+      for (const change of [
+        { model: 'another-model' },
+        { actorUserId: 'another-actor' },
+        { runId: 'another-run' },
+        { workspaceId: 'another-workspace' },
+      ])
+        await expect(
+          handleCopilotWorkerOperation({ ...identity, ...change }, 'usage.record', measurement)
+        ).rejects.toMatchObject({ status: 403 })
+      expect(m.accept).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          runId: initial.runId,
+          actorUserId: scope.actorUserId,
+          workspaceId: scope.workspaceId,
+        }),
+        measurement.usage,
+        expect.any(Object),
+        measurement.attemptId
+      )
+      await expect(
+        handleCopilotWorkerOperation(identity, 'usage.allow', { fence })
+      ).rejects.toMatchObject({ status: 409 })
+      if (enabled) {
+        expect(m.accrue).toHaveBeenCalledTimes(3) // live, rolled back, committed after Stop
+        for (const [charge, tx] of m.accrue.mock.calls) {
+          expect(tx.insert).toBeTypeOf('function')
+          expect(charge).toMatchObject({
+            userId: scope.actorUserId,
+            billingContext: context,
+            isCopilotCharge: true,
+            cost: expect.closeTo(0.000135, 12),
+            extraUpdates: {
+              totalTokensUsed: expect.anything(),
+              totalCopilotCalls: expect.anything(),
+              totalCopilotTokens: expect.anything(),
+            },
+          })
+        }
+      } else expect(m.accrue).not.toHaveBeenCalled()
+      expect(m.billingContext).toHaveBeenCalledOnce()
+      for (const [admitted] of m.admit.mock.calls)
+        expect(admitted.billingContext).toEqual(enabled ? context : null)
+    }
+  )
 })

@@ -1,5 +1,4 @@
 import { checkServerSideUsageLimits } from '@/lib/billing'
-import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
@@ -11,7 +10,6 @@ import {
 import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/operations'
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
 import { createLogger } from '@/lib/logs/console/logger'
-import { executionLogger } from '@/lib/logs/execution/logger'
 import { generateRequestId } from '@/lib/utils'
 import { resolveCodeVariables } from '@/app/api/function/code-resolution'
 import { executeFunctionWithRuntimeGate } from '@/app/api/function/e2b-execution'
@@ -212,25 +210,13 @@ export async function executeFunctionRequest(
         : 0
       const functionExecutionCost = Number(cost.toFixed(6))
       if (billingContext && functionExecutionCost > 0) {
-        const accrued = await accrueUserUsageCost({
+        await accrueUserUsageCost({
           ...scope,
           userId,
           billingContext,
           cost: functionExecutionCost,
           reason: 'function_execution',
-          skipThresholdBilling: true,
         })
-        if (!accrued) throw new Error('Function usage billing ledger is missing')
-        if (executionId) {
-          await executionLogger.notifyWorkflowUsage({
-            context: billingContext,
-            workflowId: workflowId ?? null,
-            accrued: { ...accrued, costDelta: functionExecutionCost },
-            strict: true,
-          })
-        } else {
-          await checkAndBillOverageThreshold({ ...scope, userId, billingContext, strict: true })
-        }
       }
     } catch (error) {
       logger.error(`[${requestId}] Failed to record function execution billing`, {

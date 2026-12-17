@@ -1,10 +1,9 @@
 import { db } from '@tradinggoose/db'
-import { idempotencyKey, subscription, verification } from '@tradinggoose/db/schema'
-import { and, eq, lt, ne, or, sql } from 'drizzle-orm'
+import { idempotencyKey } from '@tradinggoose/db/schema'
+import { and, eq, lt, or } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
-const copilotUsage = 'copilot-usage'
 
 export type CleanupOptions = {
   maxAgeSeconds?: number
@@ -13,39 +12,6 @@ export type CleanupOptions = {
 }
 
 export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}): Promise<number> {
-  if (!options.namespace || options.namespace === copilotUsage) {
-    const pending = await db
-      .select({ key: idempotencyKey.key })
-      .from(idempotencyKey)
-      .where(
-        and(
-          eq(idempotencyKey.namespace, copilotUsage),
-          sql`${idempotencyKey.result}->>'settled' = 'false'`
-        )
-      )
-    if (pending.length) {
-      const { settleCopilotUsage } = await import('@/lib/copilot/agent/receipts')
-      for (const { key } of pending) {
-        try {
-          await settleCopilotUsage(key)
-        } catch (error) {
-          logger.error('Failed to settle Copilot usage', { key, error })
-        }
-      }
-    }
-  }
-  if (!options.namespace) {
-    const pending = await db
-      .select({ metadata: subscription.metadata })
-      .from(subscription)
-      .where(
-        sql`(${subscription.metadata}->'usageSettlements')::jsonb @? '$.* ? (@.settled == false)'`
-      )
-    if (pending.length) {
-      const { retryRetainedUsage } = await import('@/lib/billing/webhooks/subscription')
-      for (const row of pending) await retryRetainedUsage(row.metadata)
-    }
-  }
   const maxAgeSeconds = options.maxAgeSeconds ?? 7 * 24 * 60 * 60
   const batchSize = options.batchSize ?? 1_000
   const cutoff = new Date(Date.now() - maxAgeSeconds * 1_000)
@@ -59,10 +25,6 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
 
   const expired = and(
     lt(idempotencyKey.createdAt, cutoff),
-    or(
-      ne(idempotencyKey.namespace, copilotUsage),
-      sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
-    ),
     options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
   )
   while (true) {

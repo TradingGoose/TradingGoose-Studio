@@ -14,7 +14,7 @@ export function createBackgroundExecutionTask(
     run: async (
       payload: Pick<
         PendingExecutionTaskPayload,
-        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType' | 'source' | 'billingContext'
+        'pendingExecutionId' | 'billingScopeId' | 'billingScopeType' | 'source'
       >,
       { signal }
     ) => {
@@ -23,11 +23,7 @@ export function createBackgroundExecutionTask(
       const { executePendingExecutionRun } = await import('./pending-execution-worker')
       const execute = () =>
         executePendingExecutionRun(
-          {
-            pendingExecutionId: payload.pendingExecutionId,
-            executionType,
-            billingContext: payload.billingContext,
-          },
+          { pendingExecutionId: payload.pendingExecutionId, executionType },
           signal
         )
       const { withPendingWorkflowExecution, isWorkflowPendingExecution } = await import(
@@ -64,9 +60,8 @@ export async function executeBackgroundExecution(
   localDocumentNonce?: string
 ) {
   signal?.throwIfAborted()
-  const context = job.payload.billingContext as WorkspaceBillingContext | null | undefined
-  if (job.executionType === 'document' || context === undefined)
-    return dispatch(job, signal, localDocumentNonce)
+  if (job.executionType === 'document') return dispatch(job, signal, localDocumentNonce)
+  const context = job.payload.billingContext as WorkspaceBillingContext | null
   const { admittedWorkflow } = await import('@/lib/billing/workspace-billing')
   return admittedWorkflow.run({ id: job.id, userId: job.userId, context }, dispatch, job, signal)
 }

@@ -1,11 +1,11 @@
 /** @vitest-environment node */
-import { userStats } from '@tradinggoose/db/schema'
+import { subscription } from '@tradinggoose/db/schema'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { type BillingTierRecord, toBillingTierSummary } from '../tiers'
 import {
-  backfillDefaultUserSubscriptions,
+  getActiveSubscriptionForReference,
   getConfiguredPersonalUsageLimit,
-  getEffectiveSubscription,
   getPersonalBillingSnapshot,
   getSubscribedPersonalUsageMinimumLimit,
   getSubscriptionByStripeSubscriptionId,
@@ -57,6 +57,21 @@ it.each([25, 18, 0])('keeps the default tier from replenishing a $%s grant', (gr
   expect(getConfiguredPersonalUsageLimit(String(grant), minimum)).toBe(grant)
   expect(getConfiguredPersonalUsageLimit('100', minimum)).toBe(100)
 })
+it('keeps optional prices nullable and zero multipliers explicit, and rejects invalid amounts', () => {
+  const configured = {
+    ...tier,
+    monthlyPriceUsd: null,
+    copilotCostMultiplier: '0',
+  } as BillingTierRecord
+  expect(toBillingTierSummary(configured)).toMatchObject({
+    monthlyPriceUsd: null,
+    copilotCostMultiplier: 0,
+  })
+  for (const invalid of ['-1', '2usd', ' ', 'NaN'])
+    expect(() => toBillingTierSummary({ ...configured, copilotCostMultiplier: invalid })).toThrow(
+      'Invalid billing amount'
+    )
+})
 it('uses the paid subscription allowance for personal limits', () => {
   const subscription = { stripeSubscriptionId: 'paid', tier: { ...tier, isDefault: false } }
   const minimum = getSubscribedPersonalUsageMinimumLimit({
@@ -83,10 +98,20 @@ it.each([false, true])(
   async (enabled) => {
     f.settings.mockResolvedValue({ billingEnabled: enabled })
     f.rows = enabled ? [[], [], [], [tier], [restored], [tier]] : [[]]
-    expect(await getEffectiveSubscription('user_123')).toEqual(
-      enabled ? { ...restored, tier } : null
-    )
+    expect(
+      await getActiveSubscriptionForReference({ referenceType: 'user', referenceId: 'user_123' })
+    ).toEqual(enabled ? { ...restored, tier } : null)
     expect(f.writes).toHaveLength(enabled ? 1 : 0)
+    if (enabled)
+      expect(f.writes[0]).toMatchObject({
+        target: subscription.id,
+        values: {
+          ...restored,
+          stripeCustomerId: null,
+          plan: tier.id,
+          metadata: { source: 'default-tier', usageSubscription: { ...restored, tier } },
+        },
+      })
   }
 )
 it('surfaces the original billing error if entitlement restoration fails', async () => {
@@ -105,30 +130,3 @@ it.each([false, true])('looks up the exact Stripe subscription, mapped=%s', asyn
     params: [row.stripeSubscriptionId],
   })
 })
-it.each([0, 10, 40])(
-  'seeds configured $%s default balances through insert-only conflicts',
-  async (allowance) => {
-    f.settings.mockResolvedValue({ onboardingAllowanceUsd: allowance })
-    f.rows = [[{ id: 'user_123' }], [], [], [], [tier], [restored], [tier]]
-    expect(await backfillDefaultUserSubscriptions()).toBe(1)
-    expect(f.writes).toMatchObject([
-      {
-        values: {
-          ...restored,
-          stripeCustomerId: null,
-          plan: tier.id,
-          metadata: { source: 'default-tier', usageSubscription: { ...restored, tier } },
-        },
-      },
-      {
-        target: userStats.userId,
-        values: {
-          id: expect.any(String),
-          userId: 'user_123',
-          grantedOnboardingAllowanceUsd: String(allowance),
-          customUsageLimit: String(allowance),
-        },
-      },
-    ])
-  }
-)

@@ -40,9 +40,8 @@ vi.mock('@tradinggoose/db', () => ({
   db: { transaction, select: () => ({ from: () => ({ where: remoteRows }) }) },
 }))
 
-const { access, closeout } = vi.hoisted(() => ({ access: vi.fn(), closeout: vi.fn() }))
+const access = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/permissions/utils', () => ({ getWorkspacePermission: access }))
-vi.mock('@/lib/billing/threshold-billing', () => ({ checkAndBillOverageThreshold: closeout }))
 
 const selection = {
   from: vi.fn().mockReturnThis(),
@@ -113,62 +112,6 @@ it('atomically fails an expired queued document before reserving its retry', asy
   const reservation = dialect.sqlToQuery(mutation.where.mock.lastCall![0] as SQL)
   expect(reservation.params).toContain('failed')
   expect(reservation.sql).toContain('not exists')
-})
-
-it.each(['complete', 'failure', 'recovery', 'rollback'])(
-  'closes admitted document usage only after committed %s retirement',
-  async (stage) => {
-    const billingContext = { actorUserId: 'actor', scopeId: 'original-team' }
-    const saved = { ...marker, payload: { ...payload, billingContext } }
-    let committed = false
-    closeout.mockImplementation(async () => {
-      expect(committed).toBe(true)
-      expect(mutation.returning).toHaveBeenCalled()
-    })
-    transaction.mockImplementation(async (run) => {
-      const result = await run(tx)
-      if (stage === 'rollback') throw new Error('commit failed')
-      committed = true
-      return result
-    })
-    if (stage === 'complete') selection.for.mockResolvedValueOnce([{ id: 'space' }])
-    selection.for.mockResolvedValueOnce([saved]).mockResolvedValueOnce([doc])
-    const done =
-      stage === 'complete'
-        ? writeDocumentAttempt({ id }, payload, 'complete', async () => {})
-        : stage === 'recovery'
-          ? recoverInterruptedDocuments()
-          : failDocumentAttempt({ id }, 'failed')
-    if (stage === 'rollback') {
-      await expect(done).rejects.toThrow('commit failed')
-      expect(closeout).not.toHaveBeenCalled()
-    } else {
-      await done
-      expect(closeout).toHaveBeenCalledExactlyOnceWith({ userId: 'actor', billingContext })
-    }
-  }
-)
-
-it('serializes closeouts and still recovers remote work on reads after a billing failure', async () => {
-  const rows = ['first', 'second'].map((requestId) => ({
-    ...marker,
-    id: `document_processing:doc:${requestId}`,
-    payload: { ...payload, requestId, billingContext: { actorUserId: 'actor' } },
-  }))
-  selection.for.mockResolvedValueOnce(rows)
-  remoteRows.mockResolvedValueOnce([{ id: 'remote' }])
-  remoteRecovery.mockResolvedValueOnce(1)
-  let fail!: () => void
-  const first = new Promise<void>((_, reject) => {
-    fail = () => reject(new Error('billing pending'))
-  })
-  closeout.mockReturnValueOnce(first).mockResolvedValueOnce(undefined)
-  const read = recoverInterruptedDocumentsOnRead('kb')
-  await vi.waitFor(() => expect(closeout).toHaveBeenCalled())
-  fail()
-  expect(closeout).toHaveBeenCalledOnce()
-  await expect(read).resolves.toBe(3)
-  expect(closeout).toHaveBeenCalledTimes(2)
 })
 
 it('batches synchronous remote recovery for Retry and mode changes', async () => {
@@ -348,7 +291,7 @@ it('waits for interrupted document cleanup to commit before other work blocks a 
   transaction
     .mockImplementationOnce(async (run) => {
       const recovered = await run(tx)
-      expect(recovered).toHaveLength(1)
+      expect(recovered).toBe(1)
       expect(tx.update).toHaveBeenCalledExactlyOnceWith(document)
       expect(tx.delete.mock.calls).toEqual([[embedding], [pendingExecution]])
       const ids = mutation.where.mock.calls.map(([scope]) => dialect.sqlToQuery(scope).params[0])

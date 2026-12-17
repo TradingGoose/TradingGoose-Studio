@@ -1,7 +1,5 @@
 /** @vitest-environment node */
-import { type SQL, sql } from 'drizzle-orm'
-import { PgDialect } from 'drizzle-orm/pg-core'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { handleAuthRequest } from './route'
 
 const f = vi.hoisted(() => ({
@@ -22,8 +20,8 @@ vi.mock('@/lib/auth', () => ({
   handleStripeWebhookWithAuth: f.webhook,
   handleProfileWriteWithAuth: f.auth,
   getSession: f.session,
-  authorizeUpgradeTier: async () => ({ tier: { ownerType: 'organization' } }),
 }))
+vi.mock('@/lib/organization/admission', () => ({ withOrganizationAdmission: vi.fn() }))
 vi.mock('@/lib/oauth', () => ({
   isSignInOAuthProviderId: (id: string) => ['github', 'google'].includes(id),
 }))
@@ -43,7 +41,6 @@ describe('/api/auth/[...all] route', () => {
     vi.clearAllMocks()
     f.auth.mockResolvedValue(new Response(null, { status: 204 }))
     f.credentials.mockResolvedValue({})
-    f.session.mockResolvedValue({ user: { id: 'user-1' } })
   })
   it.each([200, 400, 500])(
     'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
@@ -131,103 +128,3 @@ describe('/api/auth/[...all] route', () => {
     expect(f.auth).not.toHaveBeenCalled()
   })
 })
-
-vi.hoisted(() => vi.stubEnv('DATABASE_URL', 'postgres://mock-only/no-network'))
-vi.mock('@tradinggoose/db', (original) => original())
-vi.mock('drizzle-orm/postgres-js', () => ({ drizzle: (client: unknown) => client }))
-const locks = new Set<string>()
-vi.mock('postgres', () => ({
-  default: (_url: string, { max }: { max: number }) => {
-    const waiting: Array<() => void> = []
-    let active = 0
-    const run = async (work: () => Promise<unknown>) => {
-      if (active === max) await new Promise<void>((resolve) => waiting.push(resolve))
-      else active++
-      try {
-        return await work()
-      } finally {
-        const next = waiting.shift()
-        if (next) next()
-        else active--
-      }
-    }
-    return {
-      max,
-      get active() {
-        return active
-      },
-      execute: () => run(async () => []),
-      transaction: (write: (tx: unknown) => Promise<unknown>) =>
-        run(async () => {
-          let held: string | undefined
-          try {
-            return await write({
-              execute: (statement: SQL) => {
-                const { params } = new PgDialect().sqlToQuery(statement)
-                expect(params[0]).toBe(1910620202)
-                const id = String(params[1])
-                if (locks.has(id)) return [{ acquired: false }]
-                locks.add(id)
-                held = id
-                return [{ acquired: true }]
-              },
-            })
-          } finally {
-            if (held) locks.delete(held)
-          }
-        }),
-    }
-  },
-}))
-afterAll(() => vi.unstubAllEnvs())
-
-it.each(['same', 'different'])(
-  'keeps the main pool available through %s-team Checkout persistence',
-  async (mode) => {
-    const { db, organizationAdmissionDb } = await import('@tradinggoose/db')
-    const { withOrganizationAdmission } = await import('@/lib/organization/admission')
-    const customers = new Set<string>()
-    const create = vi.fn()
-    let release!: () => void
-    const persistence = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const teams = Array.from({ length: 30 }, (_, i) => (mode === 'same' ? 'team' : `team-${i}`))
-    f.auth.mockImplementation(async (request: Request) => {
-      const { referenceId } = await request.json()
-      await db.execute(sql`lookup`)
-      if (!customers.has(referenceId)) {
-        create(referenceId)
-        await persistence
-        await db.execute(sql`persist`)
-        expect(locks.has(referenceId)).toBe(true)
-        customers.add(referenceId)
-      }
-      return Response.json({ referenceId })
-    })
-    const requests = teams.map((referenceId) =>
-      request('subscription/upgrade', 'POST', { plan: 'team', referenceId, customerType: 'user' })
-    )
-    try {
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(mode === 'same' ? 1 : 10))
-      expect(db).toMatchObject({ max: 20, active: 0 })
-      expect(organizationAdmissionDb).toMatchObject({ max: 10 })
-      await expect(db.execute(sql`unrelated`)).resolves.toEqual([])
-      const writer = withOrganizationAdmission({ organizationId: teams[0] }, async () => {
-        expect(customers.has(teams[0])).toBe(true)
-        throw new Error('rejected')
-      })
-      const rejected = expect(writer).rejects.toThrow('rejected')
-      release()
-      expect((await Promise.all(requests)).every((r) => r.ok)).toBe(true)
-      await rejected
-      expect(customers).toEqual(new Set(teams))
-      expect(create).toHaveBeenCalledTimes(customers.size)
-      expect(organizationAdmissionDb).toMatchObject({ active: 0 })
-      expect(locks.size).toBe(0)
-    } finally {
-      release()
-      await Promise.allSettled(requests)
-    }
-  }
-)

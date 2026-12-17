@@ -72,7 +72,10 @@ vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: boundary.acces
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: boundary.admit,
 }))
-vi.mock('@/lib/billing/usage-accrual', () => ({ accrueUserUsageCost: boundary.accept }))
+vi.mock('@/lib/billing/usage-accrual', () => ({
+  accrueUserUsageCost: boundary.accept,
+  checkAndBillOverageThreshold: vi.fn(),
+}))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
 vi.mock('@/lib/billing/workspace-billing', async (original) => {
   const { restoreBillingContext } =
@@ -459,7 +462,7 @@ it('accounts for an authorized standalone workspace request through the real Age
       cost: expect.closeTo(0.000012, 10),
       extraUpdates: { totalTokensUsed: expect.anything() },
     }),
-    undefined
+    expect.objectContaining({ update: expect.any(Function) })
   )
   expect(boundary.access.mock.invocationCallOrder[0]).toBeLessThan(
     boundary.admit.mock.invocationCallOrder[0]
@@ -549,7 +552,7 @@ it.each(['session', 'internal-without-execution', 'internal-without-settlement',
         cost: expect.closeTo(0.000012, 10),
         extraUpdates: { totalTokensUsed: expect.anything() },
       }),
-      undefined
+      expect.objectContaining({ update: expect.any(Function) })
     )
     expect(
       boundary.select.mock.calls.filter(([table]) => table === workflowExecutionLogs)

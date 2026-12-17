@@ -194,6 +194,16 @@ export function executionCost(billing: ExecutionBilling) {
   }
 }
 
+export function workflowUsageDelta(billing: ExecutionBilling, cost = executionCost(billing)) {
+  if (!billing.context || !billing.quote?.enabled) return
+  // Functions settle their own product charges. Only known model amounts and this
+  // workflow's configured execution charge belong to its usage ledger.
+  const charge = cost.baseExecutionCharge + (cost.modelCost ?? 0)
+  const costDelta = Math.max(0, charge - (billing.accountedCost ?? 0))
+  const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
+  if (costDelta > 0 || tokenDelta > 0 || !billing.counted) return { costDelta, tokenDelta }
+}
+
 export function hasUnsettledWorkflowUsage(billing: ExecutionBilling) {
   return (executionCost(billing).availableTotal ?? 0) > (billing.accountedCost ?? 0)
 }

@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
-import { organization, subscription, systemBillingTier } from '@tradinggoose/db/schema'
-import { and, count, eq, inArray } from 'drizzle-orm'
+import { subscription, systemBillingTier } from '@tradinggoose/db/schema'
+import { count, eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
 import { isPrivateTierAccessCodeConflict } from '@/lib/admin/billing/access-code'
 import { requireAdminBillingUserId } from '@/lib/admin/billing/authorization'
@@ -14,18 +14,11 @@ import {
   toBillingTierMutationValues,
   validateAdminBillingTierInput,
 } from '@/lib/admin/billing/tier-mutations'
-import { getActiveSubscriptionForReference } from '@/lib/billing/core/subscription'
 import {
   ADMIN_BILLING_UNAVAILABLE_ERROR,
   getBillingGateState,
   isBillingEnabledForRuntime,
 } from '@/lib/billing/settings'
-import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import {
-  switchSubscriptionUsage,
-  type UsageMetadata,
-  usagePeriodKey,
-} from '@/lib/billing/usage-accrual'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('AdminBillingTierMutationAPI')
@@ -95,8 +88,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         'ownerType',
         'usageScope',
         'seatMode',
-        'seatCount',
-        'seatMaximum',
         'monthlyPriceUsd',
         'yearlyPriceUsd',
         'stripeMonthlyPriceId',
@@ -104,14 +95,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         'stripeProductId',
       ] as const
       const changedStructuralField = structuralFields.find((field) => {
-        // Outstanding purchases can use any quantity in the published range.
-        if (field === 'seatCount' && existingTier.seatMode === 'adjustable')
-          return Math.max(parsed.data.seatCount ?? 1, 1) > Math.max(existingTier.seatCount ?? 1, 1)
-        if (field === 'seatMaximum')
-          return (
-            (parsed.data.seatMaximum ?? Number.POSITIVE_INFINITY) <
-            (existingTier.seatMaximum ?? Number.POSITIVE_INFINITY)
-          )
         const current = existingTier[field]
         if ((field === 'monthlyPriceUsd' || field === 'yearlyPriceUsd') && current !== null)
           return Number(current) !== parsed.data[field]
@@ -156,59 +139,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       }
 
       const values = toBillingTierMutationValues(parsed.data, userId)
-      if (Number(existingTier.includedUsageLimitUsd) !== parsed.data.includedUsageLimitUsd) {
-        const affected = await tx
-          .select()
-          .from(subscription)
-          .where(
-            and(
-              eq(subscription.billingTierId, id),
-              inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-            )
-          )
-        const organizationIds = [
-          ...new Set(
-            affected
-              .filter((sub) => sub.referenceType === 'organization')
-              .map((sub) => sub.referenceId)
-          ),
-        ]
-        if (organizationIds.length)
-          await tx
-            .select()
-            .from(organization)
-            .where(inArray(organization.id, organizationIds))
-            .orderBy(organization.id)
-            .for('no key update')
-        const locked = affected.length
-          ? await tx
-              .select()
-              .from(subscription)
-              .where(
-                inArray(
-                  subscription.id,
-                  affected.map((sub) => sub.id)
-                )
-              )
-              .orderBy(subscription.id)
-              .for('update')
-          : []
-        for (const record of locked) {
-          if (!BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((status) => status === record.status))
-            continue
-          const current = await getActiveSubscriptionForReference(record, tx)
-          if (current?.id !== record.id || current.billingTierId !== id) continue
-          const previous = (record.metadata as UsageMetadata | null)?.usageSubscription
-          const next = { ...current, tier: { ...existingTier, ...values }, metadata: null }
-          if (!previous || usagePeriodKey(previous) === usagePeriodKey(next)) continue
-          const metadata = await switchSubscriptionUsage(previous, next, tx)
-          await tx
-            .update(subscription)
-            .set({ metadata: { ...metadata, usageSubscription: next } })
-            .where(eq(subscription.id, record.id))
-        }
-      }
-
       if (parsed.data.isDefault) {
         await tx.update(systemBillingTier).set({ isDefault: false })
       }

@@ -1,97 +1,56 @@
-import { getTableName, type SQL } from 'drizzle-orm'
-import { PgDialect } from 'drizzle-orm/pg-core'
 import { expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => {
+  const rows = [
+    { key: 'request-1', namespace: 'yjs-mutation' },
+    { key: 'poll-1', namespace: 'polling' },
+  ]
+  const query: Record<string, any> = {}
+  const where = vi.fn((_condition: unknown) => query)
+  Object.assign(query, {
+    from: () => query,
+    where,
+    limit: async () => rows,
+    returning: async () => rows,
+  })
+  return {
+    db: {
+      select: () => query,
+      delete: () => query,
+    },
+    where,
+  }
+})
+
+vi.mock('@tradinggoose/db', () => ({ db: mocks.db }))
+vi.mock('@tradinggoose/db/schema', () => ({
+  idempotencyKey: { key: 'key', namespace: 'namespace', createdAt: 'createdAt', result: 'result' },
+}))
+vi.mock('drizzle-orm', () => ({
+  and: (...conditions: unknown[]) => ({ operator: 'and', conditions }),
+  eq: (field: unknown, value: unknown) => ({ operator: 'eq', field, value }),
+  lt: (field: unknown, value: unknown) => ({ operator: 'lt', field, value }),
+  or: (...conditions: unknown[]) => ({ operator: 'or', conditions }),
+}))
+
 import { cleanupExpiredIdempotencyKeys } from './cleanup'
 
-const f = vi.hoisted(() => ({
-  rows: [] as any[],
-  verified: new Set(['active']),
-  conditions: [] as SQL[],
-  recover: vi.fn(),
-}))
-vi.mock('@/lib/copilot/agent/receipts', () => ({ settleCopilotUsage: f.recover }))
-const dialect = new PgDialect()
-const expired = (condition: SQL) => {
-  const { sql, params } = dialect.sqlToQuery(condition)
-  expect(sql).toContain('"idempotency_key"."created_at" < $1')
-  expect(sql).toContain('"idempotency_key"."namespace" <> $2')
-  expect(params[1]).toBe('copilot-usage')
-  expect(sql).toContain(`"idempotency_key"."result"->>'settled' = 'true' and not exists`)
-  expect(sql).toContain(`"verification"."id" = "idempotency_key"."result"->>'admissionId'`)
-  const keys = params.slice(2)
-  return ({ createdAt, namespace, key, result }: any) => {
-    if (createdAt >= new Date(params[0] as string)) return false
-    if (keys.length && !keys.some((k, i) => i % 2 === 0 && k === key && keys[i + 1] === namespace))
-      return false
-    return namespace !== params[1] || (result.settled && !f.verified.has(result.admissionId))
-  }
-}
-vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: () => ({
-      from: (table: any) => ({
-        where: (condition: SQL) => {
-          const { sql, params } = dialect.sqlToQuery(condition)
-          if (getTableName(table) === 'subscription') {
-            expect(sql).toContain('@.settled == false')
-            return []
-          }
-          expect(getTableName(table)).toBe('idempotency_key')
-          if (sql.includes("->>'settled' = 'false'"))
-            return f.rows.filter(
-              (row) => row.namespace === params[0] && row.result.settled === false
-            )
-          f.conditions.push(condition)
-          return {
-            limit: (n: number) => {
-              return f.rows
-                .filter(expired(condition))
-                .slice(0, n)
-                .map(({ key, namespace }) => ({ key, namespace }))
-            },
-          }
-        },
-      }),
-    }),
-    delete: () => ({
-      where: (condition: SQL) => ({
-        returning: async () => {
-          f.conditions.push(condition)
-          const removed = f.rows.filter(expired(condition))
-          f.rows = f.rows.filter((row) => !removed.includes(row))
-          return removed
-        },
-      }),
-    }),
-  },
-}))
+it('deletes a mixed idempotency batch by either composite key', async () => {
+  await expect(cleanupExpiredIdempotencyKeys({ batchSize: 3 })).resolves.toBe(2)
 
-it('expires a mixed batch while retaining pending and replayable Copilot results', async () => {
-  const row = (key: string, namespace: string, createdAt = new Date(0)) => ({
-    key,
-    namespace,
-    createdAt,
-    result: { settled: false },
+  const deletion = mocks.where.mock.lastCall![0] as any
+  const selection = mocks.where.mock.calls[0]![0]
+  expect(selection).toMatchObject({
+    conditions: expect.arrayContaining([
+      { operator: 'lt', field: 'createdAt', value: expect.any(Date) },
+    ]),
   })
-  const removed = [
-    row('same', 'yjs-mutation'),
-    row('same', 'polling'),
-    { ...row('expired', 'copilot-usage'), result: { settled: true, admissionId: 'gone' } },
-  ]
-  const retained = [
-    row('pending', 'copilot-usage'),
-    { ...row('active', 'copilot-usage'), result: { settled: true, admissionId: 'active' } },
-    row('recent', 'polling', new Date()),
-  ]
-  f.rows = [...removed, ...retained]
-  await expect(cleanupExpiredIdempotencyKeys({ batchSize: 5, maxAgeSeconds: 60 })).resolves.toBe(3)
-  expect(f.recover).toHaveBeenCalledExactlyOnceWith('pending')
-  expect(f.rows).toEqual(retained)
-  const deletion = dialect.sqlToQuery(f.conditions[1])
-  expect(deletion.sql).toContain(
-    '("idempotency_key"."key" = $3 and "idempotency_key"."namespace" = $4) or ("idempotency_key"."key" = $5 and "idempotency_key"."namespace" = $6)'
-  )
-  expect(deletion.params.slice(2)).toEqual(
-    removed.flatMap(({ key, namespace }) => [key, namespace])
-  )
+  expect(deletion).toMatchObject({ operator: 'and' })
+  expect(deletion.conditions[0]).toBe(selection)
+  const keys = deletion.conditions[1]
+  expect(keys).toMatchObject({ operator: 'or' })
+  expect(keys.conditions.map(({ operator }: { operator: string }) => operator)).toEqual([
+    'and',
+    'and',
+  ])
 })

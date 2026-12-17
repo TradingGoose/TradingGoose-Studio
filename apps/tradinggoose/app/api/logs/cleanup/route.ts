@@ -8,15 +8,11 @@ import { and, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { verifyCronAuth } from '@/lib/auth/internal'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import { getTierLogRetentionDays } from '@/lib/billing/tiers'
 import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
 import { executionLogger } from '@/lib/logs/execution/logger'
-import {
-  type ExecutionBilling,
-  hasUnsettledWorkflowUsage,
-} from '@/lib/logs/execution/logging-factory'
+import { type ExecutionBilling, workflowUsageDelta } from '@/lib/logs/execution/logging-factory'
 import { snapshotService } from '@/lib/logs/execution/snapshot/service'
 
 export const dynamic = 'force-dynamic'
@@ -34,19 +30,9 @@ const completedLogReadyForRetention = and(
   )`
 )
 
-function parseLogRetentionDays(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return Math.floor(value)
-  }
-
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number.parseInt(value, 10)
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed
-    }
-  }
-
-  return null
+function needsSettlement(executionData: unknown) {
+  const { billing } = executionData as { billing: ExecutionBilling }
+  return workflowUsageDelta(billing)
 }
 
 async function getWorkspaceRetentionGroups(): Promise<
@@ -79,8 +65,8 @@ async function getWorkspaceRetentionGroups(): Promise<
 
     try {
       const billingContext = await billingContextPromise
-      const retentionDays = parseLogRetentionDays(getTierLogRetentionDays(billingContext.tier))
-      if (retentionDays === null) {
+      const retentionDays = billingContext.tier.logRetentionDays
+      if (retentionDays === null || !Number.isInteger(retentionDays) || retentionDays <= 0) {
         continue
       }
 
@@ -165,7 +151,10 @@ export async function GET(request: NextRequest) {
         const oldEnhancedLogs = await db
           .select({
             id: workflowExecutionLogs.id,
+            workspaceId: workflowExecutionLogs.workspaceId,
             executionId: workflowExecutionLogs.executionId,
+            executionData: workflowExecutionLogs.executionData,
+            files: workflowExecutionLogs.files,
           })
           .from(workflowExecutionLogs)
           .where(
@@ -190,24 +179,27 @@ export async function GET(request: NextRequest) {
 
         for (const log of oldEnhancedLogs) {
           try {
-            await executionLogger.settleWorkflowExecutionUsage(log.executionId)
-            const [accountedLog] = await db
-              .select()
-              .from(workflowExecutionLogs)
-              .where(eq(workflowExecutionLogs.id, log.id))
-              .limit(1)
-            if (!accountedLog) continue
-            const { billing } = accountedLog.executionData as { billing: ExecutionBilling }
-            if (billing.context && hasUnsettledWorkflowUsage(billing))
-              throw new Error('Workflow has unsettled recorded usage')
-            await deleteExecutionLogAssets(accountedLog)
+            let { executionData } = log
+            if (needsSettlement(executionData)) {
+              await executionLogger.settleWorkflowExecutionUsage(log.executionId)
+              const [settled] = await db
+                .select({ executionData: workflowExecutionLogs.executionData })
+                .from(workflowExecutionLogs)
+                .where(eq(workflowExecutionLogs.id, log.id))
+                .limit(1)
+              if (!settled) continue
+              executionData = settled.executionData
+              if (needsSettlement(executionData))
+                throw new Error('Workflow has unsettled recorded usage')
+            }
+            await deleteExecutionLogAssets(log)
             const deleted = await db
               .delete(workflowExecutionLogs)
               .where(
                 and(
                   eq(workflowExecutionLogs.id, log.id),
                   completedLogReadyForRetention,
-                  eq(workflowExecutionLogs.executionData, accountedLog.executionData)
+                  eq(workflowExecutionLogs.executionData, executionData)
                 )
               )
               .returning({ id: workflowExecutionLogs.id })

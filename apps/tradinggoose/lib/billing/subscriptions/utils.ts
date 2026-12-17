@@ -1,5 +1,10 @@
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 
+export function requireBillingLedger<T>(row: T | undefined, reason: string) {
+  if (!row) throw new Error(`Usage billing ledger is missing for ${reason}`)
+  return row
+}
+
 /**
  * Subscription statuses that count as active for billing purposes
  */

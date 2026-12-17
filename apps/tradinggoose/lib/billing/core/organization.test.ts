@@ -1,7 +1,7 @@
 /** @vitest-environment node */
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { getOrganizationBillingData, getOrganizationMinimumUsageLimitUsd } from './organization'
+import { getOrganizationBillingData } from './organization'
 
 const f = vi.hoisted(() => ({
   rows: [] as any[][],
@@ -30,7 +30,6 @@ vi.mock('@tradinggoose/db', () => ({
   },
 }))
 vi.mock('@/lib/billing/core/billing', () => ({
-  getBillingTierPricing: () => ({ basePrice: 99 }),
   getOrganizationSubscription: async () => f.subscription,
 }))
 vi.mock('@/lib/billing/settings', () => ({
@@ -41,7 +40,7 @@ vi.mock('@/lib/billing/settings', () => ({
 }))
 vi.mock('@/lib/billing/validation/seat-management', () => ({ getOccupiedSeatCount: f.seats }))
 vi.mock('@/lib/billing/tiers', () => ({
-  canTierEditUsageLimit: () => false,
+  getTierBasePrice: () => 99,
   getSubscriptionUsageAllowanceUsd: f.allowance,
   getTierUsageAllowanceUsd: () => 80,
   toBillingTierSummary: f.summary,
@@ -78,7 +77,6 @@ beforeEach(() => {
   }
   f.rows = [
     [{ id: 'org_123', name: 'Trading Goose', orgUsageLimit: '80' }],
-    [{ id: 'org_123' }],
     [{ organizationId: 'org_123', currentPeriodCost: 999 }],
     [roster('user_1'), roster('user_2')],
     [member('user_1', 80), member('user_2', 40)],
@@ -101,7 +99,7 @@ it.each([
 ])(
   'reports $actors.length non-member ledgers without adding seats or team allowance',
   async ({ actors, usage, percent }) => {
-    f.rows[4].push(...actors)
+    f.rows[3].push(...actors)
     const result = await getOrganizationBillingData('org_123')
     expect(result).toMatchObject({
       usedSeats: 3,
@@ -129,7 +127,7 @@ it.each([
 )
 it('reports more historical actors than fit in one parameter list', async () => {
   const count = 65_535
-  f.rows[4] = f.rows[4].concat(Array.from({ length: count }, (_, i) => member(`former_${i}`, 0)))
+  f.rows[3] = f.rows[3].concat(Array.from({ length: count }, (_, i) => member(`former_${i}`, 0)))
   const result = await getOrganizationBillingData('org_123')
   expect(result?.members.length).toBe(count + 2)
   expect(result?.averageUsagePerMember).toBe(60)
@@ -141,7 +139,7 @@ it('reports more historical actors than fit in one parameter list', async () => 
 })
 
 it('preserves retained usage without a current roster', async () => {
-  f.rows[3] = []
+  f.rows[2] = []
   expect(await getOrganizationBillingData('org_123')).toMatchObject({
     totalCurrentUsage: 120,
     averageUsagePerMember: 0,
@@ -154,7 +152,7 @@ it.each(['individual', 'pooled'])(
   async (scope) => {
     f.enabled = false
     f.subscription.tier.usageScope = scope
-    f.rows[4].push(member('former', 5))
+    f.rows[3].push(member('former', 5))
     const result = await getOrganizationBillingData('org_123')
     expect(result).toMatchObject({
       subscriptionTier: null,
@@ -182,8 +180,8 @@ it('uses only the organization ledger for active pooled billing', async () => {
 })
 it('reports occupied seats without a subscription', async () => {
   f.subscription = null
-  f.rows[3] = [roster('user_1')]
-  f.rows[4] = [member('user_1', 1)]
+  f.rows[2] = [roster('user_1')]
+  f.rows[3] = [member('user_1', 1)]
   const result = await getOrganizationBillingData('org_123')
   expect(result).toMatchObject({
     subscriptionTier: null,
@@ -196,8 +194,11 @@ it('reports occupied seats without a subscription', async () => {
 })
 it.each([87.456, 0])(
   'rounds the subscription allowance %s instead of recurring seat prices',
-  (allowance) => {
+  async (allowance) => {
     f.allowance.mockReturnValue(allowance)
-    expect(getOrganizationMinimumUsageLimitUsd(null)).toBe(Math.round(allowance * 100) / 100)
+    expect(await getOrganizationBillingData('org_123')).toMatchObject({
+      minimumUsageLimit: Math.round(allowance * 100) / 100,
+      seatPriceUsd: 99,
+    })
   }
 )

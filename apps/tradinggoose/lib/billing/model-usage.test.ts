@@ -92,7 +92,8 @@ vi.mock('@/lib/billing/workspace-billing', () => ({
   resolveWorkspaceBillingContext: fixture.workspace,
   resolveWorkflowBillingContext: fixture.workflow,
 }))
-vi.mock('@/lib/billing/threshold-billing', () => ({
+vi.mock('@/lib/billing/usage-accrual', async (original) => ({
+  ...(await original<object>()),
   checkAndBillOverageThreshold: fixture.threshold,
 }))
 
@@ -409,6 +410,20 @@ it.each(['copilot', 'title', 'wand'])(
   }
 )
 
+it('settles a repeated attempt after commit without repeating its cost or counters', async () => {
+  const claimUsage = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+  const record = () => recordModelUsage({ ...scope, claimUsage }, usage, cost, 'run:attempt')
+  fixture.threshold.mockRejectedValueOnce(new Error('Settlement failed'))
+  await expect(record()).rejects.toThrow('Settlement failed')
+  expect(await record()).toEqual({ ...cost, total: 3.75 })
+  expect(fixture.threshold).toHaveBeenCalledTimes(2)
+  expectCopilotCost(3.75)
+  expect(parameters(fixture.writes[0].values.totalCopilotTokens)).toEqual([15])
+  expect(dialect.sqlToQuery(fixture.writes[0].values.totalCopilotCalls).sql).toBe(
+    'total_copilot_calls + 1'
+  )
+})
+
 it('charges workflow-scoped requests without a verified settlement execution', async () => {
   await recordModelUsage({ ...scope, purpose: 'workflow-provider' }, usage, cost)
   expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([1.25])
@@ -446,11 +461,17 @@ it('persists owned attempts for the workflow, workspace and authenticated actor 
   expect(fixture.workflow).toHaveBeenCalledOnce()
 })
 
-it('accrues model usage when no matching active execution exists', async () => {
-  await recordModelUsage({ ...workflowScope, purpose: 'workflow-provider' }, usage, cost)
-  expect(fixture.execution).toHaveBeenCalledOnce()
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([1.25])
-  expect(parameters(fixture.writes[0].values.totalTokensUsed)).toEqual([15])
+it.each(['log', 'attempt'])('never charges directly if the owned %s disappears', async (lost) => {
+  fixture.execution.mockResolvedValue([{ id: 'active-log' }])
+  const owned = { ...workflowScope, billingContext: context() }
+  await beginWorkflowModelUsage(owned, 'attempt')
+  if (lost === 'log') fixture.execution.mockResolvedValue([])
+  else fixture.executionData = {}
+  await expect(recordModelUsage(owned, usage, cost, 'attempt')).rejects.toThrow(
+    'Workflow execution is not accepting model requests'
+  )
+  expect(fixture.writes).toHaveLength(0)
+  expect(fixture.threshold).not.toHaveBeenCalled()
 })
 
 it.each([{ total: 0, status: 'reported' as const }, { total: 0 }, { total: 1.25 }])(

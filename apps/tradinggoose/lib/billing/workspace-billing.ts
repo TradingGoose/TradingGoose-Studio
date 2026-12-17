@@ -23,12 +23,6 @@ import {
 
 const logger = createLogger('WorkspaceBilling')
 
-export interface WorkspaceBillingSettings {
-  ownerId: string
-  billingOwner: WorkspaceBillingOwner
-  allowPersonalApiKeys: boolean
-}
-
 export interface WorkspaceBillingContext {
   workspaceId: string | null
   actorUserId: string | null
@@ -91,36 +85,11 @@ function resolveBillingUserId(params: {
   throw new Error('Organization execution requires an actor')
 }
 
-export async function getWorkspaceBillingSettings(
-  workspaceId: string,
-  store: Pick<typeof db, 'select'> = db
-): Promise<WorkspaceBillingSettings | null> {
-  if (!workspaceId) {
-    return null
-  }
-
-  const rows = await store
-    .select({
-      ownerId: workspace.ownerId,
-      billingOwnerType: workspace.billingOwnerType,
-      billingOwnerUserId: workspace.billingOwnerUserId,
-      billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
-      allowPersonalApiKeys: workspace.allowPersonalApiKeys,
-    })
-    .from(workspace)
-    .where(eq(workspace.id, workspaceId))
-    .limit(1)
-
-  if (!rows.length) {
-    return null
-  }
-
-  return {
-    ownerId: rows[0].ownerId,
-    billingOwner: serializeWorkspaceBillingOwner(rows[0]),
-    allowPersonalApiKeys: rows[0].allowPersonalApiKeys ?? false,
-  }
-}
+const billingOwnerColumns = () => ({
+  billingOwnerType: workspace.billingOwnerType,
+  billingOwnerUserId: workspace.billingOwnerUserId,
+  billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
+})
 
 type ResolveWorkspaceBillingParams = {
   workspaceId?: string | null
@@ -187,14 +156,14 @@ export async function resolveWorkspaceBillingContext(
   const actorUserId = params.actorUserId ?? null
 
   if (workspaceId) {
-    const settings = await getWorkspaceBillingSettings(workspaceId, store)
-
-    if (!settings) {
-      throw new Error(`Workspace ${workspaceId} not found`)
-    }
-
+    const [owner] = await store
+      .select(billingOwnerColumns())
+      .from(workspace)
+      .where(eq(workspace.id, workspaceId))
+      .limit(1)
+    if (!owner) throw new Error(`Workspace ${workspaceId} not found`)
     return hydrateBillingContext(
-      { workspaceId, actorUserId, billingOwner: settings.billingOwner },
+      { workspaceId, actorUserId, billingOwner: serializeWorkspaceBillingOwner(owner) },
       store
     )
   }
@@ -224,9 +193,7 @@ export async function resolveWorkflowBillingContext(
     .select({
       workflowUserId: workflow.userId,
       workspaceId: workflow.workspaceId,
-      billingOwnerType: workspace.billingOwnerType,
-      billingOwnerUserId: workspace.billingOwnerUserId,
-      billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,
+      ...billingOwnerColumns(),
     })
     .from(workflow)
     .leftJoin(workspace, eq(workflow.workspaceId, workspace.id))

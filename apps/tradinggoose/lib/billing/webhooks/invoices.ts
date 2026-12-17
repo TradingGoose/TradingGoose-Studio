@@ -1,12 +1,6 @@
 import { db } from '@tradinggoose/db'
-import {
-  member,
-  organizationBillingLedger,
-  organizationMemberBillingLedger,
-  user,
-  userStats,
-} from '@tradinggoose/db/schema'
-import { and, eq, sql } from 'drizzle-orm'
+import { member, subscription, user } from '@tradinggoose/db/schema'
+import { and, eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import {
@@ -14,13 +8,14 @@ import {
   readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { stripeId } from '@/lib/billing/subscriptions/utils'
+import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/utils'
 import { isOrganizationSubscription, type SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   getSubscriptionUsagePeriods,
   payerLedger,
+  settleClosedPeriod,
+  settleUsagePeriods,
   type UsageMetadata,
-  type UsageSettlement,
   type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
@@ -34,7 +29,6 @@ const logger = createLogger('StripeInvoiceWebhooks')
 const OVERAGE_INVOICE_TYPES = new Set<string>([
   'overage_billing',
   'overage_threshold_billing',
-  'overage_threshold_billing_org',
   'final_overage_billing',
 ])
 
@@ -44,19 +38,45 @@ function invoiceSubscriptionId(invoice: Stripe.Invoice) {
     : stripeId(invoice.parent?.subscription_details?.subscription)
 }
 
-async function updateInvoiceBlocking(stripeSubscriptionId: string, action: 'failed' | 'recover') {
-  const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-  if (!sub) return null
-  await db.transaction(async (tx) => {
+async function updateInvoiceBlocking(
+  stripeSubscriptionId: string,
+  customerId: string,
+  action: 'failed' | 'recover',
+  noticeId?: string
+) {
+  const direct = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
+  // A retained contract still identifies the recipient after a replacement.
+  const sub =
+    direct?.stripeCustomerId === customerId
+      ? direct
+      : noticeId &&
+        (await getSubscriptionUsagePeriods(stripeSubscriptionId)).find(
+          (period) => period.stripeCustomerId === customerId
+        )
+  if (!sub) return
+  return db.transaction(async (tx) => {
     const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
-    if (sub.referenceType === 'organization' && sub.stripeCustomerId)
-      await lockOrganizationBillingAccount(sub.stripeCustomerId, tx)
-    await lockSubscription(tx, sub.id)
-    const current = await readEffectiveSubscription(sub, tx)
-    if (current?.id === sub.id && current.stripeSubscriptionId === stripeSubscriptionId)
-      await updateSubscriptionInvoiceBlocking(current, action, tx)
+    if (sub.referenceType === 'organization') await lockOrganizationBillingAccount(customerId, tx)
+    const row = await lockSubscription(tx, sub.id)
+    if (!row || row.referenceId !== sub.referenceId || row.referenceType !== sub.referenceType)
+      return
+    const metadata = (row.metadata ?? {}) as UsageMetadata
+    if (noticeId && metadata.paymentFailureNotices?.includes(noticeId)) return
+    const matches = (value: typeof row) =>
+      value.stripeSubscriptionId === stripeSubscriptionId && value.stripeCustomerId === customerId
+    if (matches(row)) {
+      const current = await readEffectiveSubscription(sub, tx)
+      if (current?.id === row.id && matches(current))
+        await updateSubscriptionInvoiceBlocking(current, action, tx)
+    } else if (!Object.values(metadata.usageSettlements ?? {}).some((r) => matches(r.subscription)))
+      return
+
+    if (!noticeId) return
+    // Separate Stripe events can describe the same first attempt. Claim it before sending mail.
+    metadata.paymentFailureNotices = [...(metadata.paymentFailureNotices ?? []), noticeId]
+    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, row.id))
+    return sub
   })
-  return sub
 }
 
 async function hasUnpaidInvoice(sub: SubscriptionWithTier) {
@@ -86,19 +106,15 @@ export async function updateSubscriptionInvoiceBlocking(
 ) {
   const team = sub.referenceType === 'organization'
   const { table, where } = payerLedger(sub.referenceId, team)
-  const [ledger] = await tx
+  const [row] = await tx
     .select({ billingBlocked: table.billingBlocked })
     .from(table)
     .where(where)
     .for('update')
-  if (!ledger && team)
-    await tx
-      .insert(organizationBillingLedger)
-      .values({ organizationId: sub.referenceId })
-      .onConflictDoNothing()
-  if (action === 'recover' && !ledger?.billingBlocked) return
+  const ledger = requireBillingLedger(row, 'invoice payment status')
+  if (action === 'recover' && !ledger.billingBlocked) return
   const billingBlocked = action === 'failed' || (await hasUnpaidInvoice(sub))
-  if (Boolean(ledger?.billingBlocked) === billingBlocked) return
+  if (Boolean(ledger.billingBlocked) === billingBlocked) return
   await tx
     .update(table)
     .set({ billingBlocked, ...(team && { updatedAt: new Date() }) })
@@ -195,102 +211,50 @@ async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stri
   }
 }
 
-export async function resetUsageForSubscription(
-  sub: SubscriptionWithTier,
-  tx: UsageTransaction,
-  receipt?: UsageSettlement
-) {
-  // Late charges can reopen settlement, but the closing ledger only rotates once.
-  if (receipt?.ledgerReset) return
-  if (receipt) receipt.ledgerReset = true
-  const reset = (
-    table:
-      | typeof userStats
-      | typeof organizationBillingLedger
-      | typeof organizationMemberBillingLedger
-  ) => ({
-    lastPeriodCost: sql`${table.currentPeriodCost}`,
-    lastPeriodCopilotCost: sql`${table.currentPeriodCopilotCost}`,
-    currentPeriodCost: '0',
-    currentPeriodCopilotCost: '0',
-  })
-  if (!isOrganizationSubscription(sub)) {
-    await tx
-      .update(userStats)
-      .set({ ...reset(userStats), billedOverageThisPeriod: '0' })
-      .where(eq(userStats.userId, sub.referenceId))
-    return
-  }
-  const [ledger] = await tx
-    .update(organizationBillingLedger)
-    .set({
-      ...reset(organizationBillingLedger),
-      billedOverageThisPeriod: '0',
-      updatedAt: new Date(),
-    })
-    .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-    .returning({ id: organizationBillingLedger.organizationId })
-  if (ledger)
-    await tx
-      .update(organizationMemberBillingLedger)
-      .set({ ...reset(organizationMemberBillingLedger), updatedAt: new Date() })
-      .where(eq(organizationMemberBillingLedger.organizationId, sub.referenceId))
-}
-
 export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
   const invoice = event.data.object as Stripe.Invoice
   const stripeSubscriptionId = invoiceSubscriptionId(invoice)
-  if (!stripeSubscriptionId) return
-  await updateInvoiceBlocking(stripeSubscriptionId, 'recover')
+  const customerId = stripeId(invoice.customer)
+  if (!stripeSubscriptionId || !customerId) return
+  await updateInvoiceBlocking(stripeSubscriptionId, customerId, 'recover')
   const billingPeriod = invoice.metadata?.billingPeriod
   if (!billingPeriod || !OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')) return
-  const customerId = stripeId(invoice.customer)
   const retained = (await getSubscriptionUsagePeriods(stripeSubscriptionId)).find(
     (sub) => usagePeriodKey(sub) === billingPeriod && sub.stripeCustomerId === customerId
   )
   if (!retained) return
-  const { handleSubscriptionDeleted, lockOrganizationBillingAccount, lockSubscription } =
-    await import('./subscription')
+  const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
   await db.transaction(async (tx) => {
     if (retained.referenceType === 'organization')
-      await lockOrganizationBillingAccount(retained.stripeCustomerId!, tx)
+      await lockOrganizationBillingAccount(customerId, tx)
     const row = await lockSubscription(tx, retained.id)
-    const receipt = (row?.metadata as UsageMetadata | undefined)?.usageSettlements?.[billingPeriod]
-    if (receipt && !receipt.settled)
-      await handleSubscriptionDeleted(receipt.subscription, 'final_overage_billing', tx)
+    const metadata = row?.metadata as UsageMetadata | undefined
+    const receipt = metadata?.usageSettlements?.[billingPeriod]
+    if (metadata && receipt?.subscription.stripeCustomerId === customerId)
+      await settleClosedPeriod(metadata, receipt, tx)
   })
 }
 
 export async function handleInvoicePaymentFailed(event: Stripe.Event) {
   const invoice = event.data.object as Stripe.Invoice
   const stripeSubscriptionId = invoiceSubscriptionId(invoice)
-  if (!stripeSubscriptionId) return
-  const customerId = invoice.customer
-  if (!customerId || typeof customerId !== 'string') {
-    logger.error('Invalid customer ID on invoice', { invoiceId: invoice.id, customer: customerId })
-    return
-  }
-  const attemptCount = invoice.attempt_count ?? 1
+  const customerId = stripeId(invoice.customer)
+  if (!stripeSubscriptionId || !customerId || invoice.attempt_count < 1) return
   logger.warn('Invoice payment failed', {
     invoiceId: invoice.id,
     customerId,
     stripeSubscriptionId,
     failedAmount: invoice.amount_due / 100,
     billingPeriod: invoice.metadata?.billingPeriod,
-    attemptCount,
+    attemptCount: invoice.attempt_count,
   })
-  if (attemptCount < 1) return
-  const sub = await updateInvoiceBlocking(stripeSubscriptionId, 'failed')
-  if (attemptCount !== 1) return
-
-  // A retained contract still identifies the recipient after a replacement.
-  const recipient = sub ?? (await getSubscriptionUsagePeriods(stripeSubscriptionId))[0]
+  const recipient = await updateInvoiceBlocking(
+    stripeSubscriptionId,
+    customerId,
+    'failed',
+    invoice.attempt_count === 1 ? invoice.id : undefined
+  )
   if (recipient) await sendPaymentFailureEmails(recipient, invoice)
-  else
-    logger.warn('Subscription not found for failed payment', {
-      stripeSubscriptionId,
-      invoiceId: invoice.id,
-    })
 }
 
 /**
@@ -299,10 +263,11 @@ export async function handleInvoicePaymentFailed(event: Stripe.Event) {
 export async function handleInvoiceFinalized(event: Stripe.Event) {
   const invoice = event.data.object as Stripe.Invoice
   const stripeSubscriptionId = stripeId(invoice.parent?.subscription_details?.subscription)
-  if (!stripeSubscriptionId) return
+  const customerId = stripeId(invoice.customer)
+  if (!stripeSubscriptionId || !customerId) return
   if (invoice.billing_reason === 'subscription_update') {
     const current = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-    if (current) {
+    if (current?.stripeCustomerId === customerId) {
       const { settleChangedPeriods } = await import('./subscription')
       await settleChangedPeriods(current)
     }
@@ -326,16 +291,15 @@ export async function handleInvoiceFinalized(event: Stripe.Event) {
     }
   }
   if (!renewal) return
-  const boundary = renewal.period.start
+  const boundary = renewal.period.start * 1000
   const periods = await getSubscriptionUsagePeriods(stripeSubscriptionId)
-  const starts = new Set(
-    periods
-      .filter((value) => value.periodEnd && new Date(value.periodEnd).getTime() === boundary * 1000)
-      .map((value) => new Date(value.periodStart!).getTime())
-  )
-  const { settleUsagePeriods } = await import('./subscription')
   await settleUsagePeriods(
-    periods.filter((sub) => starts.has(new Date(sub.periodStart!).getTime())),
+    periods.filter(
+      (sub) =>
+        sub.stripeCustomerId === customerId &&
+        sub.periodEnd &&
+        new Date(sub.periodEnd).getTime() === boundary
+    ),
     'overage_billing'
   )
 }

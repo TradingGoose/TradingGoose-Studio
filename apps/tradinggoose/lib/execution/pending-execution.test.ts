@@ -4,11 +4,11 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 
 const transactionMock = vi.hoisted(() => vi.fn())
-const selectDistinct = vi.hoisted(() => vi.fn())
 const billingEnabled = vi.hoisted(() => vi.fn())
-const billUsage = vi.hoisted(() => vi.fn())
+const environment = vi.hoisted(() => ({ isProd: true }))
 const triggerMock = vi.hoisted(() => vi.fn())
 const detachedTriggerMock = vi.hoisted(() => vi.fn())
 const wakeDelayMock = vi.hoisted(() => vi.fn())
@@ -96,8 +96,13 @@ const deleteChain = {
   returning: deleteReturningMock,
 }
 
+vi.mock('@/lib/environment', async (original) => ({
+  ...(await original<object>()),
+  get isProd() {
+    return environment.isProd
+  },
+}))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: billingEnabled }))
-vi.mock('@/lib/billing/threshold-billing', () => ({ checkAndBillOverageThreshold: billUsage }))
 vi.mock('@/lib/knowledge/documents/local-heartbeat', () => ({
   armLocalDocument: vi.fn(async () => 'local-nonce'),
   disarmLocalDocument: vi.fn(),
@@ -111,7 +116,6 @@ vi.mock('@/lib/knowledge/documents/claim', async (original) => ({
 vi.mock('@tradinggoose/db', () => ({
   db: {
     transaction: transactionMock,
-    selectDistinct,
     select: vi.fn(() => selectChain),
     update: vi.fn(() => updateChain),
     delete: vi.fn(() => deleteChain),
@@ -168,7 +172,6 @@ vi.mock('drizzle-orm', () => ({
   or: andMock,
   asc: vi.fn(),
   eq: eqMock,
-  isNotNull: vi.fn((field) => ({ field, operator: 'is not null' })),
   lte: vi.fn(),
   ne: vi.fn((field, value) => ({ field, value, operator: 'ne' })),
   sql: sqlMock,
@@ -220,7 +223,6 @@ import {
   requestCancelledWorkflowSettlement,
   settlePendingExecutionOwner,
   wakePendingExecution,
-  wakePendingOrganizationExecutions,
   withPendingWorkflowExecution,
 } from './pending-execution'
 
@@ -289,7 +291,6 @@ const createSupervisorPayload = (row: PendingExecutionClaim, executionMaxDuratio
   billingScopeType: row.billingScopeType,
   executionType: row.executionType,
   source: row.source,
-  billingContext: row.payload.billingContext,
   executionMaxDuration,
 })
 
@@ -355,7 +356,8 @@ beforeEach(() => {
   getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
   resolveServerExecutionBillingContextMock.mockResolvedValue(null)
   configuredTier = null
-  billingEnabled.mockResolvedValue(true)
+  environment.isProd = true
+  billingEnabled.mockReset().mockResolvedValue(false)
   subscriptions.where.mockReset()
   idempotencyCreateMock.mockResolvedValue('idempotency-key')
   triggerMock.mockResolvedValue(undefined)
@@ -375,6 +377,9 @@ beforeEach(() => {
 })
 
 describe('dispatchNextPendingExecution', () => {
+  beforeEach(() => {
+    billingEnabled.mockResolvedValue(true)
+  })
   it.each([
     { executionType: 'workflow', source: 'workflow_api', maxDuration: null },
     { executionType: 'workflow', source: 'workflow_api', maxDuration: 45 },
@@ -414,6 +419,7 @@ describe('dispatchNextPendingExecution', () => {
   it.each([true, false])(
     'retries an ambiguous admission only without a tagged run (exists=%s)',
     async (exists) => {
+      configuredTier = starterTier
       const row = createPendingRow()
       mockClaimableRow(row)
       selectLimitMock.mockResolvedValueOnce([{ ...row, status: 'processing' }])
@@ -602,6 +608,7 @@ describe('dispatchNextPendingExecution', () => {
 
 describe('wakePendingExecution', () => {
   beforeEach(() => {
+    billingEnabled.mockResolvedValue(true)
     configuredTier = { ...starterTier, concurrencyLimit: 2 }
   })
 
@@ -660,6 +667,7 @@ describe('processing-row reconciliation', () => {
   it.each([false, true])('heartbeat-forced cancellation (dispatch fails: %s)', async (fails) => {
     const { createBackgroundExecutionTask } = await import('@/background/execution-job')
     const task = createBackgroundExecutionTask('workflow') as any
+    billingEnabled.mockResolvedValue(true)
     configuredTier = { ...starterTier, workflowExecutionTimeLimitSeconds: null }
     const row = createPendingRow({
       status: 'processing',
@@ -732,7 +740,6 @@ describe('processing-row reconciliation', () => {
       payload: {
         pendingExecutionId: row.id,
         ...userBillingScope,
-        billingContext: row.payload.billingContext,
       },
       ctx: { run: { id: cancelledChild.id }, attempt: { startedAt: new Date(Date.now() - 2000) } },
       runPromise,
@@ -881,7 +888,6 @@ describe('processing-row reconciliation', () => {
         pendingExecutionId: row.id,
         ...userBillingScope,
         cancelledWorkflowDurationMs: 17,
-        billingContext: null,
       },
       expect.anything()
     )
@@ -1101,42 +1107,7 @@ describe('processing-row reconciliation', () => {
     selectLimitMock.mockResolvedValueOnce([owner])
     await expect(executePendingExecution(cancellation)).rejects.toThrow('delete failed')
     expect(getTriggerExecutionStateMock).not.toHaveBeenCalled()
-    expect(billUsage).not.toHaveBeenCalled()
   })
-
-  it.each(['missing', 'completed', 'stopped'])(
-    'wakes after cancellation settlement fails for a %s owner',
-    async (state) => {
-      const receipt = { ...userBillingScope, billingContext: { actorUserId: 'actor' } }
-      txExecuteMock.mockResolvedValueOnce([{ acquired: true }])
-      if (state === 'missing') {
-        updateReturningMock.mockResolvedValueOnce([])
-        selectLimitMock.mockResolvedValueOnce([receipt])
-      } else {
-        const owner = completedOwner(cancellation.pendingExecutionId)
-        if (state === 'stopped') {
-          owner.payload.ownerCompletedAt = undefined
-          finalizePendingExecutionFailureMock.mockImplementationOnce((row) =>
-            settlePendingExecutionOwner(row, { wake: false })
-          )
-        }
-        updateReturningMock.mockResolvedValueOnce([owner])
-        deleteReturningMock.mockResolvedValueOnce([receipt])
-      }
-      const error = new Error('Retained invoice failed')
-      billUsage.mockRejectedValueOnce(error)
-      const next = createPendingRow({ id: 'next' })
-      mockClaimableRow(next)
-      await expect(executePendingExecution(cancellation)).rejects.toBe(error)
-      expect(billUsage).toHaveBeenCalledOnce()
-      expect(deleteWhereMock).toHaveBeenCalledTimes(state === 'missing' ? 0 : 1)
-      expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
-        'pending-execution',
-        createSupervisorPayload(next, TIMEOUT_NONE),
-        expect.anything()
-      )
-    }
-  )
 
   it('retries the scope wake after marker retirement and dispatches the queued successor without another admission', async () => {
     const { createBackgroundExecutionTask } = await import('@/background/execution-job')
@@ -1154,7 +1125,6 @@ describe('processing-row reconciliation', () => {
     expect(settlement).toEqual({
       ...payload,
       cancelledWorkflowDurationMs: expect.any(Number),
-      billingContext: null,
     })
     expect(options).toEqual({
       idempotencyKey: expect.stringMatching(/^pending-execution:[a-f0-9]{64}:cancel$/),
@@ -1206,6 +1176,7 @@ describe('processing-row reconciliation', () => {
       const active = [stopped]
       deliverSettlement()
       txExecuteMock.mockResolvedValue([{ acquired: true }])
+      billingEnabled.mockResolvedValue(true)
       configuredTier = { ...starterTier, workflowExecutionTimeLimitSeconds: null }
       const next = createPendingRow()
       txSelectLimitMock.mockResolvedValue([next])
@@ -1754,6 +1725,9 @@ describe('enqueuePendingExecution', () => {
       afterInsert: vi.fn(),
     },
   ])('$executionType', (job) => {
+    beforeEach(() => {
+      billingEnabled.mockResolvedValue(true)
+    })
     const { pendingExecutionId, executionType, userId } = job
     const tier = {
       ...starterTier,
@@ -1763,8 +1737,8 @@ describe('enqueuePendingExecution', () => {
       workflowExecutionMultiplier: '2',
     }
     const team = {
-      scopeId: 'organization-1',
-      scopeType: 'organization',
+      scopeId: executionType === 'document' ? `organization-1:${userId}` : 'organization-1',
+      scopeType: executionType === 'document' ? 'organization_member' : 'organization',
       billingOwner: { type: 'organization', organizationId: 'organization-1' },
       actorUserId: userId,
       subscription: {
@@ -1791,7 +1765,7 @@ describe('enqueuePendingExecution', () => {
       expect(await enqueuePendingExecution(job)).toEqual({ pendingExecutionId, inserted: true })
       await vi.waitFor(() =>
         expect(executePendingExecutionRun).toHaveBeenCalledExactlyOnceWith(
-          { pendingExecutionId, executionType, billingContext },
+          { pendingExecutionId, executionType },
           undefined,
           nonce
         )
@@ -1857,38 +1831,26 @@ describe('enqueuePendingExecution', () => {
       await dispatchNextPendingExecution(row)
       expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
         'pending-execution',
-        { ...createSupervisorPayload(row, 30), billingContext: team },
+        createSupervisorPayload(row, 30),
         expect.anything()
       )
       expect(resolveServerExecutionBillingContextMock).toHaveBeenCalledOnce()
-      deleteReturningMock.mockResolvedValueOnce([{ billingContext: row.payload.billingContext }])
-      await completePendingExecution({ pendingExecutionId })
-      expectProcessingDelete(pendingExecutionId)
-      expect(billUsage.mock.calls).toMatchObject([[{ userId, billingContext: team }]])
+      expect(row.payload.billingContext).toEqual(team)
     })
 
-    const scopes = [
-      { billingScopeId: team.scopeId, billingScopeType: team.scopeType },
-      { billingScopeId: `${team.scopeId}:${userId}`, billingScopeType: 'organization_member' },
-    ]
-    const rows = scopes.map(({ billingScopeId, billingScopeType }) =>
-      createPendingRow({
-        id: `${pendingExecutionId}:${billingScopeType}`,
-        executionType,
-        source: job.source,
-        billingScopeId,
-        billingScopeType,
-        payload: {
-          billingContext: { ...team, scopeId: billingScopeId, scopeType: billingScopeType },
-        },
-      })
-    )
+    const row = createPendingRow({
+      id: pendingExecutionId,
+      executionType,
+      source: job.source,
+      billingScopeId: team.scopeId,
+      billingScopeType: team.scopeType,
+      payload: { billingContext: team },
+    })
 
     it.each(['unentitled', 'at capacity', 'after claim'])(
       'keeps the saved quote without tier limits when billing is disabled (%s)',
       async (state) => {
         getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
-        const row = rows[0]
         if (state !== 'unentitled') configuredTier = { ...tier, concurrencyLimit: 1 }
         if (state === 'at capacity') txSelectRowsMock.mockResolvedValue([running])
         billingEnabled.mockResolvedValue(false)
@@ -1906,70 +1868,39 @@ describe('enqueuePendingExecution', () => {
       }
     )
 
-    it('holds unentitled work, then wakes distinct saved team scopes on restoration', async () => {
+    if (executionType === 'workflow') {
+      it.each([true, false])(
+        'rejects a resume without current entitlement (billed at admission=%s)',
+        async (billed) => {
+          getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
+          await expect(
+            enqueuePendingExecution({
+              ...checkpointAdmission,
+              userId,
+              continuation: true,
+              billingContext: billed
+                ? (row.payload.billingContext as WorkspaceBillingContext)
+                : null,
+            })
+          ).rejects.toThrow('No active subscription')
+          expect(txInsertValuesMock).not.toHaveBeenCalled()
+        }
+      )
+    }
+
+    it.each(['claim', 'dispatch'])('rejects missing team entitlement at %s', async (stage) => {
       getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
-      txSelectLimitMock.mockResolvedValueOnce([rows[0]])
-      expect(await dispatchNextPendingExecution(rows[0])).toMatchObject({ status: 'pending' })
-      expect(updateChain.set).not.toHaveBeenCalled()
-      expect(triggerMock).not.toHaveBeenCalled()
-
-      configuredTier = { ...tier, id: 'restored', workflowExecutionTimeLimitSeconds: 50 }
-      const where = vi.fn().mockResolvedValueOnce(scopes).mockResolvedValueOnce([])
-      selectDistinct.mockReturnValue({ from: () => ({ where }) })
-      rows.forEach(mockClaimableRow)
-      txExecuteMock.mockClear()
-      await wakePendingOrganizationExecutions(team.scopeId)
-      expect(new Set(txExecuteMock.mock.calls.map(([lock]) => lock.values[1]))).toEqual(
-        new Set(scopes.map((scope) => scope.billingScopeId))
-      )
-      expect(selectDistinct).toHaveBeenCalledExactlyOnceWith({
-        billingScopeId: 'pendingExecution.billingScopeId',
-        billingScopeType: 'pendingExecution.billingScopeType',
-      })
-      expect(where).toHaveBeenCalledExactlyOnceWith({
-        args: [
-          { field: 'pendingExecution.status', value: 'pending' },
-          { field: 'pendingExecution.billingScopeType', operator: 'ne', value: 'local' },
-          {
-            strings: ['', "->'billingContext'->'billingOwner'->>'organizationId' = ", ''],
-            values: ['pendingExecution.payload', team.scopeId],
-          },
-        ],
-      })
-      await wakePendingOrganizationExecutions(team.scopeId)
-      expect(triggerMock.mock.calls.map(([, payload]) => payload)).toEqual(
-        rows.map((row) => createSupervisorPayload(row, 50))
-      )
-    })
-
-    it.each([false, true])(
-      'rechecks only after requeue on entitlement loss (restored=%s)',
-      async (restored) => {
-        getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
-        const row = rows[1]
+      if (stage === 'dispatch') {
         configuredTier = tier
-        mockClaimableRow(row)
         idempotencyCreateMock.mockImplementationOnce(() => {
           configuredTier = null
           return 'idempotency-key'
         })
-        updateReturningMock.mockImplementationOnce(() => {
-          if (restored) configuredTier = { ...tier, workflowExecutionTimeLimitSeconds: 60 }
-          return [{ id: row.id }]
-        })
-        if (restored) mockClaimableRow(row)
-        await dispatchNextPendingExecution(row)
-        expect(updateChain.set).toHaveBeenNthCalledWith(2, {
-          status: 'pending',
-          processingStartedAt: null,
-          updatedAt: expect.any(Date),
-        })
-        expect(subscriptions.where).toHaveBeenCalledTimes(restored ? 5 : 3)
-        expect(triggerMock.mock.calls.map(([, payload]) => payload)).toEqual(
-          restored ? [createSupervisorPayload(row, 60)] : []
-        )
-      }
-    )
+        mockClaimableRow(row)
+      } else txSelectLimitMock.mockResolvedValueOnce([row])
+      await expect(dispatchNextPendingExecution(row)).rejects.toThrow('No active subscription')
+      expect(triggerMock).not.toHaveBeenCalled()
+    })
   })
 
   it.each([
@@ -2005,6 +1936,56 @@ describe('enqueuePendingExecution', () => {
       'doc',
       'next',
     ])
+  })
+
+  it.each([false, true])(
+    'uses provider limits outside production only with a subscription (%s)',
+    async (subscribed) => {
+      environment.isProd = false
+      billingEnabled.mockResolvedValue(true)
+      getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
+      configuredTier = subscribed ? starterTier : null
+      await enqueuePendingExecution({
+        ...checkpointAdmission,
+        userId: 'scope-1',
+        continuation: true,
+        billingContext: null,
+      })
+      const row = txInsertValuesMock.mock.calls[0][0]
+      mockClaimableRow(row)
+      await wakePendingExecution(row)
+      expect(triggerMock.mock.calls.map(([, payload]) => payload)).toEqual([
+        createSupervisorPayload(row, subscribed ? 45 : TIMEOUT_NONE),
+      ])
+    }
+  )
+
+  it('applies current provider limits after a billing-disabled admission without rebilling', async () => {
+    getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
+    billingEnabled.mockResolvedValue(false)
+    await enqueuePendingExecution({ ...workflowAdmission, userId: 'scope-1' })
+    const row = txInsertValuesMock.mock.calls[0][0]
+    expect(row).toMatchObject({ ...userBillingScope, payload: { billingContext: null } })
+    expect(subscriptions.where).not.toHaveBeenCalled()
+
+    billingEnabled.mockResolvedValue(true)
+    mockClaimableRow(row)
+    await expect(dispatchNextPendingExecution(row)).rejects.toThrow('No active subscription')
+    configuredTier = starterTier
+    txSelectLimitMock.mockResolvedValueOnce([row])
+    txSelectRowsMock.mockResolvedValueOnce([running])
+    expect(await claimNextPendingExecution('scope-1')).toMatchObject({ status: 'capacity_blocked' })
+
+    txSelectLimitMock.mockResolvedValueOnce([row])
+    idempotencyCreateMock.mockImplementationOnce(() => {
+      configuredTier = { ...starterTier, workflowExecutionTimeLimitSeconds: 30 }
+      return 'idempotency-key'
+    })
+    await wakePendingExecution(row)
+    expect(triggerMock.mock.calls.map(([, payload]) => payload)).toEqual([
+      createSupervisorPayload(row, 30),
+    ])
+    expect(row.payload.billingContext).toBeNull()
   })
 
   it('wakes a duplicate pending execution through the normal scope drain', async () => {
@@ -2170,6 +2151,7 @@ describe('claimNextPendingExecution', () => {
     createdAt: new Date(0),
   }
   beforeEach(() => {
+    billingEnabled.mockResolvedValue(true)
     configuredTier = starterTier
   })
 
@@ -2192,16 +2174,6 @@ describe('claimNextPendingExecution', () => {
       })
     }
   )
-
-  it('skips tier limits for a billing-disabled admission', async () => {
-    mockClaimableRow(createPendingRow({ payload: { billingContext: null } }))
-    expect(await claimNextPendingExecution('scope-1')).toMatchObject({
-      status: 'claimed',
-      row: { id: 'pending-1', status: 'processing' },
-    })
-    expect(txSelectLimitMock).toHaveBeenCalledTimes(1)
-    expect(subscriptions.where).not.toHaveBeenCalled()
-  })
 
   it.each(['parent-1', 'parent-1:resume:2'])(
     'prioritizes and claims a child under capacity marker %s at concurrency one',
@@ -2302,7 +2274,6 @@ describe('completePendingExecution', () => {
     expect(deleteReturningMock).toHaveBeenCalledWith({
       billingScopeId: 'pendingExecution.billingScopeId',
       billingScopeType: 'pendingExecution.billingScopeType',
-      billingContext: expect.anything(),
       parentPendingExecutionId: expect.anything(),
     })
     expect(eqMock).toHaveBeenCalledWith('pendingExecution.billingScopeId', 'scope-1')
@@ -3038,7 +3009,6 @@ describe('terminal Trigger document recovery', () => {
     billingScopeId: row.billingScopeId,
     billingScopeType: row.billingScopeType,
     documentRecoveryRunId: terminal.id,
-    billingContext: null,
   }
   const tag = `pending-execution:${createHash('sha256').update(row.id).digest('hex')}`
   beforeEach(() => {
@@ -3227,52 +3197,28 @@ describe('terminal Trigger document recovery', () => {
     }
   )
 
-  it.each([false, true])(
-    'dispatches from the saved scope after document retirement (billing failure: %s)',
-    async (fail) => {
-      runsListMock.mockResolvedValue({ data: [terminal] })
-      finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
-      getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
-      await expect(recoverTriggerDocumentOwner(row, terminal.id)).rejects.toThrow(
-        'scope wake failed'
-      )
-      const [, payload] = detachedTriggerMock.mock.calls[0]
-      expect(payload).toEqual(retry)
-      const next = createPendingRow({ id: 'queued-successor' })
-      mockClaimableRow(next)
-      if (fail) {
-        const error = new Error('Retained invoice failed')
-        selectLimitMock
-          .mockResolvedValueOnce([])
-          .mockResolvedValueOnce([{ billingContext: { actorUserId: 'actor' } }])
-        billUsage.mockRejectedValueOnce(error)
-        await expect(executePendingExecution(payload)).rejects.toBe(error)
-        expect(billUsage).toHaveBeenCalledOnce()
-      } else await executePendingExecution(payload)
-      expect(deleteWhereMock).not.toHaveBeenCalled()
-      expect(finalizePendingExecutionFailureMock).toHaveBeenCalledOnce()
-      expect(runsListMock).toHaveBeenCalledOnce()
-      expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
-        'pending-execution',
-        createSupervisorPayload(next, TIMEOUT_NONE),
-        expect.anything()
-      )
-      expect(detachedTriggerMock).toHaveBeenCalledOnce()
-    }
-  )
-
-  it.each([true, false])(
-    'only wakes on document cleanup failure after retirement (retired: %s)',
-    async (retired) => {
-      const error = new Error('Document cleanup failed')
-      runsListMock.mockResolvedValue({ data: [terminal] })
-      selectLimitMock.mockResolvedValueOnce([row]).mockResolvedValueOnce(retired ? [] : [row])
-      finalizePendingExecutionFailureMock.mockRejectedValueOnce(error)
-      await expect(executePendingExecution(retry)).rejects.toBe(error)
-      expect(getTriggerExecutionStateMock).toHaveBeenCalledTimes(retired ? 1 : 0)
-      expect(billUsage).not.toHaveBeenCalled()
-    }
-  )
+  it('dispatches the next job from the saved scope after retirement and a failed wake', async () => {
+    runsListMock.mockResolvedValue({ data: [terminal] })
+    finalizePendingExecutionFailureMock.mockResolvedValueOnce('retired')
+    getTriggerExecutionStateMock.mockRejectedValueOnce(new Error('scope wake failed'))
+    await expect(recoverTriggerDocumentOwner(row, terminal.id)).rejects.toThrow('scope wake failed')
+    const [, payload] = detachedTriggerMock.mock.calls[0]
+    expect(payload).toEqual(retry)
+    const next = createPendingRow({ id: 'queued-successor' })
+    mockClaimableRow(next)
+    const { executePendingExecution } = await vi.importActual<
+      typeof import('@/background/pending-execution-worker')
+    >('@/background/pending-execution-worker')
+    await executePendingExecution(payload)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledOnce()
+    expect(runsListMock).toHaveBeenCalledOnce()
+    expect(triggerMock).toHaveBeenCalledExactlyOnceWith(
+      'pending-execution',
+      createSupervisorPayload(next, TIMEOUT_NONE),
+      expect.anything()
+    )
+    expect(detachedTriggerMock).toHaveBeenCalledOnce()
+  })
 
   it.each(['original', 'foreign scope', 'different supervisor'])(
     'binds settlement to its saved document and eight-day-old supervisor (%s)',

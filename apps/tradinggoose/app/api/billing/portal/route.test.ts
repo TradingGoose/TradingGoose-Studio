@@ -13,7 +13,7 @@ vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: async () => ({ billingEnabled: true }),
 }))
 vi.mock('@/lib/billing/stripe-client', () => ({ requireStripeClient: stripe }))
-vi.mock('@/lib/billing/stripe-customers', () => ({ getBillingCustomerId: customer }))
+vi.mock('@/lib/billing/stripe-customers', () => ({ resolveBillingCustomer: customer }))
 vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => ({ error: vi.fn() }) }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: () => 'https://example.com' }))
 
@@ -65,7 +65,7 @@ it.each([undefined, '', '{}', team])('A2 opens the canonical portal for %j', asy
     ? { referenceType: 'organization', referenceId: 'team' }
     : { referenceType: 'user', referenceId: 'owner-B' }
   const id = isTeam ? 'cus_team' : 'cus_user_123'
-  customer.mockResolvedValueOnce(id)
+  customer.mockResolvedValueOnce({ customerId: id })
   const response = await postPortal(body)
   expect(response.status).toBe(200)
   expect(await response.json()).toEqual({ url: 'https://billing.stripe.test/session' })
@@ -101,7 +101,7 @@ it.each([
   [{}, 500, 'Failed to create billing portal session'],
 ] as const)('handles a failed lookup for %j with %i', async (body, status, error) => {
   if (status === 500) customer.mockRejectedValueOnce(new Error('Database unavailable'))
-  else customer.mockResolvedValueOnce(null)
+  else customer.mockResolvedValueOnce({ customerId: null })
   const response = await postPortal(body)
   expect(response.status).toBe(status)
   expect(await response.json()).toEqual({ error })
