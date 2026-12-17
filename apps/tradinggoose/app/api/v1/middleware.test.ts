@@ -2,51 +2,41 @@
  * @vitest-environment node
  */
 
+import { subscription, systemBillingTier, userRateLimits } from '@tradinggoose/db/schema'
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { checkRateLimit, createRateLimitResponse } from './middleware'
 
-const mockAuthenticateV1Request = vi.fn()
-const mockIsBillingEnabledForRuntime = vi.fn()
-const mockReadEffectiveSubscription = vi.fn()
-
-vi.mock('@tradinggoose/db', () => ({ db: {} }))
-vi.mock('@/lib/billing/core/subscription', () => ({
-  readEffectiveSubscription: (...args: any[]) => mockReadEffectiveSubscription(...args),
+const f = vi.hoisted(() => ({
+  auth: vi.fn(),
+  enabled: true,
+  from: vi.fn(),
+  rows: new Map<unknown, unknown[]>(),
 }))
 
+vi.mock('./auth', () => ({ authenticateV1Request: f.auth }))
 vi.mock('@/lib/billing/settings', () => ({
-  isBillingEnabledForRuntime: (...args: any[]) => mockIsBillingEnabledForRuntime(...args),
+  isBillingEnabledForRuntime: async () => f.enabled,
+  getResolvedBillingSettings: async () => ({ billingEnabled: f.enabled }),
 }))
-
-vi.mock('./auth', () => ({
-  authenticateV1Request: (...args: any[]) => mockAuthenticateV1Request(...args),
-}))
-
 vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  }),
+  createLogger: () => ({ error: vi.fn(), warn: vi.fn() }),
 }))
-
-vi.mock('@/services/queue/ExecutionLimiter', () => ({
-  ExecutionLimiter: class {
-    checkRateLimitWithSubscription = vi.fn().mockResolvedValue({
-      allowed: true,
-      remaining: 5,
-      resetAt: new Date('2026-04-12T00:01:00.000Z'),
-    })
-
-    getRateLimitStatusWithSubscription = vi.fn().mockResolvedValue({
-      used: 0,
-      limit: 10,
-      remaining: 10,
-      resetAt: new Date('2026-04-12T00:01:00.000Z'),
-    })
-  },
-}))
+vi.mock('@tradinggoose/db', () => {
+  const db = {
+    select: () => ({ from: f.from }),
+    insert: (table: unknown) => ({
+      values: (row: unknown) => {
+        const save = () => {
+          f.rows.set(table, [row])
+          return [row]
+        }
+        return { onConflictDoNothing: save, onConflictDoUpdate: () => ({ returning: save }) }
+      },
+    }),
+  }
+  return { db: { ...db, transaction: (run: (tx: typeof db) => unknown) => run(db) } }
+})
 
 function createRequest() {
   return new NextRequest('http://localhost:3000/api/v1/logs')
@@ -54,53 +44,70 @@ function createRequest() {
 
 describe('v1 rate-limit middleware', () => {
   beforeEach(() => {
-    vi.resetModules()
     vi.clearAllMocks()
-
-    mockAuthenticateV1Request.mockResolvedValue({
-      authenticated: true,
-      userId: 'user-1',
-    })
-    mockIsBillingEnabledForRuntime.mockResolvedValue(true)
-    mockReadEffectiveSubscription.mockResolvedValue({
-      id: 'subscription-1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      tier: {
-        id: 'tier-1',
-      },
+    f.auth.mockResolvedValue({ authenticated: true, userId: 'user-1' })
+    f.enabled = true
+    f.rows.clear()
+    f.rows.set(systemBillingTier, [
+      { id: 'base', ownerType: 'user', isDefault: true, apiEndpointRateLimitPerMinute: 10 },
+    ])
+    f.from.mockImplementation((table) => {
+      const query: any = Promise.resolve(f.rows.get(table) ?? [])
+      query.where = query.limit = query.orderBy = query.for = () => query
+      return query
     })
   })
 
-  it('fails closed with a 503 when subscription lookup throws', async () => {
-    mockReadEffectiveSubscription.mockRejectedValueOnce(new Error('subscription lookup failed'))
+  it('applies the default tier on the first request after billing is enabled', async () => {
+    f.enabled = false
+    expect(await checkRateLimit(createRequest())).toMatchObject({
+      allowed: true,
+      limit: Number.MAX_SAFE_INTEGER,
+    })
+    expect(f.from).not.toHaveBeenCalled()
 
-    const { checkRateLimit, createRateLimitResponse } = await import('@/app/api/v1/middleware')
-    const result = await checkRateLimit(createRequest(), 'logs')
+    f.enabled = true
+    expect(await checkRateLimit(createRequest())).toMatchObject({
+      allowed: true,
+      limit: 10,
+      remaining: 9,
+    })
+    expect(f.rows.get(subscription)).toMatchObject([
+      { referenceType: 'user', referenceId: 'user-1', billingTierId: 'base' },
+    ])
+    expect(f.rows.get(userRateLimits)).toMatchObject([
+      { referenceId: 'user-1:logs', apiEndpointRequests: 1 },
+    ])
+  })
 
-    expect(result.allowed).toBe(false)
-    expect(mockReadEffectiveSubscription).toHaveBeenCalledWith(
-      { referenceType: 'user', referenceId: 'user-1' },
-      expect.anything()
-    )
-    expect(result.failureKind).toBe('dependency')
-    expect(result.limit).toBe(0)
-    expect(result.remaining).toBe(0)
-    expect(result.userId).toBe('user-1')
-    expect(result.error).toBe('Rate limit service unavailable')
+  it.each(['no default tier', 'lookup error'])('fails closed with a 503 on %s', async (failure) => {
+    if (failure === 'no default tier') f.rows.delete(systemBillingTier)
+    else
+      f.from.mockImplementationOnce(() => {
+        throw new Error('subscription lookup failed')
+      })
 
+    const result = await checkRateLimit(createRequest())
+    expect(result).toMatchObject({
+      allowed: false,
+      failureKind: 'dependency',
+      limit: 0,
+      remaining: 0,
+      userId: 'user-1',
+      error: 'Rate limit service unavailable',
+    })
+    expect(f.rows.has(userRateLimits)).toBe(false)
     const response = createRateLimitResponse(result)
     expect(response.status).toBe(503)
     expect(response.headers.get('Retry-After')).toBeTruthy()
   })
 
   it('still rejects unauthenticated requests', async () => {
-    mockAuthenticateV1Request.mockResolvedValueOnce({
+    f.auth.mockResolvedValueOnce({
       authenticated: false,
       error: 'Unauthorized',
     })
 
-    const { checkRateLimit, createRateLimitResponse } = await import('@/app/api/v1/middleware')
     const result = await checkRateLimit(createRequest(), 'logs')
 
     expect(result.allowed).toBe(false)
@@ -112,7 +119,6 @@ describe('v1 rate-limit middleware', () => {
   })
 
   it('returns 429 for exhausted rate limits', async () => {
-    const { createRateLimitResponse } = await import('@/app/api/v1/middleware')
     const response = createRateLimitResponse({
       allowed: false,
       remaining: 0,
