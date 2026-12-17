@@ -199,14 +199,11 @@ export function createToolConfig(customTool: any, customToolId: string): ToolCon
       const data = await response.json()
 
       if (!data.success) {
-        throw Object.assign(new Error(data.error || 'Custom tool execution failed'), {
-          requestId: data.requestId,
-        })
+        throw new Error(data.error || 'Custom tool execution failed')
       }
 
       return {
         success: true,
-        requestId: data.requestId,
         output: data.output.result,
         error: undefined,
       }

@@ -14,6 +14,7 @@ import {
   readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { stripeId } from '@/lib/billing/subscriptions/utils'
 import { isOrganizationSubscription, type SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   getSubscriptionUsagePeriods,
@@ -36,9 +37,6 @@ const OVERAGE_INVOICE_TYPES = new Set<string>([
   'overage_threshold_billing_org',
   'final_overage_billing',
 ])
-
-const stripeId = (value: string | { id: string } | null | undefined) =>
-  typeof value === 'string' ? value : value?.id
 
 function invoiceSubscriptionId(invoice: Stripe.Invoice) {
   return OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')
@@ -258,7 +256,8 @@ export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
       await lockOrganizationBillingAccount(retained.stripeCustomerId!, tx)
     const row = await lockSubscription(tx, retained.id)
     const receipt = (row?.metadata as UsageMetadata | undefined)?.usageSettlements?.[billingPeriod]
-    if (receipt) await handleSubscriptionDeleted(receipt.subscription, 'final_overage_billing', tx)
+    if (receipt && !receipt.settled)
+      await handleSubscriptionDeleted(receipt.subscription, 'final_overage_billing', tx)
   })
 }
 

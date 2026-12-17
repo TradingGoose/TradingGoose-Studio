@@ -4,12 +4,11 @@ import {
   organization,
   organizationBillingLedger,
   organizationMemberBillingLedger,
-  pendingExecution,
   subscription,
   userStats,
   workflowExecutionLogs,
 } from '@tradinggoose/db/schema'
-import { and, eq, inArray, or, type SQL, sql } from 'drizzle-orm'
+import { and, eq, or, type SQL, sql } from 'drizzle-orm'
 import { getPersonalEffectiveSubscription } from '@/lib/billing/core/subscription'
 import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
@@ -27,7 +26,10 @@ import {
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
-import { hasUnsettledWorkflowUsage } from '@/lib/logs/execution/logging-factory'
+import {
+  type ExecutionBilling,
+  hasUnsettledWorkflowUsage,
+} from '@/lib/logs/execution/logging-factory'
 
 const logger = createLogger('BillingUsageAccrual')
 export type UsageTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
@@ -134,7 +136,7 @@ export async function accrueUserUsageCost(
         .where(target.where)
         .for('update')
       if (!row) {
-        // Deletion locks this subscription before cascading both live ledgers.
+        // Team deletion cascades both ledgers but leaves the subscription's retained periods.
         if (target === payer && retained && organizationId) {
           const match = eq(organization.id, organizationId)
           const [team] = await tx.select({ id: organization.id }).from(organization).where(match)
@@ -242,7 +244,6 @@ export async function switchSubscriptionUsage(
     )
   else if (isOnboardingSubscription(previous))
     await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
-  // Each native row retains only its own periods. The incoming row may be resuming one.
   if (previous.id !== next.id) {
     metadata.usageSubscription = undefined
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, previous.id))
@@ -331,18 +332,11 @@ export function settlementOverage(receipt: UsageSettlement) {
 
 export class UnsettledSubscriptionWorkError extends Error {
   constructor() {
-    super('Subscription has unfinished work or measured charges')
+    super('Subscription has unaccounted usage')
   }
 }
 
-export function unaccountedUsage() {
-  return and(
-    inArray(idempotencyKey.namespace, ['function-execution', 'copilot-usage']),
-    sql`${idempotencyKey.result}->>'accounted' = 'false'`
-  )
-}
-
-export function matchesSubscriptionPeriod(captured: SQL, sub: SubscriptionWithTier) {
+function matchesSubscriptionPeriod(captured: SQL, sub: SubscriptionWithTier) {
   const start = sub.periodStart ? new Date(sub.periodStart).toISOString() : null
   return sql`${captured}->>'stripeSubscriptionId' = ${sub.stripeSubscriptionId} and ${captured}->>'periodStart' is not distinct from ${start}`
 }
@@ -353,34 +347,27 @@ export async function assertSubscriptionWorkSettled(
 ) {
   const sameContract = ({ captured }: { captured: SubscriptionWithTier }) =>
     usagePeriodKey(captured) === usagePeriodKey(sub)
-  const pending = sql<SubscriptionWithTier>`${pendingExecution.payload}->'billingContext'->'subscription'`
   const log = sql<SubscriptionWithTier>`${workflowExecutionLogs.executionData}->'billing'->'context'->'subscription'`
   const charge = sql<SubscriptionWithTier>`${idempotencyKey.result}->'billingContext'->'subscription'`
-  const jobs = await tx
-    .select({ captured: pending })
-    .from(pendingExecution)
-    .where(matchesSubscriptionPeriod(pending, sub))
-  if (jobs.some(sameContract)) throw new UnsettledSubscriptionWorkError()
   const logs = await tx
     .select({
       captured: log,
-      endedAt: workflowExecutionLogs.endedAt,
-      executionData: workflowExecutionLogs.executionData,
+      billing: sql<ExecutionBilling>`${workflowExecutionLogs.executionData}->'billing'`,
     })
     .from(workflowExecutionLogs)
     .where(matchesSubscriptionPeriod(log, sub))
-  if (logs.filter(sameContract).some(hasUnsettledWorkflowUsage))
+  if (logs.some((row) => sameContract(row) && hasUnsettledWorkflowUsage(row.billing)))
     throw new UnsettledSubscriptionWorkError()
 
-  // A finishing turn publishes its measurement before it releases ownership.
-  const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
-  if (await hasLiveCopilotUsage(sub, tx)) throw new UnsettledSubscriptionWorkError()
-  const { liveFunctionAdmission } = await import('@/lib/execution/pending-execution')
   const charges = await tx
     .select({ captured: charge })
     .from(idempotencyKey)
     .where(
-      and(matchesSubscriptionPeriod(charge, sub), or(unaccountedUsage(), liveFunctionAdmission()))
+      and(
+        matchesSubscriptionPeriod(charge, sub),
+        eq(idempotencyKey.namespace, 'copilot-usage'),
+        sql`${idempotencyKey.result}->>'accounted' = 'false'`
+      )
     )
   if (charges.some(sameContract)) throw new UnsettledSubscriptionWorkError()
 }

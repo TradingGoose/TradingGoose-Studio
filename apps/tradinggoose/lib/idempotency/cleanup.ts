@@ -1,15 +1,10 @@
 import { db } from '@tradinggoose/db'
-import {
-  idempotencyKey,
-  subscription,
-  verification,
-  workflowExecutionLogs,
-} from '@tradinggoose/db/schema'
-import { and, eq, isNull, lt, notInArray, or, sql } from 'drizzle-orm'
+import { idempotencyKey, subscription, verification } from '@tradinggoose/db/schema'
+import { and, eq, lt, ne, or, sql } from 'drizzle-orm'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('IdempotencyCleanup')
-const measured = ['function-execution', 'copilot-usage']
+const copilotUsage = 'copilot-usage'
 
 export type CleanupOptions = {
   maxAgeSeconds?: number
@@ -18,62 +13,28 @@ export type CleanupOptions = {
 }
 
 export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}): Promise<number> {
-  for (const namespace of measured) {
-    if (options.namespace && options.namespace !== namespace) continue
+  if (!options.namespace || options.namespace === copilotUsage) {
     const pending = await db
       .select({ key: idempotencyKey.key })
       .from(idempotencyKey)
       .where(
         and(
-          eq(idempotencyKey.namespace, namespace),
+          eq(idempotencyKey.namespace, copilotUsage),
           sql`${idempotencyKey.result}->>'settled' = 'false'`
         )
       )
-    if (!pending.length) continue
-    const settle =
-      namespace === 'copilot-usage'
-        ? (await import('@/lib/copilot/agent/receipts')).settleCopilotUsage
-        : (await import('@/lib/function/execution')).settleFunctionUsage
-    for (const { key } of pending) {
-      try {
-        await settle(key)
-      } catch (error) {
-        logger.error('Failed to settle measured attempt', { namespace, key, error })
+    if (pending.length) {
+      const { settleCopilotUsage } = await import('@/lib/copilot/agent/receipts')
+      for (const { key } of pending) {
+        try {
+          await settleCopilotUsage(key)
+        } catch (error) {
+          logger.error('Failed to settle Copilot usage', { key, error })
+        }
       }
     }
   }
   if (!options.namespace) {
-    // Settle deleted pauses first. Their parents keep the retry point until resume is claimed.
-    const { executionId, workflowId, endedAt, executionData } = workflowExecutionLogs
-    const hasDeletedChild = sql`exists (
-      select 1 from jsonb_array_elements(${executionData}->'checkpoint'->'pausePoints') point
-      join ${workflowExecutionLogs} child on child.execution_id = point->>'childExecutionId'
-      where child.workflow_id is null
-    )`
-    const paused = await db
-      .select({ executionId, workflowId })
-      .from(workflowExecutionLogs)
-      .where(
-        and(
-          isNull(endedAt),
-          sql`${executionData} ?& array['pause','checkpoint']`,
-          or(isNull(workflowId), hasDeletedChild)
-        )
-      )
-      .orderBy(sql`${workflowId} nulls first`)
-    if (paused.length) {
-      const { cancelDeletedWorkflowPause, reconcileWorkflowCheckpointChildren } = await import(
-        '@/lib/workflows/human-in-the-loop/service'
-      )
-      for (const { executionId, workflowId } of paused) {
-        try {
-          if (workflowId === null) await cancelDeletedWorkflowPause(executionId)
-          else await reconcileWorkflowCheckpointChildren(executionId)
-        } catch (error) {
-          logger.error('Failed to reconcile workflow pause', { executionId, error })
-        }
-      }
-    }
     const pending = await db
       .select({ metadata: subscription.metadata })
       .from(subscription)
@@ -96,22 +57,19 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     batchSize,
   })
 
-  const { liveFunctionAdmission } = await import('@/lib/execution/pending-execution')
-  const expired = () =>
-    and(
-      lt(idempotencyKey.createdAt, cutoff),
-      or(
-        notInArray(idempotencyKey.namespace, measured),
-        sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
-      ),
-      sql`not (${liveFunctionAdmission()})`,
-      options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
-    )
+  const expired = and(
+    lt(idempotencyKey.createdAt, cutoff),
+    or(
+      ne(idempotencyKey.namespace, copilotUsage),
+      sql`${idempotencyKey.result}->>'settled' = 'true' and not exists (select 1 from ${verification} where ${verification.id} = ${idempotencyKey.result}->>'admissionId')`
+    ),
+    options.namespace ? eq(idempotencyKey.namespace, options.namespace) : undefined
+  )
   while (true) {
     const rows = await db
       .select({ key: idempotencyKey.key, namespace: idempotencyKey.namespace })
       .from(idempotencyKey)
-      .where(expired())
+      .where(expired)
       .limit(batchSize)
     if (rows.length === 0) break
 
@@ -119,7 +77,7 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
       .delete(idempotencyKey)
       .where(
         and(
-          expired(),
+          expired,
           or(
             ...rows.map(({ key, namespace }) =>
               and(eq(idempotencyKey.key, key), eq(idempotencyKey.namespace, namespace))

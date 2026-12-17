@@ -97,19 +97,14 @@ export async function generateEmbeddings(
       ...(funding === 'byok' ? { accountCost: null } : {}),
     },
   })
-  const requestLease: NonNullable<ModelUsageScope['requestLease']> = new AbortController()
   try {
     const usageScope: ModelUsageScope = {
-      requestLease,
       actorUserId: scope.actorUserId,
       billingContext: scope.billingContext,
       workspaceId: scope.workspaceId,
       workflowId: scope.workflowId,
       executionId: scope.executionId,
-      signal:
-        scope.executionId && scope.workflowId && scope.workspaceId
-          ? AbortSignal.any([requestLease.signal, ...(scope.signal ? [scope.signal] : [])])
-          : scope.signal,
+      signal: scope.signal,
       runId: scope.runId ?? randomUUID(),
       purpose: 'embedding',
       funding,
@@ -126,10 +121,9 @@ export async function generateEmbeddings(
         const attemptId = `${usageScope.runId}:embedding:${invocationId}:${batchCount}`
         await beginWorkflowModelUsage(usageScope, attemptId)
         await scope.beforeRequest?.()
-        usageScope.signal?.throwIfAborted()
+        scope.signal?.throwIfAborted()
         awaitingUsage = true
-        const result = await embedMany({ model: embedder, values, abortSignal: usageScope.signal })
-        requestLease.stop?.(attemptId)
+        const result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
         const tokens = Number.isFinite(result.usage.tokens) ? result.usage.tokens : undefined
         batchCount += 1
         if (tokens !== undefined) {
@@ -142,7 +136,7 @@ export async function generateEmbeddings(
         costs.push(cost)
         awaitingUsage = false
         costs[costs.length - 1] = await recordModelUsage(usageScope, usage, cost, attemptId)
-        usageScope.signal?.throwIfAborted()
+        scope.signal?.throwIfAborted()
         if (result.embeddings.length !== values.length) {
           throw new Error(
             'Embedding provider returned a different vector count than the input count'
@@ -164,8 +158,6 @@ export async function generateEmbeddings(
     })
     logger.error('Embedding generation failed', { ...completed, embeddingUsage: usage })
     throw failure
-  } finally {
-    requestLease.stop?.()
   }
   const resultAccounting = accounting()
   logger.info('Generated embedding batches', { count: embeddings.length, ...resultAccounting })

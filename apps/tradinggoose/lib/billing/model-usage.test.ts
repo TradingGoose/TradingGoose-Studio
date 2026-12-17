@@ -13,7 +13,6 @@ import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateEmbeddings } from '@/lib/embeddings/utils'
-import { hasUnsettledWorkflowUsage } from '@/lib/logs/execution/logging-factory'
 import { managedServices } from '@/lib/mastra/__test-utils__/managed-services'
 import { projectNativeMessage } from '@/lib/mastra/messages'
 import { createModelUsageAccounting } from '@/lib/mastra/request'
@@ -216,7 +215,7 @@ beforeEach(() => {
   )
 })
 
-afterEach(() => vi.useRealTimers().unstubAllGlobals())
+afterEach(() => vi.unstubAllGlobals())
 
 async function nativeGeneration(
   scope: ModelUsageScope,
@@ -338,101 +337,27 @@ function nativeEmbeddingTransport() {
   return fetch
 }
 
-function activeWorkflowRequest() {
-  vi.useFakeTimers()
-  fixture.execution.mockResolvedValue([{ id: 'log' }])
-  const requestLease = new AbortController()
-  return { ...workflowScope, requestLease, signal: requestLease.signal }
-}
-
-it.each(['generate', 'write', 'ack', 'cancel', 'error'])(
-  'protects completed observations during slow accounting (%s)',
+it.each(['cancel', 'error'])(
+  'preserves measured embedding usage when accounting ends in %s',
   async (phase) => {
-    const active = activeWorkflowRequest()
+    const controller = new AbortController()
+    const fetch = nativeEmbeddingTransport()
+    fixture.execution.mockResolvedValue([{ id: 'log' }])
     const transaction = fixture.transaction.getMockImplementation()!
     fixture.transaction
       .mockImplementationOnce(transaction)
       .mockImplementationOnce(async (write) => {
-        if (phase === 'write') await vi.advanceTimersByTimeAsync(61_000)
         const completed = await transaction(write)
-        if (phase !== 'write') await vi.advanceTimersByTimeAsync(61_000)
-        if (phase === 'cancel') active.requestLease.abort(new Error('cancelled'))
         if (phase === 'error') throw new Error('accounting failed')
+        controller.abort(new Error('cancelled'))
         return completed
       })
-    if (phase === 'generate') {
-      const request = await nativeGeneration(active, 'generate')
-      expect((await request.run()).text).toBe('Completed answer')
-      expect(fixture.execution).toHaveBeenCalledTimes(3)
-      expect(active.signal.aborted).toBe(false)
-    } else {
-      const fetch = nativeEmbeddingTransport()
-      fixture.transaction.mockImplementation(() => new Promise(() => {}))
-      const run = generateEmbeddings(['hello'], active)
-      if (phase === 'cancel') await expect(run).rejects.toThrow('cancelled')
-      else if (phase === 'error') await expect(run).rejects.toThrow('accounting failed')
-      else expect((await run).embeddings).toEqual([[1, 2]])
-      expect(fetch).toHaveBeenCalledOnce()
-      expect(Object.values(fixture.executionData.billing.nativeUsage)).toMatchObject([
-        { tokens: { total: 3 } },
-      ])
-      await vi.advanceTimersByTimeAsync(31_000)
-      expect(
-        hasUnsettledWorkflowUsage({ endedAt: new Date(), executionData: fixture.executionData })
-      ).toBe(true)
-    }
-    expect(vi.getTimerCount()).toBe(0)
-  }
-)
-
-it('keeps the retried request protected when the earlier renewal and response arrive late', async () => {
-  const active = activeWorkflowRequest()
-  await beginWorkflowModelUsage(active, 'first')
-  let reject!: (error: Error) => void
-  fixture.execution.mockReturnValueOnce(
-    new Promise((_, fail) => {
-      reject = fail
-    })
-  )
-  await vi.advanceTimersByTimeAsync(31_000)
-  await beginWorkflowModelUsage(active, 'retry')
-  reject(new Error('lost first renewal'))
-  await completeModelUsage(active, {}, { total: 0 }, 'first')
-  await vi.advanceTimersByTimeAsync(91_000)
-  expect(active.signal.aborted).toBe(false)
-  expect(
-    hasUnsettledWorkflowUsage({ endedAt: new Date(), executionData: fixture.executionData })
-  ).toBe(true)
-  await completeModelUsage(active, {}, { total: 0 }, 'retry')
-  expect(vi.getTimerCount()).toBe(0)
-})
-
-it.each(['failed', 'missing', 'stalled', 'late'])(
-  'aborts live embeddings before a %s renewal releases billing',
-  async (loss) => {
-    vi.useFakeTimers()
-    const fetch = nativeEmbeddingTransport().mockImplementationOnce(
-      (_, { signal }) =>
-        new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)))
-    )
-    fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
-    if (loss === 'failed') fixture.execution.mockRejectedValueOnce(new Error('renewal failed'))
-    if (loss === 'stalled') fixture.execution.mockReturnValueOnce(new Promise(() => {}))
-    if (loss === 'late')
-      fixture.execution.mockImplementationOnce(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 31_000))
-        return [{ id: 'log' }]
-      })
-    const result = generateEmbeddings(['hello'], workflowScope).catch((error) => error)
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
-    const signal = fetch.mock.calls[0][1].signal
-    await vi.advanceTimersByTimeAsync(61_000)
-    expect(signal?.aborted).toBe(true)
-    expect(await result).toBeInstanceOf(Error)
-    const row = { endedAt: new Date(), executionData: fixture.executionData }
-    expect(hasUnsettledWorkflowUsage(row)).toBe(true)
-    await vi.advanceTimersByTimeAsync(30_000)
-    expect(hasUnsettledWorkflowUsage(row)).toBe(false)
+    const run = generateEmbeddings(['hello'], { ...workflowScope, signal: controller.signal })
+    await expect(run).rejects.toThrow(phase === 'cancel' ? 'cancelled' : 'accounting failed')
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(Object.values(fixture.executionData.billing.nativeUsage)).toMatchObject([
+      { tokens: { total: 3 } },
+    ])
   }
 )
 

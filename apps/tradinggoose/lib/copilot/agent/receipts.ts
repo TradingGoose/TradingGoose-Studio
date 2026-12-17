@@ -4,8 +4,6 @@ import { idempotencyKey, verification } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
 import { type ModelUsageScope, recordModelUsage } from '@/lib/billing/model-usage'
 import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
-import type { SubscriptionWithTier } from '@/lib/billing/tiers'
-import { matchesSubscriptionPeriod, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import {
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -14,7 +12,6 @@ import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
 import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
-import { getNativeWorkflowsStore } from '@/lib/mastra/runtime'
 import type { NativeCost, NativeUsage } from '@/lib/mastra/usage'
 import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
@@ -89,39 +86,6 @@ export async function claimCopilotAdmission(
     ))
   )
     throw new NativeTargetError('This Copilot request was already admitted', 409)
-}
-
-/** Permanent admissions only hold their payer while the matching turn owns the thread. */
-export async function hasLiveCopilotUsage(
-  target: string | SubscriptionWithTier,
-  tx: Pick<typeof db, 'select'>
-) {
-  const context = sql`(case when ${verification.id} like 'copilot:admission:%' then ${verification.value}::json->'billingContext' end)`
-  const captured = sql<SubscriptionWithTier>`${context}->'subscription'`
-  const team = typeof target === 'string'
-  const admissions = await tx
-    .select({
-      id: verification.id,
-      identifier: verification.identifier,
-      captured: team ? sql<null>`null` : captured,
-    })
-    .from(verification)
-    .where(
-      team
-        ? sql`${context}->'billingOwner'->>'organizationId' = ${target}`
-        : matchesSubscriptionPeriod(captured, target)
-    )
-  const threads = new Map<string, string>()
-  for (const row of admissions)
-    if (team || (row.captured && usagePeriodKey(row.captured) === usagePeriodKey(target)))
-      threads.set(row.id, row.identifier)
-  if (!threads.size) return false
-  const workflows = await getNativeWorkflowsStore()
-  for (const runId of new Set(threads.values())) {
-    const owner = await workflows.getRunOwnership({ runId })
-    if (owner?.live && threads.get(receiptId('admission', owner.ownerId)) === runId) return true
-  }
-  return false
 }
 
 /** Admission survives native snapshot cleanup and a successor conversation turn. */

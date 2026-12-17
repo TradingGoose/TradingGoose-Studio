@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { organization, subscription, systemBillingTier } from '@tradinggoose/db/schema'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
@@ -11,6 +11,8 @@ import { requireStripeClient } from '@/lib/billing/stripe-client'
 import {
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES,
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
+  isTerminalSubscription,
+  stripeId,
 } from '@/lib/billing/subscriptions/utils'
 import { createAndFinalizeOverageInvoice } from '@/lib/billing/threshold-billing'
 import {
@@ -39,10 +41,6 @@ import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('StripeSubscriptionWebhooks')
 
-export function isTerminalSubscription({ status }: Stripe.Subscription) {
-  return status === 'canceled' || status === 'incomplete_expired'
-}
-
 function billingContract(value: Stripe.Subscription) {
   return {
     customer: typeof value.customer === 'string' ? value.customer : value.customer.id,
@@ -65,6 +63,11 @@ function billingContract(value: Stripe.Subscription) {
       .sort((a, b) => a.id.localeCompare(b.id)),
   }
 }
+
+export class StaleEntitledSubscriptionError extends Error {}
+
+const isEntitled = (status: string | null) =>
+  BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
 type InitializationContext = {
   establishedId?: string
@@ -148,6 +151,52 @@ async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) 
   return next.id === record.id ? metadata : (await lockSubscription(tx, record.id)).metadata
 }
 
+function matchesPreparedSubscription(
+  row: Pick<SubscriptionRecord, 'id' | 'referenceId'>,
+  metadata: Stripe.Metadata | null,
+  clientReference?: string | null
+) {
+  return (
+    metadata?.subscriptionId === row.id &&
+    (clientReference || metadata.referenceId) === row.referenceId
+  )
+}
+
+// Better Auth skips the creation callback when a redelivery finds the committed row.
+export async function wakeSubscriptionTeam(
+  event:
+    | Stripe.CustomerSubscriptionCreatedEvent
+    | Stripe.CustomerSubscriptionUpdatedEvent
+    | Stripe.CheckoutSessionCompletedEvent
+) {
+  const session = event.type === 'checkout.session.completed' ? event.data.object : null
+  const id = session ? session.subscription : event.data.object.id
+  const customer = stripeId(event.data.object.customer)
+  if (typeof id !== 'string' || !customer || (session && session.mode !== 'subscription')) return
+  const [team] = await db
+    .select({
+      id: subscription.id,
+      referenceId: subscription.referenceId,
+      customer: organization.stripeCustomerId,
+    })
+    .from(subscription)
+    .innerJoin(organization, eq(organization.id, subscription.referenceId))
+    .where(
+      and(
+        eq(subscription.referenceType, 'organization'),
+        eq(subscription.stripeSubscriptionId, id),
+        eq(subscription.stripeCustomerId, customer),
+        inArray(subscription.status, BILLING_ENTITLED_SUBSCRIPTION_STATUSES)
+      )
+    )
+    .limit(1)
+  if (team?.customer !== customer) return
+  if (session && !matchesPreparedSubscription(team, session.metadata, session.client_reference_id))
+    return
+  const { wakePendingOrganizationExecutions } = await import('@/lib/execution/pending-execution')
+  await wakePendingOrganizationExecutions(team.referenceId)
+}
+
 /** Initialize Studio billing effects for a subscription already persisted by Better Auth. */
 export async function handleSubscriptionCreated(
   input: {
@@ -180,14 +229,16 @@ export async function handleSubscriptionCreated(
       !firstCreation &&
       stableStringifyJsonValue(billingContract(current)) !==
         stableStringifyJsonValue(billingContract(incoming))
-    )
+    ) {
+      if (isEntitled(current.status) && stripeId(current.customer) === stripeId(incoming.customer))
+        throw new StaleEntitledSubscriptionError('Ignoring stale subscription update')
       throw Response.json({ success: true })
+    }
     if (session || (event.type === 'customer.subscription.updated' && !context?.establishedId)) {
       const ids = session ? session.metadata : incoming.metadata
       if (
         (session && session.subscription !== incoming.id) ||
-        ids?.subscriptionId !== native.id ||
-        (session?.client_reference_id || ids.referenceId) !== native.referenceId
+        !matchesPreparedSubscription(native, ids, session?.client_reference_id)
       )
         throw new Error('Native Checkout does not match the prepared subscription')
     } else if (context?.establishedId && context.establishedId !== native.id) {
@@ -211,7 +262,7 @@ export async function handleSubscriptionCreated(
     const activate =
       BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((status) => status === record.status) &&
       metadata.initializedStripeSubscriptionId !== incoming.id
-    if (BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((status) => status === record.status)) {
+    if (isEntitled(record.status)) {
       const seats = record.seats ?? 1
       const minimum = tier.ownerType === 'user' ? 1 : Math.max(tier.seatCount ?? 1, 1)
       const maximum =

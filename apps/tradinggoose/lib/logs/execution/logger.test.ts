@@ -363,7 +363,7 @@ beforeEach(async () => {
   await observe('native-initial')
 })
 afterEach(() => {
-  vi.useRealTimers().unstubAllGlobals().unstubAllEnvs()
+  vi.unstubAllGlobals().unstubAllEnvs()
   expect(effectContext).not.toHaveBeenCalledWith(true)
 })
 
@@ -546,44 +546,19 @@ describe('durable native observations', () => {
     expect(state.ledgers.user).toMatchObject({ totalCost: 2.75, totalTokensUsed: 180 })
   })
 
-  const unsettled = () =>
-    hasUnsettledWorkflowUsage({
-      endedAt: state.log.endedAt,
-      executionData: state.log.executionData,
-    })
-
-  it.each(['crash', 'unavailable', 'zero'])('releases a terminal %s attempt', async (outcome) => {
-    vi.useFakeTimers()
-    await beginWorkflowModelUsage(usageScope, 'pending')
-    await logger.completeWorkflowExecution({ ...completion, success: false })
-    expect(unsettled()).toBe(true)
-    if (outcome === 'crash') await vi.advanceTimersByTimeAsync(91_000)
-    else
-      await recordModelUsage(
-        usageScope,
-        {},
-        outcome === 'zero' ? { total: 0 } : { status: 'unavailable' },
-        'pending'
-      )
-    expect(unsettled()).toBe(false)
-  })
+  const unsettled = () => hasUnsettledWorkflowUsage(state.log.executionData.billing)
 
   it.each([false, true])('settles late work once (deleted=%s)', async (deleted) => {
-    vi.useFakeTimers()
-    const active = { ...usageScope, requestLease: new AbortController() }
     state.modelMultiplier.mockReturnValue(3)
     state.log.executionData.billing.quote.modelMultiplier = 3
-    await beginWorkflowModelUsage(active, 'late')
+    await beginWorkflowModelUsage(usageScope, 'late')
     if (deleted) state.log.workflowId = null
     await logger.completeWorkflowExecution({ ...completion, success: false })
     expect(state.ledgers.user?.totalCost).toBe(6.25)
-    await vi.advanceTimersByTimeAsync(121_000)
-    expect(active.requestLease.signal.aborted).toBe(false)
-    expect(unsettled()).toBe(true)
-    state.modelMultiplier.mockReturnValue(9)
-    await recordModelUsage(active, { totalTokens: 100 }, { total: 0.01 }, 'late')
     expect(unsettled()).toBe(false)
-    expect(vi.getTimerCount()).toBe(0)
+    state.modelMultiplier.mockReturnValue(9)
+    await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
+    expect(unsettled()).toBe(false)
     expect(state.log.cost).toMatchObject({
       total: expect.closeTo(6.28, 12),
       tokens: { total: 250 },
@@ -657,6 +632,7 @@ describe('durable native observations', () => {
       const charged = structuredClone(state.ledgers.user)
 
       expect(await beginWorkflowModelUsage(usageScope, 'new-unknown-attempt')).toBe(true)
+      expect(unsettled()).toBe(false)
       if (paused) {
         expect(state.log.cost).toMatchObject({ status: 'partial', availableTotal: 6.25 })
         expect(state.log.cost.total).toBeUndefined()
@@ -1062,12 +1038,6 @@ describe('canonical workflow usage settlement', () => {
     expect(state.email).toHaveBeenCalledOnce()
     expect(state.threshold).toHaveBeenCalledTimes(2)
   })
-})
-
-it('rejects Function settlement for another workflow actor', async () => {
-  await expect(
-    db.transaction((tx) => logger.settleWorkflowExecutionUsage('execution', tx, 'other'))
-  ).rejects.toThrow('receipt not found')
 })
 
 function failPayment() {

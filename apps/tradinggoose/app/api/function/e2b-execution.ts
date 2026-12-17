@@ -26,7 +26,6 @@ async function executeFunctionInE2B(
     isCustomTool,
     timeout,
     e2bUserScope,
-    beforeRun,
     onImportExtractionError,
     onSandboxResult,
   }: FunctionExecutionArgs,
@@ -92,7 +91,6 @@ async function executeFunctionInE2B(
   } = await executeInE2B({
     code: codeForE2B,
     timeoutMs: timeout,
-    beforeRun,
     template: config.e2bTemplate ?? undefined,
     keepWarmMs: config.e2bKeepWarmMs,
     userScope: e2bUserScope,
@@ -133,23 +131,13 @@ async function executeFunctionInE2B(
 export async function executeFunctionWithRuntimeGate(args: FunctionExecutionArgs) {
   const { requestId, e2bUserScope, onWarn } = args
   const config = await resolveExecutionRuntimeConfig()
-  let checksMs = 0
-  async function beforeRun() {
-    if (args.beforeRun) {
-      const start = Date.now()
-      await args.beforeRun()
-      checksMs += Date.now() - start
-    }
-  }
-
   if (config.useE2B) {
     try {
-      const result = await executeFunctionInE2B({ ...args, beforeRun }, config)
+      const result = await executeFunctionInE2B(args, config)
       return {
         ...result,
         engine: 'e2b' as const,
         userCodeStartLine: 3,
-        executionTime: result.executionTime - checksMs,
       }
     } catch (error) {
       if (!isE2BWarmSandboxLimitError(error)) throw error
@@ -160,34 +148,10 @@ export async function executeFunctionWithRuntimeGate(args: FunctionExecutionArgs
     }
   }
 
-  let running = false
-  checksMs = 0
   const start = Date.now()
-  const local = () => ({
-    engine: 'local_vm' as const,
-    stdout: '',
-    executionTime: Date.now() - start - checksMs,
+  const result = await executeFunctionInLocalVm({
+    ...args,
+    ownerKey: e2bUserScope ? `scope:${e2bUserScope}` : undefined,
   })
-  try {
-    const result = await executeFunctionInLocalVm({
-      ...args,
-      beforeRun: async () => {
-        await beforeRun()
-        running = true
-      },
-      ownerKey: e2bUserScope ? `scope:${e2bUserScope}` : undefined,
-    })
-    return { ...local(), ...result, success: true as const }
-  } catch (error) {
-    if (!running) throw error
-    return {
-      ...local(),
-      success: false as const,
-      result: null,
-      userCodeStartLine:
-        (error as { __userCodeStartLine?: number } | null)?.__userCodeStartLine ?? 3,
-      error: error instanceof Error ? error.message : String(error),
-      rawError: error,
-    }
-  }
+  return { ...result, engine: 'local_vm' as const, stdout: '', executionTime: Date.now() - start }
 }

@@ -47,11 +47,6 @@ export async function prepareModelRequest(
     actorUserId: scope.actorUserId,
     funding: apiKey ? scope.funding : 'account',
   }
-  if (scope.executionId) {
-    const lease = new AbortController()
-    actorScope.requestLease = lease
-    actorScope.signal = scope.signal ? AbortSignal.any([scope.signal, lease.signal]) : lease.signal
-  }
   const mastra = await getMastra()
   const model = await resolveConfiguredModel(scope.model, apiKey)
   const prepared = await prepareNativeModelRequest(actorScope, {
@@ -59,12 +54,5 @@ export async function prepareModelRequest(
     model,
     accounting: createModelUsageAccounting(actorScope),
   })
-  return {
-    ...prepared,
-    mastra,
-    accounting() {
-      actorScope.requestLease?.stop?.()
-      return prepared.accounting()
-    },
-  }
+  return { ...prepared, mastra }
 }

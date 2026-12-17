@@ -1,18 +1,9 @@
-import {
-  idempotencyKey,
-  member,
-  organization,
-  pendingExecution,
-  subscription,
-  workflowExecutionLogs,
-  workspace,
-} from '@tradinggoose/db'
-import { and, eq, or, sql } from 'drizzle-orm'
+import { member, organization, subscription, workspace } from '@tradinggoose/db'
+import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
-import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { reconcileNativeCheckout } from '@/lib/billing/stripe-customers'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
-import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
@@ -74,53 +65,11 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
   return { ...rest, billingOwner: serializeWorkspaceBillingOwner(record) }
 }
 
-async function hasUnresolvedOrganizationBilling(
-  organizationId: string,
-  customer: string,
-  nativeIds: Set<string>,
-  stripeIds: Set<string>
-): Promise<boolean> {
-  const stripe = requireStripeClient()
-  const page = { customer, limit: 100 }
-  for await (const session of stripe.checkout.sessions.list(page)) {
-    if (
-      session.mode !== 'subscription' ||
-      session.metadata?.referenceId !== organizationId ||
-      !nativeIds.has(session.metadata?.subscriptionId ?? '')
-    )
-      continue
-    if (session.status === 'expired') continue
-    if (session.status !== 'complete' || !session.subscription) return true
-    stripeIds.add(
-      typeof session.subscription === 'string' ? session.subscription : session.subscription.id
-    )
-  }
-  for (const id of stripeIds) {
-    const remote = await stripe.subscriptions.retrieve(id)
-    const customerId = typeof remote.customer === 'string' ? remote.customer : remote.customer.id
-    if (customerId !== customer || !['canceled', 'incomplete_expired'].includes(remote.status))
-      return true
-  }
-  // Native outside-Checkout subscriptions can precede their first webhook and local row.
-  for await (const remote of stripe.subscriptions.list({ ...page, status: 'all' })) {
-    if (!['canceled', 'incomplete_expired'].includes(remote.status)) return true
-  }
-  for await (const invoice of stripe.invoices.list(page)) {
-    if (
-      invoice.status === 'open' ||
-      invoice.status === 'uncollectible' ||
-      (invoice.status === 'draft' && invoice.metadata?.settlementKey)
-    )
-      return true
-  }
-  return false
-}
-
-export async function assertOrganizationCanBeDeleted(
+async function hasOrganizationBilledWorkspaces(
   organizationId: string,
   tx: OrganizationTransaction
-): Promise<void> {
-  const [billedWorkspace] = await tx
+): Promise<boolean> {
+  const rows = await tx
     .select({ id: workspace.id })
     .from(workspace)
     .where(
@@ -130,126 +79,56 @@ export async function assertOrganizationCanBeDeleted(
       )
     )
     .limit(1)
-  if (billedWorkspace) {
-    throw new Error('Cannot delete an organization while workspaces are billed to it')
-  }
 
-  // Use cancellation's account-before-subscription order, including pending native Checkout rows.
-  const [team] = await tx
-    .select({ stripeCustomerId: organization.stripeCustomerId })
-    .from(organization)
-    .where(eq(organization.id, organizationId))
-    .for('no key update')
-  const records = await tx
-    .select({
-      id: subscription.id,
-      stripeCustomerId: subscription.stripeCustomerId,
-      stripeSubscriptionId: subscription.stripeSubscriptionId,
-      referenceType: subscription.referenceType,
-      status: subscription.status,
-      cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-      metadata: subscription.metadata,
-    })
+  return rows.length > 0
+}
+
+async function hasBlockingOrganizationSubscription(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<boolean> {
+  const rows = await tx
+    .select({ id: subscription.id })
     .from(subscription)
-    .where(eq(subscription.referenceId, organizationId))
-    .orderBy(subscription.id)
-    .for('update')
-  if (
-    records.some(
-      (row) =>
-        row.referenceType === 'organization' &&
-        (row.status === 'active' || row.status === 'trialing' || row.cancelAtPeriodEnd)
-    )
-  ) {
-    throw new Error('Cannot delete an organization while it still has a billing subscription')
-  }
-  const [pending] = await tx
-    .select({ id: pendingExecution.id })
-    .from(pendingExecution)
-    .where(
-      sql`${pendingExecution.payload}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
-    )
-    .limit(1)
-  const logs = await tx
-    .select({
-      endedAt: workflowExecutionLogs.endedAt,
-      executionData: workflowExecutionLogs.executionData,
-    })
-    .from(workflowExecutionLogs)
-    .where(
-      sql`${workflowExecutionLogs.executionData}->'billing'->'context'->'billingOwner'->>'organizationId' = ${organizationId}`
-    )
-  const { hasUnsettledWorkflowUsage } = await import('@/lib/logs/execution/logging-factory')
-  const { unaccountedUsage, usagePeriodKey } = await import('@/lib/billing/usage-accrual')
-  // Check ownership before measurements so a finishing request cannot fall between reads.
-  const { hasLiveCopilotUsage } = await import('@/lib/copilot/agent/receipts')
-  const liveCopilot = await hasLiveCopilotUsage(organizationId, tx)
-  const { activeFunctions, liveFunctionAdmission } = await import(
-    '@/lib/execution/pending-execution'
-  )
-  const payer = sql`${idempotencyKey.result}->'billingContext'->'billingOwner'->>'organizationId' = ${organizationId}`
-  // One snapshot sees the Function admission or its replacement measurement.
-  const [pendingCharge] = await tx
-    .select({ key: idempotencyKey.key })
-    .from(idempotencyKey)
     .where(
       and(
-        payer,
+        eq(subscription.referenceType, 'organization'),
+        eq(subscription.referenceId, organizationId),
         or(
-          liveFunctionAdmission(),
-          unaccountedUsage(),
-          sql`${idempotencyKey.namespace} = 'function-execution' and ${idempotencyKey.result}->>'settled' = 'false'`
+          eq(subscription.status, 'active'),
+          eq(subscription.status, 'trialing'),
+          eq(subscription.cancelAtPeriodEnd, true)
         )
       )
     )
     .limit(1)
-  if (
-    pending ||
-    liveCopilot ||
-    pendingCharge ||
-    [...activeFunctions.values()].includes(organizationId) ||
-    logs.some(hasUnsettledWorkflowUsage) ||
-    records.some((row) => {
-      const { usageSubscription, usageSettlements = {} } = (row.metadata ?? {}) as UsageMetadata
-      // Native cancellation can commit before Studio captures the current balance.
-      return (
-        (usageSubscription?.stripeSubscriptionId &&
-          !usageSettlements[usagePeriodKey(usageSubscription)]?.settled) ||
-        Object.values(usageSettlements).some((receipt) => !receipt.settled)
-      )
-    })
-  )
-    throw new Error('Cannot delete an organization with unfinished work or charges')
 
-  // Native recovery can replace the Customer and reuse a row with retained periods.
-  const nativeIds = new Set(records.map((row) => row.id))
-  const customers = new Map<string, Set<string>>()
-  if (team?.stripeCustomerId) customers.set(team.stripeCustomerId, new Set())
-  for (const row of records) {
-    const { usageSettlements = {} } = (row.metadata ?? {}) as UsageMetadata
-    const history = Object.values(usageSettlements).map((receipt) => receipt.subscription)
-    for (const { stripeCustomerId, stripeSubscriptionId } of [row, ...history]) {
-      if (!stripeCustomerId) {
-        if (stripeSubscriptionId) throw new Error('Cannot verify subscription Customer')
-        continue
-      }
-      const ids = customers.get(stripeCustomerId) ?? new Set<string>()
-      if (stripeSubscriptionId) ids.add(stripeSubscriptionId)
-      customers.set(stripeCustomerId, ids)
-    }
+  return rows.length > 0
+}
+
+export async function assertOrganizationCanBeDeleted(
+  organizationId: string,
+  tx: OrganizationTransaction
+): Promise<void> {
+  if (await hasOrganizationBilledWorkspaces(organizationId, tx)) {
+    throw new Error('Cannot delete an organization while workspaces are billed to it')
   }
-  for (const [customer, ids] of customers) {
-    let unresolved: boolean
-    try {
-      unresolved = await hasUnresolvedOrganizationBilling(organizationId, customer, nativeIds, ids)
-    } catch {
-      throw new Error('Cannot verify organization billing; try deleting again later')
-    }
-    if (unresolved)
-      throw new Error(
-        'Cannot delete an organization while Checkout or subscription payment is unresolved'
-      )
+
+  if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
+    throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
+
+  const [team] = await tx
+    .select({ customer: organization.stripeCustomerId })
+    .from(organization)
+    .where(eq(organization.id, organizationId))
+    .limit(1)
+  if (!team?.customer) return
+  const conflict = await reconcileNativeCheckout(team.customer, organizationId, {
+    type: 'delete',
+    tx,
+  })
+  if (conflict) throw new Error(conflict)
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {

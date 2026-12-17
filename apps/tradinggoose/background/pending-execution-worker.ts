@@ -98,13 +98,8 @@ export async function executePendingExecutionRun(
   if (row.executionType !== payload.executionType) throw new Error('Execution task type differs')
   if (typeof row.payload.ownerCompletedAt === 'string')
     return { success: true, pendingExecutionId: row.id, skipped: 'owner_completed' as const }
-  const localResume = isLocalResume(row)
   if (!(await recoverPendingExecutionCheckpoint(row))) {
-    if (
-      !localResume &&
-      typeof row.payload.cancelRequestedAt === 'string' &&
-      isWorkflowPendingExecution(row)
-    )
+    if (typeof row.payload.cancelRequestedAt === 'string' && isWorkflowPendingExecution(row))
       throw new Error(PENDING_EXECUTION_CANCELLATION_ERROR)
     if (
       row.executionType === 'document' &&
@@ -112,12 +107,8 @@ export async function executePendingExecutionRun(
         row.payload.localDocumentNonce !== localDocumentNonce)
     )
       throw new Error('Document execution owner differs')
-    const result = await executeBackgroundExecution(row, signal, localDocumentNonce)
-    if (localResume && result === 'checkpoint_already_claimed') {
-      // The checkpoint may have advanced while we waited for the claim lock.
-      if (!(await recoverPendingExecutionCheckpoint(row)))
-        return { success: true, skipped: result } as const
-    } else if (isWorkflowPendingExecution(row)) {
+    await executeBackgroundExecution(row, signal, localDocumentNonce)
+    if (isWorkflowPendingExecution(row)) {
       const { reconcileWorkflowCheckpointChildren } = await import(
         '@/lib/workflows/human-in-the-loop/service'
       )
@@ -292,7 +283,7 @@ export async function terminalizeWorkflowExecution(
   billable = true
 ) {
   if (!isWorkflowPendingExecution(row)) return
-  if (!row.workspaceId) {
+  if (!row.workflowId || !row.workspaceId) {
     logger.error('Pending execution is missing workflow scope during failure finalization', {
       pendingExecutionId: row.id,
       workflowId: row.workflowId,
@@ -311,7 +302,6 @@ export async function terminalizeWorkflowExecution(
       endedAt: workflowExecutionLogs.endedAt,
       totalDurationMs: workflowExecutionLogs.totalDurationMs,
       executionData: workflowExecutionLogs.executionData,
-      workflowSummary: workflowExecutionLogs.workflowSummary,
     })
     .from(workflowExecutionLogs)
     .where(
@@ -328,13 +318,6 @@ export async function terminalizeWorkflowExecution(
     import('@/lib/workflows/human-in-the-loop/service'),
   ])
   const { completeWorkflowCheckpointChild, readWorkflowCheckpointSnapshot } = checkpoints
-  const workflowId =
-    row.workflowId ??
-    (typeof row.payload.workflowId === 'string'
-      ? row.payload.workflowId
-      : (existingLog?.workflowSummary as { id?: string } | undefined)?.id)
-  if (!workflowId) return
-
   const snapshot =
     row.source === 'human_in_the_loop' || row.payload.resumeExecutionId
       ? await readWorkflowCheckpointSnapshot(executionId)
@@ -349,7 +332,7 @@ export async function terminalizeWorkflowExecution(
     : null
 
   const loggingSession = new LoggingSession(
-    workflowId,
+    row.workflowId,
     executionId,
     snapshot
       ? snapshot.triggerType === 'api-endpoint'
@@ -439,14 +422,6 @@ export async function cancelPendingExecutionDescendants(
   })
 }
 
-function isLocalResume(row: PendingExecutionClaim) {
-  return (
-    row.billingScopeType === 'local' &&
-    row.executionType === 'workflow' &&
-    row.source === 'human_in_the_loop'
-  )
-}
-
 async function recoverPendingExecutionCheckpoint(row: PendingExecutionClaim) {
   if (!isWorkflowPendingExecution(row)) return false
   const { recoverWorkflowCheckpointSegment } = await import(
@@ -454,7 +429,6 @@ async function recoverPendingExecutionCheckpoint(row: PendingExecutionClaim) {
   )
   if (
     await recoverWorkflowCheckpointSegment({
-      localResume: isLocalResume(row) ? row : undefined,
       executionId:
         typeof row.payload.resumeExecutionId === 'string' ? row.payload.resumeExecutionId : row.id,
       userId: row.userId,

@@ -198,7 +198,7 @@ export async function GET(request: NextRequest) {
               .limit(1)
             if (!accountedLog) continue
             const { billing } = accountedLog.executionData as { billing: ExecutionBilling }
-            if (billing.context && hasUnsettledWorkflowUsage(accountedLog))
+            if (billing.context && hasUnsettledWorkflowUsage(billing))
               throw new Error('Workflow has unsettled recorded usage')
             await deleteExecutionLogAssets(accountedLog)
             const deleted = await db

@@ -5,6 +5,7 @@ import type Stripe from 'stripe'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { getStripeCustomerDefaultPaymentMethodId } from '@/lib/billing/stripe-customers'
+import { stripeId } from '@/lib/billing/subscriptions/utils'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierUsageAllowanceUsd,
@@ -43,7 +44,7 @@ export async function createAndFinalizeOverageInvoice(
     metadata: Record<string, string>
     invoiceId?: string
   }
-): Promise<string> {
+) {
   // Standalone invoices can be created long after the captured usage period ends.
   const { billingPeriod } = params.metadata
   const [, subscriptionId, start] = /^([^:]+):([^Z]+Z):/.exec(billingPeriod) ?? []
@@ -51,8 +52,7 @@ export async function createAndFinalizeOverageInvoice(
   if (subscriptionId !== params.stripeSubscriptionId || !Number.isFinite(gte))
     throw new Error('Invalid overage billing period')
   const stripeSub = await stripe.subscriptions.retrieve(subscriptionId)
-  const method = stripeSub.default_payment_method
-  let defaultPaymentMethod = typeof method === 'string' ? method : method?.id
+  let defaultPaymentMethod = stripeId(stripeSub.default_payment_method)
   if (!defaultPaymentMethod) {
     try {
       const customer = await stripe.customers.retrieve(params.customerId)
@@ -63,8 +63,7 @@ export async function createAndFinalizeOverageInvoice(
     }
   }
 
-  const customer =
-    typeof stripeSub.customer === 'string' ? stripeSub.customer : stripeSub.customer.id
+  const customer = stripeId(stripeSub.customer)
   if (customer !== params.customerId)
     throw new Error('Overage subscription Customer does not match')
   const finish = async (invoice: Stripe.Invoice) => {
@@ -74,7 +73,7 @@ export async function createAndFinalizeOverageInvoice(
       !invoice.id ||
       !Number.isSafeInteger(amount) ||
       amount < 0 ||
-      (typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id) !== customer
+      stripeId(invoice.customer) !== customer
     )
       throw new Error('Overage invoice identity or amount does not match')
     if (invoice.status === 'void') throw new Error('Overage invoice is not finalized')

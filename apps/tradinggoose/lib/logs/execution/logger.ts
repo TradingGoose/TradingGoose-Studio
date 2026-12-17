@@ -321,8 +321,7 @@ export class ExecutionLogger {
   /** Settle cumulative work, never execution state. Caller-owned transactions notify after commit. */
   async settleWorkflowExecutionUsage(
     executionId: string,
-    transaction?: UsageTransaction,
-    functionActorId?: string
+    transaction?: UsageTransaction
   ): Promise<UsageReceipt | undefined> {
     const settle = async (tx: UsageTransaction): Promise<UsageReceipt | undefined> => {
       const [row] = await tx
@@ -331,13 +330,9 @@ export class ExecutionLogger {
         .where(eq(workflowExecutionLogs.executionId, executionId))
         .limit(1)
         .for('update')
-      // A measured Function can outlive its parent log. Its own receipt still owns the charge.
-      if (!row && functionActorId) return
       if (!row) throw new Error(`Workflow log not found for execution ${executionId}`)
       const data = row.executionData as Record<string, any>
       const actor = readExecutionActorUserId(data)
-      if (functionActorId && actor !== functionActorId)
-        throw new Error('Workflow function billing receipt not found')
       const billing: ExecutionBilling = data.billing
       const context = restoreBillingContext(billing.context)
       const quote = billing.quote!

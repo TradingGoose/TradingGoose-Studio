@@ -3,7 +3,6 @@ import { createLogger } from '@/lib/logs/console/logger'
 import { resolveE2BServiceConfig } from '@/lib/system-services/runtime'
 
 export interface E2BExecutionRequest {
-  beforeRun?: () => Promise<void>
   code: string
   timeoutMs: number
   template?: string
@@ -205,7 +204,7 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
 }
 
 export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecutionResult> {
-  const { code, timeoutMs, beforeRun } = req
+  const { code, timeoutMs } = req
   const template = req.template?.trim() || undefined
   const scope = req.userScope?.trim() || undefined
   const { apiKey, maxConcurrentWarmSandboxes, keepWarmCapMs } = await resolveE2BServiceConfig()
@@ -226,7 +225,6 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
   if (keepWarmMs <= 0) {
     const sandbox = await createSandbox(template, apiKey)
     try {
-      await beforeRun?.()
       return parseExecution(sandbox.sandboxId, await run(sandbox))
     } finally {
       try {
@@ -254,7 +252,6 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
     try {
       if (!warmEntries.has(entry)) continue
       clearTimeout(entry.killTimer)
-      await beforeRun?.()
       let execution: Execution
       try {
         execution = await run(sandbox)

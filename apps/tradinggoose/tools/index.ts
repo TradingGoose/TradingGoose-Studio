@@ -359,7 +359,7 @@ export async function executeTool(
   skipPostProcess = false,
   executionContext?: ExecutionContext,
   options?: ToolExecutionOptions
-): Promise<ToolResponse & { requestId?: string }> {
+): Promise<ToolResponse> {
   const toolId = typeof toolOrId === 'string' ? toolOrId : toolOrId.id
   // Capture start time for precise timing
   const startTime = new Date()
@@ -620,7 +620,6 @@ export async function executeTool(
     const duration = endTime.getTime() - startTime.getTime()
     return {
       success: false,
-      ...(typeof error?.requestId === 'string' ? { requestId: error.requestId } : {}),
       output: { ...errorDetails, ...getFailureAccounting(error) },
       error: errorMessage,
       timing: {
@@ -782,8 +781,6 @@ async function executeToolRequest(
       }
 
       const errorToTransform = createTransformedErrorFromErrorInfo(errorInfo, tool.errorExtractor)
-      if (typeof errorData?.requestId === 'string')
-        Object.assign(errorToTransform, { requestId: errorData.requestId })
 
       logger.error(`[${requestId}] Internal API error for ${toolId}:`, {
         status: errorInfo.status,
@@ -850,8 +847,7 @@ async function executeToolRequest(
     if (error?.name !== 'AbortError') throwIfToolRequestAborted(requestSignal?.signal)
     const message = error instanceof Error ? error.message : String(error)
     logger.error(`[${requestId}] Internal request error for ${toolId}:`, { error: message })
-    if (typeof error?.requestId !== 'string' && isBodySizeLimitError(message))
-      throw new Error(BODY_SIZE_LIMIT_ERROR_MESSAGE)
+    if (isBodySizeLimitError(message)) throw new Error(BODY_SIZE_LIMIT_ERROR_MESSAGE)
     throw error
   } finally {
     requestSignal?.cleanup()

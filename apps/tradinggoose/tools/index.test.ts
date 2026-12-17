@@ -1144,37 +1144,27 @@ describe('Centralized Error Handling', () => {
   })
 
   it.each(['function', 'custom'])(
-    'preserves %s invocation errors and IDs through recovery',
+    'runs a %s tool in its workflow scope and returns the result',
     async (kind) => {
       const code = 'return 1'
       const parameters = { type: 'object', properties: { code: { type: 'string' } } }
       const custom = { code, title: 'Custom', schema: { function: { parameters } } }
       const tool =
         kind === 'function' ? tools.function_execute : createToolConfig(custom, 'custom_fixture')
-      const params = { code, _context: { userId: 'actor', workspaceId: 'workspace' } }
-      for (const error of ['Accounting failed', 'payload too large']) {
-        const requestId = 'measured-id'
-        const fetch = vi
-          .fn()
-          .mockResolvedValueOnce(
-            Response.json({ success: false, requestId, error }, { status: 500 })
-          )
-          .mockResolvedValueOnce(
-            Response.json({ success: true, requestId, output: { result: 1, stdout: '' } })
-          )
-        vi.stubGlobal('fetch', fetch)
-        const failed = await executeTool(tool, params)
-        expect(failed).toMatchObject({ success: false, requestId, error })
-        const recovered = await executeTool(tool, {
-          ...params,
-          _context: { ...params._context, requestId: failed.requestId },
-        })
-        expect(recovered).toMatchObject({ success: true, requestId })
-        expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({
-          requestId,
-          workspaceId: 'workspace',
-        })
-      }
+      const fetch = vi
+        .fn()
+        .mockResolvedValue(Response.json({ success: true, output: { result: 1, stdout: '' } }))
+      vi.stubGlobal('fetch', fetch)
+      const response = await executeTool(tool, {
+        code,
+        _context: { userId: 'actor', workspaceId: 'workspace', workflowId: 'workflow' },
+      })
+      expect(response.success).toBe(true)
+      expect(response.output).toEqual(kind === 'function' ? { result: 1, stdout: '' } : 1)
+      expect(fetch).toHaveBeenCalledOnce()
+      const body = JSON.parse(fetch.mock.calls[0][1].body)
+      expect(body).toMatchObject({ workflowId: 'workflow', isCustomTool: kind === 'custom' })
+      expect(body).not.toHaveProperty('workspaceId')
     }
   )
 

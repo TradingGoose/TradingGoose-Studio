@@ -40,15 +40,10 @@ import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { getBillingCustomerId } from '@/lib/billing/stripe-customers'
+import { getBillingCustomerId, reconcileNativeCheckout } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
-import { BILLING_ACTIVE_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import {
-  getBillingTierById,
-  isFreeBillingTier,
-  type SubscriptionWithTier,
-} from '@/lib/billing/tiers'
-import type { UsageMetadata } from '@/lib/billing/usage-accrual'
+import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
+import { getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
@@ -58,9 +53,10 @@ import {
 import {
   handleStripeSubscriptionDeleted,
   handleSubscriptionCreated,
-  isTerminalSubscription,
   lockOrganizationBillingAccount,
   lockSubscriptionCatalog,
+  StaleEntitledSubscriptionError,
+  wakeSubscriptionTeam,
 } from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { addVerifiedUserEmailToAudience, sendEmail } from '@/lib/email/mailer'
@@ -540,50 +536,6 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
 }
 
 const nativeStripePlugin = stripePlugin()
-const isActiveOrTrialing = (status: string | null) =>
-  BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
-
-async function prepareCheckout(
-  stripe: Stripe,
-  customer: string,
-  referenceId: string,
-  current: SubscriptionWithTier | null
-) {
-  const { subscription } = schema
-  const { id, stripeSubscriptionId, status } = subscription
-  const records = await db
-    .select({ id, stripeSubscriptionId, status })
-    .from(subscription)
-    .where(eq(subscription.referenceId, referenceId))
-  if (!records.length) return
-  const byId = new Map(records.map((row) => [row.id, row]))
-  const nativeRow = (metadata: Stripe.Metadata | null) =>
-    metadata?.referenceId === referenceId && byId.get(metadata.subscriptionId)
-  const { sessions } = stripe.checkout
-  const page = { customer, limit: 100 }
-  for await (const session of sessions.list({ ...page, status: 'open' })) {
-    if (session.mode !== 'subscription' || !nativeRow(session.metadata)) continue
-    try {
-      await sessions.expire(session.id)
-    } catch (error) {
-      if ((await sessions.retrieve(session.id)).status !== 'expired') throw error
-    }
-  }
-  // A replacement can complete against the same native row before either webhook arrives.
-  for await (const sub of stripe.subscriptions.list(page)) {
-    const row = nativeRow(sub.metadata)
-    if (!row || isTerminalSubscription(sub)) continue
-    if (row.stripeSubscriptionId === sub.id) {
-      if (isActiveOrTrialing(row.status) && isActiveOrTrialing(sub.status)) continue
-      if (row.status === 'unpaid' && sub.status === 'unpaid') continue
-    } else if (sub.status === 'unpaid' && current?.referenceType === 'user') {
-      const retained = (current.metadata as UsageMetadata | null)?.usageSettlements
-      if (Object.values(retained ?? {}).some((r) => r.subscription.stripeSubscriptionId === sub.id))
-        continue
-    }
-    return reject(409, 'A subscription for this account is awaiting confirmation')
-  }
-}
 
 const reject = (status: number, error: string) => Response.json({ error }, { status })
 
@@ -690,7 +642,12 @@ async function prepareSubscriptionUpgrade(
     if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
       await getAuthoritativeSessionFromCtx(ctx)
     if (!price || !customer) return preparedBody
-    return (await prepareCheckout(stripe, customer, referenceId, current)) ?? preparedBody
+    const conflict = await reconcileNativeCheckout(customer, referenceId, {
+      type: 'upgrade',
+      stripe,
+      current,
+    })
+    return conflict ? reject(409, conflict) : preparedBody
   } catch {
     return reject(503, 'Stripe Checkout is unavailable')
   }
@@ -1222,7 +1179,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
   }
 
   try {
-    const { response, send } = await db.transaction(
+    const delivery = db.transaction(
       async (tx) => {
         await lockSubscriptionCatalog(tx)
         // Deletion writes the native row without resolving plans.
@@ -1307,7 +1264,16 @@ export async function handleStripeWebhookWithAuth(request: Request) {
       },
       { isolationLevel: 'serializable' }
     )
-    if (send) await send()
+    // Roll back the stale native write before retrying the wake against committed state.
+    const { response, send } = await delivery.catch((error: unknown) => {
+      if (!(error instanceof StaleEntitledSubscriptionError)) throw error
+      return { response: Response.json({ success: true }), send: undefined }
+    })
+    try {
+      if (send) await send()
+    } finally {
+      if (event.type !== 'customer.subscription.deleted') await wakeSubscriptionTeam(event)
+    }
     return response
   } catch (error) {
     if (error instanceof Response) return error

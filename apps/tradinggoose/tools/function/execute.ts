@@ -3,9 +3,8 @@ import type { CodeExecutionInput, CodeExecutionOutput } from '@/tools/function/t
 import type { ToolConfig } from '@/tools/types'
 
 export function functionRequestScope(context: Record<string, unknown> = {}) {
-  const { requestId, userId, workflowId, workspaceId, isDeployedContext } = context
+  const { userId, workflowId, workspaceId, isDeployedContext } = context
   return {
-    requestId,
     userId,
     ...(typeof workflowId === 'string' && workflowId
       ? { workflowId }
@@ -16,10 +15,7 @@ export function functionRequestScope(context: Record<string, unknown> = {}) {
   }
 }
 
-export const functionExecuteTool: ToolConfig<
-  CodeExecutionInput & { _context?: { requestId?: string } },
-  CodeExecutionOutput
-> = {
+export const functionExecuteTool: ToolConfig<CodeExecutionInput, CodeExecutionOutput> = {
   id: 'function_execute',
   name: 'Function Execute',
   description:
@@ -108,7 +104,6 @@ export const functionExecuteTool: ToolConfig<
     if (!result.success) {
       return {
         success: false,
-        requestId: result.requestId,
         output: {
           result: null,
           stdout: result.output?.stdout || '',
@@ -119,7 +114,6 @@ export const functionExecuteTool: ToolConfig<
 
     return {
       success: true,
-      requestId: result.requestId,
       output: {
         result: result.output.result,
         stdout: result.output.stdout,

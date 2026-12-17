@@ -12,15 +12,12 @@ import {
   restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
-import type { ExecutionBilling } from '@/lib/logs/execution/logging-factory'
+import type { InferenceFacts } from '@/lib/mastra/result'
 import { type NativeCost, type NativeUsage, resultAccounting } from '@/lib/mastra/usage'
 
-// Renew every 30s and abort one interval before the 90s crash expiry.
-const REQUEST_RENEWAL_MS = 30_000
 const copilotPurposes = new Set(['copilot', 'title', 'wand'])
 
 export interface ModelUsageScope {
-  requestLease?: AbortController & { stop?: (attemptId?: string) => void }
   billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   funding: 'byok' | 'account'
@@ -61,11 +58,10 @@ export async function assertModelUsageAllowed(scope: ModelUsageScope) {
 async function writeWorkflowModelUsage(
   scope: ModelUsageScope,
   attemptId: string,
-  result?: { usage: NativeUsage; cost: NativeCost } | 'renew'
+  completed?: { usage: NativeUsage; cost: NativeCost }
 ) {
   const { workflowId, workspaceId, executionId } = scope
   if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
-  const owner = scope.requestLease?.stop
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -73,7 +69,7 @@ async function writeWorkflowModelUsage(
       .where(
         and(
           // Deletion clears the FK, but an admitted attempt still owns its completion.
-          result ? undefined : eq(workflowExecutionLogs.workflowId, workflowId),
+          completed ? undefined : eq(workflowExecutionLogs.workflowId, workflowId),
           eq(workflowExecutionLogs.workspaceId, workspaceId),
           eq(workflowExecutionLogs.executionId, executionId),
           sql`${workflowExecutionLogs.executionData}->'environment'->>'userId' = ${scope.actorUserId}`
@@ -84,37 +80,26 @@ async function writeWorkflowModelUsage(
     if (!execution) return
     const data = (execution.executionData ?? {}) as Record<string, any>
     const billing = data.billing ?? {}
-    const nativeUsage: NonNullable<ExecutionBilling['nativeUsage']> = billing.nativeUsage ?? {}
+    const nativeUsage: Record<string, InferenceFacts> = billing.nativeUsage ?? {}
     const previous = Object.hasOwn(nativeUsage, attemptId) ? nativeUsage[attemptId] : undefined
     // Completion can upgrade an owned attempt after cancellation, but cannot admit new work then.
-    if (!previous && (result || execution.endedAt)) return
+    if (!previous && (completed || execution.endedAt)) return
     if (
       previous &&
       (previous.model !== scope.model ||
         (previous.cost?.accountCost === null) !== (scope.funding === 'byok'))
     )
       throw new Error('Native workflow usage identity changed')
-    if (previous && Object.hasOwn(previous, 'tokens')) {
-      // Renewal can see committed tokens before the completion caller receives its acknowledgement.
-      if (result === 'renew') scope.requestLease?.stop?.(attemptId)
+    if (previous && Object.hasOwn(previous, 'tokens'))
       return { cost: previous.cost!, needsSettlement: Boolean(execution.endedAt || data.pause) }
-    }
-    if (
-      result === 'renew' &&
-      (owner !== scope.requestLease?.stop ||
-        (previous?.pendingUntil ?? 0) <= Date.now() + REQUEST_RENEWAL_MS)
-    )
-      return
-    const completed = result === 'renew' ? undefined : result
     const cost: NativeCost = {
       ...(completed?.cost ?? { status: 'unavailable' }),
       ...(scope.funding === 'byok' ? { accountCost: null } : {}),
     }
-    const pendingUntil = completed ? undefined : Date.now() + 3 * REQUEST_RENEWAL_MS
-    const facts = {
+    const facts: InferenceFacts = {
       model: scope.model,
       cost,
-      ...(completed ? { tokens: resultAccounting(completed.usage).tokens } : { pendingUntil }),
+      ...(completed ? { tokens: resultAccounting(completed.usage).tokens } : {}),
       generatedFields: completed ? ['model', 'tokens', 'cost'] : ['model', 'cost'],
     }
     await tx
@@ -126,11 +111,10 @@ async function writeWorkflowModelUsage(
         },
       })
       .where(eq(workflowExecutionLogs.id, execution.id))
-    return { cost, pendingUntil, needsSettlement: Boolean(execution.endedAt || data.pause) }
+    return { cost, needsSettlement: Boolean(execution.endedAt || data.pause) }
   })
-  if (result === 'renew') return observation
-  if (result) scope.requestLease?.stop?.(attemptId)
-  if (!result && !observation) throw new Error('Workflow execution is not accepting model requests')
+  if (!completed && !observation)
+    throw new Error('Workflow execution is not accepting model requests')
   // Commit observations before billing: a ledger outage must not erase completed usage.
   if (observation?.needsSettlement) {
     const { executionLogger } = await import('@/lib/logs/execution/logger')
@@ -141,41 +125,7 @@ async function writeWorkflowModelUsage(
 
 /** Refused workflow admissions throw; unscoped requests return false. */
 export async function beginWorkflowModelUsage(scope: ModelUsageScope, attemptId: string) {
-  const lease = scope.requestLease
-  lease?.signal.throwIfAborted()
-  lease?.stop?.()
-  const receipt = await writeWorkflowModelUsage(scope, attemptId)
-  if (!receipt || !lease) return Boolean(receipt)
-  let renewal: ReturnType<typeof setTimeout>
-  let deadline: ReturnType<typeof setTimeout>
-  const stop = (id = attemptId) => {
-    if (id !== attemptId) return
-    clearTimeout(renewal)
-    clearTimeout(deadline)
-    lease.stop = undefined
-  }
-  const lost = (cause?: unknown) => {
-    if (lease.stop !== stop) return
-    stop()
-    lease.abort(new Error('Workflow model request lease lost', { cause }))
-  }
-  const arm = (until = 0) => {
-    if (lease.stop !== stop) return
-    const abortAt = until - REQUEST_RENEWAL_MS
-    if (Date.now() >= abortAt) return lost()
-    clearTimeout(deadline)
-    deadline = setTimeout(lost, abortAt - Date.now()).unref()
-    renewal = setTimeout(() => {
-      writeWorkflowModelUsage(scope, attemptId, 'renew').then(
-        (row) => (Date.now() < abortAt ? arm(row?.pendingUntil) : lost()),
-        lost
-      )
-    }, REQUEST_RENEWAL_MS).unref()
-  }
-  lease.stop = stop
-  arm(receipt.pendingUntil)
-  lease.signal.throwIfAborted()
-  return true
+  return Boolean(await writeWorkflowModelUsage(scope, attemptId))
 }
 
 /** Owned workflow observations settle through their log; other calls accrue directly. */

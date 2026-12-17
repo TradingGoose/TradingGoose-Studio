@@ -1,7 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { OrganizationTransaction } from '@/lib/organization/admission'
 import {
-  assertOrganizationCanBeDeleted,
   assertWorkspaceBillingOwnerCanBeRemoved,
   assertWorkspaceBillingOwnerRetainsAdminAccess,
   updateWorkspaceBillingOwner,
@@ -34,11 +32,7 @@ describe('workspace billing owner helpers', () => {
       from: () => ({
         where: () => {
           const rows = results.shift() ?? []
-          return Object.assign([...rows], {
-            limit: () => rows,
-            for: () => rows,
-            orderBy: () => ({ for: () => rows }),
-          })
+          return { limit: () => rows, for: () => rows }
         },
       }),
     }),
@@ -137,23 +131,6 @@ describe('workspace billing owner helpers', () => {
     await expect(changeUser('other', 'team')).rejects.toThrow('original owner')
     expect(f.drain).not.toHaveBeenCalled()
     expect(tx.update).not.toHaveBeenCalled()
-  })
-
-  it('blocks deleting an organization while workspaces are still billed to it', async () => {
-    results.push([{ id: 'workspace-1' }])
-
-    await expect(
-      assertOrganizationCanBeDeleted('org-1', tx as unknown as OrganizationTransaction)
-    ).rejects.toThrow('Cannot delete an organization while workspaces are billed to it')
-  })
-
-  it('blocks deleting an organization while it still has a billing subscription', async () => {
-    results.push([])
-    results.push([{ id: 'team' }], [{ referenceType: 'organization', status: 'active' }])
-
-    await expect(
-      assertOrganizationCanBeDeleted('org-1', tx as unknown as OrganizationTransaction)
-    ).rejects.toThrow('Cannot delete an organization while it still has a billing subscription')
   })
 
   it('blocks downgrading the workspace billing owner away from admin', async () => {

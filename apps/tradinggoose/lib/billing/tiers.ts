@@ -282,11 +282,8 @@ export function getSubscriptionBillingScope(
   }
 }
 
-export async function getBillingTierById(
-  id: string,
-  store: Pick<typeof db, 'select'> = db
-): Promise<BillingTierRecord | null> {
-  const rows = await store
+export async function getBillingTierById(id: string): Promise<BillingTierRecord | null> {
+  const rows = await db
     .select()
     .from(systemBillingTier)
     .where(eq(systemBillingTier.id, id))

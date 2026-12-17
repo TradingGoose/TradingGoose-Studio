@@ -747,17 +747,16 @@ describe('pending execution worker', () => {
   })
 
   it.each([
-    ['Permission revoked', 500, 'workflow-1', undefined],
-    ['Workflow execution was cancelled', 500, null, 'workflow-1'],
-    ['Workflow execution was cancelled', 0, null, undefined],
+    ['Permission revoked', 500],
+    ['Workflow execution was cancelled', 500],
+    ['Workflow execution was cancelled', 0],
   ] as const)(
     'restores active duration and functional prior work once after multiple pauses: %s (%sms current attempt)',
-    async (message, durationMs, workflowId, savedWorkflowId) => {
+    async (message, durationMs) => {
       const row = processingRow({
-        workflowId,
         id: 'original:resume:2',
         source: 'human_in_the_loop',
-        payload: { resumeExecutionId: 'original', workflowId: savedWorkflowId },
+        payload: { resumeExecutionId: 'original' },
       })
       const { LoggingSession } = await vi.importActual<
         typeof import('@/lib/logs/execution/logging-session')
@@ -767,9 +766,7 @@ describe('pending execution worker', () => {
           params
         )
       )
-      mocks.logLimit.mockResolvedValueOnce([
-        { id: 'original-log', endedAt: null, workflowSummary: { id: 'workflow-1' } },
-      ])
+      mocks.logLimit.mockResolvedValueOnce([{ id: 'original-log', endedAt: null }])
       mocks.readWorkflowCheckpointSnapshot.mockResolvedValueOnce({
         triggerType: 'manual',
         executor: {
