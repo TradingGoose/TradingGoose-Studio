@@ -10,6 +10,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { checkInternalAuth } from '@/lib/auth/hybrid'
 import { verifyInternalTokenDetailed } from '@/lib/auth/internal-token'
 import { beginWorkflowModelUsage, recordModelUsage } from '@/lib/billing/model-usage'
+import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
 import { type BillingTierRecord, getSubscriptionBillingScope } from '@/lib/billing/tiers'
 import {
   accrueUserUsageCost,
@@ -752,6 +753,53 @@ const sendInvoice = {
   days_until_due: 14,
   default_payment_method: null,
 }
+
+it.each(
+  ['send_invoice', 'charge_automatically'].flatMap((method) =>
+    ['threshold', 'final'].map((path) => ({ method, path }))
+  )
+)(
+  'retries an open $method $path invoice on its original terms after a subscription change',
+  async ({ method, path }) => {
+    const billingContext = teamContext('pooled', '15')
+    const threshold = path === 'threshold'
+    const settle = threshold
+      ? () => checkAndBillOverageThreshold({ userId: 'actor', billingContext, strict: true })
+      : cancel
+    const manual = method === 'send_invoice'
+    if (manual) f.retrieve.mockResolvedValueOnce(sendInvoice)
+    f.failure = 'finalize acknowledgement'
+    await expect(settle()).rejects.toThrow('finalize acknowledgement')
+    const [invoice] = structuredClone(f.invoices)
+    const billingPeriod = usagePeriodKey(billingContext.subscription)
+    expect(invoice).toMatchObject({
+      customer: 'cus',
+      collection_method: method,
+      status: 'open',
+      metadata: { subscriptionId: 'sub_old', billingPeriod },
+    })
+    if (!manual) {
+      f.retrieve.mockResolvedValue(sendInvoice)
+      f.failure = 'payment'
+      await expect(settle()).rejects.toThrow('payment failed')
+      if (threshold)
+        expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe('0')
+      else expect(receipt().settled).toBe(false)
+    }
+    await settle()
+    await settle()
+    expect(f.invoices).toEqual([
+      manual ? invoice : { ...invoice, status: 'paid', auto_advance: false },
+    ])
+    expect(f.items).toMatchObject([
+      { invoice: invoice.id, customer: 'cus', metadata: invoice.metadata, amount: 1000 },
+    ])
+    expect(f.calls.filter((call) => call === 'pay')).toHaveLength(manual ? 0 : 1)
+    if (threshold) expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe(10)
+    else expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_0', billedOverage: 10 })
+  }
+)
+
 it.each([true, false])(
   'honors the recorded balance after invoice void (acknowledged=%s)',
   async (acknowledged) => {

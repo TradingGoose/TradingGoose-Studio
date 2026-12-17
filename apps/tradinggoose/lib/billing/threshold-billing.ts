@@ -102,7 +102,7 @@ export async function createAndFinalizeOverageInvoice(
       invoice = await stripe.invoices.update(invoice.id, { auto_advance: true })
     if (invoice.status !== 'open' && invoice.status !== 'paid')
       throw new Error('Overage invoice is not finalized')
-    if (stripeSub.collection_method !== 'send_invoice') {
+    if (invoice.collection_method !== 'send_invoice') {
       if (invoice.status === 'open')
         invoice = await stripe.invoices.pay(invoice.id!, { payment_method: defaultPaymentMethod })
       if (invoice.status !== 'paid') throw new Error('Overage invoice payment is unresolved')
