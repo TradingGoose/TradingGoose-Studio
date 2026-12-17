@@ -225,6 +225,33 @@ describe('Subscription billing subject', () => {
     }
   )
 
+  it('hides Add Payment Method on an editable default without a subscription or Price', async () => {
+    const current = tier('tier-default', 'Default', 'user', {
+      isDefault: true,
+      monthlyPriceUsd: 0,
+      hasStripeMonthlyPriceId: false,
+      canEditUsageLimit: true,
+    })
+    mocks.publicTiers = [current]
+    const data = { ...personal, isPaid: false, tier: current, hasPaymentMethodOnFile: false }
+    mocks.personalBilling = { data: { ...data, stripeSubscriptionId: null } }
+    render()
+    expect(container.textContent).toContain('Default')
+    expect(container.textContent).not.toContain('Add Payment Method')
+    expect(container.textContent).not.toContain('Activate PAYG')
+
+    mocks.personalBilling = { data }
+    render()
+    const alert = vi.fn()
+    vi.stubGlobal('alert', alert)
+    vi.stubGlobal('fetch', async () => Response.json({}, { status: 500 }))
+    const badge = [...container.querySelectorAll('div')].find(
+      (element) => element.textContent === 'Add Payment Method'
+    )
+    await act(async () => badge!.click())
+    expect(alert).toHaveBeenCalledWith('Failed to open billing portal')
+  })
+
   it.each(['fetch', 'body'])('ignores team portal cancellation during %s', async (stage) => {
     const controller = new AbortController()
     const abort = async () => {

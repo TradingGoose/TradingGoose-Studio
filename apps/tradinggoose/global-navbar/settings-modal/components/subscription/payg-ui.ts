@@ -44,7 +44,11 @@ export function getPersonalPaygUiState(params: {
   }
 
   if (!params.hasPaymentMethodOnFile) {
-    return { primaryAction: 'add_payment_method', showBadge, showUsageLimitControl: false }
+    return {
+      primaryAction: 'add_payment_method',
+      showBadge: showBadge && params.hasStripeSubscription,
+      showUsageLimitControl: false,
+    }
   }
 
   if (params.canEditUsageLimit) {
