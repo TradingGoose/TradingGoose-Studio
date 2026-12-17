@@ -800,9 +800,14 @@ it.each(
   }
 )
 
-it.each([true, false])(
-  'honors the recorded balance after invoice void (acknowledged=%s)',
-  async (acknowledged) => {
+it.each([
+  [true, 0],
+  [false, 0],
+  [true, 2],
+  [false, 2],
+] as const)(
+  'counts a voided manual invoice once (acknowledged=%s, late usage=%s)',
+  async (acknowledged, cost) => {
     f.retrieve.mockResolvedValue(sendInvoice)
     if (acknowledged) await cancel()
     else {
@@ -811,25 +816,164 @@ it.each([true, false])(
     }
     expect(f.invoices[0].status).toBe('open')
     f.invoices[0].status = 'void'
-    Object.assign(receipt(), { currentPeriodCost: 15, settled: false })
-    if (!acknowledged) {
-      await expect(cancel()).rejects.toThrow('not finalized')
-      expect(receipt().settled).toBe(false)
-      expect(f.items).toHaveLength(1)
-      return
+    const original = structuredClone(f.invoices[0])
+    if (cost) {
+      await accrueUserUsageCost({
+        userId: 'actor',
+        billingContext: {
+          ...actorContext(),
+          subscription: receipt().subscription,
+          workspaceId: null,
+          rates: { workflowExecutionChargeUsd: 0, functionExecutionChargeUsd: 0 },
+        },
+        cost,
+        reason: 'late',
+        skipThresholdBilling: true,
+      })
+      if (acknowledged) stripe.invoices.list.mockReturnValueOnce([])
     }
-    stripe.invoices.list.mockReturnValueOnce([])
     await cancel()
-    expect(stripe.invoices.retrieve).toHaveBeenCalledExactlyOnceWith('in_0')
-    expect(f.items.map((i) => i.amount)).toEqual([800, 200])
-    expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })
+    await cancel()
+    if (acknowledged && cost)
+      expect(stripe.invoices.retrieve).toHaveBeenCalledExactlyOnceWith('in_0')
+    expect(f.invoices[0]).toEqual(original)
+    expect(f.invoices).toHaveLength(cost ? 2 : 1)
+    expect(f.items.map((i) => i.amount)).toEqual(cost ? [800, 200] : [800])
+    expect(receipt()).toMatchObject({ settled: true, billedOverage: 8 + cost })
+    expect(f.calls).not.toContain('pay')
   }
 )
+
+it.each(['open', 'void', 'paid'].flatMap((status) => [2, 3].map((seats) => ({ status, seats }))))(
+  'retains a recovered $status threshold invoice after increasing to $seats pooled seats',
+  async ({ status, seats }) => {
+    const billingContext = teamContext('pooled', '15')
+    const manual = status !== 'paid'
+    if (manual) f.retrieve.mockResolvedValue(sendInvoice)
+    f.failure = manual ? 'finalize acknowledgement' : 'payment acknowledgement'
+    await expect(
+      checkAndBillOverageThreshold({ userId: 'actor', billingContext, strict: true })
+    ).rejects.toThrow('acknowledgement')
+    if (status === 'void') f.invoices[0].status = 'void'
+    const original = structuredClone(f.invoices[0])
+    f.tables.subscription[0].seats = seats
+    await cancel()
+    const recovered = { settled: true, invoiceId: 'in_0', billedOverage: 10 }
+    expect.soft(receipt()).toMatchObject(recovered)
+    const accrue = (cost: number) =>
+      accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' })
+    await accrue(1)
+    await cancel()
+    expect(receipt()).toMatchObject(recovered)
+    expect(f.invoices).toEqual([original])
+    await accrue(seats === 2 ? 6.004 : 11.004)
+    await cancel()
+    expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_1' })
+    expect(receipt().billedOverage).toBeCloseTo(12.004, 5)
+    expect(f.invoices[0]).toEqual(original)
+    expect(f.items.map((item) => item.amount)).toEqual([1000, 200])
+    expect(f.calls.filter((call) => call === 'pay')).toHaveLength(manual ? 0 : 2)
+  }
+)
+
+it.each(['5', '15'])(
+  'closes zero recalculated overage without inventing an invoice at $%s usage',
+  async (cost) => {
+    teamContext('pooled', cost)
+    f.tables.subscription[0].seats = 3
+    await cancel()
+    expect(stripe.invoices.list).toHaveBeenCalledTimes(cost === '5' ? 0 : 1)
+    expect(receipt()).toMatchObject({ settled: true, billedOverage: 0 })
+    expect(receipt().invoiceId).toBeUndefined()
+    expect(f.invoices).toEqual([])
+  }
+)
+
+it.each(['open', 'void'])(
+  'keeps an unpaid %s automatic invoice unresolved at zero recalculated overage',
+  async (status) => {
+    const billingContext = teamContext('pooled', '15')
+    f.failure = 'payment'
+    await expect(
+      checkAndBillOverageThreshold({ userId: 'actor', billingContext, strict: true })
+    ).rejects.toThrow('payment failed')
+    f.tables.subscription[0].seats = 3
+    f.invoices[0].status = status
+    f.failure = 'payment'
+    await expect(cancel()).rejects.toThrow(
+      status === 'open' ? 'payment failed' : 'payment is unresolved'
+    )
+    expect(receipt()).toMatchObject({ settled: false, billedOverage: 0 })
+    if (status === 'open') {
+      await cancel()
+      await cancel()
+      expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_0', billedOverage: 10 })
+    }
+    expect(f.invoices).toHaveLength(1)
+    expect(f.items.map((item) => item.amount)).toEqual([1000])
+    expect(f.calls.filter((call) => call === 'pay')).toHaveLength(status === 'open' ? 1 : 0)
+  }
+)
+
+it('applies the threshold to the remainder after a voided manual invoice', async () => {
+  const billingContext = teamContext('pooled', '15')
+  const check = () =>
+    checkAndBillOverageThreshold({ userId: 'actor', billingContext, strict: true })
+  f.retrieve.mockResolvedValueOnce(sendInvoice)
+  f.failure = 'finalize acknowledgement'
+  await expect(check()).rejects.toThrow('finalize acknowledgement')
+  f.invoices[0].status = 'void'
+  const charge = (cost: number) =>
+    accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' })
+  await charge(2)
+  await check()
+  expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe(10)
+  await charge(8)
+  await check()
+  expect(f.items.map((i) => i.amount)).toEqual([1000, 1000])
+  expect(f.invoices.map((i) => i.status)).toEqual(['void', 'paid'])
+  expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe(20)
+})
+
+it.each([
+  'automatic void',
+  'customer',
+  'subscriptionId',
+  'billingPeriod',
+  'settlementKey',
+  'totalCents',
+  'missing line',
+  'line key',
+  'line amount',
+])('rejects unverified settlement for %s', async (defect) => {
+  if (defect !== 'automatic void') f.retrieve.mockResolvedValueOnce(sendInvoice)
+  f.failure = 'finalize acknowledgement'
+  await expect(cancel()).rejects.toThrow('finalize acknowledgement')
+  const [invoice] = f.invoices
+  const [line] = f.items
+  invoice.status = 'void'
+  if (defect === 'automatic void') f.retrieve.mockResolvedValue(sendInvoice)
+  else if (defect === 'customer') invoice.customer = 'other'
+  else if (defect === 'missing line') f.items = []
+  else if (defect === 'line key') line.metadata = { ...line.metadata, settlementKey: 'other' }
+  else if (defect === 'line amount') line.amount++
+  else invoice.metadata[defect] = '801'
+  stripe.invoices.list.mockReturnValueOnce([invoice])
+  const before = structuredClone([f.invoices, f.items, f.calls])
+  await expect(cancel()).rejects.toThrow(
+    defect === 'automatic void' ? 'payment is unresolved' : /overage invoice/i
+  )
+  expect(receipt()).toMatchObject({ settled: false, billedOverage: 0 })
+  expect([f.invoices, f.items, f.calls]).toEqual(before)
+})
 
 it('reconciles an ambiguous earlier invoice before charging additional late usage', async () => {
   f.failure = 'invoice acknowledgement'
   await expect(cancel()).rejects.toThrow('failed')
   receipt().currentPeriodCost += 2
+  f.failure = 'invoice acknowledgement'
+  await expect(cancel()).rejects.toThrow('invoice acknowledgement')
+  stripe.invoices.list.mockReturnValueOnce([...f.invoices].reverse())
   await cancel()
   expect(f.items.map((item) => item.amount)).toEqual([800, 200])
   expect(receipt()).toMatchObject({ settled: true, billedOverage: 10 })

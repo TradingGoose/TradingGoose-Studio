@@ -34,6 +34,7 @@ import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
+  readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
@@ -44,6 +45,7 @@ import { getBillingCustomerId, reconcileNativeCheckout } from '@/lib/billing/str
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
 import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
 import { getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
+import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
@@ -1188,13 +1190,24 @@ export async function handleStripeWebhookWithAuth(request: Request) {
           await lockOrganizationBillingAccount(customer, tx)
         // Native updates can select a row by Customer and replace its Stripe ID before the callback.
         const { subscription } = schema
-        const [bound] =
+        const stripeSubscriptionId =
           event.type === 'customer.subscription.updated'
+            ? event.data.object.id
+            : event.type === 'checkout.session.completed' &&
+                event.data.object.mode === 'subscription'
+              ? event.data.object.subscription
+              : null
+        const [bound] =
+          typeof stripeSubscriptionId === 'string'
             ? await tx
-                .select({ id: subscription.id })
+                .select()
                 .from(subscription)
-                .where(eq(subscription.stripeSubscriptionId, event.data.object.id))
+                .where(eq(subscription.stripeSubscriptionId, stripeSubscriptionId))
             : []
+        const effectiveBefore =
+          bound && !(bound.metadata as UsageMetadata | null)?.usageSubscription
+            ? await readEffectiveSubscription(bound, tx)
+            : null
         const lifecycle: {
           pending?: Promise<void>
           send?: () => Promise<void>
@@ -1216,6 +1229,7 @@ export async function handleStripeWebhookWithAuth(request: Request) {
               lifecycle.pending = handleSubscriptionCreated(input, {
                 transaction: tx,
                 establishedId: bound?.id,
+                effectiveBefore,
                 afterCommit: (dispatch) => {
                   lifecycle.send = dispatch
                 },

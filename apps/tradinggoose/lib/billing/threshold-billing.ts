@@ -39,6 +39,7 @@ export async function createAndFinalizeOverageInvoice(
     stripeSubscriptionId: string
     totalCents: number
     billedCents: number
+    thresholdCents?: number
     description: string
     itemDescription: string
     metadata: Record<string, string>
@@ -66,24 +67,34 @@ export async function createAndFinalizeOverageInvoice(
   const customer = stripeId(stripeSub.customer)
   if (customer !== params.customerId)
     throw new Error('Overage subscription Customer does not match')
-  const finish = async (invoice: Stripe.Invoice) => {
-    const metadata = invoice.metadata!
-    const amount = Number(metadata.amountCents)
+  const prefix = `overage:${customer}:${billingPeriod}:`
+  let billed = params.billedCents
+  const finish = async (invoice: Stripe.Invoice, cumulative: number) => {
+    const metadata = invoice.metadata
+    const amount = Number(metadata?.amountCents)
     if (
       !invoice.id ||
+      stripeId(invoice.customer) !== customer ||
+      metadata?.subscriptionId !== subscriptionId ||
+      metadata.billingPeriod !== billingPeriod ||
+      metadata.settlementKey !== prefix + cumulative ||
+      metadata.totalCents !== String(cumulative) ||
       !Number.isSafeInteger(amount) ||
-      amount < 0 ||
-      stripeId(invoice.customer) !== customer
+      amount <= 0 ||
+      amount > cumulative ||
+      (cumulative > billed && amount !== cumulative - billed)
     )
       throw new Error('Overage invoice identity or amount does not match')
-    if (invoice.status === 'void') throw new Error('Overage invoice is not finalized')
     let hasItem = false
     for await (const line of stripe.invoices.listLineItems(invoice.id, { limit: 100 })) {
       if (line.metadata?.settlementKey !== metadata.settlementKey) continue
-      if (line.amount !== amount) throw new Error('Overage invoice amount does not match')
+      if (hasItem || line.invoice !== invoice.id || line.amount !== amount)
+        throw new Error('Overage invoice line does not match')
       hasItem = true
     }
-    if (!hasItem)
+    if (!hasItem) {
+      if (invoice.status !== 'draft')
+        throw new Error('Finalized overage invoice is missing its line')
       await stripe.invoiceItems.create(
         {
           customer,
@@ -95,12 +106,14 @@ export async function createAndFinalizeOverageInvoice(
         },
         { idempotencyKey: metadata.settlementKey }
       )
+    }
     // Keep drafts under our control until the item is attached, then allow native retries.
     if (invoice.status === 'draft')
       invoice = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: true })
     else if (invoice.status === 'open' && !invoice.auto_advance)
       invoice = await stripe.invoices.update(invoice.id, { auto_advance: true })
-    if (invoice.status !== 'open' && invoice.status !== 'paid')
+    // Only finalized invoices can be voided. Automatic collection still requires payment.
+    if (invoice.status !== 'open' && invoice.status !== 'paid' && invoice.status !== 'void')
       throw new Error('Overage invoice is not finalized')
     if (invoice.collection_method !== 'send_invoice') {
       if (invoice.status === 'open')
@@ -115,31 +128,33 @@ export async function createAndFinalizeOverageInvoice(
   for await (const invoice of stripe.invoices.list({ customer, created: { gte }, limit: 100 })) {
     if (
       invoice.id &&
-      invoice.metadata?.settlementKey &&
-      invoice.metadata.subscriptionId === subscriptionId &&
-      invoice.metadata.billingPeriod === billingPeriod
+      (invoice.metadata?.billingPeriod === billingPeriod ||
+        invoice.metadata?.settlementKey?.startsWith(prefix))
     )
       invoices.set(invoice.id, invoice)
   }
   if (params.invoiceId && !invoices.has(params.invoiceId))
     invoices.set(params.invoiceId, await stripe.invoices.retrieve(params.invoiceId))
-  let billed = params.billedCents
   let invoiceId = params.invoiceId ?? ''
-  for (const [id, invoice] of invoices) {
-    const cumulative = Number(invoice.metadata?.totalCents)
-    if (!Number.isSafeInteger(cumulative) || cumulative < 0)
+  const total = (invoice: Stripe.Invoice) => Number(invoice.metadata?.totalCents)
+  // Stripe lists newest first. Verify each recovered delta against the preceding balance.
+  for (const [id, invoice] of [...invoices].sort((a, b) => total(a[1]) - total(b[1]))) {
+    const cumulative = total(invoice)
+    if (invoice.id !== id || !Number.isSafeInteger(cumulative) || cumulative <= 0)
       throw new Error('Overage invoice total is invalid')
     if (cumulative > params.billedCents || (invoice.status !== 'paid' && invoice.status !== 'void'))
-      await finish(invoice)
+      await finish(invoice, cumulative)
     if (cumulative >= billed) invoiceId = id
     billed = Math.max(billed, cumulative)
   }
-  if (billed >= params.totalCents) return invoiceId
-  const key = `overage:${customer}:${billingPeriod}:${params.totalCents}`
+  const remaining = params.totalCents - billed
+  if (remaining <= 0 || remaining < (params.thresholdCents ?? 0))
+    return { invoiceId, billedCents: billed }
+  const key = prefix + params.totalCents
   const metadata = {
     ...params.metadata,
     settlementKey: key,
-    amountCents: String(params.totalCents - billed),
+    amountCents: String(remaining),
     totalCents: String(params.totalCents),
   }
   const invoice = await stripe.invoices.create(
@@ -156,7 +171,7 @@ export async function createAndFinalizeOverageInvoice(
     },
     { idempotencyKey: `${key}-invoice` }
   )
-  return finish(invoice)
+  return { invoiceId: await finish(invoice, params.totalCents), billedCents: params.totalCents }
 }
 
 export async function checkAndBillOverageThreshold(params: {
@@ -290,10 +305,12 @@ export async function checkAndBillOverageThreshold(params: {
 
       const billingPeriod = new Date(subscription.periodEnd ?? Date.now()).toISOString().slice(0, 7)
 
-      const invoiceId = await createAndFinalizeOverageInvoice(stripe, {
+      const totalCents = Math.round(currentOverage * 100)
+      const { invoiceId, billedCents } = await createAndFinalizeOverageInvoice(stripe, {
         customerId,
         stripeSubscriptionId,
-        totalCents: Math.round(currentOverage * 100),
+        totalCents,
+        thresholdCents: Math.round(threshold * 100),
         billedCents: Math.round(billedOverageThisPeriod * 100),
         description: `Threshold overage billing – ${billingPeriod}`,
         itemDescription: `Usage overage ($${unbilledOverage.toFixed(2)})`,
@@ -310,10 +327,12 @@ export async function checkAndBillOverageThreshold(params: {
         },
       })
 
+      const amountBilled =
+        billedCents === totalCents ? unbilledOverage : billedCents / 100 - billedOverageThisPeriod
       await tx
         .update(ledger)
         .set({
-          billedOverageThisPeriod: sql`${ledger.billedOverageThisPeriod} + ${unbilledOverage}`,
+          billedOverageThisPeriod: sql`${ledger.billedOverageThisPeriod} + ${amountBilled}`,
           ...(organizationId ? { updatedAt: new Date() } : {}),
         })
         .where(owner)
@@ -321,9 +340,9 @@ export async function checkAndBillOverageThreshold(params: {
       if (invoiceId)
         logger.info('Successfully created and finalized threshold overage invoice', {
           ...scope,
-          amountBilled: unbilledOverage,
+          amountBilled,
           invoiceId,
-          newBilledTotal: billedOverageThisPeriod + unbilledOverage,
+          newBilledTotal: billedOverageThisPeriod + amountBilled,
         })
     })
   } catch (error) {

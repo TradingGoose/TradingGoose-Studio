@@ -2475,6 +2475,42 @@ async function paidContract(scope: 'user' | 'pooled' | 'individual' = 'pooled') 
   return { ...purchase, userId, admit, balances }
 }
 
+it.each(['user', 'individual'] as const)(
+  'preserves an unmarked current %s period through native rollback, retry and replay',
+  async (scope) => {
+    const { native, value, balances } = await paidContract(scope)
+    const period = usagePeriodKey(contract().metadata.usageSubscription)
+    if (scope === 'user') contract().metadata = null
+    else contract().metadata.usageSubscription = undefined
+    for (const row of balances())
+      Object.assign(row, { currentPeriodCost: '23', currentPeriodCopilotCost: '7' })
+    balances()[0].billedOverageThisPeriod = '4'
+    const saved = structuredClone(balances())
+    const updated = updateEvent(value)
+    f.failCommit = true
+    await native.expectDelivery(updated, 500)
+    expect(contract().metadata?.usageSubscription).toBeUndefined()
+    expect(balances()).toEqual(saved)
+    f.failCommit = false
+    await native.expectDelivery([updated, updated])
+    expect(usagePeriodKey(contract().metadata.usageSubscription)).toBe(period)
+    expect(contract().metadata.usageSettlements).toBeUndefined()
+    expect(balances()).toEqual(saved)
+    expect(f.finalInvoices).toEqual([])
+  }
+)
+
+it.each(['customer', 'period'])('rotates an unmarked balance on a changed %s', async (field) => {
+  const { native, value, sub } = await paidContract('user')
+  contract().metadata.usageSubscription = undefined
+  ledger('user').currentPeriodCost = '3'
+  if (field === 'customer') contract().stripeCustomerId = 'cus_other'
+  else sub.items.data[0].current_period_start++
+  const updated = updateEvent(value)
+  await native.expectDelivery([updated, updated])
+  expectLedgerReset('user')
+})
+
 it.each(['pooled', 'individual'] as const)(
   'BR1 ranks %s vs pooled consistently for reads, seats, usage and payment',
   async (scope) => {

@@ -16,6 +16,7 @@ import {
 } from '@/lib/billing/subscriptions/utils'
 import { createAndFinalizeOverageInvoice } from '@/lib/billing/threshold-billing'
 import {
+  getSubscriptionUsageAllowanceUsd,
   isOnboardingSubscription,
   type SubscriptionRecord,
   type SubscriptionWithTier,
@@ -71,6 +72,7 @@ const isEntitled = (status: string | null) =>
 
 type InitializationContext = {
   establishedId?: string
+  effectiveBefore: SubscriptionWithTier | null
   transaction: UsageTransaction
   afterCommit: (send: () => Promise<void>) => void
 }
@@ -110,7 +112,11 @@ async function restorePersonalUsage(record: SubscriptionRecord, tx: UsageTransac
 }
 
 // Native activation and the live payer are independent when eligible contracts overlap.
-async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) {
+async function reconcileUsage(
+  record: SubscriptionRecord,
+  tx: UsageTransaction,
+  effectiveBefore?: SubscriptionWithTier | null
+) {
   const rows = await tx
     .select({ metadata: subscription.metadata })
     .from(subscription)
@@ -142,7 +148,17 @@ async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) 
   let metadata = (next.metadata ?? {}) as UsageMetadata
   if (previous && (previous.id !== next.id || usagePeriodKey(previous) !== usagePeriodKey(next)))
     metadata = await switchSubscriptionUsage(previous, next, tx)
-  else if (!previous && active) await resetUsageForSubscription(next, tx)
+  else if (!previous && active) {
+    // A missing owner marker alone does not start a new billing period.
+    const continuing =
+      effectiveBefore?.periodStart &&
+      effectiveBefore.id === next.id &&
+      effectiveBefore.referenceId === next.referenceId &&
+      effectiveBefore.referenceType === next.referenceType &&
+      effectiveBefore.stripeCustomerId === next.stripeCustomerId &&
+      usagePeriodKey(effectiveBefore) === usagePeriodKey(next)
+    if (!continuing) await resetUsageForSubscription(next, tx)
+  }
 
   metadata.usageSubscription = { ...next, metadata: null }
   await tx.update(subscription).set({ metadata }).where(eq(subscription.id, next.id))
@@ -282,7 +298,7 @@ export async function handleSubscriptionCreated(
       metadata.initializedStripeSubscriptionId = incoming.id
       await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
     }
-    const reconciledMetadata = await reconcileUsage(record, tx)
+    const reconciledMetadata = await reconcileUsage(record, tx, context?.effectiveBefore)
     return async () => {
       if (activate)
         await sendBillingTierWelcomeEmail(record).catch((error) =>
@@ -367,23 +383,34 @@ export async function handleSubscriptionDeleted(
     receipt.subscription.tier = sub.tier
     await assertSubscriptionWorkSettled(sub, tx)
     const totalOverage = settlementOverage(receipt)
-    const amount = Math.max(0, totalOverage - receipt.billedOverage)
-    if (amount > 0) {
+    const unbilled = totalOverage > receipt.billedOverage
+    // A smaller pool may already have crossed the threshold in this same period.
+    const { tier } = sub
+    const minimumAllowance = getSubscriptionUsageAllowanceUsd({ tier, seats: tier.seatCount })
+    const possibleInvoice =
+      !receipt.invoiceId &&
+      tier.usageScope === 'pooled' &&
+      receipt.currentPeriodCost - minimumAllowance > receipt.billedOverage
+    if (unbilled || possibleInvoice) {
       const stripe = requireStripeClient()
       const customerId = sub.stripeCustomerId
       if (!customerId) throw new Error('Original subscription Customer is missing')
       const period = usagePeriodKey(sub)
-      receipt.invoiceId = await createAndFinalizeOverageInvoice(stripe, {
+      const totalCents = Math.round(totalOverage * 100)
+      const previousCents = Math.round(receipt.billedOverage * 100)
+      const { invoiceId, billedCents } = await createAndFinalizeOverageInvoice(stripe, {
         customerId,
         stripeSubscriptionId: sub.stripeSubscriptionId!,
-        totalCents: Math.round(totalOverage * 100),
-        billedCents: Math.round(receipt.billedOverage * 100),
+        totalCents,
+        billedCents: previousCents,
         invoiceId: receipt.invoiceId,
         description: `Final overage charges for ${sub.tier.displayName}`,
         itemDescription: 'Final usage overage',
         metadata: { type, subscriptionId: sub.stripeSubscriptionId!, billingPeriod: period },
       })
-      receipt.billedOverage = totalOverage
+      if (invoiceId) receipt.invoiceId = invoiceId
+      if (unbilled || billedCents > previousCents)
+        receipt.billedOverage = billedCents === totalCents ? totalOverage : billedCents / 100
     }
     receipt.settled = true
     const captured = metadata.usageSubscription
