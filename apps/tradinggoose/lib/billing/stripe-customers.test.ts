@@ -24,7 +24,14 @@ import {
   getOrganizationSeatInfo,
   validateSeatAvailability,
 } from '@/lib/billing/validation/seat-management'
-import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import {
+  resolveWorkspaceBillingContext,
+  restoreBillingContext,
+} from '@/lib/billing/workspace-billing'
+import {
+  dispatchNextPendingExecution,
+  enqueuePendingExecution,
+} from '@/lib/execution/pending-execution'
 import { requireOrganizationSsoEnabled } from '@/lib/sso/management'
 import { PATCH as patchTier } from '@/app/api/admin/billing/tiers/[id]/route'
 import { POST as authPost } from '@/app/api/auth/[...all]/route'
@@ -182,10 +189,13 @@ function store(read: () => Tables, scope: string) {
           limit = value
           return query
         },
+        execute: async () => rows(),
         for: async (mode: string) => {
-          expect(table === 'organization' ? ['update', 'no key update'] : ['update']).toContain(
-            mode
-          )
+          if (table === 'workspace') expect(mode).toBe('key share')
+          else
+            expect(table === 'organization' ? ['update', 'no key update'] : ['update']).toContain(
+              mode
+            )
           expect(f.held).toBe(true)
           f.events.push(table === 'subscription' ? 'read-subscription' : 'read-canonical')
           const result = rows()
@@ -247,6 +257,16 @@ function store(read: () => Tables, scope: string) {
       const name = getTableName(table)
       return {
         values: (row: Row) => ({
+          then: (resolve: () => void) => {
+            expect(name).toBe('pending_execution')
+            read()[name].push({
+              ...row,
+              status: 'pending',
+              nextAttemptAt: new Date(0),
+              payload: JSON.parse(JSON.stringify(row.payload)),
+            })
+            resolve()
+          },
           onConflictDoNothing: async () => {
             const rows = read()[name]
             if (name === 'subscription') {
@@ -2133,6 +2153,77 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
     }
   )
 
+  it.each(['workflow', 'document'] as const)(
+    'dispatches %s with live onboarding limits during incomplete Checkout and replay',
+    async (executionType) => {
+      const userId = 'user_123'
+      const { native, completed, sub } = await checkoutFixture('user', executionType === 'workflow')
+      const onboarding = contract().metadata.usageSubscription
+      sub.status = 'incomplete'
+      await native.expectDelivery(completed)
+      expect(contract().status).toBe('incomplete')
+      const tier = () =>
+        f.tables.system_billing_tier.find((row) => row.id === onboarding.billingTierId)!
+      Object.assign(tier(), { concurrencyLimit: 1, workflowExecutionTimeLimitSeconds: 45 })
+      f.tables.pending_execution.push({
+        id: 'busy',
+        billingScopeId: userId,
+        status: 'processing',
+        payload: {},
+      })
+      const job = {
+        executionType,
+        pendingExecutionId: 'queued',
+        userId,
+        source: executionType === 'workflow' ? 'workflow_api' : 'document_processing',
+        payload: {},
+      }
+      expect((await enqueuePendingExecution(job)).inserted).toBe(true)
+      expect(f.trigger).not.toHaveBeenCalled()
+      await native.expectDelivery(completed)
+      Object.assign(tier(), { concurrencyLimit: 2, workflowExecutionTimeLimitSeconds: 30 })
+      f.afterLock.mockClear()
+      const dispatch = () => dispatchNextPendingExecution({ billingScopeId: userId })
+      expect(await dispatch()).toMatchObject({ status: 'dispatched', pendingExecutionId: 'queued' })
+      expect(await dispatch()).toEqual({ status: 'empty' })
+      expect(f.afterLock).not.toHaveBeenCalled()
+      expect(f.trigger).toHaveBeenCalledOnce()
+      const [, { billingContext, executionMaxDuration }] = f.trigger.mock.calls[0]
+      expect(executionMaxDuration).toBe(30)
+      expect(billingContext.tier).toEqual(onboarding.tier)
+      expect(usagePeriodKey(billingContext.subscription)).toBe(usagePeriodKey(onboarding))
+      expect(await checkServerSideUsageLimits({ userId, billingContext })).toMatchObject({
+        currentUsage: 3,
+        limit: 10,
+        isExceeded: false,
+      })
+      expectPersonalBalance('3', '10')
+    }
+  )
+
+  it('does not reopen a settled onboarding grant to dispatch an incomplete purchase', async () => {
+    const { native, completed, sub } = await checkoutFixture()
+    const billingContext = await personalContext()
+    sub.status = 'incomplete'
+    await native.expectDelivery(completed)
+    const { usageSubscription } = contract().metadata
+    contract().metadata.usageSettlements = {
+      [usagePeriodKey(usageSubscription)]: { settled: true },
+    }
+    await expect(
+      enqueuePendingExecution({
+        executionType: 'workflow',
+        pendingExecutionId: 'continuation',
+        userId: 'user_123',
+        source: 'human_in_the_loop',
+        payload: {},
+        billingContext,
+      })
+    ).rejects.toThrow('No active subscription for queued execution')
+    expect(f.trigger).not.toHaveBeenCalled()
+    expectPersonalBalance('3', '10')
+  })
+
   it.each(
     (['active', 'past_due', 'incomplete_expired', 'canceled'] as const).flatMap((status) =>
       [true, false].map((payg) => ({ status, payg }))
@@ -2787,6 +2878,38 @@ it.each(['user', 'pooled', 'individual'] as const)(
     expect(balances().at(-1)?.currentPeriodCost).toBe('0')
   }
 )
+it('persists the admitted team quote without member history and settles late work from the ledger', async () => {
+  const { userId, admit, balances } = await paidContract('individual')
+  const first = await admit()
+  await editAllowance(first.tier, 20)
+  await editAllowance(first.tier, 30)
+  const history = contract().metadata.usageSettlements
+  expect(Object.keys(history)).toHaveLength(2)
+  expect(history[usagePeriodKey(first.subscription!)].memberCosts[userId]).toBeDefined()
+  const current = await admit()
+  expect(current.subscription).toEqual({ ...contract(), tier: current.tier, metadata: null })
+  await enqueuePendingExecution({
+    executionType: 'document',
+    pendingExecutionId: 'doc',
+    userId,
+    workspaceId: 'ws',
+    source: 'document_processing',
+    payload: {},
+  })
+  const saved = f.tables.pending_execution[0].payload.billingContext
+  expect(saved).toEqual(JSON.parse(JSON.stringify(current)))
+  expect(f.trigger.mock.calls[0][1].billingContext).toEqual(saved)
+  await editAllowance(first.tier, 40)
+  const billingContext = restoreBillingContext(saved)!
+  await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late document' })
+  const receipts = contract().metadata.usageSettlements
+  expect(receipts).toMatchObject(history)
+  expect(
+    receipts[usagePeriodKey(current.subscription!)].memberCosts[userId].currentPeriodCost
+  ).toBe(1)
+  expect(Number(balances()[0].currentPeriodCost)).toBe(0)
+})
+
 it('retains earlier admissions when an admin edits an occupied tier allowance', async () => {
   const { userId, admit } = await paidContract()
   const earlier = await admit()

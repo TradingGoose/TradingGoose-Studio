@@ -171,7 +171,7 @@ async function hydrateBillingContext(
     actorUserId: params.actorUserId,
     billingUserId,
     billingOwner: params.billingOwner,
-    subscription,
+    subscription: { ...subscription, metadata: null },
     tier: subscription.tier,
     scopeId: scope.scopeId,
     scopeType: scope.scopeType,
@@ -270,12 +270,12 @@ export async function resolveWorkflowBillingContext(
   )
 }
 
-/** Queue/log JSON retains the admitted contract; only timestamp representation changes. */
+/** Restore the admitted terms. Settlement history stays on the subscription row. */
 export function restoreBillingContext(
   context: WorkspaceBillingContext | null
 ): WorkspaceBillingContext | null {
   if (!context?.subscription) return context
-  const subscription = { ...context.subscription }
+  const subscription = { ...context.subscription, metadata: null }
   for (const field of [
     'periodStart',
     'periodEnd',

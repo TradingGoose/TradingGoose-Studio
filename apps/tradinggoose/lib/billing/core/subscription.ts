@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { member, subscription, user, userStats } from '@tradinggoose/db/schema'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
 import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
@@ -97,10 +97,23 @@ export function getPersonalEffectiveSubscription(
   return readEffectiveSubscription({ referenceType: 'user', referenceId: userId }, dbClient)
 }
 
+const defaultSubscriptionId = (userId: string) => `sub_default_${userId}`
+
+// Checkout reuses the default row. Its grant stays live until activation closes the period.
+async function openOnboardingPeriod(metadata: UsageMetadata | null) {
+  const grant = metadata?.usageSubscription
+  if (!grant?.periodStart || !isOnboardingSubscription(grant)) return null
+  const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
+  if (metadata?.usageSettlements?.[usagePeriodKey(grant)]) return null
+  return { ...grant, periodStart: new Date(grant.periodStart) }
+}
+
 export async function readEffectiveSubscription(
   reference: BillingReference,
-  dbClient: Pick<typeof db, 'select'>
+  dbClient: Pick<typeof db, 'select'>,
+  mode?: 'execution'
 ) {
+  const entitled = inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
   const rows = await dbClient
     .select()
     .from(subscription)
@@ -108,11 +121,24 @@ export async function readEffectiveSubscription(
       and(
         eq(subscription.referenceType, reference.referenceType),
         eq(subscription.referenceId, reference.referenceId),
-        inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
+        mode === 'execution' && reference.referenceType === 'user'
+          ? or(
+              entitled,
+              and(
+                eq(subscription.id, defaultSubscriptionId(reference.referenceId)),
+                eq(subscription.status, 'incomplete')
+              )
+            )
+          : entitled
       )
     )
     .orderBy(subscription.id)
-  return selectEffectiveSubscription(await hydrateSubscriptionsWithTiers(rows, dbClient))
+  const active = rows.filter((row) => row.status !== 'incomplete')
+  if (!active.length && rows.length) {
+    const grant = await openOnboardingPeriod(rows[0].metadata as UsageMetadata | null)
+    if (grant) active.push(grant)
+  }
+  return selectEffectiveSubscription(await hydrateSubscriptionsWithTiers(active, dbClient))
 }
 
 export async function ensureDefaultUserSubscription(
@@ -122,7 +148,7 @@ export async function ensureDefaultUserSubscription(
 ): Promise<SubscriptionWithTier> {
   if (dbClient === db)
     return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
-  const id = `sub_default_${userId}`
+  const id = defaultSubscriptionId(userId)
   const [previous] = await dbClient
     .select()
     .from(subscription)
@@ -139,20 +165,13 @@ export async function ensureDefaultUserSubscription(
 
   const metadata = previous?.metadata as UsageMetadata | null
   const outgoing = metadata?.usageSubscription
-  // Checkout reuses the default row. Its grant stays live until activation closes the period.
-  let continuedStart: Date | undefined
-  if (outgoing?.periodStart && isOnboardingSubscription(outgoing)) {
-    const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
-    if (!metadata?.usageSettlements?.[usagePeriodKey(outgoing)]) {
-      continuedStart = new Date(outgoing.periodStart)
-      if (previous.status === 'incomplete') return { ...outgoing, periodStart: continuedStart }
-    }
-  }
+  const grant = await openOnboardingPeriod(metadata)
+  if (previous?.status === 'incomplete' && grant) return grant
   if (outgoing?.stripeSubscriptionId) {
     const { snapshotSubscriptionUsage } = await import('@/lib/billing/usage-accrual')
     await snapshotSubscriptionUsage(outgoing, dbClient)
   }
-  if (outgoing?.stripeSubscriptionId || (reason === 'cancellation' && !continuedStart)) {
+  if (outgoing?.stripeSubscriptionId || (reason === 'cancellation' && !grant)) {
     const { resetUserDefaultUsageToOnboardingAllowanceBalance } = await import(
       '@/lib/billing/core/usage'
     )
@@ -167,7 +186,7 @@ export async function ensureDefaultUserSubscription(
     referenceId: userId,
     stripeSubscriptionId: null,
     status: 'active',
-    periodStart: continuedStart ?? new Date(),
+    periodStart: grant?.periodStart ?? new Date(),
     periodEnd: null,
     cancelAtPeriodEnd: false,
     seats: null,

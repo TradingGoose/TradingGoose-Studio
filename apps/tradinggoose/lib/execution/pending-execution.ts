@@ -165,7 +165,8 @@ async function getExecutionTier(payload: unknown, store: Pick<typeof db, 'select
   const context = payload.billingContext as WorkspaceBillingContext | null
   if (!context || !(await isBillingEnabledForRuntime(store))) return null
   const { subscription } = context
-  const current = subscription && (await readEffectiveSubscription(subscription, store))
+  const current =
+    subscription && (await readEffectiveSubscription(subscription, store, 'execution'))
   if (current) return current.tier
   if (subscription?.referenceType === 'organization') return 'pending' as const
   throw new MissingBillingSubscriptionError('No active subscription for queued execution')
