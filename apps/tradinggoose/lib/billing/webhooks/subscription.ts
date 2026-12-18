@@ -1,10 +1,11 @@
 import { db } from '@tradinggoose/db'
-import { organization, subscription, userStats } from '@tradinggoose/db/schema'
+import { subscription } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
   getOrganizationBillingLedger,
+  lockBillingAccount,
   readEffectiveSubscription,
   selectUsageOwner,
   sendBillingTierWelcomeEmail,
@@ -16,7 +17,6 @@ import {
   isTerminalSubscription,
   stripeId,
 } from '@/lib/billing/subscriptions/utils'
-import { getSettlementAmounts } from '@/lib/billing/threshold-billing'
 import {
   isOnboardingSubscription,
   type SubscriptionRecord,
@@ -24,9 +24,9 @@ import {
 } from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
 import {
+  carryUsageBalance,
   closeUsagePeriod,
   getSubscriptionUsagePeriods,
-  ledgerBilledOverage,
   resetUsageForSubscription,
   settleUsagePeriods,
   snapshotSubscriptionUsage,
@@ -77,18 +77,6 @@ type InitializationContext = {
   afterCommit: (send: () => Promise<void>) => void
 }
 
-export async function lockOrganizationBillingAccount(
-  customer: Stripe.Subscription['customer'],
-  tx: Pick<UsageTransaction, 'select'>
-) {
-  const customerId = typeof customer === 'string' ? customer : customer.id
-  await tx
-    .select({ id: organization.id })
-    .from(organization)
-    .where(eq(organization.stripeCustomerId, customerId))
-    .for('no key update')
-}
-
 export async function lockSubscription(tx: UsageTransaction, id: string) {
   const [row] = await tx.select().from(subscription).where(eq(subscription.id, id)).for('update')
   return row
@@ -117,54 +105,35 @@ async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) 
   const key = usagePeriodKey(next)
   if (previous && usagePeriodKey(previous) !== key) {
     const returning = metadata.usageSettlements?.[key]
-    // A Price change can revisit the other scope without moving the billing anchor.
-    const resumed =
-      previous.id === next.id && usagePeriodKey({ ...previous, tier: next.tier }) === key
-        ? returning
-        : undefined
-    // A returning period still shares the account ledger when the higher-ranked contract ends.
+    // A scope switch parks the shared balance on the outgoing contract at the same anchor.
+    const sharedKey = usagePeriodKey({ ...previous, tier: next.tier })
+    const sameScope = previous.tier.usageScope === next.tier.usageScope
     const carry =
       previous.id !== next.id &&
       previous.stripeSubscriptionId &&
       previous.stripeCustomerId === next.stripeCustomerId &&
-      previous.tier.usageScope === next.tier.usageScope &&
-      (isEntitled(owner.status) || !!returning)
+      (returning
+        ? returning.billedAtHandover !== undefined &&
+          (sameScope || prior?.usageSettlements?.[sharedKey]?.opening)
+        : sameScope && isEntitled(owner.status))
     const closed = carry
       ? await snapshotSubscriptionUsage(previous, tx)
-      : await closeUsagePeriod(previous, tx, resumed)
+      : await closeUsagePeriod(previous, tx, returning)
     if (previous.id === next.id) metadata = closed
-    else {
+    metadata.usageOpening = carry
+      ? await carryUsageBalance(
+          closed.usageSettlements![sharedKey],
+          returning,
+          tx,
+          sameScope ? undefined : closed.usageSettlements![usagePeriodKey(previous)]
+        )
+      : returning?.opening
+    if (previous.id !== next.id) {
       closed.usageSubscription = undefined
       await tx
         .update(subscription)
         .set({ metadata: closed })
         .where(eq(subscription.id, previous.id))
-    }
-    // Payment recovery can return a personal grant to the same interrupted paid period.
-    if (returning && isOnboardingSubscription(previous)) {
-      await tx
-        .update(userStats)
-        .set({
-          currentPeriodCost: String(returning.currentPeriodCost),
-          currentPeriodCopilotCost: String(returning.currentPeriodCopilotCost),
-          billedOverageThisPeriod: String(returning.billedOverage),
-        })
-        .where(eq(userStats.userId, next.referenceId))
-    } else if (resumed) {
-      metadata.usageOpening = resumed.opening
-    } else if (carry || returning) {
-      const shared = carry ? closed.usageSettlements![usagePeriodKey(previous)] : undefined
-      metadata.usageOpening = {
-        cost: shared?.currentPeriodCost ?? 0,
-        members: Object.fromEntries(
-          Object.entries(shared?.memberCosts ?? {}).map(([id, cost]) => [
-            id,
-            cost.currentPeriodCost,
-          ])
-        ),
-        overage: returning ? getSettlementAmounts(returning).currentOverage : 0,
-        billedOffset: (returning?.billedOverage ?? 0) - ledgerBilledOverage(shared),
-      }
     }
     if (returning) delete metadata.usageSettlements![key]
   } else if (!previous && active) {
@@ -306,7 +275,8 @@ export async function handleSubscriptionCreated(
     context.afterCommit(await initialize(context.transaction))
   } else {
     const send = await db.transaction(async (tx) => {
-      await lockOrganizationBillingAccount(input.stripeSubscription.customer, tx)
+      const { customer } = input.stripeSubscription
+      await lockBillingAccount(tx, typeof customer === 'string' ? customer : customer.id)
       return initialize(tx)
     })
     await send()
@@ -329,8 +299,7 @@ export async function settleRenewal(period: SubscriptionWithTier) {
 
   // An invoice can arrive before Better Auth advances the native subscription.
   const closing = await db.transaction(async (tx) => {
-    if (period.referenceType === 'organization')
-      await lockOrganizationBillingAccount(customerId, tx)
+    await lockBillingAccount(tx, period)
     const row = await lockSubscription(tx, period.id)
     const metadata = row?.metadata as UsageMetadata | null
     const live = metadata?.usageSubscription
@@ -419,6 +388,7 @@ export async function handleStripeSubscriptionDeleted(
     } finally {
       if (current?.referenceType === 'user')
         await db.transaction(async (tx) => {
+          await lockBillingAccount(tx, current)
           const row = await lockSubscription(tx, current.id)
           if (row?.stripeSubscriptionId === remote.id)
             await ensureDefaultUserSubscription(row.referenceId, tx, 'cancellation')

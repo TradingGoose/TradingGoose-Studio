@@ -1,6 +1,5 @@
 import { db } from '@tradinggoose/db'
 import {
-  organization,
   organizationBillingLedger,
   organizationMemberBillingLedger,
   subscription,
@@ -8,14 +7,14 @@ import {
   workflowExecutionLogs,
 } from '@tradinggoose/db/schema'
 import { and, eq, or, type SQL, sql } from 'drizzle-orm'
-import { readEffectiveSubscription } from '@/lib/billing/core/subscription'
+import { lockBillingAccount, readEffectiveSubscription } from '@/lib/billing/core/subscription'
 import {
   decrementGrantedOnboardingAllowanceByCurrentPeriodUsage,
   personalLimits,
 } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
-import { settleOverage } from '@/lib/billing/threshold-billing'
+import { getSettlementAmounts, settleOverage } from '@/lib/billing/threshold-billing'
 import {
   getBillingTierById,
   isOnboardingSubscription,
@@ -125,7 +124,9 @@ export async function accrueUserUsageCost(
   )
     throw new Error('Invalid admitted billing owner')
   const individual = organizationId !== null && context.scopeType === 'organization_member'
-  const payer = payerLedger(organizationId ?? billingUserId, organizationId !== null)
+  const payerId = organizationId ?? billingUserId
+  const chargeId = individual ? billingUserId : payerId
+  const payer = payerLedger(payerId, organizationId !== null)
   const member = individual && {
     table: organizationMemberBillingLedger,
     where: memberWhere(organizationId, billingUserId),
@@ -133,8 +134,51 @@ export async function accrueUserUsageCost(
   const sub = context.subscription
 
   const accrue = async (tx: UsageTransaction) => {
+    const account = sub && (await lockBillingAccount(tx, sub))
     const period = sub && (await lockAdmittedPeriod(tx, sub, billingOwner))
     const retained = period?.retained
+    const changes = new Map<string, UsageMetadata>()
+    const snapshots = retained ? [retained] : []
+    let live = !retained
+    const shared = retained?.billedAtHandover !== undefined && cost > 0 && sharedPeriod(retained)
+    if (shared && retained) {
+      const { referenceType, referenceId } = retained.subscription
+      const rank = retained.opening?.rank ?? 0
+      const later = `$.*.opening ? (@.sharedPeriod == ${JSON.stringify(shared)} && @.rank > ${rank})`
+      const rows = await tx
+        .select({ id: subscription.id, metadata: subscription.metadata })
+        .from(subscription)
+        .where(
+          and(
+            eq(subscription.referenceType, referenceType),
+            eq(subscription.referenceId, referenceId),
+            or(
+              sql`(${subscription.metadata}->'usageSettlements')::jsonb @? ${later}::jsonpath`,
+              sql`${subscription.metadata}->'usageOpening'->>'sharedPeriod' = ${shared}`
+            )
+          )
+        )
+        .orderBy(subscription.id)
+        .for('update')
+      for (const { id, metadata } of rows) {
+        const data = id === period.row.id ? period.row.metadata : (metadata as UsageMetadata)
+        const advance = (opening?: UsageOpening) => {
+          if (opening?.sharedPeriod !== shared || opening.rank <= rank) return false
+          for (const range of opening.prior) {
+            if (range.rank <= rank || range.id !== chargeId) continue
+            range.end += cost
+            changes.set(id, data)
+          }
+          return true
+        }
+        if (data.usageSubscription && advance(data.usageOpening)) live = true
+        for (const saved of Object.values(data.usageSettlements ?? {})) {
+          if (!advance(saved.opening)) continue
+          snapshots.push(saved)
+          changes.set(id, data)
+        }
+      }
+    }
     const targets = []
     const usage: UsageAccrual = {
       currentUsageBefore: 0,
@@ -154,11 +198,7 @@ export async function accrueUserUsageCost(
         .where(target.where)
         .for('update')
       // Team deletion cascades both ledgers but leaves the subscription's retained periods.
-      if (!row && target === payer && retained && organizationId) {
-        const match = eq(organization.id, organizationId)
-        const [team] = await tx.select({ id: organization.id }).from(organization).where(match)
-        if (!team) break
-      }
+      if (!row && target === payer && retained && organizationId && !account) break
       usage.currentUsageBefore = Number(requireBillingLedger(row, params.reason).currentPeriodCost)
       targets.push(target)
     }
@@ -182,10 +222,10 @@ export async function accrueUserUsageCost(
             customUsageLimit: remaining,
             customUsageLimitUpdatedAt: new Date(),
           }),
-          ...(!retained && { currentPeriodCost: sql`current_period_cost + ${cost}` }),
+          ...(live && { currentPeriodCost: sql`current_period_cost + ${cost}` }),
           ...(params.isCopilotCharge && { totalCopilotCost: sql`total_copilot_cost + ${cost}` }),
           ...(params.isCopilotCharge &&
-            !retained && { currentPeriodCopilotCost: sql`current_period_copilot_cost + ${cost}` }),
+            live && { currentPeriodCopilotCost: sql`current_period_copilot_cost + ${cost}` }),
           lastActive: new Date(),
           ...(organizationId && { updatedAt: new Date() }),
           ...extraUpdates,
@@ -194,30 +234,39 @@ export async function accrueUserUsageCost(
         .returning({ currentPeriodCost: target.table.currentPeriodCost })
       usage.currentUsageAfter = Number(updated.currentPeriodCost)
     }
-    if (retained && period) {
+    if (retained) {
       usage.currentUsageBefore = individual
         ? (retained.memberCosts[billingUserId]?.currentPeriodCost ?? 0)
         : retained.currentPeriodCost
       usage.currentUsageAfter = usage.currentUsageBefore + cost
-      if (cost === 0) return usage
-      const balances: PeriodBalance[] = [retained]
-      if (individual)
-        balances.push(
-          (retained.memberCosts[billingUserId] ??= {
-            currentPeriodCost: 0,
-            currentPeriodCopilotCost: 0,
-          })
-        )
-      for (const balance of balances) {
-        balance.currentPeriodCost += cost
-        if (params.isCopilotCharge) balance.currentPeriodCopilotCost += cost
-      }
-      retained.settled = retained.onboardingAllowanceUsd !== undefined
-      await tx
-        .update(subscription)
-        .set({ metadata: period.row.metadata })
-        .where(eq(subscription.id, period.row.id))
     }
+    if (!period || cost === 0) return usage
+    const opening = retained ? retained.opening : period.row.metadata.usageOpening
+    if (opening) opening.charges[chargeId] = (opening.charges[chargeId] ?? 0) + cost
+    // Later snapshots inherit consumption, never the earlier contract's invoice.
+    const addCost = (balance: PeriodBalance) => {
+      balance.currentPeriodCost += cost
+      if (params.isCopilotCharge) balance.currentPeriodCopilotCost += cost
+    }
+    for (const snapshot of snapshots) {
+      addCost(snapshot)
+      if (individual) {
+        snapshot.memberCosts[billingUserId] ??= {
+          currentPeriodCost: 0,
+          currentPeriodCopilotCost: 0,
+        }
+        addCost(snapshot.memberCosts[billingUserId])
+      }
+      if (snapshot === retained) snapshot.settled = snapshot.onboardingAllowanceUsd !== undefined
+      else if (
+        snapshot.settled &&
+        getSettlementAmounts(snapshot).currentOverage > snapshot.billedOverage
+      )
+        snapshot.settled = false
+    }
+    if (retained || opening) changes.set(period.row.id, period.row.metadata)
+    for (const [id, metadata] of changes)
+      await tx.update(subscription).set({ metadata }).where(eq(subscription.id, id))
     return usage
   }
   if (transaction) return accrue(transaction)
@@ -226,16 +275,18 @@ export async function accrueUserUsageCost(
   return accrued
 }
 
-// Ranking can move an open ledger. Only usage above its opening balance belongs to the new contract.
+// Share allowance across ranked periods, but invoice only each contract's own charges.
 type UsageOpening = {
-  cost: number
-  members: Record<string, number>
-  // Keep cumulative invoices on their original Stripe identity across ranking changes.
-  overage: number
+  sharedPeriod: string
+  rank: number
+  charges: Record<string, number>
+  // Only measured intervals owned by this contract, independent of the allowance.
+  prior: { id: string; rank: number; end: number; cost: number }[]
   billedOffset: number
 }
 export type UsageSettlement = PeriodBalance & {
   opening?: UsageOpening
+  billedAtHandover?: number
   subscription: SubscriptionWithTier
   memberCosts: Record<string, PeriodBalance>
   billedOverage: number
@@ -245,7 +296,7 @@ export type UsageSettlement = PeriodBalance & {
   onboardingAllowanceUsd?: number
   personalUsageLimit?: number
 }
-export const ledgerBilledOverage = (receipt?: UsageSettlement) =>
+const ledgerBilledOverage = (receipt?: UsageSettlement) =>
   (receipt?.billedOverage ?? 0) - (receipt?.opening?.billedOffset ?? 0)
 
 export type UsageMetadata = Record<string, unknown> & {
@@ -268,6 +319,7 @@ export async function resetUsageForSubscription(
   // Late charges can reopen settlement, but the closing ledger only rotates once.
   if (receipt?.ledgerReset) return
   if (receipt) receipt.ledgerReset = true
+  const rotate = receipt || !resumed
   const members = organizationMemberBillingLedger
   const reset = (table: typeof userStats | typeof organizationBillingLedger | typeof members) => {
     // Rotate all actors in one update, including members with no usage in the returning scope.
@@ -277,8 +329,10 @@ export async function resetUsageForSubscription(
         ? sql`coalesce((${costs}::jsonb -> ${members.userId} ->> ${field}::text)::numeric, 0)`
         : String(resumed?.[field] ?? 0)
     return {
-      lastPeriodCost: sql`${table.currentPeriodCost}`,
-      lastPeriodCopilotCost: sql`${table.currentPeriodCopilotCost}`,
+      ...(rotate && {
+        lastPeriodCost: sql`${table.currentPeriodCost}`,
+        lastPeriodCopilotCost: sql`${table.currentPeriodCopilotCost}`,
+      }),
       currentPeriodCost: amount('currentPeriodCost'),
       currentPeriodCopilotCost: amount('currentPeriodCopilotCost'),
     }
@@ -286,7 +340,7 @@ export async function resetUsageForSubscription(
   if (sub.referenceType !== 'organization') {
     await tx
       .update(userStats)
-      .set({ ...reset(userStats), billedOverageThisPeriod: '0' })
+      .set({ ...reset(userStats), billedOverageThisPeriod: String(ledgerBilledOverage(resumed)) })
       .where(eq(userStats.userId, sub.referenceId))
     return
   }
@@ -306,6 +360,28 @@ export async function resetUsageForSubscription(
       .where(eq(members.organizationId, sub.referenceId))
 }
 
+const sharedPeriod = (receipt: UsageSettlement) =>
+  receipt.opening?.sharedPeriod ?? usagePeriodKey(receipt.subscription)
+
+export async function carryUsageBalance(
+  outgoing: UsageSettlement,
+  returning: UsageSettlement | undefined,
+  tx: Pick<UsageTransaction, 'update'>,
+  closing?: UsageSettlement
+): Promise<UsageOpening> {
+  outgoing.billedAtHandover = outgoing.billedOverage
+  const billed = returning ? returning.billedOverage - returning.billedAtHandover! : 0
+  const shared = { ...outgoing, billedOverage: outgoing.billedOverage + billed }
+  if (closing || billed) await resetUsageForSubscription(shared.subscription, tx, closing, shared)
+  return {
+    sharedPeriod: sharedPeriod(outgoing),
+    rank: (outgoing.opening?.rank ?? 0) + 1,
+    charges: {},
+    prior: returning ? getSettlementAmounts(returning).ranges : [],
+    billedOffset: (returning?.billedOverage ?? 0) - ledgerBilledOverage(shared),
+  }
+}
+
 export async function closeUsagePeriod(
   previous: SubscriptionWithTier,
   tx: Pick<UsageTransaction, 'select' | 'update'>,
@@ -319,8 +395,10 @@ export async function closeUsagePeriod(
       metadata.usageSettlements![usagePeriodKey(previous)],
       resumed
     )
-  else if (isOnboardingSubscription(previous))
+  else if (isOnboardingSubscription(previous)) {
     await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
+    if (resumed) await resetUsageForSubscription(resumed.subscription, tx, undefined, resumed)
+  }
   return metadata
 }
 
@@ -431,16 +509,11 @@ export async function getSubscriptionUsagePeriods(stripeSubscriptionId: string) 
       )
     )
   return records.flatMap(({ metadata }) => {
-    const usage = (metadata ?? {}) as UsageMetadata
-    const periods = new Map(
-      Object.entries(usage.usageSettlements ?? {}).map(([key, receipt]) => [
-        key,
-        receipt.subscription,
-      ])
-    )
-    if (usage.usageSubscription && !periods.has(usagePeriodKey(usage.usageSubscription)))
-      periods.set(usagePeriodKey(usage.usageSubscription), usage.usageSubscription)
-    return [...periods.values()].filter((sub) => sub.stripeSubscriptionId === stripeSubscriptionId)
+    const { usageSettlements, usageSubscription } = (metadata ?? {}) as UsageMetadata
+    const periods = Object.values(usageSettlements ?? {}).map((receipt) => receipt.subscription)
+    if (usageSubscription && !usageSettlements?.[usagePeriodKey(usageSubscription)])
+      periods.push(usageSubscription)
+    return periods.filter((sub) => sub.stripeSubscriptionId === stripeSubscriptionId)
   })
 }
 

@@ -5,6 +5,7 @@ import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import {
   getSubscriptionByStripeSubscriptionId,
+  lockBillingAccount,
   readEffectiveSubscription,
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
@@ -59,7 +60,7 @@ async function updateInvoiceBlocking(
           (period) => period.stripeCustomerId === customerId
         )
   if (!sub) return
-  const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
+  const { lockSubscription } = await import('./subscription')
   const matches = (value: SubscriptionRecord) =>
     value.stripeSubscriptionId === stripeSubscriptionId && value.stripeCustomerId === customerId
   const lockInvoiceSubscription = async (tx: UsageTransaction) => {
@@ -85,7 +86,7 @@ async function updateInvoiceBlocking(
   }
 
   const invoiceId = await db.transaction(async (tx) => {
-    if (sub.referenceType === 'organization') await lockOrganizationBillingAccount(customerId, tx)
+    if (sub.referenceType === 'organization') await lockBillingAccount(tx, sub)
     const locked = await lockInvoiceSubscription(tx)
     if (!locked) return
     if (locked.directMatch) {
@@ -270,10 +271,9 @@ export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
     (sub) => usagePeriodKey(sub) === billingPeriod && sub.stripeCustomerId === customerId
   )
   if (!retained) return
-  const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
+  const { lockSubscription } = await import('./subscription')
   await db.transaction(async (tx) => {
-    if (retained.referenceType === 'organization')
-      await lockOrganizationBillingAccount(customerId, tx)
+    if (retained.referenceType === 'organization') await lockBillingAccount(tx, retained)
     const row = await lockSubscription(tx, retained.id)
     const metadata = row?.metadata as UsageMetadata | undefined
     const receipt = metadata?.usageSettlements?.[billingPeriod]

@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import {
   member,
+  organization,
   organizationBillingLedger,
   subscription,
   user,
@@ -143,6 +144,25 @@ export async function getOrganizationBillingLedger(
   return requireBillingLedger(payer, 'team billing')
 }
 
+// Native creation only knows the Customer. Established periods keep their original payer.
+export async function lockBillingAccount(
+  tx: Pick<typeof db, 'select'>,
+  payer: BillingReference | string
+) {
+  const byCustomer = typeof payer === 'string'
+  const tables = byCustomer
+    ? [organization, user]
+    : [payer.referenceType === 'user' ? user : organization]
+  for (const table of tables) {
+    const [account] = await tx
+      .select({ id: table.id })
+      .from(table)
+      .where(byCustomer ? eq(table.stripeCustomerId, payer) : eq(table.id, payer.referenceId))
+      .for('no key update')
+    if (account) return account
+  }
+}
+
 export function selectUsageOwner(record: BillingReference, store: Pick<typeof db, 'select'>) {
   return store
     .select({ status: subscription.status, metadata: subscription.metadata })
@@ -199,7 +219,8 @@ export async function ensureDefaultUserSubscription(
     return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
   const reference = { referenceType: 'user', referenceId: userId } as const
   const id = defaultSubscriptionId(userId)
-  // Cancellation already holds the paid usage owner when it restores the default.
+  // Cancellation already locked the account before its subscription.
+  if (!reason) await lockBillingAccount(dbClient, reference)
   const [owner] = await selectUsageOwner(reference, dbClient).for('update')
   const [previous] = await dbClient
     .select()

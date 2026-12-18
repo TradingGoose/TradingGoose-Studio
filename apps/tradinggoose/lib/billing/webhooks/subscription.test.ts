@@ -9,6 +9,7 @@ import type Stripe from 'stripe'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { checkInternalAuth } from '@/lib/auth/hybrid'
 import { verifyInternalTokenDetailed } from '@/lib/auth/internal-token'
+import { lockBillingAccount } from '@/lib/billing/core/subscription'
 import { beginWorkflowModelUsage, recordModelUsage } from '@/lib/billing/model-usage'
 import {
   type BillingTierRecord,
@@ -21,8 +22,10 @@ import {
   checkAndBillOverageThreshold,
   getSubscriptionUsagePeriods,
   snapshotSubscriptionUsage,
+  type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the-loop/notifications'
@@ -31,7 +34,7 @@ import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { saveExecutionContext } from '@/executor/checkpoint'
 import { FunctionBlockHandler } from '@/executor/handlers/function/function-handler'
 import { handleInvoiceFinalized } from './invoices'
-import { handleStripeSubscriptionDeleted, lockOrganizationBillingAccount } from './subscription'
+import { handleStripeSubscriptionDeleted } from './subscription'
 
 const f = vi.hoisted(() => ({
   tables: {} as Record<string, any[]>,
@@ -369,7 +372,7 @@ const original = () => {
 async function cancel() {
   const remote = { id: 'sub_old', customer: 'cus', status: 'canceled' } as Stripe.Subscription
   const settle = await db.transaction(async (tx) => {
-    await lockOrganizationBillingAccount(remote.customer, tx)
+    await lockBillingAccount(tx, f.tables.subscription[0] as SubscriptionWithTier)
     await tx
       .update(subscription)
       .set({ status: remote.status })
@@ -391,6 +394,9 @@ const actorContext = (userId = 'actor') =>
     scopeType: 'user',
     scopeId: userId,
   }) as const
+
+const charge = (billingContext: WorkspaceBillingContext, cost: number, tx?: UsageTransaction) =>
+  accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' }, tx)
 
 const savedOutput = {
   success: true,
@@ -531,12 +537,7 @@ it.each([0, 2])('bills late team cost %s once', async (cost) => {
   const context = teamContext()
   await cancel()
   expect(receipt().settled).toBe(true)
-  await accrueUserUsageCost({
-    userId: 'actor',
-    cost,
-    billingContext: context,
-    reason: 'completion',
-  })
+  await charge(context, cost)
   expect(receipt()).toMatchObject({ settled: true, currentPeriodCost: 1 + cost })
   expect(f.invoices).toEqual([])
   expect(f.items).toEqual([])
@@ -702,20 +703,8 @@ it.each([
     f.invoices[0].status = status
     const original = structuredClone(f.invoices[0])
     if (cost) {
-      await db.transaction((tx) =>
-        accrueUserUsageCost(
-          {
-            userId: 'actor',
-            billingContext: {
-              ...actorContext(),
-              subscription: receipt().subscription,
-            },
-            cost,
-            reason: 'late',
-          },
-          tx
-        )
-      )
+      const context = { ...actorContext(), subscription: receipt().subscription }
+      await db.transaction((tx) => charge(context, cost, tx))
       if (acknowledged) stripe.invoices.list.mockReturnValueOnce([])
     }
     await cancel()
@@ -753,13 +742,11 @@ it.each(
     await cancel()
     const recovered = { settled: true, invoiceId: 'in_0', billedOverage: 10 }
     expect.soft(receipt()).toMatchObject(recovered)
-    const accrue = (cost: number) =>
-      accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' })
-    await accrue(1)
+    await charge(billingContext, 1)
     await cancel()
     expect(receipt()).toMatchObject(recovered)
     expect(f.invoices).toEqual([original])
-    await accrue(seats * allowance + 12.004 - receipt().currentPeriodCost)
+    await charge(billingContext, seats * allowance + 12.004 - receipt().currentPeriodCost)
     await cancel()
     expect(receipt()).toMatchObject({ settled: true, invoiceId: 'in_1' })
     expect(receipt().billedOverage).toBeCloseTo(12.004, 5)
@@ -821,12 +808,10 @@ it('applies the threshold to the remainder after a voided manual invoice', async
   await check()
   expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe('0')
   f.invoices[0].status = 'void'
-  const charge = (cost: number) =>
-    accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' })
-  await charge(2)
+  await charge(billingContext, 2)
   await check()
   expect(f.tables.organization_billing_ledger[0].billedOverageThisPeriod).toBe(10)
-  await charge(8)
+  await charge(billingContext, 8)
   await check()
   expect(f.items.map((i) => i.amount)).toEqual([1000, 1000])
   expect(f.invoices.map((i) => i.status)).toEqual(['void', 'paid'])
@@ -962,9 +947,9 @@ it('cannot switch the admitted personal payer or Customer before recording', asy
     { ...context, billingUserId: 'other' },
     { ...context, subscription: { ...context.subscription, stripeCustomerId: 'other' } },
   ])
-    await expect(
-      accrueUserUsageCost({ userId: 'actor', cost: 7, billingContext, reason: 'model' })
-    ).rejects.toThrow(/Invalid admitted billing owner|no settlement receipt/)
+    await expect(charge(billingContext, 7)).rejects.toThrow(
+      /Invalid admitted billing owner|no settlement receipt/
+    )
   expect(f.tables.user_stats[0].totalCost).toBe('13')
   expect(f.invoices).toEqual([])
 })
@@ -973,12 +958,10 @@ it('rejects a missing live ledger and a mismatched retained Customer', async () 
   const billingContext = teamContext()
   await cancel()
   f.tables.organization_billing_ledger = []
-  const accrue = () =>
-    accrueUserUsageCost({ userId: 'actor', cost: 7, billingContext, reason: 'model' })
-  await expect(accrue()).rejects.toThrow('billing ledger is missing')
+  await expect(charge(billingContext, 7)).rejects.toThrow('billing ledger is missing')
   f.tables.organization = []
   billingContext.subscription.stripeCustomerId = 'other'
-  await expect(accrue()).rejects.toThrow('no settlement receipt')
+  await expect(charge(billingContext, 7)).rejects.toThrow('no settlement receipt')
   expect(receipt().currentPeriodCost).toBe(1)
   expect(f.invoices).toEqual([])
 })
@@ -1190,29 +1173,17 @@ it.each([
 it('collects a retained charge independently of live threshold settings', async () => {
   await cancel()
   f.failure = 'settings'
-  await accrueUserUsageCost({
-    userId: 'actor',
-    cost: 2,
-    billingContext: actorContext() as any,
-    reason: 'late-admitted-usage',
-  })
+  await charge(actorContext(), 2)
   expect(receipt()).toMatchObject({ currentPeriodCost: 15, billedOverage: 10, settled: true })
   expect(f.items.map((item) => item.amount)).toEqual([800, 200])
 })
 
 it('propagates failed final payment for a late charge after successful cancellation, then reuses its invoice on cancellation retry', async () => {
-  const context: any = actorContext()
+  const context = actorContext()
   await cancel()
   expect(receipt().settled).toBe(true)
   f.failure = 'payment'
-  await expect(
-    accrueUserUsageCost({
-      userId: 'actor',
-      cost: 2,
-      billingContext: context,
-      reason: 'late-admitted-usage',
-    })
-  ).rejects.toThrow('payment failed')
+  await expect(charge(context, 2)).rejects.toThrow('payment failed')
   expect(receipt()).toMatchObject({ currentPeriodCost: 15, settled: false })
   expect(f.tables.user_stats[0]).toMatchObject({ currentPeriodCost: '0', totalCost: 15 })
   await cancel()

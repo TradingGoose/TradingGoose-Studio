@@ -124,10 +124,11 @@ export async function assertOrganizationCanBeDeleted(
     .where(eq(organization.id, organizationId))
     .limit(1)
   if (!team?.customer) return
-  const conflict = await reconcileNativeCheckout(team.customer, organizationId, {
-    type: 'delete',
-    tx,
-  })
+  const conflict = await reconcileNativeCheckout(
+    team.customer,
+    { referenceId: organizationId, referenceType: 'organization' },
+    { type: 'delete', tx }
+  )
   if (conflict) throw new Error(conflict)
 }
 

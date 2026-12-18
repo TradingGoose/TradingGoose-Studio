@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { authDatabase } from '@/lib/auth/database'
 import { ssoAdmission } from '@/lib/sso/options'
-import { PUT as accept } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
+import { PUT as respond } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
 const { transaction, seats, tables, provision } = vi.hoisted(() => ({
@@ -148,7 +148,7 @@ it('preserves a pending invitation and refuses native provisioning when the last
   expect(tables.member).toHaveLength(0)
 })
 
-it('converts a reserved seat to membership once when acceptance is retried', async () => {
+it('restricts recipient responses and converts a reserved seat to membership once', async () => {
   const invite = {
     id: 'invite',
     email: 'guest@example.com',
@@ -156,13 +156,7 @@ it('converts a reserved seat to membership once when acceptance is retried', asy
     status: 'pending',
     expiresAt: new Date(Date.now() + 60_000),
   }
-  const where = vi
-    .fn()
-    .mockReturnValueOnce({ for: async () => [invite] })
-    .mockResolvedValueOnce([{ email: invite.email }])
-    .mockResolvedValueOnce([])
-    .mockResolvedValueOnce([])
-    .mockReturnValueOnce({ for: async () => [{ ...invite, status: 'accepted' }] })
+  const where = vi.fn().mockResolvedValue([])
   const values = vi.fn(() => ({ onConflictDoNothing: vi.fn() }))
   const set = vi.fn(() => ({ where: vi.fn() }))
   transaction.mockImplementation((callback) =>
@@ -173,16 +167,32 @@ it('converts a reserved seat to membership once when acceptance is retried', asy
       update: () => ({ set }),
     })
   )
-  const confirm = () =>
-    accept(
+  const confirm = async (status: string, actor: object | null, state = 'pending') => {
+    where.mockReturnValueOnce({ for: async () => [{ ...invite, status: state }] })
+    if (state === 'pending') where.mockResolvedValueOnce(actor ? [actor] : [])
+    const result = await respond(
       new NextRequest('http://localhost/api/invitation', {
         method: 'PUT',
-        body: JSON.stringify({ status: 'accepted' }),
+        body: JSON.stringify({ status }),
       }),
       { params: Promise.resolve({ id: 'org', invitationId: invite.id }) }
     )
-  expect((await confirm()).status).toBe(200)
-  expect((await confirm()).status).toBe(400)
+    return result.status
+  }
+  for (const status of ['accepted', 'rejected'])
+    expect(await confirm(status, { email: 'other@example.com' })).toBe(403)
+  expect(await confirm('cancelled', null)).toBe(403)
+  expect(set).not.toHaveBeenCalled()
+  const recipient = { email: invite.email.toUpperCase() }
+  expect(await confirm('rejected', recipient)).toBe(200)
+  expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'rejected' })
+  expect(await confirm('cancelled', { id: 'admin' })).toBe(200)
+  expect(set).toHaveBeenLastCalledWith({ status: 'cancelled' })
+  expect(values).not.toHaveBeenCalled()
+  expect(seats).not.toHaveBeenCalled()
+  set.mockClear()
+  expect(await confirm('accepted', recipient)).toBe(200)
+  expect(await confirm('accepted', recipient, 'accepted')).toBe(400)
   expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'accepted' })
   expect(values.mock.calls).toEqual([
     [expect.objectContaining({ userId: 'user', organizationId: 'org', role: 'admin' })],

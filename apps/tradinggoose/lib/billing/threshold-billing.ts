@@ -20,28 +20,25 @@ type SettlementTrigger =
       scope: Record<string, string>
     }
 
-// A ranking handover carries only the amount above the incoming account's opening balance.
 export function getSettlementAmounts(receipt: UsageSettlement) {
   const { subscription: sub, memberCosts, opening } = receipt
   const individual = sub.referenceType === 'organization' && usesIndividualBillingLedger(sub.tier)
   const usageAllowance = individual
     ? getTierUsageAllowanceUsd(sub.tier)
     : getSubscriptionUsageAllowanceUsd(sub)
-  let currentPeriodCost = receipt.currentPeriodCost
-  let currentOverage = opening?.overage ?? 0
-  if (individual) {
-    currentPeriodCost = 0
-    for (const [id, member] of Object.entries(memberCosts)) {
-      currentPeriodCost += member.currentPeriodCost
-      currentOverage += Math.max(
-        0,
-        member.currentPeriodCost - Math.max(usageAllowance, opening?.members[id] ?? 0)
-      )
-    }
-  } else {
-    currentOverage += Math.max(0, currentPeriodCost - Math.max(usageAllowance, opening?.cost ?? 0))
+  const balances = individual ? memberCosts : { [sub.referenceId]: receipt }
+  const ranges = opening?.prior.slice() ?? []
+  let currentPeriodCost = 0
+  for (const [id, { currentPeriodCost: end }] of Object.entries(balances)) {
+    currentPeriodCost += end
+    const cost = opening ? (opening.charges[id] ?? 0) : end
+    if (cost) ranges.push({ id, rank: opening?.rank ?? 0, end, cost })
   }
-  return { currentPeriodCost, usageAllowance, currentOverage }
+  const currentOverage = ranges.reduce(
+    (sum, { end, cost }) => sum + Math.max(0, Math.min(end - usageAllowance, cost)),
+    0
+  )
+  return { currentPeriodCost, usageAllowance, currentOverage, ranges }
 }
 
 /** Reconcile one cumulative invoice chain, whether usage crossed a threshold or the period closed. */

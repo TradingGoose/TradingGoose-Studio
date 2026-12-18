@@ -8,7 +8,11 @@ import {
   isTerminalSubscription,
   stripeId,
 } from '@/lib/billing/subscriptions/utils'
-import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
+import {
+  type BillingReference,
+  getResolvableStripeBillingTiers,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
 import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 
 export async function resolveBillingCustomer(
@@ -58,7 +62,7 @@ export function isDeletedStripeCustomer(
 
 export async function reconcileNativeCheckout(
   customer: string,
-  referenceId: string,
+  { referenceId, referenceType }: BillingReference,
   action:
     | { type: 'upgrade'; priceId: string; stripe: Stripe; current: SubscriptionWithTier | null }
     | { type: 'delete'; tx: Pick<typeof db, 'select'> }
@@ -70,14 +74,13 @@ export async function reconcileNativeCheckout(
     .select({ id, stripeSubscriptionId, status })
     .from(subscription)
     .where(eq(subscription.referenceId, referenceId))
-  if (!records.length) return
   const stripe = action.type === 'delete' ? requireStripeClient() : action.stripe
   const byId = new Map(records.map((row) => [row.id, row]))
   const nativeRow = (metadata: Stripe.Metadata | null) =>
     metadata?.referenceId === referenceId && byId.get(metadata.subscriptionId)
   const { sessions } = stripe.checkout
   const page = { customer, limit: 100 }
-  for await (const session of sessions.list({ ...page, status: 'open' })) {
+  for await (const session of records.length ? sessions.list({ ...page, status: 'open' }) : []) {
     if (
       session.mode !== 'subscription' ||
       stripeId(session.customer) !== customer ||
@@ -96,18 +99,31 @@ export async function reconcileNativeCheckout(
     )
       return 'Checkout expiry could not be confirmed'
   }
-  // A replacement can complete against the same native row before either webhook arrives.
+  let dashboardPrices: Set<string | null> | undefined
   for await (const sub of stripe.subscriptions.list(page)) {
-    if (isTerminalSubscription(sub)) continue
-    const row = nativeRow(sub.metadata)
-    if (action.type === 'delete') {
-      if (row || records.some((record) => record.stripeSubscriptionId === sub.id))
-        return 'Cannot delete an organization while it still has a billing subscription'
-      continue
+    if (isTerminalSubscription(sub) || stripeId(sub.customer) !== customer) continue
+    const row =
+      records.find((record) => record.stripeSubscriptionId === sub.id) || nativeRow(sub.metadata)
+    if (!row) {
+      const prices = (dashboardPrices ??= new Set(
+        (await getResolvableStripeBillingTiers(store))
+          .filter((tier) => tier.ownerType === referenceType)
+          .flatMap((tier) => [tier.stripeMonthlyPriceId, tier.stripeYearlyPriceId])
+      ))
+      if (!sub.items.data.some(({ price }) => price.recurring && prices.has(price.id))) continue
+      // Native creation checks the local ID when supplied, then uses the Customer on a miss.
+      const localId = sub.metadata?.subscriptionId
+      const [bound] = await store
+        .select({ referenceId: subscription.referenceId })
+        .from(subscription)
+        .where(localId ? eq(id, localId) : eq(stripeSubscriptionId, sub.id))
+        .limit(1)
+      if (bound && (localId || bound.referenceId !== referenceId)) continue
     }
-    if (!row) continue
+    if (action.type === 'delete')
+      return 'Cannot delete an organization while it still has a billing subscription'
     const { current } = action
-    if (row.stripeSubscriptionId === sub.id) {
+    if (row && row.stripeSubscriptionId === sub.id) {
       if (isActiveOrTrialing(row.status) && isActiveOrTrialing(sub.status)) continue
       if (row.status === 'unpaid' && sub.status === 'unpaid') continue
     } else if (sub.status === 'unpaid' && current?.referenceType === 'user') {

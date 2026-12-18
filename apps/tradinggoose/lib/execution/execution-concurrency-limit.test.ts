@@ -40,9 +40,9 @@ vi.mock('@tradinggoose/db', () => ({
 vi.mock('@/lib/billing/core/billing', () => ({
   getOrganizationSubscription: f.getTeam,
 }))
-vi.mock('@/lib/billing/core/subscription', () => ({
+vi.mock('@/lib/billing/core/subscription', async (original) => ({
+  ...(await original<object>()),
   getActiveSubscriptionForReference: async () => f.subscription,
-  MissingBillingSubscriptionError: class extends Error {},
 }))
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => true,

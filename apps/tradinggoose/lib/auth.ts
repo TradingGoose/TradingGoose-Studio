@@ -35,6 +35,7 @@ import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
+  lockBillingAccount,
 } from '@/lib/billing/core/subscription'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
@@ -42,7 +43,7 @@ import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/setti
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { reconcileNativeCheckout, resolveBillingCustomer } from '@/lib/billing/stripe-customers'
 import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
-import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
+import { isActiveOrTrialing, stripeId } from '@/lib/billing/subscriptions/utils'
 import { getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
@@ -53,7 +54,6 @@ import {
 import {
   handleStripeSubscriptionDeleted,
   handleSubscriptionCreated,
-  lockOrganizationBillingAccount,
 } from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { addVerifiedUserEmailToAudience, sendEmail } from '@/lib/email/mailer'
@@ -714,7 +714,7 @@ async function prepareSubscriptionUpgrade(
     if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
       await getAuthoritativeSessionFromCtx(ctx)
     if (!price || !customer) return preparedBody
-    const conflict = await reconcileNativeCheckout(customer, referenceId, {
+    const conflict = await reconcileNativeCheckout(customer, reference, {
       type: 'upgrade',
       priceId: price,
       stripe,
@@ -1249,14 +1249,11 @@ export async function handleStripeWebhookWithAuth(request: Request) {
   try {
     const { response, send } = await db.transaction(
       async (tx) => {
-        // Deletion writes the native row without resolving plans.
-        const customer = event.data.object.customer
-        if (typeof customer === 'string' || typeof customer?.id === 'string')
-          await lockOrganizationBillingAccount(customer, tx)
         // Native updates can select a row by Customer and replace its Stripe ID before the callback.
         const { subscription } = schema
         const stripeSubscriptionId =
-          event.type === 'customer.subscription.updated'
+          event.type === 'customer.subscription.updated' ||
+          event.type === 'customer.subscription.deleted'
             ? event.data.object.id
             : event.type === 'checkout.session.completed' &&
                 event.data.object.mode === 'subscription'
@@ -1265,10 +1262,17 @@ export async function handleStripeWebhookWithAuth(request: Request) {
         const [bound] =
           typeof stripeSubscriptionId === 'string'
             ? await tx
-                .select({ id: subscription.id, seats: subscription.seats })
+                .select({
+                  id: subscription.id,
+                  seats: subscription.seats,
+                  referenceType: subscription.referenceType,
+                  referenceId: subscription.referenceId,
+                })
                 .from(subscription)
                 .where(eq(subscription.stripeSubscriptionId, stripeSubscriptionId))
             : []
+        const payer = bound ?? stripeId(event.data.object.customer)
+        if (payer) await lockBillingAccount(tx, payer)
         const lifecycle: {
           pending?: Promise<void>
           send?: () => Promise<void>

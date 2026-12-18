@@ -102,22 +102,17 @@ export async function PUT(
           return NextResponse.json({ error: 'Invitation already processed' }, { status: 400 })
         }
 
-        if (status === 'accepted') {
+        if (status !== 'cancelled') {
           const [userData] = await tx
             .select({ email: user.email })
             .from(user)
             .where(eq(user.id, session.user.id))
 
-          if (!userData || userData.email.toLowerCase() !== orgInvitation.email.toLowerCase()) {
-            return NextResponse.json(
-              {
-                error:
-                  'Email mismatch. You can only accept invitations sent to your email address.',
-              },
-              { status: 403 }
-            )
-          }
+          if (userData?.email.toLowerCase() !== orgInvitation.email.toLowerCase())
+            return NextResponse.json({ error: 'Invitation recipient mismatch' }, { status: 403 })
+        }
 
+        if (status === 'accepted') {
           const memberships = await tx
             .select({ organizationId: member.organizationId })
             .from(member)
