@@ -168,7 +168,7 @@ it('A18 new individual team work resolves B for workspace/workflow/rate scope ev
       },
       transaction as any
     )
-  ).toEqual({ currentUsageBefore: 0, currentUsageAfter: 1 })
+  ).toEqual({ currentUsageBefore: 0, currentUsageAfter: 1, retained: false })
   expect(f.reads.at(-1)?.ids).toEqual(['team', 'B'])
   expect(f.writes.at(-1)?.ids).toEqual(['team', 'B'])
 })

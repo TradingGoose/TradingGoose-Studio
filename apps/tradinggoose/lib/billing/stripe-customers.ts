@@ -3,7 +3,11 @@ import { organization, subscription, user } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { isActiveOrTrialing, isTerminalSubscription } from '@/lib/billing/subscriptions/utils'
+import {
+  isActiveOrTrialing,
+  isTerminalSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
 import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
 import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 
@@ -56,7 +60,7 @@ export async function reconcileNativeCheckout(
   customer: string,
   referenceId: string,
   action:
-    | { type: 'upgrade'; stripe: Stripe; current: SubscriptionWithTier | null }
+    | { type: 'upgrade'; priceId: string; stripe: Stripe; current: SubscriptionWithTier | null }
     | { type: 'delete'; tx: Pick<typeof db, 'select'> }
 ) {
   // Better Auth prepares or reuses the row before Studio normalizes its owner and Stripe IDs.
@@ -74,17 +78,34 @@ export async function reconcileNativeCheckout(
   const { sessions } = stripe.checkout
   const page = { customer, limit: 100 }
   for await (const session of sessions.list({ ...page, status: 'open' })) {
-    if (session.mode !== 'subscription' || !nativeRow(session.metadata)) continue
-    return action.type === 'delete'
-      ? 'Cannot delete an organization while Checkout is open'
-      : 'A Checkout for this account is already open'
+    if (
+      session.mode !== 'subscription' ||
+      stripeId(session.customer) !== customer ||
+      !nativeRow(session.metadata)
+    )
+      continue
+    if (action.type === 'delete') return 'Cannot delete an organization while Checkout is open'
+    const price = await stripe.prices.retrieve(action.priceId)
+    if (!price.active || !price.recurring) return 'The selected subscription price is unavailable'
+    const expired = await sessions.expire(session.id)
+    if (
+      expired.id !== session.id ||
+      expired.status !== 'expired' ||
+      expired.subscription ||
+      expired.payment_status === 'paid'
+    )
+      return 'Checkout expiry could not be confirmed'
   }
   // A replacement can complete against the same native row before either webhook arrives.
   for await (const sub of stripe.subscriptions.list(page)) {
+    if (isTerminalSubscription(sub)) continue
     const row = nativeRow(sub.metadata)
-    if (!row || isTerminalSubscription(sub)) continue
-    if (action.type === 'delete')
-      return 'Cannot delete an organization while a Checkout subscription is pending'
+    if (action.type === 'delete') {
+      if (row || records.some((record) => record.stripeSubscriptionId === sub.id))
+        return 'Cannot delete an organization while it still has a billing subscription'
+      continue
+    }
+    if (!row) continue
     const { current } = action
     if (row.stripeSubscriptionId === sub.id) {
       if (isActiveOrTrialing(row.status) && isActiveOrTrialing(sub.status)) continue

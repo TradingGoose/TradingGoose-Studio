@@ -7,6 +7,8 @@ const customer = vi.fn()
 const createSession = vi.fn()
 const createConfig = vi.fn()
 const stripe = vi.fn()
+const admit = vi.fn((_target: unknown, issue: () => Promise<Response>) => issue())
+vi.mock('@/lib/organization/admission', () => ({ withOrganizationAdmission: admit }))
 vi.mock('@/lib/billing/authorization', () => ({ authorizeSubscriptionReference: authorize }))
 vi.mock('@/lib/auth', () => ({ getSession: session }))
 vi.mock('@/lib/billing/settings', () => ({
@@ -69,6 +71,7 @@ it.each([undefined, '', '{}', team])('A2 opens the canonical portal for %j', asy
   const response = await postPortal(body)
   expect(response.status).toBe(200)
   expect(await response.json()).toEqual({ url: 'https://billing.stripe.test/session' })
+  expect(admit).toHaveBeenCalledTimes(isTeam ? 1 : 0)
   if (isTeam) expect(authorize).toHaveBeenCalledWith('owner-B', reference)
   expect(customer).toHaveBeenCalledExactlyOnceWith(expect.anything(), reference)
   expect(createSession).toHaveBeenCalledWith({

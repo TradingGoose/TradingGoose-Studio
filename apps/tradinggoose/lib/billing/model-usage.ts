@@ -176,9 +176,9 @@ export async function recordModelUsage(
     workflowId: scope.workflowId,
     billingContext,
   }
-  await db.transaction(async (tx) => {
+  const accrued = await db.transaction(async (tx) => {
     if (scope.claimUsage && !(await scope.claimUsage(tx, attemptId))) return
-    await accrueUserUsageCost(
+    return accrueUserUsageCost(
       {
         ...source,
         cost: chargedCost,
@@ -195,7 +195,7 @@ export async function recordModelUsage(
     )
   })
   if (usdCost === undefined) return cost
-  await checkAndBillOverageThreshold(source)
+  await checkAndBillOverageThreshold({ ...source, retained: accrued?.retained })
   const reportedCost = { ...cost, total: chargedCost }
   for (const field of ['input', 'output', 'availableTotal'] as const) {
     const amount = cost[field]

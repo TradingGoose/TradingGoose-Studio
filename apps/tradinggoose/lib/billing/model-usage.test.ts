@@ -402,6 +402,7 @@ it.each(['copilot', 'title', 'wand'])(
     expect(parameters(write.values.totalTokensUsed)).toEqual([15])
     expect(parameters(write.values.totalCopilotTokens)).toEqual([15])
     expect(fixture.threshold).toHaveBeenCalledExactlyOnceWith({
+      retained: false,
       billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
       userId: 'actor',
       workspaceId: 'workspace',
@@ -710,6 +711,7 @@ describe('native inference admission through the existing usage monitor', () => 
       await recordModelUsage(scope, usage, cost)
       expect(parameters(fixture.writes[0].where)).toEqual(['owner'])
       expect(fixture.threshold).toHaveBeenCalledWith({
+        retained: false,
         billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
         userId: 'actor',
         workspaceId: 'workspace',

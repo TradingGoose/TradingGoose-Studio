@@ -196,8 +196,8 @@ async function createAndFinalizeOverageInvoice(
       invoice = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: true })
     else if (invoice.status === 'open' && !invoice.auto_advance)
       invoice = await stripe.invoices.update(invoice.id, { auto_advance: true })
-    // Only finalized invoices can be voided. Automatic collection still requires payment.
-    if (invoice.status !== 'open' && invoice.status !== 'paid' && invoice.status !== 'void')
+    // Stripe can only void or mark an invoice uncollectible after finalization.
+    if (!invoice.status || !['open', 'paid', 'void', 'uncollectible'].includes(invoice.status))
       throw new Error('Overage invoice is not finalized')
     if (invoice.collection_method !== 'send_invoice') {
       if (invoice.status === 'open')

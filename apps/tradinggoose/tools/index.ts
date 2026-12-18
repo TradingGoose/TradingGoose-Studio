@@ -45,6 +45,7 @@ function resolveExecutionScope(
   workspaceId?: string
   userId?: string
   executionId?: string
+  pendingExecutionId?: string
   workflowLogId?: string
   toolExecutionId?: string
   submissionSource?: string
@@ -57,6 +58,7 @@ function resolveExecutionScope(
     workspaceId: executionContext?.workspaceId ?? context.workspaceId,
     userId: executionContext?.userId ?? context.userId,
     executionId: executionContext?.executionId ?? context.executionId,
+    pendingExecutionId: executionContext?.pendingExecutionId,
     workflowLogId: executionContext?.workflowLogId ?? context.workflowLogId,
     toolExecutionId: context.toolExecutionId,
     submissionSource: executionContext?.submissionSource ?? context.submissionSource,
@@ -203,6 +205,9 @@ function generateScopedInternalToken(scope: ExecutionScope, settlesModelUsage?: 
           source: 'workflow_block' as const,
           parentWorkflowId: scope.workflowId,
           ...(scope.executionId ? { parentExecutionId: scope.executionId } : {}),
+          ...(scope.pendingExecutionId
+            ? { parentPendingExecutionId: scope.pendingExecutionId }
+            : {}),
           parentBlockId: scope.toolExecutionId,
           ...(settlesModelUsage ? { settlesModelUsage } : {}),
         }

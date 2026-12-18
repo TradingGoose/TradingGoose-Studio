@@ -314,6 +314,7 @@ export function TeamManagement() {
   )
 
   const usedSeats = getUsedSeats(displayOrganization)
+  const occupiedSeats = organizationBillingPayload?.usedSeats ?? 0
   const canInviteMembers = Boolean(currentTier?.ownerType === 'organization')
   const seatLimited = canInviteMembers
   const inviteUnavailableMessage =
@@ -544,13 +545,18 @@ export function TeamManagement() {
 
   const purchaseTier = async (tier: PublicBillingTierDisplay, selectedSeats?: number) => {
     if (!activeOrgId) return
-    const seats =
-      isAdjustableSeatTier && tier.seatMode === 'adjustable'
-        ? subscriptionData?.seats
-        : selectedSeats
+    let seats = selectedSeats
     if (tier.seatMode === 'adjustable' && seats === undefined) {
-      setSeatSelection({ tier, organizationId: activeOrgId })
-      return
+      seats = isAdjustableSeatTier ? subscriptionData?.seats : undefined
+      if (
+        !seats ||
+        !Number.isSafeInteger(seats) ||
+        seats < Math.max(1, tier.seatCount ?? 1, occupiedSeats) ||
+        (tier.seatMaximum !== null && seats > tier.seatMaximum)
+      ) {
+        setSeatSelection({ tier, organizationId: activeOrgId })
+        return
+      }
     }
     const succeeded = await runAction(`subscribe:${tier.id}`, () =>
       handleUpgrade(tier, {
@@ -891,7 +897,7 @@ export function TeamManagement() {
           <TeamSeats
             open
             tier={seatSelection.tier}
-            usedSeats={organizationBillingPayload?.usedSeats}
+            usedSeats={occupiedSeats}
             onOpenChange={() => setSeatSelection(null)}
             isLoading={isPending}
             error={actionFailure(`subscribe:${seatSelection.tier.id}`)}

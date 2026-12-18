@@ -3,6 +3,7 @@ import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { DEFAULT_EXECUTION_TIMEOUT_MS } from '@/lib/execution/constants'
+import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
 import {
   getLocalVmSaturationLimitMessage,
   isLocalVmSaturationLimitError,
@@ -27,6 +28,7 @@ const logger = createLogger('FunctionExecuteAPI')
 type FunctionExecutionPayload = {
   userId: string
   executionId?: string
+  pendingExecutionId?: string
   code: string
   params?: Record<string, unknown>
   timeout?: number
@@ -184,7 +186,10 @@ export async function executeFunctionRequest(
       resolvedCode,
       timeout,
       isCustomTool,
-      e2bUserScope: userId,
+      userId,
+      workspaceId,
+      billingContext,
+      pendingExecutionId: payload.pendingExecutionId,
       executionParams,
       envVars,
       contextVariables,
@@ -241,6 +246,8 @@ export async function executeFunctionRequest(
     }
   } catch (error: any) {
     const executionTime = Date.now() - startTime
+    if (error instanceof ExecutionGateError)
+      return respondFailure(error.message, executionTime, error.statusCode)
     logger.error(`[${requestId}] Function execution failed`, {
       error: error.message || 'Unknown error',
       stack: error.stack,

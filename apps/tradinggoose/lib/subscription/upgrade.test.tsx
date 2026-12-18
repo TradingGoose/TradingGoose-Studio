@@ -119,27 +119,44 @@ describe('useSubscriptionUpgrade', () => {
     expect(mockInvalidateQueries).not.toHaveBeenCalled()
   })
 
-  it('C4 preserves personal native upgrade navigation', async () => {
-    const transport = vi.fn(async (_url: unknown, init?: RequestInit) => {
-      const body = JSON.parse(init!.body as string)
-      expect(body).toMatchObject({ referenceId: 'user-1', customerType: 'user' })
-      expect(body).not.toHaveProperty('disableRedirect')
-      return Response.json({ url: `${window.location.origin}/#personal`, redirect: true })
-    })
-    globalThis.fetch = transport
-    const client = createAuthClient({
-      baseURL: window.location.origin,
-      plugins: [stripeClient({ subscription: true })],
-    })
-    mockUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
-    await handleUpgrade!({
-      ...organizationTarget,
-      ownerType: 'user',
-      usageScope: 'individual',
-      seatMode: 'fixed',
-    })
-    expect(transport).toHaveBeenCalledOnce()
-    expect(window.location.hash).toBe('#personal')
-    expect(mockInvalidateQueries).not.toHaveBeenCalled()
-  })
+  it.each(['user', 'organization'] as const)(
+    'opens the replacement %s Checkout URL',
+    async (ownerType) => {
+      const team = ownerType === 'organization'
+      const referenceId = team ? 'org-1' : 'user-1'
+      const original = globalThis.fetch
+      const checkout = vi.fn(async (init?: RequestInit) => {
+        const body = JSON.parse(init!.body as string)
+        expect(body).toMatchObject({ referenceId, customerType: ownerType })
+        if (team) expect(body).toMatchObject({ disableRedirect: true, seats: 5 })
+        else expect(body).not.toHaveProperty('disableRedirect')
+        return Response.json({
+          url: `${window.location.origin}/#checkout-${checkout.mock.calls.length}`,
+          redirect: !team,
+        })
+      })
+      globalThis.fetch = async (url, init) =>
+        String(url).includes('/subscription/upgrade') ? checkout(init) : original(url, init)
+      const client = createAuthClient({
+        baseURL: window.location.origin,
+        plugins: [stripeClient({ subscription: true })],
+      })
+      mockUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
+      for (const attempt of [1, 2]) {
+        window.history.replaceState({}, '', '/')
+        await handleUpgrade!(
+          {
+            ...organizationTarget,
+            ownerType,
+            usageScope: team ? 'pooled' : 'individual',
+            seatMode: team ? 'adjustable' : 'fixed',
+          },
+          team ? { organizationId: referenceId, seats: 5 } : undefined
+        )
+        expect(window.location.hash).toBe(`#checkout-${attempt}`)
+      }
+      expect(checkout).toHaveBeenCalledTimes(2)
+      expect(mockInvalidateQueries).toHaveBeenCalledTimes(team ? 2 : 0)
+    }
+  )
 })

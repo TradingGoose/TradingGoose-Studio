@@ -655,11 +655,25 @@ describe('executeTool Function', () => {
       if (fail) vi.mocked(generateInternalToken).mockRejectedValueOnce(new Error('token boom'))
       const result = await executeTool(
         'function_execute',
-        { code: 'return { result: "hello world" }', language: 'javascript' },
+        {
+          code: 'return { result: "hello world" }',
+          _context: { toolExecutionId: 'block', pendingExecutionId: 'unsigned' },
+        },
         false,
-        createMockExecutionContext({ userId: 'user-123' })
+        createMockExecutionContext({
+          executionId: 'receipt',
+          pendingExecutionId: fail ? undefined : 'resume',
+        })
       )
-      expect(generateInternalToken).toHaveBeenCalledWith('user-123')
+      expect(generateInternalToken).toHaveBeenCalledWith('user-123', {
+        workflowExecution: {
+          source: 'workflow_block',
+          parentWorkflowId: 'test-workflow',
+          parentExecutionId: 'receipt',
+          parentPendingExecutionId: fail ? undefined : 'resume',
+          parentBlockId: 'block',
+        },
+      })
       if (fail) {
         expect(result).toMatchObject({ success: false, error: 'token boom' })
         expect(global.fetch).not.toHaveBeenCalled()

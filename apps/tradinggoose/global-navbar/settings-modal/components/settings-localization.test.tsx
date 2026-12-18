@@ -350,6 +350,16 @@ describe('settings localization', () => {
     )
   })
 
+  async function selectSeats(seats: HTMLInputElement, value: number) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        seats,
+        String(value)
+      )
+      seats.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
   it('only submits the team plan after confirming the chosen seat count', async () => {
     mocks.organization = designTeam
     mocks.billing = { organizationId: 'org-1', billingEnabled: true, subscriptionTier: null }
@@ -376,6 +386,10 @@ describe('settings localization', () => {
           .find((button) => button.textContent?.includes('Design plan'))!
           .click()
       })
+    const confirmSeats = (dialog: Element) =>
+      Array.from(dialog.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Set Up Team Subscription'
+      )!
     await choosePlan()
     const cancel = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')
@@ -388,35 +402,53 @@ describe('settings localization', () => {
     expect(dialog.textContent).not.toContain('$')
     const seats = dialog.querySelector('input')!
     expect(seats).toHaveValue(2)
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(seats, '6')
-      seats.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    await selectSeats(seats, 6)
     expect(seats).toHaveValue(5)
-    const confirm = Array.from(dialog.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Set Up Team Subscription'
-    )!
-    await act(async () => confirm.click())
+    await act(async () => confirmSeats(dialog).click())
     expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ id: 'adjustable' }),
       { organizationId: 'org-1', seats: 5, signal: expect.any(AbortSignal) }
     )
 
-    const initial = mocks.billing
-    mocks.billing = {
-      ...initial,
-      subscriptionTier: { ...mocks.publicTiers[0], id: 'current', hasStripeMonthlyPriceId: true },
-      totalSeats: 4,
+    const destination = mocks.publicTiers[0]
+    const current = { ...destination, id: 'current', hasStripeMonthlyPriceId: true }
+    for (const [purchased, usedSeats, seatCount, seatMaximum, initial, chosen] of [
+      [4, 3, 2, 5, 4],
+      [2, 2, 5, 8, 5],
+      [5, 3, 2, 3, 3],
+      [2, 3, 2, 5, 3, 4],
+    ]) {
+      mocks.mutate.mockClear()
+      mocks.publicTiers = [{ ...destination, seatCount, seatMaximum }]
+      mocks.billing = {
+        ...mocks.billing,
+        subscriptionTier: { ...current, seatMaximum: purchased === 2 ? 3 : 5 },
+        totalSeats: purchased,
+        usedSeats,
+      }
+      await render('en', <TeamManagement />)
+      await choosePlan()
+      if (purchased !== initial) {
+        expect(mocks.mutate).not.toHaveBeenCalled()
+        const picker = document.querySelector('[role="dialog"]')!
+        const input = picker.querySelector('input')!
+        expect(input).toHaveValue(initial)
+        if (chosen) {
+          await selectSeats(input, chosen)
+          mocks.billing = { ...mocks.billing, usedSeats: 2 }
+          await render('en', <TeamManagement />)
+          expect(input.min).toBe('2')
+          expect(input).toHaveValue(chosen)
+        }
+        await act(async () => confirmSeats(picker).click())
+      }
+      expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: 'adjustable' }),
+        { organizationId: 'org-1', seats: chosen ?? initial, signal: expect.any(AbortSignal) }
+      )
     }
-    await render('en', <TeamManagement />)
-    await choosePlan()
-    expect(mocks.mutate).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'adjustable' }), {
-      organizationId: 'org-1',
-      seats: 4,
-      signal: expect.any(AbortSignal),
-    })
 
-    mocks.billing = { ...initial, usedSeats: 6 }
+    mocks.billing = { ...mocks.billing, usedSeats: 6 }
     await render('en', <TeamManagement />)
     await choosePlan()
     const unavailable = document.querySelector('[role="dialog"]')!
@@ -424,11 +456,7 @@ describe('settings localization', () => {
       'This plan supports up to 5 seats. Your team already uses 6.'
     )
     expect(unavailable.querySelector('input')).toBeDisabled()
-    expect(
-      Array.from(unavailable.querySelectorAll('button')).find(
-        (button) => button.textContent === 'Set Up Team Subscription'
-      )
-    ).toBeDisabled()
+    expect(confirmSeats(unavailable)).toBeDisabled()
   })
 
   it('keeps the open add-seat dialog within the occupied total and the current tier maximum', async () => {
@@ -458,22 +486,13 @@ describe('settings localization', () => {
     await act(async () => add.click())
     const dialog = document.querySelector('[role="dialog"]')!
     const seats = dialog.querySelector('input')!
-    const selectSeats = async (value: number) => {
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
-          seats,
-          String(value)
-        )
-        seats.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-    }
     expect(seats).toHaveValue(6)
     expect(seats.min).toBe('2')
-    await selectSeats(9)
+    await selectSeats(seats, 9)
     mocks.billing = { ...mocks.billing, subscriptionTier: { ...tier, seatMaximum: 8 } }
     await render('en', <TeamManagement />)
     expect(seats).toHaveValue(8)
-    await selectSeats(2)
+    await selectSeats(seats, 2)
     mocks.organization = {
       ...mocks.organization,
       invitations: [

@@ -41,13 +41,15 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    const parent =
+      workflowId && auth.internalWorkflowExecution?.parentWorkflowId === workflowId
+        ? auth.internalWorkflowExecution
+        : undefined
     const payload = {
       ...body,
       workflowId: workflowId || undefined,
-      executionId:
-        workflowId && auth.internalWorkflowExecution?.parentWorkflowId === workflowId
-          ? auth.internalWorkflowExecution?.parentExecutionId
-          : undefined,
+      executionId: parent?.parentExecutionId,
+      pendingExecutionId: parent?.parentPendingExecutionId,
       workspaceId,
       userId: auth.userId,
     }

@@ -1,4 +1,4 @@
-import type { Execution, Sandbox } from '@e2b/code-interpreter'
+import type { Execution, RunCodeOpts, Sandbox } from '@e2b/code-interpreter'
 import { createLogger } from '@/lib/logs/console/logger'
 import { resolveE2BServiceConfig } from '@/lib/system-services/runtime'
 
@@ -8,10 +8,13 @@ export interface E2BExecutionRequest {
   template?: string
   keepWarmMs?: number
   userScope?: string
+  beforeRun?: (sandboxId: string) => Promise<number>
+  onUnconfirmedTermination?: () => void
 }
 
 export interface E2BExecutionResult {
   completedAt?: number
+  rawError?: unknown
   result: unknown
   stdout: string
   sandboxId?: string
@@ -83,14 +86,21 @@ const createSandbox = async (template: string | undefined, apiKey: string) => {
   return template ? Sandbox.create(template, { apiKey }) : Sandbox.create({ apiKey })
 }
 
-async function dispose(entry: WarmSandboxEntry, reason: string) {
-  if (!warmEntries.delete(entry)) return
+async function killSandbox(sandbox: Sandbox, onFailure?: () => void) {
+  try {
+    await sandbox.kill()
+  } catch (error) {
+    onFailure?.()
+    logger.warn('E2B sandbox termination failed', { sandboxId: sandbox.sandboxId, error })
+  }
+}
+
+async function dispose(entry: WarmSandboxEntry, reason: string, onFailure?: () => void) {
+  if (!warmEntries.delete(entry)) return onFailure?.()
   clearTimeout(entry.killTimer)
   await entry.queue
-  try {
-    await entry.sandbox.kill()
-  } catch {}
-  logger.debug('Disposed warm E2B sandbox', {
+  await killSandbox(entry.sandbox, onFailure)
+  logger.debug('Removed sandbox from warm pool', {
     cacheKey: entry.cacheKey,
     sandboxId: entry.sandbox.sandboxId,
     reason,
@@ -184,6 +194,10 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
     stdoutChunks.push(...execution.logs.stderr)
   }
 
+  return parseOutput(sandboxId, stdoutChunks)
+}
+
+function parseOutput(sandboxId: string, stdoutChunks: string[]) {
   const stdout = stdoutChunks.join('\n')
   let result: unknown = null
   const prefix = '__TG_RESULT__='
@@ -201,6 +215,20 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
   }
 
   return { result, stdout: cleanedStdout, sandboxId }
+}
+
+export async function isE2BSandboxGone(sandboxId: string) {
+  const { Sandbox, SandboxNotFoundError } = await import('@e2b/code-interpreter')
+  const { apiKey } = await resolveE2BServiceConfig()
+  if (!apiKey) return false
+  try {
+    await Sandbox.getInfo(sandboxId, { apiKey })
+    return false
+  } catch (error) {
+    if (error instanceof SandboxNotFoundError) return true
+    logger.warn('Could not verify E2B sandbox', { sandboxId, error })
+    return false
+  }
 }
 
 export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecutionResult> {
@@ -221,22 +249,52 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
   })
   if (!apiKey) throw new Error('E2B service API key is required when E2B is enabled')
 
-  const run = (sandbox: Sandbox) => sandbox.runCode(code, { language: 'javascript', timeoutMs })
+  // The SDK discards the partial Execution when its response stream breaks.
+  const output: string[] = []
+  const callbacks: RunCodeOpts = {
+    onStdout: ({ line }) => output.push(line),
+    onStderr: ({ line }) => output.push(line),
+    onResult: ({ text }) => output.push(text ?? ''),
+    onError: ({ name, value }) => output.push(`${name}: ${value}`),
+  }
+  const runOptions = async (sandbox: Sandbox) => ({
+    ...callbacks,
+    language: 'javascript' as const,
+    timeoutMs: req.beforeRun ? await req.beforeRun(sandbox.sandboxId) : timeoutMs,
+  })
+  const { NotFoundError, SandboxError, TimeoutError } = await import('@e2b/code-interpreter')
+  let onKillFailure: (() => void) | undefined
+  const runFailure = (sandbox: Sandbox, error: unknown): E2BExecutionResult => {
+    // A request timeout or HTTP 502 after dispatch proves neither execution nor termination.
+    const timedOut = error instanceof TimeoutError
+    if (timedOut || output.length || !(error instanceof SandboxError))
+      onKillFailure = req.onUnconfirmedTermination
+    const executionTimedOut =
+      timedOut &&
+      error.message ===
+        "Execution timed out — the 'timeoutMs' option can be used to increase this timeout"
+    if (!executionTimedOut && !output.length) throw error
+    return {
+      completedAt: Date.now(),
+      sandboxId: sandbox.sandboxId,
+      result: null,
+      stdout: parseOutput(sandbox.sandboxId, output).stdout,
+      error: error instanceof Error ? error.message : String(error),
+      rawError: output.length ? error : undefined,
+    }
+  }
   if (keepWarmMs <= 0) {
     const sandbox = await createSandbox(template, apiKey)
     try {
-      return parseExecution(sandbox.sandboxId, await run(sandbox))
+      return await sandbox.runCode(code, await runOptions(sandbox)).then(
+        (execution) => parseExecution(sandbox.sandboxId, execution),
+        (error) => runFailure(sandbox, error)
+      )
     } finally {
-      try {
-        await sandbox.kill()
-      } catch {}
+      await killSandbox(sandbox, onKillFailure)
     }
   }
 
-  const warmTimeout = Math.min(
-    cap,
-    keepWarmMs + Math.max(0, timeoutMs) + WARM_SANDBOX_TIMEOUT_BUFFER_MS
-  )
   let replaced = false
   while (true) {
     const entry = await getWarmSandbox(template, apiKey, scope, maxConcurrentWarmSandboxes)
@@ -252,21 +310,28 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
     try {
       if (!warmEntries.has(entry)) continue
       clearTimeout(entry.killTimer)
+      const options = await runOptions(sandbox)
       let execution: Execution
+      let dispatched = false
       try {
-        execution = await run(sandbox)
+        // The idle deadline belongs to the previous call. Renew from this turn's limit.
+        if (options.timeoutMs > 0)
+          await sandbox.setTimeout(options.timeoutMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS)
+        dispatched = true
+        execution = await sandbox.runCode(code, options)
       } catch (error) {
         disposeReason = 'execution_failed'
-        // Only the interpreter's pre-execution 404 is safe to retry.
-        const { NotFoundError } = await import('@e2b/code-interpreter')
-        if (replaced || !(error instanceof NotFoundError)) throw error
-        replaced = true
-        continue
+        if (!replaced && !output.length && error instanceof NotFoundError) {
+          replaced = true
+          continue
+        }
+        if (!dispatched) throw error
+        return runFailure(sandbox, error)
       }
       const result = parseExecution(sandbox.sandboxId, execution)
       const completedAt = Date.now()
       try {
-        await sandbox.setTimeout(warmTimeout)
+        await sandbox.setTimeout(Math.min(cap, keepWarmMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS))
       } catch {
         disposeReason = 'keep_warm_failed'
         result.completedAt = completedAt
@@ -281,7 +346,7 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
       }
       // Disposal awaits the queue itself. Release this slot before waiting for peers.
       release()
-      if (disposeReason) await dispose(entry, disposeReason)
+      if (disposeReason) await dispose(entry, disposeReason, onKillFailure)
       else if (!entry.pendingRuns && warmEntries.has(entry)) {
         entry.killTimer = setTimeout(() => void dispose(entry, 'keep_warm_expired'), keepWarmMs)
         entry.killTimer.unref?.()

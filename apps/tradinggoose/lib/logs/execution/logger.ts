@@ -408,6 +408,7 @@ export class ExecutionLogger {
     if (!warn && !context.subscription?.stripeSubscriptionId) return
     try {
       await checkAndBillOverageThreshold({
+        retained: accrued?.retained,
         userId: context.actorUserId ?? context.billingUserId,
         workspaceId: context.workspaceId,
         workflowId,

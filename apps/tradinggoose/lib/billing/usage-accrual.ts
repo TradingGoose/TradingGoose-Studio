@@ -31,7 +31,11 @@ import {
 
 const logger = createLogger('BillingUsageAccrual')
 export type UsageTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
-export type UsageAccrual = { currentUsageBefore: number; currentUsageAfter: number }
+export type UsageAccrual = {
+  currentUsageBefore: number
+  currentUsageAfter: number
+  retained: boolean
+}
 
 function periodBalance(
   row: Pick<typeof userStats.$inferSelect, 'currentPeriodCost' | 'currentPeriodCopilotCost'>
@@ -132,7 +136,11 @@ export async function accrueUserUsageCost(
     const period = sub && (await lockAdmittedPeriod(tx, sub, billingOwner))
     const retained = period?.retained
     const targets = []
-    const usage: UsageAccrual = { currentUsageBefore: 0, currentUsageAfter: 0 }
+    const usage: UsageAccrual = {
+      currentUsageBefore: 0,
+      currentUsageAfter: 0,
+      retained: Boolean(retained),
+    }
     // Lock the payer before creating an individual ledger, then use the last scope's balance.
     for (const target of member ? [payer, member] : [payer]) {
       if (target === member && organizationId)
@@ -214,7 +222,7 @@ export async function accrueUserUsageCost(
   }
   if (transaction) return accrue(transaction)
   const accrued = await db.transaction(accrue)
-  await checkAndBillOverageThreshold(params)
+  await checkAndBillOverageThreshold({ ...params, retained: accrued.retained })
   return accrued
 }
 
@@ -436,11 +444,12 @@ export async function getSubscriptionUsagePeriods(stripeSubscriptionId: string) 
   })
 }
 
-export async function checkAndBillOverageThreshold(source: UsageSource) {
+export async function checkAndBillOverageThreshold(source: UsageSource & { retained?: boolean }) {
   const { billingContext: context, userId, workspaceId, workflowId } = source
   const sub = context.subscription
   if (!sub?.stripeSubscriptionId) return
-  let live = false
+  // Preserve the committed period if collection fails before it can lock the subscription again.
+  let closing = source.retained
   try {
     await db.transaction(async (tx) => {
       const { row, key, retained, captured } = await lockAdmittedPeriod(
@@ -448,8 +457,8 @@ export async function checkAndBillOverageThreshold(source: UsageSource) {
         sub,
         context.billingOwner
       )
+      closing = Boolean(retained)
       if (retained) return settleClosedPeriod(row.metadata, retained, tx)
-      live = true
       const { overageThresholdDollars: threshold } = await getResolvedBillingSettings(tx)
       const receipt = await readPeriodBalance(captured, row, tx)
       const before = receipt.billedOverage
@@ -477,8 +486,8 @@ export async function checkAndBillOverageThreshold(source: UsageSource) {
         .where(where)
     })
   } catch (error) {
-    // A late charge must surface failed final collection to its caller.
-    if (!live && !(error instanceof UnsettledSubscriptionWorkError)) throw error
+    // Retries have no accrual hint. Only confirmed live periods can skip failed collection.
+    if (closing !== false && !(error instanceof UnsettledSubscriptionWorkError)) throw error
     logger.error('Error in threshold billing check', { userId, workspaceId, workflowId, error })
   }
 }

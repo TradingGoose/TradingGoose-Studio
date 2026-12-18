@@ -44,9 +44,9 @@ function invoiceSubscriptionId(invoice: Stripe.Invoice) {
 async function updateInvoiceBlocking(
   stripeSubscriptionId: string,
   customerId: string,
-  action: 'failed' | 'recover',
-  noticeId?: string
+  failure?: Stripe.Invoice
 ) {
+  const noticeId = failure?.attempt_count === 1 ? failure.id : undefined
   const direct = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
   // A retained contract still identifies the recipient after a replacement.
   const sub =
@@ -65,12 +65,19 @@ async function updateInvoiceBlocking(
       return
     const metadata = (row.metadata ?? {}) as UsageMetadata
     if (noticeId && metadata.paymentFailureNotices?.includes(noticeId)) return
+    // Delivery order is not guaranteed. Check the invoice after locking the contract.
+    if (failure) {
+      if (!failure.id) return
+      const live = await requireStripeClient().invoices.retrieve(failure.id)
+      if (stripeId(live.customer) !== customerId || !isUnpaidInvoice(live, stripeSubscriptionId))
+        return
+    }
     const matches = (value: typeof row) =>
       value.stripeSubscriptionId === stripeSubscriptionId && value.stripeCustomerId === customerId
     if (matches(row)) {
       const current = await readEffectiveSubscription(sub, tx)
       if (current?.id === row.id && matches(current))
-        await updateSubscriptionInvoiceBlocking(current, action, tx)
+        await updateSubscriptionInvoiceBlocking(current, failure ? 'unpaid' : 'recover', tx)
     } else if (!Object.values(metadata.usageSettlements ?? {}).some((r) => matches(r.subscription)))
       return
 
@@ -82,6 +89,15 @@ async function updateInvoiceBlocking(
   })
 }
 
+function isUnpaidInvoice(invoice: Stripe.Invoice, subscriptionId: string | null) {
+  return (
+    (invoice.status === 'open' || invoice.status === 'uncollectible') &&
+    invoiceSubscriptionId(invoice) === subscriptionId &&
+    invoice.attempt_count > 0 &&
+    invoice.amount_remaining > 0
+  )
+}
+
 async function hasUnpaidInvoice(sub: SubscriptionWithTier) {
   if (!sub.stripeCustomerId) throw new Error('Billing subscription Customer is missing')
   const { invoices } = requireStripeClient()
@@ -91,12 +107,7 @@ async function hasUnpaidInvoice(sub: SubscriptionWithTier) {
       status,
       limit: 100,
     })) {
-      if (
-        invoiceSubscriptionId(invoice) === sub.stripeSubscriptionId &&
-        invoice.attempt_count > 0 &&
-        invoice.amount_remaining > 0
-      )
-        return true
+      if (isUnpaidInvoice(invoice, sub.stripeSubscriptionId)) return true
     }
   }
   return false
@@ -104,7 +115,7 @@ async function hasUnpaidInvoice(sub: SubscriptionWithTier) {
 
 export async function updateSubscriptionInvoiceBlocking(
   sub: SubscriptionWithTier,
-  action: 'failed' | 'recover' | 'reconcile',
+  action: 'unpaid' | 'recover' | 'reconcile',
   tx: UsageTransaction
 ) {
   const team = sub.referenceType === 'organization'
@@ -116,7 +127,7 @@ export async function updateSubscriptionInvoiceBlocking(
     .for('update')
   const ledger = requireBillingLedger(row, 'invoice payment status')
   if (action === 'recover' && !ledger.billingBlocked) return
-  const billingBlocked = action === 'failed' || (await hasUnpaidInvoice(sub))
+  const billingBlocked = action === 'unpaid' || (await hasUnpaidInvoice(sub))
   if (Boolean(ledger.billingBlocked) === billingBlocked) return
   await tx
     .update(table)
@@ -220,7 +231,7 @@ export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
   const stripeSubscriptionId = invoiceSubscriptionId(invoice)
   const customerId = stripeId(invoice.customer)
   if (!stripeSubscriptionId || !customerId) return
-  await updateInvoiceBlocking(stripeSubscriptionId, customerId, 'recover')
+  await updateInvoiceBlocking(stripeSubscriptionId, customerId)
   const billingPeriod = invoice.metadata?.billingPeriod
   if (!billingPeriod || !OVERAGE_INVOICE_TYPES.has(invoice.metadata?.type ?? '')) return
   const retained = (await getSubscriptionUsagePeriods(stripeSubscriptionId)).find(
@@ -252,12 +263,7 @@ export async function handleInvoicePaymentFailed(event: Stripe.Event) {
     billingPeriod: invoice.metadata?.billingPeriod,
     attemptCount: invoice.attempt_count,
   })
-  const recipient = await updateInvoiceBlocking(
-    stripeSubscriptionId,
-    customerId,
-    'failed',
-    invoice.attempt_count === 1 ? invoice.id : undefined
-  )
+  const recipient = await updateInvoiceBlocking(stripeSubscriptionId, customerId, invoice)
   if (recipient) await sendPaymentFailureEmails(recipient, invoice)
 }
 

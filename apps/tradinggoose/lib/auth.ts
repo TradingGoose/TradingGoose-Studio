@@ -21,6 +21,7 @@ type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 import { eq } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
+import { z } from 'zod'
 import {
   getEmailSubject,
   renderInvitationEmail,
@@ -533,6 +534,66 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
 
 const nativeStripePlugin = stripePlugin()
 
+// Better Auth checks only the locale and metadata shapes. Validate Stripe's limits before expiry.
+const upgradeBody = nativeStripePlugin.endpoints.upgradeSubscription.options.body.safeExtend({
+  locale: z
+    .enum([
+      'auto',
+      'bg',
+      'cs',
+      'da',
+      'de',
+      'el',
+      'en',
+      'en-GB',
+      'es',
+      'es-419',
+      'et',
+      'fi',
+      'fil',
+      'fr',
+      'fr-CA',
+      'hr',
+      'hu',
+      'id',
+      'it',
+      'ja',
+      'ko',
+      'lt',
+      'lv',
+      'ms',
+      'mt',
+      'nb',
+      'nl',
+      'pl',
+      'pt',
+      'pt-BR',
+      'ro',
+      'ru',
+      'sk',
+      'sl',
+      'sv',
+      'th',
+      'tr',
+      'vi',
+      'zh',
+      'zh-HK',
+      'zh-TW',
+    ])
+    .optional(),
+  metadata: z
+    .record(
+      z.string().regex(/^[^[\]]{1,40}$/u),
+      z.union([z.string().max(500), z.number(), z.null()])
+    )
+    // Better Auth adds these identifiers to both the Session and subscription.
+    .refine(
+      (data) =>
+        new Set([...Object.keys(data), 'userId', 'referenceId', 'subscriptionId']).size <= 50
+    )
+    .optional(),
+})
+
 const reject = (status: number, error: string) => Response.json({ error }, { status })
 
 export async function authorizeUpgradeTier(
@@ -556,7 +617,7 @@ export async function authorizeUpgradeTier(
 }
 
 async function prepareSubscriptionUpgrade(
-  body: ReturnType<typeof nativeStripePlugin.endpoints.upgradeSubscription.options.body.parse>,
+  body: z.infer<typeof upgradeBody>,
   ctx: Parameters<typeof getAuthoritativeSessionFromCtx>[0]
 ) {
   const session = await getAuthoritativeSessionFromCtx(ctx)
@@ -618,23 +679,21 @@ async function prepareSubscriptionUpgrade(
     if (!body.seats || !Number.isSafeInteger(body.seats) || body.seats < 1)
       return reject(400, 'Organization seat count is required')
 
-    const occupiedSeats = await getOccupiedSeatCount(referenceId)
-    const tierMinimumSeats = Math.max(tier.seatCount ?? 1, 1)
-    const sameTier = current?.tier.id === tier.id
-    const retain =
-      sameTier || (current?.tier.seatMode === 'adjustable' && tier.seatMode === 'adjustable')
-    const authorizedSeats = retain
-      ? current?.seats
-      : Math.max(body.seats, tierMinimumSeats, occupiedSeats)
-    if (!authorizedSeats || authorizedSeats < occupiedSeats)
-      return reject(409, 'Purchased seats cannot cover current members and invitations')
-    if (!sameTier && authorizedSeats < tierMinimumSeats)
-      return reject(409, `Organization plan requires at least ${tierMinimumSeats} seats`)
-    const tierMaximumSeats = tier.seatMode === 'fixed' ? tierMinimumSeats : tier.seatMaximum
-    if (!sameTier && tierMaximumSeats !== null && authorizedSeats > tierMaximumSeats)
-      return reject(409, `Organization plan supports at most ${tierMaximumSeats} seats`)
-
-    preparedBody.seats = authorizedSeats
+    if (current?.stripeSubscriptionId && current.tier.id === tier.id) {
+      // Delayed confirmation can leave an existing purchase over capacity. Only the interval changes.
+      if (!current.seats || current.seats < 1)
+        return reject(409, 'Subscription seat count is unavailable')
+      preparedBody.seats = current.seats
+    } else {
+      const minimum = Math.max(tier.seatCount ?? 1, 1)
+      const maximum = tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
+      if (body.seats < (await getOccupiedSeatCount(referenceId)))
+        return reject(409, 'Purchased seats cannot cover current members and invitations')
+      if (body.seats < minimum)
+        return reject(409, `Organization plan requires at least ${minimum} seats`)
+      if (maximum !== null && body.seats > maximum)
+        return reject(409, `Organization plan supports at most ${maximum} seats`)
+    }
   }
   const price = body.annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
   if (current?.stripeSubscriptionId) {
@@ -651,6 +710,7 @@ async function prepareSubscriptionUpgrade(
     if (!price || !customer) return preparedBody
     const conflict = await reconcileNativeCheckout(customer, referenceId, {
       type: 'upgrade',
+      priceId: price,
       stripe,
       current,
     })
@@ -913,16 +973,14 @@ export const auth = betterAuth({
 
       if (ctx.path === '/subscription/upgrade' && ctx.request) {
         // Endpoint schema and redirect middleware run after before hooks.
-        const parsed = nativeStripePlugin.endpoints.upgradeSubscription.options.body.safeParse(
-          ctx.body
-        )
+        const parsed = upgradeBody.safeParse(ctx.body)
         if (!parsed.success) throw new APIError('BAD_REQUEST', { message: parsed.error.message })
         ctx.body = parsed.data
-        await originCheck((context) => [
-          context.body.successUrl,
-          context.body.cancelUrl,
-          context.body.returnUrl,
-        ])(ctx)
+        const redirects = [ctx.body.successUrl, ctx.body.cancelUrl, ctx.body.returnUrl]
+        await originCheck(() => redirects)(ctx)
+        // Native URL encoding rejects unpaired surrogates after Checkout reconciliation.
+        if (redirects.some((url) => url && /\p{Surrogate}/u.test(url)))
+          return reject(400, 'Invalid redirect URL')
         const prepared = await prepareSubscriptionUpgrade(parsed.data, ctx)
         return prepared instanceof Response ? prepared : { context: { body: prepared } }
       }

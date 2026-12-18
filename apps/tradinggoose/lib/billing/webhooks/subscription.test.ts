@@ -682,13 +682,16 @@ it.each(
 )
 
 it.each([
-  [true, 0],
-  [false, 0],
-  [true, 2],
-  [false, 2],
+  ['void', true, 0],
+  ['void', false, 0],
+  ['void', true, 2],
+  ['void', false, 2],
+  ['uncollectible', true, 2],
+  ['uncollectible', false, 2],
+  ['uncollectible', false, 0],
 ] as const)(
-  'counts a voided manual invoice once (acknowledged=%s, late usage=%s)',
-  async (acknowledged, cost) => {
+  'counts manual invoice status %s once (acknowledged=%s, late usage=%s)',
+  async (status, acknowledged, cost) => {
     f.retrieve.mockResolvedValue(sendInvoice)
     if (acknowledged) await cancel()
     else {
@@ -696,7 +699,7 @@ it.each([
       await expect(cancel()).rejects.toThrow('finalize acknowledgement')
     }
     expect(f.invoices[0].status).toBe('open')
-    f.invoices[0].status = 'void'
+    f.invoices[0].status = status
     const original = structuredClone(f.invoices[0])
     if (cost) {
       await db.transaction((tx) =>
@@ -780,7 +783,11 @@ it.each(['0', '5', '15'])(
   }
 )
 
-it.each(['open', 'void'].flatMap((status) => poolIncreases.map((pool) => ({ status, ...pool }))))(
+it.each(
+  ['open', 'void', 'uncollectible'].flatMap((status) =>
+    poolIncreases.map((pool) => ({ status, ...pool }))
+  )
+)(
   'keeps an unpaid $status automatic invoice unresolved after increasing to $seats seats with $allowance allowance',
   async ({ status, seats, allowance }) => {
     const billingContext = teamContext('pooled', '15')
@@ -1099,6 +1106,84 @@ it.each(['mixed', 'later page', 'initial', 'manual', 'unrelated'])(
       },
     })
     expect(receipt().settled).toBe(true)
+  }
+)
+
+it.each([
+  ['live', 'start'],
+  ['retained', 'start'],
+  ['live', 'read'],
+  ['retained', 'read'],
+  ['duplicate model', 'start'],
+  ['duplicate model', 'read'],
+  ['workflow retry', 'start'],
+  ['workflow retry', 'read'],
+])(
+  'handles %s usage when collection fails at transaction %s without double billing',
+  async (source, failure) => {
+    const duplicate = source === 'duplicate model'
+    const workflow = source === 'workflow retry'
+    const scope = {
+      actorUserId: 'actor',
+      runId: 'attempt',
+      model: 'model',
+      purpose: duplicate ? 'copilot' : 'embedding',
+      claimUsage: duplicate
+        ? vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+        : undefined,
+      funding: 'account',
+      billingContext: teamContext('pooled', '13'),
+    } as const
+    if (source !== 'live') await cancel()
+    if (workflow) workflowLog(scope.billingContext, 2, new Date())
+    const settle = () =>
+      workflow
+        ? executionLogger.settleWorkflowExecutionUsage('parent')
+        : recordModelUsage(scope, {}, { total: 2 })
+    if (workflow || duplicate) {
+      f.failure = 'retrieve'
+      await expect(settle()).rejects.toThrow('retrieve failed')
+    }
+    const accrue = db.transaction
+    const error = new Error('collection transaction failed')
+    const transactions = vi
+      .spyOn(db, 'transaction')
+      .mockImplementationOnce(accrue)
+      .mockImplementationOnce(async (collect) => {
+        if (failure === 'start') throw error
+        return accrue((tx) => {
+          vi.spyOn(tx, 'select').mockImplementationOnce(() => {
+            throw error
+          })
+          return collect(tx)
+        })
+      })
+    try {
+      const result = settle()
+      if (source !== 'live') await expect(result).rejects.toBe(error)
+      else await expect(result).resolves.toEqual({ total: 2 })
+      expect(transactions).toHaveBeenCalledTimes(2)
+      expect(f.tables.organization_billing_ledger[0].totalCost).toBe(15)
+    } finally {
+      transactions.mockRestore()
+    }
+    if (source === 'live') {
+      f.failure = 'settings'
+      await checkAndBillOverageThreshold({ userId: 'actor', billingContext: scope.billingContext })
+      expect(f.failure).toBe('')
+      expect(f.tables.organization_billing_ledger[0].currentPeriodCost).toBe(15)
+      expect(f.invoices).toEqual([])
+      return
+    }
+    expect(receipt()).toMatchObject({ currentPeriodCost: 15, billedOverage: 8, settled: false })
+    const retry = source === 'retained' ? cancel : settle
+    await retry()
+    await retry()
+    if (workflow)
+      expect(f.tables.workflow_execution_logs[0].executionData.billing.accountedCost).toBe(2)
+    expect(f.tables.organization_billing_ledger[0].totalCost).toBe(15)
+    expect(receipt()).toMatchObject({ currentPeriodCost: 15, billedOverage: 10, settled: true })
+    expect(f.items.map((item) => item.amount)).toEqual([800, 200])
   }
 )
 

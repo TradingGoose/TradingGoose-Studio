@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { pendingExecution, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
 import { ApiError, idempotencyKeys, runs, TriggerClient, tasks, timeout } from '@trigger.dev/sdk'
@@ -15,15 +15,20 @@ import {
   backgroundTaskIds,
   dispatchBackgroundExecution,
 } from '@/lib/execution/background-execution'
-import { resolveServerExecutionBillingContext } from '@/lib/execution/execution-concurrency-limit'
+import {
+  ExecutionGateError,
+  resolveServerExecutionBillingContext,
+} from '@/lib/execution/execution-concurrency-limit'
 import { lockPendingExecutionMode } from '@/lib/execution/execution-mode-lock'
 import { createLogger } from '@/lib/logs/console/logger'
+import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { getTriggerExecutionState, TriggerExecutionUnavailableError } from '@/lib/trigger/settings'
 
 export const PENDING_EXECUTION_TASK_ID = 'pending-execution'
 export const PENDING_EXECUTION_LOCK_NAMESPACE = 29_401
 const WORKFLOW_WORKLOAD_LOCK_NAMESPACE = 29_405
 const WORKFLOW_BLOCK_SOURCE = 'workflow_block'
+export const E2B_SOURCE = 'e2b'
 export const PENDING_EXECUTION_TIME_LIMIT_ERROR = 'Workflow execution time limit exceeded'
 export const PENDING_EXECUTION_CANCELLATION_ERROR = 'Workflow execution was cancelled'
 export const PENDING_EXECUTION_FAILURE_ERROR = 'Workflow execution stopped before it could finish'
@@ -81,9 +86,11 @@ export type PendingExecutionClaim = PendingExecutionRow & {
   payload: PendingExecutionPayload
 }
 
+type E2BSlot = Pick<PendingExecutionRow, 'id' | 'billingScopeId' | 'billingScopeType'>
+
 type PendingExecutionClaimResult =
   | { status: 'claimed'; row: PendingExecutionClaim }
-  | { status: 'capacity_blocked'; pendingExecutionId: string }
+  | { status: 'capacity_blocked'; pendingExecutionId: string; slots?: E2BSlot[] }
   | { status: 'empty' }
 
 export class PendingExecutionLimitError extends Error {
@@ -122,7 +129,11 @@ async function hasWorkflowExecutionLog(
 }
 
 function getParentPendingExecutionId(row: Pick<PendingExecutionRow, 'payload' | 'source'>) {
-  if (row.source !== WORKFLOW_BLOCK_SOURCE || !isPendingExecutionPayload(row.payload)) return null
+  if (
+    (row.source !== WORKFLOW_BLOCK_SOURCE && row.source !== E2B_SOURCE) ||
+    !isPendingExecutionPayload(row.payload)
+  )
+    return null
   const metadata = row.payload.metadata
   if (!isPendingExecutionPayload(metadata)) return null
   return typeof metadata.parentPendingExecutionId === 'string' &&
@@ -270,9 +281,12 @@ export async function dispatchNextPendingExecution(params: {
     if (rejection) return rejection
     claim = await claimNextPendingExecution(params.billingScopeId)
   }
-  if (claim.status !== 'claimed') {
-    return claim
+  if (claim.status === 'capacity_blocked') {
+    // Secure the wake before acknowledging work that depends on an HTTP-owned slot.
+    for (const slot of claim.slots ?? []) await requestE2BWake(slot)
+    return { status: claim.status, pendingExecutionId: claim.pendingExecutionId }
   }
+  if (claim.status !== 'claimed') return claim
 
   let rejection
   try {
@@ -433,9 +447,7 @@ export async function enqueuePendingExecution(
       triggerState,
     })
 
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(${PENDING_EXECUTION_LOCK_NAMESPACE}, hashtext(${billingScopeId}))`
-    )
+    await lockExecutionScope(tx, billingScopeId)
 
     if (maxPendingAgeSeconds !== null) {
       const staleBefore = new Date(Date.now() - maxPendingAgeSeconds * 1000)
@@ -563,6 +575,189 @@ export async function enqueuePendingExecution(
   }
 }
 
+async function lockExecutionScope(store: Pick<typeof db, 'execute'>, billingScopeId: string) {
+  await store.execute(
+    sql`select pg_advisory_xact_lock(${PENDING_EXECUTION_LOCK_NAMESPACE}, hashtext(${billingScopeId}))`
+  )
+}
+
+async function readProviderCapacity(
+  candidate: WorkflowBillingScope & Pick<PendingExecutionRow, 'source' | 'payload'>,
+  store: Pick<typeof db, 'select'>
+) {
+  const tier = await getExecutionTier(candidate, store)
+  const concurrencyLimit = tier?.concurrencyLimit ?? null
+  if (concurrencyLimit !== null && concurrencyLimit < 0)
+    throw new Error(`Billing tier ${tier?.displayName} is missing concurrencyLimit`)
+  if (concurrencyLimit !== null) {
+    const activeRows = await store
+      .select({
+        id: pendingExecution.id,
+        payload: pendingExecution.payload,
+        source: pendingExecution.source,
+        updatedAt: pendingExecution.updatedAt,
+      })
+      .from(pendingExecution)
+      .where(
+        and(
+          eq(pendingExecution.billingScopeId, candidate.billingScopeId),
+          ne(pendingExecution.billingScopeType, 'local'),
+          eq(pendingExecution.status, 'processing')
+        )
+      )
+      .execute()
+    const activeExecutionIds = new Set(activeRows.map((row) => row.id))
+
+    if (!usesParentExecutionCapacity(candidate, activeExecutionIds)) {
+      const activeCount = activeRows.filter(
+        (row) => !usesParentExecutionCapacity(row, activeExecutionIds)
+      ).length
+      if (activeCount >= concurrencyLimit) return { available: false as const, tier, activeRows }
+    }
+  }
+  return { available: true as const, tier }
+}
+
+const E2B_RENEW_MS = 30_000
+
+async function requestE2BWake({ id, billingScopeId, billingScopeType }: E2BSlot) {
+  const idempotencyKey = await idempotencyKeys.create(`${getPendingExecutionTriggerKey(id)}:wake`, {
+    scope: 'global',
+  })
+  return new TriggerClient().tasks.trigger(
+    PENDING_EXECUTION_TASK_ID,
+    { pendingExecutionId: id, billingScopeId, billingScopeType },
+    { idempotencyKey }
+  )
+}
+
+export async function retireAbandonedE2B(
+  row: Pick<typeof pendingExecution.$inferSelect, 'id' | 'source' | 'payload' | 'updatedAt'>
+) {
+  if (row.source !== E2B_SOURCE || !isPendingExecutionPayload(row.payload)) return false
+  if (typeof row.payload.ownerCompletedAt !== 'string') {
+    if (row.updatedAt.getTime() > Date.now() - 3 * E2B_RENEW_MS) return false
+    if (typeof row.payload.sandboxId === 'string') {
+      const { isE2BSandboxGone } = await import('./e2b')
+      if (!(await isE2BSandboxGone(row.payload.sandboxId))) return false
+    }
+  }
+  // A heartbeat or a new sandbox binding during the provider lookup wins.
+  const [deleted] = await db
+    .delete(pendingExecution)
+    .where(
+      and(
+        processingOwner(row.id),
+        eq(pendingExecution.source, E2B_SOURCE),
+        eq(pendingExecution.executionType, 'function'),
+        eq(pendingExecution.updatedAt, row.updatedAt)
+      )
+    )
+    .returning({ id: pendingExecution.id })
+  return Boolean(deleted)
+}
+
+// Synchronous E2B calls share processing slots with Trigger jobs but never enter dispatch.
+export async function withE2BExecution<T>(
+  params: {
+    billingContext: WorkspaceBillingContext | null
+    userId: string
+    workspaceId: string
+    pendingExecutionId?: string
+    timeout: number
+  },
+  run: (beforeRun: (sandboxId: string) => Promise<number>, retainSlot?: () => void) => Promise<T>
+) {
+  const { billingContext, userId, pendingExecutionId: parentPendingExecutionId, timeout } = params
+  const slot = {
+    id: randomUUID(),
+    billingScopeId: billingContext?.scopeId ?? userId,
+    billingScopeType: billingContext?.scopeType ?? 'user',
+    executionType: 'function',
+    source: E2B_SOURCE,
+    userId,
+    payload: parentPendingExecutionId ? { metadata: { parentPendingExecutionId } } : {},
+  }
+  const admit = () =>
+    db.transaction(async (tx) => {
+      await lockExecutionScope(tx, slot.billingScopeId)
+      const capacity = await readProviderCapacity(slot, tx)
+      if (capacity.available && capacity.tier)
+        await tx.insert(pendingExecution).values({
+          ...slot,
+          status: 'processing',
+          processingStartedAt: new Date(),
+          updatedAt: new Date(),
+        })
+      return capacity
+    })
+  let capacity = await admit()
+  if (!capacity.available) {
+    let released = false
+    for (const row of capacity.activeRows) {
+      if (await retireAbandonedE2B(row)) released = true
+    }
+    if (released) capacity = await admit()
+    if (!capacity.available)
+      throw new ExecutionGateError('Execution concurrency limit reached', 429)
+  }
+
+  const owner = processingOwner(slot.id)
+  const beforeRun = async (sandboxId: string) => {
+    if (capacity.tier) {
+      const [bound] = await db
+        .update(pendingExecution)
+        .set({ payload: { ...slot.payload, sandboxId }, updatedAt: new Date() })
+        .where(owner)
+        .returning({ id: pendingExecution.id })
+      if (!bound) throw new ExecutionGateError('E2B capacity reservation expired', 429)
+    }
+    // A warm sandbox may have waited behind another call since admission.
+    const seconds = (await getExecutionTier(slot))?.workflowExecutionTimeLimitSeconds
+    if (!(await checkWorkspaceAccess(params.workspaceId, userId)).canWrite)
+      throw new ExecutionGateError('Access denied', 403)
+    if (seconds == null) return timeout
+    // E2B interprets zero as unlimited.
+    return timeout > 0 ? Math.min(timeout, seconds * 1000) : seconds * 1000
+  }
+  if (!capacity.tier) return run(beforeRun)
+
+  let renewal: Promise<unknown> | undefined
+  const heartbeat = setInterval(() => {
+    renewal ??= db
+      .update(pendingExecution)
+      .set({ updatedAt: new Date() })
+      .where(owner)
+      .catch((error) => logger.warn('E2B heartbeat failed', { id: slot.id, error }))
+      .finally(() => {
+        renewal = undefined
+      })
+  }, E2B_RENEW_MS)
+  heartbeat.unref?.()
+  let retained = false
+  try {
+    return await run(beforeRun, () => {
+      retained = true
+    })
+  } finally {
+    clearInterval(heartbeat)
+    // Leave the sandbox binding for retireAbandonedE2B to verify before releasing capacity.
+    if (!retained) {
+      // A retry after a lost DELETE acknowledgement can return no row. Wake once from the saved scope.
+      const pendingExecutionId = slot.id
+      const retire = () => completePendingExecution({ pendingExecutionId, wake: false })
+      try {
+        await retire()
+          .catch(retire)
+          .catch(() => markOwnerCompleted(pendingExecutionId))
+        await wakePendingExecution(slot).catch(() => requestE2BWake(slot))
+      } catch (error) {
+        logger.error('E2B slot cleanup failed', { id: slot.id, error })
+      }
+    }
+  }
+}
+
 export async function claimNextPendingExecution(
   billingScopeId: string
 ): Promise<PendingExecutionClaimResult> {
@@ -573,9 +768,7 @@ async function claimNextPendingExecutionWithStore(
   billingScopeId: string,
   store: Pick<typeof db, 'execute' | 'select' | 'update'>
 ): Promise<PendingExecutionClaimResult> {
-  await store.execute(
-    sql`select pg_advisory_xact_lock(${PENDING_EXECUTION_LOCK_NAMESPACE}, hashtext(${billingScopeId}))`
-  )
+  await lockExecutionScope(store, billingScopeId)
 
   const [candidate] = await store
     .select()
@@ -604,34 +797,15 @@ async function claimNextPendingExecutionWithStore(
     return { status: 'empty' }
   }
 
-  const tier = await getExecutionTier(candidate, store)
-  const concurrencyLimit = tier?.concurrencyLimit ?? null
-  if (concurrencyLimit !== null && concurrencyLimit < 0)
-    throw new Error(`Billing tier ${tier?.displayName} is missing concurrencyLimit`)
-  if (concurrencyLimit !== null) {
-    const activeRows = await store
-      .select({
-        id: pendingExecution.id,
-        payload: pendingExecution.payload,
-        source: pendingExecution.source,
-      })
-      .from(pendingExecution)
-      .where(
-        and(
-          eq(pendingExecution.billingScopeId, billingScopeId),
-          eq(pendingExecution.status, 'processing')
-        )
-      )
-      .execute()
-    const activeExecutionIds = new Set(activeRows.map((row) => row.id))
-
-    if (!usesParentExecutionCapacity(candidate, activeExecutionIds)) {
-      const activeCount = activeRows.filter(
-        (row) => !usesParentExecutionCapacity(row, activeExecutionIds)
-      ).length
-      if (activeCount >= concurrencyLimit) {
-        return { status: 'capacity_blocked', pendingExecutionId: candidate.id }
-      }
+  const capacity = await readProviderCapacity(candidate, store)
+  if (!capacity.available) {
+    const slots = capacity.activeRows
+      .filter((row) => row.source === E2B_SOURCE)
+      .map(({ id }) => ({ id, billingScopeId, billingScopeType: candidate.billingScopeType }))
+    return {
+      status: 'capacity_blocked',
+      pendingExecutionId: candidate.id,
+      slots: slots.length ? slots : undefined,
     }
   }
 
@@ -1060,6 +1234,8 @@ async function reconcileProcessingPendingExecution(
   stopSignal?: AbortSignal
 ) {
   if (row.billingScopeType === 'local') return false
+  if (row.source === E2B_SOURCE)
+    return (await retireAbandonedE2B(row)) && capacityOwnerId === row.id
   stopSignal?.throwIfAborted()
   const page = await lookupPendingExecutionSupervisor(row)
   if (page.data.length > 1) return false
@@ -1218,6 +1394,11 @@ export async function settlePendingExecutionOwner(
     return
   }
 
+  await markOwnerCompleted(row.id)
+  await completeOwnerWithoutChildren(row.id, options)
+}
+
+async function markOwnerCompleted(id: string) {
   const ownerCompletedAt = new Date().toISOString()
   await db
     .update(pendingExecution)
@@ -1225,9 +1406,7 @@ export async function settlePendingExecutionOwner(
       payload: sql`${pendingExecution.payload} || jsonb_build_object('ownerCompletedAt', ${ownerCompletedAt}::text)`,
       updatedAt: new Date(),
     })
-    .where(processingOwner(row.id))
-
-  await completeOwnerWithoutChildren(row.id, options)
+    .where(processingOwner(id))
 }
 
 function asPendingExecutionClaim(

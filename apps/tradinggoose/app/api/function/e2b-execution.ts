@@ -1,4 +1,11 @@
-import { executeInE2B, isE2BWarmSandboxLimitError } from '@/lib/execution/e2b'
+import { MissingBillingSubscriptionError } from '@/lib/billing/core/subscription'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import {
+  type E2BExecutionRequest,
+  executeInE2B,
+  isE2BWarmSandboxLimitError,
+} from '@/lib/execution/e2b'
+import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
 import { resolveExecutionRuntimeConfig } from '@/lib/execution/runtime-config'
 import { buildPineTSFunctionIndicatorRuntimePrologue } from '@/lib/indicators/execution/e2b-script-builder'
 import { FUNCTION_INDICATOR_USAGE_HINT } from '@/lib/indicators/execution/function-indicator-runtime'
@@ -10,7 +17,10 @@ const E2B_JS_WRAPPER_LINES = 3
 
 type FunctionExecutionArgs = LocalExecutionArgs & {
   resolvedCode: string
-  e2bUserScope?: string
+  userId: string
+  workspaceId: string
+  billingContext: WorkspaceBillingContext | null
+  pendingExecutionId?: string
   onImportExtractionError?: (error: unknown) => void
   onSandboxResult?: (meta: { sandboxId?: string; stdoutPreview?: string; error?: string }) => void
 }
@@ -25,11 +35,13 @@ async function executeFunctionInE2B(
     indicatorRuntimeManifest,
     isCustomTool,
     timeout,
-    e2bUserScope,
+    userId,
     onImportExtractionError,
     onSandboxResult,
   }: FunctionExecutionArgs,
-  config: Awaited<ReturnType<typeof resolveExecutionRuntimeConfig>>
+  config: Awaited<ReturnType<typeof resolveExecutionRuntimeConfig>>,
+  beforeRun: NonNullable<E2BExecutionRequest['beforeRun']>,
+  onUnconfirmedTermination?: () => void
 ) {
   let prologue = ''
   let prologueLineCount = 0
@@ -87,13 +99,16 @@ async function executeFunctionInE2B(
     stdout: e2bStdout,
     sandboxId,
     error: e2bError,
+    rawError,
     completedAt,
   } = await executeInE2B({
     code: codeForE2B,
     timeoutMs: timeout,
+    beforeRun,
+    onUnconfirmedTermination,
     template: config.e2bTemplate ?? undefined,
     keepWarmMs: config.e2bKeepWarmMs,
-    userScope: e2bUserScope,
+    userScope: userId,
   })
 
   const executionTime = (completedAt ?? Date.now()) - execStart
@@ -102,6 +117,8 @@ async function executeFunctionInE2B(
     stdoutPreview: e2bStdout?.slice(0, 200),
     error: e2bError,
   })
+
+  if (rawError) return { success: false as const, rawError, stdout: e2bStdout, executionTime }
 
   if (e2bError) {
     const { formattedError, cleanedOutput } = formatE2BError(
@@ -129,17 +146,22 @@ async function executeFunctionInE2B(
 }
 
 export async function executeFunctionWithRuntimeGate(args: FunctionExecutionArgs) {
-  const { requestId, e2bUserScope, onWarn } = args
+  const { requestId, userId, onWarn } = args
   const config = await resolveExecutionRuntimeConfig()
   if (config.useE2B) {
     try {
-      const result = await executeFunctionInE2B(args, config)
+      const { withE2BExecution } = await import('@/lib/execution/pending-execution')
+      const result = await withE2BExecution(args, (beforeRun, retainSlot) =>
+        executeFunctionInE2B(args, config, beforeRun, retainSlot)
+      )
       return {
         ...result,
         engine: 'e2b' as const,
         userCodeStartLine: 3,
       }
     } catch (error) {
+      if (error instanceof MissingBillingSubscriptionError)
+        throw new ExecutionGateError(error.message)
       if (!isE2BWarmSandboxLimitError(error)) throw error
       onWarn(`[${requestId}] E2B warm sandbox limit reached, falling back to local VM`, {
         error: error.message,
@@ -151,7 +173,7 @@ export async function executeFunctionWithRuntimeGate(args: FunctionExecutionArgs
   const start = Date.now()
   const result = await executeFunctionInLocalVm({
     ...args,
-    ownerKey: e2bUserScope ? `scope:${e2bUserScope}` : undefined,
+    ownerKey: `scope:${userId}`,
   })
   return { ...result, engine: 'local_vm' as const, stdout: '', executionTime: Date.now() - start }
 }
