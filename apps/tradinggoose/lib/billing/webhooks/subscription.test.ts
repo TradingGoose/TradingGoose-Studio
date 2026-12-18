@@ -20,6 +20,7 @@ import {
   assertSubscriptionWorkSettled,
   checkAndBillOverageThreshold,
   getSubscriptionUsagePeriods,
+  snapshotSubscriptionUsage,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
@@ -249,9 +250,13 @@ vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
 vi.mock('@/app/api/monitors/reconcile', () => ({ notifyMonitorsReconcile: async () => {} }))
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => true,
-  getResolvedBillingSettings: async () => ({ overageThresholdDollars: 10 }),
+  getResolvedBillingSettings: async () => {
+    fail('settings')
+    return { overageThresholdDollars: 10 }
+  },
 }))
-vi.mock('@/lib/billing/core/subscription', () => ({
+vi.mock('@/lib/billing/core/subscription', async (original) => ({
+  ...(await original<object>()),
   getSubscriptionByStripeSubscriptionId: async (id: string) =>
     f.tables.subscription.find((row) => row.stripeSubscriptionId === id) ?? null,
   readEffectiveSubscription: async () =>
@@ -342,6 +347,7 @@ const tier = {
   ownerType: 'user',
   usageScope: 'individual',
   displayName: 'PAYG',
+  stripeMonthlyPriceId: 'price_tier',
   includedUsageLimitUsd: '5',
 } as BillingTierRecord
 const original = () => {
@@ -1027,7 +1033,13 @@ it.each(['first delivery', 'finalize acknowledgement', 'advance acknowledgement'
   }
 )
 
-const line = (subscription: string, proration = false, start = 1769904000) => ({
+const line = (
+  subscription: string,
+  proration = false,
+  start = 1769904000,
+  price = 'price_tier'
+) => ({
+  pricing: { price_details: { price } },
   id: `${subscription}:${start}`,
   invoice: 'renewal',
   period: { start },
@@ -1058,7 +1070,12 @@ it.each(['mixed', 'later page', 'initial', 'manual', 'unrelated'])(
   async (kind) => {
     // The cancellation has already reached the native row before this closing invoice.
     f.tables.subscription[0].status = 'canceled'
-    const lines = [line('sub_old', true, 1768000000), line('sub_other')]
+    await db.transaction((tx) => snapshotSubscriptionUsage(original(), tx))
+    const lines = [
+      line('sub_old', true, 1768000000),
+      line('sub_other'),
+      line('sub_old', false, kind === 'unrelated' ? 1769904000 : 1768000000, 'price_addon'),
+    ]
     if (kind === 'later page') f.items.push(line('sub_old'))
     else if (kind !== 'unrelated') lines.push(line('sub_old'))
     const reason =
@@ -1084,6 +1101,19 @@ it.each(['mixed', 'later page', 'initial', 'manual', 'unrelated'])(
     expect(receipt().settled).toBe(true)
   }
 )
+
+it('collects a retained charge independently of live threshold settings', async () => {
+  await cancel()
+  f.failure = 'settings'
+  await accrueUserUsageCost({
+    userId: 'actor',
+    cost: 2,
+    billingContext: actorContext() as any,
+    reason: 'late-admitted-usage',
+  })
+  expect(receipt()).toMatchObject({ currentPeriodCost: 15, billedOverage: 10, settled: true })
+  expect(f.items.map((item) => item.amount)).toEqual([800, 200])
+})
 
 it('propagates failed final payment for a late charge after successful cancellation, then reuses its invoice on cancellation retry', async () => {
   const context: any = actorContext()

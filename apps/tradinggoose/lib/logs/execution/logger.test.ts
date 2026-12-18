@@ -223,7 +223,7 @@ function observeEffect(effect: typeof state.email) {
 }
 
 vi.mock('@/lib/billing/core/usage', () => ({
-  getUserUsageLimit: async () => 100,
+  personalLimits: () => ({ currentLimit: 100 }),
   maybeSendUsageThresholdEmail: observeEffect(state.email),
 }))
 vi.mock('@/lib/billing/usage-accrual', async (original) => ({

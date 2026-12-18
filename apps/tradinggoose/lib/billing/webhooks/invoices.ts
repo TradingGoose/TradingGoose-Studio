@@ -9,7 +9,11 @@ import {
 } from '@/lib/billing/core/subscription'
 import { requireStripeClient } from '@/lib/billing/stripe-client'
 import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/utils'
-import { isOrganizationSubscription, type SubscriptionWithTier } from '@/lib/billing/tiers'
+import {
+  getResolvableStripeBillingTiers,
+  isOrganizationSubscription,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
 import {
   getSubscriptionUsagePeriods,
   payerLedger,
@@ -194,12 +198,13 @@ async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stri
           failureReason,
           locale,
         })
-        await sendEmail({
+        const result = await sendEmail({
           to: email,
           subject: getEmailSubject('payment-failed', locale),
           html,
           emailType: 'transactional',
         })
+        if (!result.success) throw new Error(result.message)
         logger.info('Payment failure email sent', { email, invoiceId: invoice.id })
       } catch (error) {
         logger.error('Failed to send payment failure email', { error, email })
@@ -273,23 +278,38 @@ export async function handleInvoiceFinalized(event: Stripe.Event) {
     return
   }
   if (invoice.billing_reason && invoice.billing_reason !== 'subscription_cycle') return
-  const recurring = (line: Stripe.InvoiceLineItem) => {
+  const periods = (await getSubscriptionUsagePeriods(stripeSubscriptionId)).filter(
+    (sub) => sub.stripeCustomerId === customerId
+  )
+  if (!periods.length) return
+  // A scheduled plan change puts the incoming tier's Price on the renewal line.
+  const tiers = await getResolvableStripeBillingTiers()
+  const tierPeriod = (line: Stripe.InvoiceLineItem) => {
     const details = line.parent?.subscription_item_details
-    return details?.subscription === stripeSubscriptionId && !details.proration
+    const price = line.pricing?.price_details?.price
+    if (!price || details?.subscription !== stripeSubscriptionId || details.proration) return
+    const incoming = tiers.find(
+      (tier) => price === tier.stripeMonthlyPriceId || price === tier.stripeYearlyPriceId
+    )
+    if (!incoming) return
+    return periods.find(
+      ({ referenceType, periodEnd }) =>
+        referenceType === incoming.ownerType &&
+        periodEnd &&
+        new Date(periodEnd).getTime() === line.period.start * 1000
+    )
   }
-  let renewal = invoice.lines.data.find(recurring)
+  let renewal = invoice.lines.data.map(tierPeriod).find(Boolean)
   if (!renewal && invoice.lines.has_more) {
     for await (const line of requireStripeClient().invoices.listLineItems(invoice.id!, {
       limit: 100,
       starting_after: invoice.lines.data.at(-1)?.id,
     })) {
-      if (recurring(line)) {
-        renewal = line
-        break
-      }
+      renewal = tierPeriod(line)
+      if (renewal) break
     }
   }
   if (!renewal) return
   const { settleRenewal } = await import('./subscription')
-  await settleRenewal(stripeSubscriptionId, customerId, renewal.period.start * 1000)
+  await settleRenewal(renewal)
 }

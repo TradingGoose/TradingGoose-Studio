@@ -97,7 +97,7 @@ it.each([false, true])(
   'restores missing personal entitlement only when billing is enabled: %s',
   async (enabled) => {
     f.settings.mockResolvedValue({ billingEnabled: enabled })
-    f.rows = enabled ? [[], [], [], [tier], [restored], [tier]] : [[]]
+    f.rows = enabled ? [[], [], [], [], [tier], [restored], [tier]] : [[]]
     expect(
       await getActiveSubscriptionForReference({ referenceType: 'user', referenceId: 'user_123' })
     ).toEqual(enabled ? { ...restored, tier } : null)

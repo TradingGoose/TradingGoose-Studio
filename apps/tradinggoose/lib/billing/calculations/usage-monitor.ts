@@ -6,11 +6,7 @@ import {
   userStats,
 } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import {
-  getConfiguredPersonalUsageLimit,
-  getSubscribedPersonalUsageMinimumLimit,
-} from '@/lib/billing/core/subscription'
-import { getUserUsageData } from '@/lib/billing/core/usage'
+import { getUserUsageData, personalLimits } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
 import {
@@ -62,18 +58,34 @@ export async function readUsagePeriod(tx: UsageTransaction, context: WorkspaceBi
   const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
   const live = record?.metadata.usageSubscription
   const tier = retained?.subscription.tier ?? (live ? await readUsageTier(live, tx) : context.tier)
-  if (context.billingOwner.type !== 'organization' || context.scopeType === 'organization_member')
-    return { retained, live, tier, allowance: getTierUsageAllowanceUsd(tier) }
+  if (context.billingOwner.type === 'user') {
+    const [row] = await tx
+      .select()
+      .from(userStats)
+      .where(eq(userStats.userId, context.billingUserId))
+    const stats = requireBillingLedger(row, 'personal usage')
+    const allowance =
+      retained?.personalUsageLimit ?? personalLimits(sub && { ...sub, tier }, stats).currentLimit
+    return { retained, live, tier, allowance, stats }
+  }
+  const { organizationId } = context.billingOwner
+  if (context.scopeType === 'organization_member')
+    return { retained, tier, organizationId, allowance: getTierUsageAllowanceUsd(tier) }
 
   const [team] = await tx
     .select({ orgUsageLimit: organization.orgUsageLimit })
     .from(organization)
-    .where(eq(organization.id, context.billingOwner.organizationId))
+    .where(eq(organization.id, organizationId))
   const minimum = getSubscriptionUsageAllowanceUsd({
     tier,
     seats: retained ? retained.subscription.seats : record?.seats,
   })
-  return { retained, live, tier, allowance: Math.max(Number(team?.orgUsageLimit ?? 0), minimum) }
+  return {
+    retained,
+    tier,
+    organizationId,
+    allowance: Math.max(Number(team?.orgUsageLimit ?? 0), minimum),
+  }
 }
 
 export async function checkServerSideUsageLimits(params: {
@@ -121,9 +133,14 @@ export async function checkServerSideUsageLimits(params: {
     }
 
     return await db.transaction(async (tx) => {
-      const { retained, live, tier, allowance } = await readUsagePeriod(tx, billingContext)
-      if (owner?.type === 'organization') {
-        const id = owner.organizationId
+      const {
+        retained,
+        live,
+        allowance,
+        stats,
+        organizationId: id,
+      } = await readUsagePeriod(tx, billingContext)
+      if (!stats) {
         const [ledger] = await tx
           .select()
           .from(organizationBillingLedger)
@@ -144,8 +161,6 @@ export async function checkServerSideUsageLimits(params: {
         }
         return usageStatus(currentUsage, allowance, ledger?.billingBlocked)
       }
-      const [row] = await tx.select().from(userStats).where(eq(userStats.userId, payer))
-      const stats = requireBillingLedger(row, 'personal usage')
       if (!billingEnabled)
         return usageStatus(Number(stats.totalCost), Number.MAX_SAFE_INTEGER, stats.billingBlocked)
       if (retained?.onboardingAllowanceUsd !== undefined) {
@@ -160,16 +175,9 @@ export async function checkServerSideUsageLimits(params: {
           stats.billingBlocked
         )
       }
-      const limit = getConfiguredPersonalUsageLimit(
-        stats.customUsageLimit,
-        getSubscribedPersonalUsageMinimumLimit({
-          subscription: { ...sub!, tier },
-          grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
-        })
-      )
       return usageStatus(
         retained?.currentPeriodCost ?? Number(stats.currentPeriodCost),
-        limit,
+        allowance,
         stats.billingBlocked
       )
     })

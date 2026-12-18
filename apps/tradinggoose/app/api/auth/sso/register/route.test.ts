@@ -38,6 +38,11 @@ const {
 }))
 
 vi.mock('better-auth/adapters/drizzle', () => ({ drizzleAdapter: vi.fn() }))
+vi.mock('@tradinggoose/db', async () => ({
+  ...(await import('@tradinggoose/db/schema')),
+  db: { transaction: (write: (tx: object) => unknown) => write({}) },
+}))
+vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
 vi.mock('@/lib/organization/admission', () => ({
   withOrganizationAdmission: (_target: unknown, callback: (tx: object) => unknown) => callback({}),
 }))

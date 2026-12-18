@@ -9,7 +9,10 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, eq, or, type SQL, sql } from 'drizzle-orm'
 import { readEffectiveSubscription } from '@/lib/billing/core/subscription'
-import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
+import {
+  decrementGrantedOnboardingAllowanceByCurrentPeriodUsage,
+  personalLimits,
+} from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
 import { settleOverage } from '@/lib/billing/threshold-billing'
@@ -232,6 +235,7 @@ export type UsageSettlement = PeriodBalance & {
   ledgerReset?: boolean
   invoiceId?: string
   onboardingAllowanceUsd?: number
+  personalUsageLimit?: number
 }
 export const ledgerBilledOverage = (receipt?: UsageSettlement) =>
   (receipt?.billedOverage ?? 0) - (receipt?.opening?.billedOffset ?? 0)
@@ -249,7 +253,7 @@ export const usagePeriodKey = (
 
 export async function resetUsageForSubscription(
   sub: SubscriptionWithTier,
-  tx: UsageTransaction,
+  tx: Pick<UsageTransaction, 'update'>,
   receipt?: UsageSettlement,
   resumed?: UsageSettlement
 ) {
@@ -296,7 +300,7 @@ export async function resetUsageForSubscription(
 
 export async function closeUsagePeriod(
   previous: SubscriptionWithTier,
-  tx: UsageTransaction,
+  tx: Pick<UsageTransaction, 'select' | 'update'>,
   resumed?: UsageSettlement
 ) {
   const metadata = await snapshotSubscriptionUsage(previous, tx)
@@ -371,8 +375,10 @@ async function readPeriodBalance(
       Number(ledger.billedOverageThisPeriod) + (metadata.usageOpening?.billedOffset ?? 0),
     settled: defaultPeriod,
   }
-  if (defaultPeriod && 'grantedOnboardingAllowanceUsd' in ledger)
-    receipt.onboardingAllowanceUsd = Number(ledger.grantedOnboardingAllowanceUsd)
+  if ('grantedOnboardingAllowanceUsd' in ledger) {
+    receipt.personalUsageLimit = personalLimits(captured, ledger).currentLimit
+    if (defaultPeriod) receipt.onboardingAllowanceUsd = Number(ledger.grantedOnboardingAllowanceUsd)
+  }
   return receipt
 }
 
@@ -434,19 +440,17 @@ export async function checkAndBillOverageThreshold(source: UsageSource) {
   const { billingContext: context, userId, workspaceId, workflowId } = source
   const sub = context.subscription
   if (!sub?.stripeSubscriptionId) return
-  let closing = false
+  let live = false
   try {
-    const { overageThresholdDollars: threshold } = await getResolvedBillingSettings()
     await db.transaction(async (tx) => {
       const { row, key, retained, captured } = await lockAdmittedPeriod(
         tx,
         sub,
         context.billingOwner
       )
-      if (retained) {
-        closing = true
-        return settleClosedPeriod(row.metadata, retained, tx)
-      }
+      if (retained) return settleClosedPeriod(row.metadata, retained, tx)
+      live = true
+      const { overageThresholdDollars: threshold } = await getResolvedBillingSettings(tx)
       const receipt = await readPeriodBalance(captured, row, tx)
       const before = receipt.billedOverage
       await settleOverage(receipt, key, {
@@ -474,7 +478,7 @@ export async function checkAndBillOverageThreshold(source: UsageSource) {
     })
   } catch (error) {
     // A late charge must surface failed final collection to its caller.
-    if (closing && !(error instanceof UnsettledSubscriptionWorkError)) throw error
+    if (!live && !(error instanceof UnsettledSubscriptionWorkError)) throw error
     logger.error('Error in threshold billing check', { userId, workspaceId, workflowId, error })
   }
 }
@@ -509,8 +513,9 @@ export async function settleUsagePeriods(
   let failure: unknown
   for (const sub of periods) {
     const settle = async (tx: UsageTransaction) => {
-      const metadata = await snapshotSubscriptionUsage(sub, tx)
-      await settleClosedPeriod(metadata, metadata.usageSettlements![usagePeriodKey(sub)], tx, type)
+      const { metadata } = await lockUsageSubscription(tx, sub.id)
+      const receipt = metadata.usageSettlements?.[usagePeriodKey(sub)]
+      if (receipt) await settleClosedPeriod(metadata, receipt, tx, type)
     }
     try {
       await db.transaction(settle).catch(async (error) => {

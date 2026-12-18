@@ -10,20 +10,26 @@ import { ssoAdmission } from '@/lib/sso/options'
 import { PUT as accept } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
-const { transaction, seats, tables } = vi.hoisted(() => ({
+const { transaction, seats, tables, provision } = vi.hoisted(() => ({
   transaction: vi.fn(),
   seats: vi.fn(),
+  provision: vi.fn(),
   tables: { member: [], invitation: [] } as Record<string, Record<string, unknown>[]>,
 }))
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
-  db: {},
+  db: { transaction: provision },
   organizationAdmissionDb: { transaction },
 }))
 vi.mock('better-auth/adapters/drizzle', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')
-  return { drizzleAdapter: () => memoryAdapter(tables) }
+  return {
+    drizzleAdapter: (store: { tables?: typeof tables }) => memoryAdapter(store.tables ?? tables),
+  }
 })
+vi.mock('@/lib/billing/settings', () => ({
+  getResolvedBillingSettings: async () => ({ billingEnabled: false, onboardingAllowanceUsd: 12 }),
+}))
 vi.mock('@/lib/billing/validation/seat-management', () => ({ validateSeatAvailability: seats }))
 vi.mock('@/lib/sso/management', () => ({
   requireOrganizationSsoEnabled: async () => ({ billingEnabled: true }),
@@ -35,6 +41,7 @@ const auth = betterAuth({
   baseURL: 'http://localhost:3000',
   secret: 'organization-admission-test-fixture-secret',
   database: authDatabase,
+  emailAndPassword: { enabled: true },
   plugins: [organization()],
 })
 
@@ -44,6 +51,43 @@ beforeEach(() => {
   execute.mockReset().mockResolvedValue([{ acquired: true }])
   transaction.mockReset().mockImplementation((write) => write({ execute }))
   seats.mockReset().mockResolvedValue({ canInvite: true })
+})
+
+it.each(['password', 'oauth'])('commits the %s signup and its grant together', async (method) => {
+  Object.assign(tables, { user: [], account: [], session: [] })
+  const insert = vi.fn().mockRejectedValueOnce(new Error('ledger unavailable'))
+  provision.mockImplementation(async (write) => {
+    const staged = structuredClone(tables)
+    const result = await write({
+      tables: staged,
+      insert: () => ({ values: (row: object) => ({ onConflictDoNothing: () => insert(row) }) }),
+    })
+    Object.assign(tables, staged)
+    return result
+  })
+  const { internalAdapter } = await auth.$context
+  const user = { name: 'Owner', email: 'owner@example.test' }
+  const signup = () =>
+    method === 'password'
+      ? auth.api.signUpEmail({ body: { ...user, password: 'fixture-password' } })
+      : internalAdapter.createOAuthUser(
+          { ...user, emailVerified: true },
+          { providerId: 'github', accountId: '1' }
+        )
+  await expect(signup()).rejects.toThrow()
+  expect(insert).toHaveBeenCalledOnce()
+  expect(tables.user).toHaveLength(0)
+  expect(tables.account).toHaveLength(0)
+  const created = await signup()
+  expect(tables.user).toHaveLength(1)
+  expect(insert).toHaveBeenCalledTimes(2)
+  expect(insert).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      userId: created.user.id,
+      grantedOnboardingAllowanceUsd: '12',
+      customUsageLimit: '12',
+    })
+  )
 })
 
 it('reacquires the user lock before the team lock and runs the writer once after contention', async () => {

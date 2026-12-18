@@ -101,9 +101,9 @@ export async function PUT(request: NextRequest) {
     const organizationId = body?.organizationId
     const userId = session.user.id
 
-    if (typeof limit !== 'number' || limit < 0) {
+    if (!Number.isFinite(limit) || limit < 0) {
       return NextResponse.json(
-        { error: 'Invalid limit. Must be a positive number' },
+        { error: 'Invalid limit. Must be a finite, non-negative number' },
         { status: 400 }
       )
     }

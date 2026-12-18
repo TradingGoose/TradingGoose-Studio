@@ -3,7 +3,7 @@ import { user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schem
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import { readUsagePeriod } from '@/lib/billing/calculations/usage-monitor'
-import { getUserUsageLimit, maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
+import { maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
 import {
   getTierDisplayName,
   getTierWorkflowExecutionMultiplier,
@@ -427,10 +427,7 @@ export class ExecutionLogger {
         .from(userTable)
         .where(eq(userTable.id, context.billingUserId))
         .limit(1)
-      const { allowance: limit, tier } =
-        context.scopeType === 'user'
-          ? { allowance: await getUserUsageLimit(context.billingUserId), tier: context.tier }
-          : await db.transaction((tx) => readUsagePeriod(tx, context))
+      const { allowance: limit, tier } = await db.transaction((tx) => readUsagePeriod(tx, context))
       if (context.scopeType !== 'organization' && !billingUser?.email) return
       await maybeSendUsageThresholdEmail({
         ...(context.scopeType === 'organization'

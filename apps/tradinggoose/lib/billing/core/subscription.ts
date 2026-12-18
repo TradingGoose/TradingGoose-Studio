@@ -199,6 +199,8 @@ export async function ensureDefaultUserSubscription(
     return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
   const reference = { referenceType: 'user', referenceId: userId } as const
   const id = defaultSubscriptionId(userId)
+  // Cancellation already holds the paid usage owner when it restores the default.
+  const [owner] = await selectUsageOwner(reference, dbClient).for('update')
   const [previous] = await dbClient
     .select()
     .from(subscription)
@@ -214,12 +216,17 @@ export async function ensureDefaultUserSubscription(
   }
 
   const metadata = previous?.metadata as UsageMetadata | null
-  const outgoing = metadata?.usageSubscription
   const grant = await openOnboardingPeriod(metadata)
   if (previous?.status === 'incomplete' && grant) return grant
+  const outgoing = (owner?.metadata as UsageMetadata | null)?.usageSubscription
   if (outgoing?.stripeSubscriptionId) {
-    const { snapshotSubscriptionUsage } = await import('@/lib/billing/usage-accrual')
-    await snapshotSubscriptionUsage(outgoing, dbClient)
+    const { closeUsagePeriod } = await import('@/lib/billing/usage-accrual')
+    const closed = await closeUsagePeriod(outgoing, dbClient)
+    closed.usageSubscription = undefined
+    await dbClient
+      .update(subscription)
+      .set({ metadata: closed })
+      .where(eq(subscription.id, outgoing.id))
   }
   if (outgoing?.stripeSubscriptionId || (reason === 'cancellation' && !grant)) {
     const { resetUserDefaultUsageToOnboardingAllowanceBalance } = await import(

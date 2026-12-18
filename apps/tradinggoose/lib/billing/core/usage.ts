@@ -22,24 +22,17 @@ import { getBaseUrl } from '@/lib/urls/utils'
 
 const logger = createLogger('UsageManagement')
 
-export async function handleNewUser(userId: string): Promise<void> {
-  try {
-    const { onboardingAllowanceUsd } = await getResolvedBillingSettings()
-
-    await db
-      .insert(userStats)
-      .values({
-        id: crypto.randomUUID(),
-        userId,
-        grantedOnboardingAllowanceUsd: onboardingAllowanceUsd.toString(),
-        customUsageLimit: onboardingAllowanceUsd.toString(),
-      })
-      .onConflictDoNothing({ target: userStats.userId })
-    logger.info('Initialized user stats', { userId, onboardingAllowanceUsd })
-  } catch (error) {
-    logger.error('Failed to initialize user stats', { userId, error })
-    throw error
-  }
+export async function handleNewUser(userId: string, tx: Pick<typeof db, 'select' | 'insert'>) {
+  const { onboardingAllowanceUsd } = await getResolvedBillingSettings(tx)
+  await tx
+    .insert(userStats)
+    .values({
+      id: crypto.randomUUID(),
+      userId,
+      grantedOnboardingAllowanceUsd: onboardingAllowanceUsd.toString(),
+      customUsageLimit: onboardingAllowanceUsd.toString(),
+    })
+    .onConflictDoNothing({ target: userStats.userId })
 }
 
 export async function decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(
@@ -113,8 +106,8 @@ async function readPersonalUsage(userId: string, admitted?: SubscriptionWithTier
   return { subscription: billingEnabled ? subscription : null, stats, usageWarningThresholdPercent }
 }
 
-function personalLimits(
-  subscription: SubscriptionWithTier,
+export function personalLimits(
+  subscription: SubscriptionWithTier | null,
   stats: Pick<typeof userStats.$inferSelect, 'customUsageLimit' | 'grantedOnboardingAllowanceUsd'>
 ) {
   const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
@@ -229,7 +222,7 @@ export async function updateUserUsageLimit(
     await db
       .update(userStats)
       .set({
-        customUsageLimit: newLimit.toString(),
+        customUsageLimit: parseBillingAmount(newLimit).toString(),
         customUsageLimitUpdatedAt: new Date(),
       })
       .where(eq(userStats.userId, userId))
@@ -247,12 +240,6 @@ export async function updateUserUsageLimit(
     logger.error('Failed to update usage limit', { userId, newLimit, error })
     return { success: false, error: 'Failed to update usage limit' }
   }
-}
-
-export async function getUserUsageLimit(userId: string): Promise<number> {
-  const { subscription, stats } = await readPersonalUsage(userId)
-  if (!subscription) return Number.MAX_SAFE_INTEGER
-  return personalLimits(subscription, stats).currentLimit
 }
 
 /**

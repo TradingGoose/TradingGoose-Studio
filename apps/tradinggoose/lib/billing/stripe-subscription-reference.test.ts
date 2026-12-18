@@ -227,7 +227,6 @@ vi.mock('@/lib/registration/service', () => ({
   markWaitlistEntrySignedUp: vi.fn(),
 }))
 vi.mock('@/lib/workspaces/service', () => ({ createDefaultWorkspaceForUser: vi.fn() }))
-vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
 vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: () => ({ billingEnabled: false }),
 }))

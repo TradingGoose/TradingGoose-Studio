@@ -89,18 +89,6 @@ export async function lockSubscription(tx: UsageTransaction, id: string) {
   return row
 }
 
-async function restorePersonalUsage(record: SubscriptionRecord, tx: UsageTransaction) {
-  const restored = await ensureDefaultUserSubscription(record.referenceId, tx, 'cancellation')
-  const metadata = record.metadata as UsageMetadata | null
-  if (
-    restored.id !== record.id &&
-    metadata?.usageSubscription?.stripeSubscriptionId === record.stripeSubscriptionId
-  ) {
-    metadata.usageSubscription = undefined
-    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
-  }
-}
-
 async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) {
   const next = await readEffectiveSubscription(record, tx)
   if (!next) return record.metadata
@@ -112,7 +100,7 @@ async function reconcileUsage(record: SubscriptionRecord, tx: UsageTransaction) 
   if (!next.stripeSubscriptionId) {
     if (previous?.stripeSubscriptionId && previous.id === record.id) {
       const metadata = await snapshotSubscriptionUsage(previous, tx)
-      await restorePersonalUsage({ ...record, metadata }, tx)
+      await ensureDefaultUserSubscription(record.referenceId, tx, 'cancellation')
       return metadata
     }
     return record.metadata
@@ -320,31 +308,36 @@ export async function handleSubscriptionCreated(
   }
 }
 
-export async function settleRenewal(stripeId: string, customerId: string, boundary: number) {
-  const closing = (await getSubscriptionUsagePeriods(stripeId)).filter(
-    (sub) =>
-      sub.stripeCustomerId === customerId &&
-      sub.periodEnd &&
-      new Date(sub.periodEnd).getTime() === boundary
-  )
-  if (!closing.length) return
+export async function settleRenewal(period: SubscriptionWithTier) {
+  const { stripeSubscriptionId: stripeId, stripeCustomerId: customerId, periodEnd } = period
+  if (!stripeId || !customerId || !periodEnd) return
+  const boundary = new Date(periodEnd).getTime()
+  const endsHere = (sub: SubscriptionWithTier) =>
+    sub.stripeSubscriptionId === stripeId &&
+    sub.stripeCustomerId === customerId &&
+    sub.periodEnd &&
+    new Date(sub.periodEnd).getTime() === boundary
+  const closed = (metadata: UsageMetadata | null) =>
+    Object.values(metadata?.usageSettlements ?? {})
+      .map(({ subscription }) => subscription)
+      .filter(endsHere)
 
   // An invoice can arrive before Better Auth advances the native subscription.
-  await db.transaction(async (tx) => {
-    const [period] = closing
+  const closing = await db.transaction(async (tx) => {
     if (period.referenceType === 'organization')
       await lockOrganizationBillingAccount(customerId, tx)
     const row = await lockSubscription(tx, period.id)
-    const live = (row?.metadata as UsageMetadata | null)?.usageSubscription
+    const metadata = row?.metadata as UsageMetadata | null
+    const live = metadata?.usageSubscription
     if (
       !live ||
+      !endsHere(live) ||
       !isEntitled(row.status) ||
       row.stripeSubscriptionId !== stripeId ||
       row.stripeCustomerId !== customerId ||
-      row.periodEnd?.getTime() !== boundary ||
-      !closing.some((sub) => usagePeriodKey(sub) === usagePeriodKey(live))
+      row.periodEnd?.getTime() !== boundary
     )
-      return
+      return closed(metadata)
 
     const remote = await requireStripeClient().subscriptions.retrieve(stripeId)
     const synced = await syncSubscriptionBillingTierFromStripeSubscription(
@@ -369,7 +362,7 @@ export async function settleRenewal(stripeId: string, customerId: string, bounda
       next,
       live.billingTierId !== next.billingTierId || row.seats === next.seats
     )
-    await reconcileUsage(next, tx)
+    return closed((await reconcileUsage(next, tx)) as UsageMetadata)
   })
   await settleUsagePeriods(closing, 'overage_billing')
 }
@@ -422,7 +415,8 @@ export async function handleStripeSubscriptionDeleted(
       if (current?.referenceType === 'user')
         await db.transaction(async (tx) => {
           const row = await lockSubscription(tx, current.id)
-          if (row?.stripeSubscriptionId === remote.id) await restorePersonalUsage(row, tx)
+          if (row?.stripeSubscriptionId === remote.id)
+            await ensureDefaultUserSubscription(row.referenceId, tx, 'cancellation')
         })
     }
   }

@@ -105,6 +105,20 @@ describe('/api/usage route', () => {
     expect(mockGetOrganizationBillingData).not.toHaveBeenCalled()
   })
 
+  it.each(['user', 'organization'])(
+    'rejects an overflowing %s limit before writing',
+    async (context) => {
+      const { PUT } = await import('./route')
+      const request = new NextRequest('http://localhost/api/usage', {
+        method: 'PUT',
+        body: `{"context":"${context}","organizationId":"org-1","limit":1e999}`,
+      })
+      expect((await PUT(request)).status).toBe(400)
+      expect(mockUpdateUserUsageLimit).not.toHaveBeenCalled()
+      expect(mockUpdateOrganizationUsageLimit).not.toHaveBeenCalled()
+    }
+  )
+
   it('returns 409 for organization usage updates when billing is disabled', async () => {
     mockGetBillingGateState.mockResolvedValue({
       billingEnabled: false,

@@ -15,6 +15,7 @@ import {
   getSubscriptionUsageAllowanceUsd,
   getTierBasePrice,
   getTierUsageAllowanceUsd,
+  parseBillingAmount,
   type SubscriptionWithTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
@@ -230,7 +231,7 @@ export async function updateOrganizationUsageLimit(
     await db
       .update(organization)
       .set({
-        orgUsageLimit: roundCurrency(newLimit).toFixed(2),
+        orgUsageLimit: parseBillingAmount(roundCurrency(newLimit)).toFixed(2),
         updatedAt: new Date(),
       })
       .where(eq(organization.id, organizationId))

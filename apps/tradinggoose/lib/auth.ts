@@ -35,7 +35,6 @@ import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
 } from '@/lib/billing/core/subscription'
-import { handleNewUser } from '@/lib/billing/core/usage'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
@@ -701,10 +700,6 @@ export const auth = betterAuth({
           })
         },
         after: async (user) => {
-          logger.info('[databaseHooks.user.create.after] User created, initializing stats', {
-            userId: user.id,
-          })
-
           await createDefaultWorkspaceForUser(user.id, user.name)
 
           try {
@@ -718,17 +713,18 @@ export const auth = betterAuth({
           }
 
           try {
-            await handleNewUser(user.id)
-
             const { billingEnabled } = await getBillingGateState()
             if (billingEnabled) {
               await ensureDefaultUserSubscription(user.id)
             }
           } catch (error) {
-            logger.error('[databaseHooks.user.create.after] Failed to initialize user stats', {
-              userId: user.id,
-              error,
-            })
+            logger.error(
+              '[databaseHooks.user.create.after] Failed to initialize default subscription',
+              {
+                userId: user.id,
+                error,
+              }
+            )
           }
 
           if (user.emailVerified) {
