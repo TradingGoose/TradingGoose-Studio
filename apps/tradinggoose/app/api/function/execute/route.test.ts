@@ -217,6 +217,57 @@ describe('Function Execute API Route', () => {
   )
 
   it.each([
+    ['cold', false],
+    ['warm', false],
+    ['failed renewal', false],
+    ['cold', true],
+    ['warm', true],
+    ['failed renewal', true],
+  ] as const)(
+    'excludes E2B maintenance (%s, custom tool %s) from billing',
+    async (mode, isCustomTool) => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      const keepWarmTargetMs = mode === 'cold' ? 0 : 1000
+      f.context.mockResolvedValueOnce(teamContext).mockResolvedValue(null)
+      f.service.mockResolvedValue({ enabled: true, apiKey: 'mock', keepWarmTargetMs })
+      const maintenance = vi.fn(async () => {
+        vi.setSystemTime(Date.now() + 1000)
+        if (mode === 'failed renewal') throw new Error('keep warm failed')
+      })
+      const kill = mode === 'cold' ? maintenance : vi.fn()
+      f.sandbox.mockResolvedValue({
+        sandboxId: 'sbx',
+        jupyterUrl: 'https://mock.invalid',
+        connectionConfig: {},
+        runCode: Sandbox.prototype.runCode,
+        setTimeout: vi.fn().mockResolvedValueOnce(undefined).mockImplementationOnce(maintenance),
+        kill,
+      })
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          vi.setSystemTime(Date.now() + 500)
+          return new Response(JSON.stringify({ type: 'stdout', text: '__TG_RESULT__=42' }))
+        })
+      )
+      const response = await request('POST', 200, { ...workspace, isCustomTool, code: 'return 42' })
+      await vi.advanceTimersByTimeAsync(keepWarmTargetMs)
+      expect(response.output).toEqual({ result: 42, stdout: '', executionTime: 1500 })
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(maintenance).toHaveBeenCalledOnce()
+      expect(kill).toHaveBeenCalledOnce()
+      expect(f.release).toHaveBeenCalledOnce()
+      expect(f.accrue).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          billingContext: teamContext,
+          reason: 'function_execution',
+          cost: 3,
+        })
+      )
+    }
+  )
+
+  it.each([
     ['execution', 0, false],
     ['execution', 1000, false],
     ['execution', 0, true],

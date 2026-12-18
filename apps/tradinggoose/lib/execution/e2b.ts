@@ -13,7 +13,7 @@ export interface E2BExecutionRequest {
 }
 
 export interface E2BExecutionResult {
-  completedAt?: number
+  completedAt: number
   rawError?: unknown
   result: unknown
   stdout: string
@@ -166,6 +166,7 @@ async function getWarmSandbox(
 }
 
 function parseExecution(sandboxId: string, execution: Execution): E2BExecutionResult {
+  const completedAt = Date.now()
   const stdoutChunks: string[] = []
   if (execution.error) {
     const sandboxFailureDetail = `${execution.error.name}: ${execution.error.value}`
@@ -177,6 +178,7 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
 
     const errorOutput = execution.error.traceback || sandboxFailureDetail
     return {
+      completedAt,
       result: null,
       stdout: errorOutput,
       error: sandboxFailureDetail,
@@ -194,7 +196,7 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
     stdoutChunks.push(...execution.logs.stderr)
   }
 
-  return parseOutput(sandboxId, stdoutChunks)
+  return { completedAt, ...parseOutput(sandboxId, stdoutChunks) }
 }
 
 function parseOutput(sandboxId: string, stdoutChunks: string[]) {
@@ -329,12 +331,10 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
         return runFailure(sandbox, error)
       }
       const result = parseExecution(sandbox.sandboxId, execution)
-      const completedAt = Date.now()
       try {
         await sandbox.setTimeout(Math.min(cap, keepWarmMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS))
       } catch {
         disposeReason = 'keep_warm_failed'
-        result.completedAt = completedAt
       }
       return result
     } finally {

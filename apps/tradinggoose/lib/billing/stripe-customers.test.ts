@@ -37,6 +37,7 @@ import {
   dispatchNextPendingExecution,
   enqueuePendingExecution,
 } from '@/lib/execution/pending-execution'
+import { executeFunctionRequest } from '@/lib/function/execution'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import { requireOrganizationSsoEnabled } from '@/lib/sso/management'
@@ -440,7 +441,10 @@ vi.mock('@/components/emails/render-email', () => ({
   renderUsageThresholdEmail: f.render,
   renderFreeTierUpgradeEmail: vi.fn(),
 }))
-vi.mock('@/lib/email/mailer', () => ({ sendEmail: f.mail }))
+vi.mock('@/lib/email/mailer', () => ({
+  resolveEmailClients: async () => ({ resend: null, azureEmailClient: null }),
+  sendEmail: f.mail,
+}))
 vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => ({ error: f.error, info: f.info, warn: vi.fn(), debug: vi.fn() }),
 }))
@@ -476,6 +480,9 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
 const updateInvoice = (id: string, patch: Row) =>
   Object.assign(f.finalInvoices.find((invoice) => invoice.id === id)!, patch)
 
+vi.mock('@/lib/indicators/custom/operations', () => ({
+  listCustomIndicatorRuntimeEntries: () => [],
+}))
 vi.mock('@/app/api/knowledge/utils', () => ({
   checkKnowledgeBaseAccess: async () => ({ hasAccess: true, knowledgeBase: { workspaceId: 'ws' } }),
 }))
@@ -839,11 +846,13 @@ beforeEach(() => {
   f.events = []
   f.queries = []
   f.portal.mockResolvedValue({ url: 'https://billing.example/portal' })
-  f.mail.mockImplementation(async () => {
-    f.events.push(lifecycle.getStore() ? 'premature' : 'send')
-    expect(f.tables.subscription.some((row) => row.metadata?.initializedStripeSubscriptionId)).toBe(
-      true
-    )
+  f.mail.mockImplementation(async ({ subject }) => {
+    if (subject !== 'payment-failed') {
+      f.events.push(lifecycle.getStore() ? 'premature' : 'send')
+      expect(
+        f.tables.subscription.some((row) => row.metadata?.initializedStripeSubscriptionId)
+      ).toBe(true)
+    }
     return { success: f.failure !== 'transport' }
   })
   f.customerSearch.mockResolvedValue({ data: [] })
@@ -2443,13 +2452,23 @@ it.each(owners)(
     await native.expectDelivery(failed, 400)
     expect(f.mail).not.toHaveBeenCalled()
     f.failCommit = false
-    f.mail.mockResolvedValueOnce({ success: false, message: 'delivery failed' })
+    f.afterCommit.mockRejectedValueOnce(new Error('Interrupted after blocking'))
+    await native.expectDelivery(failed, 400)
+    expect(ledger(owner).billingBlocked).toBe(true)
+    expect(contract().metadata.paymentFailureNotices).toBeUndefined()
+    expect(f.mail).not.toHaveBeenCalled()
+    let lockedAtDispatch = false
+    f.mail.mockImplementationOnce(async () => {
+      lockedAtDispatch = lifecycle.getStore() === true && f.events.at(-1) === 'read-subscription'
+      return { success: false, message: 'delivery failed' }
+    })
     await Promise.all([
       native.expectDelivery(failed),
       native.expectDelivery({ ...failed, id: 'evt_duplicate' }),
     ])
     expect(ledger(owner).billingBlocked).toBe(true)
     expect(ledger(team ? 'user' : 'organization').billingBlocked).toBeFalsy()
+    expect(lockedAtDispatch).toBe(true)
     const payers = team ? [f.tables.user[1], secondOwner] : [f.tables.user[0]]
     expect(f.mail).toHaveBeenCalledTimes(payers.length)
     expect(f.info).not.toHaveBeenCalledWith(
@@ -2469,14 +2488,19 @@ it.each(owners)(
         failureReason: team ? 'Failed ch_1' : 'Declined pi_1',
         locale: 'en',
       })
-      expect(f.mail).toHaveBeenCalledWith({
-        to: email,
-        subject: 'payment-failed',
-        html: 'failure notice',
-        emailType: 'transactional',
-      })
+      expect(f.mail).toHaveBeenCalledWith(
+        {
+          to: email,
+          from: 'noreply@tradinggoose.ai',
+          subject: 'payment-failed',
+          html: 'failure notice',
+          emailType: 'transactional',
+        },
+        { resend: null, azureEmailClient: null }
+      )
     }
-    await native.expectDelivery(failedInvoice(sub, 2, invoice))
+    expect(contract().metadata.paymentFailureNotices).toEqual([invoice.id])
+    await native.expectDelivery([failed, failedInvoice(sub, 2, { ...invoice, id: 'in_later' })])
     expect(ledger(owner).billingBlocked).toBe(true)
     expect(f.mail).toHaveBeenCalledTimes(payers.length)
     await native.expectDelivery(failedInvoice(sub, 1, { ...invoice, id: 'in_next' }))
@@ -2484,6 +2508,25 @@ it.each(owners)(
     await native.expectDelivery([paidInvoice(sub), failed])
     expect(ledger(owner).billingBlocked).toBe(false)
     expect(f.mail).toHaveBeenCalledTimes(2 * payers.length)
+  }
+)
+
+it.each(['paid', 'customer', 'subscription', 'locale'])(
+  'rechecks the first notice after the block commits (%s)',
+  async (change) => {
+    const { native, sub } = await paidContract()
+    f.mail.mockClear()
+    const failed = failedInvoice(sub, 1, { hosted_invoice_url: 'https://invoice.stripe.test/pay' })
+    f.afterCommit.mockImplementationOnce(() => {
+      if (change === 'paid') f.finalInvoices[0].status = 'paid'
+      if (change === 'customer') contract().stripeCustomerId = 'cus_other'
+      if (change === 'subscription') contract().stripeSubscriptionId = 'sub_other'
+      if (change === 'locale') f.failure = 'locale'
+    })
+    await native.expectDelivery(failed)
+    expect(ledger('organization').billingBlocked).toBe(true)
+    expect(f.mail).not.toHaveBeenCalled()
+    expect(contract().metadata.paymentFailureNotices).toBeUndefined()
   }
 )
 
@@ -3748,13 +3791,97 @@ it.each(owners.flatMap((owner) => [true, false].map((first) => ({ owner, first }
   }
 )
 
-it('settles late embedding debt on signed cancellation resend without retrying the document', async () => {
-  firstTier().workflowModelCostMultiplier = '2'
+async function lateCharge(kind: 'embedding' | 'Function' | 'custom tool', rollback = false) {
+  const multiplier =
+    kind === 'embedding' ? 'workflowModelCostMultiplier' : 'functionExecutionMultiplier'
+  firstTier()[multiplier] = '2'
   const { native, value, sub, userId, admit } = await paidContract()
   const key = usagePeriodKey(contract().metadata.usageSubscription)
   const receipt = () => contract().metadata.usageSettlements[key]
   const cancel = deletionEvent(value)
   cancel.id = 'evt_cancel'
+  const error = new Error(rollback ? 'Commit failed' : 'Stripe lookup failed')
+  const debtAtLookup: number[] = []
+  const failLookup = async () => {
+    // The usage transaction has committed even though settlement will fail.
+    debtAtLookup.push(getSettlementAmounts(receipt()).currentOverage - receipt().billedOverage)
+    throw error
+  }
+  let beforeAccrual: Tables | undefined
+  const replace = async () => {
+    await native.expectDelivery(cancel)
+    expect(receipt()).toMatchObject({ currentPeriodCost: 0, settled: true })
+    f.tables.organization[0].stripeCustomerId = 'cus_next'
+    firstTier()[multiplier] = '3'
+    await native.expectDelivery(event('cus_next', 'sub_next'))
+    expect((await admit()).subscription?.stripeSubscriptionId).toBe('sub_next')
+    ledger('organization').currentPeriodCost = '3'
+    f.retrieve.mockClear()
+    if (rollback) {
+      beforeAccrual = structuredClone(f.tables)
+      f.failCommit = true
+    } else f.retrieve.mockImplementationOnce(failLookup)
+  }
+  const recover = async () => {
+    if (rollback) {
+      expect(f.tables).toEqual(beforeAccrual)
+      expect(f.events.at(-1)).toBe('rollback')
+      expect(f.retrieve).not.toHaveBeenCalled()
+      await native.expectDelivery([cancel, cancel])
+      expect(receipt()).toMatchObject({ currentPeriodCost: 0, billedOverage: 0, settled: true })
+      expect(ledger('organization').currentPeriodCost).toBe('3')
+      expect(f.finalInvoices).toEqual([])
+      return
+    }
+    expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(sub.id)
+    expect(f.finalInvoices).toEqual([])
+    const debt = {
+      subscription: {
+        referenceId: 'org_123',
+        stripeCustomerId: sub.customer,
+        stripeSubscriptionId: sub.id,
+      },
+      currentPeriodCost: 58,
+      billedOverage: 0,
+      settled: false,
+    }
+    expect(receipt()).toMatchObject(debt)
+    expect(debtAtLookup).toEqual([8])
+    if (kind === 'embedding') {
+      f.retrieve.mockImplementationOnce(failLookup)
+      await native.expectDelivery(cancel, 400)
+      expect(receipt()).toMatchObject(debt)
+      expect(f.retrieve).toHaveBeenNthCalledWith(2, sub.id)
+      expect(debtAtLookup).toEqual([8, 8])
+      expect(f.finalInvoices).toEqual([])
+    }
+    await native.expectDelivery(cancel)
+    expect(receipt()).toMatchObject({ ...debt, billedOverage: 8, settled: true })
+    expect(f.pay).toHaveBeenCalledOnce()
+    await native.expectDelivery(cancel)
+    expect(f.finalInvoices).toMatchObject([
+      {
+        customer: sub.customer,
+        status: 'paid',
+        metadata: { subscriptionId: sub.id, billingPeriod: key },
+      },
+    ])
+    expect(f.finalItems.map((item) => item.amount)).toEqual([800])
+    expect(f.pay).toHaveBeenCalledOnce()
+    expect((await admit()).subscription).toMatchObject({
+      stripeCustomerId: 'cus_next',
+      stripeSubscriptionId: 'sub_next',
+    })
+    expect(ledger('organization')).toMatchObject({ totalCost: 58, currentPeriodCost: '3' })
+    expect(
+      writesTo('organization_billing_ledger').filter(([, , patch]) => patch.totalCost)
+    ).toHaveLength(1)
+  }
+  return { userId, error, replace, recover }
+}
+
+it('settles late embedding debt on signed cancellation resend without retrying the document', async () => {
+  const { userId, error, replace, recover } = await lateCharge('embedding')
   f.tables.knowledge_base = [
     {
       id: 'kb',
@@ -3784,76 +3911,70 @@ it('settles late embedding debt on signed cancellation resend without retrying t
     userId
   )
   const [, job] = f.trigger.mock.lastCall!
-  const error = new Error('Stripe lookup failed')
-  const debtAtLookup: number[] = []
-  const failLookup = async () => {
-    // The usage transaction has committed even though settlement will fail.
-    debtAtLookup.push(getSettlementAmounts(receipt()).currentOverage - receipt().billedOverage)
-    throw error
-  }
   f.embed.mockImplementationOnce(async () => {
-    await native.expectDelivery(cancel)
-    expect(receipt()).toMatchObject({ currentPeriodCost: 0, settled: true })
-    f.tables.organization[0].stripeCustomerId = 'cus_next'
-    firstTier().workflowModelCostMultiplier = '3'
-    await native.expectDelivery(event('cus_next', 'sub_next'))
-    expect((await admit()).subscription?.stripeSubscriptionId).toBe('sub_next')
-    ledger('organization').currentPeriodCost = '3'
-    f.retrieve.mockClear().mockImplementationOnce(failLookup)
+    await replace()
     return { embeddings: [[1, 2]], usage: { tokens: 3 } }
   })
   await expect(executePendingExecution(job)).rejects.toThrow(error.message)
   const failed = structuredClone(f.tables.document)
   expect(failed).toMatchObject([{ processingStatus: 'failed', processingError: error.message }])
   expect(f.tables.pending_execution).toEqual([])
-  expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(sub.id)
-  expect(f.finalInvoices).toEqual([])
-  const debt = {
-    subscription: {
-      referenceId: 'org_123',
-      stripeCustomerId: sub.customer,
-      stripeSubscriptionId: sub.id,
-    },
-    currentPeriodCost: 58,
-    billedOverage: 0,
-    settled: false,
-  }
-  expect(receipt()).toMatchObject(debt)
-  f.retrieve.mockImplementationOnce(failLookup)
-  await native.expectDelivery(cancel, 400)
-  expect(receipt()).toMatchObject(debt)
-  expect(f.retrieve).toHaveBeenNthCalledWith(2, sub.id)
-  expect(debtAtLookup).toEqual([8, 8])
-  expect(f.finalInvoices).toEqual([])
-  await native.expectDelivery(cancel)
-  expect(receipt()).toMatchObject({ ...debt, billedOverage: 8, settled: true })
-  expect(f.pay).toHaveBeenCalledOnce()
-  await native.expectDelivery(cancel)
-  expect(f.finalInvoices).toMatchObject([
-    {
-      customer: sub.customer,
-      status: 'paid',
-      metadata: { subscriptionId: sub.id, billingPeriod: key },
-    },
-  ])
-  expect(f.finalItems.map((item) => item.amount)).toEqual([800])
-  expect(f.pay).toHaveBeenCalledOnce()
+  await recover()
   expect(f.embed).toHaveBeenCalledOnce()
-  expect((await admit()).subscription).toMatchObject({
-    stripeCustomerId: 'cus_next',
-    stripeSubscriptionId: 'sub_next',
-  })
-  expect(ledger('organization')).toMatchObject({
-    totalTokensUsed: 3,
-    totalCost: 58,
-    currentPeriodCost: '3',
-  })
-  expect(
-    writesTo('organization_billing_ledger').filter(([, , patch]) => patch.totalCost)
-  ).toHaveLength(1)
+  expect(ledger('organization').totalTokensUsed).toBe(3)
   expect(f.tables.document).toEqual(failed)
   expect(f.tables.pending_execution).toEqual([])
 })
+
+it.each([
+  ['Function', true, false],
+  ['Function', false, false],
+  ['custom tool', true, false],
+  ['custom tool', false, false],
+  ['Function', true, true],
+  ['Function', false, true],
+  ['custom tool', true, true],
+  ['custom tool', false, true],
+] as const)(
+  'preserves late %s results through signed cancellation resend (success %s, rollback %s)',
+  async (kind, success, rollback) => {
+    const { userId, error, replace, recover } = await lateCharge(kind, rollback)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      await replace()
+      vi.setSystemTime(Date.now() + 29_000)
+      return new Response()
+    })
+    try {
+      const code =
+        'await fetch("https://example.com/"); console.log("ran"); ' +
+        (success ? 'return 42' : 'throw new Error("runtime failure")')
+      const { body, statusCode } = await executeFunctionRequest({
+        userId,
+        workspaceId: 'ws',
+        code,
+        isCustomTool: kind === 'custom tool',
+      })
+      expect(statusCode).toBe(success ? 200 : 500)
+      expect(body.success).toBe(success)
+      expect(body.output).toMatchObject({
+        result: success ? 42 : null,
+        stdout: expect.stringContaining('ran'),
+        executionTime: 29_000,
+      })
+      if (!success) expect(body.error).toContain('runtime failure')
+      expect(f.error).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to record function execution billing'),
+        expect.objectContaining({ error, runtimeSuccess: success })
+      )
+    } finally {
+      vi.useRealTimers()
+      f.failCommit = false
+    }
+    await recover()
+    expect(fetch).toHaveBeenCalledOnce()
+  }
+)
 
 it('isolates a $0 team replacement before its predecessor settles', async () => {
   const { native, value } = await paidContract()

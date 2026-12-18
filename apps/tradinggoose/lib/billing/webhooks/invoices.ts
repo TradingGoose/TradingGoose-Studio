@@ -12,6 +12,7 @@ import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/util
 import {
   getResolvableStripeBillingTiers,
   isOrganizationSubscription,
+  type SubscriptionRecord,
   type SubscriptionWithTier,
 } from '@/lib/billing/tiers'
 import {
@@ -23,7 +24,8 @@ import {
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import { resolveEmailLocale } from '@/lib/email/locale'
-import { sendEmail } from '@/lib/email/mailer'
+import { type EmailClients, resolveEmailClients, sendEmail } from '@/lib/email/mailer'
+import { getFromEmailAddress } from '@/lib/email/utils'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -57,14 +59,21 @@ async function updateInvoiceBlocking(
           (period) => period.stripeCustomerId === customerId
         )
   if (!sub) return
-  return db.transaction(async (tx) => {
-    const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
-    if (sub.referenceType === 'organization') await lockOrganizationBillingAccount(customerId, tx)
+  const { lockOrganizationBillingAccount, lockSubscription } = await import('./subscription')
+  const matches = (value: SubscriptionRecord) =>
+    value.stripeSubscriptionId === stripeSubscriptionId && value.stripeCustomerId === customerId
+  const lockInvoiceSubscription = async (tx: UsageTransaction) => {
     const row = await lockSubscription(tx, sub.id)
     if (!row || row.referenceId !== sub.referenceId || row.referenceType !== sub.referenceType)
       return
     const metadata = (row.metadata ?? {}) as UsageMetadata
     if (noticeId && metadata.paymentFailureNotices?.includes(noticeId)) return
+    const directMatch = matches(row)
+    if (
+      !directMatch &&
+      !Object.values(metadata.usageSettlements ?? {}).some((r) => matches(r.subscription))
+    )
+      return
     // Delivery order is not guaranteed. Check the invoice after locking the contract.
     if (failure) {
       if (!failure.id) return
@@ -72,20 +81,41 @@ async function updateInvoiceBlocking(
       if (stripeId(live.customer) !== customerId || !isUnpaidInvoice(live, stripeSubscriptionId))
         return
     }
-    const matches = (value: typeof row) =>
-      value.stripeSubscriptionId === stripeSubscriptionId && value.stripeCustomerId === customerId
-    if (matches(row)) {
-      const current = await readEffectiveSubscription(sub, tx)
-      if (current?.id === row.id && matches(current))
-        await updateSubscriptionInvoiceBlocking(current, failure ? 'unpaid' : 'recover', tx)
-    } else if (!Object.values(metadata.usageSettlements ?? {}).some((r) => matches(r.subscription)))
-      return
+    return { metadata, directMatch }
+  }
 
-    if (!noticeId) return
-    // Separate Stripe events can describe the same first attempt. Claim it before sending mail.
-    metadata.paymentFailureNotices = [...(metadata.paymentFailureNotices ?? []), noticeId]
-    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, row.id))
-    return sub
+  const invoiceId = await db.transaction(async (tx) => {
+    if (sub.referenceType === 'organization') await lockOrganizationBillingAccount(customerId, tx)
+    const locked = await lockInvoiceSubscription(tx)
+    if (!locked) return
+    if (locked.directMatch) {
+      const current = await readEffectiveSubscription(sub, tx)
+      if (current?.id === sub.id && matches(current))
+        await updateSubscriptionInvoiceBlocking(current, failure ? 'unpaid' : 'recover', tx)
+    }
+    return noticeId
+  })
+  if (!invoiceId || !failure) return
+  const paymentUrl = failure.hosted_invoice_url
+  if (!paymentUrl) {
+    logger.warn('Failed invoice has no hosted payment URL', { invoiceId })
+    return
+  }
+
+  // Load DB-backed mail settings before holding the subscription lock across dispatch.
+  const [clients, from] = await Promise.all([resolveEmailClients(), getFromEmailAddress()])
+  await db.transaction(async (tx) => {
+    const locked = await lockInvoiceSubscription(tx)
+    if (!locked) return
+    const attempted = await sendPaymentFailureEmails(sub, failure, tx, {
+      clients,
+      from,
+      paymentUrl,
+    })
+    if (!attempted) return
+    const { metadata } = locked
+    metadata.paymentFailureNotices = [...(metadata.paymentFailureNotices ?? []), invoiceId]
+    await tx.update(subscription).set({ metadata }).where(eq(subscription.id, sub.id))
   })
 }
 
@@ -178,29 +208,30 @@ async function getPaymentMethodDetails(invoice: Stripe.Invoice) {
   return { lastFourDigits, failureReason }
 }
 
-async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stripe.Invoice) {
+async function sendPaymentFailureEmails(
+  sub: SubscriptionWithTier,
+  invoice: Stripe.Invoice,
+  tx: UsageTransaction,
+  { clients, from, paymentUrl }: { clients: EmailClients; from: string; paymentUrl: string }
+) {
+  let attempted = false
   try {
-    const paymentUrl = invoice.hosted_invoice_url
-    if (!paymentUrl) {
-      logger.warn('Failed invoice has no hosted payment URL', { invoiceId: invoice.id })
-      return
-    }
     const amountDue = invoice.amount_due / 100 // Convert cents to dollars
     const { lastFourDigits, failureReason } = await getPaymentMethodDetails(invoice)
 
     const fields = { id: user.id, email: user.email, name: user.name }
     const recipients = isOrganizationSubscription(sub)
-      ? await db
+      ? await tx
           .select(fields)
           .from(member)
           .innerJoin(user, eq(member.userId, user.id))
           .where(and(eq(member.organizationId, sub.referenceId), eq(member.role, 'owner')))
-      : await db.select(fields).from(user).where(eq(user.id, sub.referenceId)).limit(1)
+      : await tx.select(fields).from(user).where(eq(user.id, sub.referenceId)).limit(1)
 
     for (const { id, email, name } of recipients) {
       if (!email || !quickValidateEmail(email).isValid) continue
       try {
-        const locale = await resolveEmailLocale({ userId: id, email })
+        const locale = await resolveEmailLocale({ userId: id, email }, tx)
         const html = await renderPaymentFailedEmail({
           userName: name || undefined,
           amountDue,
@@ -209,12 +240,12 @@ async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stri
           failureReason,
           locale,
         })
-        const result = await sendEmail({
-          to: email,
-          subject: getEmailSubject('payment-failed', locale),
-          html,
-          emailType: 'transactional',
-        })
+        const subject = getEmailSubject('payment-failed', locale)
+        attempted = true
+        const result = await sendEmail(
+          { to: email, from, subject, html, emailType: 'transactional' },
+          clients
+        )
         if (!result.success) throw new Error(result.message)
         logger.info('Payment failure email sent', { email, invoiceId: invoice.id })
       } catch (error) {
@@ -224,6 +255,7 @@ async function sendPaymentFailureEmails(sub: SubscriptionWithTier, invoice: Stri
   } catch (error) {
     logger.error('Failed to send payment failure emails', { error })
   }
+  return attempted
 }
 
 export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
@@ -263,8 +295,7 @@ export async function handleInvoicePaymentFailed(event: Stripe.Event) {
     billingPeriod: invoice.metadata?.billingPeriod,
     attemptCount: invoice.attempt_count,
   })
-  const recipient = await updateInvoiceBlocking(stripeSubscriptionId, customerId, invoice)
-  if (recipient) await sendPaymentFailureEmails(recipient, invoice)
+  await updateInvoiceBlocking(stripeSubscriptionId, customerId, invoice)
 }
 
 /**

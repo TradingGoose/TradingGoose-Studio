@@ -111,7 +111,7 @@ async function executeFunctionInE2B(
     userScope: userId,
   })
 
-  const executionTime = (completedAt ?? Date.now()) - execStart
+  const executionTime = completedAt - execStart
   onSandboxResult?.({
     sandboxId,
     stdoutPreview: e2bStdout?.slice(0, 200),
