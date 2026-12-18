@@ -118,7 +118,7 @@ export async function reconcileNativeCheckout(
         .from(subscription)
         .where(localId ? eq(id, localId) : eq(stripeSubscriptionId, sub.id))
         .limit(1)
-      if (bound && (localId || bound.referenceId !== referenceId)) continue
+      if (bound && bound.referenceId !== referenceId) continue
     }
     if (action.type === 'delete')
       return 'Cannot delete an organization while it still has a billing subscription'

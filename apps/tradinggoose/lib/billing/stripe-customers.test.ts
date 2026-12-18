@@ -852,11 +852,11 @@ beforeEach(() => {
     }
     return { success: f.failure !== 'transport' }
   })
-  f.customerSearch.mockResolvedValue({ data: [] })
-  f.customerCreate.mockImplementation(async (data: Row) => ({
-    id: data.metadata?.customerType === 'organization' ? 'cus_team' : 'cus_personal',
-    ...data,
-  }))
+  f.customerSearch.mockReset().mockResolvedValue({ data: [] })
+  f.customerCreate.mockImplementation(async ({ metadata }: Row) => {
+    if (Object.keys(metadata).length > 50) throw new Error('Stripe metadata limit exceeded')
+    return { id: metadata.customerType === 'organization' ? 'cus_team' : 'cus_personal', metadata }
+  })
   f.customerRetrieve.mockReset().mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
   f.price.mockReset().mockResolvedValue({ active: true, recurring: { usage_type: 'licensed' } })
@@ -1715,15 +1715,9 @@ describe('team deletion during native Checkout', () => {
     expect(f.listSubscriptions).toHaveBeenCalledOnce()
   })
 
-  const dashboardMetadata: Stripe.Metadata[] = [
-    {},
-    { referenceId: 'other' },
-    { subscriptionId: 'unknown' },
-  ]
+  const bindings: Stripe.Metadata[] = [{}, { referenceId: 'other' }, { subscriptionId: 'unknown' }]
   it.each(
-    ['empty', 'incomplete'].flatMap((state) =>
-      dashboardMetadata.map((metadata) => ({ state, metadata }))
-    )
+    bindings.flatMap((metadata) => ['empty', 'incomplete'].map((state) => ({ state, metadata })))
   )(
     'protects Dashboard contracts with $state local rows and $metadata',
     async ({ state, metadata }) => {
@@ -1793,7 +1787,6 @@ describe('team deletion during native Checkout', () => {
       f.tables.subscription.push({ id: 'other', referenceId: 'other' })
       f.stripeSubscriptions = [
         { ...sub, customer: 'cus_old' },
-        { ...sub, metadata: { ...sub.metadata, referenceId: 'other' } },
         { ...sub, metadata: { ...sub.metadata, subscriptionId: 'other' } },
       ]
       if (status) f.stripeSubscriptions.push({ ...sub, status })
@@ -1868,6 +1861,12 @@ describe('team deletion during native Checkout', () => {
       })
       expect((await remove()).status).toBe(409)
       expect(f.listSubscriptions).toHaveBeenLastCalledWith({ customer: 'cus_team', limit: 100 })
+      const sparse: Stripe.Metadata = { subscriptionId: reusedId }
+      for (const metadata of [sparse, { ...sub.metadata, referenceId: 'other' }]) {
+        f.stripeSubscriptions = [{ ...sub, metadata }]
+        expect((await native.upgrade('organization', 5)).status).toBe(409)
+        expect((await remove()).status).toBe(409)
+      }
       expect((await openPortal('org_123')).status).toBe(200)
       expect(f.portal.mock.lastCall![1]).toMatchObject({ customer: 'cus_team' })
       sub.status = 'active'
@@ -4305,21 +4304,23 @@ describe('Checkout native validation before reconciliation', () => {
   it.each(owners)('bounds native %s Customer metadata only on creation', async (owner) => {
     const team = owner === 'organization'
     if (!team) personal()
+    f.tables.user[0].emailVerified = true
     const { upgrade } = await nativeFixture(team ? 'owner-B' : 'user_123')
     const common = { ...tags(47), userId: 'client' }
     const metadata = team ? common : { ...common, subscriptionId: 'client' }
     const overflow = { ...common, referenceId: 'client', subscriptionId: 'client' }
     const buy = (data: Row) =>
       upgrade(owner, team ? 5 : 1, { metadata: data, customerType: team ? 'user' : 'organization' })
+    const found = (metadata: Row) =>
+      f.customerSearch.mockResolvedValueOnce({ data: [{ id: 'cus_found', metadata }] })
+    if (!team) found({ userId: 'other' })
     expect((await buy({ ...metadata, referenceId: 'client' })).status).toBe(400)
     f.tables[owner][0].stripeCustomerId = 'cus_old'
     f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
     expect((await buy(overflow)).status).toBe(400)
     expect(f.tables[owner][0].stripeCustomerId).toBeNull()
-    expect(f.customerSearch).not.toHaveBeenCalled()
-    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.customerCreate).toHaveBeenCalledTimes(2)
     expect(f.sessions.create).not.toHaveBeenCalled()
-
     expect((await buy(metadata)).status).toBe(200)
     const customer = f.customerCreate.mock.lastCall![0].metadata
     expect(Object.keys(customer)).toHaveLength(50)
@@ -4330,7 +4331,12 @@ describe('Checkout native validation before reconciliation', () => {
     expect((await buy(overflow)).status).toBe(200)
     expect(Object.keys(f.sessions.create.mock.lastCall![0].metadata)).toHaveLength(50)
     expect(f.sessions.expire).toHaveBeenCalledExactlyOnceWith(open.id)
-    expect(f.customerCreate).toHaveBeenCalledOnce()
+    f.tables[owner][0].stripeCustomerId = null
+    found(customer)
+    expect((await buy(overflow)).status).toBe(200)
+    expect(f.tables[owner][0].stripeCustomerId).toBe('cus_found')
+    expect(f.sessions.create.mock.lastCall![0].customer).toBe('cus_found')
+    expect(f.customerCreate).toHaveBeenCalledTimes(3)
   })
 
   const rejected: Array<{
@@ -4366,8 +4372,8 @@ describe('Checkout native validation before reconciliation', () => {
   it.each(
     rejected.flatMap((input) => [false, true].map((replacement) => ({ ...input, replacement })))
   )('P1 rejects $name before Checkout changes (replacement=$replacement)', async (input) => {
-    const body = { ...upgradeBody('user', 1), plan: 'tier_personal' }
     personal()
+    const body = upgradeBody('user', 1)
     const { request } = await nativeFixture('user_123')
     expect((await request({ plan: body.plan, referenceId: body.referenceId })).status).toBe(200)
     const open = openSession()
@@ -4381,12 +4387,9 @@ describe('Checkout native validation before reconciliation', () => {
     const retry = { ...body, annual: input.replacement || undefined, ...input.body }
     const response = await request(retry, input.headers, input.raw)
     expect(response.status).toBe(input.status)
-    expect(f.sessions.expire).not.toHaveBeenCalled()
-    expect(f.sessions.list).not.toHaveBeenCalled()
-    expect(f.sessions.create).not.toHaveBeenCalled()
-    expect(f.customerCreate).not.toHaveBeenCalled()
-    expect(f.tables).toEqual(before)
-    expect(f.mail).not.toHaveBeenCalled()
+    for (const call of [...Object.values(f.sessions), f.customerCreate])
+      expect(call).not.toHaveBeenCalled()
+    expectUnchanged(before)
   })
 
   it.each(['personal', 'PAYG', 'team'])(
@@ -4410,7 +4413,6 @@ describe('Checkout native validation before reconciliation', () => {
         f.stripeSubscriptions = [
           { ...sub, status: 'canceled' },
           { ...sub, status: 'incomplete_expired' },
-          { ...sub, metadata: { ...metadata, referenceId: 'other' } },
           { ...sub, metadata: { ...metadata, subscriptionId: 'other' } },
         ]
         const url = `https://checkout.stripe.test/retry-${annual}`

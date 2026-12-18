@@ -169,7 +169,12 @@ it('restricts recipient responses and converts a reserved seat to membership onc
   )
   const confirm = async (status: string, actor: object | null, state = 'pending') => {
     where.mockReturnValueOnce({ for: async () => [{ ...invite, status: state }] })
-    if (state === 'pending') where.mockResolvedValueOnce(actor ? [actor] : [])
+    if (state === 'pending')
+      where.mockImplementationOnce((condition: SQL) => {
+        if (!actor || !('role' in actor)) return actor ? [actor] : []
+        const { sql, params } = new PgDialect().sqlToQuery(condition)
+        return sql.includes('"member"."role" = $3') && actor.role !== params[2] ? [] : [actor]
+      })
     const result = await respond(
       new NextRequest('http://localhost/api/invitation', {
         method: 'PUT',
@@ -182,11 +187,12 @@ it('restricts recipient responses and converts a reserved seat to membership onc
   for (const status of ['accepted', 'rejected'])
     expect(await confirm(status, { email: 'other@example.com' })).toBe(403)
   expect(await confirm('cancelled', null)).toBe(403)
+  expect(await confirm('cancelled', { role: 'member' })).toBe(403)
   expect(set).not.toHaveBeenCalled()
   const recipient = { email: invite.email.toUpperCase() }
   expect(await confirm('rejected', recipient)).toBe(200)
   expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'rejected' })
-  expect(await confirm('cancelled', { id: 'admin' })).toBe(200)
+  expect(await confirm('cancelled', { role: 'admin' })).toBe(200)
   expect(set).toHaveBeenLastCalledWith({ status: 'cancelled' })
   expect(values).not.toHaveBeenCalled()
   expect(seats).not.toHaveBeenCalled()
