@@ -13,7 +13,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   >,
   remote: Stripe.Subscription,
   store: Pick<typeof db, 'select' | 'update'>,
-  source: 'creation' | 'deletion' | 'update'
+  source: 'creation' | 'renewal' | 'deletion' | 'update'
 ) {
   const recurring = remote.items.data.filter((item) => item.price.recurring)
   const prices = recurring.map((item) => item.price.id)
@@ -70,7 +70,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
     billingTierId: tier.id,
     referenceType: tier.ownerType,
     stripeCustomerId,
-    ...(source === 'creation' && {
+    ...((source === 'creation' || source === 'renewal') && {
       plan: tier.id,
       status: remote.status,
       seats: item.quantity ?? 1,

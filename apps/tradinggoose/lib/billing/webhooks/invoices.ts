@@ -14,7 +14,6 @@ import {
   getSubscriptionUsagePeriods,
   payerLedger,
   settleClosedPeriod,
-  settleUsagePeriods,
   type UsageMetadata,
   type UsageTransaction,
   usagePeriodKey,
@@ -291,15 +290,6 @@ export async function handleInvoiceFinalized(event: Stripe.Event) {
     }
   }
   if (!renewal) return
-  const boundary = renewal.period.start * 1000
-  const periods = await getSubscriptionUsagePeriods(stripeSubscriptionId)
-  await settleUsagePeriods(
-    periods.filter(
-      (sub) =>
-        sub.stripeCustomerId === customerId &&
-        sub.periodEnd &&
-        new Date(sub.periodEnd).getTime() === boundary
-    ),
-    'overage_billing'
-  )
+  const { settleRenewal } = await import('./subscription')
+  await settleRenewal(stripeSubscriptionId, customerId, renewal.period.start * 1000)
 }

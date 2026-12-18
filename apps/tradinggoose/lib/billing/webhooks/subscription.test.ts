@@ -1056,6 +1056,8 @@ const renewal = (
 it.each(['mixed', 'later page', 'initial', 'manual', 'unrelated'])(
   'selects the original recurring invoice period: %s',
   async (kind) => {
+    // The cancellation has already reached the native row before this closing invoice.
+    f.tables.subscription[0].status = 'canceled'
     const lines = [line('sub_old', true, 1768000000), line('sub_other')]
     if (kind === 'later page') f.items.push(line('sub_old'))
     else if (kind !== 'unrelated') lines.push(line('sub_old'))

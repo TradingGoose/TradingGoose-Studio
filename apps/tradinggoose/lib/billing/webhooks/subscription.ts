@@ -196,6 +196,21 @@ function matchesPreparedSubscription(
   )
 }
 
+function validateSeatQuantity(record: SubscriptionWithTier, purchased: boolean) {
+  const { tier } = record
+  const seats = record.seats ?? 1
+  const minimum = Math.max(tier.seatCount ?? 1, 1)
+  const maximum = tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
+  if (
+    !Number.isSafeInteger(seats) ||
+    seats < 1 ||
+    (tier.ownerType === 'user'
+      ? seats !== 1
+      : !purchased && (seats < minimum || (maximum !== null && seats > maximum)))
+  )
+    throw new Error('Native subscription quantity does not satisfy configured tier seats')
+}
+
 /** Initialize Studio billing effects for a subscription already persisted by Better Auth. */
 export async function handleSubscriptionCreated(
   input: {
@@ -262,22 +277,13 @@ export async function handleSubscriptionCreated(
       metadata.initializedStripeSubscriptionId !== incoming.id
     if (isEntitled(record.status)) {
       const seats = record.seats ?? 1
-      const minimum = Math.max(tier.seatCount ?? 1, 1)
-      const maximum = tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
       // Checkout, portal changes and committed seat purchases predate the current catalog.
       const purchased =
-        session ||
+        !!session ||
         (previous?.stripeSubscriptionId === incoming.id
           ? previous.billingTierId !== tier.id || context?.established?.seats === seats
           : prepared)
-      if (
-        !Number.isSafeInteger(seats) ||
-        seats < 1 ||
-        (tier.ownerType === 'user'
-          ? seats !== 1
-          : !purchased && (seats < minimum || (maximum !== null && seats > maximum)))
-      )
-        throw new Error('Native subscription quantity does not satisfy configured tier seats')
+      validateSeatQuantity(record, purchased)
       if (
         tier.ownerType === 'organization' &&
         event.type !== 'customer.subscription.updated' &&
@@ -312,6 +318,60 @@ export async function handleSubscriptionCreated(
     })
     await send()
   }
+}
+
+export async function settleRenewal(stripeId: string, customerId: string, boundary: number) {
+  const closing = (await getSubscriptionUsagePeriods(stripeId)).filter(
+    (sub) =>
+      sub.stripeCustomerId === customerId &&
+      sub.periodEnd &&
+      new Date(sub.periodEnd).getTime() === boundary
+  )
+  if (!closing.length) return
+
+  // An invoice can arrive before Better Auth advances the native subscription.
+  await db.transaction(async (tx) => {
+    const [period] = closing
+    if (period.referenceType === 'organization')
+      await lockOrganizationBillingAccount(customerId, tx)
+    const row = await lockSubscription(tx, period.id)
+    const live = (row?.metadata as UsageMetadata | null)?.usageSubscription
+    if (
+      !live ||
+      !isEntitled(row.status) ||
+      row.stripeSubscriptionId !== stripeId ||
+      row.stripeCustomerId !== customerId ||
+      row.periodEnd?.getTime() !== boundary ||
+      !closing.some((sub) => usagePeriodKey(sub) === usagePeriodKey(live))
+    )
+      return
+
+    const remote = await requireStripeClient().subscriptions.retrieve(stripeId)
+    const synced = await syncSubscriptionBillingTierFromStripeSubscription(
+      row,
+      remote,
+      tx,
+      'renewal'
+    )
+    if (
+      remote.id !== stripeId ||
+      synced.stripeCustomerId !== customerId ||
+      synced.referenceType !== row.referenceType ||
+      !isEntitled(remote.status) ||
+      !synced.periodStart ||
+      synced.periodStart.getTime() < boundary ||
+      !synced.periodEnd ||
+      synced.periodEnd <= synced.periodStart
+    )
+      throw new Error('Stripe subscription does not confirm the renewal')
+    const next = { ...row, ...synced }
+    validateSeatQuantity(
+      next,
+      live.billingTierId !== next.billingTierId || row.seats === next.seats
+    )
+    await reconcileUsage(next, tx)
+  })
+  await settleUsagePeriods(closing, 'overage_billing')
 }
 
 // A changed billing anchor can close usage before its scheduled renewal invoice.

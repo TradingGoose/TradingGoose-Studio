@@ -494,11 +494,7 @@ export async function settleClosedPeriod(
   const captured = metadata.usageSubscription
   if (captured && usagePeriodKey(captured) === key) {
     const owner = await readEffectiveSubscription(sub, tx)
-    if (
-      !owner ||
-      (type === 'overage_billing' && owner.stripeSubscriptionId === sub.stripeSubscriptionId)
-    )
-      await resetUsageForSubscription(sub, tx, receipt)
+    if (!owner) await resetUsageForSubscription(sub, tx, receipt)
     // Personal restoration needs the outgoing identity even if a read beats the callback.
     if (!owner && sub.referenceType === 'organization') metadata.usageSubscription = undefined
   }

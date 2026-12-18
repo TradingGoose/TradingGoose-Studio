@@ -2886,51 +2886,84 @@ it.each(['pooled', 'individual'] as const)(
   }
 )
 
-it.each(owners)('rotates %s usage once per renewal in either webhook order', async (owner) => {
-  const { native, value, sub, userId, admit, balances } = await paidContract(
-    owner === 'user' ? 'user' : 'individual'
-  )
-  for (const row of balances())
-    Object.assign(row, { totalCost: '13', currentPeriodCost: '13', currentPeriodCopilotCost: '2' })
-  ledger(owner).billedOverageThisPeriod = '1'
-  const billingContext = await admit()
-  const item = sub.items.data[0]
-  for (const invoiceFirst of [true, false]) {
-    item.current_period_start = item.current_period_end
-    item.current_period_end += 2_592_000
-    const line = {
-      parent: { subscription_item_details: { subscription: sub.id, proration: false } },
-      period: { start: item.current_period_start },
-    }
-    const invoice = stripeEvent('invoice.finalized', {
-      customer: sub.customer,
-      billing_reason: 'subscription_cycle',
-      parent: { subscription_details: { subscription: sub.id } },
-      lines: { data: [line] },
-    })
-    const updated = updateEvent(value)
-    if (invoiceFirst) {
-      await native.expectDelivery(
-        stripeEvent('invoice.finalized', { ...invoice.data.object, customer: 'cus_other' })
-      )
-      expect(f.finalItems).toHaveLength(0)
-      await native.expectDelivery(invoice)
-      await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late work' })
-    }
-    const events = invoiceFirst ? [invoice, updated] : [updated, invoice]
-    await native.expectDelivery([...events, ...events])
+it.each([
+  ['user', 13],
+  ['individual', 13],
+  ['individual', 8],
+  ['pooled', 48],
+] as const)(
+  'rotates %s usage of $%i once per renewal in either webhook order',
+  async (scope, cost) => {
+    const { native, value, sub, userId, admit, balances } = await paidContract(scope)
+    const owner = scope === 'user' ? 'user' : 'organization'
     for (const row of balances())
-      expect(row).toMatchObject({
-        totalCost: 14,
-        lastPeriodCost: invoiceFirst ? '13' : '0',
-        lastPeriodCopilotCost: invoiceFirst ? '2' : '0',
-        currentPeriodCost: '0',
-        currentPeriodCopilotCost: '0',
+      Object.assign(row, {
+        totalCost: String(cost),
+        currentPeriodCost: String(cost),
+        currentPeriodCopilotCost: '2',
       })
-    expect(ledger(owner).billedOverageThisPeriod).toBe('0')
-    expect(f.finalItems.map((item) => item.amount)).toEqual([200, 100])
+    if (cost === 13) ledger(owner).billedOverageThisPeriod = '1'
+    const billingContext = await admit()
+    const item = sub.items.data[0]
+    for (const invoiceFirst of [true, false]) {
+      item.current_period_start = item.current_period_end
+      item.current_period_end += 2_592_000
+      const line = {
+        parent: { subscription_item_details: { subscription: sub.id, proration: false } },
+        period: { start: item.current_period_start, end: item.current_period_end },
+      }
+      const invoice = stripeEvent('invoice.finalized', {
+        customer: sub.customer,
+        billing_reason: 'subscription_cycle',
+        parent: { subscription_details: { subscription: sub.id } },
+        lines: { data: [line] },
+      })
+      const updated = updateEvent(value)
+      if (invoiceFirst) {
+        const before = structuredClone(f.tables)
+        await native.expectDelivery(
+          stripeEvent('invoice.finalized', { ...invoice.data.object, customer: 'cus_other' })
+        )
+        // A signed invoice alone cannot advance an unconfirmed subscription.
+        await native.expectDelivery(invoice, 400)
+        expect(f.tables).toEqual(before)
+        f.currentSubscriptions.set(sub.id, structuredClone(sub))
+        f.failCommit = true
+        await native.expectDelivery(invoice, 400)
+        f.failCommit = false
+        expect(f.tables).toEqual(before)
+        expect(f.finalItems).toHaveLength(0)
+        await native.expectDelivery(invoice)
+        const fresh = { userId, billingContext: await admit() }
+        expect(await checkServerSideUsageLimits(fresh)).toMatchObject({
+          currentUsage: 0,
+          isExceeded: false,
+          limit: scope === 'pooled' ? 50 : 10,
+        })
+        await accrueUserUsageCost({ ...fresh, cost: 3, isCopilotCharge: true, reason: 'new work' })
+        expect(f.finalItems.map((item) => item.amount)).toEqual(cost === 13 ? [200] : [])
+        expect(Number(ledger(owner).currentPeriodCost)).toBe(3)
+        expect(fresh.billingContext.subscription).toMatchObject({
+          periodStart: new Date(item.current_period_start * 1000),
+          periodEnd: new Date(item.current_period_end * 1000),
+        })
+        await accrueUserUsageCost({ userId, billingContext, cost: 1, reason: 'late work' })
+      }
+      const events = invoiceFirst ? [invoice, updated] : [updated, invoice]
+      await native.expectDelivery([...events, ...events])
+      for (const row of balances())
+        expect(row).toMatchObject({
+          totalCost: cost + 4,
+          lastPeriodCost: invoiceFirst ? String(cost) : 3,
+          lastPeriodCopilotCost: invoiceFirst ? '2' : 3,
+          currentPeriodCost: invoiceFirst ? 3 : '0',
+          currentPeriodCopilotCost: invoiceFirst ? 3 : '0',
+        })
+      expect(ledger(owner).billedOverageThisPeriod).toBe('0')
+      expect(f.finalItems.map((item) => item.amount)).toEqual(cost === 13 ? [200, 100] : [])
+    }
   }
-})
+)
 
 it.each(owners)(
   'settles a shortened %s period once, even with reordered invoices',
