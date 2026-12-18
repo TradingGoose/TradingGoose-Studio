@@ -22,6 +22,7 @@ import {
   lockUsageSubscription,
   memberWhere,
   readUsageTier,
+  type UsageTransaction,
   usagePeriodKey,
 } from '@/lib/billing/usage-accrual'
 import {
@@ -54,6 +55,27 @@ function usageStatus(currentUsage: number, limit: number, billingBlocked?: boole
   }
 }
 
+// Rotation locks the subscription before resetting the live balances.
+export async function readUsagePeriod(tx: UsageTransaction, context: WorkspaceBillingContext) {
+  const sub = context.subscription
+  const record = sub && (await lockUsageSubscription(tx, sub.id))
+  const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
+  const live = record?.metadata.usageSubscription
+  const tier = retained?.subscription.tier ?? (live ? await readUsageTier(live, tx) : context.tier)
+  if (context.billingOwner.type !== 'organization' || context.scopeType === 'organization_member')
+    return { retained, live, tier, allowance: getTierUsageAllowanceUsd(tier) }
+
+  const [team] = await tx
+    .select({ orgUsageLimit: organization.orgUsageLimit })
+    .from(organization)
+    .where(eq(organization.id, context.billingOwner.organizationId))
+  const minimum = getSubscriptionUsageAllowanceUsd({
+    tier,
+    seats: retained ? retained.subscription.seats : record?.seats,
+  })
+  return { retained, live, tier, allowance: Math.max(Number(team?.orgUsageLimit ?? 0), minimum) }
+}
+
 export async function checkServerSideUsageLimits(params: {
   billingContext?: WorkspaceBillingContext | null
   userId: string
@@ -84,7 +106,7 @@ export async function checkServerSideUsageLimits(params: {
     const payer = billingContext?.billingUserId ?? userId
     const sub = billingContext?.subscription
     const owner = billingContext?.billingOwner
-    if (!sub && owner?.type !== 'organization') {
+    if (!billingContext || (!sub && owner?.type !== 'organization')) {
       const usage = await getUserUsageData(payer)
       const [stats] = await db
         .select({ billingBlocked: userStats.billingBlocked })
@@ -98,14 +120,9 @@ export async function checkServerSideUsageLimits(params: {
       )
     }
 
-    // Rotation locks the subscription before resetting the live balances.
     return await db.transaction(async (tx) => {
-      const record = sub && (await lockUsageSubscription(tx, sub.id))
-      const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
-      const live = record?.metadata.usageSubscription
-      const tier =
-        retained?.subscription.tier ?? (live ? await readUsageTier(live, tx) : billingContext!.tier)
-      if (owner?.type === 'organization' && billingContext) {
+      const { retained, live, tier, allowance } = await readUsagePeriod(tx, billingContext)
+      if (owner?.type === 'organization') {
         const id = owner.organizationId
         const [ledger] = await tx
           .select()
@@ -121,23 +138,11 @@ export async function checkServerSideUsageLimits(params: {
           const balance = retained ? retained.memberCosts[payer] : member
           return usageStatus(
             Number(balance?.currentPeriodCost ?? 0),
-            getTierUsageAllowanceUsd(tier),
+            allowance,
             ledger?.billingBlocked
           )
         }
-        const [team] = await tx
-          .select({ orgUsageLimit: organization.orgUsageLimit })
-          .from(organization)
-          .where(eq(organization.id, id))
-        const minimum = getSubscriptionUsageAllowanceUsd({
-          tier,
-          seats: retained ? retained.subscription.seats : record?.seats,
-        })
-        return usageStatus(
-          currentUsage,
-          Math.max(Number(team?.orgUsageLimit ?? 0), minimum),
-          ledger?.billingBlocked
-        )
+        return usageStatus(currentUsage, allowance, ledger?.billingBlocked)
       }
       const [row] = await tx.select().from(userStats).where(eq(userStats.userId, payer))
       const stats = requireBillingLedger(row, 'personal usage')

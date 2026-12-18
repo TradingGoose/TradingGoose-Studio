@@ -1,12 +1,11 @@
 import { db } from '@tradinggoose/db'
-import { organization, user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schema'
+import { user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
+import { readUsagePeriod } from '@/lib/billing/calculations/usage-monitor'
 import { getUserUsageLimit, maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
 import {
-  getSubscriptionUsageAllowanceUsd,
   getTierDisplayName,
-  getTierUsageAllowanceUsd,
   getTierWorkflowExecutionMultiplier,
   getTierWorkflowModelCostMultiplier,
   isFreeBillingTier,
@@ -428,20 +427,10 @@ export class ExecutionLogger {
         .from(userTable)
         .where(eq(userTable.id, context.billingUserId))
         .limit(1)
-      let limit: number
-      if (context.scopeType === 'organization') {
-        const [org] = await db
-          .select({ orgUsageLimit: organization.orgUsageLimit })
-          .from(organization)
-          .where(eq(organization.id, context.scopeId))
-          .limit(1)
-        const usageAllowance = getSubscriptionUsageAllowanceUsd(context.subscription)
-        limit = Math.max(Number(org?.orgUsageLimit ?? 0), usageAllowance)
-      } else if (context.scopeType === 'organization_member') {
-        limit = getTierUsageAllowanceUsd(context.subscription?.tier ?? context.tier)
-      } else {
-        limit = await getUserUsageLimit(context.billingUserId)
-      }
+      const { allowance: limit, tier } =
+        context.scopeType === 'user'
+          ? { allowance: await getUserUsageLimit(context.billingUserId), tier: context.tier }
+          : await db.transaction((tx) => readUsagePeriod(tx, context))
       if (context.scopeType !== 'organization' && !billingUser?.email) return
       await maybeSendUsageThresholdEmail({
         ...(context.scopeType === 'organization'
@@ -452,8 +441,8 @@ export class ExecutionLogger {
               userEmail: billingUser!.email,
               userName: billingUser!.name || undefined,
             }),
-        planName: getTierDisplayName(context.tier),
-        isFreeTier: context.scopeType !== 'organization' && isFreeBillingTier(context.tier),
+        planName: getTierDisplayName(tier),
+        isFreeTier: context.scopeType !== 'organization' && isFreeBillingTier(tier),
         percentBefore: limit > 0 ? Math.min(100, (currentUsageBefore / limit) * 100) : 0,
         percentAfter: limit > 0 ? Math.min(100, (currentUsageAfter / limit) * 100) : 0,
         currentUsageAfter,

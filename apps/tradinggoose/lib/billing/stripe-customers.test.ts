@@ -1,6 +1,7 @@
 /** @vitest-environment node */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync } from 'node:fs'
+import { db } from '@tradinggoose/db'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { organization, testUtils } from 'better-auth/plugins'
@@ -33,6 +34,7 @@ import {
   enqueuePendingExecution,
 } from '@/lib/execution/pending-execution'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
+import { executionLogger } from '@/lib/logs/execution/logger'
 import { requireOrganizationSsoEnabled } from '@/lib/sso/management'
 import { POST as authPost } from '@/app/api/auth/[...all]/route'
 import { POST as portalRoute } from '@/app/api/billing/portal/route'
@@ -426,6 +428,8 @@ vi.mock('@/components/emails/render-email', () => ({
   renderPlanWelcomeEmail: f.render,
   getEmailSubject: (type: string) => type,
   renderPaymentFailedEmail: f.renderFailure,
+  renderUsageThresholdEmail: f.render,
+  renderFreeTierUpgradeEmail: vi.fn(),
 }))
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: f.mail }))
 vi.mock('@/lib/logs/console/logger', () => ({
@@ -3111,6 +3115,56 @@ it.each(['user', 'pooled', 'individual'] as const)(
     expect(f.finalInvoices).toHaveLength(0)
     await native.expectDelivery(deletionEvent(value))
     expect(f.finalInvoices).toHaveLength(0)
+  }
+)
+
+it.each([
+  ['seats', 39],
+  ['seats', 79],
+  ['allowance', 79],
+  ['individual', 79],
+  ['custom', 79],
+  ['retained', 79],
+] as const)(
+  'checks workflow warnings against the period limit (%s, $%i)',
+  async (change, before) => {
+    const individual = change === 'individual'
+    firstTier().seatMaximum = 10
+    const { userId, admit, balances, native, sub, value } = await paidContract(
+      individual ? 'individual' : 'pooled'
+    )
+    const context = await admit()
+    for (const row of balances()) row.currentPeriodCost = String(before)
+    if (change === 'seats') contract().seats = 10
+    else if (change === 'custom') f.tables.organization[0].orgUsageLimit = '100'
+    else firstTier().includedUsageLimitUsd = individual ? '100' : '20'
+    if (change === 'retained') {
+      const item = sub.items.data[0]
+      item.current_period_start = item.current_period_end
+      item.current_period_end += 2_592_000
+      item.quantity = 6
+      await native.expectDelivery(updateEvent(value))
+      firstTier().includedUsageLimitUsd = '40'
+    }
+    f.mail.mockClear()
+    f.render.mockClear()
+    const usage = await db.transaction((tx) =>
+      accrueUserUsageCost(
+        { userId, billingContext: context, cost: 2, reason: 'workflow_execution' },
+        tx
+      )
+    )
+    expect(usage).toEqual({ currentUsageBefore: before, currentUsageAfter: before + 2 })
+    await executionLogger.notifyWorkflowUsage({
+      context,
+      workflowId: 'workflow',
+      accrued: { ...usage!, costDelta: 2 },
+    })
+    if (before === 39) return expect(f.mail).not.toHaveBeenCalled()
+    expect(recipients()).toEqual([individual ? 'c@example.test' : 'b@example.test'])
+    expect(f.render).toHaveBeenCalledWith(
+      expect.objectContaining({ currentUsage: 81, limit: 100, percentUsed: 81 })
+    )
   }
 )
 
