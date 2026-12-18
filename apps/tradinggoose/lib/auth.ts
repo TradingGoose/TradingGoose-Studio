@@ -1,3 +1,4 @@
+import { defineRequestState } from '@better-auth/core/context'
 import { sso } from '@better-auth/sso'
 import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
@@ -414,6 +415,7 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
 }
 
 const stripeClient = createStripeClientProxy()
+const recoveredCheckout = defineRequestState<(() => Promise<string | undefined>) | null>(() => null)
 const invoiceHandlers = new Map([
   ['invoice.payment_succeeded', handleInvoicePaymentSucceeded],
   ['invoice.payment_failed', handleInvoicePaymentFailed],
@@ -445,12 +447,19 @@ function stripePlugin(
           referenceId,
         })
       },
-      getCheckoutSessionParams: async () => ({
-        params: {
-          payment_method_collection: 'always',
-          allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
-        },
-      }),
+      getCheckoutSessionParams: async () => {
+        const check = await recoveredCheckout.get()
+        const message = await check?.().catch(() => {
+          throw new APIError('SERVICE_UNAVAILABLE', { message: 'Stripe Checkout is unavailable' })
+        })
+        if (message) throw new APIError('CONFLICT', { message })
+        return {
+          params: {
+            payment_method_collection: 'always',
+            allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
+          },
+        }
+      },
       onSubscriptionComplete: initialize,
       onSubscriptionCreated: initialize,
       onSubscriptionUpdate: initialize,
@@ -702,16 +711,24 @@ async function prepareSubscriptionUpgrade(
     }
   }
   try {
-    // Native Checkout reads the cached session user when choosing its Customer.
     if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
       await getAuthoritativeSessionFromCtx(ctx)
-    if (!price || !customer) return preparedBody
-    const conflict = await reconcileNativeCheckout(customer, reference, {
-      type: 'upgrade',
-      priceId: price,
-      stripe,
-      current,
-    })
+    if (!price) return preparedBody
+    const check = (id: string) =>
+      reconcileNativeCheckout(id, reference, { type: 'upgrade', priceId: price, stripe, current })
+    if (!customer) {
+      // Native lookup persists the Customer before Checkout, even when reusing a stale row.
+      await recoveredCheckout.set(async () => {
+        const account = await ctx.context.adapter.findOne<{ stripeCustomerId: string | null }>({
+          model: tier.ownerType,
+          where: [{ field: 'id', value: referenceId }],
+        })
+        if (!account?.stripeCustomerId) throw new Error('Missing native Customer')
+        return check(account.stripeCustomerId)
+      })
+      return preparedBody
+    }
+    const conflict = await check(customer)
     return conflict ? reject(409, conflict) : preparedBody
   } catch {
     return reject(503, 'Stripe Checkout is unavailable')

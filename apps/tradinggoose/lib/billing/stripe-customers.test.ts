@@ -1680,6 +1680,13 @@ async function checkoutFixture(owner: Owner = 'user', payg = true) {
   return { native, created, sub, completed, session }
 }
 
+function recoverCustomer(owner: Owner, id: Stripe.Subscription['customer']) {
+  const account = f.tables[owner][0]
+  account.stripeCustomerId = null
+  const metadata = { customerType: owner, [`${owner}Id`]: account.id }
+  f.customerSearch.mockResolvedValueOnce({ data: [{ id, metadata }] })
+}
+
 const openSession = () => ({
   ...f.sessions.create.mock.lastCall![0],
   id: 'cs_open',
@@ -1765,6 +1772,7 @@ describe('team deletion during native Checkout', () => {
       Object.assign(contract(), { referenceType: 'user', stripeSubscriptionId: null })
       const open = openSession()
       expect(open.cancel_url).toBe('http://localhost:3000/workspace')
+      vi.clearAllMocks()
       const unrelated = [
         { ...open, mode: 'payment' },
         { ...open, metadata: { ...open.metadata, referenceId: 'other' } },
@@ -1885,9 +1893,9 @@ describe('team deletion during native Checkout', () => {
       if (checkoutFirst) {
         f.sessions.create.mockImplementationOnce(async () => {
           await promise
+          f.sessions.list.mockReturnValueOnce([openSession()])
           return checkoutResponse
         })
-        f.sessions.list.mockImplementation(() => [openSession()])
       } else {
         expect((await buy()).status).toBe(200)
         f.sessions.list.mockImplementationOnce(async function* () {
@@ -1954,6 +1962,30 @@ it.each(ownerStatuses('canceled', 'unpaid'))(
     expect(f.sessions.create).toHaveBeenCalledTimes(2)
     expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe(58)
     expect(f.tables.subscription.at(-1)?.metadata.initializedStripeSubscriptionId).toBe(next.id)
+  }
+)
+
+it.each(ownerStatuses('active', 'incomplete'))(
+  'blocks a recovered $owner Customer with an unconfirmed $status subscription',
+  async ({ owner, status }) => {
+    f.tables.user[0].emailVerified = true
+    const { native, sub } = await creation(owner)
+    const buy = () => native.upgrade(owner, sub.items.data[0].quantity)
+    if (status === 'incomplete') {
+      expect((await buy()).status).toBe(200)
+      contract().stripeCustomerId = owner === 'user' ? null : 'cus_old'
+    }
+    sub.customer = 'cus_recovered'
+    recoverCustomer(owner, sub.customer)
+    f.stripeSubscriptions = [{ ...sub, status, metadata: {} }]
+    vi.clearAllMocks()
+    expect((await buy()).status).toBe(409)
+    expect(f.tables[owner][0].stripeCustomerId).toBe(sub.customer)
+    expect(f.listSubscriptions).toHaveBeenCalledExactlyOnceWith({
+      customer: sub.customer,
+      limit: 100,
+    })
+    expect(f.sessions.create).not.toHaveBeenCalled()
   }
 )
 
@@ -4396,12 +4428,14 @@ describe('Checkout native validation before reconciliation', () => {
     'replaces only the matching canceled %s Checkout after confirmed expiry',
     async (kind) => {
       const owner = kind === 'team' ? 'organization' : 'user'
+      f.tables.user[0].emailVerified = true
       const { native, sub } = await checkoutFixture(owner, kind === 'PAYG')
       const customer = sub.customer
       f.tables.subscription.push({ id: 'other', referenceId: 'other' })
       for (const annual of [false, true]) {
         const open = openSession()
         const { metadata } = open
+        if (annual) recoverCustomer(owner, customer)
         f.sessions.list.mockReturnValueOnce([
           { ...open, customer: 'cus_other' },
           { ...open, mode: 'payment' },
@@ -4453,10 +4487,12 @@ describe('Checkout native validation before reconciliation', () => {
     }
   )
 
-  it.each(['complete', 'open', 'error', 'active', 'incomplete'] as const)(
-    'stops replacement when Checkout expiry encounters %s',
-    async (outcome) => {
+  const outcomes = ['complete', 'open', 'error', 'active', 'incomplete'] as const
+  it.each(outcomes.flatMap((outcome) => [false, true].map((recover) => ({ outcome, recover }))))(
+    'stops replacement when Checkout expiry encounters $outcome (recovery=$recover)',
+    async ({ outcome, recover }) => {
       const { native, sub } = await checkoutFixture('organization')
+      if (recover) recoverCustomer('organization', sub.customer)
       const open = openSession()
       f.sessions.list.mockReturnValueOnce([open])
       f.sessions.expire.mockImplementationOnce(async () => {
