@@ -338,6 +338,36 @@ function nativeEmbeddingTransport() {
   return fetch
 }
 
+it.each(['abort', 'rejection', 'cleanup failure'])(
+  'tries to close an owned embedding and preserves the original error on %s',
+  async (phase) => {
+    const fetch = nativeEmbeddingTransport()
+    fetch.mockResolvedValueOnce(Response.json({ error: { message: 'rejected' } }, { status: 401 }))
+    fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
+    if (phase === 'cleanup failure')
+      fixture.execution.mockRejectedValueOnce(new Error('cleanup failed'))
+    else fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
+    const controller = new AbortController()
+    const aborted = phase === 'abort'
+    await expect(
+      generateEmbeddings(['hello'], {
+        ...workflowScope,
+        signal: controller.signal,
+        beforeRequest: async () => {
+          if (aborted) controller.abort(new Error('aborted'))
+        },
+      })
+    ).rejects.toThrow(aborted ? 'aborted' : 'rejected')
+    expect(fetch).toHaveBeenCalledTimes(aborted ? 0 : 1)
+    expect(fixture.execution).toHaveBeenCalledTimes(2)
+    if (phase !== 'cleanup failure')
+      expect(Object.values(fixture.executionData.billing.nativeUsage)).toEqual([
+        expect.objectContaining({ tokens: {}, cost: { status: 'unavailable' } }),
+      ])
+    expect(fixture.writes).toHaveLength(0)
+  }
+)
+
 it.each(['cancel', 'error'])(
   'preserves measured embedding usage when accounting ends in %s',
   async (phase) => {

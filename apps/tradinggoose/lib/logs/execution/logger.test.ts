@@ -1,5 +1,7 @@
 /** @vitest-environment node */
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { Agent } from '@mastra/core/agent'
+import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import { db } from '@tradinggoose/db'
 import {
   organizationBillingLedger,
@@ -7,18 +9,24 @@ import {
   userStats,
   user as userTable,
   workflowExecutionLogs,
+  workspace,
 } from '@tradinggoose/db/schema'
 import { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
+import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   beginWorkflowModelUsage,
   type ModelUsageScope,
   recordModelUsage,
 } from '@/lib/billing/model-usage'
+import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
+import { createModelUsageAccounting } from '@/lib/mastra/request'
 import { getInferenceFacts, type InferenceFacts } from '@/lib/mastra/result'
 import type { NativeUsage } from '@/lib/mastra/usage'
+import { usageProcessors } from '@/lib/mastra/usage-processors'
+import { GET as cleanup } from '@/app/api/logs/cleanup/route'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { executeTool } from '@/tools'
 import { ExecutionLogger } from './logger'
@@ -45,7 +53,7 @@ const state = vi.hoisted(() => ({
   emit: vi.fn(),
 }))
 
-vi.mock('@tradinggoose/db', () => {
+vi.mock('@tradinggoose/db', async () => {
   const ledgerKey = (table: unknown) =>
     table === userStats ? 'user' : table === organizationBillingLedger ? 'organization' : 'member'
   const rows = (table: unknown) =>
@@ -64,7 +72,7 @@ vi.mock('@tradinggoose/db', () => {
             ? [state.ledgers[ledgerKey(table)]]
             : []
   const dialect = () => new PgDialect()
-  const query = (table?: unknown, update?: Record<string, any>) => {
+  const query = (table?: unknown, update?: Record<string, any> | 'delete') => {
     let predicate: SQL | undefined
     let applied = false
     let value: any[]
@@ -72,7 +80,15 @@ vi.mock('@tradinggoose/db', () => {
       if (applied) return value
       applied = true
       const filter = predicate && dialect().sqlToQuery(predicate)
+      if (table === workspace) return (value = [{ id: 'workspace', ownerId: 'owner' }])
       if (table === workflowExecutionLogs && filter) {
+        if (
+          filter.sql.includes("NOT (attempt.value ? 'tokens')") &&
+          Object.values<object>(state.log.executionData.billing.nativeUsage ?? {}).some(
+            (attempt) => !Object.hasOwn(attempt, 'tokens')
+          )
+        )
+          return (value = [])
         for (const [column, actual] of [
           ['workflow_id', state.log.workflowId],
           ['workspace_id', state.log.workspaceId],
@@ -96,6 +112,10 @@ vi.mock('@tradinggoose/db', () => {
       }
       value = rows(table)
       if (!update) return value
+      if (update === 'delete') {
+        state.log = {}
+        return value
+      }
       if (table !== workflowExecutionLogs && state.failLedger) throw new Error('ledger unavailable')
       if (
         table === workflowExecutionLogs &&
@@ -167,8 +187,10 @@ vi.mock('@tradinggoose/db', () => {
     update: (table: unknown) => ({ set: (update: Record<string, any>) => query(table, update) }),
   }
   return {
+    orderHistoryTable: (await import('@tradinggoose/db/schema')).orderHistoryTable,
     db: {
       ...connection,
+      delete: (table: unknown) => query(table, 'delete'),
       select: () => {
         expect(transactionContext.getStore()).toBeUndefined()
         return connection.select()
@@ -202,7 +224,10 @@ vi.mock('@/lib/billing/settings', () => ({
   getResolvedBillingSettings: state.settings,
   isBillingEnabledForRuntime: async () => (await state.settings()).billingEnabled,
 }))
+vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
+vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: vi.fn() }))
 vi.mock('@/lib/billing/workspace-billing', () => ({
+  resolveWorkspaceBillingContext: async () => ({ tier: { logRetentionDays: 30 } }),
   restoreBillingContext: (context: unknown) => context,
   resolveExecutionBillingContext: state.contextLookup,
 }))
@@ -233,6 +258,7 @@ vi.mock('@/lib/billing/usage-accrual', async (original) => ({
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: state.emit }))
 vi.mock('@/lib/logs/execution/snapshot/service', () => ({
   snapshotService: {
+    cleanupOrphanedSnapshots: async () => 0,
     createSnapshotWithDeduplication: async () => ({ snapshot: { id: 'snapshot' } }),
   },
 }))
@@ -549,14 +575,53 @@ describe('durable native observations', () => {
 
   const unsettled = () => hasUnsettledWorkflowUsage(state.log.executionData.billing)
 
+  async function cleanupExpired() {
+    const response = await cleanup(new NextRequest('http://localhost/api/logs/cleanup'))
+    return (await response.json()).results.enhancedLogs
+  }
+
+  it('retains the log and assets until the aborted native attempt drains', async () => {
+    state.log.createdAt = new Date(0)
+    const abort = new AbortController()
+    const scope = { ...usageScope, signal: abort.signal, billingContext: null }
+    const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
+    let whilePending
+    const agent = new Agent({
+      id: 'retention',
+      name: 'Retention',
+      instructions: '',
+      inputProcessors: accounting.inputProcessors,
+      outputProcessors: accounting.outputProcessors,
+      model: new MastraLanguageModelV2Mock({
+        doGenerate: async () => {
+          await logger.completeWorkflowExecution({ ...completion, success: false })
+          whilePending = await cleanupExpired()
+          abort.abort()
+          throw abort.signal.reason
+        },
+      }),
+    })
+    await agent.generate('hello', { abortSignal: abort.signal })
+    expect(whilePending).toMatchObject({ total: 0, deleted: 0 })
+    expect(deleteExecutionLogAssets).not.toHaveBeenCalled()
+    expect(Object.values(state.log.executionData.billing.nativeUsage)).toContainEqual(
+      expect.objectContaining({ tokens: {}, cost: { status: 'unavailable' } })
+    )
+    expect(await cleanupExpired()).toMatchObject({ total: 1, deleted: 1 })
+    expect(deleteExecutionLogAssets).toHaveBeenCalledOnce()
+    expectUserUsage(2.25, 150)
+  })
+
   it.each([false, true])('settles late work once (deleted=%s)', async (deleted) => {
     state.modelMultiplier.mockReturnValue(3)
     state.log.executionData.billing.quote.modelMultiplier = 3
+    state.log.createdAt = new Date(0)
     await beginWorkflowModelUsage(usageScope, 'late')
     if (deleted) state.log.workflowId = null
     await logger.completeWorkflowExecution({ ...completion, success: false })
     expect(state.ledgers.user?.totalCost).toBe(6.25)
     expect(unsettled()).toBe(false)
+    expect(await cleanupExpired()).toMatchObject({ total: 0, deleted: 0 })
     state.modelMultiplier.mockReturnValue(9)
     await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
     expect(unsettled()).toBe(false)
@@ -581,6 +646,7 @@ describe('durable native observations', () => {
     expect(state.ledgers.user?.totalCost).toBeCloseTo(6.28, 12)
     expect(state.modelMultiplier).not.toHaveBeenCalled()
     expect(state.emit).toHaveBeenCalledOnce()
+    expect(await cleanupExpired()).toMatchObject({ total: 1, deleted: 1 })
   })
 
   it.each([false, true].flatMap((paused) => [false, true].map((deleted) => ({ paused, deleted }))))(

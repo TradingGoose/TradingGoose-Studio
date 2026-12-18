@@ -21,7 +21,7 @@ export interface NativeUsageScope {
 
 export interface NativeUsageAccounting {
   assertAllowed(): Promise<void>
-  begin(attemptId: string): Promise<unknown>
+  begin(attemptId: string): Promise<boolean>
   record(
     usage: Partial<LanguageModelUsage>,
     providerMetadata: Record<string, unknown> | undefined,
@@ -33,7 +33,17 @@ export interface NativeUsageAccounting {
 export async function usageProcessors(scope: NativeUsageScope, accounting: NativeUsageAccounting) {
   if (!scope.actorUserId) throw new Error('An authenticated model actor is required')
   const invocationId = randomUUID()
-  const steps = new Map<string, { stepNumber: number; usage?: NativeUsage; cost: NativeCost }>()
+  const steps = new Map<
+    string,
+    { stepNumber: number; usage?: NativeUsage; cost: NativeCost; pending?: boolean }
+  >()
+  // Mastra can skip output steps on retry or abort. Only close owned attempts after they drain.
+  const closeUnreported = async (key: string) => {
+    const step = steps.get(key)
+    if (!step?.pending) return
+    await accounting.record({}, undefined, key)
+    step.pending = false
+  }
   const aggregateCost = (costs: NativeCost[]) => {
     const cost = sumNativeCosts(costs)
     return scope.funding === 'byok' ? { ...cost, accountCost: null } : cost
@@ -68,11 +78,14 @@ export async function usageProcessors(scope: NativeUsageScope, accounting: Nativ
     },
     async processLLMRequest({ stepNumber, retryCount, abortSignal }) {
       try {
+        const prefix = `${scope.runId}:${invocationId}:${stepNumber}:`
+        if (retryCount > 0) await closeUnreported(`${prefix}${retryCount - 1}`)
         scope.signal?.throwIfAborted()
         abortSignal?.throwIfAborted()
-        const key = `${scope.runId}:${invocationId}:${stepNumber}:${retryCount}`
-        await accounting.begin(key)
-        if (!steps.has(key)) steps.set(key, { stepNumber, cost: { status: 'unavailable' } })
+        const key = prefix + retryCount
+        const pending = await accounting.begin(key)
+        if (!steps.has(key))
+          steps.set(key, { stepNumber, pending, cost: { status: 'unavailable' } })
       } catch (error) {
         failure = error
         throw error
@@ -146,7 +159,10 @@ export async function usageProcessors(scope: NativeUsageScope, accounting: Nativ
         throw error
       }
     },
-    processOutputResult: ({ messageList }) => retainRunId(messageList),
+    async processOutputResult({ messageList }) {
+      for (const key of steps.keys()) await closeUnreported(key)
+      return retainRunId(messageList)
+    },
   }
   return {
     inputProcessors: [input],

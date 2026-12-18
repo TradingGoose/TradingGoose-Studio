@@ -107,7 +107,7 @@ describe('logs cleanup route', () => {
       for (const log of ready) {
         log.executionData.billing = {
           context: null,
-          nativeUsage: { disabled: { cost: { total: 2, status: 'reported' } } },
+          nativeUsage: { disabled: { tokens: {}, cost: { total: 2, status: 'reported' } } },
         }
       }
       f.candidates.mockResolvedValue(ready)
@@ -120,6 +120,9 @@ describe('logs cleanup route', () => {
         expect(sql).toContain("->'queuedExecution'->>'parentExecutionId'")
         expect(sql).toContain("->>'source' = 'workflow_block'")
         expect(sql).toContain('retention_parent.ended_at IS NULL')
+        expect(sql).toMatch(
+          /NOT EXISTS \(\s*SELECT 1 FROM jsonb_each\("workflow_execution_logs"\."execution_data"->'billing'->'nativeUsage'\) AS attempt\s*WHERE NOT \(attempt\.value \? 'tokens'\)/
+        )
       }
       checkGuards(f.select.mock.calls[0][0].sql)
       expect(response.status).toBe(200)

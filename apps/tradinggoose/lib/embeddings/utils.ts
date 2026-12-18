@@ -119,11 +119,20 @@ export async function generateEmbeddings(
         const values = batch.slice(index, index + size)
         await assertModelUsageAllowed(usageScope)
         const attemptId = `${usageScope.runId}:embedding:${invocationId}:${batchCount}`
-        await beginWorkflowModelUsage(usageScope, attemptId)
-        await scope.beforeRequest?.()
-        scope.signal?.throwIfAborted()
-        awaitingUsage = true
-        const result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
+        const owned = await beginWorkflowModelUsage(usageScope, attemptId)
+        let result
+        try {
+          await scope.beforeRequest?.()
+          scope.signal?.throwIfAborted()
+          awaitingUsage = true
+          result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
+        } catch (error) {
+          if (owned)
+            await recordModelUsage(usageScope, {}, { status: 'unavailable' }, attemptId).catch(
+              (cause) => logger.error('Failed to close embedding attempt', { attemptId, cause })
+            )
+          throw error
+        }
         const tokens = Number.isFinite(result.usage.tokens) ? result.usage.tokens : undefined
         batchCount += 1
         if (tokens !== undefined) {

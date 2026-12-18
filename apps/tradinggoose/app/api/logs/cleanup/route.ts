@@ -22,6 +22,11 @@ const logger = createLogger('LogsCleanupAPI')
 const BATCH_SIZE = 2000
 const completedLogReadyForRetention = and(
   isNotNull(workflowExecutionLogs.endedAt),
+  // Model completion writes a tokens object even when no usage was reported.
+  sql`NOT EXISTS (
+    SELECT 1 FROM jsonb_each(${workflowExecutionLogs.executionData}->'billing'->'nativeUsage') AS attempt
+    WHERE NOT (attempt.value ? 'tokens')
+  )`,
   sql`NOT EXISTS (
     SELECT 1 FROM ${workflowExecutionLogs} AS retention_parent
     WHERE retention_parent.execution_id = ${workflowExecutionLogs.executionData}->'trigger'->'data'->'queuedExecution'->>'parentExecutionId'
