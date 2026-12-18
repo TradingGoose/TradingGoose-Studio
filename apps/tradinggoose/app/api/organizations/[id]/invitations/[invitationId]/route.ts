@@ -131,6 +131,9 @@ export async function PUT(
           }
 
           const seats = await validateSeatAvailability(organizationId, 'accept', tx)
+          // Seat validation may have waited for the team lock.
+          if (orgInvitation.expiresAt <= new Date())
+            return NextResponse.json({ error: 'expired' }, { status: 400 })
           if (!seats.canInvite) return NextResponse.json({ error: seats.reason }, { status: 409 })
 
           if (memberships.length > 0) {

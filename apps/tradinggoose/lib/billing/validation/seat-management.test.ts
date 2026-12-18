@@ -153,7 +153,7 @@ it('preserves admissions without a subscription when billing is disabled', async
   expect(f.subscription).not.toHaveBeenCalled()
 })
 
-function mockAcceptance() {
+function mockAcceptance(expiresAt = new Date(Date.now() + 60_000)) {
   const decisions = new Map<string, string>()
   const ledger = vi.fn()
   let busy = false
@@ -175,7 +175,12 @@ function mockAcceptance() {
               const email = `${id}@example.com`
               if (table === user) return { where: () => [{ email }] }
               if (table === invitation && !fields) {
-                const invite = { email, role: 'member', status: decisions.get(id) ?? 'pending' }
+                const invite = {
+                  email,
+                  expiresAt,
+                  role: 'member',
+                  status: decisions.get(id) ?? 'pending',
+                }
                 return { where: () => ({ for: () => [invite] }) }
               }
               if (table === member && !fields?.count && id === 'existing')
@@ -231,6 +236,35 @@ it('reports duplicate membership before capacity on a full team', async () => {
   expect(ledger).not.toHaveBeenCalled()
   expect(f.grant).not.toHaveBeenCalled()
 })
+
+it.each(['after cancellation', 'while waiting for the seat lock'])(
+  'refuses a pending invitation that expires %s',
+  async (timing) => {
+    const expiresAt = new Date(Date.now() + 60_000)
+    const { accept, decisions, ledger } = mockAcceptance(expiresAt)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      if (timing === 'after cancellation') {
+        f.subscription.mockReturnValue(null)
+        vi.setSystemTime(expiresAt.getTime() + 1)
+      } else {
+        share.mockImplementationOnce(async () => {
+          vi.setSystemTime(expiresAt)
+          return [{ id: 'org' }]
+        })
+      }
+      const response = await accept('a')
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({ error: 'expired' })
+      expect(decisions.size).toBe(0)
+      expect([members, pending]).toEqual([1, 2])
+      expect(ledger).not.toHaveBeenCalled()
+      expect(f.grant).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  }
+)
 
 it('accepts an invitation reserved before subscription cancellation', async () => {
   const { accept, ledger } = mockAcceptance()

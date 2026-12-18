@@ -14,6 +14,7 @@ import {
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES,
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
   isTerminalSubscription,
+  stripeId,
 } from '@/lib/billing/subscriptions/utils'
 import { getSettlementAmounts } from '@/lib/billing/threshold-billing'
 import {
@@ -46,7 +47,11 @@ function billingContract(value: Stripe.Subscription) {
     subscriptionId: value.metadata.subscriptionId,
     referenceId: value.metadata.referenceId,
     status: value.status,
+    schedule: stripeId(value.schedule),
     cancelAtPeriodEnd: value.cancel_at_period_end,
+    cancelAt: value.cancel_at,
+    canceledAt: value.canceled_at,
+    endedAt: value.ended_at,
     trialStart: value.trial_start,
     trialEnd: value.trial_end,
     collectionMethod: value.collection_method,

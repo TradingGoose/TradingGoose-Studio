@@ -92,7 +92,6 @@ async function executeFunctionInE2B(
   ].join('\n')
 
   const codeForE2B = importSection + prologue + wrapped
-  const execStart = Date.now()
 
   const {
     result: e2bResult,
@@ -100,7 +99,7 @@ async function executeFunctionInE2B(
     sandboxId,
     error: e2bError,
     rawError,
-    completedAt,
+    executionTime,
   } = await executeInE2B({
     code: codeForE2B,
     timeoutMs: timeout,
@@ -111,7 +110,6 @@ async function executeFunctionInE2B(
     userScope: userId,
   })
 
-  const executionTime = completedAt - execStart
   onSandboxResult?.({
     sandboxId,
     stdoutPreview: e2bStdout?.slice(0, 200),

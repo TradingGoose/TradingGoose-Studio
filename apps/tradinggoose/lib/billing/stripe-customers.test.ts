@@ -91,6 +91,7 @@ const f = vi.hoisted(() => {
     native: vi.fn(),
     verify: vi.fn(),
     retrieve: vi.fn(),
+    releaseSchedule: vi.fn(async () => {}),
     customerCreate: vi.fn(),
     customerSearch: vi.fn(),
     customerRetrieve: vi.fn(),
@@ -465,6 +466,10 @@ vi.mock('@/lib/system-services/stripe-runtime', () => ({
   createStripeClientProxy: () => ({
     webhooks: { constructEventAsync: f.verify },
     subscriptions: { retrieve: f.retrieve, list: async () => ({ data: f.stripeSubscriptions }) },
+    subscriptionSchedules: {
+      retrieve: async () => ({ status: 'active' }),
+      release: f.releaseSchedule,
+    },
     billingPortal: { sessions: { create: f.portal } },
     customers: {
       create: f.customerCreate,
@@ -1558,6 +1563,53 @@ describe('G/H/I native initialization rollback and once-only redelivery', () => 
       expect(f.events).not.toContain('premature')
       expect(ledger('user').grantedOnboardingAllowanceUsd).toBe('10')
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
+    }
+  )
+
+  it('stale updates cannot remove or reinstate a schedule across native restore', async () => {
+    const { native, value, sub } = await creation('organization')
+    sub.schedule = null
+    await native.expectDelivery(value)
+    ledger('organization').currentPeriodCost = '4'
+    const cleared = structuredClone(updateEvent(value))
+    sub.schedule = 'sub_sched_team'
+    const scheduled = updateEvent(value)
+    f.retrieve.mockResolvedValueOnce({ ...sub, schedule: { id: sub.schedule } })
+    await native.expectDelivery(scheduled)
+    expect(contract().stripeScheduleId).toBe(sub.schedule)
+
+    f.retrieve.mockResolvedValueOnce(sub)
+    await native.expectDelivery(cleared)
+    expect(contract().stripeScheduleId).toBe(sub.schedule)
+    const body = { customerType: 'organization', referenceId: 'org_123', subscriptionId: sub.id }
+    const restored = await authRequest('subscription/restore', JSON.stringify(body), {
+      ...Object.fromEntries(native.headers),
+      origin: 'http://localhost:3000',
+    })
+    expect(restored.status).toBe(200)
+    expect(f.releaseSchedule).toHaveBeenCalledExactlyOnceWith(sub.schedule)
+    expect(contract().stripeScheduleId).toBeNull()
+    f.retrieve.mockResolvedValueOnce(stripeObject(cleared))
+    await native.expectDelivery(scheduled)
+    expect(contract().stripeScheduleId).toBeNull()
+    expect(ledger('organization').currentPeriodCost).toBe('4')
+    expect(recipients()).toEqual(welcomeRecipients('organization'))
+  })
+
+  it.each(['cancel_at', 'canceled_at', 'ended_at'] as const)(
+    'ignores an otherwise identical stale %s without repeating activation',
+    async (field) => {
+      const { native, value, sub } = await creation('user')
+      sub[field] = sub.items.data[0].current_period_end
+      await native.expectDelivery(value)
+      ledger('user').currentPeriodCost = '4'
+      const prior = structuredClone(f.tables)
+      const stale = structuredClone(updateEvent(value))
+      stripeObject(stale)[field] = null
+      f.retrieve.mockResolvedValueOnce(sub)
+      await native.expectDelivery(stale)
+      expect(f.tables).toEqual(prior)
+      expect(recipients()).toEqual(welcomeRecipients('user'))
     }
   )
 
@@ -4093,6 +4145,38 @@ describe('Checkout native validation before reconciliation', () => {
 
   const tags = (count: number) =>
     Object.fromEntries(Array.from({ length: count }, (_, i) => [`tag${i}`, i]))
+
+  it.each(owners)('bounds native %s Customer metadata only on creation', async (owner) => {
+    const team = owner === 'organization'
+    if (!team) personal()
+    const { upgrade } = await nativeFixture(team ? 'owner-B' : 'user_123')
+    const common = { ...tags(47), userId: 'client' }
+    const metadata = team ? common : { ...common, subscriptionId: 'client' }
+    const overflow = { ...common, referenceId: 'client', subscriptionId: 'client' }
+    const buy = (data: Row) =>
+      upgrade(owner, team ? 5 : 1, { metadata: data, customerType: team ? 'user' : 'organization' })
+    expect((await buy({ ...metadata, referenceId: 'client' })).status).toBe(400)
+    f.tables[owner][0].stripeCustomerId = 'cus_old'
+    f.customerRetrieve.mockResolvedValueOnce({ deleted: true })
+    expect((await buy(overflow)).status).toBe(400)
+    expect(f.tables[owner][0].stripeCustomerId).toBeNull()
+    expect(f.customerSearch).not.toHaveBeenCalled()
+    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
+
+    expect((await buy(metadata)).status).toBe(200)
+    const customer = f.customerCreate.mock.lastCall![0].metadata
+    expect(Object.keys(customer)).toHaveLength(50)
+    expect(customer.customerType).toBe(owner)
+    const open = openSession()
+    f.sessions.list.mockReturnValueOnce([open])
+    f.sessions.expire.mockResolvedValueOnce({ ...open, status: 'expired' })
+    expect((await buy(overflow)).status).toBe(200)
+    expect(Object.keys(f.sessions.create.mock.lastCall![0].metadata)).toHaveLength(50)
+    expect(f.sessions.expire).toHaveBeenCalledExactlyOnceWith(open.id)
+    expect(f.customerCreate).toHaveBeenCalledOnce()
+  })
+
   const rejected: Array<{
     name: string
     headers?: Record<string, string>

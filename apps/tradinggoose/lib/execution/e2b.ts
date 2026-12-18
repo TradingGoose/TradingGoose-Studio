@@ -13,7 +13,7 @@ export interface E2BExecutionRequest {
 }
 
 export interface E2BExecutionResult {
-  completedAt: number
+  executionTime: number
   rawError?: unknown
   result: unknown
   stdout: string
@@ -165,8 +165,11 @@ async function getWarmSandbox(
   }
 }
 
-function parseExecution(sandboxId: string, execution: Execution): E2BExecutionResult {
-  const completedAt = Date.now()
+function parseExecution(
+  sandboxId: string,
+  execution: Execution,
+  executionTime: number
+): E2BExecutionResult {
   const stdoutChunks: string[] = []
   if (execution.error) {
     const sandboxFailureDetail = `${execution.error.name}: ${execution.error.value}`
@@ -178,7 +181,7 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
 
     const errorOutput = execution.error.traceback || sandboxFailureDetail
     return {
-      completedAt,
+      executionTime,
       result: null,
       stdout: errorOutput,
       error: sandboxFailureDetail,
@@ -196,7 +199,7 @@ function parseExecution(sandboxId: string, execution: Execution): E2BExecutionRe
     stdoutChunks.push(...execution.logs.stderr)
   }
 
-  return { completedAt, ...parseOutput(sandboxId, stdoutChunks) }
+  return { executionTime, ...parseOutput(sandboxId, stdoutChunks) }
 }
 
 function parseOutput(sandboxId: string, stdoutChunks: string[]) {
@@ -234,6 +237,9 @@ export async function isE2BSandboxGone(sandboxId: string) {
 }
 
 export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecutionResult> {
+  const startedAt = Date.now()
+  let renewalMs = 0
+  const elapsed = () => Date.now() - startedAt - renewalMs
   const { code, timeoutMs } = req
   const template = req.template?.trim() || undefined
   const scope = req.userScope?.trim() || undefined
@@ -264,20 +270,19 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
     language: 'javascript' as const,
     timeoutMs: req.beforeRun ? await req.beforeRun(sandbox.sandboxId) : timeoutMs,
   })
-  const { NotFoundError, SandboxError, TimeoutError } = await import('@e2b/code-interpreter')
+  const { NotFoundError, TimeoutError } = await import('@e2b/code-interpreter')
   let onKillFailure: (() => void) | undefined
   const runFailure = (sandbox: Sandbox, error: unknown): E2BExecutionResult => {
-    // A request timeout or HTTP 502 after dispatch proves neither execution nor termination.
-    const timedOut = error instanceof TimeoutError
-    if (timedOut || output.length || !(error instanceof SandboxError))
+    // Only a missing sandbox without output rules out a live execution after dispatch.
+    if (output.length || !(error instanceof NotFoundError))
       onKillFailure = req.onUnconfirmedTermination
     const executionTimedOut =
-      timedOut &&
+      error instanceof TimeoutError &&
       error.message ===
         "Execution timed out — the 'timeoutMs' option can be used to increase this timeout"
     if (!executionTimedOut && !output.length) throw error
     return {
-      completedAt: Date.now(),
+      executionTime: elapsed(),
       sandboxId: sandbox.sandboxId,
       result: null,
       stdout: parseOutput(sandbox.sandboxId, output).stdout,
@@ -289,7 +294,7 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
     const sandbox = await createSandbox(template, apiKey)
     try {
       return await sandbox.runCode(code, await runOptions(sandbox)).then(
-        (execution) => parseExecution(sandbox.sandboxId, execution),
+        (execution) => parseExecution(sandbox.sandboxId, execution, elapsed()),
         (error) => runFailure(sandbox, error)
       )
     } finally {
@@ -317,8 +322,14 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
       let dispatched = false
       try {
         // The idle deadline belongs to the previous call. Renew from this turn's limit.
-        if (options.timeoutMs > 0)
-          await sandbox.setTimeout(options.timeoutMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS)
+        if (options.timeoutMs > 0) {
+          const renewalStart = Date.now()
+          try {
+            await sandbox.setTimeout(options.timeoutMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS)
+          } finally {
+            renewalMs += Date.now() - renewalStart
+          }
+        }
         dispatched = true
         execution = await sandbox.runCode(code, options)
       } catch (error) {
@@ -330,7 +341,7 @@ export async function executeInE2B(req: E2BExecutionRequest): Promise<E2BExecuti
         if (!dispatched) throw error
         return runFailure(sandbox, error)
       }
-      const result = parseExecution(sandbox.sandboxId, execution)
+      const result = parseExecution(sandbox.sandboxId, execution, elapsed())
       try {
         await sandbox.setTimeout(Math.min(cap, keepWarmMs + WARM_SANDBOX_TIMEOUT_BUFFER_MS))
       } catch {

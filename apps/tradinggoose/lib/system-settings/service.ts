@@ -137,6 +137,13 @@ export async function upsertSystemSettings(
   if (hasInputKey(input, 'triggerDevEnabled')) {
     const { recoverInterruptedDocuments } = await import('@/lib/knowledge/documents/claim')
     await recoverInterruptedDocuments()
+    const { E2B_SOURCE, retireAbandonedE2B } = await import('@/lib/execution/pending-execution')
+    const { id, source, payload, updatedAt } = pendingExecution
+    const slots = await db
+      .select({ id, source, payload, updatedAt })
+      .from(pendingExecution)
+      .where(eq(source, E2B_SOURCE))
+    for (const slot of slots) await retireAbandonedE2B(slot)
   }
   return db.transaction(async (tx) => {
     await lockPendingExecutionMode(tx)

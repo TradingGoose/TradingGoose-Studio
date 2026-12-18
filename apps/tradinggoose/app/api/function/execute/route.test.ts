@@ -240,7 +240,12 @@ describe('Function Execute API Route', () => {
         jupyterUrl: 'https://mock.invalid',
         connectionConfig: {},
         runCode: Sandbox.prototype.runCode,
-        setTimeout: vi.fn().mockResolvedValueOnce(undefined).mockImplementationOnce(maintenance),
+        setTimeout: vi
+          .fn()
+          .mockImplementationOnce(async () => {
+            vi.setSystemTime(Date.now() + 2000)
+          })
+          .mockImplementationOnce(maintenance),
         kill,
       })
       vi.stubGlobal(
@@ -252,7 +257,11 @@ describe('Function Execute API Route', () => {
       )
       const response = await request('POST', 200, { ...workspace, isCustomTool, code: 'return 42' })
       await vi.advanceTimersByTimeAsync(keepWarmTargetMs)
-      expect(response.output).toEqual({ result: 42, stdout: '', executionTime: 1500 })
+      expect(response.output).toEqual({
+        result: 42,
+        stdout: '',
+        executionTime: mode === 'cold' ? 1500 : 3500,
+      })
       expect(fetch).toHaveBeenCalledOnce()
       expect(maintenance).toHaveBeenCalledOnce()
       expect(kill).toHaveBeenCalledOnce()
@@ -287,6 +296,11 @@ describe('Function Execute API Route', () => {
     ['request', 0, true],
     ['request', 1000, true],
     ['gateway', 1000, true],
+    ['unavailable', 0, false],
+    ['unavailable', 1000, false],
+    ['unavailable', 0, true],
+    ['unavailable', 1000, true],
+    ['missing', 0, true],
     ['missing', 1000, true],
   ] as const)('E2B %s (warm %i, kill fails %s)', async (stage, keepWarmTargetMs, killFails) => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
@@ -303,7 +317,9 @@ describe('Function Execute API Route', () => {
       sandboxId: 'sbx',
       jupyterUrl: 'https://mock.invalid',
       connectionConfig: { requestTimeoutMs: stage === 'request' ? 5000 : 0 },
-      setTimeout: vi.fn(),
+      setTimeout: vi.fn(async () => {
+        vi.setSystemTime(Date.now() + 2000)
+      }),
       runCode,
       kill,
     })
@@ -317,6 +333,7 @@ describe('Function Execute API Route', () => {
       vi.setSystemTime(Date.now() + 30_000)
       const abort = new DOMException('Aborted', 'AbortError')
       if (stage === 'gateway') return new Response('Execution timed out', { status: 502 })
+      if (stage === 'unavailable') return new Response('Service unavailable', { status: 503 })
       if (stage === 'missing') return new Response('missing sandbox', { status: 404 })
       if (stage === 'execution')
         return new Response(new ReadableStream({ start: (controller) => controller.error(abort) }))
@@ -338,7 +355,7 @@ describe('Function Execute API Route', () => {
       code: 'return 42',
     })
     expect(response.success).toBe(false)
-    const attempts = stage === 'missing' ? 2 : 1
+    const attempts = stage === 'missing' && keepWarmTargetMs ? 2 : 1
     expect(runCode).toHaveBeenCalledTimes(attempts)
     expect(runCode).toHaveBeenLastCalledWith(
       expect.any(String),
@@ -347,13 +364,15 @@ describe('Function Execute API Route', () => {
     expect(kill).toHaveBeenCalledTimes(attempts)
     const retained = killFails && stage !== 'missing'
     expect(f.release).toHaveBeenCalledTimes(retained ? 0 : 1)
-    const noStream = stage === 'request' || stage === 'gateway' || stage === 'missing'
+    const noStream =
+      stage === 'request' || stage === 'gateway' || stage === 'missing' || stage === 'unavailable'
     const billed = !noStream && stage !== 'free' && stage !== 'silent'
     if (noStream) {
       expect(response.error).toContain(
         {
           request: 'Request timed out',
           gateway: 'sandbox timeout',
+          unavailable: '503',
           missing: 'missing sandbox',
         }[stage]
       )
@@ -450,7 +469,10 @@ describe('Function Execute API Route', () => {
       expect(deadline - Date.now()).toBe(1000)
       tier(180)
       if (status === 'expired')
-        setTimeout.mockRejectedValueOnce(new SandboxNotFoundError('expired'))
+        setTimeout.mockImplementationOnce(async () => {
+          vi.setSystemTime(Date.now() + 2000)
+          throw new SandboxNotFoundError('expired')
+        })
       if (status === 'unavailable') setTimeout.mockRejectedValueOnce(new Error('renewal failed'))
       const rejected = status === 'unavailable'
       try {
@@ -460,6 +482,7 @@ describe('Function Execute API Route', () => {
         expect(f.sandbox).toHaveBeenCalledTimes(status === 'expired' ? 2 : 1)
         expect(runCode).toHaveBeenCalledTimes(rejected ? 1 : 2)
         expect(f.accrue).toHaveBeenCalledTimes(rejected ? 1 : 2)
+        expect(f.accrue).toHaveBeenLastCalledWith(expect.objectContaining({ cost: 3 }))
         expect(f.release).toHaveBeenCalledTimes(2)
       } finally {
         await vi.advanceTimersByTimeAsync(300_000)

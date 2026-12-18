@@ -672,6 +672,12 @@ async function prepareSubscriptionUpgrade(
     (!customer || current.stripeCustomerId !== customer)
   )
     return reject(403, 'Subscription billing customer does not match the billing subject')
+  if (!customer && body.metadata) {
+    // Native Customer creation merges different keys than Checkout and its subscription.
+    const ownerKey = tier.ownerType === 'organization' ? 'organizationId' : 'userId'
+    if (new Set([...Object.keys(body.metadata), 'customerType', ownerKey]).size > 50)
+      return reject(400, 'Stripe Customer metadata exceeds 50 keys')
+  }
   if (current?.stripeSubscriptionId) {
     preparedBody.subscriptionId = current.stripeSubscriptionId
   }

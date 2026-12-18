@@ -149,7 +149,13 @@ it('preserves a pending invitation and refuses native provisioning when the last
 })
 
 it('converts a reserved seat to membership once when acceptance is retried', async () => {
-  const invite = { id: 'invite', email: 'guest@example.com', role: 'admin', status: 'pending' }
+  const invite = {
+    id: 'invite',
+    email: 'guest@example.com',
+    role: 'admin',
+    status: 'pending',
+    expiresAt: new Date(Date.now() + 60_000),
+  }
   const where = vi
     .fn()
     .mockReturnValueOnce({ for: async () => [invite] })

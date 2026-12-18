@@ -506,21 +506,34 @@ describe('E2B provider capacity', () => {
   it('reclaims an abandoned startup and prevents the retired call from starting sandbox code', async () => {
     billingEnabled.mockResolvedValue(true)
     configuredTier = { ...starterTier, ownerType: 'organization' }
-    const stale = { id: 'lost', source: 'e2b', payload: {}, updatedAt: new Date(0) }
-    txSelectRowsMock.mockResolvedValueOnce([stale])
-    deleteReturningMock.mockResolvedValueOnce([stale])
-    await expect(
-      withE2BExecution(args, async (beforeRun) => {
+    const runCode = vi.fn()
+    await withE2BExecution(args, async (startOriginal) => {
+      const [original] = txInsertValuesMock.mock.calls[0]
+      original.updatedAt = new Date(0)
+      txSelectRowsMock.mockResolvedValueOnce([original])
+      deleteReturningMock.mockResolvedValueOnce([original])
+
+      await withE2BExecution(args, async (startReplacement) => {
+        const [replacement] = txInsertValuesMock.mock.calls[1]
         const [filter] = deleteWhereMock.mock.calls[0]
+        const [owner] = filter.args
+        expect(owner.args).toContainEqual({ field: 'pendingExecution.id', value: original.id })
         expect(filter.args).toContainEqual({
           field: 'pendingExecution.updatedAt',
-          value: stale.updatedAt,
+          value: original.updatedAt,
         })
-        await beforeRun('sandbox')
+        updateReturningMock.mockImplementation(async () =>
+          updateChain.where.mock.lastCall![0].args[0].value === replacement.id ? [replacement] : []
+        )
+        await dispatchSandbox(startReplacement).then(runCode)
+        await expect(startOriginal('retired').then(runCode)).rejects.toMatchObject({
+          statusCode: 429,
+        })
+        expect(updateChain.where).toHaveBeenLastCalledWith(owner)
       })
-    ).rejects.toMatchObject({ statusCode: 429 })
+    })
+    expect(runCode).toHaveBeenCalledExactlyOnceWith(45_000)
     expect(sandboxInfo).not.toHaveBeenCalled()
-    expect(updateReturningMock).toHaveBeenCalledOnce()
   })
 
   it('retires a completed owner left by both failed deletes even with a reused warm sandbox', async () => {
