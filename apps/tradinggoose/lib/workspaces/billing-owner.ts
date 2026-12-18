@@ -1,7 +1,8 @@
-import { member, subscription, workspace } from '@tradinggoose/db'
+import { member, organization, subscription, workspace } from '@tradinggoose/db'
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { reconcileNativeCheckout } from '@/lib/billing/stripe-customers'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
 import {
   type OrganizationTransaction,
@@ -25,7 +26,7 @@ export const workspaceBillingOwnerSchema = z.discriminatedUnion('type', [
   }),
 ])
 
-type WorkspaceBillingOwnerInput = z.infer<typeof workspaceBillingOwnerSchema>
+export type WorkspaceBillingOwner = z.infer<typeof workspaceBillingOwnerSchema>
 
 export class WorkspaceBillingOwnerUpdateError extends Error {
   constructor(message: string) {
@@ -33,16 +34,6 @@ export class WorkspaceBillingOwnerUpdateError extends Error {
     this.name = 'WorkspaceBillingOwnerUpdateError'
   }
 }
-
-export type WorkspaceBillingOwner =
-  | {
-      type: 'user'
-      userId: string
-    }
-  | {
-      type: 'organization'
-      organizationId: string
-    }
 
 export type WorkspacePermissionUpdate = {
   userId: string
@@ -53,24 +44,12 @@ export function serializeWorkspaceBillingOwner(
   record: WorkspaceBillingOwnerRecord
 ): WorkspaceBillingOwner {
   if (record.billingOwnerType === 'organization') {
-    if (!record.billingOwnerOrganizationId) {
+    if (!record.billingOwnerOrganizationId)
       throw new Error('Workspace billing owner is missing organizationId')
-    }
-
-    return {
-      type: 'organization',
-      organizationId: record.billingOwnerOrganizationId,
-    }
+    return { type: 'organization', organizationId: record.billingOwnerOrganizationId }
   }
-
-  if (!record.billingOwnerUserId) {
-    throw new Error('Workspace billing owner is missing userId')
-  }
-
-  return {
-    type: 'user',
-    userId: record.billingOwnerUserId,
-  }
+  if (!record.billingOwnerUserId) throw new Error('Workspace billing owner is missing userId')
+  return { type: 'user', userId: record.billingOwnerUserId }
 }
 
 export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
@@ -83,10 +62,7 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
     ...rest
   } = record
 
-  return {
-    ...rest,
-    billingOwner: serializeWorkspaceBillingOwner(record),
-  }
+  return { ...rest, billingOwner: serializeWorkspaceBillingOwner(record) }
 }
 
 async function hasOrganizationBilledWorkspaces(
@@ -141,6 +117,19 @@ export async function assertOrganizationCanBeDeleted(
   if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
     throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
+
+  const [team] = await tx
+    .select({ customer: organization.stripeCustomerId })
+    .from(organization)
+    .where(eq(organization.id, organizationId))
+    .limit(1)
+  if (!team?.customer) return
+  const conflict = await reconcileNativeCheckout(
+    team.customer,
+    { referenceId: organizationId, referenceType: 'organization' },
+    { type: 'delete', tx }
+  )
+  if (conflict) throw new Error(conflict)
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {
@@ -188,7 +177,7 @@ export async function updateWorkspaceBillingOwner(args: {
   workspaceId: string
   workspaceOwnerId: string
   sourceOrganizationId: string | null
-  billingOwner: WorkspaceBillingOwnerInput
+  billingOwner: WorkspaceBillingOwner
   updates?: { name?: string; allowPersonalApiKeys?: boolean }
 }) {
   const { actingUserId, workspaceId, workspaceOwnerId, sourceOrganizationId, billingOwner } = args

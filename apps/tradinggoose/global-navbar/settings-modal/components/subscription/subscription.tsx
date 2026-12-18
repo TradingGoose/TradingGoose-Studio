@@ -11,7 +11,6 @@ import { useSession } from '@/lib/auth-client'
 import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { canEditUsageLimit } from '@/lib/billing/subscriptions/utils'
-import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
 import { useSubscriptionUpgrade } from '@/lib/subscription/upgrade'
 import { cn } from '@/lib/utils'
@@ -20,7 +19,6 @@ import {
   generalSettingsKeys,
   updateGeneralSetting,
 } from '@/hooks/queries/general-settings'
-import { useOrganizationBilling } from '@/hooks/queries/organization'
 import { usePrivateTierAccessForm } from '@/hooks/queries/private-tier-access'
 import { usePublicBillingCatalog } from '@/hooks/queries/public-billing-catalog'
 import { useSubscriptionData, useUsageLimitData } from '@/hooks/queries/subscription'
@@ -28,13 +26,8 @@ import { useWorkspaceSettings } from '@/hooks/queries/workspace'
 import { formatUsd } from '@/i18n/formatters'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import { UsageHeader } from '../shared/usage-header'
-import { TeamSeats } from '../team-management/components/team-seats/team-seats'
 import { PlanCard, UsageLimit, type UsageLimitRef, WorkspaceBillingOwnerEditor } from './components'
-import {
-  getPersonalPaygUiState,
-  type PaygActivationErrorPayload,
-  shouldOpenBillingPortalForPaygActivationError,
-} from './payg-ui'
+import { getPersonalPaygUiState } from './payg-ui'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
@@ -44,12 +37,6 @@ const UPGRADE_ERROR_TIMEOUT = 3000
 
 const safeNumber = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0
-
-const EMPTY_ORGANIZATION_BILLING_TIER = {
-  ...EMPTY_BILLING_TIER_SUMMARY,
-  ownerType: 'organization' as const,
-  usageScope: 'pooled' as const,
-}
 
 function BillingUsageNotificationsToggle({ userId }: { userId: string | null }) {
   const copy = useTranslations('workspace.settingsModal.subscription')
@@ -237,37 +224,15 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
   const userId = useSession().data?.user?.id ?? null
-  const { handleUpgrade } = useSubscriptionUpgrade()
   const { workspaceId = '' } = useParams<{ workspaceId?: string }>()
-  const {
-    data: workspaceSettings,
-    isLoading: isWorkspaceSettingsLoading,
-    isError: isWorkspaceSettingsError,
-    isPlaceholderData: isWorkspaceSettingsPlaceholder,
-  } = useWorkspaceSettings(workspaceId)
-  const isWorkspaceSettingsPending =
-    isWorkspaceSettingsLoading || Boolean(workspaceId && isWorkspaceSettingsPlaceholder)
-  const workspace = workspaceSettings?.settings?.workspace
-  const currentWorkspace = workspace?.id === workspaceId ? workspace : null
-  const billingOwner = currentWorkspace?.billingOwner ?? null
-  const organizationBillingId =
-    billingOwner?.type === 'organization' ? billingOwner.organizationId : ''
-  const isOrganizationBillingSubject = billingOwner?.type === 'organization'
-  const isOtherUserBillingSubject = Boolean(
-    billingOwner?.type === 'user' && billingOwner.userId !== userId
-  )
-
+  const settings = useWorkspaceSettings(workspaceId)
+  const { handleUpgrade } = useSubscriptionUpgrade()
   const {
     data: subscriptionData,
     isLoading: isSubscriptionLoading,
     isError: isSubscriptionError,
-    refetch: refetchSubscription,
   } = useSubscriptionData()
-  const {
-    data: usageLimitResponse,
-    isLoading: isUsageLimitLoading,
-    refetch: refetchUsageLimit,
-  } = useUsageLimitData()
+  const { data: usageLimitResponse, isLoading: isUsageLimitLoading } = useUsageLimitData()
   const { data: publicBillingCatalog, isLoading: isCatalogLoading } = usePublicBillingCatalog()
   const {
     accessCode,
@@ -278,19 +243,6 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     query: privateTierAccess,
   } = usePrivateTierAccessForm()
 
-  const {
-    data: organizationBillingData,
-    isLoading: isOrgBillingLoading,
-    isError: isOrgBillingError,
-    isPlaceholderData: isOrgBillingPlaceholder,
-  } = useOrganizationBilling(organizationBillingId)
-  const isOrgBillingPending =
-    isOrgBillingLoading || Boolean(organizationBillingId && isOrgBillingPlaceholder)
-
-  const [seatSelection, setSeatSelection] = useState<{
-    tier: PublicBillingTierDisplay
-    organizationId: string
-  } | null>(null)
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [isPrimaryActionPending, setIsPrimaryActionPending] = useState(false)
   const usageLimitRef = useRef<UsageLimitRef | null>(null)
@@ -298,24 +250,9 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const availableTiers = mergeAccessibleBillingTiers(
     publicBillingCatalog?.publicTiers,
     privateTierAccess.data?.privateTiers
-  )
+  ).filter((tier) => tier.ownerType === 'user')
   const billingPayload = subscriptionData?.data
-  const organizationBillingPayload =
-    organizationBillingData?.organizationId === organizationBillingId
-      ? organizationBillingData
-      : null
-  const personalSubscription = getSubscriptionStatus(billingPayload)
-  const organizationTier = organizationBillingPayload?.subscriptionTier ?? null
-  const subscription = isOrganizationBillingSubject
-    ? {
-        isFree: false,
-        isPaid: Boolean(organizationTier),
-        status: organizationBillingPayload?.subscriptionStatus ?? null,
-        seats: organizationBillingPayload?.totalSeats ?? null,
-        metadata: null,
-        tier: organizationTier ?? EMPTY_ORGANIZATION_BILLING_TIER,
-      }
-    : personalSubscription
+  const subscription = getSubscriptionStatus(billingPayload)
   const usage = getUsage(billingPayload)
   const billingStatus = getBillingStatus(billingPayload)
 
@@ -335,12 +272,6 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     }
   }, [upgradeError])
 
-  const isTeamAdmin =
-    !isOrganizationBillingSubject ||
-    ['owner', 'admin'].includes(organizationBillingPayload?.userRole ?? '')
-  const isOrganizationOwner =
-    !isOrganizationBillingSubject || organizationBillingPayload?.userRole === 'owner'
-
   const surfaceState = getSubscriptionSurfaceState({
     subscription: {
       isFree: subscription.isFree,
@@ -348,123 +279,57 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
       tier: subscription.tier,
     },
     userRole: {
-      isOrganizationOwner,
+      isOrganizationOwner: false,
     },
     publicTiers: availableTiers,
     enterprisePlaceholder: publicBillingCatalog?.enterprisePlaceholder ?? null,
   })
 
-  const isOrganizationPlan = surfaceState.isOrganizationPlan
-  const canManageSelectedPlan = !isOrganizationPlan || surfaceState.canManageOrganizationPlan
-  const aggregatedCurrentUsage = safeNumber(
-    isOrganizationPlan ? organizationBillingPayload?.totalCurrentUsage : usage.current
-  )
-  const aggregatedUsageLimit = safeNumber(
-    isOrganizationPlan ? organizationBillingPayload?.totalUsageLimit : usage.limit
-  )
-  const percentUsedRaw = isOrganizationPlan
-    ? (() => {
-        const totalLimit = organizationBillingPayload?.totalUsageLimit
-        if (totalLimit && totalLimit > 0) {
-          return ((organizationBillingPayload?.totalCurrentUsage ?? 0) / totalLimit) * 100
-        }
-        return 0
-      })()
-    : usage.percentUsed
-  const percentUsedClamped = Math.max(0, Math.min(Math.round(percentUsedRaw ?? 0), 100))
-  const organizationWarningThresholdPercent =
-    typeof organizationBillingPayload?.warningThresholdPercent === 'number'
-      ? organizationBillingPayload.warningThresholdPercent
-      : 100
-  const hasPaymentMethodOnFile = Boolean(billingPayload?.hasPaymentMethodOnFile)
+  const percentUsedClamped = Math.max(0, Math.min(Math.round(usage.percentUsed ?? 0), 100))
   const hasStripeSubscription = Boolean(billingPayload?.stripeSubscriptionId)
-  const canEditPersonalUsageLimit = canEditUsageLimit(billingPayload)
-  const selectedBillingBlocked = isOrganizationPlan
-    ? Boolean(organizationBillingPayload?.billingBlocked)
-    : Boolean(billingPayload?.billingBlocked)
+  const selectedBillingBlocked = Boolean(billingPayload?.billingBlocked)
   const personalPaygUiState = getPersonalPaygUiState({
-    billingBlocked: Boolean(billingPayload?.billingBlocked),
-    hasPaymentMethodOnFile,
+    billingBlocked: selectedBillingBlocked,
+    hasPaymentMethodOnFile: Boolean(billingPayload?.hasPaymentMethodOnFile),
     hasStripeSubscription,
-    hasStripeMonthlyPriceId: Boolean(personalSubscription.tier.hasStripeMonthlyPriceId),
+    hasStripeMonthlyPriceId: Boolean(subscription.tier.hasStripeMonthlyPriceId),
     subscriptionStatus: billingPayload?.status ?? null,
-    canEditUsageLimit: canEditPersonalUsageLimit,
+    canEditUsageLimit: canEditUsageLimit(billingPayload),
     tierCanEditUsageLimit: surfaceState.canEditUsageLimit,
   })
   const normalizedBillingStatus = selectedBillingBlocked
     ? 'blocked'
-    : isOrganizationPlan
-      ? percentUsedClamped >= 100
-        ? 'exceeded'
-        : percentUsedRaw >= organizationWarningThresholdPercent
-          ? 'warning'
-          : 'ok'
-      : billingStatus === 'unknown'
-        ? 'ok'
-        : (billingStatus as 'ok' | 'warning' | 'exceeded' | 'blocked')
-
-  const showBadge = isOrganizationPlan
-    ? surfaceState.canEditUsageLimit && !surfaceState.showNonOwnerOrganizationView
-    : personalPaygUiState.showBadge
-  const showPersonalUsageLimitControl =
-    !isOrganizationPlan &&
-    personalPaygUiState.showUsageLimitControl &&
-    (surfaceState.canEditUsageLimit || surfaceState.showNonOwnerOrganizationView)
-  const showUsageLimitControl = isOrganizationPlan
-    ? surfaceState.canEditUsageLimit || surfaceState.showNonOwnerOrganizationView
-    : showPersonalUsageLimitControl
-  const showPersonalSubscriptionManagement = !isOrganizationPlan && hasStripeSubscription
-  const showManageSubscriptionRow =
-    (subscription.isPaid || showPersonalSubscriptionManagement) &&
-    !surfaceState.isCustomOrganizationPlan &&
-    !surfaceState.showNonOwnerOrganizationView &&
-    canManageSelectedPlan
-  const badgeText =
-    !isOrganizationPlan && personalPaygUiState.showBadge
-      ? copy(
-          (
-            {
-              resolve_payment: 'badges.resolvePayment',
-              add_payment_method: 'badges.addPaymentMethod',
-              activate_payg: 'badges.activatePayg',
-              increase_limit: 'badges.increaseLimit',
-              manage_billing: 'badges.manageBilling',
-            } as const
-          )[personalPaygUiState.primaryAction]
-        )
-      : subscription.isFree
-        ? copy('titles.upgrade')
-        : copy('titles.increaseLimit')
+    : billingStatus === 'unknown'
+      ? 'ok'
+      : (billingStatus as 'ok' | 'warning' | 'exceeded' | 'blocked')
+  const showBadge = personalPaygUiState.showBadge
+  const showUsageLimitControl =
+    personalPaygUiState.showUsageLimitControl && surfaceState.canEditUsageLimit
+  const showManageSubscriptionRow = subscription.isPaid || hasStripeSubscription
+  const badgeText = copy(
+    (
+      {
+        resolve_payment: 'badges.resolvePayment',
+        add_payment_method: 'badges.addPaymentMethod',
+        activate_payg: 'badges.activatePayg',
+        increase_limit: 'badges.increaseLimit',
+        manage_billing: 'badges.manageBilling',
+      } as const
+    )[personalPaygUiState.primaryAction]
+  )
   const hasVisiblePlanCards =
     surfaceState.visiblePlanTiers.length > 0 || surfaceState.showEnterprisePlaceholder
   const enterpriseContactUrl =
     surfaceState.enterprisePlaceholder?.contactUrl ??
     publicBillingCatalog?.enterpriseContactUrl ??
     null
-  const selectedPeriodEnd = isOrganizationPlan
-    ? organizationBillingPayload?.billingPeriodEnd
-    : billingPayload?.periodEnd
-  const selectedCancelAtPeriodEnd =
-    !isOrganizationPlan && Boolean(billingPayload?.cancelAtPeriodEnd)
-
+  const selectedPeriodEnd = billingPayload?.periodEnd
+  const selectedCancelAtPeriodEnd = Boolean(billingPayload?.cancelAtPeriodEnd)
   const handleUpgradeWithErrorHandling = useCallback(
-    async (tier: PublicBillingTierDisplay, seats?: number) => {
-      if (
-        tier.ownerType === 'organization' &&
-        tier.seatMode === 'adjustable' &&
-        seats === undefined
-      ) {
-        setSeatSelection({ tier, organizationId: organizationBillingId })
-        return
-      }
+    async (tier: PublicBillingTierDisplay) => {
       setIsPrimaryActionPending(true)
       try {
-        await handleUpgrade(tier, {
-          ...(tier.ownerType === 'organization' && organizationBillingId
-            ? { organizationId: organizationBillingId, seats }
-            : {}),
-        })
-        setSeatSelection(null)
+        await handleUpgrade(tier)
       } catch {
         setUpgradeError(tier.id)
         alert(copy('errors.unknown'))
@@ -472,92 +337,47 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
         setIsPrimaryActionPending(false)
       }
     },
-    [copy, handleUpgrade, organizationBillingId]
+    [copy, handleUpgrade]
   )
 
   const handleOpenBillingPortal = () =>
     void openBillingPortal().catch(() => alert(copy('errors.openBillingPortal')))
 
-  const activatePayg = useCallback(async () => {
-    setIsPrimaryActionPending(true)
-
-    try {
-      const response = await fetch('/api/billing/payg/activate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      })
-      const result = (await response.json().catch(() => ({}))) as PaygActivationErrorPayload
-
-      if (!response.ok) {
-        if (shouldOpenBillingPortalForPaygActivationError(response.status, result)) {
-          await openBillingPortal()
-          return
-        }
-
-        throw new Error(result?.error || copy('errors.activatePayg'))
-      }
-
-      await Promise.all([refetchSubscription(), refetchUsageLimit()])
-    } finally {
-      setIsPrimaryActionPending(false)
-    }
-  }, [copy, openBillingPortal, refetchSubscription, refetchUsageLimit])
-
   const handleBadgeClick = () => {
-    if (isPrimaryActionPending) {
-      return
-    }
-
-    if (!isOrganizationPlan && personalPaygUiState.showBadge) {
-      switch (personalPaygUiState.primaryAction) {
-        case 'resolve_payment':
-        case 'add_payment_method':
-        case 'manage_billing':
-          void handleOpenBillingPortal()
-          return
-        case 'activate_payg':
-          void activatePayg().catch(() => {
-            alert(copy('errors.activatePayg'))
-          })
-          return
-        case 'increase_limit':
-          if (usageLimitRef.current) {
-            usageLimitRef.current.startEdit()
-          }
-          return
-      }
-    }
-
-    if (subscription.isFree) {
-      const defaultUpgradeTier = surfaceState.visiblePlanTiers.find(
-        (tier) => tier.id !== surfaceState.currentTier?.id
-      )
-      if (defaultUpgradeTier) {
-        void handleUpgradeWithErrorHandling(defaultUpgradeTier)
-      }
-      return
-    }
-
-    if (surfaceState.canEditUsageLimit && usageLimitRef.current) {
-      usageLimitRef.current.startEdit()
+    if (isPrimaryActionPending) return
+    switch (personalPaygUiState.primaryAction) {
+      case 'activate_payg':
+        if (surfaceState.currentTier) void handleUpgradeWithErrorHandling(surfaceState.currentTier)
+        return
+      case 'increase_limit':
+        usageLimitRef.current?.startEdit()
+        return
+      default:
+        handleOpenBillingPortal()
     }
   }
 
-  const isLoading =
-    isWorkspaceSettingsPending ||
-    (isOrganizationBillingSubject
-      ? isOrgBillingPending
-      : isOtherUserBillingSubject
-        ? false
-        : isSubscriptionLoading || isUsageLimitLoading) ||
-    isCatalogLoading ||
-    privateTierAccess.isLoading
-
-  const shouldClose =
-    !isLoading &&
-    ((workspaceId && (isWorkspaceSettingsError || !currentWorkspace)) ||
-      (!isOrganizationBillingSubject && !isOtherUserBillingSubject && isSubscriptionError))
+  const workspace = settings.data?.settings?.workspace
+  const owner = workspace?.billingOwner
+  const ownerEditor =
+    userId &&
+    workspaceId &&
+    !settings.isPlaceholderData &&
+    workspace?.id === workspaceId &&
+    workspace.permissions === 'admin' &&
+    (!isSubscriptionError || owner?.type === 'organization' || owner?.userId !== userId) ? (
+      <WorkspaceBillingOwnerEditor
+        isLoading={settings.isLoading}
+        workspaceSettings={settings.data}
+      />
+    ) : null
+  const isLoading = isSubscriptionError
+    ? workspaceId && (settings.isLoading || settings.isPlaceholderData)
+    : isSubscriptionLoading ||
+      isUsageLimitLoading ||
+      isCatalogLoading ||
+      privateTierAccess.isLoading
+  const shouldClose = !isLoading && isSubscriptionError && !ownerEditor
 
   useEffect(() => {
     if (shouldClose) onOpenChange(false)
@@ -567,109 +387,39 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     return <SubscriptionSkeleton />
   }
 
-  if (shouldClose) return null
-
-  if (isOtherUserBillingSubject) {
-    return (
-      <div className='px-6 pt-4 pb-4'>
-        <p className='text-muted-foreground text-sm'>{copy('descriptions.otherBillingOwner')}</p>
-        <div className='mt-4'>
-          <WorkspaceBillingOwnerEditor
-            isLoading={isWorkspaceSettingsPending}
-            workspaceSettings={workspaceSettings}
-          />
-        </div>
-      </div>
-    )
-  }
-
-  if (isOrganizationBillingSubject && isOrgBillingError) {
-    return (
-      <div className='px-6 pt-4 pb-4'>
-        <div className='flex flex-col gap-4'>
-          <div>
-            <h4 className='font-medium text-sm'>{copy('titles.organizationBilling')}</h4>
-            <p className='mt-1 text-muted-foreground text-xs'>
-              {copy('descriptions.organizationBillingUnavailable')}
-            </p>
-          </div>
-
-          <WorkspaceBillingOwnerEditor
-            isLoading={isWorkspaceSettingsPending}
-            workspaceSettings={workspaceSettings}
-          />
-        </div>
-      </div>
-    )
-  }
+  if (isSubscriptionError) return ownerEditor && <div className='px-6 py-4'>{ownerEditor}</div>
 
   return (
     <div className='px-6 pt-4 pb-4'>
       <div className='flex flex-col gap-2'>
         <div className='mb-2'>
           <UsageHeader
-            title={
-              isOrganizationBillingSubject
-                ? (organizationTier?.displayName ?? copy('titles.organizationBilling'))
-                : (billingPayload?.tier?.displayName ?? copy('titles.billingTier'))
-            }
+            title={billingPayload?.tier?.displayName ?? copy('titles.billingTier')}
             gradientTitle={!subscription.isFree}
             showBadge={showBadge}
             badgeText={badgeText}
             onBadgeClick={handleBadgeClick}
-            seatsText={
-              isOrganizationPlan && (isTeamAdmin || surfaceState.isCustomOrganizationPlan)
-                ? copy('seatsText', {
-                    count: organizationBillingPayload?.totalSeats || subscription.seats || 1,
-                  })
-                : undefined
-            }
-            current={aggregatedCurrentUsage}
-            limit={
-              isOrganizationPlan
-                ? aggregatedUsageLimit
-                : showUsageLimitControl
-                  ? safeNumber(usage.current)
-                  : safeNumber(usage.limit)
-            }
+            current={safeNumber(usage.current)}
+            limit={safeNumber(usage.limit)}
             isBlocked={selectedBillingBlocked}
             status={normalizedBillingStatus}
             percentUsed={percentUsedClamped}
-            onResolvePayment={canManageSelectedPlan ? handleOpenBillingPortal : undefined}
+            onResolvePayment={handleOpenBillingPortal}
             rightContent={
               showUsageLimitControl ? (
                 <UsageLimit
                   ref={usageLimitRef}
-                  currentLimit={
-                    isOrganizationPlan ? aggregatedUsageLimit : usageLimitInfo.currentLimit
-                  }
-                  currentUsage={
-                    isOrganizationPlan ? aggregatedCurrentUsage : safeNumber(usage.current)
-                  }
+                  currentLimit={usageLimitInfo.currentLimit}
+                  currentUsage={safeNumber(usage.current)}
                   canEdit={surfaceState.canEditUsageLimit}
-                  minimumLimit={
-                    isOrganizationPlan
-                      ? safeNumber(
-                          organizationBillingPayload?.minimumUsageLimit ?? aggregatedUsageLimit
-                        )
-                      : usageLimitInfo.minimumLimit
-                  }
-                  context={isOrganizationPlan ? 'organization' : 'user'}
-                  organizationId={isOrganizationPlan ? organizationBillingId : undefined}
+                  minimumLimit={usageLimitInfo.minimumLimit}
+                  context='user'
                 />
               ) : undefined
             }
             progressValue={percentUsedClamped}
           />
         </div>
-
-        {surfaceState.showNonOwnerOrganizationView && (
-          <div className='text-center'>
-            <p className='text-muted-foreground text-xs'>
-              {copy('descriptions.nonOwnerOrganizationView')}
-            </p>
-          </div>
-        )}
 
         <div className='space-y-2 rounded-sm border p-3'>
           <label htmlFor='private-tier-access-code' className='font-medium text-sm'>
@@ -713,6 +463,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
               >
                 {surfaceState.visiblePlanTiers.map((tier) => {
                   const isCurrentTier = tier.id === surfaceState.currentTier?.id
+                  const canActivate =
+                    isCurrentTier && personalPaygUiState.primaryAction === 'activate_payg'
 
                   return (
                     <PlanCard
@@ -728,16 +480,18 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
                       }
                       features={tier.pricingFeatures}
                       buttonText={
-                        isCurrentTier
-                          ? copy('titles.current')
-                          : subscription.isFree
-                            ? copy('titles.upgrade')
-                            : copy('actions.changeTo', { name: tier.displayName })
+                        canActivate
+                          ? copy('badges.activatePayg')
+                          : isCurrentTier
+                            ? copy('titles.current')
+                            : subscription.isFree
+                              ? copy('titles.upgrade')
+                              : copy('actions.changeTo', { name: tier.displayName })
                       }
                       onButtonClick={() => handleUpgradeWithErrorHandling(tier)}
-                      buttonDisabled={!canManageSelectedPlan || isPrimaryActionPending}
-                      isCurrent={isCurrentTier}
-                      isError={!isCurrentTier && upgradeError === tier.id}
+                      buttonDisabled={isPrimaryActionPending}
+                      isCurrent={isCurrentTier && !canActivate}
+                      isError={upgradeError === tier.id}
                     />
                   )
                 })}
@@ -762,7 +516,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           </div>
         )}
 
-        {(subscription.isPaid || showPersonalSubscriptionManagement) && selectedPeriodEnd && (
+        {showManageSubscriptionRow && selectedPeriodEnd && (
           <div className='mt-4 flex items-center justify-between'>
             <span className='font-medium text-sm'>{copy('titles.nextBillingDate')}</span>
             <span className='text-muted-foreground text-sm'>
@@ -771,22 +525,11 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           </div>
         )}
 
-        {(subscription.isPaid || showPersonalSubscriptionManagement) && (
+        {showManageSubscriptionRow && (
           <BillingUsageNotificationsToggle key={userId} userId={userId} />
         )}
 
-        {workspaceId ? (
-          <WorkspaceBillingOwnerEditor
-            isLoading={isWorkspaceSettingsPending}
-            workspaceSettings={workspaceSettings}
-          />
-        ) : null}
-
-        {surfaceState.isCustomOrganizationPlan && (
-          <div className='text-center'>
-            <p className='text-muted-foreground text-xs'>{copy('descriptions.customPlan')}</p>
-          </div>
-        )}
+        {ownerEditor}
 
         {showManageSubscriptionRow && (
           <div className='mt-2'>
@@ -800,9 +543,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
               <Button
                 variant='outline'
                 className='h-8 rounded-sm font-medium text-xs'
-                onClick={() => {
-                  void handleOpenBillingPortal()
-                }}
+                onClick={handleOpenBillingPortal}
               >
                 {copy('actions.manage')}
               </Button>
@@ -810,18 +551,6 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           </div>
         )}
       </div>
-      {seatSelection &&
-        seatSelection.organizationId === organizationBillingId &&
-        surfaceState.canManageOrganizationPlan && (
-          <TeamSeats
-            open
-            tier={seatSelection.tier}
-            usedSeats={organizationBillingPayload?.usedSeats}
-            onOpenChange={() => setSeatSelection(null)}
-            onConfirm={(seats) => handleUpgradeWithErrorHandling(seatSelection.tier, seats)}
-            isLoading={isPrimaryActionPending}
-          />
-        )}
     </div>
   )
 }

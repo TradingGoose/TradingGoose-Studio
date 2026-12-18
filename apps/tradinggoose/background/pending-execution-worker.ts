@@ -4,10 +4,15 @@ import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
 import {
+  restoreBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
+import {
   type BackgroundExecutionTaskPayload,
   waitForBackgroundExecution,
 } from '@/lib/execution/background-execution'
 import {
+  E2B_SOURCE,
   finalizeCancelledPendingWorkflow,
   finishTriggerDocumentRecovery,
   getProcessingPendingExecution,
@@ -19,6 +24,7 @@ import {
   type PendingExecutionClaim,
   type PendingExecutionType,
   prepareWorkflowDispatch,
+  retireAbandonedE2B,
   settlePendingExecutionOwner,
   wakePendingExecution,
 } from '@/lib/execution/pending-execution'
@@ -196,7 +202,7 @@ export async function executePendingExecution(
   const read = dispatch
     ? prepareWorkflowDispatch(payload, dispatch.attempt)
     : getProcessingPendingExecution(payload.pendingExecutionId)
-  const row = dispatch
+  let row = dispatch
     ? await Promise.race([read, aborted(dispatch.signal, read)]).catch((error) => {
         if (!dispatch.signal.aborted) throw error
       })
@@ -208,7 +214,11 @@ export async function executePendingExecution(
       attempt: dispatch.attempt,
     }
   }
-  if (!row) {
+  if (!row || row.source === E2B_SOURCE) {
+    while (row && !(await retireAbandonedE2B(row))) {
+      await wait.for({ seconds: PENDING_EXECUTION_WAKE_RETRY_SECONDS })
+      row = await getProcessingPendingExecution(payload.pendingExecutionId)
+    }
     await wakePendingExecutionUntilSuccessful(payload)
     return { success: true, skipped: 'not_processing' as const }
   }
@@ -316,6 +326,9 @@ export async function terminalizeWorkflowExecution(
       userId: row.userId,
       workspaceId: row.workspaceId,
       workflowState: getWorkflowState(row),
+      billingContext: restoreBillingContext(
+        row.payload.billingContext as WorkspaceBillingContext | null
+      ),
       billable,
       triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
     })

@@ -70,6 +70,7 @@ describe('compileIndicator E2B runtime', () => {
 
   it('uses E2B execution when requested', async () => {
     mockExecuteInE2B.mockResolvedValue({
+      executionTime: 0,
       result: {
         context: {
           indicator: { overlay: true },
@@ -115,6 +116,7 @@ plot(close, 'MA');
 
   it('surfaces E2B execution errors', async () => {
     mockExecuteInE2B.mockResolvedValue({
+      executionTime: 0,
       result: null,
       stdout: 'Traceback details',
       error: 'RuntimeError: boom',
@@ -152,6 +154,7 @@ plot(close, 'MA');
         : []
       const warnings = [{ code: 'indicator_trigger_invalid_input', message: 'Input required' }]
       mockExecuteInE2B.mockResolvedValue({
+        executionTime: 0,
         result: { context: { plots: {} }, triggerSignals: signals, triggerWarnings: warnings },
         stdout: '',
       })

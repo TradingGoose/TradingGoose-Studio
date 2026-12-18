@@ -24,6 +24,7 @@ vi.unmock('next-intl')
 
 const mocks = vi.hoisted(() => ({
   organization: null as Organization | null,
+  retainedDetail: null as Organization | null,
   publicTiers: [] as PublicBillingTierDisplay[],
   billing: null as Record<string, unknown> | null,
   refetch: vi.fn(),
@@ -45,7 +46,7 @@ vi.mock('@/hooks/queries/organization', () => {
   const mutation = () => ({ mutationFn: mocks.mutate })
   return {
     useOrganizations: () => ({ data: { activeOrganization: mocks.organization } }),
-    useOrganization: () => ({ data: mocks.organization, isLoading: false }),
+    useOrganization: () => ({ data: mocks.retainedDetail ?? mocks.organization, isLoading: false }),
     useOrganizationBilling: vi.fn(() => ({ data: mocks.billing, isLoading: false })),
     useOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
     useAvailableOrganizationBillingWorkspaces: () => ({ data: [], isLoading: false }),
@@ -109,6 +110,7 @@ describe('settings localization', () => {
     vi.clearAllMocks()
     mocks.publicTiers = []
     mocks.organization = null
+    mocks.retainedDetail = null
     mocks.billing = null
     queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
     container = document.createElement('div')
@@ -302,59 +304,64 @@ describe('settings localization', () => {
     }
   )
 
-  it.each([
-    ['en', 'How this team billing works', 'Owner'],
-    ['es', 'Cómo funciona la facturación de este equipo', 'Propietario'],
-    ['zh', '此团队计费方式', '拥有者'],
-  ] as const)('translates team billing and metadata in %s', async (locale, title, role) => {
-    mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      slug: 'design-team',
-      createdAt: '2025-06-15T12:00:00Z',
-      members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
-    }
-    mocks.billing = {
-      organizationId: 'org-1',
-      billingEnabled: true,
-      subscriptionTier: {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'org-tier',
-        displayName: 'Organization Pro',
-        ownerType: 'organization',
-        usageScope: 'pooled',
-        seatMode: 'adjustable',
-        monthlyPriceUsd: 12.5,
-      },
-      totalSeats: 2,
-      totalCurrentUsage: 0,
-      totalUsageLimit: 25,
-    }
+  const designTeam: Organization = {
+    id: 'org-1',
+    name: 'Design team',
+    slug: 'design-team',
+    createdAt: '2025-06-15T12:00:00Z',
+    members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
+  }
 
-    await render(locale, <TeamManagement />)
+  it.each(['en', 'es', 'zh'] as const)('opens the team portal in %s', async (locale) => {
+    mocks.organization = { ...designTeam, stripeCustomerId: 'cus_team' }
+    mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
 
-    expect(container.textContent).toContain(title)
-    expect(
-      Array.from(container.querySelectorAll('span')).filter((span) => span.textContent === role)
-    ).toHaveLength(2)
-    expect(container.textContent).toContain(
-      new Date(mocks.organization.createdAt).toLocaleDateString(locale)
+    const request = vi.fn(async () =>
+      Response.json({ url: `${window.location.origin}/#billing-A` })
     )
-    if (locale !== 'en') {
-      expect(container.textContent).not.toContain('Organization plans')
-      expect(container.textContent).not.toContain('Team ID:')
-      expect(container.textContent).not.toContain('licensed seats')
-    }
+    vi.stubGlobal('fetch', request)
+    await render(locale, <TeamManagement />)
+    const portal = getClientMessages(locale).workspace.settingsModal.team.manageBilling
+    const button = [...container.querySelectorAll('button')].find((b) => b.textContent === portal)!
+    await act(async () => button.click())
+    const body = JSON.stringify({ organizationId: 'org-1' })
+    expect(request).toHaveBeenCalledWith('/api/billing/portal', expect.objectContaining({ body }))
+    expect(window.location.hash).toBe('#billing-A')
+
+    let finish!: (response: Response) => void
+    request.mockClear().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    await act(async () => button.click())
+    expect(request).toHaveBeenCalledOnce()
+    mocks.retainedDetail = mocks.organization
+    mocks.organization = { ...mocks.organization, id: 'org-2', stripeCustomerId: null }
+    await render(locale, <TeamManagement />)
+    expect(container.textContent).not.toContain(portal)
+    window.history.replaceState({}, '', '#team-B')
+    await act(async () => finish(Response.json({ url: '#stale-A' })))
+    expect(window.location.hash).toBe('#team-B')
+    expect(request).toHaveBeenCalledWith(
+      '/api/billing/portal',
+      expect.objectContaining({ body, signal: expect.objectContaining({ aborted: true }) })
+    )
   })
 
+  async function selectSeats(seats: HTMLInputElement, value: number) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        seats,
+        String(value)
+      )
+      seats.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
   it('only submits the team plan after confirming the chosen seat count', async () => {
-    mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      slug: 'design-team',
-      createdAt: '2025-06-15T12:00:00Z',
-      members: [{ id: 'member-1', role: 'owner', user: { email: 'ana@example.com' } }],
-    }
+    mocks.organization = designTeam
     mocks.billing = { organizationId: 'org-1', billingEnabled: true, subscriptionTier: null }
     mocks.publicTiers = [
       {
@@ -373,57 +380,88 @@ describe('settings localization', () => {
       },
     ]
     await render('en', <TeamManagement />)
-    const plan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Design plan')
-    )!
-    await act(async () => plan.click())
+    const choosePlan = () =>
+      act(async () => {
+        Array.from(container.querySelectorAll('button'))
+          .find((button) => button.textContent?.includes('Design plan'))!
+          .click()
+      })
+    const confirmSeats = (dialog: Element) =>
+      Array.from(dialog.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Set Up Team Subscription'
+      )!
+    await choosePlan()
     const cancel = Array.from(
       document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')
     ).find((button) => button.textContent === 'Cancel')!
     await act(async () => cancel.click())
     expect(mocks.mutate).not.toHaveBeenCalled()
 
-    await act(async () => plan.click())
+    await choosePlan()
     const dialog = document.querySelector('[role="dialog"]')!
     expect(dialog.textContent).not.toContain('$')
     const seats = dialog.querySelector('input')!
     expect(seats).toHaveValue(2)
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(seats, '6')
-      seats.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    await selectSeats(seats, 6)
     expect(seats).toHaveValue(5)
-    const confirm = Array.from(dialog.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Set Up Team Subscription'
-    )!
-    await act(async () => confirm.click())
+    await act(async () => confirmSeats(dialog).click())
     expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ id: 'adjustable' }),
-      { organizationId: 'org-1', seats: 5 }
+      { organizationId: 'org-1', seats: 5, signal: expect.any(AbortSignal) }
     )
+
+    const destination = mocks.publicTiers[0]
+    const current = { ...destination, id: 'current', hasStripeMonthlyPriceId: true }
+    for (const [purchased, usedSeats, seatCount, seatMaximum, initial, chosen] of [
+      [4, 3, 2, 5, 4],
+      [2, 2, 5, 8, 5],
+      [5, 3, 2, 3, 3],
+      [2, 3, 2, 5, 3, 4],
+    ]) {
+      mocks.mutate.mockClear()
+      mocks.publicTiers = [{ ...destination, seatCount, seatMaximum }]
+      mocks.billing = {
+        ...mocks.billing,
+        subscriptionTier: { ...current, seatMaximum: purchased === 2 ? 3 : 5 },
+        totalSeats: purchased,
+        usedSeats,
+      }
+      await render('en', <TeamManagement />)
+      await choosePlan()
+      if (purchased !== initial) {
+        expect(mocks.mutate).not.toHaveBeenCalled()
+        const picker = document.querySelector('[role="dialog"]')!
+        const input = picker.querySelector('input')!
+        expect(input).toHaveValue(initial)
+        if (chosen) {
+          await selectSeats(input, chosen)
+          mocks.billing = { ...mocks.billing, usedSeats: 2 }
+          await render('en', <TeamManagement />)
+          expect(input.min).toBe('2')
+          expect(input).toHaveValue(chosen)
+        }
+        await act(async () => confirmSeats(picker).click())
+      }
+      expect(mocks.mutate).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ id: 'adjustable' }),
+        { organizationId: 'org-1', seats: chosen ?? initial, signal: expect.any(AbortSignal) }
+      )
+    }
 
     mocks.billing = { ...mocks.billing, usedSeats: 6 }
     await render('en', <TeamManagement />)
-    await act(async () => plan.click())
+    await choosePlan()
     const unavailable = document.querySelector('[role="dialog"]')!
     expect(unavailable).toHaveTextContent(
       'This plan supports up to 5 seats. Your team already uses 6.'
     )
     expect(unavailable.querySelector('input')).toBeDisabled()
-    expect(
-      Array.from(unavailable.querySelectorAll('button')).find(
-        (button) => button.textContent === 'Set Up Team Subscription'
-      )
-    ).toBeDisabled()
+    expect(confirmSeats(unavailable)).toBeDisabled()
   })
 
   it('keeps the open add-seat dialog within the occupied total and the current tier maximum', async () => {
     mocks.organization = {
-      id: 'org-1',
-      name: 'Design team',
-      slug: 'design-team',
-      createdAt: '2025-06-15',
-      members: [{ id: 'owner', role: 'owner', user: { email: 'ana@example.com' } }],
+      ...designTeam,
       invitations: [{ id: 'invite', email: 'pat@example.com', status: 'pending' }],
     }
     const tier = {
@@ -448,22 +486,13 @@ describe('settings localization', () => {
     await act(async () => add.click())
     const dialog = document.querySelector('[role="dialog"]')!
     const seats = dialog.querySelector('input')!
-    const selectSeats = async (value: number) => {
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
-          seats,
-          String(value)
-        )
-        seats.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-    }
     expect(seats).toHaveValue(6)
     expect(seats.min).toBe('2')
-    await selectSeats(9)
+    await selectSeats(seats, 9)
     mocks.billing = { ...mocks.billing, subscriptionTier: { ...tier, seatMaximum: 8 } }
     await render('en', <TeamManagement />)
     expect(seats).toHaveValue(8)
-    await selectSeats(2)
+    await selectSeats(seats, 2)
     mocks.organization = {
       ...mocks.organization,
       invitations: [

@@ -1,223 +1,136 @@
-import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
-import { user } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { organization, subscription, user } from '@tradinggoose/db/schema'
+import { and, eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
+import { requireStripeClient } from '@/lib/billing/stripe-client'
+import {
+  isActiveOrTrialing,
+  isTerminalSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
+import {
+  type BillingReference,
+  getResolvableStripeBillingTiers,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
+import type { UsageMetadata } from '@/lib/billing/usage-accrual'
 
-type StripeCustomerCreateClient = {
-  customers: Pick<Stripe.CustomersResource, 'create'>
-}
-type StripeCustomerClient = {
-  customers: Pick<Stripe.CustomersResource, 'create' | 'retrieve'>
-}
-type StripeUserCustomerRecord = {
-  stripeCustomerId: string | null
-  email: string
-  name: string
-}
-type StripeUserCustomerDbClient = {
-  select: any
-  update: any
-}
-type StripeUserCustomerLogger = {
-  info?: (message: string, payload?: Record<string, unknown>) => void
-  warn?: (message: string, payload?: Record<string, unknown>) => void
-}
-
-export function getStripeUserCustomerCreateIdempotencyKey(userId: string) {
-  const hashedUserId = createHash('sha256').update(userId).digest('hex')
-  return `auth-signup:user-customer:${hashedUserId}`
-}
-
-export function getStripeUserCustomerReplacementIdempotencyKey(
-  userId: string,
-  staleCustomerId: string
-) {
-  const hashedReplacementTarget = createHash('sha256')
-    .update(`${userId}:${staleCustomerId}`)
-    .digest('hex')
-  // Preserve the historical namespace so retries reuse the same Stripe idempotency key
-  // across portal-initiated and shared-helper replacement flows.
-  return `billing-portal:user-customer-replacement:${hashedReplacementTarget}`
-}
-
-export async function getStoredStripeUserCustomerId(
-  userId: string,
-  dbClient: Pick<typeof db, 'select'> = db
-) {
-  const [record] = await dbClient
-    .select({ stripeCustomerId: user.stripeCustomerId })
-    .from(user)
-    .where(eq(user.id, userId))
+export async function resolveBillingCustomer(
+  stripe: Stripe,
+  reference: BillingReference,
+  contractCustomerId?: string | null
+): Promise<{ customerId: string | null; deletedCustomerId?: string }> {
+  const { referenceId, referenceType } = reference
+  const owner = referenceType === 'organization' ? organization : user
+  const [record] = await db
+    .select({ stripeCustomerId: owner.stripeCustomerId })
+    .from(owner)
+    .where(eq(owner.id, referenceId))
     .limit(1)
-
-  return record?.stripeCustomerId ?? null
+  // After portal cleanup, only use the old team contract to verify deletion.
+  const id =
+    record?.stripeCustomerId ?? (referenceType === 'organization' ? contractCustomerId : null)
+  if (!record || !id) return { customerId: null }
+  try {
+    if (!isDeletedStripeCustomer(await stripe.customers.retrieve(id)))
+      return { customerId: record.stripeCustomerId }
+  } catch (error) {
+    if ((error as Stripe.errors.StripeError)?.code !== 'resource_missing') throw error
+  }
+  if (!record.stripeCustomerId) return { customerId: null, deletedCustomerId: id }
+  // If native Checkout replaced the mapping during retrieval, validate its Customer.
+  const [cleared] = await db
+    .update(owner)
+    .set({ stripeCustomerId: null, updatedAt: new Date() })
+    .where(and(eq(owner.id, referenceId), eq(owner.stripeCustomerId, id)))
+    .returning({ id: owner.id })
+  return cleared
+    ? { customerId: null, deletedCustomerId: id }
+    : resolveBillingCustomer(stripe, reference, contractCustomerId)
 }
 
-export async function createStripeUserCustomer(
-  stripe: StripeCustomerCreateClient,
-  params: {
-    email: string
-    name: string
-    userId: string
-  },
-  idempotencyKey: string = getStripeUserCustomerCreateIdempotencyKey(params.userId)
-) {
-  return stripe.customers.create(
-    {
-      email: params.email,
-      name: params.name,
-      metadata: {
-        userId: params.userId,
-        customerType: 'user',
-      },
-    },
-    {
-      idempotencyKey,
-    }
-  )
-}
-
-export async function ensureStripeUserCustomer(
-  stripe: StripeCustomerClient,
-  params: {
-    userId: string
-    dbClient?: StripeUserCustomerDbClient
-    logger?: StripeUserCustomerLogger
-  }
-): Promise<Stripe.Customer | null> {
-  const dbClient = params.dbClient ?? db
-  const rows = (await dbClient
-    .select({
-      stripeCustomerId: user.stripeCustomerId,
-      email: user.email,
-      name: user.name,
-    })
-    .from(user)
-    .where(eq(user.id, params.userId))
-    .limit(1)) as StripeUserCustomerRecord[]
-
-  const userRecord = rows[0]
-  if (!userRecord) {
-    return null
-  }
-
-  let replacementCustomerId: string | null = null
-
-  if (userRecord.stripeCustomerId) {
-    try {
-      const existingCustomer = await stripe.customers.retrieve(userRecord.stripeCustomerId)
-
-      if (!isDeletedStripeCustomer(existingCustomer)) {
-        return existingCustomer
-      }
-
-      params.logger?.warn?.('Stored personal Stripe customer is deleted; recreating', {
-        userId: params.userId,
-        stripeCustomerId: userRecord.stripeCustomerId,
-      })
-      replacementCustomerId = userRecord.stripeCustomerId
-    } catch (error) {
-      if (!isMissingStripeCustomerError(error)) {
-        params.logger?.warn?.('Stored personal Stripe customer lookup failed; keeping mapping', {
-          userId: params.userId,
-          stripeCustomerId: userRecord.stripeCustomerId,
-          error,
-        })
-        throw error
-      }
-
-      params.logger?.warn?.('Stored personal Stripe customer is missing; recreating', {
-        userId: params.userId,
-        stripeCustomerId: userRecord.stripeCustomerId,
-        error,
-      })
-      replacementCustomerId = userRecord.stripeCustomerId
-    }
-  }
-
-  const stripeCustomer = await createStripeUserCustomer(
-    stripe,
-    {
-      email: userRecord.email,
-      name: userRecord.name,
-      userId: params.userId,
-    },
-    replacementCustomerId
-      ? getStripeUserCustomerReplacementIdempotencyKey(params.userId, replacementCustomerId)
-      : undefined
-  )
-
-  await dbClient
-    .update(user)
-    .set({
-      stripeCustomerId: stripeCustomer.id,
-      updatedAt: new Date(),
-    })
-    .where(eq(user.id, params.userId))
-
-  params.logger?.info?.('Ensured personal Stripe customer', {
-    userId: params.userId,
-    stripeCustomerId: stripeCustomer.id,
-  })
-
-  return stripeCustomer
-}
-
-export function getStripeCustomerDefaultPaymentMethodId(
-  customer:
-    | {
-        invoice_settings?: {
-          default_payment_method?:
-            | string
-            | {
-                id?: string | null
-              }
-            | null
-        } | null
-      }
-    | null
-    | undefined
-): string | null {
-  const defaultPaymentMethod = customer?.invoice_settings?.default_payment_method
-
-  if (typeof defaultPaymentMethod === 'string') {
-    return defaultPaymentMethod
-  }
-
-  return defaultPaymentMethod?.id ?? null
+export function getStripeCustomerDefaultPaymentMethodId(customer: Stripe.Customer) {
+  const method = customer.invoice_settings?.default_payment_method
+  return typeof method === 'string' ? method : method?.id
 }
 
 export function isDeletedStripeCustomer(
   customer: Stripe.Customer | Stripe.DeletedCustomer | null | undefined
 ): customer is Stripe.DeletedCustomer {
-  return Boolean(customer && 'deleted' in customer && customer.deleted)
+  return customer?.deleted === true
 }
 
-export function isMissingStripeCustomerError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false
+export async function reconcileNativeCheckout(
+  customer: string,
+  { referenceId, referenceType }: BillingReference,
+  action:
+    | { type: 'upgrade'; priceId: string; stripe: Stripe; current: SubscriptionWithTier | null }
+    | { type: 'delete'; tx: Pick<typeof db, 'select'> }
+) {
+  // Better Auth prepares or reuses the row before Studio normalizes its owner and Stripe IDs.
+  const store = action.type === 'delete' ? action.tx : db
+  const { id, stripeSubscriptionId, status } = subscription
+  const records = await store
+    .select({ id, stripeSubscriptionId, status })
+    .from(subscription)
+    .where(eq(subscription.referenceId, referenceId))
+  const stripe = action.type === 'delete' ? requireStripeClient() : action.stripe
+  const byId = new Map(records.map((row) => [row.id, row]))
+  const nativeRow = (metadata: Stripe.Metadata | null) =>
+    metadata?.referenceId === referenceId && byId.get(metadata.subscriptionId)
+  const { sessions } = stripe.checkout
+  const page = { customer, limit: 100 }
+  for await (const session of records.length ? sessions.list({ ...page, status: 'open' }) : []) {
+    if (
+      session.mode !== 'subscription' ||
+      stripeId(session.customer) !== customer ||
+      !nativeRow(session.metadata)
+    )
+      continue
+    if (action.type === 'delete') return 'Cannot delete an organization while Checkout is open'
+    const price = await stripe.prices.retrieve(action.priceId)
+    if (!price.active || !price.recurring) return 'The selected subscription price is unavailable'
+    const expired = await sessions.expire(session.id)
+    if (
+      expired.id !== session.id ||
+      expired.status !== 'expired' ||
+      expired.subscription ||
+      expired.payment_status === 'paid'
+    )
+      return 'Checkout expiry could not be confirmed'
   }
-
-  const stripeError = error as Error & {
-    code?: string
-    message?: string
-    param?: string
-    statusCode?: number
-    type?: string
+  let dashboardPrices: Set<string | null> | undefined
+  for await (const sub of stripe.subscriptions.list(page)) {
+    if (isTerminalSubscription(sub) || stripeId(sub.customer) !== customer) continue
+    const row =
+      records.find((record) => record.stripeSubscriptionId === sub.id) || nativeRow(sub.metadata)
+    if (!row) {
+      const prices = (dashboardPrices ??= new Set(
+        (await getResolvableStripeBillingTiers(store))
+          .filter((tier) => tier.ownerType === referenceType)
+          .flatMap((tier) => [tier.stripeMonthlyPriceId, tier.stripeYearlyPriceId])
+      ))
+      if (!sub.items.data.some(({ price }) => price.recurring && prices.has(price.id))) continue
+      // Native creation checks the local ID when supplied, then uses the Customer on a miss.
+      const localId = sub.metadata?.subscriptionId
+      const [bound] = await store
+        .select({ referenceId: subscription.referenceId })
+        .from(subscription)
+        .where(localId ? eq(id, localId) : eq(stripeSubscriptionId, sub.id))
+        .limit(1)
+      if (bound && bound.referenceId !== referenceId) continue
+    }
+    if (action.type === 'delete')
+      return 'Cannot delete an organization while it still has a billing subscription'
+    const { current } = action
+    if (row && row.stripeSubscriptionId === sub.id) {
+      if (isActiveOrTrialing(row.status) && isActiveOrTrialing(sub.status)) continue
+      if (row.status === 'unpaid' && sub.status === 'unpaid') continue
+    } else if (sub.status === 'unpaid' && current?.referenceType === 'user') {
+      const retained = (current.metadata as UsageMetadata | null)?.usageSettlements
+      if (Object.values(retained ?? {}).some((r) => r.subscription.stripeSubscriptionId === sub.id))
+        continue
+    }
+    return 'A subscription for this account is awaiting confirmation'
   }
-
-  if (stripeError.code === 'resource_missing') {
-    return true
-  }
-
-  if (
-    stripeError.type !== 'StripeInvalidRequestError' ||
-    stripeError.statusCode !== 404 ||
-    stripeError.param !== 'customer'
-  ) {
-    return false
-  }
-
-  return /no such customer/i.test(stripeError.message ?? '')
 }

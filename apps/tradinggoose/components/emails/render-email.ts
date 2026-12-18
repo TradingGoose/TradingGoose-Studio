@@ -25,7 +25,6 @@ export type EmailSubjectType =
   | 'batch-invitation'
   | 'workspace-invitation'
   | 'help-confirmation'
-  | 'enterprise-subscription'
   | 'plan-welcome'
   | 'usage-threshold'
   | 'free-tier-upgrade'
@@ -300,36 +299,6 @@ export async function renderHelpConfirmationEmail(
         date: formatEmailDate(locale, new Date()),
         typeLabel: typeLabel.toLowerCase(),
         emailPart,
-      }),
-    })
-  )
-}
-
-export async function renderEnterpriseSubscriptionEmail(
-  userName: string,
-  userEmail: string,
-  locale?: EmailLocale
-): Promise<string> {
-  const copy = getEmailCopy(locale)
-  const baseUrl = getBaseUrl()
-  const loginUrl = localizeUrl(baseUrl, locale, '/login')
-
-  return await render(
-    LocalizedEmail({
-      locale,
-      preview: getEmailSubject('enterprise-subscription', locale),
-      title: copy.billing.enterprise.title,
-      paragraphs: [
-        text(locale, copy.billing.enterprise.welcome, { userName }),
-        text(locale, copy.billing.enterprise.body),
-      ],
-      cta: { href: loginUrl, label: copy.billing.enterprise.cta },
-      detailsTitle: copy.billing.enterprise.nextStepsTitle,
-      details: copy.billing.enterprise.nextSteps,
-      muted: [copy.billing.enterprise.help],
-      footerLine: text(locale, copy.shared.sentOnTo, {
-        date: formatEmailDate(locale, new Date()),
-        email: userEmail,
       }),
     })
   )

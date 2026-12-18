@@ -35,7 +35,6 @@ export const EMPTY_BILLING_TIER_SUMMARY: BillingTierSummary = {
 type BillingTierAccessLike = {
   canEditUsageLimit?: boolean | null
   canConfigureSso?: boolean | null
-  logRetentionDays?: number | null
 }
 
 export function canTierEditUsageLimit(tier: BillingTierAccessLike | null | undefined): boolean {
@@ -44,10 +43,4 @@ export function canTierEditUsageLimit(tier: BillingTierAccessLike | null | undef
 
 export function canTierConfigureSso(tier: BillingTierAccessLike | null | undefined): boolean {
   return tier?.canConfigureSso ?? false
-}
-
-export function getTierLogRetentionDays(
-  tier: BillingTierAccessLike | null | undefined
-): number | null {
-  return tier?.logRetentionDays ?? null
 }

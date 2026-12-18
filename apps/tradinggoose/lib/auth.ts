@@ -1,3 +1,4 @@
+import { defineRequestState } from '@better-auth/core/context'
 import { sso } from '@better-auth/sso'
 import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
@@ -8,6 +9,8 @@ import {
   createAuthMiddleware,
   getAuthoritativeSessionFromCtx,
   getOAuthState,
+  getSessionFromCtx,
+  originCheck,
 } from 'better-auth/api'
 import { nextCookies } from 'better-auth/next-js'
 import { emailOTP, genericOAuth, oneTimeToken, organization, username } from 'better-auth/plugins'
@@ -19,6 +22,7 @@ type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 import { eq } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
+import { z } from 'zod'
 import {
   getEmailSubject,
   renderInvitationEmail,
@@ -27,17 +31,22 @@ import {
 } from '@/components/emails/render-email'
 import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
-import { sendBillingTierWelcomeEmail } from '@/lib/billing'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { hasOrganizationMembership } from '@/lib/billing/core/organization'
-import { ensureDefaultUserSubscription } from '@/lib/billing/core/subscription'
-import { handleNewUser } from '@/lib/billing/core/usage'
+import {
+  ensureDefaultUserSubscription,
+  getActiveSubscriptionForReference,
+  lockBillingAccount,
+} from '@/lib/billing/core/subscription'
 import { getBetterAuthPlansConfig } from '@/lib/billing/plans'
-import { getBillingGateState } from '@/lib/billing/settings'
-import { createStripeUserCustomer } from '@/lib/billing/stripe-customers'
-import { hydrateSubscriptionsWithTiers } from '@/lib/billing/tiers'
-import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
-import { handleManualEnterpriseSubscription } from '@/lib/billing/webhooks/enterprise'
+import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
+import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
+import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { reconcileNativeCheckout, resolveBillingCustomer } from '@/lib/billing/stripe-customers'
+import { ensurePlanChangePortalConfiguration } from '@/lib/billing/stripe-portal'
+import { isActiveOrTrialing, stripeId } from '@/lib/billing/subscriptions/utils'
+import { getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
+import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import {
   handleInvoiceFinalized,
   handleInvoicePaymentFailed,
@@ -132,32 +141,6 @@ const TRUSTED_OAUTH_PROVIDER_IDS = Array.from(
     ),
   ])
 )
-
-async function getHydratedSubscriptionById(subscriptionId: string) {
-  const rows = await db
-    .select()
-    .from(schema.subscription)
-    .where(eq(schema.subscription.id, subscriptionId))
-    .limit(1)
-
-  const hydratedSubscriptions = await hydrateSubscriptionsWithTiers(rows)
-  return hydratedSubscriptions[0] ?? null
-}
-
-async function handleCompletedSubscription(input: {
-  subscriptionId: string
-  stripeSubscription: Stripe.Subscription
-}) {
-  await syncSubscriptionBillingTierFromStripeSubscription(input)
-
-  const subscription = await getHydratedSubscriptionById(input.subscriptionId)
-  if (!subscription) {
-    throw new Error(`Subscription ${input.subscriptionId} could not be hydrated`)
-  }
-
-  await handleSubscriptionCreated(subscription)
-  await sendBillingTierWelcomeEmail(subscription)
-}
 
 type SystemManagedGenericOAuthConfig = Omit<GenericOAuthConfig, 'clientId' | 'clientSecret'>
 type EnvBackedSocialProviderConfig = {
@@ -432,29 +415,56 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
 }
 
 const stripeClient = createStripeClientProxy()
+const recoveredCheckout = defineRequestState<(() => Promise<string | undefined>) | null>(() => null)
+const invoiceHandlers = new Map([
+  ['invoice.payment_succeeded', handleInvoicePaymentSucceeded],
+  ['invoice.payment_failed', handleInvoicePaymentFailed],
+  ['invoice.finalized', handleInvoiceFinalized],
+])
 
-async function createStripeCustomerForSignedUpUser(user: {
-  id: string
-  email: string
-  name: string
-}) {
-  const stripeCustomer = await createStripeUserCustomer(stripeClient, {
-    email: user.email,
-    name: user.name,
-    userId: user.id,
-  })
-
-  await db
-    .update(schema.user)
-    .set({
-      stripeCustomerId: stripeCustomer.id,
-      updatedAt: new Date(),
-    })
-    .where(eq(schema.user.id, user.id))
-
-  logger.info('[databaseHooks.user.create.after] Created Stripe customer for user', {
-    userId: user.id,
-    stripeCustomerId: stripeCustomer.id,
+function stripePlugin(
+  store: Pick<typeof db, 'select' | 'update'> = db,
+  initialize: (input: Parameters<typeof handleSubscriptionCreated>[0]) => Promise<void> = (input) =>
+    handleSubscriptionCreated(input)
+) {
+  // Stripe is deployment-owned and env-backed; update it through deployment secrets.
+  return stripe({
+    stripeClient,
+    get stripeWebhookSecret() {
+      return getStripeServiceConfig().webhookSecret ?? ''
+    },
+    get createCustomerOnSignUp() {
+      return hasStripeSecretKey()
+    },
+    organization: { enabled: true },
+    subscription: {
+      enabled: true,
+      plans: getBetterAuthPlansConfig(store),
+      authorizeReference: async ({ user, referenceId }, context) => {
+        const customerType = context.body?.customerType ?? context.query?.customerType
+        return authorizeSubscriptionReference(user.id, {
+          referenceType: customerType === 'organization' ? 'organization' : 'user',
+          referenceId,
+        })
+      },
+      getCheckoutSessionParams: async () => {
+        const check = await recoveredCheckout.get()
+        const message = await check?.().catch(() => {
+          throw new APIError('SERVICE_UNAVAILABLE', { message: 'Stripe Checkout is unavailable' })
+        })
+        if (message) throw new APIError('CONFLICT', { message })
+        return {
+          params: {
+            payment_method_collection: 'always',
+            allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
+          },
+        }
+      },
+      onSubscriptionComplete: initialize,
+      onSubscriptionCreated: initialize,
+      onSubscriptionUpdate: initialize,
+    },
+    onEvent: async (event) => invoiceHandlers.get(event.type)?.(event),
   })
 }
 
@@ -531,6 +541,200 @@ function organizationPlugin(store: Pick<typeof db, 'select'> = db) {
   })
 }
 
+const nativeStripePlugin = stripePlugin()
+
+// Better Auth checks only the locale and metadata shapes. Validate Stripe's limits before expiry.
+const upgradeBody = nativeStripePlugin.endpoints.upgradeSubscription.options.body.safeExtend({
+  locale: z
+    .enum([
+      'auto',
+      'bg',
+      'cs',
+      'da',
+      'de',
+      'el',
+      'en',
+      'en-GB',
+      'es',
+      'es-419',
+      'et',
+      'fi',
+      'fil',
+      'fr',
+      'fr-CA',
+      'hr',
+      'hu',
+      'id',
+      'it',
+      'ja',
+      'ko',
+      'lt',
+      'lv',
+      'ms',
+      'mt',
+      'nb',
+      'nl',
+      'pl',
+      'pt',
+      'pt-BR',
+      'ro',
+      'ru',
+      'sk',
+      'sl',
+      'sv',
+      'th',
+      'tr',
+      'vi',
+      'zh',
+      'zh-HK',
+      'zh-TW',
+    ])
+    .optional(),
+  metadata: z
+    .record(
+      z.string().regex(/^[^[\]]{1,40}$/u),
+      z.union([z.string().max(500), z.number(), z.null()])
+    )
+    // Better Auth adds these identifiers to both the Session and subscription.
+    .refine(
+      (data) =>
+        new Set([...Object.keys(data), 'userId', 'referenceId', 'subscriptionId']).size <= 50
+    )
+    .optional(),
+})
+
+const reject = (status: number, error: string) => Response.json({ error }, { status })
+
+export async function authorizeUpgradeTier(
+  userId: string | undefined,
+  billingTierId: string,
+  referenceId: string
+) {
+  if (!billingTierId) return reject(400, 'Billing tier is required')
+  if (!userId) return reject(401, 'Unauthorized')
+
+  const tier = await getBillingTierById(billingTierId)
+  if (!tier || tier.status !== 'active') return reject(403, 'Billing tier is unavailable')
+
+  const reference = { referenceType: tier.ownerType, referenceId }
+  if (!referenceId || !(await authorizeSubscriptionReference(userId, reference)))
+    return reject(403, 'Billing subject does not match the tier')
+  if (!tier.isPublic && !(await hasPrivateBillingTierAccess(userId, tier.id)))
+    return reject(403, 'Billing tier is unavailable')
+
+  return { tier, reference }
+}
+
+async function prepareSubscriptionUpgrade(
+  body: z.infer<typeof upgradeBody>,
+  ctx: Parameters<typeof getAuthoritativeSessionFromCtx>[0]
+) {
+  const session = await getAuthoritativeSessionFromCtx(ctx)
+  const referenceId = body.referenceId?.trim() ?? ''
+  const target = await authorizeUpgradeTier(session?.user.id, body.plan.trim(), referenceId)
+  if (target instanceof Response) return target
+  const { tier, reference } = target
+  const subscriptionId = body.subscriptionId?.trim()
+  if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
+    return reject(400, 'Personal subscriptions require exactly one seat')
+
+  const preparedBody = { ...body, plan: tier.id, referenceId, customerType: tier.ownerType }
+  let current = await getActiveSubscriptionForReference(reference)
+  if (subscriptionId && subscriptionId !== current?.stripeSubscriptionId)
+    return reject(403, 'Subscription does not match the billing subject')
+  if (
+    tier.ownerType === 'user' &&
+    !current?.stripeSubscriptionId &&
+    tier.stripeMonthlyPriceId &&
+    isFreeBillingTier(tier) &&
+    !(await getBillingGateState()).billingEnabled
+  )
+    return reject(409, BILLING_DISABLED_ERROR)
+
+  let stripe: Stripe
+  let customer: string | null
+  try {
+    stripe = requireStripeClient()
+    const { customerId, deletedCustomerId } = await resolveBillingCustomer(
+      stripe,
+      reference,
+      current?.stripeCustomerId
+    )
+    customer = customerId
+    if (
+      tier.ownerType === 'organization' &&
+      deletedCustomerId &&
+      current?.stripeCustomerId === deletedCustomerId
+    ) {
+      // Stripe cancels subscriptions on Customer deletion. Allow native replacement before its webhook.
+      preparedBody.subscriptionId = ''
+      current = null
+    }
+  } catch {
+    return reject(503, 'Stripe Checkout is unavailable')
+  }
+  if (current?.stripeSubscriptionId && !isActiveOrTrialing(current.status))
+    return reject(409, 'Resolve the current subscription before changing plans')
+  if (
+    current &&
+    (tier.ownerType === 'organization' || current.stripeSubscriptionId) &&
+    (!customer || current.stripeCustomerId !== customer)
+  )
+    return reject(403, 'Subscription billing customer does not match the billing subject')
+  if (current?.stripeSubscriptionId) preparedBody.subscriptionId = current.stripeSubscriptionId
+  if (tier.ownerType === 'organization') {
+    if (!body.seats || !Number.isSafeInteger(body.seats) || body.seats < 1)
+      return reject(400, 'Organization seat count is required')
+
+    if (current?.stripeSubscriptionId && current.tier.id === tier.id) {
+      // Delayed confirmation can leave an existing purchase over capacity. Only the interval changes.
+      if (!current.seats || current.seats < 1)
+        return reject(409, 'Subscription seat count is unavailable')
+      preparedBody.seats = current.seats
+    } else {
+      const minimum = Math.max(tier.seatCount ?? 1, 1)
+      const maximum = tier.seatMode === 'fixed' ? minimum : tier.seatMaximum
+      if (body.seats < (await getOccupiedSeatCount(referenceId)))
+        return reject(409, 'Purchased seats cannot cover current members and invitations')
+      if (body.seats < minimum)
+        return reject(409, `Organization plan requires at least ${minimum} seats`)
+      if (maximum !== null && body.seats > maximum)
+        return reject(409, `Organization plan supports at most ${maximum} seats`)
+    }
+  }
+  const price = body.annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId
+  if (current?.stripeSubscriptionId) {
+    try {
+      await ensurePlanChangePortalConfiguration(stripe)
+    } catch {
+      return reject(503, 'Stripe Billing Portal is unavailable')
+    }
+  }
+  try {
+    if (tier.ownerType === 'user' && !customer && session?.user.stripeCustomerId)
+      await getAuthoritativeSessionFromCtx(ctx)
+    if (!price) return preparedBody
+    const check = (id: string) =>
+      reconcileNativeCheckout(id, reference, { type: 'upgrade', priceId: price, stripe, current })
+    if (!customer) {
+      // Native lookup persists the Customer before Checkout, even when reusing a stale row.
+      await recoveredCheckout.set(async () => {
+        const account = await ctx.context.adapter.findOne<{ stripeCustomerId: string | null }>({
+          model: tier.ownerType,
+          where: [{ field: 'id', value: referenceId }],
+        })
+        if (!account?.stripeCustomerId) throw new Error('Missing native Customer')
+        return check(account.stripeCustomerId)
+      })
+      return preparedBody
+    }
+    const conflict = await check(customer)
+    return conflict ? reject(409, conflict) : preparedBody
+  } catch {
+    return reject(503, 'Stripe Checkout is unavailable')
+  }
+}
+
 export const auth = betterAuth({
   baseURL: getBaseUrl(),
   disabledPaths: ['/sign-in/email-otp', '/sign-in/username'],
@@ -571,10 +775,6 @@ export const auth = betterAuth({
           })
         },
         after: async (user) => {
-          logger.info('[databaseHooks.user.create.after] User created, initializing stats', {
-            userId: user.id,
-          })
-
           await createDefaultWorkspaceForUser(user.id, user.name)
 
           try {
@@ -588,28 +788,18 @@ export const auth = betterAuth({
           }
 
           try {
-            await handleNewUser(user.id)
-
             const { billingEnabled } = await getBillingGateState()
             if (billingEnabled) {
               await ensureDefaultUserSubscription(user.id)
             }
           } catch (error) {
-            logger.error('[databaseHooks.user.create.after] Failed to initialize user stats', {
-              userId: user.id,
-              error,
-            })
-          }
-
-          if (hasStripeSecretKey()) {
-            try {
-              await createStripeCustomerForSignedUpUser(user)
-            } catch (error) {
-              logger.error('[databaseHooks.user.create.after] Failed to create Stripe customer', {
+            logger.error(
+              '[databaseHooks.user.create.after] Failed to initialize default subscription',
+              {
                 userId: user.id,
                 error,
-              })
-            }
+              }
+            )
           }
 
           if (user.emailVerified) {
@@ -783,6 +973,33 @@ export const auth = betterAuth({
   },
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path === '/subscription/success') {
+        // Use the native redirect-only branch. Only the webhook initializes the paid period.
+        const { callbackURL, checkoutSessionId } = ctx.query ?? {}
+        if (!checkoutSessionId || typeof checkoutSessionId !== 'string') return
+        const query = { callbackURL, checkoutSessionId: '' }
+        if (typeof callbackURL === 'string' && callbackURL.includes('{CHECKOUT_SESSION_ID}')) {
+          const filled = callbackURL.replaceAll('{CHECKOUT_SESSION_ID}', checkoutSessionId)
+          await originCheck(() => [callbackURL, filled])(ctx)
+          if (await getSessionFromCtx(ctx)) query.callbackURL = filled
+        }
+        return { context: { query } }
+      }
+
+      if (ctx.path === '/subscription/upgrade' && ctx.request) {
+        // Endpoint schema and redirect middleware run after before hooks.
+        const parsed = upgradeBody.safeParse(ctx.body)
+        if (!parsed.success) throw new APIError('BAD_REQUEST', { message: parsed.error.message })
+        ctx.body = parsed.data
+        const redirects = [ctx.body.successUrl, ctx.body.cancelUrl, ctx.body.returnUrl]
+        await originCheck(() => redirects)(ctx)
+        // Native URL encoding rejects unpaired surrogates after Checkout reconciliation.
+        if (redirects.some((url) => url && /\p{Surrogate}/u.test(url)))
+          return reject(400, 'Invalid redirect URL')
+        const prepared = await prepareSubscriptionUpgrade(parsed.data, ctx)
+        return prepared instanceof Response ? prepared : { context: { body: prepared } }
+      }
+
       if (
         ctx.path === '/sign-up/email' &&
         (typeof ctx.body?.username !== 'string' || !ctx.body.username)
@@ -968,119 +1185,7 @@ export const auth = betterAuth({
     }),
     // Include SSO plugin when enabled
     ...(env.SSO_ENABLED ? [sso(ssoOptions)] : []),
-    // Stripe is deployment-owned and env-backed; update it through deployment secrets.
-    stripe({
-      stripeClient,
-      get stripeWebhookSecret() {
-        return getStripeServiceConfig().webhookSecret ?? ''
-      },
-      createCustomerOnSignUp: false,
-      subscription: {
-        enabled: true,
-        plans: getBetterAuthPlansConfig(),
-        authorizeReference: async ({ user, referenceId }, context) => {
-          const customerType = context.body?.customerType ?? context.query?.customerType
-          if (customerType === 'organization') {
-            return false
-          }
-
-          return await authorizeSubscriptionReference(user.id, {
-            referenceType: 'organization',
-            referenceId,
-          })
-        },
-        getCheckoutSessionParams: async () => ({
-          params: {
-            allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
-          },
-        }),
-        onSubscriptionComplete: async ({
-          stripeSubscription,
-          subscription,
-        }: {
-          stripeSubscription: Stripe.Subscription
-          subscription: any
-        }) => {
-          logger.info('[onSubscriptionComplete] Subscription created', {
-            subscriptionId: subscription.id,
-            referenceType: subscription.referenceType,
-            referenceId: subscription.referenceId,
-            status: subscription.status,
-          })
-
-          await handleCompletedSubscription({
-            subscriptionId: subscription.id,
-            stripeSubscription,
-          })
-        },
-        onSubscriptionUpdate: async ({
-          event,
-          subscription,
-        }: {
-          event: Stripe.Event
-          subscription: any
-        }) => {
-          logger.info('[onSubscriptionUpdate] Subscription updated', {
-            subscriptionId: subscription.id,
-            status: subscription.status,
-          })
-
-          await syncSubscriptionBillingTierFromStripeSubscription({
-            subscriptionId: subscription.id,
-            stripeSubscription: event.data.object as Stripe.Subscription,
-          })
-        },
-      },
-      onEvent: async (event: Stripe.Event) => {
-        logger.info('[onEvent] Received Stripe webhook', {
-          eventId: event.id,
-          eventType: event.type,
-        })
-
-        try {
-          switch (event.type) {
-            case 'invoice.payment_succeeded': {
-              await handleInvoicePaymentSucceeded(event)
-              break
-            }
-            case 'invoice.payment_failed': {
-              await handleInvoicePaymentFailed(event)
-              break
-            }
-            case 'invoice.finalized': {
-              await handleInvoiceFinalized(event)
-              break
-            }
-            case 'customer.subscription.created': {
-              await handleManualEnterpriseSubscription(event)
-              break
-            }
-            case 'customer.subscription.deleted': {
-              await handleStripeSubscriptionDeleted(event)
-              break
-            }
-            default:
-              logger.info('[onEvent] Ignoring unsupported webhook event', {
-                eventId: event.id,
-                eventType: event.type,
-              })
-              break
-          }
-
-          logger.info('[onEvent] Successfully processed webhook', {
-            eventId: event.id,
-            eventType: event.type,
-          })
-        } catch (error) {
-          logger.error('[onEvent] Failed to process webhook', {
-            eventId: event.id,
-            eventType: event.type,
-            error,
-          })
-          throw error
-        }
-      },
-    }),
+    nativeStripePlugin,
     organizationPlugin(),
     nextCookies(),
   ],
@@ -1120,6 +1225,140 @@ export async function handleProfileWriteWithAuth(request: Request) {
   } catch (error) {
     if (error instanceof Response) return error
     throw error
+  }
+}
+
+// Native hooks catch callback errors; observe the same promise before committing their writes.
+export async function handleStripeWebhookWithAuth(request: Request) {
+  const signature = request.headers.get('stripe-signature')
+  const { webhookSecret } = getStripeServiceConfig()
+  if (!signature || !webhookSecret) return auth.handler(request)
+  // Only signed events can reserve the lifecycle transaction.
+  let event: Stripe.Event
+  try {
+    event = await stripeClient.webhooks.constructEventAsync(
+      await request.clone().text(),
+      signature,
+      webhookSecret
+    )
+  } catch {
+    return Response.json(nativeStripePlugin.$ERROR_CODES.FAILED_TO_CONSTRUCT_STRIPE_EVENT, {
+      status: 400,
+    })
+  }
+  if (
+    event.type !== 'customer.subscription.created' &&
+    event.type !== 'customer.subscription.updated' &&
+    event.type !== 'customer.subscription.deleted' &&
+    event.type !== 'checkout.session.completed'
+  ) {
+    return auth.handler(request)
+  }
+
+  try {
+    const { response, send } = await db.transaction(
+      async (tx) => {
+        // Native updates can select a row by Customer and replace its Stripe ID before the callback.
+        const { subscription } = schema
+        const stripeSubscriptionId =
+          event.type === 'customer.subscription.updated' ||
+          event.type === 'customer.subscription.deleted'
+            ? event.data.object.id
+            : event.type === 'checkout.session.completed' &&
+                event.data.object.mode === 'subscription'
+              ? event.data.object.subscription
+              : null
+        const [bound] =
+          typeof stripeSubscriptionId === 'string'
+            ? await tx
+                .select({
+                  id: subscription.id,
+                  seats: subscription.seats,
+                  referenceType: subscription.referenceType,
+                  referenceId: subscription.referenceId,
+                })
+                .from(subscription)
+                .where(eq(subscription.stripeSubscriptionId, stripeSubscriptionId))
+            : []
+        const payer = bound ?? stripeId(event.data.object.customer)
+        if (payer) await lockBillingAccount(tx, payer)
+        const lifecycle: {
+          pending?: Promise<void>
+          send?: () => Promise<void>
+          nativeError?: Error
+        } = {}
+        const scoped = betterAuth({
+          ...auth.options,
+          database: nativeAuthDatabase(tx),
+          logger: {
+            log(level, message, ...args) {
+              if (level === 'error') lifecycle.nativeError = new Error(message)
+              logger[level](message, ...args)
+            },
+          },
+          plugins: auth.options.plugins.map((plugin) => {
+            if (plugin.id === 'organization') return organizationPlugin()
+            if (plugin.id !== 'stripe') return plugin
+            return stripePlugin(tx, (input) => {
+              lifecycle.pending = handleSubscriptionCreated(input, {
+                transaction: tx,
+                established: bound,
+                afterCommit: (dispatch) => {
+                  lifecycle.send = dispatch
+                },
+              })
+              return lifecycle.pending
+            })
+          }),
+        })
+        const response = await scoped.handler(request)
+        if (!response.ok) throw response
+        await lifecycle.pending
+        // Native hooks log exceptions before initialization. Deliberate skips only warn.
+        if (lifecycle.nativeError && !lifecycle.pending) {
+          if (event.type !== 'checkout.session.completed') throw lifecycle.nativeError
+          const checkout = event.data.object
+          const subscriptionId = checkout.metadata?.subscriptionId
+          const referenceId = checkout.client_reference_id || checkout.metadata?.referenceId
+          if (
+            checkout.mode === 'subscription' &&
+            checkout.subscription &&
+            subscriptionId &&
+            referenceId
+          ) {
+            const [record] = await tx
+              .select({
+                referenceId: subscription.referenceId,
+                stripeSubscriptionId: subscription.stripeSubscriptionId,
+                metadata: subscription.metadata,
+              })
+              .from(subscription)
+              .where(eq(subscription.id, subscriptionId))
+              .limit(1)
+            if (
+              record?.referenceId === referenceId &&
+              (record.stripeSubscriptionId !== checkout.subscription ||
+                (record.metadata as Record<string, unknown> | null)
+                  ?.initializedStripeSubscriptionId !== checkout.subscription)
+            ) {
+              throw lifecycle.nativeError
+            }
+          }
+        }
+        if (event.type === 'customer.subscription.deleted')
+          lifecycle.send = await handleStripeSubscriptionDeleted(event.data.object, tx)
+        return { response, send: lifecycle.send }
+      },
+      { isolationLevel: 'serializable' }
+    )
+    if (send) await send()
+    return response
+  } catch (error) {
+    if (error instanceof Response) return error
+    logger.error('Native subscription webhook failed', { eventId: event.id, error })
+    if (event.type === 'customer.subscription.deleted')
+      return Response.json(nativeStripePlugin.$ERROR_CODES.STRIPE_WEBHOOK_ERROR, { status: 400 })
+    return Response.json({ error: 'Subscription initialization failed' }, { status: 500 })
   }
 }
 
@@ -2007,7 +2246,12 @@ export function createOAuthAuth(
           : auth.options.account.accountLinking.trustedProviders,
       },
     },
-    plugins: [...auth.options.plugins, plugin],
+    plugins: [
+      ...auth.options.plugins.map((plugin) =>
+        plugin.id === 'organization' ? organizationPlugin() : plugin
+      ),
+      plugin,
+    ],
   })
 }
 

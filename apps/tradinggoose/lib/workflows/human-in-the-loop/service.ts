@@ -2,6 +2,7 @@ import { db } from '@tradinggoose/db'
 import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import { authorizeWorkflowScope } from '@/lib/auth/workflow-scope'
+import { restoreBillingContext } from '@/lib/billing/workspace-billing'
 import {
   enqueuePendingExecution,
   isPendingWorkflowExecutionCancellationRequested,
@@ -9,6 +10,7 @@ import {
 } from '@/lib/execution/pending-execution'
 import { readWorkflowExecutionEventState } from '@/lib/execution/workflow-execution-events'
 import { executionLogger } from '@/lib/logs/execution/logger'
+import type { ExecutionBilling } from '@/lib/logs/execution/logging-factory'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
 import { decryptSecret, encryptSecret } from '@/lib/utils-server'
 import { validateWorkflowPauseInput } from '@/lib/workflows/human-in-the-loop/form'
@@ -21,6 +23,7 @@ import {
   type WorkflowPausePoint,
   workflowResumeJobId,
 } from '@/lib/workflows/human-in-the-loop/types'
+import { lockWorkspaceWriteAccess } from '@/lib/yjs/server/revocation-fence'
 
 type ExecutionLog = typeof workflowExecutionLogs.$inferSelect
 const dataOf = (row: ExecutionLog) => row.executionData as WorkflowCheckpointLogData
@@ -85,6 +88,11 @@ export async function saveWorkflowCheckpoint(args: {
   const { encrypted } = await encryptSecret(JSON.stringify(args.snapshot))
   const pausePoints = args.pausePoints.map(({ notification: _notification, ...point }) => point)
   const saved = await db.transaction(async (tx) => {
+    if (!(await lockWorkspaceWriteAccess(tx, args)))
+      throw new WorkflowCheckpointError(
+        'The original execution user no longer has workflow access',
+        403
+      )
     const [row] = await executionLogQuery(args.executionId, tx).for('update')
     if (!row || row.endedAt)
       throw new WorkflowCheckpointError('Execution is already terminal or its log is missing')
@@ -157,6 +165,8 @@ export async function claimWorkflowCheckpoint(args: {
       checkpoint.activeJobId !== args.jobId
     )
       return null
+    if (await isPendingWorkflowExecutionCancellationRequested(args.jobId, tx))
+      throw new WorkflowCheckpointError(PENDING_EXECUTION_CANCELLATION_ERROR)
     const access = await authorizeWorkflowScope(
       { success: true, userId: data.environment?.userId },
       row.workflowId,
@@ -265,6 +275,7 @@ async function submitCheckpoint(args: {
     userId,
     source: 'human_in_the_loop',
     continuation: true,
+    billingContext: restoreBillingContext((dataOf(identity).billing as ExecutionBilling).context),
     payload: {
       workflowId: args.workflowId,
       userId,
@@ -304,7 +315,7 @@ async function submitCheckpoint(args: {
           403
         )
       }
-      if (isSubmitted(point)) return Boolean(data?.pause && checkpoint.activeJobId)
+      if (isSubmitted(point)) return Boolean(data?.pause && checkpoint.activeJobId === jobId)
       if (!data?.pause && args.childExecutionId) return false
       if (!data?.pause || checkpoint.activeJobId)
         throw new WorkflowCheckpointError('Execution is no longer awaiting input')

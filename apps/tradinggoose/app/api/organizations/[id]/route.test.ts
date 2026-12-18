@@ -1,17 +1,22 @@
+import type { SQL } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { jsonRoute } from '@/app/api/__test-utils__/utils'
 import { DELETE, PUT } from './route'
 
-const { db, tx, updateProfile, canDelete } = vi.hoisted(() => {
+const { db, tx, updateProfile } = vi.hoisted(() => {
   const reader = () => {
     const limit = vi.fn().mockResolvedValue([])
-    return { limit, select: vi.fn(() => ({ from: () => ({ where: () => ({ limit }) }) })) }
+    const where = vi.fn((_condition: SQL) => ({ limit }))
+    return { where, limit, select: vi.fn(() => ({ from: () => ({ where }) })) }
   }
   return {
     db: reader(),
-    tx: { ...reader(), delete: vi.fn() },
+    tx: {
+      ...reader(),
+      delete: vi.fn(() => ({ where: () => ({ returning: () => [{ id: 'org-B' }] }) })),
+    },
     updateProfile: vi.fn(),
-    canDelete: vi.fn(),
   }
 })
 vi.mock('@tradinggoose/db', async () => ({ ...(await import('@tradinggoose/db/schema')), db }))
@@ -26,7 +31,7 @@ vi.mock('@/lib/organization/admission', () => ({
   },
 }))
 vi.mock('@/lib/billing/validation/seat-management', () => ({}))
-vi.mock('@/lib/workspaces/billing-owner', () => ({ assertOrganizationCanBeDeleted: canDelete }))
+vi.mock('@/lib/billing/core/billing', () => ({}))
 
 describe('Organization profile and DELETE routes', () => {
   const request = jsonRoute({ PUT, DELETE }, { id: 'org-B' })
@@ -81,22 +86,37 @@ describe('Organization profile and DELETE routes', () => {
     }
   )
 
-  it.each([
-    [
-      'workspaces are still billed to it',
-      'Cannot delete an organization while workspaces are billed to it',
-    ],
-    [
-      'it still has a billing subscription',
-      'Cannot delete an organization while it still has a billing subscription',
-    ],
-  ])('blocks deleting an organization while %s', async (_, error) => {
-    canDelete.mockRejectedValueOnce(new Error(error))
-    tx.limit.mockResolvedValueOnce([{ id: 'member-1', role: 'owner' }])
-    expect(await request('DELETE', 409)).toEqual({ error })
+  it('denies deletion to an ordinary member before billing checks', async () => {
+    tx.limit.mockResolvedValueOnce([{ role: 'member' }])
+    await request('DELETE', 403)
     expect(tx.select).toHaveBeenCalledOnce()
-    expect(db.select).not.toHaveBeenCalled()
     expect(tx.delete).not.toHaveBeenCalled()
-    expect(canDelete).toHaveBeenCalledExactlyOnceWith('org-B', tx)
+  })
+
+  it.each([
+    ['workspaces are billed to it', [[{ id: 'workspace' }]]],
+    ['it still has a billing subscription', [[], [{ id: 'subscription' }]]],
+  ] as const)('blocks deleting an organization while %s', async (reason, results) => {
+    tx.limit.mockResolvedValueOnce([{ role: 'owner' }])
+    for (const rows of results) tx.limit.mockResolvedValueOnce(rows)
+    expect(await request('DELETE', 409)).toEqual({
+      error: `Cannot delete an organization while ${reason}`,
+    })
+    expect(tx.delete).not.toHaveBeenCalled()
+  })
+
+  it('deletes without a Customer after the workspace and subscription checks clear', async () => {
+    tx.limit.mockResolvedValueOnce([{ role: 'admin' }])
+    expect(await request('DELETE', 200)).toEqual({ success: true })
+    const dialect = new PgDialect()
+    const [, ...checks] = tx.where.mock.calls.map(([condition]) => dialect.sqlToQuery(condition))
+    expect(checks.map(({ params }) => params)).toEqual([
+      ['organization', 'org-B'],
+      ['organization', 'org-B', 'active', 'trialing', true],
+      ['org-B'],
+    ])
+    expect(checks[1].sql).toContain('or "subscription"."cancel_at_period_end" =')
+    expect(db.select).not.toHaveBeenCalled()
+    expect(tx.delete).toHaveBeenCalledOnce()
   })
 })

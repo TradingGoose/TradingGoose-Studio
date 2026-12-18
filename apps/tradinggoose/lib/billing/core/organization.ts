@@ -2,18 +2,21 @@ import { db } from '@tradinggoose/db'
 import {
   member,
   organization,
-  organizationBillingLedger,
   organizationMemberBillingLedger,
   user,
   userStats,
 } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import { getBillingTierPricing, getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { getOrganizationBillingLedger } from '@/lib/billing/core/subscription'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
+import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 import {
-  canTierEditUsageLimit,
   getSubscriptionUsageAllowanceUsd,
+  getTierBasePrice,
   getTierUsageAllowanceUsd,
+  parseBillingAmount,
+  type SubscriptionWithTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
 import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
@@ -21,71 +24,8 @@ import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('OrganizationBilling')
 
-function roundCurrency(value: number): number {
-  return Math.round(value * 100) / 100
-}
-
-export async function getOrganizationBillingLedger(organizationId: string) {
-  const [team] = await db
-    .select({ id: organization.id })
-    .from(organization)
-    .where(eq(organization.id, organizationId))
-    .limit(1)
-  if (!team) return null
-
-  const read = () =>
-    db
-      .select()
-      .from(organizationBillingLedger)
-      .where(eq(organizationBillingLedger.organizationId, organizationId))
-      .limit(1)
-  let [row] = await read()
-  if (!row) {
-    await db
-      .insert(organizationBillingLedger)
-      .values({ organizationId })
-      .onConflictDoNothing({ target: [organizationBillingLedger.organizationId] })
-    ;[row] = await read()
-  }
-  if (!row) return null
-  return {
-    currentPeriodCost: Number(row.currentPeriodCost),
-    lastPeriodCost: Number(row.lastPeriodCost),
-    billedOverageThisPeriod: Number(row.billedOverageThisPeriod),
-    currentPeriodCopilotCost: Number(row.currentPeriodCopilotCost),
-    lastPeriodCopilotCost: Number(row.lastPeriodCopilotCost),
-    totalCost: Number(row.totalCost),
-    totalCopilotCost: Number(row.totalCopilotCost),
-    billingBlocked: row.billingBlocked,
-  }
-}
-
-export async function getOrganizationMemberBillingLedger(organizationId: string, userId: string) {
-  const read = () =>
-    db
-      .select({ currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost })
-      .from(organizationMemberBillingLedger)
-      .where(
-        and(
-          eq(organizationMemberBillingLedger.organizationId, organizationId),
-          eq(organizationMemberBillingLedger.userId, userId)
-        )
-      )
-      .limit(1)
-  let [row] = await read()
-  if (!row) {
-    await db
-      .insert(organizationMemberBillingLedger)
-      .values({ organizationId, userId })
-      .onConflictDoNothing({
-        target: [
-          organizationMemberBillingLedger.organizationId,
-          organizationMemberBillingLedger.userId,
-        ],
-      })
-    ;[row] = await read()
-  }
-  return row ? { currentPeriodCost: Number(row.currentPeriodCost) } : null
+function roundCurrency(value: number | string): number {
+  return Math.round(Number(value) * 100) / 100
 }
 
 function getOrganizationMemberBillingLedgers(organizationId: string) {
@@ -115,9 +55,7 @@ export interface MemberUsageData {
   lastActive: Date | null
 }
 
-export function getOrganizationMinimumUsageLimitUsd(
-  subscription: Awaited<ReturnType<typeof getOrganizationSubscription>> | null
-): number {
+function getOrganizationMinimumUsageLimitUsd(subscription: SubscriptionWithTier): number {
   return roundCurrency(getSubscriptionUsageAllowanceUsd(subscription))
 }
 
@@ -140,23 +78,13 @@ export async function getOrganizationBillingData(organizationId: string) {
 
     const organizationData = orgRecord[0]
 
-    // Get organization subscription directly (referenceId = organizationId)
-    const [
-      { billingEnabled, usageWarningThresholdPercent },
-      subscription,
-      billingLedger,
-      usedSeats,
-    ] = await Promise.all([
-      getResolvedBillingSettings(),
-      getOrganizationSubscription(organizationId),
-      getOrganizationBillingLedger(organizationId),
-      getOccupiedSeatCount(organizationId),
-    ])
-
-    if (!billingLedger) {
-      logger.warn('Organization billing ledger not found', { organizationId })
-      return null
-    }
+    const [{ billingEnabled, usageWarningThresholdPercent }, subscription, usedSeats] =
+      await Promise.all([
+        getResolvedBillingSettings(),
+        getOrganizationSubscription(organizationId),
+        getOccupiedSeatCount(organizationId),
+      ])
+    const billingLedger = await getOrganizationBillingLedger(organizationId, db)
 
     const memberRows: Pick<
       MemberUsageData,
@@ -208,7 +136,7 @@ export async function getOrganizationBillingData(organizationId: string) {
       }
     })
     const totalCurrentUsage =
-      individual || memberLedgers.length ? memberUsage : billingLedger.currentPeriodCost
+      individual || memberLedgers.length ? memberUsage : Number(billingLedger.currentPeriodCost)
     const minimumUsageLimit = active ? getOrganizationMinimumUsageLimitUsd(active) : 0
     const totalUsageLimit = !active
       ? usageLimit
@@ -220,7 +148,7 @@ export async function getOrganizationBillingData(organizationId: string) {
       organizationName: organizationData.name,
       subscriptionTier: active ? toBillingTierSummary(active.tier) : null,
       subscriptionStatus: active?.status ?? null,
-      seatPriceUsd: active ? roundCurrency(getBillingTierPricing(active.tier).basePrice) : 0,
+      seatPriceUsd: active ? roundCurrency(getTierBasePrice(active.tier)) : 0,
       seatCount: active?.tier.seatCount ?? null,
       seatMaximum: active?.tier.seatMaximum ?? null,
       seatMode: active?.tier.seatMode ?? null,
@@ -303,7 +231,7 @@ export async function updateOrganizationUsageLimit(
     await db
       .update(organization)
       .set({
-        orgUsageLimit: roundCurrency(newLimit).toFixed(2),
+        orgUsageLimit: parseBillingAmount(roundCurrency(newLimit)).toFixed(2),
         updatedAt: new Date(),
       })
       .where(eq(organization.id, organizationId))

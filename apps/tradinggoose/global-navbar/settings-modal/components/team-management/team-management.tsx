@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button, Input, Skeleton } from '@/components/ui'
 import { useSession } from '@/lib/auth-client'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { BillingTierSummary } from '@/lib/billing/types'
@@ -84,8 +85,15 @@ export function TeamManagement() {
     isLoading,
     error: orgError,
   } = useOrganization(activeOrganization?.id || '')
-  const displayOrganization = organization || activeOrganization || null
+  const displayOrganization =
+    organization?.id === activeOrganization?.id ? organization : activeOrganization
   const activeOrgId = displayOrganization?.id
+  const billingController = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    billingController.current = controller
+    return () => controller.abort()
+  }, [activeOrgId])
   const userRole = getUserRole(displayOrganization, session?.user?.email)
   const adminOrOwner = isAdminOrOwner(displayOrganization, session?.user?.email)
   const isOrganizationOwner = userRole === 'owner'
@@ -306,6 +314,7 @@ export function TeamManagement() {
   )
 
   const usedSeats = getUsedSeats(displayOrganization)
+  const occupiedSeats = organizationBillingPayload?.usedSeats ?? 0
   const canInviteMembers = Boolean(currentTier?.ownerType === 'organization')
   const seatLimited = canInviteMembers
   const inviteUnavailableMessage =
@@ -534,14 +543,27 @@ export function TeamManagement() {
     [activeOrgId, releaseWorkspaceFromOrganizationMutation, runAction]
   )
 
-  const purchaseTier = async (tier: PublicBillingTierDisplay, seats?: number) => {
+  const purchaseTier = async (tier: PublicBillingTierDisplay, selectedSeats?: number) => {
     if (!activeOrgId) return
+    let seats = selectedSeats
     if (tier.seatMode === 'adjustable' && seats === undefined) {
-      setSeatSelection({ tier, organizationId: activeOrgId })
-      return
+      seats = isAdjustableSeatTier ? subscriptionData?.seats : undefined
+      if (
+        !seats ||
+        !Number.isSafeInteger(seats) ||
+        seats < Math.max(1, tier.seatCount ?? 1, occupiedSeats) ||
+        (tier.seatMaximum !== null && seats > tier.seatMaximum)
+      ) {
+        setSeatSelection({ tier, organizationId: activeOrgId })
+        return
+      }
     }
     const succeeded = await runAction(`subscribe:${tier.id}`, () =>
-      handleUpgrade(tier, { organizationId: activeOrgId, seats })
+      handleUpgrade(tier, {
+        organizationId: activeOrgId,
+        seats,
+        signal: billingController.current?.signal,
+      })
     )
     if (succeeded) setSeatSelection(null)
   }
@@ -585,6 +607,28 @@ export function TeamManagement() {
           organizationId={displayOrganization.id}
           isOrganizationOwner={isOrganizationOwner}
         />
+
+        {billingEnabled &&
+          isOrganizationOwner &&
+          'stripeCustomerId' in displayOrganization &&
+          Boolean(displayOrganization.stripeCustomerId) && (
+            <Button
+              variant='outline'
+              disabled={isPending}
+              onClick={() =>
+                void runAction('portal', () =>
+                  openBillingPortal(displayOrganization.id, billingController.current?.signal)
+                )
+              }
+            >
+              {copy('manageBilling')}
+            </Button>
+          )}
+        {actionFailure('portal') && (
+          <p role='alert' className='text-destructive text-sm'>
+            {actionFailure('portal')}
+          </p>
+        )}
 
         {/* Organization billing information */}
         {currentTier?.ownerType === 'organization' && (
@@ -853,7 +897,7 @@ export function TeamManagement() {
           <TeamSeats
             open
             tier={seatSelection.tier}
-            usedSeats={organizationBillingPayload?.usedSeats}
+            usedSeats={occupiedSeats}
             onOpenChange={() => setSeatSelection(null)}
             isLoading={isPending}
             error={actionFailure(`subscribe:${seatSelection.tier.id}`)}

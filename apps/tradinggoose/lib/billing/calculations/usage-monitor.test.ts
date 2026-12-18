@@ -30,11 +30,6 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn(() => 'eq'),
 }))
 
-vi.mock('@/lib/billing/core/organization', () => ({
-  getOrganizationBillingLedger: vi.fn(),
-  getOrganizationMemberBillingLedger: vi.fn(),
-}))
-
 vi.mock('@/lib/billing/core/usage', () => ({
   getUserUsageData: (...args: unknown[]) => mockGetUserUsageData(...args),
 }))

@@ -1,4 +1,5 @@
 /** @vitest-environment node */
+import { db } from '@tradinggoose/db'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   decrementGrantedOnboardingAllowanceByCurrentPeriodUsage as consume,
@@ -30,7 +31,6 @@ vi.mock('@tradinggoose/db', () => ({
 vi.mock('@/components/emails/render-email', () => ({ getEmailSubject: vi.fn() }))
 vi.mock('@/lib/billing/core/subscription', () => ({}))
 vi.mock('@/lib/billing/settings', () => ({ getResolvedBillingSettings: f.settings }))
-vi.mock('@/lib/billing/subscriptions/utils', () => ({}))
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: vi.fn() }))
 vi.mock('@/lib/email/unsubscribe', () => ({ getEmailPreferences: vi.fn() }))
 vi.mock('@/lib/urls/utils', () => ({ getBaseUrl: vi.fn() }))
@@ -105,7 +105,9 @@ it.each([0, 2, 18, 30])(
   }
 )
 it('uses the configured grant only for a new user', async () => {
-  await handleNewUser('new-user')
+  const tx = { select: db.select, insert: db.insert }
+  await handleNewUser('new-user', tx)
+  expect(f.settings).toHaveBeenCalledWith(tx)
   expect(f.inserted).toHaveBeenCalledWith({
     id: expect.any(String),
     userId: 'new-user',

@@ -34,6 +34,13 @@ const scope = {
   purpose: 'copilot',
   model: 'openai/gpt-4.1',
 }
+const workflow = {
+  ...scope,
+  purpose: 'workflow',
+  workspaceId: 'ws',
+  workflowId: 'wf',
+  executionId: 'exec',
+}
 const usage = { inputTokens: 2, outputTokens: 3, totalTokens: 5 }
 type NativeStreamPart = Awaited<
   ReturnType<MastraLanguageModelV2Mock['doStream']>
@@ -135,16 +142,15 @@ it('separates provider invocations that reuse the same run label', async () => {
 })
 
 it.each([
-  ['account', 1],
-  ['byok', 1],
-  ['account', 0],
+  ['account', 1, true],
+  ['byok', 1, true],
+  ['account', 0, false],
 ] as const)(
-  'retains native recovered request usage and unknown attempts (%s, %i cached reads)',
-  async (funding, cachedInputTokens) => {
-    const accounting = await usageProcessors(
-      { ...scope, funding },
-      createModelUsageAccounting({ ...scope, funding })
-    )
+  'retains recovered usage and closes only owned attempts (%s, %i cached reads, owned=%s)',
+  async (funding, cachedInputTokens, owned) => {
+    billing.begin.mockResolvedValue(owned)
+    const request = { ...(owned ? workflow : scope), funding }
+    const accounting = await usageProcessors(request, createModelUsageAccounting(request))
     const storage = new InMemoryStore()
     const memory = new Memory({ storage })
     const threadId = `native-recovery:${funding}`
@@ -213,8 +219,13 @@ it.each([
       availableTotal,
       ...(funding === 'byok' ? { accountCost: null } : {}),
     })
-    expect(billing.record).toHaveBeenCalledOnce()
-    expect(billing.record.mock.calls[0][0]).toMatchObject({ funding })
+    const [first, retry] = billing.begin.mock.calls.map((call) => call[1])
+    expect(billing.record.mock.calls.map((call) => call[3])).toEqual(
+      owned ? [first, retry] : [retry]
+    )
+    if (owned)
+      expect(billing.record).toHaveBeenCalledWith(request, {}, { status: 'unavailable' }, first)
+    expect(billing.record.mock.calls.at(-1)?.[0]).toMatchObject({ funding })
     const persisted = await (await storage.getStore('memory'))!.listMessages({
       threadId,
       resourceId: scope.actorUserId,
@@ -690,6 +701,7 @@ it.each(
     outcome === 'timeout' ? 'TimeoutError' : 'AbortError'
   )
   const reported = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 }
+  billing.begin.mockResolvedValue(true)
   if (outcome === 'before-contact')
     billing.admit.mockImplementation(async () => {
       if (billing.contact.mock.calls.length) {
@@ -709,10 +721,8 @@ it.each(
       return cost
     })
   if (outcome === 'pre-abort') abort.abort(failure)
-  const accounting = await usageProcessors(
-    outcome === 'timeout' ? scope : { ...scope, signal: abort.signal },
-    createModelUsageAccounting(outcome === 'timeout' ? scope : { ...scope, signal: abort.signal })
-  )
+  const request = outcome === 'timeout' ? workflow : { ...workflow, signal: abort.signal }
+  const accounting = await usageProcessors(request, createModelUsageAccounting(request))
   const contact = () => {
     billing.contact()
     if (billing.contact.mock.calls.length > 1) {
@@ -781,9 +791,14 @@ it.each(
   const incomplete = ['abort', 'timeout', 'error'].includes(outcome)
   expect(billing.contact).toHaveBeenCalledTimes(outcome === 'pre-abort' ? 0 : incomplete ? 2 : 1)
   expect(accounting.getUsage()).toEqual(outcome === 'pre-abort' ? {} : reported)
-  expect(billing.record).toHaveBeenCalledTimes(
-    outcome === 'pre-abort' ? 0 : outcome === 'error' ? 2 : 1
-  )
+  expect(billing.record).toHaveBeenCalledTimes(billing.contact.mock.calls.length)
+  if (incomplete)
+    expect(billing.record).toHaveBeenLastCalledWith(
+      request,
+      expect.any(Object),
+      { status: 'unavailable' },
+      billing.begin.mock.calls[1][1]
+    )
   if (outcome === 'pre-abort') expect(accounting.getCost()).toEqual({ status: 'unavailable' })
   else if (incomplete) {
     expect(accounting.getCost()).toMatchObject({ status: 'partial', currency: 'USD' })

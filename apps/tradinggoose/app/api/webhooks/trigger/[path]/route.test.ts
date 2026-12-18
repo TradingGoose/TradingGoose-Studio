@@ -79,17 +79,13 @@ describe('Webhook Trigger API Route', () => {
         ),
     }))
 
-    vi.doMock('@/lib/billing/settings', () => ({
-      isBillingEnabledForRuntime: vi.fn().mockResolvedValue(false),
+    vi.doMock('@/lib/billing', () => ({
+      checkServerSideUsageLimits: async () => ({ isExceeded: false }),
     }))
 
     vi.doMock('@/lib/execution/pending-execution', () => ({
       enqueuePendingExecution: (...args: any[]) => enqueuePendingExecutionMock(...args),
       isPendingExecutionLimitError: vi.fn(() => false),
-    }))
-
-    vi.doMock('@/lib/billing/workspace-billing', () => ({
-      resolveWorkspaceBillingContext: vi.fn(),
     }))
 
     vi.doMock('@/lib/workflows/db-helpers', () => ({
@@ -172,10 +168,6 @@ describe('Webhook Trigger API Route', () => {
     const webhookId = 'teams-chat-webhook-id'
 
     beforeEach(() => {
-      vi.doMock('@/lib/billing', () => ({
-        checkServerSideUsageLimits: vi.fn().mockResolvedValue({ isExceeded: false }),
-      }))
-
       webhook = {
         id: webhookId,
         provider: 'microsoftteams',
@@ -244,24 +236,6 @@ describe('Webhook Trigger API Route', () => {
   }, 10000)
 
   describe('Generic Webhook Authentication', () => {
-    // Mock billing and rate limiting dependencies
-    beforeEach(() => {
-      vi.doMock('@/lib/billing/core/subscription', () => ({
-        getEffectiveSubscription: vi.fn().mockResolvedValue({
-          billingTierId: 'tier_user_fixed',
-          status: 'active',
-          tier: {
-            id: 'tier_user_fixed',
-            ownerType: 'user',
-          },
-        }),
-      }))
-
-      vi.doMock('@/lib/billing', () => ({
-        checkServerSideUsageLimits: vi.fn().mockResolvedValue(null),
-      }))
-    })
-
     async function post(
       providerConfig: { requireAuth: boolean; token?: string; secretHeaderName?: string },
       headers: Record<string, string> = {}

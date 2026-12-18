@@ -215,9 +215,10 @@ const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number
   })
 
 describe('pending execution worker', () => {
-  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
-    'O2 acknowledges a cancelled %s supervisor before child dispatch while its owner read is held',
-    async (executionType) => {
+  it.each(['workflow', 'schedule', 'webhook', 'monitor', 'failed read'] as const)(
+    'O2 acknowledges a cancelled supervisor before child dispatch (%s)',
+    async (scenario) => {
+      const executionType = scenario === 'failed read' ? 'workflow' : scenario
       const row = processingRow({
         executionType,
         source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
@@ -225,8 +226,10 @@ describe('pending execution worker', () => {
       const payload = supervisorPayload(row)
       const controller = new AbortController()
       let release!: (value: typeof row) => void
-      const held = new Promise<typeof row>((resolve) => {
+      let fail!: (error: Error) => void
+      const held = new Promise<typeof row>((resolve, reject) => {
         release = resolve
+        fail = reject
       })
       const read = vi.fn(() => held)
       mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
@@ -234,6 +237,7 @@ describe('pending execution worker', () => {
       try {
         await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
         expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+        if (scenario === 'failed read') fail(new Error('Preparation connection lost'))
         controller.abort()
         const hook = supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise })
         await vi.waitFor(() =>
@@ -246,7 +250,12 @@ describe('pending execution worker', () => {
           )
         )
         await hook
-        await expect(runPromise).resolves.toMatchObject({ skipped: 'cancelled_before_dispatch' })
+        await expect(runPromise).resolves.toEqual({
+          success: true,
+          skipped: 'cancelled_before_dispatch',
+          attempt: 'stopped-supervisor:1',
+        })
+        expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
       } finally {
         release(row)
         await runPromise
@@ -275,51 +284,11 @@ describe('pending execution worker', () => {
     expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
   })
 
-  it('acknowledges cancellation when its initial dispatch preparation rejects', async () => {
-    const row = processingRow()
-    const payload = supervisorPayload(row)
-    const controller = new AbortController()
-    let rejectRead!: (error: Error) => void
-    const read = vi.fn(
-      () =>
-        new Promise<never>((_, reject) => {
-          rejectRead = reject
-        })
-    )
-    mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
-    const runPromise = supervisor.run(payload, { ctx: supervisorCtx, signal: controller.signal })
-    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
-    rejectRead(new Error('Preparation connection lost'))
-    controller.abort()
-    await Promise.all([
-      supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise }),
-      expect(runPromise).resolves.toEqual({
-        success: true,
-        skipped: 'cancelled_before_dispatch',
-        attempt: 'stopped-supervisor:1',
-      }),
-    ])
-    expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
-      row.id,
-      payload,
-      expect.any(Number),
-      supervisorCtx.run.id,
-      'stopped-supervisor:1'
-    )
-    expect(mocks.triggerAndWait).not.toHaveBeenCalled()
-    expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
-  })
-
   it('preserves an initial dispatch preparation failure for retry without cancellation', async () => {
     const row = processingRow()
-    const payload = supervisorPayload(row)
     const error = new Error('Preparation connection lost')
     mocks.prepareWorkflowDispatch.mockRejectedValueOnce(error)
-    const runPromise = supervisor.run(payload, {
-      ctx: supervisorCtx,
-      signal: new AbortController().signal,
-    })
-    await expect(runPromise).rejects.toBe(error)
+    await expect(runSupervisor(row)).rejects.toBe(error)
     expect(mocks.triggerAndWait).not.toHaveBeenCalled()
     expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
@@ -457,21 +426,18 @@ describe('pending execution worker', () => {
     expect(pendingExecutionTask).toMatchObject({ retry: { maxAttempts: 10 } })
   })
 
-  it('reuses the same child run when the supervisor retries before completion', async () => {
+  it.each([undefined, 45])('retries the same child with duration %s', async (duration) => {
     const row = processingRow()
     mocks.getProcessingPendingExecution.mockResolvedValue(row)
-    mocks.triggerAndWait
-      .mockRejectedValueOnce(new Error('Trigger wait interrupted'))
-      .mockResolvedValueOnce({
-        ok: true,
-        id: 'run-background-execution',
-        taskIdentifier: 'workflow-execution',
-        output: { success: true, pendingExecutionId: row.id },
-      })
+    mocks.triggerAndWait.mockRejectedValueOnce(new Error('Trigger wait interrupted'))
 
-    await expect(runSupervisor(row)).rejects.toThrow('Trigger wait interrupted')
-    await expect(runSupervisor(row)).resolves.toMatchObject({ success: true })
+    await expect(runSupervisor(row, duration)).rejects.toThrow('Trigger wait interrupted')
+    await expect(runSupervisor(row, duration)).resolves.toEqual({
+      success: true,
+      pendingExecutionId: row.id,
+    })
 
+    expect(pendingExecutionTask).toMatchObject({ maxDuration: 2_147_483_647 })
     expect(mocks.triggerAndWait.mock.calls[1]).toEqual(mocks.triggerAndWait.mock.calls[0])
     expect(mocks.triggerAndWait).toHaveBeenCalledWith(
       'workflow-execution',
@@ -481,7 +447,7 @@ describe('pending execution worker', () => {
         billingScopeType: row.billingScopeType,
         source: row.source,
       },
-      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: 2_147_483_647 }
+      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: duration ?? 2_147_483_647 }
     )
     expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
   })
@@ -513,29 +479,6 @@ describe('pending execution worker', () => {
     mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
     await expect(runExecution(row.id)).resolves.toMatchObject({ skipped: 'owner_completed' })
     expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()
-  })
-
-  it('runs the supervisor without a deadline and applies the tier duration only to the child', async () => {
-    mocks.getProcessingPendingExecution.mockResolvedValueOnce(processingRow())
-
-    await expect(runSupervisor(processingRow(), 45)).resolves.toEqual({
-      success: true,
-      pendingExecutionId: 'pending-workflow-1',
-    })
-
-    expect(pendingExecutionTask).toMatchObject({
-      maxDuration: 2_147_483_647,
-    })
-    expect(mocks.triggerAndWait).toHaveBeenCalledWith(
-      'workflow-execution',
-      {
-        pendingExecutionId: 'pending-workflow-1',
-        billingScopeId: 'scope-1',
-        billingScopeType: 'user',
-        source: 'workflow_api',
-      },
-      { idempotencyKey: 'workflow-execution:pending-workflow-1', maxDuration: 45 }
-    )
   })
 
   it.each(['workflow', 'monitor'] as const)(
@@ -798,6 +741,9 @@ describe('pending execution worker', () => {
         },
       })
       await finalizePendingExecutionFailure(row, message, durationMs)
+      expect(
+        (await import('@/lib/logs/execution/logging-session')).LoggingSession
+      ).toHaveBeenCalledWith('workflow-1', 'original', 'manual', expect.any(String), 'original-log')
       expect(mocks.loggingStart).not.toHaveBeenCalled()
       expect(mocks.loggingComplete).toHaveBeenCalledWith(
         expect.objectContaining({

@@ -5,6 +5,7 @@ import type { BetterAuthOptions, DBAdapter } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { APIError } from 'better-auth/api'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
+import { handleNewUser } from '@/lib/billing/core/usage'
 import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
 import {
   type OrganizationTransaction,
@@ -18,11 +19,27 @@ export const nativeAuthDatabase = (store: typeof db | OrganizationTransaction) =
 
 export function authDatabase(options: BetterAuthOptions): DBAdapter {
   const adapter = bindEmailChangeUpdate(nativeAuthDatabase(db)(options))
-  return {
+  const database: DBAdapter = {
     ...adapter,
+    // Password and OAuth signup call create on the transaction's adapter.
+    transaction: (run) =>
+      adapter.transaction((tx) =>
+        run({
+          ...tx,
+          create: (input) => (input.model === 'user' ? database.create(input) : tx.create(input)),
+        })
+      ),
     async create<T extends Record<string, unknown>, R = T>(
       input: Parameters<DBAdapter['create']>[0]
     ): Promise<R> {
+      if (input.model === 'user') {
+        return db.transaction(async (tx) => {
+          const writer = nativeAuthDatabase(tx)(options)
+          const user = await writer.create<typeof input.data, R & { id: string }>(input)
+          await handleNewUser(user.id, tx)
+          return user
+        })
+      }
       if (input.model !== 'member') return adapter.create(input)
       const { userId, organizationId } = input.data
       return withOrganizationAdmission({ userId, organizationId }, async (tx) => {
@@ -72,4 +89,5 @@ export function authDatabase(options: BetterAuthOptions): DBAdapter {
       })
     },
   }
+  return database
 }

@@ -1,10 +1,13 @@
 /** @vitest-environment jsdom */
 
 import { act, type ReactNode } from 'react'
+import { stripeClient } from '@better-auth/stripe/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createAuthClient } from 'better-auth/react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import {
@@ -18,64 +21,37 @@ import { useGeneralStore } from '@/stores/settings/general/store'
 import { Subscription } from './subscription'
 
 const mocks = vi.hoisted(() => ({
-  organizationBilling: null as Record<string, unknown> | null,
-  organizationBillingError: false,
-  organizationBillingId: '',
-  organizationBillingPlaceholder: false,
-  handleUpgrade: vi.fn(),
+  nativeUpgrade: vi.fn(),
+  workspace: null as Record<string, unknown> | null,
   personalBilling: null as Record<string, unknown> | null,
   privateTiers: [] as Array<Record<string, unknown>>,
   privateTierAccessError: null as Error | null,
   publicTiers: [] as Array<Record<string, unknown>>,
-  workspaceId: 'workspace-1',
   userId: 'user-1',
-  workspaceSettings: null as Record<string, unknown> | null,
 }))
 
-vi.mock('next/navigation', () => ({
-  useParams: () => ({ workspaceId: mocks.workspaceId }),
+vi.mock('next/navigation', () => ({ useParams: () => ({ workspaceId: 'ws' }) }))
+vi.mock('@/hooks/queries/workspace', () => ({
+  useWorkspaceSettings: () => ({ data: { settings: { workspace: mocks.workspace } } }),
+  workspaceMutationOptions: { updateSettings: () => ({}) },
 }))
-
+vi.mock('@/hooks/queries/organization', () => ({
+  useOrganizations: () => ({}),
+  useOrganizationBilling: () => ({ data: { organizationId: 'team', userRole: 'admin' } }),
+  organizationMutationOptions: { releaseWorkspace: () => ({}), assignWorkspace: () => ({}) },
+}))
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: mocks.userId, email: 'user@example.com' } } }),
+  useSubscription: () => ({ upgrade: mocks.nativeUpgrade }),
 }))
 vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
-
-vi.mock('@/lib/subscription/upgrade', () => ({
-  useSubscriptionUpgrade: () => ({ handleUpgrade: mocks.handleUpgrade }),
-}))
 
 vi.mock('@/hooks/queries/subscription', () => ({
   useSubscriptionData: () => ({
     data: mocks.personalBilling,
-    isLoading: false,
-    isError: false,
-    refetch: vi.fn(),
+    isError: !mocks.personalBilling,
   }),
-  useUsageLimitData: () => ({ data: null, isLoading: false, refetch: vi.fn() }),
-}))
-
-vi.mock('@/hooks/queries/workspace', () => ({
-  useWorkspaceSettings: () => ({
-    data: mocks.workspaceSettings,
-    isLoading: false,
-    isError: false,
-  }),
-  workspaceMutationOptions: { updateSettings: vi.fn() },
-}))
-
-vi.mock('@/hooks/queries/organization', () => ({
-  useOrganizationBilling: (id: string) => {
-    mocks.organizationBillingId = id
-    return {
-      data: mocks.organizationBilling,
-      isLoading: false,
-      isError: mocks.organizationBillingError,
-      isPlaceholderData: mocks.organizationBillingPlaceholder,
-    }
-  },
-  useOrganizations: () => ({ data: { activeOrganization: null }, isLoading: false }),
-  organizationMutationOptions: { assignWorkspace: vi.fn() },
+  useUsageLimitData: () => ({}),
 }))
 
 vi.mock('@/hooks/queries/public-billing-catalog', () => ({
@@ -110,30 +86,6 @@ vi.mock('@/hooks/queries/private-tier-access', async (importOriginal) => {
   }
 })
 
-vi.mock('./components', () => ({
-  PlanCard: ({
-    name,
-    price,
-    buttonText,
-    onButtonClick,
-  }: {
-    name: string
-    price: string
-    buttonText: string
-    onButtonClick: () => void
-  }) => (
-    <button type='button' data-testid='plan-card' data-price={price} onClick={onButtonClick}>
-      {`${name}:${buttonText}`}
-    </button>
-  ),
-  UsageLimit: () => null,
-  WorkspaceBillingOwnerEditor: () => <div data-testid='billing-owner-editor' />,
-}))
-
-vi.mock('../shared/usage-header', () => ({
-  UsageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
-}))
-
 function SettingsSync({ userId }: { userId: string }) {
   useGeneralSettings({ userId })
   return null
@@ -153,91 +105,20 @@ function tier(
     ownerType,
     isPublic: true,
     hasStripeMonthlyPriceId: true,
+    monthlyPriceUsd: 12.5,
+    usageScope: ownerType === 'organization' ? 'pooled' : 'individual',
+    seatMode: ownerType === 'organization' ? 'adjustable' : 'fixed',
+    seatCount: ownerType === 'organization' ? 2 : null,
     ...overrides,
   }
 }
 
-function personalPayload() {
-  return {
-    data: {
-      isPaid: true,
-      status: 'active',
-      seats: null,
-      stripeSubscriptionId: 'sub-personal',
-      periodEnd: null,
-      tier: tier('tier-personal', 'Personal Pro', 'user'),
-      usage: {
-        current: 2,
-        limit: 20,
-        percentUsed: 10,
-        isWarning: false,
-        isExceeded: false,
-        billingPeriodStart: null,
-        billingPeriodEnd: null,
-        lastPeriodCost: 0,
-      },
-    },
-  }
-}
-
-function organizationPayload() {
-  return {
-    organizationId: 'org-billing',
-    subscriptionTier: tier('tier-org', 'Organization Pro', 'organization', {
-      usageScope: 'pooled',
-      seatMode: 'adjustable',
-      seatCount: 3,
-    }),
-    subscriptionStatus: 'active',
-    totalSeats: 3,
-    totalCurrentUsage: 10,
-    totalUsageLimit: 100,
-    minimumUsageLimit: 100,
-    warningThresholdPercent: 80,
-    billingPeriodEnd: null,
-    billingBlocked: false,
-    userRole: 'admin',
-  }
-}
-
-function catalogTier(
-  id: string,
-  displayName: string,
-  ownerType: 'user' | 'organization',
-  displayOrder: number
-) {
-  return {
-    id,
-    displayName,
-    description: '',
-    ownerType,
-    usageScope: ownerType === 'organization' ? 'pooled' : 'individual',
-    seatMode: ownerType === 'organization' ? 'adjustable' : 'fixed',
-    displayOrder,
-    monthlyPriceUsd: 12.5,
-    yearlyPriceUsd: null,
-    seatCount: ownerType === 'organization' ? 2 : null,
-    seatMaximum: null,
-    canEditUsageLimit: false,
-    pricingFeatures: [],
-    isDefault: false,
-  }
-}
-
-function workspaceBillingOwner(
-  billingOwner: { type: 'user'; userId: string } | { type: 'organization'; organizationId: string }
-) {
-  return {
-    settings: {
-      workspace: {
-        id: 'workspace-1',
-        ownerId: 'user-1',
-        permissions: 'admin',
-        billingOwner,
-      },
-    },
-    permissions: { users: [], currentUserPermission: 'admin' },
-  }
+const personal = {
+  isPaid: true,
+  status: 'active',
+  stripeSubscriptionId: 'sub-personal',
+  tier: tier('tier-personal', 'Personal Pro', 'user'),
+  usage: { current: 2, limit: 20, percentUsed: 10 },
 }
 
 describe('Subscription billing subject', () => {
@@ -246,20 +127,14 @@ describe('Subscription billing subject', () => {
   let root: Root
 
   beforeEach(() => {
-    ;(
-      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
-    ).IS_REACT_ACT_ENVIRONMENT = true
-    mocks.organizationBilling = organizationPayload()
-    mocks.organizationBillingError = false
-    mocks.organizationBillingId = ''
-    mocks.organizationBillingPlaceholder = false
-    mocks.personalBilling = personalPayload()
-    mocks.handleUpgrade.mockReset()
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    mocks.personalBilling = { data: personal }
+    mocks.workspace = null
+    mocks.nativeUpgrade.mockReset().mockResolvedValue({})
     mocks.privateTiers = []
     mocks.privateTierAccessError = null
     mocks.publicTiers = []
     mocks.userId = 'user-1'
-    mocks.workspaceSettings = workspaceBillingOwner({ type: 'user', userId: 'user-1' })
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     })
@@ -274,6 +149,7 @@ describe('Subscription billing subject', () => {
     container.remove()
     vi.clearAllMocks()
     vi.unstubAllGlobals()
+    window.history.replaceState({}, '', '/')
   })
 
   function render(locale: LocaleCode = 'en', onOpenChange = vi.fn(), children?: ReactNode) {
@@ -289,6 +165,137 @@ describe('Subscription billing subject', () => {
     })
     return onOpenChange
   }
+
+  it.each([false, true])(
+    'N8 real badge/card/hook opens native Checkout with saved method=%s',
+    async (hasPaymentMethodOnFile) => {
+      const current = tier('tier-payg', 'PAYG', 'user', {
+        isDefault: true,
+        monthlyPriceUsd: 0,
+      })
+      mocks.publicTiers = [current]
+      mocks.personalBilling = {
+        data: {
+          ...personal,
+          isPaid: false,
+          tier: current,
+          stripeSubscriptionId: null,
+          hasPaymentMethodOnFile,
+        },
+      }
+      const client = createAuthClient({
+        baseURL: window.location.origin,
+        plugins: [stripeClient({ subscription: true })],
+      })
+      mocks.nativeUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
+      const originalFetch = vi.mocked(fetch).getMockImplementation()!
+      vi.mocked(fetch).mockImplementation(async (url, init) => {
+        if (!String(url).includes('/subscription/upgrade')) return originalFetch(url, init)
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          plan: 'tier-payg',
+          referenceId: 'user-1',
+          customerType: 'user',
+        })
+        return Response.json({ url: `${window.location.origin}/#payg`, redirect: true })
+      })
+      render()
+      const actions = [...container.querySelectorAll<HTMLElement>('button, div')].filter(
+        (element) =>
+          element.textContent === 'Activate PAYG' &&
+          (element.tagName === 'BUTTON' || element.childElementCount === 0)
+      )
+      expect(actions).toHaveLength(2)
+      expect(actions.map((action) => action.tagName).sort()).toEqual(['BUTTON', 'DIV'])
+      for (const [index, action] of actions.entries()) {
+        window.history.replaceState({}, '', '/')
+        expect(action.matches(':disabled')).toBe(false)
+        await act(async () => {
+          action.click()
+          await vi.waitFor(() => expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(index + 1))
+          await mocks.nativeUpgrade.mock.results[index].value
+        })
+        expect(window.location.hash).toBe('#payg')
+      }
+      expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(2)
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.some(([url]) => /api\/billing\/(payg\/activate|portal)/.test(String(url)))
+      ).toBe(false)
+    }
+  )
+
+  it('hides Add Payment Method on an editable default without a subscription or Price', async () => {
+    const current = tier('tier-default', 'Default', 'user', {
+      isDefault: true,
+      monthlyPriceUsd: 0,
+      hasStripeMonthlyPriceId: false,
+      canEditUsageLimit: true,
+    })
+    mocks.publicTiers = [current]
+    const data = { ...personal, isPaid: false, tier: current, hasPaymentMethodOnFile: false }
+    mocks.personalBilling = { data: { ...data, stripeSubscriptionId: null } }
+    render()
+    expect(container.textContent).toContain('Default')
+    expect(container.textContent).not.toContain('Add Payment Method')
+    expect(container.textContent).not.toContain('Activate PAYG')
+
+    mocks.personalBilling = { data }
+    render()
+    const alert = vi.fn()
+    vi.stubGlobal('alert', alert)
+    vi.stubGlobal('fetch', async () => Response.json({}, { status: 500 }))
+    const badge = [...container.querySelectorAll('div')].find(
+      (element) => element.textContent === 'Add Payment Method'
+    )
+    await act(async () => badge!.click())
+    expect(alert).toHaveBeenCalledWith('Failed to open billing portal')
+  })
+
+  it.each(['fetch', 'body'])('ignores team portal cancellation during %s', async (stage) => {
+    const controller = new AbortController()
+    const abort = async () => {
+      controller.abort()
+      controller.signal.throwIfAborted()
+    }
+    vi.stubGlobal('fetch', stage === 'fetch' ? abort : async () => ({ json: abort }))
+    await expect(openBillingPortal('team', controller.signal)).resolves.toBeUndefined()
+    expect(controller.signal.aborted).toBe(true)
+  })
+
+  it('opens subscription settings only when the personal Customer is missing', async () => {
+    const event = vi.fn()
+    const missing = 'Billing customer not found'
+    window.addEventListener('open-settings', event, { once: true })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ error: missing }, { status: 404 }))
+    )
+    await expect(openBillingPortal('team')).rejects.toThrow(missing)
+    expect(event).not.toHaveBeenCalled()
+    await openBillingPortal()
+    expect(event.mock.calls[0][0].detail).toEqual({ tab: 'subscription' })
+  })
+
+  it.each([
+    { type: 'organization', organizationId: 'team' },
+    { type: 'user', userId: 'other' },
+  ])('keeps the $type payer editor on personal billing failure', (billingOwner) => {
+    mocks.personalBilling = null
+    mocks.workspace = { id: 'ws', permissions: 'admin', billingOwner }
+    expect(render()).not.toHaveBeenCalled()
+    expect(container.querySelector('#workspace-billing-owner')).toBeEnabled()
+    expect(container.querySelector('#private-tier-access-code')).toBeNull()
+    for (const change of [
+      { id: 'other' },
+      { permissions: 'write' },
+      { billingOwner: { type: 'user', userId: 'user-1' } },
+    ]) {
+      mocks.workspace = { id: 'ws', permissions: 'admin', billingOwner, ...change }
+      expect(render()).toHaveBeenCalledExactlyOnceWith(false)
+      expect(container.querySelector('#workspace-billing-owner')).toBeNull()
+    }
+  })
 
   it('keeps billing notification changes independent of a saved telemetry opt-out', async () => {
     const userId = 'user-1'
@@ -378,137 +385,33 @@ describe('Subscription billing subject', () => {
     }
   )
 
-  it('uses the exact workspace billing organization while keeping redemption user-scoped', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-
+  it('shows personal billing without workspace or team billing controls', () => {
     render()
-
-    expect(mocks.organizationBillingId).toBe('org-billing')
-    expect(container.textContent).toContain('Organization Pro')
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-  })
-
-  it('uses personal billing when the workspace billing owner is the session user', () => {
-    render()
-
     expect(container.textContent).toContain('Personal Pro')
     expect(container.textContent).not.toContain('Organization Pro')
     expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
   })
 
-  it('does not render keep-previous billing data while the organization owner changes', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-    mocks.organizationBilling = {
-      ...organizationPayload(),
-      organizationId: 'org-previous',
-      subscriptionTier: tier('tier-previous', 'Previous Organization', 'organization'),
-    }
-    mocks.organizationBillingPlaceholder = true
-
-    render()
-
-    expect(container.textContent).not.toContain('Previous Organization')
-    expect(container.textContent).not.toContain('Personal Pro')
-  })
-
-  it('does not substitute viewer billing when another user owns billing', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({ type: 'user', userId: 'user-2' })
-
-    render()
-
-    expect(container.textContent).toContain(
-      "This workspace's billing is managed by another workspace administrator."
-    )
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(container.querySelector('[data-testid="billing-owner-editor"]')).not.toBeNull()
-  })
-
-  it('keeps an inaccessible organization workspace open in repair-only mode', () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-    mocks.organizationBilling = null
-    mocks.organizationBillingError = true
-    const onOpenChange = render()
-
-    expect(container.textContent).toContain('You cannot access this billing organization.')
-    expect(container.querySelector('[data-testid="billing-owner-editor"]')).not.toBeNull()
-    expect(container.textContent).not.toContain('Personal Pro')
-    expect(onOpenChange).not.toHaveBeenCalled()
-  })
-
-  it('offers public and granted-private organization tiers to an unsubscribed organization owner', async () => {
-    mocks.workspaceSettings = workspaceBillingOwner({
-      type: 'organization',
-      organizationId: 'org-billing',
-    })
-    mocks.organizationBilling = {
-      organizationId: 'org-billing',
-      billingEnabled: true,
-      subscriptionTier: null,
-      subscriptionStatus: null,
-      usedSeats: 3,
-      userRole: 'owner',
-    }
+  it('offers only personal public and private tiers', async () => {
     mocks.publicTiers = [
-      catalogTier('tier-personal-public', 'Personal Public', 'user', 0),
-      {
-        ...catalogTier('tier-org-public', 'Organization Public', 'organization', 1),
-        seatMode: 'fixed',
-      },
+      tier('personal', 'Personal Public', 'user'),
+      tier('team', 'Team Public', 'organization', { displayOrder: 1 }),
     ]
     mocks.privateTiers = [
-      {
-        ...catalogTier('tier-org-private', 'Organization Private', 'organization', 2),
-        seatMaximum: 8,
-      },
+      tier('private-personal', 'Personal Private', 'user', { displayOrder: 2, isPublic: false }),
+      tier('private-team', 'Team Private', 'organization', { displayOrder: 3, isPublic: false }),
     ]
-
     render()
-
-    expect(container.textContent).toContain('Organization Public:Change to Organization Public')
-    expect(container.textContent).toContain('Organization Private:Change to Organization Private')
-    expect(container.textContent).not.toContain('Personal Public')
-    expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
-
-    const privatePlan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Organization Private')
-    )
-    expect(privatePlan).toHaveAttribute('data-price', '$12.50')
-    await act(async () => privatePlan?.click())
-    expect(mocks.handleUpgrade).not.toHaveBeenCalled()
-    const dialog = document.querySelector('[role="dialog"]')!
-    const seats = dialog.querySelector('input')!
-    expect(seats).toHaveValue(3)
-    expect(seats).toHaveAttribute('max', '8')
-    expect(dialog).toHaveTextContent('Choose between 3 and 8 seats')
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(seats, '7')
-      seats.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const confirm = Array.from(dialog.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Set Up Team Subscription'
-    )
-    await act(async () => confirm?.click())
-    expect(mocks.handleUpgrade).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'tier-org-private', ownerType: 'organization' }),
-      { organizationId: 'org-billing', seats: 7 }
-    )
-    const fixedPlan = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Organization Public')
-    )
-    await act(async () => fixedPlan?.click())
-    expect(mocks.handleUpgrade).toHaveBeenLastCalledWith(
-      expect.objectContaining({ id: 'tier-org-public' }),
-      { organizationId: 'org-billing', seats: undefined }
+    expect(container.textContent).toContain('Personal Public')
+    expect(container.textContent).toContain('Personal Private')
+    expect(container.textContent).not.toContain('Team Public')
+    expect(container.textContent).not.toContain('Team Private')
+    const card = [...container.querySelectorAll('article')].find((entry) =>
+      entry.textContent?.includes('Personal Private')
+    )!
+    await act(async () => card.querySelector('button')!.click())
+    expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ plan: 'private-personal', customerType: 'user' })
     )
   })
 

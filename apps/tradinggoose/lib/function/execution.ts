@@ -1,11 +1,9 @@
 import { checkServerSideUsageLimits } from '@/lib/billing'
-import { getResolvedBillingSettings, isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
-import {
-  resolveWorkflowBillingContext,
-  resolveWorkspaceBillingContext,
-} from '@/lib/billing/workspace-billing'
+import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
+import { DEFAULT_EXECUTION_TIMEOUT_MS } from '@/lib/execution/constants'
+import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
 import {
   getLocalVmSaturationLimitMessage,
   isLocalVmSaturationLimitError,
@@ -27,9 +25,10 @@ import {
 
 const logger = createLogger('FunctionExecuteAPI')
 
-export type FunctionExecutionPayload = {
+type FunctionExecutionPayload = {
   userId: string
-  requestId?: string
+  executionId?: string
+  pendingExecutionId?: string
   code: string
   params?: Record<string, unknown>
   timeout?: number
@@ -54,66 +53,63 @@ type FunctionExecutionResponseBody = {
   debug?: Record<string, unknown>
 }
 
-export type FunctionExecutionResponse = {
+type FunctionExecutionResponse = {
   statusCode: number
   body: FunctionExecutionResponseBody
-}
-
-function calculateFunctionExecutionCost(params: {
-  executionTimeMs: number
-  functionExecutionChargeUsd: number
-  functionExecutionMultiplier: number
-}): number {
-  const executionSeconds = Math.max(params.executionTimeMs, 0) / 1000
-  const totalCost =
-    Math.max(params.functionExecutionChargeUsd, 0) *
-    executionSeconds *
-    Math.max(params.functionExecutionMultiplier, 0)
-
-  return Number(totalCost.toFixed(6))
 }
 
 export async function executeFunctionRequest(
   payload: FunctionExecutionPayload
 ): Promise<FunctionExecutionResponse> {
-  const requestId = payload.requestId ?? generateRequestId()
+  const requestId = generateRequestId()
   const startTime = Date.now()
   let stdout = ''
   let userCodeStartLine = 3
   let resolvedCode = ''
-  const buildOutput = (result: unknown, executionTime: number, outputStdout = stdout) => ({
-    result,
-    stdout: outputStdout,
-    executionTime,
-  })
-  const respondSuccess = (
-    result: unknown,
-    executionTime: number,
-    outputStdout = stdout
-  ): FunctionExecutionResponse => ({
-    statusCode: 200,
-    body: { success: true, output: buildOutput(result, executionTime, outputStdout) },
-  })
   const respondFailure = (
     error: string,
     executionTime: number,
     status = 500,
-    outputStdout = stdout,
     debug?: Record<string, unknown>
   ): FunctionExecutionResponse => ({
     statusCode: status,
     body: {
       success: false,
       error,
-      output: buildOutput(null, executionTime, outputStdout),
+      output: { result: null, stdout, executionTime },
       ...(debug ? { debug } : {}),
     },
   })
 
-  try {
-    const { DEFAULT_EXECUTION_TIMEOUT_MS } = await import('@/lib/execution/constants')
+  const executionFailure = (error: unknown, executionTime: number, includeStack = false) => {
+    if (isLocalVmSaturationLimitError(error))
+      return respondFailure(
+        getLocalVmSaturationLimitMessage(error),
+        executionTime,
+        error.statusCode
+      )
+    const enhanced = extractEnhancedError(error, userCodeStartLine, resolvedCode)
+    const message = createUserFriendlyErrorMessage(enhanced, resolvedCode)
+    const { line, column, lineContent, name: errorType } = enhanced
+    const details = { line, column, lineContent, errorType }
+    logger.error(`[${requestId}] Enhanced error details`, {
+      originalMessage: enhanced.message,
+      enhancedMessage: message,
+      userCodeStartLine,
+      ...details,
+    })
+    return respondFailure(
+      message,
+      executionTime,
+      500,
+      includeStack ? { ...details, stack: enhanced.stack } : details
+    )
+  }
 
+  try {
     const {
+      userId,
+      executionId,
       code,
       params = {},
       timeout = DEFAULT_EXECUTION_TIMEOUT_MS,
@@ -126,17 +122,17 @@ export async function executeFunctionRequest(
       isCustomTool = false,
       isDeployedContext = true,
     } = payload
-    const e2bUserScope = payload.userId
-
-    const usageCheck = await checkServerSideUsageLimits({
-      userId: payload.userId,
-      workspaceId,
-      workflowId,
+    const scope = { workspaceId, workflowId }
+    const billingContext = await resolveExecutionBillingContext({
+      actorUserId: userId,
+      executionId,
+      ...scope,
     })
+    const usageCheck = await checkServerSideUsageLimits({ userId, billingContext, ...scope })
 
     if (usageCheck.isExceeded) {
       logger.warn(`[${requestId}] Function execution blocked by usage limits`, {
-        userId: payload.userId,
+        userId,
         workflowId,
         currentUsage: usageCheck.currentUsage,
         limit: usageCheck.limit,
@@ -148,8 +144,7 @@ export async function executeFunctionRequest(
       )
     }
 
-    const executionParams = { ...params }
-    executionParams._context = undefined
+    const executionParams = { ...params, _context: undefined }
     const indicatorRuntimeManifest = {
       indicators: [
         ...DEFAULT_INDICATOR_RUNTIME_ENTRIES.map(({ id, pineCode, inputMeta }) => ({
@@ -165,8 +160,7 @@ export async function executeFunctionRequest(
       hasCode: !!code,
       paramsCount: Object.keys(executionParams).length,
       timeout,
-      workflowId,
-      workspaceId,
+      ...scope,
       isCustomTool,
     })
 
@@ -192,179 +186,73 @@ export async function executeFunctionRequest(
       resolvedCode,
       timeout,
       isCustomTool,
-      e2bUserScope,
+      userId,
+      workspaceId,
+      billingContext,
+      pendingExecutionId: payload.pendingExecutionId,
       executionParams,
       envVars,
       contextVariables,
       indicatorRuntimeManifest,
-      onImportExtractionError: (error) => {
-        logger.error('Failed to extract JavaScript imports', { error })
-      },
-      onSandboxResult: ({ sandboxId, stdoutPreview, error }) => {
-        logger.info(`[${requestId}] E2B JS sandbox`, {
-          sandboxId,
-          stdoutPreview,
-          error,
-        })
-      },
+      onImportExtractionError: (error) =>
+        logger.error('Failed to extract JavaScript imports', { error }),
+      onSandboxResult: (result) => logger.info(`[${requestId}] E2B JS sandbox`, result),
       onStdout: (chunk) => {
         stdout += chunk
       },
-      onWarn: (message, meta) => {
-        logger.warn(message, meta)
-      },
-      onError: (message) => {
-        logger.error(`[${requestId}] Code Console Error: ${message}`)
-      },
+      onWarn: (message, meta) => logger.warn(message, meta),
+      onError: (message) => logger.error(`[${requestId}] Code Console Error: ${message}`),
     })
 
-    const runtimeStdout = runtimeExecution.stdout || stdout
-    stdout = runtimeStdout
+    stdout = runtimeExecution.stdout || stdout
     userCodeStartLine = runtimeExecution.userCodeStartLine
-    let functionExecutionCost = 0
-
-    if (await isBillingEnabledForRuntime()) {
-      try {
-        const billingContext = workflowId
-          ? await resolveWorkflowBillingContext({
-              workflowId,
-              actorUserId: payload.userId,
-            })
-          : await resolveWorkspaceBillingContext({
-              workspaceId,
-              actorUserId: payload.userId,
-            })
-        const billingSettings = await getResolvedBillingSettings()
-        functionExecutionCost = calculateFunctionExecutionCost({
-          executionTimeMs: runtimeExecution.executionTime,
-          functionExecutionChargeUsd: billingSettings.functionExecutionChargeUsd,
-          functionExecutionMultiplier: getTierFunctionExecutionMultiplier(billingContext.tier),
-        })
-        if (functionExecutionCost > 0) {
-          await accrueUserUsageCost({
-            userId: payload.userId,
-            workspaceId,
-            workflowId,
-            cost: functionExecutionCost,
-            reason: 'function_execution',
-          })
-        }
-      } catch (billingError) {
-        logger.error(`[${requestId}] Failed to record function execution billing`, {
-          error: billingError,
-          userId: payload.userId,
-          workflowId,
-          workspaceId,
-          executionTime: runtimeExecution.executionTime,
-          runtimeSuccess: runtimeExecution.success,
+    try {
+      const seconds = Math.max(runtimeExecution.executionTime, 0) / 1000
+      const cost = billingContext
+        ? Math.max(billingContext.rates.functionExecutionChargeUsd, 0) *
+          seconds *
+          Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
+        : 0
+      const functionExecutionCost = Number(cost.toFixed(6))
+      if (billingContext && functionExecutionCost > 0) {
+        await accrueUserUsageCost({
+          ...scope,
+          userId,
+          billingContext,
+          cost: functionExecutionCost,
+          reason: 'function_execution',
         })
       }
-    }
-
-    if (!runtimeExecution.success) {
-      logger.warn(`[${requestId}] Function execution failed after runtime attempt`, {
-        engine: runtimeExecution.engine,
+    } catch (error) {
+      logger.error(`[${requestId}] Failed to record function execution billing`, {
+        error,
+        userId,
+        ...scope,
         executionTime: runtimeExecution.executionTime,
-        functionExecutionCost,
-        error: runtimeExecution.error,
+        runtimeSuccess: runtimeExecution.success,
       })
-
-      if ('rawError' in runtimeExecution) {
-        if (isLocalVmSaturationLimitError(runtimeExecution.rawError)) {
-          throw runtimeExecution.rawError
-        }
-
-        const enhancedError = extractEnhancedError(
-          runtimeExecution.rawError,
-          userCodeStartLine,
-          resolvedCode
-        )
-        const userFriendlyErrorMessage = createUserFriendlyErrorMessage(enhancedError, resolvedCode)
-
-        logger.error(`[${requestId}] Enhanced error details`, {
-          originalMessage: runtimeExecution.error,
-          enhancedMessage: userFriendlyErrorMessage,
-          line: enhancedError.line,
-          column: enhancedError.column,
-          lineContent: enhancedError.lineContent,
-          errorType: enhancedError.name,
-          userCodeStartLine,
-          functionExecutionCost,
-        })
-
-        return respondFailure(
-          userFriendlyErrorMessage,
-          runtimeExecution.executionTime,
-          500,
-          runtimeStdout,
-          {
-            line: enhancedError.line,
-            column: enhancedError.column,
-            errorType: enhancedError.name,
-            lineContent: enhancedError.lineContent,
-          }
-        )
-      }
-
-      return respondFailure(
-        runtimeExecution.error || 'Function execution failed',
-        runtimeExecution.executionTime,
-        500,
-        runtimeStdout
-      )
     }
 
-    const executionTime = Date.now() - startTime
-    logger.info(`[${requestId}] Function executed successfully`, {
-      executionTime,
-      engine: runtimeExecution.engine,
-      functionExecutionCost,
-    })
-
-    return respondSuccess(runtimeExecution.result, executionTime)
+    if (!runtimeExecution.success)
+      return 'rawError' in runtimeExecution
+        ? executionFailure(runtimeExecution.rawError, runtimeExecution.executionTime)
+        : respondFailure(runtimeExecution.error, runtimeExecution.executionTime)
+    return {
+      statusCode: 200,
+      body: {
+        success: true,
+        output: { result: runtimeExecution.result, stdout, executionTime: Date.now() - startTime },
+      },
+    }
   } catch (error: any) {
-    if (isLocalVmSaturationLimitError(error)) {
-      return respondFailure(
-        getLocalVmSaturationLimitMessage(error),
-        Date.now() - startTime,
-        error.statusCode
-      )
-    }
-
     const executionTime = Date.now() - startTime
-    const userLineFromError =
-      error && typeof error === 'object' && typeof error.__userCodeStartLine === 'number'
-        ? error.__userCodeStartLine
-        : undefined
-    if (typeof userLineFromError === 'number') {
-      userCodeStartLine = userLineFromError
-    }
-
+    if (error instanceof ExecutionGateError)
+      return respondFailure(error.message, executionTime, error.statusCode)
     logger.error(`[${requestId}] Function execution failed`, {
       error: error.message || 'Unknown error',
       stack: error.stack,
       executionTime,
     })
-
-    const enhancedError = extractEnhancedError(error, userCodeStartLine, resolvedCode)
-    const userFriendlyErrorMessage = createUserFriendlyErrorMessage(enhancedError, resolvedCode)
-
-    logger.error(`[${requestId}] Enhanced error details`, {
-      originalMessage: error.message,
-      enhancedMessage: userFriendlyErrorMessage,
-      line: enhancedError.line,
-      column: enhancedError.column,
-      lineContent: enhancedError.lineContent,
-      errorType: enhancedError.name,
-      userCodeStartLine,
-    })
-
-    return respondFailure(userFriendlyErrorMessage, executionTime, 500, stdout, {
-      line: enhancedError.line,
-      column: enhancedError.column,
-      errorType: enhancedError.name,
-      lineContent: enhancedError.lineContent,
-      stack: enhancedError.stack,
-    })
+    return executionFailure(error, executionTime, true)
   }
 }

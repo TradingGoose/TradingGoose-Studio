@@ -1,5 +1,10 @@
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 
+export function requireBillingLedger<T>(row: T | undefined, reason: string) {
+  if (!row) throw new Error(`Usage billing ledger is missing for ${reason}`)
+  return row
+}
+
 /**
  * Subscription statuses that count as active for billing purposes
  */
@@ -8,6 +13,16 @@ export const BILLING_ENTITLED_SUBSCRIPTION_STATUSES = [
   ...BILLING_ACTIVE_SUBSCRIPTION_STATUSES,
   'past_due',
 ] as const
+
+export const stripeId = (value: string | { id: string } | null | undefined) =>
+  typeof value === 'string' ? value : value?.id
+
+export const isActiveOrTrialing = (status: string | null) =>
+  BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
+
+export function isTerminalSubscription({ status }: { status: string | null }) {
+  return status === 'canceled' || status === 'incomplete_expired'
+}
 
 type ActiveSubscriptionLike =
   | {

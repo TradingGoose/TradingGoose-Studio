@@ -1,3 +1,4 @@
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import {
@@ -10,6 +11,7 @@ import type { ExecutionTrigger, TraceSpan, WorkflowState } from '@/lib/logs/type
 const logger = createLogger('LoggingSession')
 
 export interface SessionStartParams {
+  billingContext?: WorkspaceBillingContext | null
   userId?: string
   workspaceId: string
   workflowState: WorkflowState
@@ -60,6 +62,7 @@ export class LoggingSession {
       workflowState,
       workflowSummary,
       billable: params.billable,
+      billingContext: params.billingContext,
     })
     this.workflowLogId = workflowLog.id
 

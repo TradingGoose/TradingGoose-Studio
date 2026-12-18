@@ -177,11 +177,22 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     f.pinnedActor = 'B'
     f.authorized = status !== 'revoked'
     f.limited = status === 'allowance exhausted'
-    await executeBackgroundExecution({ ...queued, id: queued.pendingExecutionId })
+    const billingContext =
+      status === 'authorized' ? { actorUserId: 'A', scopeId: 'original' } : null
+    await executeBackgroundExecution({
+      ...queued,
+      payload: { ...queued.payload, billingContext },
+      id: queued.pendingExecutionId,
+    })
     expect(f.pin).toHaveBeenCalledOnce() // Dispatch never resolves the replacement key.
-    expect(f.usage).toHaveBeenCalledWith({ userId: 'A', workflowId: 'wf', workspaceId: 'ws' })
+    expect(f.usage).toHaveBeenCalledWith({
+      userId: 'A',
+      workflowId: 'wf',
+      workspaceId: 'ws',
+      billingContext,
+    })
     expect(f.start).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'A', workspaceId: 'ws' })
+      expect.objectContaining({ userId: 'A', workspaceId: 'ws', billingContext })
     )
     if (status === 'authorized') {
       expect(f.access).toHaveBeenCalledWith('ws', 'A')

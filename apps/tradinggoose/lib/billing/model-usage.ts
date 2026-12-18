@@ -2,20 +2,27 @@ import { db } from '@tradinggoose/db'
 import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
-import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import {
   getTierCopilotCostMultiplier,
   getTierWorkflowModelCostMultiplier,
 } from '@/lib/billing/tiers'
-import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import {
-  resolveWorkflowBillingContext,
-  resolveWorkspaceBillingContext,
+  accrueUserUsageCost,
+  checkAndBillOverageThreshold,
+  type UsageTransaction,
+} from '@/lib/billing/usage-accrual'
+import {
+  resolveExecutionBillingContext,
+  restoreBillingContext,
+  type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import type { InferenceFacts } from '@/lib/mastra/result'
 import { type NativeCost, type NativeUsage, resultAccounting } from '@/lib/mastra/usage'
 
+const copilotPurposes = new Set(['copilot', 'title', 'wand'])
+
 export interface ModelUsageScope {
+  billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   funding: 'byok' | 'account'
   workspaceId?: string | null
@@ -25,32 +32,27 @@ export interface ModelUsageScope {
   model: string
   purpose: string
   signal?: AbortSignal
-}
-
-function resolveModelBillingContext(scope: ModelUsageScope) {
-  return scope.workflowId
-    ? resolveWorkflowBillingContext({
-        workflowId: scope.workflowId,
-        actorUserId: scope.actorUserId,
-      })
-    : resolveWorkspaceBillingContext({
-        workspaceId: scope.workspaceId,
-        actorUserId: scope.actorUserId,
-      })
+  claimUsage?: (tx: UsageTransaction, attemptId: string) => Promise<boolean>
 }
 
 export async function assertModelUsageAllowed(scope: ModelUsageScope) {
   scope.signal?.throwIfAborted()
   if (scope.funding === 'byok') return
-  const billingEnabled = await isBillingEnabledForRuntime()
+  scope.billingContext =
+    scope.billingContext === undefined
+      ? await resolveExecutionBillingContext({
+          ...scope,
+          executionId: copilotPurposes.has(scope.purpose) ? undefined : scope.executionId,
+        })
+      : restoreBillingContext(scope.billingContext)
+  const billingContext = scope.billingContext
   scope.signal?.throwIfAborted()
-  if (!billingEnabled) return
-  const billingContext = await resolveModelBillingContext(scope)
-  scope.signal?.throwIfAborted()
+  if (!billingContext) return
   const status = await checkServerSideUsageLimits({
     userId: billingContext.billingUserId,
     workspaceId: scope.workspaceId,
     workflowId: scope.workflowId,
+    billingContext,
   })
   if (status.isExceeded)
     throw Object.assign(new Error(status.message ?? 'Usage allowance exhausted'), { status: 402 })
@@ -62,14 +64,9 @@ async function writeWorkflowModelUsage(
   scope: ModelUsageScope,
   attemptId: string,
   completed?: { usage: NativeUsage; cost: NativeCost }
-): Promise<{ cost: NativeCost; needsSettlement: boolean } | undefined> {
-  if (
-    ['copilot', 'title', 'wand'].includes(scope.purpose) ||
-    !scope.workflowId ||
-    !scope.workspaceId ||
-    !scope.executionId
-  )
-    return
+) {
+  const { workflowId, workspaceId, executionId } = scope
+  if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -77,9 +74,9 @@ async function writeWorkflowModelUsage(
       .where(
         and(
           // Deletion clears the FK, but an admitted attempt still owns its completion.
-          completed ? undefined : eq(workflowExecutionLogs.workflowId, scope.workflowId!),
-          eq(workflowExecutionLogs.workspaceId, scope.workspaceId!),
-          eq(workflowExecutionLogs.executionId, scope.executionId!),
+          completed ? undefined : eq(workflowExecutionLogs.workflowId, workflowId),
+          eq(workflowExecutionLogs.workspaceId, workspaceId),
+          eq(workflowExecutionLogs.executionId, executionId),
           sql`${workflowExecutionLogs.executionData}->'environment'->>'userId' = ${scope.actorUserId}`
         )
       )
@@ -121,12 +118,11 @@ async function writeWorkflowModelUsage(
       .where(eq(workflowExecutionLogs.id, execution.id))
     return { cost, needsSettlement: Boolean(execution.endedAt || data.pause) }
   })
-  if (!completed && !observation)
-    throw new Error('Workflow execution is not accepting model requests')
+  if (!observation) throw new Error('Workflow execution is not accepting model requests')
   // Commit observations before billing: a ledger outage must not erase completed usage.
-  if (observation?.needsSettlement) {
+  if (observation.needsSettlement) {
     const { executionLogger } = await import('@/lib/logs/execution/logger')
-    await executionLogger.settleWorkflowExecutionUsage(scope.executionId)
+    await executionLogger.settleWorkflowExecutionUsage(executionId)
   }
   return observation
 }
@@ -146,8 +142,10 @@ export async function recordModelUsage(
   const observation = await writeWorkflowModelUsage(scope, attemptId, { usage, cost })
   if (observation) return observation.cost
   if (scope.funding === 'byok') return { ...cost, accountCost: null }
-  const copilot = ['copilot', 'title', 'wand'].includes(scope.purpose)
-  if (!(await isBillingEnabledForRuntime())) return cost
+  const copilot = copilotPurposes.has(scope.purpose)
+  const billingContext = scope.billingContext
+  if (billingContext === undefined) throw new Error('Model billing context was not admitted')
+  if (!billingContext) return cost
   if (cost.total !== undefined && (!Number.isFinite(cost.total) || cost.total < 0))
     throw new Error(`Model cost is unavailable for ${scope.model}`)
   const usdCost =
@@ -165,7 +163,6 @@ export async function recordModelUsage(
       : undefined)
   if (tokens !== undefined && (!Number.isSafeInteger(tokens) || tokens < 0))
     throw new Error('Model token usage must be a nonnegative safe integer')
-  const billingContext = await resolveModelBillingContext(scope)
   const multiplier = copilot
     ? getTierCopilotCostMultiplier(billingContext.tier)
     : getTierWorkflowModelCostMultiplier(billingContext.tier)
@@ -173,34 +170,32 @@ export async function recordModelUsage(
   const chargedCost = usdCost === undefined ? 0 : usdCost * multiplier
   if (!Number.isFinite(chargedCost) || chargedCost < 0)
     throw new Error('Model charge must be finite and nonnegative')
-  const accrued = await accrueUserUsageCost({
+  const source = {
     userId: scope.actorUserId,
     workspaceId: scope.workspaceId,
     workflowId: scope.workflowId,
     billingContext,
-    cost: chargedCost,
-    reason: scope.purpose,
-    skipThresholdBilling: usdCost === undefined,
-    extraUpdates: {
-      ...(tokens !== undefined ? { totalTokensUsed: sql`total_tokens_used + ${tokens}` } : {}),
-      ...(copilot
-        ? {
-            ...(usdCost !== undefined
-              ? {
-                  totalCopilotCost: sql`total_copilot_cost + ${chargedCost}`,
-                  currentPeriodCopilotCost: sql`current_period_copilot_cost + ${chargedCost}`,
-                }
-              : {}),
-            totalCopilotCalls: sql`total_copilot_calls + 1`,
-            ...(tokens !== undefined
-              ? { totalCopilotTokens: sql`total_copilot_tokens + ${tokens}` }
-              : {}),
-          }
-        : {}),
-    },
+  }
+  const accrued = await db.transaction(async (tx) => {
+    if (scope.claimUsage && !(await scope.claimUsage(tx, attemptId))) return
+    return accrueUserUsageCost(
+      {
+        ...source,
+        cost: chargedCost,
+        reason: scope.purpose,
+        isCopilotCharge: copilot && usdCost !== undefined,
+        extraUpdates: {
+          ...(tokens !== undefined && { totalTokensUsed: sql`total_tokens_used + ${tokens}` }),
+          ...(copilot && { totalCopilotCalls: sql`total_copilot_calls + 1` }),
+          ...(copilot &&
+            tokens !== undefined && { totalCopilotTokens: sql`total_copilot_tokens + ${tokens}` }),
+        },
+      },
+      tx
+    )
   })
-  if (!accrued) throw new Error('Model usage billing ledger is missing')
   if (usdCost === undefined) return cost
+  await checkAndBillOverageThreshold({ ...source, retained: accrued?.retained })
   const reportedCost = { ...cost, total: chargedCost }
   for (const field of ['input', 'output', 'availableTotal'] as const) {
     const amount = cost[field]

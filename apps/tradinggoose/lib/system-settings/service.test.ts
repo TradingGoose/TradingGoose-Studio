@@ -2,6 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { type CopilotSettings, DEFAULT_COPILOT_SETTINGS } from '@/lib/copilot/settings'
 import { recoverInterruptedDocuments } from '@/lib/knowledge/documents/claim'
 
+const sandboxInfo = vi.hoisted(() => vi.fn())
+const retire = vi.hoisted(() => vi.fn())
+vi.mock('@e2b/code-interpreter', () => ({
+  Sandbox: { getInfo: sandboxInfo },
+  SandboxNotFoundError: class SandboxNotFoundError extends Error {},
+}))
+vi.mock('@/lib/system-services/runtime', () => ({
+  resolveE2BServiceConfig: () => ({ apiKey: 'mock' }),
+}))
+vi.mock('@/lib/execution/execution-concurrency-limit', () => ({}))
+
 const {
   mockEq,
   mockInsert,
@@ -40,6 +51,7 @@ vi.mock('@/lib/knowledge/documents/claim', () => ({
 
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    delete: () => ({ where: retire }),
     select: (...args: unknown[]) => mockSelect(...args),
     insert: (...args: unknown[]) => mockInsert(...args),
     transaction: (...args: unknown[]) => mockTransaction(...args),
@@ -56,10 +68,13 @@ vi.mock('@tradinggoose/db/schema', () => ({
   },
   pendingExecution: {
     id: 'pending_execution.id',
+    source: 'pending_execution.source',
+    updatedAt: 'pending_execution.updated_at',
   },
 }))
 
 vi.mock('drizzle-orm', () => ({
+  and: (...terms: unknown[]) => terms.flat(),
   eq: (left: unknown, right: unknown) => mockEq(left, right),
   sql: (strings: TemplateStringsArray, ...values: unknown[]) => mockSql(strings, ...values),
 }))
@@ -82,9 +97,9 @@ describe('system settings service', () => {
       limit: mockSelectLimit,
       where: mockSelectWhere,
     }))
-    mockSelectWhere.mockImplementation(() => ({
-      limit: mockSelectLimit,
-    }))
+    mockSelectWhere.mockImplementation(({ left }) =>
+      left === 'pending_execution.source' ? [] : { limit: mockSelectLimit }
+    )
     mockSelectLimit.mockResolvedValue([])
     mockInsert.mockImplementation(() => ({
       values: mockInsertValues,
@@ -248,6 +263,41 @@ describe('system settings service', () => {
       ])
 
     await expect(getResolvedSystemSettings()).rejects.toThrow()
+  })
+
+  it('retires only completed or verified-gone E2B owners before locking a mode switch', async () => {
+    const { SandboxNotFoundError } = await import('@e2b/code-interpreter')
+    const owners = new Set(['completed', 'gone', 'live', 'unknown'])
+    const slots = () =>
+      [...owners].map((id) => ({
+        id,
+        source: 'e2b',
+        updatedAt: id === 'completed' ? new Date() : new Date(0),
+        payload: id === 'completed' ? { ownerCompletedAt: 'done' } : { sandboxId: id },
+      }))
+    sandboxInfo.mockImplementation(async (id) => {
+      if (id === 'gone') throw new SandboxNotFoundError(id)
+      if (id === 'unknown') throw new Error(id)
+      return { sandboxId: id }
+    })
+    retire.mockImplementation(([{ right: id }]) => ({
+      returning: () => (owners.delete(id) ? [{ id }] : []),
+    }))
+    mockSelectWhere.mockImplementation(({ left, right }) =>
+      left === 'pending_execution.source' && right === 'e2b' ? slots() : { limit: mockSelectLimit }
+    )
+    const switchMode = () => {
+      mockSelectLimit.mockResolvedValueOnce([]).mockImplementationOnce(slots)
+      return upsertSystemSettings({ triggerDevEnabled: true })
+    }
+    await expect(switchMode()).rejects.toBeInstanceOf(TriggerExecutionBusyError)
+    expect([...owners]).toEqual(['live', 'unknown'])
+    expect(sandboxInfo).toHaveBeenCalledBefore(mockTransactionExecute)
+    expect(mockInsert).not.toHaveBeenCalled()
+    sandboxInfo.mockRejectedValue(new SandboxNotFoundError('gone'))
+    await switchMode()
+    expect(owners.size).toBe(0)
+    expect(mockInsert).toHaveBeenCalledOnce()
   })
 
   it('rejects an execution-mode switch under the lock before writing when work exists', async () => {

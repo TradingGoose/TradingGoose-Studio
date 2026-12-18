@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { getPersonalPaygUiState, shouldOpenBillingPortalForPaygActivationError } from './payg-ui'
+import { getPersonalPaygUiState } from './payg-ui'
 
 describe('getPersonalPaygUiState', () => {
   const base = {
@@ -17,27 +17,24 @@ describe('getPersonalPaygUiState', () => {
       'shows resolve payment for blocked billing',
       { billingBlocked: true },
       {
-        badgeText: 'Resolve Payment',
         primaryAction: 'resolve_payment',
         showBadge: true,
         showUsageLimitControl: false,
       },
     ],
     [
-      'shows add payment method before activation',
+      'opens native Checkout without a saved payment method',
       { hasPaymentMethodOnFile: false, hasStripeSubscription: false, tierCanEditUsageLimit: false },
       {
-        badgeText: 'Add Payment Method',
-        primaryAction: 'add_payment_method',
+        primaryAction: 'activate_payg',
         showBadge: true,
         showUsageLimitControl: false,
       },
     ],
     [
-      'shows activate PAYG once a payment method exists',
+      'opens native Checkout with a saved payment method',
       { hasStripeSubscription: false, tierCanEditUsageLimit: false },
       {
-        badgeText: 'Activate PAYG',
         primaryAction: 'activate_payg',
         showBadge: true,
         showUsageLimitControl: false,
@@ -47,7 +44,6 @@ describe('getPersonalPaygUiState', () => {
       'shows increase limit when usage can be edited',
       { canEditUsageLimit: true },
       {
-        badgeText: 'Increase Limit',
         primaryAction: 'increase_limit',
         showBadge: true,
         showUsageLimitControl: true,
@@ -57,7 +53,6 @@ describe('getPersonalPaygUiState', () => {
       'shows manage billing for fixed Stripe-backed states',
       { subscriptionStatus: 'trialing', tierCanEditUsageLimit: false },
       {
-        badgeText: 'Manage Billing',
         primaryAction: 'manage_billing',
         showBadge: true,
         showUsageLimitControl: false,
@@ -72,7 +67,6 @@ describe('getPersonalPaygUiState', () => {
         tierCanEditUsageLimit: false,
       },
       {
-        badgeText: 'Add Payment Method',
         primaryAction: 'add_payment_method',
         showBadge: false,
         showUsageLimitControl: false,
@@ -80,16 +74,5 @@ describe('getPersonalPaygUiState', () => {
     ],
   ])('%s', (_name, overrides, expected) => {
     expect(getPersonalPaygUiState({ ...base, ...overrides })).toEqual(expected)
-  })
-})
-
-describe('shouldOpenBillingPortalForPaygActivationError', () => {
-  it.each([
-    [402, { error: 'Your card was declined.', code: 'card_declined' }, true],
-    [409, { error: 'No default payment method on file' }, true],
-    [404, { error: 'User not found' }, false],
-    [500, { error: 'Failed to activate PAYG' }, false],
-  ])('returns %s => %s', (status, payload, expected) => {
-    expect(shouldOpenBillingPortalForPaygActivationError(status, payload)).toBe(expected)
   })
 })

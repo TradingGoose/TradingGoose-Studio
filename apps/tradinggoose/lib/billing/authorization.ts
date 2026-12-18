@@ -8,7 +8,8 @@ import type { BillingReference } from '@/lib/billing/tiers'
  */
 export async function authorizeSubscriptionReference(
   userId: string,
-  reference: BillingReference
+  reference: BillingReference,
+  store: Pick<typeof db, 'select'> = db
 ): Promise<boolean> {
   const { referenceId, referenceType } = reference
 
@@ -16,7 +17,7 @@ export async function authorizeSubscriptionReference(
     return referenceId === userId
   }
 
-  const members = await db
+  const members = await store
     .select()
     .from(schema.member)
     .where(and(eq(schema.member.userId, userId), eq(schema.member.organizationId, referenceId)))

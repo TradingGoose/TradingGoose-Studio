@@ -22,6 +22,7 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('AdminBillingTierMutationAPI')
+const conflict = (error: string) => NextResponse.json({ error }, { status: 409 })
 
 export const dynamic = 'force-dynamic'
 
@@ -29,9 +30,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   try {
     const userId = await requireAdminBillingUserId()
     const { stripeConfigured } = await getBillingGateState()
-    if (!stripeConfigured) {
-      return NextResponse.json({ error: ADMIN_BILLING_UNAVAILABLE_ERROR }, { status: 409 })
-    }
+    if (!stripeConfigured) return conflict(ADMIN_BILLING_UNAVAILABLE_ERROR)
     const { id } = await params
     const body = await request.json()
     const parsed = adminBillingTierMutationSchema.safeParse(body)
@@ -65,37 +64,27 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         .from(subscription)
         .where(eq(subscription.billingTierId, id))
       const referencedSubscriptionCount = Number(subscriptionCount)
-      const billingEnabled = await isBillingEnabledForRuntime()
+      const billingEnabled = await isBillingEnabledForRuntime(tx)
 
       if (existingTier.status !== 'draft' && parsed.data.status === 'draft') {
-        return NextResponse.json(
-          { error: 'Only tiers that have never been activated can be drafts.' },
-          { status: 409 }
-        )
+        return conflict('Only tiers that have never been activated can be drafts.')
       }
 
       if (parsed.data.status === 'archived' && (existingTier.isDefault || parsed.data.isDefault)) {
-        return NextResponse.json({ error: 'The default tier cannot be archived' }, { status: 409 })
+        return conflict('The default tier cannot be archived')
       }
 
       if (billingEnabled && existingTier.isDefault && !parsed.data.isDefault) {
-        return NextResponse.json(
-          {
-            error:
-              'Disable billing or assign another active default tier before removing the default tier flag.',
-          },
-          { status: 409 }
+        return conflict(
+          'Disable billing or assign another active default tier before removing the default tier flag.'
         )
       }
 
       if (billingEnabled && parsed.data.isDefault && parsed.data.status !== 'active') {
-        return NextResponse.json(
-          { error: 'The default tier must stay active while billing is enabled.' },
-          { status: 409 }
-        )
+        return conflict('The default tier must stay active while billing is enabled.')
       }
 
-      const structuralFields: Array<keyof typeof existingTier> = [
+      const structuralFields = [
         'ownerType',
         'usageScope',
         'seatMode',
@@ -104,22 +93,17 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         'stripeMonthlyPriceId',
         'stripeYearlyPriceId',
         'stripeProductId',
-      ]
-      const changedStructuralField = structuralFields.find(
-        (field) =>
-          (field === 'monthlyPriceUsd' || field === 'yearlyPriceUsd'
-            ? existingTier[field] === null
-              ? null
-              : Number(existingTier[field])
-            : existingTier[field]) !== (parsed.data as any)[field]
-      )
+      ] as const
+      const changedStructuralField = structuralFields.find((field) => {
+        const current = existingTier[field]
+        if ((field === 'monthlyPriceUsd' || field === 'yearlyPriceUsd') && current !== null)
+          return Number(current) !== parsed.data[field]
+        return current !== parsed.data[field]
+      })
 
       if (existingTier.status !== 'draft' && changedStructuralField) {
-        return NextResponse.json(
-          {
-            error: `Cannot change ${changedStructuralField} after a tier has been activated. Duplicate the tier and archive the old tier instead.`,
-          },
-          { status: 409 }
+        return conflict(
+          `Cannot change ${changedStructuralField} after a tier has been activated. Duplicate the tier and archive the old tier instead.`
         )
       }
 
@@ -129,33 +113,16 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
           parsed.data.asyncRateLimitPerMinute === null ||
           parsed.data.apiEndpointRateLimitPerMinute === null
         ) {
-          return NextResponse.json(
-            { error: 'A tier with subscriptions must keep explicit rate limits configured.' },
-            { status: 409 }
-          )
-        }
-
-        if (parsed.data.includedUsageLimitUsd === null) {
-          return NextResponse.json(
-            { error: 'A tier with subscriptions must keep an included usage limit configured.' },
-            { status: 409 }
-          )
+          return conflict('A tier with subscriptions must keep explicit rate limits configured.')
         }
 
         if (parsed.data.storageLimitGb === null) {
-          return NextResponse.json(
-            { error: 'A tier with subscriptions must keep a storage limit configured.' },
-            { status: 409 }
-          )
+          return conflict('A tier with subscriptions must keep a storage limit configured.')
         }
 
         if (parsed.data.concurrencyLimit === null) {
-          return NextResponse.json(
-            {
-              error:
-                'A tier with subscriptions must keep an execution concurrency limit configured.',
-            },
-            { status: 409 }
+          return conflict(
+            'A tier with subscriptions must keep an execution concurrency limit configured.'
           )
         }
 
@@ -165,23 +132,18 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         ].filter((value): value is string => Boolean(value))
 
         if (zeroedExecutionMultipliers.length > 0) {
-          return NextResponse.json(
-            {
-              error: `A tier with subscriptions cannot set ${zeroedExecutionMultipliers.join(' or ')} to 0. Create a separate free tier if you need zero-cost executions.`,
-            },
-            { status: 409 }
+          return conflict(
+            `A tier with subscriptions cannot set ${zeroedExecutionMultipliers.join(' or ')} to 0. Create a separate free tier if you need zero-cost executions.`
           )
         }
       }
 
+      const values = toBillingTierMutationValues(parsed.data, userId)
       if (parsed.data.isDefault) {
         await tx.update(systemBillingTier).set({ isDefault: false })
       }
 
-      await tx
-        .update(systemBillingTier)
-        .set(toBillingTierMutationValues(parsed.data, userId))
-        .where(eq(systemBillingTier.id, id))
+      await tx.update(systemBillingTier).set(values).where(eq(systemBillingTier.id, id))
 
       return null
     })
@@ -201,14 +163,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     }
 
     if (isPrivateTierAccessCodeConflict(error)) {
-      return NextResponse.json(
-        { error: 'Private tier access code is already in use' },
-        { status: 409 }
-      )
+      return conflict('Private tier access code is already in use')
     }
 
     if (isBillingTierStripeIdentifierError(error)) {
-      return NextResponse.json({ error: error.message }, { status: 409 })
+      return conflict(error.message)
     }
 
     logger.error('Failed to update billing tier', { error })

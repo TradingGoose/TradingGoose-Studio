@@ -78,10 +78,12 @@ vi.mock('@/lib/logs/console/logger', () => ({
 import {
   addVerifiedUserEmailToAudience,
   type EmailType,
+  resolveEmailClients,
   sendBatchEmails,
   sendEmail,
 } from '@/lib/email/mailer'
 import { generateUnsubscribeToken, isUnsubscribed } from '@/lib/email/unsubscribe'
+import { getFromEmailAddress } from '@/lib/email/utils'
 
 describe('mailer', () => {
   const testEmailOptions = {
@@ -152,6 +154,16 @@ describe('mailer', () => {
         html: testEmailOptions.html,
         headers: undefined, // No unsubscribe headers for transactional
       })
+    })
+
+    it('uses prepared transactional mail settings without extra database reads', async () => {
+      const clients = await resolveEmailClients()
+      const from = 'billing@example.com'
+      await sendEmail({ ...testEmailOptions, from, emailType: 'transactional' }, clients)
+      expect(mockSend).toHaveBeenCalledWith(expect.objectContaining({ from }))
+      expect(mockResolveResendServiceConfig).toHaveBeenCalledOnce()
+      expect(mockResolveAzureCommunicationEmailServiceConfig).toHaveBeenCalledOnce()
+      expect(getFromEmailAddress).not.toHaveBeenCalled()
     })
 
     it('should send a marketing email with unsubscribe headers', async () => {

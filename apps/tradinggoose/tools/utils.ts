@@ -1,3 +1,4 @@
+import { functionRequestScope } from '@/tools/function/execute'
 import { tools } from '@/tools/registry'
 import type { ToolConfig } from '@/tools/types'
 
@@ -146,42 +147,20 @@ export function createCustomToolRequestBody(customTool: any) {
       params._context && typeof params._context === 'object'
         ? (params._context as Record<string, unknown>)
         : {}
-    const envVars = params.envVars || {}
-
-    // Get workflow variables from params (passed from execution context)
-    const workflowVariables = params.workflowVariables || {}
-
-    // Get block data and mapping from params (passed from execution context)
-    const blockData = params.blockData || {}
-    const blockNameMapping = params.blockNameMapping || {}
-    const scopedWorkflowId =
-      typeof context.workflowId === 'string' && context.workflowId ? context.workflowId : ''
-    const scopedWorkspaceId =
-      typeof context.workspaceId === 'string' && context.workspaceId ? context.workspaceId : ''
-
-    // Include everything needed for execution
     return {
+      ...functionRequestScope(context),
       code: customTool.code,
-      params: params, // These will be available in the VM context
-      schema: customTool.schema.function.parameters, // For validation
-      envVars: envVars, // Environment variables
-      workflowVariables: workflowVariables, // Workflow variables for <variable.name> resolution
-      blockData: blockData, // Runtime block outputs for <block.field> resolution
-      blockNameMapping: blockNameMapping, // Block name to ID mapping
-      userId: context.userId, // Pass userId for auth context
-      ...(scopedWorkflowId
-        ? { workflowId: scopedWorkflowId }
-        : scopedWorkspaceId
-          ? { workspaceId: scopedWorkspaceId }
-          : {}),
+      params,
+      schema: customTool.schema.function.parameters,
+      envVars: params.envVars || {},
+      workflowVariables: params.workflowVariables || {},
+      blockData: params.blockData || {},
+      blockNameMapping: params.blockNameMapping || {},
       ...(typeof context.workflowLogId === 'string' && context.workflowLogId
         ? { workflowLogId: context.workflowLogId }
         : {}),
       ...(typeof context.submissionSource === 'string' && context.submissionSource
         ? { submissionSource: context.submissionSource }
-        : {}),
-      ...(typeof context.isDeployedContext === 'boolean'
-        ? { isDeployedContext: context.isDeployedContext }
         : {}),
       isCustomTool: true, // Flag to indicate this is a custom tool execution
     }

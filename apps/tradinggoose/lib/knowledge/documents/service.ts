@@ -31,7 +31,10 @@ const LARGE_DOC_CONFIG = {
   MAX_CHUNKS_PER_DOCUMENT: 100000, // Maximum chunks allowed per document
 }
 
-type DocumentProcessingRequestPayload = Omit<DocumentProcessingPayload, 'userId' | 'workspaceId'>
+type DocumentProcessingRequestPayload = Omit<
+  DocumentProcessingPayload,
+  'userId' | 'workspaceId' | 'billingContext'
+>
 type DocumentDeletionTarget = {
   id: string
   knowledgeBaseId: string
@@ -250,6 +253,7 @@ export async function processDocumentAsync(
   const { knowledgeBaseId, documentId, docData, processingOptions } = payload
   const scope: EmbeddingScope = {
     actorUserId: payload.userId,
+    billingContext: payload.billingContext,
     workspaceId: payload.workspaceId,
     signal,
     beforeRequest: () => checkDocumentAttempt(attempt),
