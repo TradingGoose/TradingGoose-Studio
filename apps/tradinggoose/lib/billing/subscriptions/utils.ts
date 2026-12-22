@@ -28,6 +28,9 @@ export const stripeId = (value: string | { id?: string } | null | undefined) =>
 export const isActiveOrTrialing = (status: string | null) =>
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
+export const isEntitled = (status: string | null) =>
+  BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((value) => value === status)
+
 type ActiveSubscriptionLike =
   | {
       status: string | null

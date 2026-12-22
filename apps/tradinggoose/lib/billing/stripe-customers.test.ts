@@ -34,44 +34,90 @@ import {
   personalContext,
   personalPurchase,
   recipients,
+  stripeObject,
   updateEvent,
   upgradeBody,
   welcomeRecipients,
 } from './native-billing.fixture'
 
 describe('native subscription lifecycle', () => {
-  it.each(['unpaid', 'paused'] as const)(
-    'replaces %s PAYG without deletion and settles measured usage on the original contract',
+  it('replaces unpaid PAYG without deletion and settles measured usage on the original contract', async () => {
+    const { native, sub, created, completed } = await checkoutFixture()
+    await native.expectDelivery(completed)
+    const billingContext = await personalContext()
+    const key = usagePeriodKey(billingContext.subscription!)
+    const charge = { billingContext, userId: 'user_123', reason: 'workflow usage' }
+    await accrueUserUsageCost({ ...charge, cost: 3 })
+    sub.status = 'unpaid'
+    await native.expectDelivery(updateEvent(created))
+    expect(contract().stripeSubscriptionId).toBeNull()
+    const originalKey = f.sessions.create.mock.lastCall![1].idempotencyKey
+    f.stripeSubscriptions = [sub]
+    expect((await native.upgrade('user', 1)).status).toBe(200)
+    expect(f.sessions.create.mock.lastCall![1].idempotencyKey).not.toBe(originalKey)
+    const replacement = { ...sub, id: 'sub_new', status: 'active' as const }
+    await native.expectDelivery(completion(replacement))
+    expectNativeSubscription('user', replacement)
+    expect((await personalContext()).subscription).toMatchObject({
+      id: billingContext.subscription!.id,
+      stripeSubscriptionId: replacement.id,
+    })
+    await accrueUserUsageCost({ ...charge, cost: 2 })
+    expect(contract().metadata.usageSettlements[key]).toMatchObject({
+      currentPeriodCost: '5',
+      subscription: {
+        referenceId: 'user_123',
+        stripeSubscriptionId: sub.id,
+        stripeCustomerId: sub.customer,
+      },
+    })
+    expectPersonalBalance('0', '7')
+  })
+
+  it('reuses the open PAYG request while ignoring unrelated subscriptions', async () => {
+    const { native, sub } = await checkoutFixture()
+    const [first, options] = f.sessions.create.mock.lastCall!
+    const unrelated = structuredClone(sub)
+    unrelated.items.data[0].price.id = 'price_other'
+    unrelated.metadata = {}
+    f.stripeSubscriptions = [unrelated, { ...sub, customer: 'cus_other' }]
+    expect((await native.upgrade('user')).status).toBe(200)
+    expect(options?.idempotencyKey).toBeTruthy()
+    expect(f.sessions.create.mock.calls).toEqual([
+      [first, options],
+      [first, options],
+    ])
+  })
+
+  it.each(['active', 'trialing', 'past_due'] as const)(
+    'rejects a second PAYG Checkout while the %s purchase awaits return or webhook',
     async (status) => {
-      const { native, sub, created, completed } = await checkoutFixture()
-      await native.expectDelivery(completed)
-      const billingContext = await personalContext()
-      const key = usagePeriodKey(billingContext.subscription!)
-      const charge = { billingContext, userId: 'user_123', reason: 'workflow usage' }
-      await accrueUserUsageCost({ ...charge, cost: 3 })
-      sub.status = status
-      await native.expectDelivery(updateEvent(created))
+      const { native, sub, completed } = await checkoutFixture()
+      f.stripeSubscriptions = [{ ...sub, status }]
+      expect((await native.upgrade('user')).status).toBe(409)
+      expect(f.sessions.create).toHaveBeenCalledOnce()
       expect(contract().stripeSubscriptionId).toBeNull()
-      expect((await native.upgrade('user', 1)).status).toBe(200)
-      const replacement = { ...sub, id: 'sub_new', status: 'active' as const }
-      await native.expectDelivery(completion(replacement))
-      expectNativeSubscription('user', replacement)
-      expect((await personalContext()).subscription).toMatchObject({
-        id: billingContext.subscription!.id,
-        stripeSubscriptionId: replacement.id,
-      })
-      await accrueUserUsageCost({ ...charge, cost: 2 })
-      expect(contract().metadata.usageSettlements[key]).toMatchObject({
-        currentPeriodCost: '5',
-        subscription: {
-          referenceId: 'user_123',
-          stripeSubscriptionId: sub.id,
-          stripeCustomerId: sub.customer,
-        },
-      })
-      expectPersonalBalance('0', '7')
+      expectPersonalBalance('3', '10')
+      await native.expectDelivery([completed, completed])
+      expectNativeSubscription('user', sub)
+      expect(f.mail).toHaveBeenCalledOnce()
     }
   )
+
+  it('checks the Customer recovered by native PAYG Checkout across billing intervals', async () => {
+    const sub = stripeObject(personalPurchase(true))
+    sub.items.data[0].price.id = 'price_yearly'
+    f.stripeSubscriptions = [sub]
+    f.tables.user[0].emailVerified = true
+    f.customerSearch.mockResolvedValueOnce({
+      data: [{ id: sub.customer, metadata: { userId: 'user_123' } }],
+    })
+    const { upgrade } = await nativeFixture('user_123')
+    expect((await upgrade('user')).status).toBe(409)
+    expect(f.tables.user[0].stripeCustomerId).toBe(sub.customer)
+    expect(f.customerCreate).not.toHaveBeenCalled()
+    expect(f.sessions.create).not.toHaveBeenCalled()
+  })
 
   async function returnedCheckout(payg: boolean) {
     const { native, sub, completed, session } = await checkoutFixture('user', payg)

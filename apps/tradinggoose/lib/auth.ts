@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { sso } from '@better-auth/sso'
 import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
@@ -17,7 +18,7 @@ import type { GenericOAuthConfig } from 'better-auth/plugins/generic-oauth'
 type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 
 import { adminAc, defaultAc, defaultRoles } from 'better-auth/plugins/organization/access'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
 import {
@@ -37,7 +38,11 @@ import { getBetterAuthPlansConfig, teamPlan } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { withPortalConfiguration } from '@/lib/billing/stripe-portal'
-import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
+import {
+  BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
+  isActiveOrTrialing,
+  isEntitled,
+} from '@/lib/billing/subscriptions/utils'
 import { type BillingTierRecord, getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
 import { handleInvoicePayment } from '@/lib/billing/webhooks/invoices'
 import {
@@ -424,9 +429,42 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = d
           store
         )
       },
-      getCheckoutSessionParams: async () => ({
-        params: { allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes },
-      }),
+      getCheckoutSessionParams: async ({ plan, subscription, user }) => {
+        const params = {
+          allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
+        }
+        if (
+          plan.seatPriceId ||
+          subscription.stripeSubscriptionId ||
+          subscription.plan !== plan.name ||
+          !subscription.periodStart
+        )
+          return { params }
+
+        // Better Auth may have just recovered the Customer. A paid PAYG Checkout can
+        // already be live before its return or webhook binds the subscription ID.
+        const customer = user.stripeCustomerId || (await billingCustomerId('user', user.id))
+        if (!customer) throw new APIError('CONFLICT', { message: 'Billing customer is missing' })
+        for await (const sub of client.subscriptions.list({ customer, limit: 100 })) {
+          if (
+            isEntitled(sub.status) &&
+            sub.items.data.some(
+              ({ price }) => price.id === plan.priceId || price.id === plan.annualDiscountPriceId
+            )
+          )
+            throw new APIError('CONFLICT', {
+              message: 'This subscription already exists. Refresh billing to see its status.',
+            })
+        }
+        return {
+          params,
+          options: {
+            idempotencyKey: createHash('sha256')
+              .update(`payg:${subscription.id}:${subscription.periodStart.getTime()}`)
+              .digest('hex'),
+          },
+        }
+      },
       onSubscriptionComplete: initialize,
       onSubscriptionCreated: initialize,
       onSubscriptionUpdate: initialize,
@@ -526,6 +564,16 @@ function organizationPlugin(
 
 const reject = (status: number, error: string) => Response.json({ error }, { status })
 
+async function billingCustomerId(ownerType: BillingTierRecord['ownerType'], referenceId: string) {
+  const account = ownerType === 'organization' ? schema.organization : schema.user
+  const [owner] = await db
+    .select({ stripeCustomerId: account.stripeCustomerId })
+    .from(account)
+    .where(eq(account.id, referenceId))
+    .limit(1)
+  return owner?.stripeCustomerId
+}
+
 function canPurchaseTier(userId: string, tier: BillingTierRecord | null) {
   return (
     tier?.status === 'active' && (tier.isPublic || hasPrivateBillingTierAccess(userId, tier.id))
@@ -584,13 +632,8 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
   if (current?.stripeSubscriptionId) {
     if (!isActiveOrTrialing(current.status))
       return reject(409, 'Resolve the current subscription before changing plans')
-    const account = tier.ownerType === 'organization' ? schema.organization : schema.user
-    const [owner] = await db
-      .select({ stripeCustomerId: account.stripeCustomerId })
-      .from(account)
-      .where(eq(account.id, referenceId))
-      .limit(1)
-    if (!owner?.stripeCustomerId || current.stripeCustomerId !== owner.stripeCustomerId)
+    const customer = await billingCustomerId(tier.ownerType, referenceId)
+    if (!customer || current.stripeCustomerId !== customer)
       return reject(403, 'Subscription billing customer does not match the billing subject')
     body.subscriptionId = current.stripeSubscriptionId
   }
