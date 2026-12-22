@@ -4,28 +4,33 @@ import {
   organization,
   organizationMemberBillingLedger,
   user,
-  userStats,
 } from '@tradinggoose/db/schema'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { getOrganizationBillingLedger } from '@/lib/billing/core/subscription'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierBasePrice,
   getTierUsageAllowanceUsd,
-  parseBillingAmount,
   type SubscriptionWithTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
-import { getOccupiedSeatCount } from '@/lib/billing/validation/seat-management'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('OrganizationBilling')
 
+// ES2023 Intl accepts decimal strings directly. Keep the precision through half-cent rounding.
+const formatCurrency = new Intl.NumberFormat('en-US', {
+  useGrouping: false,
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+}).format as (value: number | string) => string
+
 function roundCurrency(value: number | string): number {
-  return Math.round(Number(value) * 100) / 100
+  return Number(formatCurrency(value))
 }
 
 function getOrganizationMemberBillingLedgers(organizationId: string) {
@@ -36,6 +41,7 @@ function getOrganizationMemberBillingLedgers(organizationId: string) {
       userEmail: user.email,
       currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost,
       lastActive: organizationMemberBillingLedger.lastActive,
+      total: sql<string>`sum(${organizationMemberBillingLedger.currentPeriodCost}) over ()::text`,
     })
     .from(organizationMemberBillingLedger)
     .innerJoin(user, eq(organizationMemberBillingLedger.userId, user.id))
@@ -59,36 +65,28 @@ function getOrganizationMinimumUsageLimitUsd(subscription: SubscriptionWithTier)
   return roundCurrency(getSubscriptionUsageAllowanceUsd(subscription))
 }
 
-/**
- * Get comprehensive organization billing and usage data
- */
+async function readOrganization(id: string) {
+  const [team] = await db.select().from(organization).where(eq(organization.id, id)).limit(1)
+  return team
+}
+
 export async function getOrganizationBillingData(organizationId: string) {
   try {
-    // Get organization info
-    const orgRecord = await db
-      .select()
-      .from(organization)
-      .where(eq(organization.id, organizationId))
-      .limit(1)
-
-    if (orgRecord.length === 0) {
+    const organizationData = await readOrganization(organizationId)
+    if (!organizationData) {
       logger.warn('Organization not found', { organizationId })
       return null
     }
 
-    const organizationData = orgRecord[0]
-
-    const [{ billingEnabled, usageWarningThresholdPercent }, subscription, usedSeats] =
-      await Promise.all([
-        getResolvedBillingSettings(),
-        getOrganizationSubscription(organizationId),
-        getOccupiedSeatCount(organizationId),
-      ])
+    const [{ billingEnabled, usageWarningThresholdPercent }, subscription] = await Promise.all([
+      getResolvedBillingSettings(),
+      getOrganizationSubscription(organizationId),
+    ])
     const billingLedger = await getOrganizationBillingLedger(organizationId, db)
 
     const memberRows: Pick<
       MemberUsageData,
-      'userId' | 'userName' | 'userEmail' | 'role' | 'joinedAt' | 'lastActive'
+      'userId' | 'userName' | 'userEmail' | 'role' | 'joinedAt'
     >[] = await db
       .select({
         userId: member.userId,
@@ -96,11 +94,9 @@ export async function getOrganizationBillingData(organizationId: string) {
         userEmail: user.email,
         role: member.role,
         joinedAt: member.createdAt,
-        lastActive: userStats.lastActive,
       })
       .from(member)
       .innerJoin(user, eq(member.userId, user.id))
-      .leftJoin(userStats, eq(member.userId, userStats.userId))
       .where(eq(member.organizationId, organizationId))
 
     const memberIds = new Set(memberRows.map((row) => row.userId))
@@ -108,12 +104,10 @@ export async function getOrganizationBillingData(organizationId: string) {
     const individual = active?.tier.usageScope === 'individual'
     const memberLedgers =
       !active || individual ? await getOrganizationMemberBillingLedgers(organizationId) : []
-    const usageByUserId = new Map<string, number>()
-    let memberUsage = 0
-    for (const { currentPeriodCost, ...actor } of memberLedgers) {
-      const cost = Number(currentPeriodCost)
-      memberUsage += cost
-      usageByUserId.set(actor.userId, cost)
+    const usageByUserId = new Map<string, Pick<MemberUsageData, 'currentUsage' | 'lastActive'>>()
+    for (const { currentPeriodCost, lastActive, total: _, ...actor } of memberLedgers) {
+      const currentUsage = Number(currentPeriodCost)
+      usageByUserId.set(actor.userId, { currentUsage, lastActive })
       if (!memberIds.has(actor.userId) && subscription?.tier.usageScope !== 'pooled') {
         memberRows.push({ ...actor, role: null, joinedAt: null })
       }
@@ -125,10 +119,11 @@ export async function getOrganizationBillingData(organizationId: string) {
         ? getTierUsageAllowanceUsd(active.tier)
         : 0
     const members: MemberUsageData[] = memberRows.map((row) => {
-      const currentUsage = usageByUserId.get(row.userId) ?? 0
+      const { currentUsage = 0, lastActive = null } = usageByUserId.get(row.userId) ?? {}
       return {
         ...row,
         currentUsage,
+        lastActive,
         usageLimit,
         percentUsed:
           individual && usageLimit > 0 ? roundCurrency((currentUsage / usageLimit) * 100) : 0,
@@ -136,7 +131,10 @@ export async function getOrganizationBillingData(organizationId: string) {
       }
     })
     const totalCurrentUsage =
-      individual || memberLedgers.length ? memberUsage : Number(billingLedger.currentPeriodCost)
+      memberLedgers[0]?.total ?? (individual ? '0' : billingLedger.currentPeriodCost)
+    const [average] = await db.execute<{ amount: string }>(
+      sql`select round(${totalCurrentUsage}::numeric / nullif(${memberIds.size}::numeric,0), 2)::text as amount`
+    )
     const minimumUsageLimit = active ? getOrganizationMinimumUsageLimitUsd(active) : 0
     const totalUsageLimit = !active
       ? usageLimit
@@ -146,19 +144,18 @@ export async function getOrganizationBillingData(organizationId: string) {
     return {
       organizationId,
       organizationName: organizationData.name,
+      billingBlocked: billingEnabled && billingLedger.billingBlocked,
       subscriptionTier: active ? toBillingTierSummary(active.tier) : null,
       subscriptionStatus: active?.status ?? null,
+      billingInterval: active?.billingInterval ?? null,
+      cancelAtPeriodEnd: active?.cancelAtPeriodEnd ?? false,
       seatPriceUsd: active ? roundCurrency(getTierBasePrice(active.tier)) : 0,
-      seatCount: active?.tier.seatCount ?? null,
-      seatMaximum: active?.tier.seatMaximum ?? null,
-      seatMode: active?.tier.seatMode ?? null,
-      totalSeats: active ? Math.max(active.seats ?? active.tier.seatCount ?? 1, 1) : memberIds.size,
-      usedSeats,
+      totalSeats: active?.seats ?? memberIds.size,
       totalCurrentUsage: roundCurrency(totalCurrentUsage),
       totalUsageLimit,
       warningThresholdPercent: active ? usageWarningThresholdPercent : 0,
       minimumUsageLimit,
-      averageUsagePerMember: memberIds.size ? roundCurrency(totalCurrentUsage / memberIds.size) : 0,
+      averageUsagePerMember: Number(average.amount),
       billingPeriodStart: active?.periodStart ?? null,
       billingPeriodEnd: active?.periodEnd ?? null,
       members: members.sort((a, b) => b.currentUsage - a.currentUsage),
@@ -169,7 +166,6 @@ export async function getOrganizationBillingData(organizationId: string) {
       lastPeriodCopilotCost: roundCurrency(billingLedger.lastPeriodCopilotCost),
       totalCost: roundCurrency(billingLedger.totalCost),
       totalCopilotCost: roundCurrency(billingLedger.totalCopilotCost),
-      billingBlocked: active ? billingLedger.billingBlocked : false,
     }
   } catch (error) {
     logger.error('Failed to get organization billing data', { organizationId, error })
@@ -177,26 +173,15 @@ export async function getOrganizationBillingData(organizationId: string) {
   }
 }
 
-/**
- * Update organization usage limit (cap)
- */
 export async function updateOrganizationUsageLimit(
   organizationId: string,
   newLimit: number
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    // Validate the organization exists
-    const orgRecord = await db
-      .select()
-      .from(organization)
-      .where(eq(organization.id, organizationId))
-      .limit(1)
-
-    if (orgRecord.length === 0) {
+    if (!(await readOrganization(organizationId))) {
       return { success: false, error: 'Organization not found' }
     }
 
-    // Get subscription to validate minimum
     const subscription = await getOrganizationSubscription(organizationId)
     if (!subscription) {
       return { success: false, error: 'No active subscription found' }
@@ -218,7 +203,6 @@ export async function updateOrganizationUsageLimit(
 
     const minimumUsageLimit = getOrganizationMinimumUsageLimitUsd(subscription)
 
-    // Validate new limit is not below minimum
     if (newLimit < minimumUsageLimit) {
       return {
         success: false,
@@ -226,12 +210,11 @@ export async function updateOrganizationUsageLimit(
       }
     }
 
-    // Update the organization usage limit
-    // Convert number to string for decimal column
+    parseBillingAmount(newLimit * 100)
     await db
       .update(organization)
       .set({
-        orgUsageLimit: parseBillingAmount(roundCurrency(newLimit)).toFixed(2),
+        orgUsageLimit: formatCurrency(newLimit),
         updatedAt: new Date(),
       })
       .where(eq(organization.id, organizationId))
@@ -268,30 +251,18 @@ export async function hasOrganizationMembership(
   return memberships.length > 0
 }
 
-/**
- * Check if a user is an owner or admin of a specific organization
- *
- * @param userId - The ID of the user to check
- * @param organizationId - The ID of the organization
- * @returns Promise<boolean> - True if the user is an owner or admin of the organization
- */
 export async function isOrganizationOwnerOrAdmin(
   userId: string,
   organizationId: string
 ): Promise<boolean> {
   try {
-    const memberRecord = await db
+    const [membership] = await db
       .select({ role: member.role })
       .from(member)
       .where(and(eq(member.userId, userId), eq(member.organizationId, organizationId)))
       .limit(1)
 
-    if (memberRecord.length === 0) {
-      return false
-    }
-
-    const userRole = memberRecord[0].role
-    return ['owner', 'admin'].includes(userRole)
+    return membership?.role === 'owner' || membership?.role === 'admin'
   } catch (error) {
     logger.error('Error checking organization ownership/admin status:', error)
     return false

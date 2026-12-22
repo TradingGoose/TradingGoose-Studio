@@ -6,6 +6,7 @@ import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import {
   getActiveSubscriptionForReference,
   MissingBillingSubscriptionError,
+  resolveUsageSubscription,
 } from '@/lib/billing/core/subscription'
 import { getResolvedBillingSettings, isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import {
@@ -104,10 +105,11 @@ async function getBillingOwnerSubscription(
     return getOrganizationSubscription(billingOwner.organizationId, store)
   }
 
-  return getActiveSubscriptionForReference(
+  const current = await getActiveSubscriptionForReference(
     { referenceType: 'user', referenceId: billingOwner.userId },
     store
   )
+  return resolveUsageSubscription(current, store)
 }
 
 async function hydrateBillingContext(

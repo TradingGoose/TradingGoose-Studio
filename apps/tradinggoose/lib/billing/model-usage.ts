@@ -6,12 +6,9 @@ import {
   getTierCopilotCostMultiplier,
   getTierWorkflowModelCostMultiplier,
 } from '@/lib/billing/tiers'
+import { accrueUserUsageCost, type UsageTransaction } from '@/lib/billing/usage-accrual'
 import {
-  accrueUserUsageCost,
-  checkAndBillOverageThreshold,
-  type UsageTransaction,
-} from '@/lib/billing/usage-accrual'
-import {
+  admittedWorkflow,
   resolveExecutionBillingContext,
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -67,6 +64,7 @@ async function writeWorkflowModelUsage(
 ) {
   const { workflowId, workspaceId, executionId } = scope
   if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
+  const pendingExecutionId = admittedWorkflow.getStore()?.id
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -95,7 +93,7 @@ async function writeWorkflowModelUsage(
         (previous.cost?.accountCost === null) !== (scope.funding === 'byok'))
     )
       throw new Error('Native workflow usage identity changed')
-    if (previous && Object.hasOwn(previous, 'tokens'))
+    if (previous && (!completed || Object.hasOwn(previous, 'tokens')))
       return { cost: previous.cost!, needsSettlement: Boolean(execution.endedAt || data.pause) }
     const cost: NativeCost = {
       ...(completed?.cost ?? { status: 'unavailable' }),
@@ -104,7 +102,9 @@ async function writeWorkflowModelUsage(
     const facts: InferenceFacts = {
       model: scope.model,
       cost,
-      ...(completed ? { tokens: resultAccounting(completed.usage).tokens } : {}),
+      ...(completed
+        ? { tokens: resultAccounting(completed.usage).tokens }
+        : { pendingExecutionId }),
       generatedFields: completed ? ['model', 'tokens', 'cost'] : ['model', 'cost'],
     }
     await tx
@@ -170,17 +170,14 @@ export async function recordModelUsage(
   const chargedCost = usdCost === undefined ? 0 : usdCost * multiplier
   if (!Number.isFinite(chargedCost) || chargedCost < 0)
     throw new Error('Model charge must be finite and nonnegative')
-  const source = {
-    userId: scope.actorUserId,
-    workspaceId: scope.workspaceId,
-    workflowId: scope.workflowId,
-    billingContext,
-  }
   const accrued = await db.transaction(async (tx) => {
     if (scope.claimUsage && !(await scope.claimUsage(tx, attemptId))) return
     return accrueUserUsageCost(
       {
-        ...source,
+        userId: scope.actorUserId,
+        workspaceId: scope.workspaceId,
+        workflowId: scope.workflowId,
+        billingContext,
         cost: chargedCost,
         reason: scope.purpose,
         isCopilotCharge: copilot && usdCost !== undefined,
@@ -194,8 +191,8 @@ export async function recordModelUsage(
       tx
     )
   })
+  await accrued?.report?.()
   if (usdCost === undefined) return cost
-  await checkAndBillOverageThreshold({ ...source, retained: accrued?.retained })
   const reportedCost = { ...cost, total: chargedCost }
   for (const field of ['input', 'output', 'availableTotal'] as const) {
     const amount = cost[field]

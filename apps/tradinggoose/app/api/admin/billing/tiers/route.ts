@@ -4,8 +4,7 @@ import { NextResponse } from 'next/server'
 import { isPrivateTierAccessCodeConflict } from '@/lib/admin/billing/access-code'
 import { requireAdminBillingUserId } from '@/lib/admin/billing/authorization'
 import {
-  isBillingTierStripeIdentifierError,
-  validateBillingTierStripeCatalog,
+  BillingTierStripeIdentifierError,
   validateBillingTierStripeMutation,
 } from '@/lib/admin/billing/stripe-identifiers'
 import {
@@ -64,9 +63,8 @@ export async function POST(request: Request) {
     }
 
     const tierId = `tier_${crypto.randomUUID()}`
-    const catalogRevision = await validateBillingTierStripeCatalog({ id: tierId, ...parsed.data })
     await db.transaction(async (tx) => {
-      await validateBillingTierStripeMutation(tx, { id: tierId, ...parsed.data }, catalogRevision)
+      await validateBillingTierStripeMutation(tx, { id: tierId, ...parsed.data })
 
       if (parsed.data.isDefault) {
         await tx.update(systemBillingTier).set({ isDefault: false })
@@ -94,7 +92,7 @@ export async function POST(request: Request) {
       )
     }
 
-    if (isBillingTierStripeIdentifierError(error)) {
+    if (error instanceof BillingTierStripeIdentifierError) {
       return NextResponse.json({ error: error.message }, { status: 409 })
     }
 

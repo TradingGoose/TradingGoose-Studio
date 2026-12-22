@@ -74,11 +74,10 @@ vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
 }))
 vi.mock('@/lib/billing/usage-accrual', () => ({
   accrueUserUsageCost: boundary.accept,
-  checkAndBillOverageThreshold: vi.fn(),
 }))
 vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () => true }))
 vi.mock('@/lib/billing/workspace-billing', async (original) => {
-  const { restoreBillingContext } =
+  const { admittedWorkflow, restoreBillingContext } =
     await original<typeof import('@/lib/billing/workspace-billing')>()
   const resolve = async () => ({
     billingUserId: 'authenticated-actor',
@@ -91,6 +90,7 @@ vi.mock('@/lib/billing/workspace-billing', async (original) => {
     resolveWorkspaceBillingContext: resolve,
     resolveWorkflowBillingContext: resolve,
     resolveExecutionBillingContext: resolve,
+    admittedWorkflow,
     restoreBillingContext,
   }
 })

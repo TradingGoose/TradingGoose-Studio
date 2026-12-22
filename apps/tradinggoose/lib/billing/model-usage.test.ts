@@ -34,7 +34,6 @@ const fixture = vi.hoisted(() => ({
   workspace: vi.fn(),
   workflow: vi.fn(),
   transaction: vi.fn(),
-  threshold: vi.fn(),
   execution: vi.fn(),
   personalUsage: vi.fn(),
   organizationLedger: vi.fn(),
@@ -46,11 +45,8 @@ vi.mock('@tradinggoose/db', () => ({
   db: {
     transaction: fixture.transaction,
     select: () => ({
-      from: (table: unknown) => ({
-        where: (query: SQL) => ({
-          limit: () =>
-            table === userStats ? [{ billingBlocked: false }] : fixture.execution(query),
-        }),
+      from: () => ({
+        where: (query: SQL) => ({ limit: () => fixture.execution(query) }),
       }),
     }),
   },
@@ -81,7 +77,8 @@ vi.mock('@/lib/billing/core/usage', () => ({ getUserUsageData: fixture.personalU
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: fixture.limits,
 }))
-vi.mock('@/lib/billing/workspace-billing', () => ({
+vi.mock('@/lib/billing/workspace-billing', async (original) => ({
+  ...(await original<object>()),
   restoreBillingContext: (context: unknown) => context,
   resolveExecutionBillingContext: async (scope: ModelUsageScope) => {
     if (!(await fixture.enabled())) return null
@@ -92,11 +89,6 @@ vi.mock('@/lib/billing/workspace-billing', () => ({
   resolveWorkspaceBillingContext: fixture.workspace,
   resolveWorkflowBillingContext: fixture.workflow,
 }))
-vi.mock('@/lib/billing/usage-accrual', async (original) => ({
-  ...(await original<object>()),
-  checkAndBillOverageThreshold: fixture.threshold,
-}))
-
 async function recordModelUsage(
   scope: ModelUsageScope,
   ...args: Parameters<typeof completeModelUsage> extends [unknown, ...infer Rest] ? Rest : never
@@ -162,13 +154,13 @@ beforeEach(() => {
   fixture.limits.mockResolvedValue({ isExceeded: false })
   fixture.workspace.mockResolvedValue(context())
   fixture.workflow.mockResolvedValue(context())
-  fixture.threshold.mockResolvedValue(undefined)
   fixture.execution.mockReset().mockResolvedValue([])
   fixture.personalUsage.mockReset()
   fixture.organizationLedger.mockReset()
   fixture.memberLedger.mockReset()
   fixture.transaction.mockImplementation(async (operation) =>
     operation({
+      execute: async () => [{ cap: '100', exceeded: false }],
       insert: () => ({ values: () => ({ onConflictDoNothing: async () => {} }) }),
       select: () => ({
         from: (table: unknown) => ({
@@ -192,7 +184,7 @@ beforeEach(() => {
                   return fixture
                     .memberLedger(...parameters(query))
                     .then((row: unknown) => resolve([row]))
-                resolve([])
+                resolve([{ cap: '100' }])
               },
             }
           },
@@ -431,23 +423,14 @@ it.each(['copilot', 'title', 'wand'])(
     expect(parameters(write.where)).toEqual(['owner'])
     expect(parameters(write.values.totalTokensUsed)).toEqual([15])
     expect(parameters(write.values.totalCopilotTokens)).toEqual([15])
-    expect(fixture.threshold).toHaveBeenCalledExactlyOnceWith({
-      retained: false,
-      billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
-      userId: 'actor',
-      workspaceId: 'workspace',
-      workflowId: undefined,
-    })
   }
 )
 
 it('settles a repeated attempt after commit without repeating its cost or counters', async () => {
   const claimUsage = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
   const record = () => recordModelUsage({ ...scope, claimUsage }, usage, cost, 'run:attempt')
-  fixture.threshold.mockRejectedValueOnce(new Error('Settlement failed'))
-  await expect(record()).rejects.toThrow('Settlement failed')
+  await record()
   expect(await record()).toEqual({ ...cost, total: 3.75 })
-  expect(fixture.threshold).toHaveBeenCalledTimes(2)
   expectCopilotCost(3.75)
   expect(parameters(fixture.writes[0].values.totalCopilotTokens)).toEqual([15])
   expect(dialect.sqlToQuery(fixture.writes[0].values.totalCopilotCalls).sql).toBe(
@@ -502,7 +485,6 @@ it.each(['log', 'attempt'])('never charges directly if the owned %s disappears',
     'Workflow execution is not accepting model requests'
   )
   expect(fixture.writes).toHaveLength(0)
-  expect(fixture.threshold).not.toHaveBeenCalled()
 })
 
 it.each([{ total: 0, status: 'reported' as const }, { total: 0 }, { total: 1.25 }])(
@@ -533,7 +515,6 @@ it.each(
     expect(dialect.sqlToQuery(write.values.totalCopilotCalls).sql).toBe('total_copilot_calls + 1')
     expect(write.values).not.toHaveProperty('totalCopilotCost')
     expect(write.values).not.toHaveProperty('currentPeriodCopilotCost')
-    expect(fixture.threshold).not.toHaveBeenCalled()
   }
 )
 
@@ -653,7 +634,6 @@ it('does not claim an account charge when its required ledger is missing', async
   )
   await expect(recordModelUsage(scope, usage, cost)).rejects.toThrow('billing ledger is missing')
   expect(fixture.writes).toEqual([])
-  expect(fixture.threshold).not.toHaveBeenCalled()
 })
 
 it('rejects usage-limit exhaustion for the resolved scope before model admission', async () => {
@@ -673,10 +653,33 @@ describe('native inference admission through the existing usage monitor', () => 
       './calculations/usage-monitor'
     )
     fixture.limits.mockImplementation(monitor.checkServerSideUsageLimits)
-    fixture.personalUsage.mockResolvedValue({ currentUsage: 0, limit: 100, percentUsed: 0 })
+    fixture.personalUsage.mockResolvedValue({ currentUsage: 0, limit: 100, isExceeded: false })
     fixture.organizationLedger.mockResolvedValue({ currentPeriodCost: 0, billingBlocked: false })
     fixture.memberLedger.mockResolvedValue({ currentPeriodCost: 0 })
   })
+
+  it.each(['organization', 'organization_member'] as const)(
+    'refuses %s inference before provider contact when team billing is blocked',
+    async (scopeType) => {
+      fixture.workspace.mockResolvedValue(
+        context({
+          billingUserId: 'actor',
+          billingOwner: { type: 'organization', organizationId: 'org' },
+          scopeId: 'org',
+          scopeType,
+        })
+      )
+      fixture.organizationLedger.mockResolvedValue({ currentPeriodCost: 4, billingBlocked: true })
+      const native = await nativeGeneration(scope, 'stream')
+      await expect(native.run()).rejects.toThrow()
+      await expect(native.accounting.verifyComplete()).rejects.toMatchObject({
+        status: 402,
+        message: expect.stringContaining('payment method'),
+      })
+      expect(native.contact).not.toHaveBeenCalled()
+      expect(fixture.writes).toHaveLength(0)
+    }
+  )
 
   it('charges a local document to its admitted payer and enforces spending before another embedding', async () => {
     const fetch = nativeEmbeddingTransport()
@@ -711,7 +714,7 @@ describe('native inference admission through the existing usage monitor', () => 
     expect(parameters(write.where)).toEqual(['owner'])
     expect(parameters(write.values.currentPeriodCost)[0]).toBeGreaterThan(0)
     expect(parameters(write.values.totalTokensUsed)).toEqual([3])
-    fixture.personalUsage.mockResolvedValueOnce({ currentUsage: 100, limit: 100, percentUsed: 100 })
+    fixture.personalUsage.mockResolvedValueOnce({ currentUsage: 100, limit: 100, isExceeded: true })
     await expect(run('second')).rejects.toMatchObject({ status: 402 })
     expect(fixture.limits).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'owner', billingContext })
@@ -728,7 +731,7 @@ describe('native inference admission through the existing usage monitor', () => 
     fixture.personalUsage.mockImplementation(async (userId: string) => ({
       currentUsage: userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage,
       limit: 100,
-      percentUsed: userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage,
+      isExceeded: (userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage) >= 100,
     }))
     if (scenario.exceeded) {
       const native = await nativeGeneration(scope, 'stream')
@@ -740,13 +743,6 @@ describe('native inference admission through the existing usage monitor', () => 
       await assertModelUsageAllowed(scope)
       await recordModelUsage(scope, usage, cost)
       expect(parameters(fixture.writes[0].where)).toEqual(['owner'])
-      expect(fixture.threshold).toHaveBeenCalledWith({
-        retained: false,
-        billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
-        userId: 'actor',
-        workspaceId: 'workspace',
-        workflowId: undefined,
-      })
     }
     expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner')
     expect(fixture.workspace).toHaveBeenCalledWith({

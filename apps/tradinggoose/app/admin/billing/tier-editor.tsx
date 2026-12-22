@@ -45,7 +45,6 @@ export const DEFAULT_TIER_EDITOR_SECTIONS = {
   general: true,
   pricing: true,
   access: true,
-  seats: false,
   limits: true,
   metering: false,
 } as const
@@ -60,10 +59,7 @@ type TierSectionSummary = {
   status: 'ready' | 'review' | 'optional'
 }
 
-type TierDerivedAccessFields = Pick<
-  AdminBillingTierSnapshot,
-  'ownerType' | 'usageScope' | 'seatMode'
->
+type TierDerivedAccessFields = Pick<AdminBillingTierSnapshot, 'ownerType' | 'usageScope'>
 type TierCommerceLabel = 'free' | 'self-serve' | 'contact-sales'
 
 type BillingBreadcrumbItem = {
@@ -88,12 +84,6 @@ const getTierUsageScopeOptions = (copy: AdminBillingCopy) =>
   [
     { value: 'individual', label: copy.usageScopes.individual },
     { value: 'pooled', label: copy.usageScopes.pooled },
-  ] as const
-
-const getTierSeatModeOptions = (copy: AdminBillingCopy) =>
-  [
-    { value: 'fixed', label: copy.seatModes.fixed },
-    { value: 'adjustable', label: copy.seatModes.adjustable },
   ] as const
 
 export function BillingBreadcrumbs({ items }: { items: BillingBreadcrumbItem[] }) {
@@ -148,10 +138,9 @@ function normalizeTierAccessFields(
     return {
       ownerType: 'organization',
       usageScope: fields.usageScope === 'pooled' ? 'pooled' : 'individual',
-      seatMode: fields.seatMode === 'adjustable' ? 'adjustable' : 'fixed',
     }
   }
-  return { ownerType: 'user', usageScope: 'individual', seatMode: 'fixed' }
+  return { ownerType: 'user', usageScope: 'individual' }
 }
 
 function getTierCommerceLabel(defaults: {
@@ -209,7 +198,6 @@ function readTierFields<T>(
     ...normalizeTierAccessFields({
       ownerType: text('ownerType'),
       usageScope: text('usageScope'),
-      seatMode: text('seatMode'),
     }),
     monthlyPriceUsd: number('monthlyPriceUsd'),
     yearlyPriceUsd: number('yearlyPriceUsd'),
@@ -217,8 +205,6 @@ function readTierFields<T>(
     storageLimitGb: number('storageLimitGb'),
     concurrencyLimit: number('concurrencyLimit'),
     workflowExecutionTimeLimitSeconds: number('workflowExecutionTimeLimitSeconds'),
-    seatCount: number('seatCount'),
-    seatMaximum: number('seatMaximum'),
     stripeMonthlyPriceId: text('stripeMonthlyPriceId'),
     stripeYearlyPriceId: text('stripeYearlyPriceId'),
     stripeProductId: text('stripeProductId'),
@@ -334,28 +320,14 @@ function getTierSectionSummaries(
     ]) || null
 
   const accessMissing = [
-    defaults.isDefault &&
-    (defaults.ownerType !== 'user' ||
-      defaults.usageScope !== 'individual' ||
-      defaults.seatMode !== 'fixed')
+    defaults.isDefault && (defaults.ownerType !== 'user' || defaults.usageScope !== 'individual')
       ? copy.editor.summaries.defaultTierMustBePublicPlan
       : null,
     defaults.ownerType === 'user' && defaults.usageScope !== 'individual'
       ? copy.editor.summaries.userTiersIndividualUsage
       : null,
-    defaults.ownerType === 'user' && defaults.seatMode !== 'fixed'
-      ? copy.editor.summaries.userTiersFixedSeats
-      : null,
     defaults.ownerType === 'user' && defaults.canConfigureSso
       ? copy.editor.summaries.userTiersNoSso
-      : null,
-    defaults.ownerType === 'organization' && !isFilled(defaults.seatCount)
-      ? copy.editor.summaries.orgSeatCountRequired
-      : null,
-    defaults.ownerType === 'organization' &&
-    defaults.seatMode === 'fixed' &&
-    isFilled(defaults.seatMaximum)
-      ? copy.editor.summaries.fixedOrgNoSeatCap
       : null,
   ].filter((value): value is string => Boolean(value))
 
@@ -375,18 +347,6 @@ function getTierSectionSummaries(
       ? copy.editor.summaries.freeTiersNoRecurring
       : null,
   ].filter((value): value is string => Boolean(value))
-
-  const seatsMissing =
-    defaults.ownerType !== 'organization'
-      ? []
-      : [!isFilled(defaults.seatCount) ? copy.editor.seats.seatCount : null].filter(
-          (value): value is string => Boolean(value)
-        )
-
-  const seatRangeInvalid =
-    isFilled(defaults.seatCount) &&
-    isFilled(defaults.seatMaximum) &&
-    Number(defaults.seatMaximum) < Number(defaults.seatCount)
 
   const { count: configuredLimitCount, total: configuredLimitTotal } =
     getConfiguredLimitSummary(defaults)
@@ -451,9 +411,6 @@ function getTierSectionSummaries(
         formatTemplate(copy.usageScopes.usageLabel, {
           scope: copy.usageScopes[defaults.usageScope],
         }),
-        formatTemplate(copy.seatModes.seatBillingLabel, {
-          mode: copy.seatModes[defaults.seatMode],
-        }),
         defaults.canEditUsageLimit
           ? copy.editor.summaries.editableUsageCap
           : copy.editor.summaries.fixedUsageCap,
@@ -497,36 +454,6 @@ function getTierSectionSummaries(
             ? 'optional'
             : 'review'
           : pricingMissing.length === 0
-            ? 'ready'
-            : 'review',
-    },
-    seats: {
-      preview:
-        defaults.ownerType !== 'organization'
-          ? copy.editor.summaries.userTiersNoOrgSeats
-          : defaults.seatMode === 'fixed'
-            ? joinPreviewParts([
-                isFilled(defaults.seatCount)
-                  ? formatTemplate(copy.commerce.fixedSeatsCount, { count: defaults.seatCount })
-                  : copy.commerce.seatCountUnset,
-                copy.commerce.noSelfServeSeatChanges,
-              ])
-            : joinPreviewParts([
-                isFilled(defaults.seatCount)
-                  ? formatTemplate(copy.commerce.baseSeatsCount, { count: defaults.seatCount })
-                  : copy.commerce.seatCountUnset,
-                isFilled(defaults.seatMaximum)
-                  ? formatTemplate(copy.commerce.maxSeatsCount, { count: defaults.seatMaximum })
-                  : copy.commerce.unlimitedSeats,
-              ]),
-      missing: formatMissingMessage(
-        copy,
-        seatRangeInvalid ? [...seatsMissing, copy.editor.summaries.seatMaxAboveCount] : seatsMissing
-      ),
-      status:
-        defaults.ownerType !== 'organization'
-          ? 'optional'
-          : seatsMissing.length === 0 && !seatRangeInvalid
             ? 'ready'
             : 'review',
     },
@@ -850,7 +777,6 @@ export function TierEditorFormSurface({
   const tierStatusOptions = getTierStatusOptions(copy, !structuralIdentityLocked)
   const tierOwnerTypeOptions = getTierOwnerTypeOptions(copy)
   const tierUsageScopeOptions = getTierUsageScopeOptions(copy)
-  const tierSeatModeOptions = getTierSeatModeOptions(copy)
 
   function handleAccessFieldChange(field: keyof TierDerivedAccessFields, value: string) {
     onPreviewChange((current) => ({
@@ -1144,7 +1070,7 @@ export function TierEditorFormSurface({
               onOpenChange={(open) => onSectionStateChange('access', open)}
               statusLabels={copy.editor.sectionStatuses}
             >
-              <div className='grid gap-4 md:grid-cols-2 xl:grid-cols-3'>
+              <div className='grid gap-4 md:grid-cols-2'>
                 <SelectField
                   id='ownerType'
                   name='ownerType'
@@ -1165,16 +1091,6 @@ export function TierEditorFormSurface({
                   disabled={structuralIdentityLocked || previewValues.ownerType === 'user'}
                   onValueChange={(value) => handleAccessFieldChange('usageScope', value)}
                 />
-                <SelectField
-                  id='seatMode'
-                  name='seatMode'
-                  label={copy.editor.access.seatMode}
-                  value={previewValues.seatMode}
-                  options={tierSeatModeOptions}
-                  hint={copy.editor.access.seatModeHint}
-                  disabled={structuralIdentityLocked || previewValues.ownerType === 'user'}
-                  onValueChange={(value) => handleAccessFieldChange('seatMode', value)}
-                />
                 <SwitchField
                   id='canEditUsageLimit'
                   name='canEditUsageLimit'
@@ -1191,53 +1107,6 @@ export function TierEditorFormSurface({
                 />
               </div>
             </TierFormSection>
-
-            {previewValues.ownerType === 'organization' ? (
-              <TierFormSection
-                sectionId='seats'
-                title={copy.editor.sections.seats}
-                summary={sectionSummaries.seats}
-                open={sectionState.seats}
-                onOpenChange={(open) => onSectionStateChange('seats', open)}
-                statusLabels={copy.editor.sectionStatuses}
-              >
-                <div className='grid gap-4 md:grid-cols-2'>
-                  <FieldShell
-                    id='seatCount'
-                    label={copy.editor.seats.seatCount}
-                    hint={copy.editor.seats.seatCountHint}
-                    optionalLabel={copy.editor.optional}
-                    defaultBlankHint={copy.editor.defaultBlankHint}
-                  >
-                    <Input
-                      id='seatCount'
-                      name='seatCount'
-                      aria-labelledby='seatCount-label'
-                      type='number'
-                      defaultValue={initialValues.seatCount}
-                    />
-                  </FieldShell>
-                  <FieldShell
-                    id='seatMaximum'
-                    label={copy.editor.seats.seatMaximum}
-                    hint={copy.editor.seats.seatMaximumHint}
-                    nullable
-                    blankHint={copy.editor.seats.seatMaximumBlank}
-                    optionalLabel={copy.editor.optional}
-                    defaultBlankHint={copy.editor.defaultBlankHint}
-                  >
-                    <Input
-                      id='seatMaximum'
-                      name='seatMaximum'
-                      aria-labelledby='seatMaximum-label'
-                      type='number'
-                      defaultValue={initialValues.seatMaximum}
-                      disabled={previewValues.seatMode !== 'adjustable'}
-                    />
-                  </FieldShell>
-                </div>
-              </TierFormSection>
-            ) : null}
 
             <TierFormSection
               sectionId='limits'
@@ -1517,19 +1386,10 @@ export function TierEditorHeaderCenter({
   previewValues: TierFormDefaults
   extraStats?: Array<{ label: string; value: string }>
 }) {
-  const summaries = getTierSectionSummaries(previewValues, locale, copy)
-  const visibleSectionSummaries = (
-    previewValues.ownerType === 'organization'
-      ? Object.entries(summaries)
-      : Object.entries(summaries).filter(([sectionId]) => sectionId !== 'seats')
-  ).map(([, summary]) => summary)
-  const readyCount = visibleSectionSummaries.filter((summary) => summary.status === 'ready').length
-  const reviewCount = visibleSectionSummaries.filter(
-    (summary) => summary.status === 'review'
-  ).length
-  const optionalCount = visibleSectionSummaries.filter(
-    (summary) => summary.status === 'optional'
-  ).length
+  const sections = Object.values(getTierSectionSummaries(previewValues, locale, copy))
+  const readyCount = sections.filter((summary) => summary.status === 'ready').length
+  const reviewCount = sections.filter((summary) => summary.status === 'review').length
+  const optionalCount = sections.filter((summary) => summary.status === 'optional').length
   const stats = [
     { label: copy.editor.sectionStatuses.ready, value: String(readyCount) },
     { label: copy.editor.sectionStatuses.review, value: String(reviewCount) },

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { getActiveSubscriptionForReference } from '@/lib/billing/core/subscription'
+import { getPersonalEffectiveSubscription } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -74,12 +74,7 @@ export async function checkApiEndpointRateLimit(
       }
     }
 
-    const subscription = await getActiveSubscriptionForReference({
-      referenceType: 'user',
-      referenceId: userId,
-    })
-    if (!subscription?.tier)
-      throw new Error('No active personal subscription for API rate limiting')
+    const subscription = await getPersonalEffectiveSubscription(userId)
     const billingScope = getApiEndpointRateLimitScope(userId, endpoint)
 
     const result = await rateLimiter.checkRateLimitWithSubscription(

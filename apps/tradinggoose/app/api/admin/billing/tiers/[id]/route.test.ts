@@ -44,9 +44,8 @@ vi.mock('@tradinggoose/db', () => ({ db: { transaction: f.transaction } }))
 vi.mock('@/lib/admin/billing/authorization', () => ({
   requireAdminBillingUserId: async () => 'admin',
 }))
-vi.mock('@/lib/admin/billing/stripe-identifiers', () => ({
-  isBillingTierStripeIdentifierError: () => false,
-  validateBillingTierStripeCatalog: vi.fn(),
+vi.mock('@/lib/admin/billing/stripe-identifiers', async (original) => ({
+  ...(await original<object>()),
   validateBillingTierStripeMutation: f.tier,
 }))
 vi.mock('@/lib/billing/settings', () => ({
@@ -78,11 +77,8 @@ const tier = {
   ...personal,
   ownerType: 'organization',
   usageScope: 'pooled',
-  seatMode: 'adjustable',
   monthlyPriceUsd: 49,
   yearlyPriceUsd: 499,
-  seatCount: 5,
-  seatMaximum: 20,
   stripeYearlyPriceId: 'price_yearly',
   canConfigureSso: true,
   pricingFeatures: [{ icon: 'headphones', text: 'Priority support' }],
@@ -164,11 +160,20 @@ describe('Admin billing tiers', () => {
     )
   })
 
-  it('updates configured seat limits and allowance without rewriting subscriptions', async () => {
-    const edit = { seatCount: 6, seatMaximum: 10, includedUsageLimitUsd: 50 }
-    expect((await saveTier(edit)).status).toBe(200)
-    expect(f.update).toHaveBeenCalledExactlyOnceWith(systemBillingTier)
-  })
+  it.each(['POST', 'PATCH'])(
+    '%s derives team seat settings from membership billing',
+    async (method) => {
+      const edit = { seatMode: 'fixed', seatCount: 6, seatMaximum: 10, includedUsageLimitUsd: 50 }
+      expect((await saveTier(edit, 'tier-pro', method)).status).toBe(method === 'POST' ? 201 : 200)
+      expect(f.set.mock.calls[0][0]).toMatchObject({
+        seatMode: 'adjustable',
+        seatCount: 1,
+        seatMaximum: null,
+        includedUsageLimitUsd: '50',
+      })
+      if (method === 'PATCH') expect(f.update).toHaveBeenCalledExactlyOnceWith(systemBillingTier)
+    }
+  )
 
   it.each(['existing', 'new'])('does not archive the %s default tier', async (kind) => {
     const existing = kind === 'existing'
@@ -193,7 +198,12 @@ describe('Admin billing tiers', () => {
         stripeSubscriptionId: null,
         periodStart: new Date(),
       }
-      const stats = { currentPeriodCost: 2, grantedOnboardingAllowanceUsd: '7' }
+      const stats = {
+        currentPeriodCost: '2',
+        currentPeriodCopilotCost: '0',
+        billedOverageThisPeriod: '0',
+        grantedOnboardingAllowanceUsd: '7',
+      }
       data.set(userStats, stats)
       data.set(subscription, row)
       data.set(systemBillingTier, { ...personal, id: 'old', stripeMonthlyPriceId: 'price_old' })
@@ -205,7 +215,12 @@ describe('Admin billing tiers', () => {
       const response = await saveTier(personal, 'replacement', method)
       expect(response.status).toBe(method === 'POST' ? 201 : 200)
       const [[clear], [selected]] = f.set.mock.calls
-      expect(selected.isDefault).toBe(true)
+      expect(selected).toMatchObject({
+        isDefault: true,
+        seatMode: 'fixed',
+        seatCount: null,
+        seatMaximum: null,
+      })
       expect(f.set).toHaveBeenCalledTimes(2)
       data.set(systemBillingTier, { ...before.tier, ...clear })
 
@@ -215,7 +230,7 @@ describe('Admin billing tiers', () => {
       f.where.mockReturnValue({
         returning: () => {
           const { params } = new PgDialect().sqlToQuery(f.set.mock.lastCall![0].currentPeriodCost)
-          stats.currentPeriodCost += Number(params[0])
+          stats.currentPeriodCost = String(Number(stats.currentPeriodCost) + Number(params[0]))
           return [stats]
         },
       })
@@ -224,11 +239,13 @@ describe('Admin billing tiers', () => {
       expect(getSubscribedPersonalUsageMinimumLimit({ subscription: sub, ...stats })).toBe(7)
       const next = await closeUsagePeriod(sub, tx)
       expect(next.usageSettlements![usagePeriodKey(before.subscription!)]).toMatchObject({
-        settled: true,
-        onboardingAllowanceUsd: 7,
-        currentPeriodCost: 4,
+        onboardingAllowanceUsd: '7',
+        currentPeriodCost: '4',
       })
-      expect(f.set.mock.lastCall![0]).toMatchObject({ grantedOnboardingAllowanceUsd: '3' })
+      const reset = f.set.mock.calls.find(([values]) => values.lastPeriodCost === '4')![0]
+      expect(new PgDialect().sqlToQuery(reset.grantedOnboardingAllowanceUsd).sql).toBe(
+        'greatest(0, "user_stats"."granted_onboarding_allowance_usd" - "user_stats"."current_period_cost")'
+      )
 
       data.delete(subscription)
       const replacement = { id: 'replacement', ...selected }

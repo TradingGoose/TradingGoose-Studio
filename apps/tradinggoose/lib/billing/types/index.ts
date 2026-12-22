@@ -6,6 +6,7 @@ import type { BillingTierFeature } from '@tradinggoose/db/schema'
  */
 
 export interface UsageData {
+  billingBlocked: boolean
   currentUsage: number
   limit: number
   percentUsed: number

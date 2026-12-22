@@ -5,24 +5,22 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { type BillingTierRecord, toBillingTierSummary } from '../tiers'
 import {
   getActiveSubscriptionForReference,
-  getConfiguredPersonalUsageLimit,
   getPersonalBillingSnapshot,
   getSubscribedPersonalUsageMinimumLimit,
-  getSubscriptionByStripeSubscriptionId,
+  personalCap,
 } from './subscription'
 
 const f = vi.hoisted(() => ({
   rows: [] as any[][],
   writes: [] as { values: any; target: unknown }[],
   settings: vi.fn(),
-  where: vi.fn(),
 }))
 vi.mock('@tradinggoose/db', () => {
   const db = {
     select: () => {
       const q: any = Promise.resolve(f.rows.shift() ?? [])
       q.from = q.for = q.limit = q.orderBy = () => q
-      q.where = f.where.mockReturnValue(q)
+      q.where = () => q
       return q
     },
     insert: () => ({
@@ -54,8 +52,15 @@ it.each([25, 18, 0])('keeps the default tier from replenishing a $%s grant', (gr
     subscription: { ...restored, tier } as any,
     grantedOnboardingAllowanceUsd: String(grant),
   })
-  expect(getConfiguredPersonalUsageLimit(String(grant), minimum)).toBe(grant)
-  expect(getConfiguredPersonalUsageLimit('100', minimum)).toBe(100)
+  expect(minimum).toBe(grant)
+  const cap = personalCap({ ...restored, tier } as any, {
+    grantedOnboardingAllowanceUsd: String(grant),
+    customUsageLimit: '100',
+  })
+  expect(new PgDialect().sqlToQuery(cap)).toMatchObject({
+    sql: 'greatest($1::numeric, $2::numeric)',
+    params: [String(minimum), '100'],
+  })
 })
 it('keeps optional prices nullable and zero multipliers explicit, and rejects invalid amounts', () => {
   const configured = {
@@ -119,14 +124,4 @@ it('surfaces the original billing error if entitlement restoration fails', async
   await expect(getPersonalBillingSnapshot('user_123')).rejects.toThrow(
     'No active personal subscription found for billed user user_123'
   )
-})
-it.each([false, true])('looks up the exact Stripe subscription, mapped=%s', async (mapped) => {
-  const row = { ...restored, stripeSubscriptionId: 'stripe_sub_123' }
-  f.rows = mapped ? [[row], [tier]] : [[]]
-  const result = await getSubscriptionByStripeSubscriptionId(row.stripeSubscriptionId)
-  expect(result).toEqual(mapped ? { ...row, tier } : null)
-  expect(new PgDialect().sqlToQuery(f.where.mock.calls[0][0])).toMatchObject({
-    sql: '"subscription"."stripe_subscription_id" = $1',
-    params: [row.stripeSubscriptionId],
-  })
 })

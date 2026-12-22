@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import { type subscription, systemBillingTier } from '@tradinggoose/db/schema'
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { BillingTierSummary } from '@/lib/billing/types'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -30,14 +31,6 @@ type OrganizationSubscriptionWithTier = SubscriptionWithTier & {
 
 type SubscriptionScopeRecord = BillingReference & {
   tier?: BillingTierRecord | null
-}
-
-export function parseBillingAmount(value: string | number | null | undefined): number {
-  if (value == null) return 0
-  const amount = Number(value)
-  if (!Number.isFinite(amount) || amount < 0 || (typeof value === 'string' && !value.trim()))
-    throw new Error('Invalid billing amount')
-  return amount
 }
 
 function parseOptionalBillingAmount(value: string | number | null | undefined): number | null {
@@ -152,10 +145,11 @@ function getSubscriptionDateValue(value: Date | null | undefined): number {
   return value instanceof Date ? value.getTime() : 0
 }
 
-function compareEffectiveSubscriptions(
-  left: Pick<SubscriptionWithTier, 'tier' | 'periodStart' | 'periodEnd'>,
-  right: Pick<SubscriptionWithTier, 'tier' | 'periodStart' | 'periodEnd'>
-): number {
+type RankedSubscription = Pick<SubscriptionRecord, 'periodStart' | 'periodEnd'> & {
+  tier: Pick<BillingTierRecord, 'usageScope'>
+}
+
+function compareEffectiveSubscriptions(left: RankedSubscription, right: RankedSubscription) {
   const leftOwnerRank = left.tier.usageScope === 'pooled' ? 1 : 0
   const rightOwnerRank = right.tier.usageScope === 'pooled' ? 1 : 0
 
@@ -172,18 +166,12 @@ function compareEffectiveSubscriptions(
   return getSubscriptionDateValue(left.periodStart) - getSubscriptionDateValue(right.periodStart)
 }
 
-export function selectEffectiveSubscription<T extends SubscriptionWithTier>(
-  subscriptions: T[]
-): T | null {
-  return subscriptions.reduce<T | null>((effectiveSubscription, candidate) => {
-    if (!effectiveSubscription) {
-      return candidate
-    }
-
-    return compareEffectiveSubscriptions(candidate, effectiveSubscription) > 0
-      ? candidate
-      : effectiveSubscription
-  }, null)
+export function selectEffectiveSubscription<T extends RankedSubscription>(subscriptions: T[]) {
+  return subscriptions.reduce<T | null>(
+    (current, candidate) =>
+      !current || compareEffectiveSubscriptions(candidate, current) > 0 ? candidate : current,
+    null
+  )
 }
 
 // The catalog default can move while an existing personal grant is still in use.
@@ -283,18 +271,6 @@ export async function getPublicBillingTiers(): Promise<BillingTierRecord[]> {
     .select()
     .from(systemBillingTier)
     .where(and(eq(systemBillingTier.status, 'active'), eq(systemBillingTier.isPublic, true)))
-    .orderBy(asc(systemBillingTier.displayOrder))
-}
-
-export async function getActiveStripeBillingTiers(
-  store: Pick<typeof db, 'select'> = db
-): Promise<BillingTierRecord[]> {
-  return store
-    .select()
-    .from(systemBillingTier)
-    .where(
-      and(eq(systemBillingTier.status, 'active'), isNotNull(systemBillingTier.stripeMonthlyPriceId))
-    )
     .orderBy(asc(systemBillingTier.displayOrder))
 }
 

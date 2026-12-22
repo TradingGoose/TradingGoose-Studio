@@ -36,8 +36,7 @@ vi.mock('drizzle-orm', () => ({
   eq: mockEq,
 }))
 
-vi.mock('@/lib/billing/tiers', async (original) => ({
-  ...(await original<object>()),
+vi.mock('@/lib/billing/tiers', () => ({
   getDefaultBillingTier: mockGetDefaultBillingTier,
 }))
 
@@ -88,16 +87,6 @@ describe('billing settings', () => {
     const { isBillingEnabledForRuntime } = await import('./settings')
 
     await expect(isBillingEnabledForRuntime()).resolves.toBe(true)
-  })
-
-  it('keeps a zero threshold and rejects a malformed configured charge', async () => {
-    const { getResolvedBillingSettings } = await import('./settings')
-    mockDb.select.mockReturnValueOnce(createSelectQueryMock([{ overageThresholdDollars: '0' }]))
-    expect((await getResolvedBillingSettings()).overageThresholdDollars).toBe(0)
-    mockDb.select.mockReturnValueOnce(
-      createSelectQueryMock([{ functionExecutionChargeUsd: '3usd' }])
-    )
-    await expect(getResolvedBillingSettings()).rejects.toThrow('Invalid billing amount')
   })
 
   it('exposes the effective billing gate state', async () => {

@@ -1,17 +1,16 @@
 import { db } from '@tradinggoose/db'
-import { member, user, userStats } from '@tradinggoose/db/schema'
-import { and, eq } from 'drizzle-orm'
+import { member, organization, subscription, systemBillingTier } from '@tradinggoose/db/schema'
+import { and, eq, inArray } from 'drizzle-orm'
+import { groupBy } from 'lodash'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { getSimplifiedBillingSummary } from '@/lib/billing/core/billing'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
 import { getBillingGateState } from '@/lib/billing/settings'
-import { requireStripeClient } from '@/lib/billing/stripe-client'
-import {
-  getStripeCustomerDefaultPaymentMethodId,
-  isDeletedStripeCustomer,
-} from '@/lib/billing/stripe-customers'
+import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
+import { selectEffectiveSubscription } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
+import { isOrganizationAdminRole, isOrganizationSsoEnabled } from '@/lib/organization/access'
 
 const logger = createLogger('UnifiedBillingAPI')
 
@@ -29,73 +28,25 @@ async function getOrganizationMemberRole(organizationId: string, userId: string)
   return memberRecord[0]?.role ?? null
 }
 
-async function getPersonalHasPaymentMethodOnFile(params: {
-  stripeConfigured: boolean
-  stripeCustomerId: string | null | undefined
-  stripeSubscriptionId: string | null | undefined
-  userId: string
-}) {
-  if (!params.stripeConfigured || !params.stripeCustomerId) {
-    return false
-  }
-
-  try {
-    const stripe = requireStripeClient()
-    if (params.stripeSubscriptionId) {
-      try {
-        const { customer, default_payment_method: method } = await stripe.subscriptions.retrieve(
-          params.stripeSubscriptionId
-        )
-        const customerId = typeof customer === 'string' ? customer : customer.id
-        if (
-          customerId === params.stripeCustomerId &&
-          (typeof method === 'string' ? method : method?.id)
-        )
-          return true
-      } catch (error) {
-        logger.warn('Failed to resolve subscription payment method', {
-          userId: params.userId,
-          error,
-        })
-      }
-    }
-    const customer = await stripe.customers.retrieve(params.stripeCustomerId)
-
-    if (isDeletedStripeCustomer(customer)) {
-      return false
-    }
-
-    return Boolean(getStripeCustomerDefaultPaymentMethodId(customer))
-  } catch (error) {
-    logger.warn('Failed to resolve Stripe payment method state for personal billing payload', {
-      userId: params.userId,
-      stripeCustomerId: params.stripeCustomerId,
-      error,
-    })
-    return false
-  }
-}
-
 function toOrganizationBillingPayload(
   rawBillingData: OrganizationBillingPayload,
   billingEnabled: boolean,
   userRole: string
 ) {
-  const members = ['owner', 'admin'].includes(userRole)
+  const members = isOrganizationAdminRole(userRole)
     ? rawBillingData.members
     : rawBillingData.members.filter((row) => row.role !== null)
   return {
     organizationId: rawBillingData.organizationId,
     organizationName: rawBillingData.organizationName,
     billingEnabled,
+    billingBlocked: rawBillingData.billingBlocked,
     subscriptionTier: rawBillingData.subscriptionTier,
     subscriptionStatus: rawBillingData.subscriptionStatus,
+    billingInterval: rawBillingData.billingInterval,
+    cancelAtPeriodEnd: rawBillingData.cancelAtPeriodEnd,
     seatPriceUsd: rawBillingData.seatPriceUsd,
-    seatCount: rawBillingData.seatCount,
-    seatMaximum: rawBillingData.seatMaximum,
-    seatMode: rawBillingData.seatMode,
     totalSeats: rawBillingData.totalSeats,
-    usedSeats: rawBillingData.usedSeats,
     totalCurrentUsage: rawBillingData.totalCurrentUsage,
     totalUsageLimit: rawBillingData.totalUsageLimit,
     warningThresholdPercent: rawBillingData.warningThresholdPercent,
@@ -108,13 +59,55 @@ function toOrganizationBillingPayload(
       joinedAt: member.joinedAt?.toISOString() ?? null,
       lastActive: member.lastActive?.toISOString() || null,
     })),
-    billingBlocked: rawBillingData.billingBlocked,
   }
 }
 
-/**
- * Unified Billing Endpoint
- */
+async function navigation(userId: string, billingEnabled: boolean) {
+  const rows = await db
+    .select({
+      id: organization.id,
+      name: organization.name,
+      role: member.role,
+      periodStart: subscription.periodStart,
+      periodEnd: subscription.periodEnd,
+      tier: {
+        ownerType: systemBillingTier.ownerType,
+        usageScope: systemBillingTier.usageScope,
+        canConfigureSso: systemBillingTier.canConfigureSso,
+      },
+    })
+    .from(member)
+    .innerJoin(organization, eq(member.organizationId, organization.id))
+    .leftJoin(
+      subscription,
+      and(
+        eq(subscription.referenceId, organization.id),
+        eq(subscription.referenceType, 'organization'),
+        inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
+      )
+    )
+    .leftJoin(
+      systemBillingTier,
+      and(
+        eq(systemBillingTier.id, subscription.billingTierId),
+        eq(systemBillingTier.ownerType, subscription.referenceType)
+      )
+    )
+    .where(eq(member.userId, userId))
+    .orderBy(member.createdAt, member.id, subscription.id)
+
+  const organizations = Object.values(groupBy(rows, 'id')).map((team) => {
+    const { id, name, role } = team[0]
+    const current = selectEffectiveSubscription(
+      team.flatMap(({ tier, ...row }) => (tier ? [{ ...row, tier }] : []))
+    )
+    const canConfigureSso =
+      isOrganizationAdminRole(role) && isOrganizationSsoEnabled(billingEnabled, current?.tier)
+    return { id, name, role, canConfigureSso }
+  })
+  return NextResponse.json({ billingEnabled, organizations })
+}
+
 export async function GET(request: NextRequest) {
   const session = await getSession()
 
@@ -127,15 +120,9 @@ export async function GET(request: NextRequest) {
     const context = searchParams.get('context') || 'user'
     const contextId = searchParams.get('id')
 
-    // Validate context parameter
-    if (!['user', 'organization'].includes(context)) {
-      return NextResponse.json(
-        { error: 'Invalid context. Must be "user" or "organization"' },
-        { status: 400 }
-      )
+    if (!['user', 'organization', 'navigation'].includes(context)) {
+      return NextResponse.json({ error: 'Invalid billing context' }, { status: 400 })
     }
-
-    // For organization context, require contextId
     if (context === 'organization' && !contextId) {
       return NextResponse.json(
         { error: 'Organization ID is required when context=organization' },
@@ -143,83 +130,40 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    const billingGate = await getBillingGateState()
-    let billingData
-
+    const { billingEnabled } = await getBillingGateState()
+    if (context === 'navigation') return await navigation(session.user.id, billingEnabled)
     if (context === 'user') {
-      // `context=user` must always preserve the personal billing contract used by the
-      // existing subscription hooks and stores. Organization billing is exposed only
-      // through the explicit organization context endpoint.
-      const [summary, stats, userRows] = await Promise.all([
-        getSimplifiedBillingSummary(session.user.id),
-        db
-          .select({ blocked: userStats.billingBlocked })
-          .from(userStats)
-          .where(eq(userStats.userId, session.user.id))
-          .limit(1),
-        db
-          .select({ stripeCustomerId: user.stripeCustomerId })
-          .from(user)
-          .where(eq(user.id, session.user.id))
-          .limit(1),
-      ])
-      const hasPaymentMethodOnFile =
-        summary.tier.hasStripeMonthlyPriceId || summary.tier.canEditUsageLimit
-          ? await getPersonalHasPaymentMethodOnFile({
-              stripeConfigured: billingGate.stripeConfigured,
-              stripeCustomerId: userRows[0]?.stripeCustomerId ?? null,
-              stripeSubscriptionId: summary.stripeSubscriptionId,
-              userId: session.user.id,
-            })
-          : false
-
-      billingData = {
-        ...summary,
-        billingEnabled: billingGate.billingEnabled,
-        billingBlocked: stats.length > 0 ? !!stats[0].blocked : false,
-        hasPaymentMethodOnFile,
-      }
-    } else {
-      const userRole = await getOrganizationMemberRole(contextId!, session.user.id)
-
-      if (!userRole) {
-        return NextResponse.json(
-          { error: 'Access denied - not a member of this organization' },
-          { status: 403 }
-        )
-      }
-
-      // Get organization-specific billing
-      const rawBillingData = await getOrganizationBillingData(contextId!)
-
-      if (!rawBillingData) {
-        return NextResponse.json(
-          { error: 'Organization not found or access denied' },
-          { status: 404 }
-        )
-      }
-
-      billingData = toOrganizationBillingPayload(
-        rawBillingData,
-        billingGate.billingEnabled,
-        userRole
-      )
-
+      const summary = await getSimplifiedBillingSummary(session.user.id)
       return NextResponse.json({
         success: true,
         context,
-        billingEnabled: billingGate.billingEnabled,
-        data: billingData,
-        userRole,
-        billingBlocked: billingData.billingBlocked,
+        billingEnabled,
+        data: { ...summary, billingEnabled },
       })
+    }
+
+    const userRole = await getOrganizationMemberRole(contextId!, session.user.id)
+    if (!userRole) {
+      return NextResponse.json(
+        { error: 'Access denied - not a member of this organization' },
+        { status: 403 }
+      )
+    }
+
+    const billing = await getOrganizationBillingData(contextId!)
+    if (!billing) {
+      return NextResponse.json(
+        { error: 'Organization not found or access denied' },
+        { status: 404 }
+      )
     }
 
     return NextResponse.json({
       success: true,
       context,
-      billingEnabled: billingGate.billingEnabled,
-      data: billingData,
+      billingEnabled,
+      data: toOrganizationBillingPayload(billing, billingEnabled, userRole),
+      userRole,
     })
   } catch (error) {
     logger.error('Failed to get billing data', {

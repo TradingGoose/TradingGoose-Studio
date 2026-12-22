@@ -2,6 +2,7 @@ import type { db } from '@tradinggoose/db'
 import { organization, subscription, systemBillingTier, user } from '@tradinggoose/db/schema'
 import { and, eq, inArray, or } from 'drizzle-orm'
 import type Stripe from 'stripe'
+import { stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 
 const timestamp = (seconds: number | null) => (seconds == null ? null : new Date(seconds * 1000))
@@ -13,7 +14,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   >,
   remote: Stripe.Subscription,
   store: Pick<typeof db, 'select' | 'update'>,
-  source: 'creation' | 'renewal' | 'deletion' | 'update'
+  source: 'creation' | 'deletion' | 'update'
 ) {
   const recurring = remote.items.data.filter((item) => item.price.recurring)
   const prices = recurring.map((item) => item.price.id)
@@ -41,7 +42,6 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   if (items.length !== 1)
     throw new Error(`Stripe subscription ${remote.id} must have one tier price item`)
 
-  // Cancellation can be redelivered after Customer replacement or organization deletion.
   let expectedCustomer = record.stripeCustomerId
   if (source === 'deletion') {
     if (record.referenceType !== tier.ownerType || record.stripeSubscriptionId !== remote.id)
@@ -60,31 +60,21 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
       )
     expectedCustomer = reference.stripeCustomerId
   }
-  const stripeCustomerId =
-    typeof remote.customer === 'string' ? remote.customer : remote.customer.id
+  const stripeCustomerId = stripeId(remote.customer)
   if (!stripeCustomerId || stripeCustomerId !== expectedCustomer)
     throw new Error('Subscription Customer does not match native canonical Customer')
 
-  const [item] = items
   const changes = {
     billingTierId: tier.id,
     referenceType: tier.ownerType,
     stripeCustomerId,
-    ...((source === 'creation' || source === 'renewal') && {
-      plan: tier.id,
-      status: remote.status,
-      seats: item.quantity ?? 1,
-      periodStart: timestamp(item.current_period_start),
-      periodEnd: timestamp(item.current_period_end),
-      billingInterval: item.price.recurring!.interval,
-      trialStart: timestamp(remote.trial_start),
-      trialEnd: timestamp(remote.trial_end),
+    // Better Auth persists the plan, seats and period on creation, but omits cancellation fields.
+    ...(source === 'creation' && {
       cancelAtPeriodEnd: remote.cancel_at_period_end,
       cancelAt: timestamp(remote.cancel_at),
       canceledAt: timestamp(remote.canceled_at),
       endedAt: timestamp(remote.ended_at),
-      stripeScheduleId:
-        typeof remote.schedule === 'string' ? remote.schedule : (remote.schedule?.id ?? null),
+      stripeScheduleId: stripeId(remote.schedule) ?? null,
     }),
   }
   await store.update(subscription).set(changes).where(eq(subscription.id, record.id))

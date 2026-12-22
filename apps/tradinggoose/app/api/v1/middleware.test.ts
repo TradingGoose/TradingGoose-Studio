@@ -80,12 +80,20 @@ describe('v1 rate-limit middleware', () => {
     ])
   })
 
-  it.each(['no default tier', 'lookup error'])('fails closed with a 503 on %s', async (failure) => {
-    if (failure === 'no default tier') f.rows.delete(systemBillingTier)
-    else
-      f.from.mockImplementationOnce(() => {
-        throw new Error('subscription lookup failed')
-      })
+  it('preserves the limiter’s permissive result when there is no personal tier', async () => {
+    f.rows.delete(systemBillingTier)
+    expect(await checkRateLimit(createRequest())).toMatchObject({
+      allowed: true,
+      limit: Number.MAX_SAFE_INTEGER,
+      remaining: Number.MAX_SAFE_INTEGER,
+    })
+    expect(f.rows.has(userRateLimits)).toBe(false)
+  })
+
+  it('fails closed with a 503 on a subscription lookup error', async () => {
+    f.from.mockImplementationOnce(() => {
+      throw new Error('subscription lookup failed')
+    })
 
     const result = await checkRateLimit(createRequest())
     expect(result).toMatchObject({

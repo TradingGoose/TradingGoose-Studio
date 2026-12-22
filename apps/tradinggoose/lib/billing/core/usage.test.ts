@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 import { db } from '@tradinggoose/db'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   decrementGrantedOnboardingAllowanceByCurrentPeriodUsage as consume,
@@ -20,6 +21,17 @@ vi.mock('@tradinggoose/db', () => ({
     update: () => ({
       set: (value: any) => ({
         where: async () => {
+          if (value.grantedOnboardingAllowanceUsd) {
+            expect(new PgDialect().sqlToQuery(value.grantedOnboardingAllowanceUsd).sql).toContain(
+              '"granted_onboarding_allowance_usd" - "user_stats"."current_period_cost"'
+            )
+            value.grantedOnboardingAllowanceUsd = String(
+              Math.max(
+                0,
+                Number(f.stats.grantedOnboardingAllowanceUsd) - Number(f.stats.currentPeriodCost)
+              )
+            )
+          }
           f.writes.push(value)
           Object.assign(f.stats, value)
         },
@@ -29,7 +41,6 @@ vi.mock('@tradinggoose/db', () => ({
   },
 }))
 vi.mock('@/components/emails/render-email', () => ({ getEmailSubject: vi.fn() }))
-vi.mock('@/lib/billing/core/subscription', () => ({}))
 vi.mock('@/lib/billing/settings', () => ({ getResolvedBillingSettings: f.settings }))
 vi.mock('@/lib/email/mailer', () => ({ sendEmail: vi.fn() }))
 vi.mock('@/lib/email/unsubscribe', () => ({ getEmailPreferences: vi.fn() }))
@@ -63,12 +74,17 @@ it.each([0, 10, 25, 40])(
         currentPeriodCost: '0',
         grantedOnboardingAllowanceUsd: '12.5',
         lastPeriodCopilotCost: '1.25',
-        lastPeriodCost: '12.5',
+        lastPeriodCost: '12.50',
       },
     ])
     expect(f.settings).not.toHaveBeenCalled()
   }
 )
+it('restores the exact grant returned by the ledger', async () => {
+  f.stats.grantedOnboardingAllowanceUsd = '1.005000000000000001'
+  await restore('user-1')
+  expect(f.stats.customUsageLimit).toBe(f.stats.grantedOnboardingAllowanceUsd)
+})
 it.each([0, 2, 18, 30])(
   'cancellation/reactivation preserves credit with %s new free usage',
   async (additionalUsage) => {

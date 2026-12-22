@@ -5,8 +5,7 @@ import { NextResponse } from 'next/server'
 import { isPrivateTierAccessCodeConflict } from '@/lib/admin/billing/access-code'
 import { requireAdminBillingUserId } from '@/lib/admin/billing/authorization'
 import {
-  isBillingTierStripeIdentifierError,
-  validateBillingTierStripeCatalog,
+  BillingTierStripeIdentifierError,
   validateBillingTierStripeMutation,
 } from '@/lib/admin/billing/stripe-identifiers'
 import {
@@ -48,13 +47,8 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 })
     }
-    const catalogRevision = await validateBillingTierStripeCatalog({ id, ...parsed.data })
     const deniedResponse = await db.transaction(async (tx) => {
-      const existingTier = await validateBillingTierStripeMutation(
-        tx,
-        { id, ...parsed.data },
-        catalogRevision
-      )
+      const existingTier = await validateBillingTierStripeMutation(tx, { id, ...parsed.data })
       if (!existingTier) {
         return NextResponse.json({ error: 'Billing tier not found' }, { status: 404 })
       }
@@ -87,7 +81,6 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       const structuralFields = [
         'ownerType',
         'usageScope',
-        'seatMode',
         'monthlyPriceUsd',
         'yearlyPriceUsd',
         'stripeMonthlyPriceId',
@@ -166,7 +159,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       return conflict('Private tier access code is already in use')
     }
 
-    if (isBillingTierStripeIdentifierError(error)) {
+    if (error instanceof BillingTierStripeIdentifierError) {
       return conflict(error.message)
     }
 

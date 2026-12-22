@@ -2,52 +2,14 @@ import type { db } from '@tradinggoose/db'
 import { systemBillingTier } from '@tradinggoose/db/schema'
 import { and, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import type { AdminBillingTierMutationInput } from '@/lib/admin/billing/tier-mutations'
-import { requireStripeClient } from '@/lib/billing/stripe-client'
-import { buildPlanChangePortalCatalog } from '@/lib/billing/stripe-portal'
-import type { BillingTierRecord } from '@/lib/billing/tiers'
-import { getActiveStripeBillingTiers, getBillingTierById } from '@/lib/billing/tiers'
 
 export class BillingTierStripeIdentifierError extends Error {}
 
-function getStripeCatalogRevision(tiers: BillingTierRecord[]) {
-  return tiers
-    .map((tier) =>
-      JSON.stringify([
-        tier.id,
-        tier.stripeMonthlyPriceId,
-        tier.stripeYearlyPriceId,
-        tier.stripeProductId,
-      ])
-    )
-    .sort()
-    .join()
-}
-
-export async function validateBillingTierStripeCatalog(
-  input: AdminBillingTierMutationInput & { id: string }
-) {
-  if (input.status !== 'active' || (await getBillingTierById(input.id))?.status === 'active') {
-    return null
-  }
-  const activeTiers = (await getActiveStripeBillingTiers()).filter((tier) => tier.id !== input.id)
-  await buildPlanChangePortalCatalog(requireStripeClient(), [...activeTiers, input])
-  return getStripeCatalogRevision(activeTiers)
-}
-
 export async function validateBillingTierStripeMutation(
   tx: Pick<typeof db, 'execute' | 'select'>,
-  input: AdminBillingTierMutationInput & { id: string },
-  catalogRevision: string | null = null
+  input: AdminBillingTierMutationInput & { id: string }
 ) {
   await tx.execute(sql`lock table ${systemBillingTier} in share row exclusive mode`)
-  if (catalogRevision !== null) {
-    const activeTiers = (await getActiveStripeBillingTiers(tx)).filter(
-      (tier) => tier.id !== input.id
-    )
-    if (getStripeCatalogRevision(activeTiers) !== catalogRevision) {
-      throw new BillingTierStripeIdentifierError('Billing tier catalog changed; retry the request')
-    }
-  }
   const [existingTier] = await tx
     .select()
     .from(systemBillingTier)
@@ -84,10 +46,4 @@ export async function validateBillingTierStripeMutation(
   }
 
   return existingTier
-}
-
-export function isBillingTierStripeIdentifierError(
-  error: unknown
-): error is BillingTierStripeIdentifierError {
-  return error instanceof BillingTierStripeIdentifierError
 }

@@ -1,13 +1,8 @@
 import { db } from '@tradinggoose/db'
-import { organization, userStats } from '@tradinggoose/db/schema'
+import { organization } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import {
-  getActiveSubscriptionForReference,
-  readEffectiveSubscription,
-} from '@/lib/billing/core/subscription'
-import { getUserUsageData } from '@/lib/billing/core/usage'
-import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
+import { readEffectiveSubscription, readPersonalUsage } from '@/lib/billing/core/subscription'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import {
   getSubscriptionUsageAllowanceUsd,
   getTierBasePrice,
@@ -40,77 +35,52 @@ export async function getOrganizationSubscription(
 
 export async function getSimplifiedBillingSummary(userId: string) {
   try {
-    const [{ billingEnabled, usageWarningThresholdPercent }, subscription] = await Promise.all([
-      getResolvedBillingSettings(),
-      getActiveSubscriptionForReference({ referenceType: 'user', referenceId: userId }),
-    ])
-    const exposedSubscription = billingEnabled ? subscription : null
-    const isPaid = Boolean(exposedSubscription && !isFreeBillingTier(exposedSubscription.tier))
-    const tier = toBillingTierSummary(exposedSubscription?.tier)
-    if (billingEnabled && !subscription) {
-      throw new Error(`No active personal subscription found for billed user ${userId}`)
-    }
-
-    const usageData = await getUserUsageData(userId, subscription ? { subscription } : undefined)
-    const basePrice = getTierBasePrice(exposedSubscription?.tier)
-
-    // Fetch user stats for copilot cost breakdown
-    const [row] = await db
-      .select({
-        currentPeriodCopilotCost: userStats.currentPeriodCopilotCost,
-        lastPeriodCopilotCost: userStats.lastPeriodCopilotCost,
-      })
-      .from(userStats)
-      .where(eq(userStats.userId, userId))
-      .limit(1)
-
-    const stats = requireBillingLedger(row, 'personal billing report')
-    const { currentUsage } = usageData
-    const overageAmount = exposedSubscription
-      ? Math.max(0, currentUsage - getSubscriptionUsageAllowanceUsd(exposedSubscription))
+    const { subscription, stats, currentUsage, limit, isExceeded, usageWarningThresholdPercent } =
+      await readPersonalUsage(userId)
+    const basePrice = getTierBasePrice(subscription?.tier)
+    const overageAmount = subscription
+      ? Math.max(0, currentUsage - getSubscriptionUsageAllowanceUsd(subscription))
       : 0
-    const percentUsed = usageData.limit > 0 ? (currentUsage / usageData.limit) * 100 : 0
+    const percentUsed = limit > 0 ? (currentUsage / limit) * 100 : 0
     const isWarning = percentUsed >= usageWarningThresholdPercent && percentUsed < 100
-    const isExceeded = currentUsage >= usageData.limit
+    const end = subscription?.periodEnd
 
     // Calculate days remaining in billing period
-    const daysRemaining = usageData.billingPeriodEnd
-      ? Math.max(
-          0,
-          Math.ceil((usageData.billingPeriodEnd.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
-        )
+    const daysRemaining = end
+      ? Math.max(0, Math.ceil((end.getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
       : 0
 
     return {
       type: 'individual' as const,
-      id: exposedSubscription?.id ?? null,
+      id: subscription?.id ?? null,
+      billingBlocked: Boolean(subscription && stats.billingBlocked),
       basePrice,
       currentUsage,
       overageAmount,
       totalProjected: basePrice + overageAmount,
-      usageLimit: usageData.limit,
+      usageLimit: limit,
       percentUsed,
       isWarning,
       isExceeded,
       daysRemaining,
       // Subscription details
-      isPaid,
-      status: exposedSubscription?.status || null,
-      seats: exposedSubscription?.seats || null,
-      stripeSubscriptionId: exposedSubscription?.stripeSubscriptionId || null,
-      periodEnd: exposedSubscription?.periodEnd || null,
-      cancelAtPeriodEnd: exposedSubscription?.cancelAtPeriodEnd || undefined,
-      tier,
+      isPaid: Boolean(subscription && !isFreeBillingTier(subscription.tier)),
+      status: subscription?.status || null,
+      seats: subscription?.seats || null,
+      stripeSubscriptionId: subscription?.stripeSubscriptionId || null,
+      periodEnd: subscription?.periodEnd || null,
+      cancelAtPeriodEnd: subscription?.cancelAtPeriodEnd || undefined,
+      tier: toBillingTierSummary(subscription?.tier),
       // Usage details
       usage: {
         current: currentUsage,
-        limit: usageData.limit,
+        limit,
         percentUsed,
         isWarning,
         isExceeded,
-        billingPeriodStart: usageData.billingPeriodStart,
-        billingPeriodEnd: usageData.billingPeriodEnd,
-        lastPeriodCost: usageData.lastPeriodCost,
+        billingPeriodStart: subscription?.periodStart ?? null,
+        billingPeriodEnd: end ?? null,
+        lastPeriodCost: parseBillingAmount(stats.lastPeriodCost),
         lastPeriodCopilotCost: Number(stats.lastPeriodCopilotCost),
         daysRemaining,
         copilotCost: Number(stats.currentPeriodCopilotCost),

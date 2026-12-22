@@ -1,7 +1,8 @@
 import { db } from '@tradinggoose/db'
 import { systemBillingSettings } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import { getDefaultBillingTier, parseBillingAmount } from '@/lib/billing/tiers'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
+import { getDefaultBillingTier } from '@/lib/billing/tiers'
 import { hasStripeSecretKey } from '@/lib/system-services/stripe-runtime'
 import { getSystemSettingsRecord, resolveSystemSettingsFlags } from '@/lib/system-settings/service'
 
@@ -44,7 +45,6 @@ export async function getResolvedBillingSettings(store: Pick<typeof db, 'select'
   const systemFlags = resolveSystemSettingsFlags(systemSettings)
   const stripeConfigured = hasStripeSecretKey()
   return {
-    settings,
     billingEnabled: systemFlags.billingEnabled && stripeConfigured,
     stripeConfigured,
     onboardingAllowanceUsd: parseBillingAmount(
