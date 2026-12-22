@@ -464,10 +464,27 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
         periodEnd: activated ? new Date('2030-01-01') : null,
       })
       f.tables.subscription.push(structuredClone(existing))
+      if (status === 'canceled')
+        f.currentSubscriptions.set('sub_existing', {
+          ...stripeObject(value),
+          id: 'sub_existing',
+          status,
+          collection_method: 'send_invoice',
+          days_until_due: 14,
+        })
       const native = await nativeFixture('user_123')
       await native.expectDelivery([value, value])
       expect(f.tables.subscription).toHaveLength(2)
       const saved = f.tables.subscription.find((row) => row.id === existing.id)!
+      if (status === 'canceled')
+        expect(f.invoice).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            subscription: 'sub_existing',
+            collection_method: 'send_invoice',
+            days_until_due: 14,
+          }),
+          expect.any(Object)
+        )
       if (preserves) expect(saved).toEqual(existing)
       else
         expect(
@@ -1417,6 +1434,27 @@ it('keeps the first activation notice when closing a past-due period needs redel
   expect(recipients()).toEqual(welcomeRecipients('organization'))
   expect(f.item).toHaveBeenCalledOnce()
   expect(f.finalize).toHaveBeenCalledOnce()
+})
+
+it('uses the original manual subscription terms for threshold and closing invoices', async () => {
+  const { native, value, sub, charge, admit } = await paidContract('user')
+  sub.collection_method = 'send_invoice'
+  sub.days_until_due = 21
+  await native.expectDelivery(updateEvent(value))
+  f.threshold = 10
+  const context = await admit()
+  await charge(context, 20)
+  await charge(context, 1)
+  renew(sub.items.data[0])
+  await native.expectDelivery(updateEvent(value))
+  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([1000, 100])
+  for (const [params] of f.invoice.mock.calls)
+    expect(params).toMatchObject({
+      customer: sub.customer,
+      subscription: sub.id,
+      collection_method: 'send_invoice',
+      days_until_due: 21,
+    })
 })
 
 it('invoices shared usage once across handover, renewal and late work', async () => {

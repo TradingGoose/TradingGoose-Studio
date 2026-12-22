@@ -16,7 +16,7 @@ import {
 } from '@/lib/billing/core/subscription'
 import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
+import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/utils'
 import {
   getBillingTierById,
   isOnboardingSubscription,
@@ -468,10 +468,16 @@ async function issueOverageInvoice(
   key: string,
   cents: number
 ) {
+  const contract = await client.subscriptions.retrieve(subscriptionId)
+  if (stripeId(contract.customer) !== customer) throw new Error('Overage Customer mismatch')
+  const manual = contract.collection_method === 'send_invoice'
+  if (manual && contract.days_until_due == null) throw new Error('Missing invoice payment terms')
   const draft = await client.invoices.create(
     {
       customer,
       subscription: subscriptionId,
+      collection_method: contract.collection_method,
+      ...(manual && { days_until_due: contract.days_until_due! }),
       pending_invoice_items_behavior: 'exclude',
       auto_advance: false,
     },

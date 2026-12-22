@@ -864,6 +864,7 @@ it.each(['individual', 'pooled'] as const)(
       {
         customer: 'cus_team',
         subscription: sub.id,
+        collection_method: 'charge_automatically',
         auto_advance: false,
         pending_invoice_items_behavior: 'exclude',
       },
