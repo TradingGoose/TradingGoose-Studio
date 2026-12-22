@@ -4,9 +4,20 @@ import { and, eq, inArray, or } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { teamPlan } from '@/lib/billing/plans'
 import { stripeId } from '@/lib/billing/subscriptions/utils'
-import type { SubscriptionRecord } from '@/lib/billing/tiers'
+import type { BillingTierRecord, SubscriptionRecord } from '@/lib/billing/tiers'
 
 const timestamp = (seconds: number | null) => (seconds == null ? null : new Date(seconds * 1000))
+
+export function subscriptionTierItem(remote: Stripe.Subscription, tier: BillingTierRecord) {
+  const items = remote.items.data.filter(
+    ({ price }) =>
+      price.recurring &&
+      (price.id === tier.stripeMonthlyPriceId || price.id === tier.stripeYearlyPriceId)
+  )
+  if (items.length !== 1)
+    throw new Error(`Stripe subscription ${remote.id} must have one tier price item`)
+  return items[0]
+}
 
 export async function syncSubscriptionBillingTierFromStripeSubscription(
   record: Pick<
@@ -22,8 +33,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   store: Pick<typeof db, 'select' | 'update'>,
   source: 'creation' | 'deletion' | 'update' | 'renewal'
 ) {
-  const recurring = remote.items.data.filter((item) => item.price.recurring)
-  const prices = recurring.map((item) => item.price.id)
+  const prices = remote.items.data.flatMap(({ price }) => (price.recurring ? [price.id] : []))
   if (!prices.length) throw new Error(`Stripe subscription ${remote.id} has no recurring price`)
 
   const tiers = await store
@@ -42,11 +52,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   if (tiers.length !== 1)
     throw new Error(`Stripe subscription ${remote.id} matched ${tiers.length} billing tiers`)
   const [tier] = tiers
-  const items = recurring.filter(
-    ({ price }) => price.id === tier.stripeMonthlyPriceId || price.id === tier.stripeYearlyPriceId
-  )
-  if (items.length !== 1)
-    throw new Error(`Stripe subscription ${remote.id} must have one tier price item`)
+  const item = subscriptionTierItem(remote, tier)
 
   let expectedCustomer = record.stripeCustomerId
   if (source === 'deletion') {
@@ -70,7 +76,6 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   if (!stripeCustomerId || stripeCustomerId !== expectedCustomer)
     throw new Error('Subscription Customer does not match native canonical Customer')
 
-  const [item] = items
   const renewal = source === 'renewal'
   if (renewal) {
     if (!record.periodEnd || item.current_period_start * 1000 < record.periodEnd.getTime()) return

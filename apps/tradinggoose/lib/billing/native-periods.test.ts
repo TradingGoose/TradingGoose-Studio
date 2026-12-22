@@ -56,6 +56,7 @@ import {
   expectPersonalBalance,
   f,
   firstTier,
+  individualContract,
   ledger,
   ledgerTable,
   nativeFixture,
@@ -1492,6 +1493,35 @@ it.each(['user', 'pooled', 'individual'] as const)(
   }
 )
 
+it.each(['created', 'checkout', 'updated'])(
+  'collects the outgoing individual receipt on %s redelivery after a pooled handover',
+  async (source) => {
+    const purchase =
+      source === 'created' ? await creation('organization') : await checkoutFixture('organization')
+    const { native } = purchase
+    const incoming =
+      'value' in purchase
+        ? purchase.value
+        : source === 'checkout'
+          ? purchase.completed
+          : updateEvent(purchase.created)
+    await native.expectDelivery(individualContract())
+    ledger('organization').currentPeriodCost = '55'
+    f.tables.organization_member_billing_ledger[0].currentPeriodCost = '55'
+    f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
+    await native.expectDelivery(incoming, 500)
+    const notices = recipients()
+    ledger('organization').currentPeriodCost = '3'
+    await native.expectDelivery([incoming, incoming])
+    expect(f.invoice).toHaveBeenCalledTimes(2)
+    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(f.invoice.mock.calls[1][0].subscription).toBe('sub_first')
+    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500])
+    expect(ledger('organization').currentPeriodCost).toBe('3')
+    expect(recipients()).toEqual(notices)
+  }
+)
+
 it.each([false, true])(
   'retries only the failed renewal invoice after rotation (later renewal %s)',
   async (later) => {
@@ -1847,6 +1877,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
     balances()[0].billedOverageThisPeriod = '2'
     const update = updateEvent(value)
     const prior = structuredClone(update)
+    update.request = { id: 'req_plan', idempotency_key: 'plan-change' }
     prior.created = update.created = 1750000000
     sub.cancel_at_period_end = true
     const item = sub.items.data[0]

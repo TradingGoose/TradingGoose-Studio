@@ -111,7 +111,8 @@ function matching(table: string, condition: SQL | undefined, tables: Tables) {
     if (retained) {
       const path = query.params[Number(retained[1]) - 1]
       return Object.values<Row>(row.metadata?.usageSettlements ?? {}).some(
-        ({ subscription, sharedPeriod }) =>
+        ({ subscription, sharedPeriod, closedBy }) =>
+          (closedBy && path === `$.* ? (@.closedBy == ${JSON.stringify(closedBy)})`) ||
           (sharedPeriod && path === `$.* ? (@.sharedPeriod == ${JSON.stringify(sharedPeriod)})`) ||
           path ===
             `$.* ? (@.subscription.stripeSubscriptionId == ${JSON.stringify(subscription.stripeSubscriptionId)})`
@@ -255,7 +256,8 @@ function store(read: () => Tables, scope: string) {
         for: async (mode: string, options?: { noWait?: boolean }) => {
           if (table === 'workspace') expect(mode).toBe('key share')
           else if (table === 'user') expect(mode).toBe('no key update')
-          else if (table === 'organization') expect(['update', 'no key update']).toContain(mode)
+          else if (table === 'organization')
+            expect(['update', 'no key update', 'share']).toContain(mode)
           else expect(mode).toBe('update')
           expect(f.held).toBe(true)
           f.events.push(table === 'subscription' ? 'read-subscription' : 'read-canonical')
@@ -668,6 +670,12 @@ const event = (customer = 'cus_team', id = 'sub_stripe') =>
       ],
     },
   })
+export function individualContract() {
+  addTier('individual', 'price_individual', { usageScope: 'individual' })
+  const first = event('cus_team', 'sub_first')
+  stripeObject(first).items.data[0].price.id = 'price_individual'
+  return first
+}
 function updateEvent(created: Stripe.Event) {
   return stripeEvent('customer.subscription.updated', created.data.object)
 }

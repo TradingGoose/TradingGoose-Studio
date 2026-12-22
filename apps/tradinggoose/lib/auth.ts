@@ -3,7 +3,7 @@ import { sso } from '@better-auth/sso'
 import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
 import * as schema from '@tradinggoose/db/schema'
-import { type BetterAuthOptions, betterAuth, parseState } from 'better-auth'
+import { betterAuth, parseState } from 'better-auth'
 import {
   APIError,
   createAuthMiddleware,
@@ -18,7 +18,7 @@ import type { GenericOAuthConfig } from 'better-auth/plugins/generic-oauth'
 type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 
 import { adminAc, defaultAc, defaultRoles } from 'better-auth/plugins/organization/access'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
 import {
@@ -30,6 +30,7 @@ import {
 import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
+import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
@@ -38,16 +39,19 @@ import { getBetterAuthPlansConfig, teamPlan } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { withPortalConfiguration } from '@/lib/billing/stripe-portal'
+import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
 import {
-  BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
-  isActiveOrTrialing,
-  isEntitled,
-} from '@/lib/billing/subscriptions/utils'
-import { type BillingTierRecord, getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
+  type BillingTierRecord,
+  getBillingTierById,
+  getResolvableStripeBillingTiers,
+  isFreeBillingTier,
+} from '@/lib/billing/tiers'
+import { lockUsageSubscription, retryPeriodCollection } from '@/lib/billing/usage-accrual'
 import { handleInvoicePayment } from '@/lib/billing/webhooks/invoices'
 import {
   handleSubscriptionChange,
   type SubscriptionDelivery,
+  syncOrganizationSeats,
 } from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { addVerifiedUserEmailToAudience, sendEmail } from '@/lib/email/mailer'
@@ -403,17 +407,24 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
   }
 }
 
-function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = delivery?.tx) {
+function stripeCustomerOptions(client: Stripe) {
+  return {
+    stripeClient: withPortalConfiguration(client),
+    stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET?.trim() ?? '',
+    createCustomerOnSignUp: true,
+    organization: { enabled: true as const },
+  }
+}
+
+function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
+  const store = delivery?.tx
   // A scheduled cancellation triggers both cancel and update for the same snapshot.
   const initialize =
     delivery &&
     ((input: Parameters<typeof handleSubscriptionChange>[0]) =>
       (delivery.pending ??= handleSubscriptionChange(input, delivery)))
   return stripe({
-    stripeClient: withPortalConfiguration(client),
-    stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET?.trim() ?? '',
-    createCustomerOnSignUp: true,
-    organization: { enabled: true },
+    ...stripeCustomerOptions(client),
     subscription: {
       enabled: true,
       plans: getBetterAuthPlansConfig(store),
@@ -474,11 +485,22 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = d
     // The plugin catches lifecycle errors, then awaits onEvent for the verified event.
     onEvent: async (event) => {
       await delivery?.pending
-      if (delivery && !delivery.stale && !delivery.nativeError) {
-        const send = await handleInvoicePayment(event, delivery, client)
-        if (send) delivery.send = send
-      }
       if (delivery?.nativeError) throw delivery.nativeError
+      if (delivery && !delivery.stale) {
+        // Better Auth skips onSubscriptionCreated when the row already exists.
+        if (!delivery.pending && event.type === 'customer.subscription.created') {
+          const table = schema.subscription
+          const [payer] = await delivery.tx
+            .select({ referenceType: table.referenceType, referenceId: table.referenceId })
+            .from(table)
+            .where(eq(table.stripeSubscriptionId, event.data.object.id))
+            .limit(1)
+          if (payer) delivery.send = await retryPeriodCollection(delivery.tx, payer, event.id)
+        } else {
+          const send = await handleInvoicePayment(event, delivery)
+          if (send) delivery.send = send
+        }
+      }
     },
   })
 }
@@ -1095,53 +1117,30 @@ export const auth = betterAuth({
   },
 })
 
-// The Stripe plugin reports some failed writes only through the scoped Better Auth logger.
-function billingLogger(state: { nativeError?: Error }): BetterAuthOptions['logger'] {
-  return {
-    log(level, message, ...args) {
-      if (level === 'error') state.nativeError = new Error(message)
-      logger[level](message, ...args)
-    },
-  }
-}
-
 export function createProfileAuth(tx: OrganizationTransaction, leaving = false) {
-  const state: { nativeError?: Error } = {}
-  let syncingSeats = false
-  // Better Auth runs the app's member hook immediately before its Stripe seat sync.
+  // The plugin's automatic member hook picks the first active row, regardless of tier rank.
   const onMemberChange: MemberChangeHook = async ({ organization }) => {
-    syncingSeats = true
-    state.nativeError = undefined
-    // Stripe can already be past due before its webhook changes the local status.
-    if (!stripeClient) return
-    const table = schema.subscription
-    await tx
-      .update(table)
-      .set({
-        metadata: sql`coalesce(${table.metadata}::jsonb, '{}'::jsonb) || ${JSON.stringify({ pendingSeatSync: true })}::jsonb`,
-      })
-      .where(
-        and(
-          eq(table.referenceType, 'organization'),
-          eq(table.referenceId, organization.id),
-          inArray(table.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-        )
-      )
+    if (!stripeClient || !organization.stripeCustomerId) return
+    const current = await getOrganizationSubscription(organization.id, tx, 'admission')
+    if (!current?.stripeSubscriptionId) return
+    const { metadata } = await lockUsageSubscription(tx, current.id)
+    try {
+      if (current.stripeCustomerId !== organization.stripeCustomerId)
+        throw new Error('Seat subscription Customer mismatch')
+      const changes = await syncOrganizationSeats({ tx, client: stripeClient }, current, metadata)
+      const table = schema.subscription
+      await tx.update(table).set(changes).where(eq(table.id, current.id))
+    } catch (error) {
+      logger.error('Team seat synchronization failed', { organizationId: organization.id, error })
+      throw new APIError('BAD_GATEWAY', { message: 'Could not synchronize team seats' })
+    }
   }
   return betterAuth({
     ...auth.options,
     database: nativeAuthDatabase(tx),
-    logger: billingLogger(state),
-    hooks: {
-      ...auth.options.hooks,
-      after: createAuthMiddleware({ use: [auth.options.hooks.after] }, async () => {
-        if (syncingSeats && state.nativeError)
-          throw new APIError('BAD_GATEWAY', { message: 'Could not synchronize team seats' })
-      }),
-    },
     plugins: auth.options.plugins.map((plugin) => {
       if (plugin.id === 'organization') return organizationPlugin(tx, leaving, onMemberChange)
-      if (plugin.id === 'stripe' && stripeClient) return stripePlugin(stripeClient, undefined, tx)
+      if (plugin.id === 'stripe' && stripeClient) return stripe(stripeCustomerOptions(stripeClient))
       return plugin
     }),
   })
@@ -1185,16 +1184,7 @@ export async function handleBillingWriteWithAuth(request: Request) {
   const write = () =>
     db.transaction(
       async (tx) => {
-        const org = organizationPlugin(tx)
-        const delivery: SubscriptionDelivery = {
-          tx,
-          async syncSeats(organization) {
-            // With no app member hooks the Stripe plugin installs its roster sync directly.
-            const sync = org.options.organizationHooks.afterAddMember
-            if (!sync) throw new Error('Native seat synchronization unavailable')
-            await sync({ organization })
-          },
-        }
+        const delivery: SubscriptionDelivery = { tx, client }
         const scoped = betterAuth({
           ...auth.options,
           database: nativeAuthDatabase(tx),
@@ -1206,9 +1196,15 @@ export async function handleBillingWriteWithAuth(request: Request) {
                 },
               }
             : auth.options.onAPIError,
-          logger: billingLogger(delivery),
+          // The Stripe plugin reports some failed writes only through this logger.
+          logger: {
+            log(level, message, ...args) {
+              if (level === 'error') delivery.nativeError = new Error(message)
+              logger[level](message, ...args)
+            },
+          },
           plugins: auth.options.plugins.map((plugin) => {
-            if (plugin.id === 'organization') return org
+            if (plugin.id === 'organization') return organizationPlugin(tx)
             if (plugin.id === 'stripe') return stripePlugin(client, delivery)
             return plugin
           }),

@@ -22,11 +22,13 @@ import {
   createBarrier,
   creation,
   deletionEvent,
+  event,
   expectNativeSubscription,
   expectNoWritesOrMail,
   expectPersonalBalance,
   f,
   firstTier,
+  individualContract,
   ledger,
   nativeFixture,
   owners,
@@ -236,6 +238,26 @@ describe('native subscription lifecycle', () => {
     expect(f.sessions.create).toHaveBeenCalledOnce()
   })
 
+  const organizationId = 'org_123'
+  const addMember = () =>
+    withSubscriptionAdmission({ organizationId }, (tx) =>
+      createProfileAuth(tx).api.addMember({
+        body: { organizationId, userId: 'user_123', role: 'member' },
+      })
+    )
+  const removeMember = (headers: Headers, memberIdOrEmail: string, leaving = false) =>
+    withSubscriptionAdmission({ organizationId }, (tx) =>
+      createProfileAuth(tx, leaving).api.removeMember({
+        headers,
+        body: { organizationId, memberIdOrEmail },
+      })
+    )
+  const seatUpdate = (subscription: string, id: string, quantity: number) => [
+    subscription,
+    { items: [{ id, quantity }], proration_behavior: 'create_prorations' },
+    { idempotencyKey: expect.any(String) },
+  ]
+
   it.each(['archived', 'private'])(
     'syncs membership on an existing %s tier without reopening Checkout',
     async (mode) => {
@@ -249,40 +271,55 @@ describe('native subscription lifecycle', () => {
       Object.assign(firstTier(), mode === 'archived' ? { status: mode } : { isPublic: false })
       f.tables.private_tier_access = []
       expect((await native.upgrade('organization', 4)).status).toBe(403)
-      const organizationId = 'org_123'
-      const added = await withSubscriptionAdmission({ organizationId }, (tx) =>
-        createProfileAuth(tx).api.addMember({
-          body: { organizationId, userId: 'user_123', role: 'member' },
-        })
-      )
-      expect(f.updateSubscription).toHaveBeenCalledExactlyOnceWith(sub.id, {
-        items: [{ id: item.id, quantity: 3 }],
-        proration_behavior: 'create_prorations',
-      })
+      const added = await addMember()
+      expect(f.updateSubscription.mock.calls).toEqual([seatUpdate(sub.id, item.id, 3)])
       expect(contract().seats).toBe(3)
       const leaving = mode === 'private'
       const headers = leaving ? (await nativeFixture('user_123')).headers : native.headers
-      const body = { organizationId, memberIdOrEmail: added!.id }
-      await withSubscriptionAdmission({ organizationId }, async (tx) => {
-        if (leaving)
-          await expect(
-            createProfileAuth(tx).api.removeMember({ headers, body })
-          ).rejects.toMatchObject({ statusCode: 401 })
-        await createProfileAuth(tx, leaving).api.removeMember({ headers, body })
-      })
+      if (leaving)
+        await expect(removeMember(headers, added!.id)).rejects.toMatchObject({ statusCode: 401 })
+      await removeMember(headers, added!.id, leaving)
       expect(f.updateSubscription.mock.lastCall![1].items).toEqual([{ id: item.id, quantity: 2 }])
       expect(contract().seats).toBe(2)
       expect(f.sessions.create).not.toHaveBeenCalled()
     }
   )
 
+  it.each([false, true])(
+    'repairs a seat write after a failed membership commit (remove %s)',
+    async (remove) => {
+      const { native, sub, value } = await creation('organization')
+      const item = sub.items.data[0]
+      item.quantity = 2
+      await native.expectDelivery(value)
+      f.failCommit = true
+      await expect(remove ? removeMember(native.headers, 'mc') : addMember()).rejects.toThrow(
+        'Commit failed'
+      )
+      f.failCommit = false
+      expect(f.tables.member).toHaveLength(2)
+      for (const expected of [remove ? 1 : 3, 2]) {
+        const [, params, options] = f.updateSubscription.mock.lastCall!
+        item.quantity = params.items[0].quantity
+        expect(item.quantity).toBe(expected)
+        const changed = updateEvent(value)
+        changed.request = { id: 'req_seat', idempotency_key: options.idempotencyKey }
+        await native.expectDelivery([changed, changed])
+      }
+      expect(f.updateSubscription).toHaveBeenCalledTimes(2)
+      expect(f.updateSubscription.mock.lastCall![1].items).toEqual([{ id: item.id, quantity: 2 }])
+      expect(contract().seats).toBe(2)
+      expect(contract().metadata.usageSubscription.seats).toBe(2)
+    }
+  )
+
   it.each([false, true, 'webhook delayed'])(
-    'keeps native seat sync retryable on admission and removal (overdue %s)',
+    'syncs only the ranked contract on admission, removal and retry (overdue %s)',
     async (overdue) => {
       const { native, sub, value } = await creation('organization')
       sub.items.data[0].quantity = 2
-      await native.expectDelivery(value)
-      const organizationId = 'org_123'
+      await native.expectDelivery([individualContract(), value])
+      const current = () => f.tables.subscription[1]
       const user = f.tables.user[0]
       f.getSession.mockResolvedValue({ user })
       f.tables.invitation.push({
@@ -309,14 +346,10 @@ describe('native subscription lifecycle', () => {
         await native.expectDelivery(recovery, 400)
         expect(f.tables).toEqual(before)
         await native.expectDelivery([recovery, recovery])
-        expect(f.updateSubscription.mock.lastCall).toEqual([
-          sub.id,
-          {
-            items: [{ id: sub.items.data[0].id, quantity }],
-            proration_behavior: 'create_prorations',
-          },
-        ])
-        expect(contract().metadata.usageSubscription.seats).toBe(quantity)
+        expect(f.updateSubscription.mock.lastCall).toEqual(
+          seatUpdate(sub.id, sub.items.data[0].id, quantity)
+        )
+        expect(current().metadata.usageSubscription.seats).toBe(quantity)
       }
       if (overdue) {
         sub.status = 'past_due'
@@ -334,16 +367,10 @@ describe('native subscription lifecycle', () => {
         await recover(3)
       }
       const added = f.tables.member.find((m) => m.userId === user.id)
-      expect(contract().seats).toBe(3)
+      expect(current().seats).toBe(3)
       sub.items.data[0].quantity = 3
       f.currentSubscriptions.set(sub.id, sub)
-      const remove = () =>
-        withSubscriptionAdmission({ organizationId }, (tx) =>
-          createProfileAuth(tx).api.removeMember({
-            headers: native.headers,
-            body: { organizationId, memberIdOrEmail: added!.id },
-          })
-        )
+      const remove = () => removeMember(native.headers, added!.id)
       if (overdue) {
         sub.status = 'past_due'
         if (overdue === true) await native.expectDelivery(updateEvent(value))
@@ -351,20 +378,22 @@ describe('native subscription lifecycle', () => {
         f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
         await expect(remove()).rejects.toMatchObject({ statusCode: 502 })
         expect(f.tables.member).toHaveLength(3)
-        expect(contract().seats).toBe(3)
+        expect(current().seats).toBe(3)
       }
       await remove()
       expect(f.tables.member).toHaveLength(2)
       if (overdue) {
         expect(f.updateSubscription).toHaveBeenCalledTimes(2)
         if (overdue === 'webhook delayed') {
-          expect(contract().status).toBe('active')
+          expect(current().status).toBe('active')
           await native.expectDelivery(updateEvent(value))
         }
         await recover(2)
       }
-      expect(contract().seats).toBe(2)
-      expect(f.updateSubscription).toHaveBeenCalledTimes(4)
+      expect(current().seats).toBe(2)
+      expect(f.updateSubscription.mock.calls.map(([id]) => id)).toEqual(Array(4).fill(sub.id))
+      expect(contract().seats).toBe(5)
+      expect(contract().metadata.pendingSeatSync).toBeUndefined()
     }
   )
 

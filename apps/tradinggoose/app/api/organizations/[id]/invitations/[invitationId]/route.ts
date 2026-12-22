@@ -187,7 +187,7 @@ export async function PUT(
               permissionType: wsInvitation.permissions || 'read',
             })
           }
-          // addMember runs native seat sync without switching the session's active SSO team.
+          // addMember runs the seat hook without switching the session's active SSO team.
           await createProfileAuth(tx).api.addMember({
             body: { organizationId, userId: session.user.id, role: orgInvitation.role },
           })

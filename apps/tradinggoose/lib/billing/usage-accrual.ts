@@ -18,6 +18,7 @@ import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/b
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/utils'
 import {
+  type BillingReference,
   getBillingTierById,
   isOnboardingSubscription,
   type SubscriptionWithTier,
@@ -296,6 +297,38 @@ export const usagePeriodKey = (
 ) =>
   `${sub.stripeSubscriptionId}:${sub.tier.usageScope}:${sub.periodStart ? new Date(sub.periodStart).toISOString() : ''}`
 
+function periodReceipts(
+  tx: Pick<UsageTransaction, 'select'>,
+  payer: BillingReference,
+  path: string,
+  excludeId?: string
+) {
+  return tx
+    .select({ id: subscription.id, metadata: subscription.metadata })
+    .from(subscription)
+    .where(
+      and(
+        eq(subscription.referenceType, payer.referenceType),
+        eq(subscription.referenceId, payer.referenceId),
+        excludeId ? ne(subscription.id, excludeId) : undefined,
+        sql`(${subscription.metadata}->'usageSettlements')::jsonb @? ${path}::jsonpath`
+      )
+    )
+}
+
+// A replacement can close a different subscription belonging to the same payer.
+export async function retryPeriodCollection(
+  tx: UsageTransaction,
+  payer: BillingReference,
+  eventId: string
+) {
+  const path = `$.* ? (@.closedBy == ${JSON.stringify(eventId)})`
+  const [row] = await periodReceipts(tx, payer, path).limit(1)
+  const receipts = (row?.metadata as UsageMetadata | undefined)?.usageSettlements
+  const closed = Object.values(receipts ?? {}).find((r) => r.closedBy === eventId)
+  if (closed) return () => billOverage(closed.subscription, 'webhook')
+}
+
 async function lockSharedReceipts(
   tx: Pick<UsageTransaction, 'select'>,
   row: Awaited<ReturnType<typeof lockUsageSubscription>>,
@@ -303,17 +336,7 @@ async function lockSharedReceipts(
   options?: { noWait: true }
 ) {
   const path = `$.* ? (@.sharedPeriod == ${JSON.stringify(sharedPeriod)})`
-  const others = await tx
-    .select({ id: subscription.id, metadata: subscription.metadata })
-    .from(subscription)
-    .where(
-      and(
-        eq(subscription.referenceType, row.referenceType),
-        eq(subscription.referenceId, row.referenceId),
-        ne(subscription.id, row.id),
-        sql`(${subscription.metadata}->'usageSettlements')::jsonb @? ${path}::jsonpath`
-      )
-    )
+  const others = await periodReceipts(tx, row, path, row.id)
     .orderBy(subscription.id)
     .for('update', options)
   // A returning subscription can hold multiple receipts for the same shared period.
@@ -385,6 +408,7 @@ export async function resetUsageForSubscription(
 export async function closeUsagePeriod(
   previous: SubscriptionWithTier,
   tx: Pick<UsageTransaction, 'select' | 'update'>,
+  eventId?: string,
   resumed?: UsageSettlement,
   sharedPeriod?: string
 ) {
@@ -401,6 +425,7 @@ export async function closeUsagePeriod(
     metadata.usageSettlements = { ...metadata.usageSettlements, [key]: receipt }
     receipt.sharedPeriod = sharedPeriod ?? metadata.sharedPeriod
     if (!sharedPeriod) {
+      if (previous.stripeSubscriptionId) receipt.closedBy = eventId
       await syncSharedBalance(tx, siblings, receipt)
       if (isOnboardingSubscription(previous))
         await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)

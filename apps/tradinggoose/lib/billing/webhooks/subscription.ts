@@ -1,5 +1,5 @@
-import { subscription } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { member, subscription } from '@tradinggoose/db/schema'
+import { count, eq } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import {
   ensureDefaultUserSubscription,
@@ -11,12 +11,16 @@ import {
 } from '@/lib/billing/core/subscription'
 import { isActiveOrTrialing, isEntitled, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionWithTier } from '@/lib/billing/tiers'
-import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
+import {
+  subscriptionTierItem,
+  syncSubscriptionBillingTierFromStripeSubscription,
+} from '@/lib/billing/tiers/persistence'
 import {
   billOverage,
   closeUsagePeriod,
   lockUsageSubscription,
   resetUsageForSubscription,
+  retryPeriodCollection,
   type UsageMetadata,
   type UsageTransaction,
   usagePeriodKey,
@@ -24,6 +28,41 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('StripeSubscriptionWebhooks')
+
+// The signed update identifies a roster write even if its local transaction rolled back.
+const seatKey = (id: string) => `members:${id}:`
+
+export async function syncOrganizationSeats(
+  { tx, client }: Pick<SubscriptionDelivery, 'tx' | 'client'>,
+  sub: SubscriptionWithTier,
+  metadata: UsageMetadata,
+  eventId?: string
+) {
+  metadata.pendingSeatSync = true
+  if (!sub.stripeSubscriptionId || !isActiveOrTrialing(sub.status)) return { metadata }
+  const remote = await client.subscriptions.retrieve(sub.stripeSubscriptionId)
+  if (remote.id !== sub.stripeSubscriptionId || stripeId(remote.customer) !== sub.stripeCustomerId)
+    throw new Error('Seat subscription does not match team billing')
+  if (!isActiveOrTrialing(remote.status)) return { metadata }
+  const item = subscriptionTierItem(remote, sub.tier)
+  const [{ count: quantity }] = await tx
+    .select({ count: count() })
+    .from(member)
+    .where(eq(member.organizationId, sub.referenceId))
+  if (item.quantity !== quantity) {
+    const items = [{ id: item.id, quantity }]
+    const idempotencyKey = seatKey(remote.id) + crypto.randomUUID()
+    await client.subscriptions.update(
+      remote.id,
+      { items, proration_behavior: 'create_prorations' },
+      { idempotencyKey }
+    )
+  }
+  metadata.pendingSeatSync = undefined
+  if (eventId) metadata.seatSyncEventId = eventId
+  if (metadata.usageSubscription) metadata.usageSubscription.seats = quantity
+  return { metadata, seats: quantity }
+}
 
 function periodsOverlap(previous: SubscriptionWithTier, next: SubscriptionWithTier) {
   if (!previous.periodStart || !previous.periodEnd || !next.periodStart || !next.periodEnd)
@@ -37,9 +76,10 @@ function periodsOverlap(previous: SubscriptionWithTier, next: SubscriptionWithTi
 
 async function reconcileUsage(
   record: SubscriptionWithTier,
-  tx: UsageTransaction,
+  delivery: SubscriptionDelivery,
   event: Stripe.Event
 ) {
+  const { tx } = delivery
   const next = await readEffectiveSubscription(record, tx)
   const [owner] = await selectUsageOwner(record, tx).for('update', { noWait: true })
   const prior = owner?.metadata as UsageMetadata | undefined
@@ -57,7 +97,7 @@ async function reconcileUsage(
     if (record.referenceType === 'user') {
       if (!next || previous?.stripeSubscriptionId)
         await ensureDefaultUserSubscription(record.referenceId, tx, 'cancellation')
-    } else if (previous) await closeUsagePeriod(previous, tx)
+    } else if (previous) await closeUsagePeriod(previous, tx, event.id)
     return previous
   }
 
@@ -77,12 +117,8 @@ async function reconcileUsage(
         : isEntitled(owner.status) && periodsOverlap(previous, next))
     const sharedPeriod = carry ? (prior?.sharedPeriod ?? usagePeriodKey(previous)) : undefined
     if (!carry) ended = previous
-    const closed = await closeUsagePeriod(previous, tx, resumed, sharedPeriod)
-    if (previous.id === next.id) {
-      metadata = closed
-      if (previous.stripeSubscriptionId)
-        closed.usageSettlements![usagePeriodKey(previous)].closedBy = event.id
-    }
+    const closed = await closeUsagePeriod(previous, tx, event.id, resumed, sharedPeriod)
+    if (previous.id === next.id) metadata = closed
     // Closing a shared balance can also finalize an older receipt on the incoming row.
     else if (!sharedPeriod && prior?.sharedPeriod)
       metadata = (await lockUsageSubscription(tx, next.id)).metadata
@@ -92,18 +128,19 @@ async function reconcileUsage(
   }
   if (resumed) delete metadata.usageSettlements![key]
   metadata.usageSubscription = { ...next, metadata: null }
-  await tx.update(subscription).set({ metadata }).where(eq(subscription.id, next.id))
+  const changes =
+    next.referenceType === 'organization' &&
+    (metadata.pendingSeatSync ||
+      event.request?.idempotency_key?.startsWith(seatKey(next.stripeSubscriptionId)))
+      ? await syncOrganizationSeats(delivery, next, metadata, event.id)
+      : { metadata }
+  await tx.update(subscription).set(changes).where(eq(subscription.id, next.id))
   return ended
-}
-
-export function retryPeriodCollection(metadata: UsageMetadata, eventId: string) {
-  const closed = Object.values(metadata.usageSettlements ?? {}).find((r) => r.closedBy === eventId)
-  if (closed) return () => billOverage(closed.subscription, 'webhook')
 }
 
 export type SubscriptionDelivery = {
   tx: UsageTransaction
-  syncSeats: (organization: { id: string; stripeCustomerId: string }) => Promise<void>
+  client: Stripe
   pending?: Promise<void>
   send?: () => Promise<void>
   nativeError?: Error
@@ -146,9 +183,9 @@ export async function handleSubscriptionChange(
   )
     throw new Error('Update does not match the native subscription')
 
-  if (event.type === 'customer.subscription.updated') {
+  if (session || event.type === 'customer.subscription.updated') {
     // Discard the plugin's duplicate or older write. A committed closeout may still need invoicing.
-    const retry = retryPeriodCollection(metadata, event.id)
+    const retry = await retryPeriodCollection(tx, native, event.id)
     const newer = (period?: SubscriptionWithTier) =>
       period?.stripeSubscriptionId === incoming.id &&
       period.periodStart &&
@@ -205,18 +242,13 @@ export async function applySubscriptionSnapshot(
     if (record.referenceType === 'organization' && !metadata.usageSubscription)
       await getOrganizationBillingLedger(record.referenceId, tx, record.id)
   }
-  const active = isActiveOrTrialing(record.status)
-  const welcome = active && metadata.initializedStripeSubscriptionId !== incoming.id
-  const recoverSeats = active && record.referenceType === 'organization' && metadata.pendingSeatSync
-  if (recoverSeats) {
-    await delivery.syncSeats({ id: record.referenceId, stripeCustomerId: synced.stripeCustomerId })
-    metadata.pendingSeatSync = undefined
-    metadata.seatSyncEventId = event.id
-  }
-  if (welcome) metadata.initializedStripeSubscriptionId = incoming.id
-  if (welcome || recoverSeats)
+  const welcome =
+    isActiveOrTrialing(record.status) && metadata.initializedStripeSubscriptionId !== incoming.id
+  if (welcome) {
+    metadata.initializedStripeSubscriptionId = incoming.id
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
-  const ended = await reconcileUsage(record, tx, event)
+  }
+  const ended = await reconcileUsage(record, delivery, event)
   if (!welcome && !ended?.stripeSubscriptionId) return
   delivery.send = async () => {
     if (welcome)

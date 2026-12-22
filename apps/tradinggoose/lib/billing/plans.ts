@@ -5,7 +5,7 @@ import {
   getTierUsageAllowanceUsd,
 } from '@/lib/billing/tiers'
 
-// Better Auth uses the same seatPriceId for Checkout and subsequent membership changes.
+// Better Auth uses seatPriceId to set the Checkout quantity from the team roster.
 export function teamPlan(tier: BillingTierRecord, annual = false) {
   const priceId = (annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId)!
   return {

@@ -191,7 +191,7 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
 
       const mutate = async (workspaceIds: string[] = []) => {
         if (remove) {
-          // Better Auth's leaveOrganization skips the Stripe afterRemoveMember hook.
+          // Better Auth's leaveOrganization skips afterRemoveMember, which synchronizes seats.
           await createProfileAuth(tx, leaving).api.removeMember({
             headers: request.headers,
             body: { organizationId, memberIdOrEmail: target.id },

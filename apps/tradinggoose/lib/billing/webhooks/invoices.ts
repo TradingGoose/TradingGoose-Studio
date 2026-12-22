@@ -10,12 +10,12 @@ import {
   type InvoicePayment,
   lockUsageSubscription,
   payerLedger,
+  retryPeriodCollection,
   type UsageMetadata,
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
 import {
   applySubscriptionSnapshot,
-  retryPeriodCollection,
   type SubscriptionDelivery,
 } from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
@@ -34,12 +34,8 @@ async function savePayments(tx: UsageTransaction, id: string, metadata: UsageMet
   if (!saved) throw new Error('Invoice outcome was not saved')
 }
 
-export async function handleInvoicePayment(
-  event: Stripe.Event,
-  delivery: SubscriptionDelivery,
-  client: Stripe
-) {
-  const { tx } = delivery
+export async function handleInvoicePayment(event: Stripe.Event, delivery: SubscriptionDelivery) {
+  const { tx, client } = delivery
   if (
     event.type !== 'invoice.payment_failed' &&
     event.type !== 'invoice.paid' &&
@@ -117,7 +113,7 @@ export async function handleInvoicePayment(
   const row = await lockUsageSubscription(tx, payer.id)
   const payment = match(row)
   if (!payment || payment.outcome === 'void') return
-  if (payment.outcome === 'paid') return retryPeriodCollection(row.metadata, event.id)
+  if (payment.outcome === 'paid') return retryPeriodCollection(tx, row, event.id)
   if (evidence && payment.changeEvidence === evidence) return
   if (!failed || !payment.outcome) {
     const payments = (row.metadata.invoicePayments ??= [])
