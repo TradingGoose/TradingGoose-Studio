@@ -1,49 +1,72 @@
 import type { db } from '@tradinggoose/db'
 import { systemBillingTier } from '@tradinggoose/db/schema'
 import { and, eq, inArray, ne, or, sql } from 'drizzle-orm'
-import type { AdminBillingTierMutationInput } from '@/lib/admin/billing/tier-mutations'
+import { isPrivateTierAccessCodeConflict } from '@/lib/admin/billing/access-code'
+import {
+  type AdminBillingTierMutationInput,
+  adminBillingTierMutationSchema,
+  validateAdminBillingTierInput,
+} from '@/lib/admin/billing/tier-mutations'
+import { subscriptionPriceProduct } from '@/lib/billing/stripe-portal'
+import { getBillingTierById } from '@/lib/billing/tiers'
+import { stripeClient } from '@/lib/system-services/stripe-runtime'
 
-export class BillingTierStripeIdentifierError extends Error {}
+class BillingTierStripeIdentifierError extends Error {}
+
+export function tierIdentifierConflict(error: unknown) {
+  if (error instanceof BillingTierStripeIdentifierError) return error.message
+  if (isPrivateTierAccessCodeConflict(error)) return 'Private tier access code is already in use'
+}
+
+function priceIds(input: AdminBillingTierMutationInput) {
+  return [input.stripeMonthlyPriceId, input.stripeYearlyPriceId].filter((id) => id !== null)
+}
+
+export async function parseBillingTierMutation(request: Request, id?: string) {
+  const parsed = adminBillingTierMutationSchema.safeParse(await request.json())
+  if (!parsed.success) return parsed.error.issues[0].message
+  const { data } = parsed
+  const error = validateAdminBillingTierInput(data, { requireStripeMonthlyPriceId: !id })
+  if (error) return error
+
+  if (data.status === 'active' && data.stripeMonthlyPriceId) {
+    if (id) {
+      const current = await getBillingTierById(id)
+      if (!current || current.status === 'active') return { data, requireActive: true }
+    }
+    for (const priceId of priceIds(data)) {
+      const product = await subscriptionPriceProduct(stripeClient!, priceId)
+      if (!product) return `Stripe price ${priceId} must be an active recurring price`
+      if (data.stripeProductId && product !== data.stripeProductId)
+        return `Stripe price ${priceId} does not belong to ${data.stripeProductId}`
+    }
+  }
+  return { data }
+}
 
 export async function validateBillingTierStripeMutation(
   tx: Pick<typeof db, 'execute' | 'select'>,
   input: AdminBillingTierMutationInput & { id: string }
 ) {
   await tx.execute(sql`lock table ${systemBillingTier} in share row exclusive mode`)
-  const [existingTier] = await tx
-    .select()
-    .from(systemBillingTier)
-    .where(eq(systemBillingTier.id, input.id))
-    .limit(1)
-
-  const priceIds = [input.stripeMonthlyPriceId, input.stripeYearlyPriceId].filter(
-    (priceId): priceId is string => Boolean(priceId)
+  const { id, stripeProductId } = input
+  const existingTier = await getBillingTierById(id, tx)
+  const prices = priceIds(input)
+  if (!prices.length && !stripeProductId) return existingTier
+  const identifiers = or(
+    inArray(systemBillingTier.stripeMonthlyPriceId, prices),
+    inArray(systemBillingTier.stripeYearlyPriceId, prices),
+    stripeProductId ? eq(systemBillingTier.stripeProductId, stripeProductId) : undefined
   )
-  const identifierConditions = [
-    ...(priceIds.length > 0
-      ? [
-          inArray(systemBillingTier.stripeMonthlyPriceId, priceIds),
-          inArray(systemBillingTier.stripeYearlyPriceId, priceIds),
-        ]
-      : []),
-    ...(input.stripeProductId
-      ? [eq(systemBillingTier.stripeProductId, input.stripeProductId)]
-      : []),
-  ]
-
-  if (identifierConditions.length > 0) {
-    const conflicts = await tx
-      .select({ id: systemBillingTier.id })
-      .from(systemBillingTier)
-      .where(and(ne(systemBillingTier.id, input.id), or(...identifierConditions)))
-      .limit(1)
-
-    if (conflicts.length > 0) {
-      throw new BillingTierStripeIdentifierError(
-        'Stripe product and price IDs must be unique across all billing tiers'
-      )
-    }
+  const [conflict] = await tx
+    .select({ id: systemBillingTier.id })
+    .from(systemBillingTier)
+    .where(and(ne(systemBillingTier.id, id), identifiers))
+    .limit(1)
+  if (conflict) {
+    throw new BillingTierStripeIdentifierError(
+      'Stripe product and price IDs must be unique across all billing tiers'
+    )
   }
-
   return existingTier
 }

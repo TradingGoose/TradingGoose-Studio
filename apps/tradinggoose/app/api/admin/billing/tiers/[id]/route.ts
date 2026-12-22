@@ -2,17 +2,13 @@ import { db } from '@tradinggoose/db'
 import { subscription, systemBillingTier } from '@tradinggoose/db/schema'
 import { count, eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
-import { isPrivateTierAccessCodeConflict } from '@/lib/admin/billing/access-code'
 import { requireAdminBillingUserId } from '@/lib/admin/billing/authorization'
 import {
-  BillingTierStripeIdentifierError,
+  parseBillingTierMutation,
+  tierIdentifierConflict,
   validateBillingTierStripeMutation,
 } from '@/lib/admin/billing/stripe-identifiers'
-import {
-  adminBillingTierMutationSchema,
-  toBillingTierMutationValues,
-  validateAdminBillingTierInput,
-} from '@/lib/admin/billing/tier-mutations'
+import { toBillingTierMutationValues } from '@/lib/admin/billing/tier-mutations'
 import {
   ADMIN_BILLING_UNAVAILABLE_ERROR,
   getBillingGateState,
@@ -31,26 +27,15 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const { stripeConfigured } = await getBillingGateState()
     if (!stripeConfigured) return conflict(ADMIN_BILLING_UNAVAILABLE_ERROR)
     const { id } = await params
-    const body = await request.json()
-    const parsed = adminBillingTierMutationSchema.safeParse(body)
-
-    if (!parsed.success) {
-      return NextResponse.json(
-        {
-          error: parsed.error.issues[0]?.message ?? 'Invalid billing tier payload',
-        },
-        { status: 400 }
-      )
-    }
-
-    const validationError = validateAdminBillingTierInput(parsed.data)
-    if (validationError) {
-      return NextResponse.json({ error: validationError }, { status: 400 })
-    }
+    const parsed = await parseBillingTierMutation(request, id)
+    if (typeof parsed === 'string') return NextResponse.json({ error: parsed }, { status: 400 })
     const deniedResponse = await db.transaction(async (tx) => {
       const existingTier = await validateBillingTierStripeMutation(tx, { id, ...parsed.data })
       if (!existingTier) {
         return NextResponse.json({ error: 'Billing tier not found' }, { status: 404 })
+      }
+      if (parsed.requireActive && existingTier.status !== 'active') {
+        return conflict('Billing tier status changed. Retry the request.')
       }
 
       const [{ count: subscriptionCount }] = await tx
@@ -141,11 +126,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       return null
     })
 
-    if (deniedResponse) {
-      return deniedResponse
-    }
-
-    return NextResponse.json({ success: true })
+    return deniedResponse ?? NextResponse.json({ success: true })
   } catch (error) {
     if (error instanceof Error && error.message === 'UNAUTHORIZED') {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
@@ -155,13 +136,8 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
 
-    if (isPrivateTierAccessCodeConflict(error)) {
-      return conflict('Private tier access code is already in use')
-    }
-
-    if (error instanceof BillingTierStripeIdentifierError) {
-      return conflict(error.message)
-    }
+    const message = tierIdentifierConflict(error)
+    if (message) return conflict(message)
 
     logger.error('Failed to update billing tier', { error })
     return NextResponse.json({ error: 'Failed to update billing tier' }, { status: 500 })

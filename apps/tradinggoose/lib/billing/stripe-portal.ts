@@ -1,6 +1,14 @@
 import type Stripe from 'stripe'
 import { stripeId } from '@/lib/billing/subscriptions/utils'
 
+export async function subscriptionPriceProduct(client: Stripe, priceId: string) {
+  const price = await client.prices.retrieve(priceId).catch((error) => {
+    if (error.code === 'resource_missing') return null
+    throw error
+  })
+  return price?.active && price.recurring ? stripeId(price.product) : null
+}
+
 async function portalConfiguration(client: Stripe, priceId?: string) {
   const { configurations } = client.billingPortal
   const purpose = priceId ? `billing_confirmation:${priceId}` : 'billing_management'
@@ -32,9 +40,8 @@ async function portalConfiguration(client: Stripe, priceId?: string) {
     enabled: Boolean(priceId),
   }
   if (priceId) {
-    const price = await client.prices.retrieve(priceId)
-    const product = stripeId(price.product)
-    if (!product || !price.active || !price.recurring) throw new Error('Invalid subscription Price')
+    const product = await subscriptionPriceProduct(client, priceId)
+    if (!product) throw new Error('Invalid subscription Price')
     update.default_allowed_updates = ['price']
     update.proration_behavior = 'create_prorations'
     update.products = [{ product, prices: [priceId] }]

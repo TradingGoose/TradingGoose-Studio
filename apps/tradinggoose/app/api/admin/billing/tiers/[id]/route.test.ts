@@ -21,16 +21,18 @@ const f = vi.hoisted(() => ({
   enabled: vi.fn(async () => true),
   count: vi.fn(async () => [{ count: 3 }]),
   transaction: vi.fn(),
-  tier: vi.fn(),
+  lock: vi.fn(),
+  price: vi.fn(),
   update: vi.fn(),
   set: vi.fn(),
   where: vi.fn(),
 }))
 const data = new Map<unknown, unknown>()
 const tx = {
-  select: (fields?: { count?: unknown }) => ({
+  execute: f.lock,
+  select: (fields?: { count?: unknown; id?: unknown }) => ({
     from: (table: unknown) => {
-      const rows = data.has(table) ? [data.get(table)] : []
+      const rows = !fields?.id && data.has(table) ? [data.get(table)] : []
       const read = () =>
         Object.assign(rows, { for: () => rows, limit: () => rows, orderBy: () => rows })
       return { where: fields?.count ? f.count : read }
@@ -40,20 +42,22 @@ const tx = {
   insert: () => ({ values: f.set }),
 } as unknown as UsageTransaction
 
-vi.mock('@tradinggoose/db', () => ({ db: { transaction: f.transaction } }))
+vi.mock('@tradinggoose/db', () => ({
+  db: { transaction: f.transaction, select: () => tx.select() },
+}))
 vi.mock('@/lib/admin/billing/authorization', () => ({
   requireAdminBillingUserId: async () => 'admin',
 }))
-vi.mock('@/lib/admin/billing/stripe-identifiers', async (original) => ({
-  ...(await original<object>()),
-  validateBillingTierStripeMutation: f.tier,
+vi.mock('@/lib/system-services/stripe-runtime', () => ({
+  stripeClient: { prices: { retrieve: f.price } },
 }))
 vi.mock('@/lib/billing/settings', () => ({
   getResolvedBillingSettings: async () => ({}),
-  getBillingGateState: async () => ({ stripeConfigured: true }),
+  getBillingGateState: async () => ({ stripeConfigured: true, billingEnabled: true }),
   isBillingEnabledForRuntime: f.enabled,
 }))
 
+const price = { active: true, recurring: {}, product: 'prod_tier' }
 const personal = {
   ...EMPTY_BILLING_TIER_SUMMARY,
   description: 'Personal',
@@ -107,7 +111,8 @@ describe('Admin billing tiers', () => {
     vi.clearAllMocks()
     data.clear()
     f.where.mockReset()
-    f.tier.mockResolvedValue({ ...tier, monthlyPriceUsd: '49', yearlyPriceUsd: '499' })
+    data.set(systemBillingTier, { ...tier, monthlyPriceUsd: '49', yearlyPriceUsd: '499' })
+    f.price.mockResolvedValue(price)
     f.set.mockReturnValue({ where: f.where })
     f.update.mockReturnValue({ set: f.set })
     f.transaction.mockImplementation(async (callback) => callback(tx))
@@ -120,8 +125,38 @@ describe('Admin billing tiers', () => {
     const response = await saveTier({ [field]: null })
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error })
-    expect(f.tier).not.toHaveBeenCalled()
+    expect(f.price).not.toHaveBeenCalled()
     expect(f.transaction).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['POST', 'price_monthly', personal, { recurring: null }],
+    ['POST', 'price_yearly', tier, { active: false }],
+    ['PATCH', 'price_monthly', tier, null],
+    ['PATCH', 'price_yearly', { ...tier, stripeProductId: price.product }, { product: 'prod_b' }],
+  ] as const)('%s rejects invalid %s before activation', async (method, id, input, invalid) => {
+    data.set(systemBillingTier, { ...input, status: 'draft' })
+    if (id === 'price_yearly') f.price.mockResolvedValueOnce(price)
+    if (invalid) f.price.mockResolvedValueOnce({ ...price, ...invalid })
+    else f.price.mockRejectedValueOnce({ code: 'resource_missing' })
+    const response = await saveTier(input, undefined, method)
+    expect(response.status).toBe(400)
+    expect((await response.json()).error).toContain(id)
+    expect(f.transaction).not.toHaveBeenCalled()
+  })
+
+  it('skips Stripe for missing tiers and drafts', async () => {
+    data.delete(systemBillingTier)
+    expect((await saveTier({})).status).toBe(404)
+    expect((await saveTier({ status: 'draft' }, undefined, 'POST')).status).toBe(201)
+    expect(f.price).not.toHaveBeenCalled()
+  })
+
+  it('does not reactivate a tier archived while an active edit waits for the lock', async () => {
+    const archived = { ...tier, status: 'archived' }
+    f.lock.mockImplementationOnce(() => data.set(systemBillingTier, archived))
+    expect(await rejected({})).toContain('status changed')
+    expect(f.price).not.toHaveBeenCalled()
   })
 
   it.each(['workflow', 'function'])(
@@ -136,6 +171,7 @@ describe('Admin billing tiers', () => {
   it('archives a tier that still has subscriptions', async () => {
     const response = await saveTier({ status: 'archived' })
     expect(response.status).toBe(200)
+    expect(f.price).not.toHaveBeenCalled()
     expect(await response.json()).toEqual({ success: true })
     expect(f.count).toHaveBeenCalled()
     expect(f.enabled).toHaveBeenCalledWith(tx)
@@ -165,6 +201,8 @@ describe('Admin billing tiers', () => {
     async (method) => {
       const edit = { seatMode: 'fixed', seatCount: 6, seatMaximum: 10, includedUsageLimitUsd: 50 }
       expect((await saveTier(edit, 'tier-pro', method)).status).toBe(method === 'POST' ? 201 : 200)
+      const prices = method === 'POST' ? ['price_monthly', 'price_yearly'] : []
+      expect(f.price.mock.calls.flat()).toEqual(prices)
       expect(f.set.mock.calls[0][0]).toMatchObject({
         seatMode: 'adjustable',
         seatCount: 1,
@@ -178,7 +216,7 @@ describe('Admin billing tiers', () => {
   it.each(['existing', 'new'])('does not archive the %s default tier', async (kind) => {
     const existing = kind === 'existing'
     f.enabled.mockResolvedValueOnce(existing)
-    if (existing) f.tier.mockResolvedValueOnce({ id: 'tier-default', isDefault: true })
+    if (existing) data.set(systemBillingTier, personal)
     const changes = existing ? {} : personal
     expect(
       await rejected({ ...changes, status: 'archived' }, existing ? 'tier-default' : undefined)
@@ -211,9 +249,12 @@ describe('Admin billing tiers', () => {
       const before = await admit()
       data.set(subscription, { ...row, metadata: { usageSubscription: before.subscription } })
 
-      f.tier.mockResolvedValueOnce(method === 'PATCH' ? { ...personal, isDefault: false } : null)
+      if (method === 'PATCH')
+        data.set(systemBillingTier, { ...personal, status: 'draft', isDefault: false })
       const response = await saveTier(personal, 'replacement', method)
       expect(response.status).toBe(method === 'POST' ? 201 : 200)
+      expect(f.price).toHaveBeenCalledExactlyOnceWith('price_monthly')
+      expect(f.price).toHaveBeenCalledBefore(f.transaction)
       const [[clear], [selected]] = f.set.mock.calls
       expect(selected).toMatchObject({
         isDefault: true,
