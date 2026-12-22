@@ -1,7 +1,7 @@
 export {
   checkStorageQuota,
   getStorageDisplay,
-  getUserStorageLimit,
-  getUserStorageUsage,
+  storageMeter,
+  UNLIMITED_STORAGE,
 } from './limits'
 export { changeFileStorage, lockStorageWorkspace, withKnowledgeStorage } from './tracking'

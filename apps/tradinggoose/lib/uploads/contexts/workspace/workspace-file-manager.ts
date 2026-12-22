@@ -61,12 +61,7 @@ export async function uploadWorkspaceFile(
     throw new Error(`A file named "${fileName}" already exists in this workspace`)
   }
 
-  const quotaCheck = await checkStorageQuota(userId, fileBuffer.length, workspaceId)
-
-  if (!quotaCheck.allowed) {
-    throw new Error(quotaCheck.error || 'Storage limit exceeded')
-  }
-
+  await checkStorageQuota(workspaceId, fileBuffer.length)
   const storageKey = generateWorkspaceFileKey(workspaceId, fileName)
   const fileId = `wf_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`
 

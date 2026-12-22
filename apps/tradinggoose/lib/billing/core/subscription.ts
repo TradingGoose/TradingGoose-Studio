@@ -350,6 +350,7 @@ export async function getPersonalBillingSnapshot(userId: string) {
   const { subscription, stats, limit, isExceeded } = await readPersonalUsage(userId)
   return {
     subscription,
+    storageUsedBytes: stats.storageUsedBytes,
     tier: toBillingTierSummary(subscription?.tier),
     currentPeriodCost: Number(stats.currentPeriodCost),
     limit,

@@ -149,10 +149,7 @@ export async function copyKnowledgeBaseToWorkspace(
     sizes.set(key, Math.max(sizes.get(key) ?? 0, fileSize))
   }
   const additionalBytes = [...sizes.values()].reduce((sum, size) => sum + size, 0)
-  if (additionalBytes > 0) {
-    const { error } = await checkStorageQuota(userId, additionalBytes, targetWorkspaceId)
-    if (error) throw new Error(error)
-  }
+  if (additionalBytes > 0) await checkStorageQuota(targetWorkspaceId, additionalBytes)
 
   const now = new Date()
   const processingJobs: Parameters<typeof enqueueDocumentProcessingJobs>[0] = []

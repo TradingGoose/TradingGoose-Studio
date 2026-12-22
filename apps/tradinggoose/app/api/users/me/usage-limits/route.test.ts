@@ -52,7 +52,11 @@ beforeEach(() => {
   f.session.mockResolvedValue({ user: { id: 'actor' } })
   f.stripe.mockReturnValue(true)
   f.personal.mockResolvedValue({ tier, stripeCustomerId: 'private' })
-  f.snapshot.mockResolvedValue({ ...usage, subscription: { id: 'private' } })
+  f.snapshot.mockResolvedValue({
+    ...usage,
+    subscription: { id: 'private', tier },
+    storageUsedBytes: GB,
+  })
   rows = {
     workspace: [['ws', 'name', 'creator', 'user', 'payer', null, true]],
     permissions: [['read']],
@@ -178,6 +182,8 @@ it.each([
   ['workspace', undefined],
   ['workspace', 'ws'],
 ])('preserves unscoped %s limits with binding %s', async (kind, binding) => {
+  // The personal snapshot already contains this payer's tier and storage.
+  rows.user_stats = [[3 * GB]]
   const authType = kind === 'session' ? 'manual' : 'api'
   const sync = { limit: 10, remaining: 0, resetAt: 10 }
   const queued = { limit: 20, remaining: 15, resetAt: 20 }
@@ -193,11 +199,23 @@ it.each([
     storage: { usedBytes: GB, limitBytes: 2 * GB, percentUsed: 50 },
   })
   expect(f.rate.mock.calls).toEqual(
-    [false, true].map((isAsync) => ['actor', { id: 'private' }, authType, isAsync])
+    [false, true].map((isAsync) => ['actor', { id: 'private', tier }, authType, isAsync])
   )
   expect(f.snapshot).toHaveBeenCalledExactlyOnceWith('actor')
   expect(reads('workspace')).toEqual([])
   expect(payer).not.toHaveBeenCalled()
   expect(reads('permissions')).toEqual([])
-  expect(reads('user_stats')).toEqual(['actor'])
+  expect(f.personal).not.toHaveBeenCalled()
+  expect(f.read).not.toHaveBeenCalled()
+})
+
+it('keeps disabled personal storage unlimited without another billing query', async () => {
+  f.snapshot.mockResolvedValue({ ...usage, subscription: null, storageUsedBytes: GB })
+  f.rate.mockResolvedValue({ remaining: 1 })
+  expect((await get(200, '')).storage).toEqual({
+    usedBytes: 0,
+    limitBytes: Number.MAX_SAFE_INTEGER,
+    percentUsed: 0,
+  })
+  expect(f.read).not.toHaveBeenCalled()
 })

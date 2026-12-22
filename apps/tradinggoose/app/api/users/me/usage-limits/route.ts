@@ -1,7 +1,7 @@
 import { type NextRequest, NextResponse } from 'next/server'
 import { checkHybridAuth } from '@/lib/auth/hybrid'
 import { getPersonalBillingSnapshot } from '@/lib/billing/core/subscription'
-import { getStorageDisplay, getUserStorageLimit, getUserStorageUsage } from '@/lib/billing/storage'
+import { getStorageDisplay, storageMeter, UNLIMITED_STORAGE } from '@/lib/billing/storage'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { serializeWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
@@ -58,12 +58,6 @@ export async function GET(request: NextRequest) {
       ),
     ])
 
-    // Usage summary (current period cost + limit + plan)
-    const [storageUsage, storageLimit] = await Promise.all([
-      getUserStorageUsage(authenticatedUserId),
-      getUserStorageLimit(authenticatedUserId),
-    ])
-
     return NextResponse.json({
       success: true,
       rateLimit: {
@@ -86,11 +80,9 @@ export async function GET(request: NextRequest) {
         limit: billingSnapshot.limit,
         tier: billingSnapshot.tier,
       },
-      storage: {
-        usedBytes: storageUsage,
-        limitBytes: storageLimit,
-        percentUsed: storageLimit > 0 ? (storageUsage / storageLimit) * 100 : 0,
-      },
+      storage: billingSnapshot.subscription
+        ? storageMeter(billingSnapshot.storageUsedBytes, billingSnapshot.subscription.tier)
+        : UNLIMITED_STORAGE,
     })
   } catch (error: any) {
     logger.error('Error checking usage limits:', error)

@@ -10,7 +10,7 @@ import {
   type WorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
 } from '@/lib/workspaces/billing-owner'
-import { storageAccount, storageLimit, storageQuota, storageUsage } from './limits'
+import { storageAccount, storageLimit, storageQuotaError, storageUsage } from './limits'
 
 export async function lockStorageWorkspace(
   tx: OrganizationTransaction,
@@ -80,7 +80,7 @@ async function lockAccount(
   const limit = adding ? (personalLimit ?? (await storageLimit(owner, tx))) : undefined
   return async (delta: number) => {
     if (limit !== undefined && delta > 0) {
-      const { error } = storageQuota(usage, delta, limit)
+      const error = storageQuotaError(usage, delta, limit)
       if (error) throw new Error(error)
     }
     await adjust(tx, owner, delta)
@@ -148,7 +148,7 @@ export async function transferWorkspaceStorage(
   const debit = bytes + (await knowledgeBytes(tx, workspaceId, source))
   const credit = bytes + (await knowledgeBytes(tx, workspaceId, destination))
   if (destination.type === 'organization') {
-    const { error } = storageQuota(
+    const error = storageQuotaError(
       sourceFirst ? second : first,
       credit,
       await storageLimit(destination, tx)

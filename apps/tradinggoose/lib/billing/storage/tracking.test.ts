@@ -19,7 +19,7 @@ import { runYjsRevocationTransaction } from '@/lib/yjs/server/revocation-fence'
 import { jsonRoute } from '@/app/api/__test-utils__/utils'
 import { PUT } from '@/app/api/organizations/[id]/members/[memberId]/route'
 import { DELETE } from '@/app/api/workspaces/[id]/route'
-import { getUserStorageLimit, getUserStorageUsage } from './limits'
+import { checkStorageQuota } from './limits'
 import { changeFileStorage, transferWorkspaceStorage, withKnowledgeStorage } from './tracking'
 
 const f = vi.hoisted(() => ({
@@ -332,8 +332,7 @@ it('keeps zero capacity without losing canceled-team bytes or using the actor co
     expect(params).toEqual(['T'])
     return { rows: [[data.bytes.T]] }
   })
-  expect(await getUserStorageLimit('B', 'ws')).toBe(0)
-  expect(await getUserStorageUsage('B', 'ws')).toBe(100)
+  await expect(checkStorageQuota('ws', 1)).rejects.toThrow('Limit: 0GB')
   const tx = connection(data)
   await expect(changeFileStorage(tx, T, 1)).rejects.toThrow('Storage limit exceeded')
   await changeFileStorage(tx, T, -30)

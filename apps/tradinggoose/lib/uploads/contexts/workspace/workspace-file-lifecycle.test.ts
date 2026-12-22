@@ -88,7 +88,7 @@ vi.mock('@/lib/auth', () => ({
 vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: f.hybrid }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
 vi.mock('@/lib/billing/storage', () => ({
-  checkStorageQuota: async () => ({ allowed: true }),
+  checkStorageQuota: vi.fn(),
   lockStorageWorkspace: vi.fn(),
   changeFileStorage: vi.fn(),
 }))
