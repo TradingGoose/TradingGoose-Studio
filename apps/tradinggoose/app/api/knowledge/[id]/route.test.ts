@@ -150,7 +150,8 @@ describe('Knowledge Base By ID API Route', () => {
       expect(mocks.deleteSavedEntity).toHaveBeenCalledWith(
         'knowledge_base',
         'kb-123',
-        'workspace-123'
+        'workspace-123',
+        'user-123'
       )
     })
 

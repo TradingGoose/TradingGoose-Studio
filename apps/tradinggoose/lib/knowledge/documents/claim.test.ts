@@ -34,8 +34,6 @@ vi.mock('@/lib/cache/server-json-cache', () => ({
 }))
 vi.mock('@/lib/redis', () => ({ acquireLock: locked }))
 vi.mock('@/lib/execution/pending-execution', () => ({
-  E2B_SOURCE: 'e2b',
-  retireAbandonedE2B: vi.fn(),
   recoverTriggerDocumentOwners: remoteRecovery,
 }))
 vi.mock('@tradinggoose/db', () => ({

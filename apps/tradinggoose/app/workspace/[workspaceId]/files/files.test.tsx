@@ -76,7 +76,8 @@ vi.mock('@/app/workspace/[workspaceId]/providers/workspace-permissions-provider'
 vi.mock('@/components/ui', () => ({
   Alert: ({ children }: { children?: React.ReactNode }) => <div role='alert'>{children}</div>,
   AlertDescription: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
-  AlertDialog: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
+  AlertDialog: ({ open, children }: { open: boolean; children: React.ReactNode }) =>
+    open ? <div role='alertdialog'>{children}</div> : null,
   AlertDialogCancel: ({ children }: { children?: React.ReactNode }) => <button>{children}</button>,
   AlertDialogContent: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
   AlertDialogDescription: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
@@ -186,6 +187,24 @@ describe('WorkspaceFiles table headers', () => {
     expect(headerRowText).toContain('Size')
     expect(headerRowText).toContain('Uploaded')
     expect(headerRowText).toContain('Actions')
+  })
+
+  it('discards a pending deletion when navigating to another workspace', async () => {
+    const file = { id: 'a', name: 'a.txt', size: 10, uploadedAt: new Date(), workspaceId: 'ws-1' }
+    mockUseWorkspaceFilesManager.mockReturnValue({
+      ...mockUseWorkspaceFilesManager(),
+      files: [file],
+    })
+    mockUseUserPermissionsContext.mockReturnValue({ canEdit: true })
+    await act(() => renderWorkspaceFiles(root, 'en'))
+    act(() =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Delete a.txt"]')?.click()
+    )
+    expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain('a.txt')
+
+    mockWorkspaceId = 'ws-2'
+    await act(() => renderWorkspaceFiles(root, 'en'))
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull()
   })
 
   it('renders the existing upload failure through one alert', async () => {

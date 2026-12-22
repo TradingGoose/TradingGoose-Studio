@@ -38,8 +38,11 @@ import { GlobalNavbarHeader } from '@/global-navbar'
 import type { LocaleCode } from '@/i18n/utils'
 
 export function WorkspaceFiles() {
-  const params = useParams<{ workspaceId: string }>()
-  const workspaceId = params.workspaceId
+  const { workspaceId } = useParams<{ workspaceId: string }>()
+  return <WorkspaceFilesView key={workspaceId} workspaceId={workspaceId} />
+}
+
+function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
   const locale = useLocale() as LocaleCode
   const t = useTranslations('workspace.files')
   const userPermissions = useUserPermissionsContext()

@@ -16,8 +16,8 @@ import type { MemberUsageData } from '@/lib/billing/core/organization'
 import { createLogger } from '@/lib/logs/console/logger'
 import {
   organizationMutationOptions,
+  useAdministeredOrganizations,
   useOrganizationBilling,
-  useOrganizations,
 } from '@/hooks/queries/organization'
 import { type WorkspaceSettingsResponse, workspaceMutationOptions } from '@/hooks/queries/workspace'
 
@@ -38,13 +38,11 @@ export function WorkspaceBillingOwnerEditor({
   const workspace = workspaceSettings?.settings?.workspace
   const teamId =
     workspace?.billingOwner.type === 'organization' ? workspace.billingOwner.organizationId : null
-  const { data: organizations } = useOrganizations({ enabled: !teamId })
-  const activeOrganization = organizations?.activeOrganization
-  const organizationId = teamId ?? activeOrganization?.id ?? ''
-  const { data, isError, isPlaceholderData } = useOrganizationBilling(organizationId)
-  const billing =
-    !isError && !isPlaceholderData && data?.organizationId === organizationId ? data : null
-  const [error, setError] = useState<string | null>(null)
+  const canAssign = !teamId && !!session?.user?.id && workspace?.ownerId === session.user.id
+  const { organizations } = useAdministeredOrganizations({ enabled: canAssign })
+  const { data, isError, isPlaceholderData } = useOrganizationBilling(teamId ?? '')
+  const billing = !isError && !isPlaceholderData && data?.organizationId === teamId ? data : null
+  const [failure, setFailure] = useState<{ source: string; message: string } | null>(null)
   const changeLockRef = useRef(false)
   const queryClient = useQueryClient()
   const updateWorkspaceSettings = useMutation(workspaceMutationOptions.updateSettings(queryClient))
@@ -60,7 +58,10 @@ export function WorkspaceBillingOwnerEditor({
 
   const owner = workspace.billingOwner
   const isTeamAdmin = billing?.userRole === 'owner' || billing?.userRole === 'admin'
-  const currentValue = owner.type === 'organization' ? 'organization' : `user:${owner.userId}`
+  const currentValue =
+    owner.type === 'organization' ? `organization:${teamId}` : `user:${owner.userId}`
+  const source = `${workspace.id}:${currentValue}`
+  const error = failure?.source === source ? failure.message : null
   const items: { value: string; label: string; disabled?: boolean }[] = []
   if (owner.type === 'organization') {
     items.push({ value: currentValue, label: billing?.organizationName || copy('organization') })
@@ -82,31 +83,33 @@ export function WorkspaceBillingOwnerEditor({
     }
     if (!items.some((item) => item.value === currentValue))
       items.push({ value: currentValue, label: owner.userId, disabled: true })
-    if (activeOrganization?.id && workspace.ownerId === session.user.id && isTeamAdmin)
-      items.push({
-        value: 'organization',
-        label: activeOrganization.name || copy('organization'),
-        disabled: billing?.subscriptionTier?.ownerType !== 'organization',
-      })
+    if (canAssign) {
+      for (const team of organizations) {
+        const duplicate = organizations.some(({ name, id }) => name === team.name && id !== team.id)
+        items.push({
+          value: `organization:${team.id}`,
+          label: duplicate ? `${team.name} · ${team.id}` : team.name,
+        })
+      }
+    }
   }
 
   const handleChange = async (value: string) => {
     if (value === currentValue || changeLockRef.current || isPending) return
     if (!items.some((item) => item.value === value && !item.disabled)) {
-      setError(
-        copy(
-          value === 'organization' && !organizationId ? 'noActiveOrganization' : 'invalidSelection'
-        )
-      )
+      setFailure({ source, message: copy('invalidSelection') })
       return
     }
 
     changeLockRef.current = true
-    setError(null)
+    setFailure(null)
 
     try {
-      if (teamId || value === 'organization') {
-        await changeOrganizationBilling.mutateAsync({ workspaceId: workspace.id, organizationId })
+      if (teamId || value.startsWith('organization:')) {
+        await changeOrganizationBilling.mutateAsync({
+          workspaceId: workspace.id,
+          organizationId: teamId ?? value.slice('organization:'.length),
+        })
         return
       }
 
@@ -119,7 +122,7 @@ export function WorkspaceBillingOwnerEditor({
         error: cause,
         workspaceId: workspace.id,
       })
-      setError(copy('failedToUpdate'))
+      setFailure({ source, message: copy('failedToUpdate') })
     } finally {
       changeLockRef.current = false
     }

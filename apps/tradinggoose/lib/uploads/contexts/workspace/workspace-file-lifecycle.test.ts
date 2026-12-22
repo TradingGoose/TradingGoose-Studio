@@ -54,11 +54,8 @@ const f = vi.hoisted(() => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
-    insert: () => ({
-      values: async (row: unknown) => {
-        f.rows.push(row)
-      },
-    }),
+    transaction: (write: (tx: unknown) => Promise<void>) =>
+      write({ insert: () => ({ values: (row: unknown) => f.rows.push(row) }) }),
     select: () => ({
       from: () => ({
         where: (condition: any) => {
@@ -92,7 +89,8 @@ vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: f.hybrid }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
 vi.mock('@/lib/billing/storage', () => ({
   checkStorageQuota: async () => ({ allowed: true }),
-  incrementStorageUsage: vi.fn(),
+  lockStorageWorkspace: vi.fn(),
+  changeFileStorage: vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'b3-test-only-secret' },

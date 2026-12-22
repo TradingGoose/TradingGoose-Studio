@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
-import { workflow, workflowFolder } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { workflow, workflowExecutionLogs, workflowFolder } from '@tradinggoose/db/schema'
+import { eq, isNotNull, sql } from 'drizzle-orm'
 import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import type { ExecutionEnvironment, ExecutionTrigger } from '@/lib/logs/types'
 import type { InferenceFacts } from '@/lib/mastra/result'
@@ -146,7 +146,7 @@ export type ExecutionBilling = {
   accountedCost?: number
   accountedTokens?: number
   counted?: boolean
-  nativeUsage?: Record<string, InferenceFacts>
+  nativeUsage?: Record<string, InferenceFacts & { pendingExecutionId?: string }>
 }
 export function executionCost(billing: ExecutionBilling) {
   const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
@@ -192,6 +192,14 @@ export function executionCost(billing: ExecutionBilling) {
       ])
     ),
   }
+}
+
+// Completion writes a tokens object even when the model reported no usage.
+export function workflowLogComplete() {
+  return sql<boolean>`${isNotNull(workflowExecutionLogs.endedAt)} AND NOT EXISTS (
+    SELECT 1 FROM jsonb_each(${workflowExecutionLogs.executionData}->'billing'->'nativeUsage') AS attempt
+    WHERE NOT (attempt.value ? 'tokens')
+  )`
 }
 
 export function workflowUsageDelta(billing: ExecutionBilling, cost = executionCost(billing)) {

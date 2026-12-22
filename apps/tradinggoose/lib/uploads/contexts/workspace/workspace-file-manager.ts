@@ -6,11 +6,7 @@
 import { db } from '@tradinggoose/db'
 import { workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import {
-  checkStorageQuota,
-  decrementStorageUsage,
-  incrementStorageUsage,
-} from '@/lib/billing/storage'
+import { changeFileStorage, checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
@@ -74,58 +70,46 @@ export async function uploadWorkspaceFile(
   const storageKey = generateWorkspaceFileKey(workspaceId, fileName)
   const fileId = `wf_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`
 
+  const { key } = await uploadFile({
+    file: fileBuffer,
+    fileName: storageKey,
+    contentType,
+    context: 'workspace',
+    preserveKey: true,
+    customKey: storageKey,
+  })
+  const uploadedAt = new Date()
   try {
-    logger.info(`Generated storage key: ${storageKey}`)
-
-    const uploadResult = await uploadFile({
-      file: fileBuffer,
-      fileName: storageKey, // Use the full storageKey as fileName
-      contentType,
-      context: 'workspace',
-      preserveKey: true, // Don't add timestamp prefix
-      customKey: storageKey, // Explicitly set the key
+    await db.transaction(async (tx) => {
+      const payer = await lockStorageWorkspace(tx, workspaceId, userId)
+      await changeFileStorage(tx, payer, fileBuffer.length)
+      await tx.insert(workspaceFile).values({
+        id: fileId,
+        workspaceId,
+        name: fileName,
+        key,
+        size: fileBuffer.length,
+        type: contentType,
+        uploadedBy: userId,
+        uploadedAt,
+      })
     })
-
-    logger.info(`Upload returned key: ${uploadResult.key}`)
-
-    await db.insert(workspaceFile).values({
-      id: fileId,
-      workspaceId,
-      name: fileName,
-      key: uploadResult.key, // This is what actually got stored in S3
-      size: fileBuffer.length,
-      type: contentType,
-      uploadedBy: userId,
-      uploadedAt: new Date(),
-    })
-
-    logger.info(`Successfully uploaded workspace file: ${fileName} with key: ${uploadResult.key}`)
-
-    try {
-      await incrementStorageUsage(userId, fileBuffer.length, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
-    }
-
-    const { getServePathPrefix } = await import('@/lib/uploads')
-    const authorizedPath = `${getServePathPrefix()}${encodeURIComponent(uploadResult.key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId })}`
-
-    return {
-      id: fileId,
-      name: fileName,
-      size: fileBuffer.length,
-      type: contentType,
-      url: authorizedPath,
-      key: uploadResult.key,
-      uploadedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(), // 1 year
-      context: 'workspace',
-    }
   } catch (error) {
-    logger.error(`Failed to upload workspace file ${fileName}:`, error)
-    throw new Error(
-      `Failed to upload file: ${error instanceof Error ? error.message : 'Unknown error'}`
-    )
+    await cleanupWorkspaceFile(key)
+    throw error
+  }
+
+  const { getServePathPrefix } = await import('@/lib/uploads')
+  return {
+    id: fileId,
+    name: fileName,
+    size: fileBuffer.length,
+    type: contentType,
+    url: `${getServePathPrefix()}${encodeURIComponent(key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId })}`,
+    key,
+    uploadedAt: uploadedAt.toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(), // 1 year
+    context: 'workspace',
   }
 }
 
@@ -203,43 +187,36 @@ export async function getWorkspaceFile(
   }
 }
 
-/**
- * Delete a workspace file (both from storage and database)
- */
+async function cleanupWorkspaceFile(key: string) {
+  try {
+    await deleteFile({ key, context: 'workspace' })
+  } catch (error) {
+    logger.error(`Failed to clean up workspace file ${key}`, error)
+  }
+}
+
 export async function deleteWorkspaceFile(
   workspaceId: string,
   fileId: string,
   actorUserId: string
 ): Promise<void> {
-  if (!actorUserId || !(await checkWorkspaceAccess(workspaceId, actorUserId)).canWrite)
-    throw new StorageAccessError()
-  logger.info(`Deleting workspace file: ${fileId}`)
-
-  try {
-    const fileRecord = await getWorkspaceFile(workspaceId, fileId)
-    if (!fileRecord || fileRecord.workspaceId !== workspaceId || fileRecord.id !== fileId)
-      throw new StorageAccessError()
-
-    await deleteFile({ key: fileRecord.key, context: 'workspace' })
-
-    await db
+  const key = await db.transaction(async (tx) => {
+    const payer = await lockStorageWorkspace(tx, workspaceId, actorUserId)
+    const [removed] = await tx
       .delete(workspaceFile)
       .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-
-    try {
-      await decrementStorageUsage(fileRecord.uploadedBy, fileRecord.size, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
-    }
-
-    logger.info(`Successfully deleted workspace file: ${fileRecord.name}`)
-  } catch (error) {
-    logger.error(`Failed to delete workspace file ${fileId}:`, error)
-    if (error instanceof StorageAccessError) throw error
-    throw new Error(
-      `Failed to delete file: ${error instanceof Error ? error.message : 'Unknown error'}`
-    )
-  }
+      .returning({
+        id: workspaceFile.id,
+        workspaceId: workspaceFile.workspaceId,
+        key: workspaceFile.key,
+        size: workspaceFile.size,
+      })
+    if (!removed) return
+    if (removed.workspaceId !== workspaceId || removed.id !== fileId) throw new StorageAccessError()
+    await changeFileStorage(tx, payer, -removed.size)
+    return removed.key
+  })
+  if (key) await cleanupWorkspaceFile(key)
 }
 
 /** A file's stored row owns its workspace; request contexts and URL locators grant no access. */

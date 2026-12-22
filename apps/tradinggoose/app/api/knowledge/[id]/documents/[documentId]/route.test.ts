@@ -246,7 +246,10 @@ describe('Document By ID API Route', () => {
       const data = await request('DELETE', 200)
       expect(data.success).toBe(true)
       expect(data.data.message).toBe('Document deleted successfully')
-      expect(vi.mocked(deleteDocument)).toHaveBeenCalledWith('doc-123', expect.any(String))
+      expect(deleteDocument).toHaveBeenCalledWith('kb-123', 'doc-123', expect.any(String), {
+        userId: 'user-123',
+        workspaceId: knowledgeBase.workspaceId,
+      })
     })
 
     it('should return unauthorized for unauthenticated user', async () => {

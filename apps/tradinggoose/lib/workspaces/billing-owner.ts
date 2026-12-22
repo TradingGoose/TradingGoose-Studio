@@ -1,9 +1,6 @@
-import { member, organization, subscription, workspace } from '@tradinggoose/db'
+import { member, subscription, workspace } from '@tradinggoose/db'
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
-import { getOrganizationSubscription } from '@/lib/billing/core/billing'
-import { reconcileNativeCheckout } from '@/lib/billing/stripe-customers'
-import { isOrganizationSubscription } from '@/lib/billing/tiers'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
@@ -27,6 +24,23 @@ export const workspaceBillingOwnerSchema = z.discriminatedUnion('type', [
 ])
 
 export type WorkspaceBillingOwner = z.infer<typeof workspaceBillingOwnerSchema>
+
+function billingOwnerLockKey(owner: WorkspaceBillingOwner | null) {
+  if (!owner) return ''
+  return owner.type === 'organization'
+    ? `organization:${owner.organizationId}`
+    : `user:${owner.userId}`
+}
+
+// Transfers and historical usage settlement share organization and user_stats locks.
+export function compareBillingOwnerLocks(
+  a: WorkspaceBillingOwner | null,
+  b: WorkspaceBillingOwner | null
+) {
+  const left = billingOwnerLockKey(a)
+  const right = billingOwnerLockKey(b)
+  return left < right ? -1 : left > right ? 1 : 0
+}
 
 export class WorkspaceBillingOwnerUpdateError extends Error {
   constructor(message: string) {
@@ -117,19 +131,6 @@ export async function assertOrganizationCanBeDeleted(
   if (await hasBlockingOrganizationSubscription(organizationId, tx)) {
     throw new Error('Cannot delete an organization while it still has a billing subscription')
   }
-
-  const [team] = await tx
-    .select({ customer: organization.stripeCustomerId })
-    .from(organization)
-    .where(eq(organization.id, organizationId))
-    .limit(1)
-  if (!team?.customer) return
-  const conflict = await reconcileNativeCheckout(
-    team.customer,
-    { referenceId: organizationId, referenceType: 'organization' },
-    { type: 'delete', tx }
-  )
-  if (conflict) throw new Error(conflict)
 }
 
 export function assertWorkspaceBillingOwnerRetainsAdminAccess(args: {
@@ -223,16 +224,7 @@ export async function updateWorkspaceBillingOwner(args: {
           'Workspace ownership changed; retry the operation'
         )
       await requireTeamAccess()
-      if (billingOwner.type === 'organization') {
-        if (
-          !isOrganizationSubscription(
-            await getOrganizationSubscription(billingOwner.organizationId, tx)
-          )
-        )
-          throw new WorkspaceBillingOwnerUpdateError(
-            'Organization must have an active organization billing tier before workspaces can bill to it'
-          )
-      } else if (!sourceOrganizationId) {
+      if (billingOwner.type === 'user' && !sourceOrganizationId) {
         if ((await getWorkspacePermission(current, actingUserId, tx)) !== 'admin')
           throw new WorkspaceBillingOwnerUpdateError('Workspace admin access required')
         if ((await getWorkspacePermission(current, billingOwner.userId, tx)) !== 'admin')
@@ -241,6 +233,13 @@ export async function updateWorkspaceBillingOwner(args: {
           )
       }
 
+      const { transferWorkspaceStorage } = await import('@/lib/billing/storage/tracking')
+      await transferWorkspaceStorage(
+        tx,
+        workspaceId,
+        serializeWorkspaceBillingOwner(current),
+        billingOwner
+      )
       const [updated] = await tx
         .update(workspace)
         .set({
@@ -253,6 +252,7 @@ export async function updateWorkspaceBillingOwner(args: {
         })
         .where(eq(workspace.id, workspaceId))
         .returning()
+      if (!updated) throw new WorkspaceBillingOwnerUpdateError('Workspace ownership changed')
       return updated
     }
     if (!organizationId) return mutate()

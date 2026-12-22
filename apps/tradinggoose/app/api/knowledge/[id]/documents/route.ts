@@ -178,6 +178,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         { status: 403 }
       )
 
+    const actor = { userId, workspaceId: accessCheck.knowledgeBase.workspaceId }
     if (body.bulk === true) {
       try {
         const validatedData = BulkCreateDocumentsSchema.parse(body)
@@ -186,7 +187,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           validatedData.documents,
           knowledgeBaseId,
           requestId,
-          userId
+          actor
         )
 
         logger.info(
@@ -259,7 +260,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
           [validatedData],
           knowledgeBaseId,
           requestId,
-          userId
+          actor
         )
 
         if (!newDocument) {
@@ -398,7 +399,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           knowledgeBaseId,
           operation,
           documentIds,
-          requestId
+          requestId,
+          { userId: session.user.id, workspaceId: accessCheck.knowledgeBase.workspaceId }
         )
 
         return NextResponse.json({

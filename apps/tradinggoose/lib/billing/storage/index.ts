@@ -1,2 +1,7 @@
-export { checkStorageQuota, getUserStorageLimit, getUserStorageUsage } from './limits'
-export { decrementStorageUsage, incrementStorageUsage } from './tracking'
+export {
+  checkStorageQuota,
+  getStorageDisplay,
+  getUserStorageLimit,
+  getUserStorageUsage,
+} from './limits'
+export { changeFileStorage, lockStorageWorkspace, withKnowledgeStorage } from './tracking'

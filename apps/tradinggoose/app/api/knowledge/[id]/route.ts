@@ -162,7 +162,12 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    await deleteSavedEntity('knowledge_base', id, accessCheck.knowledgeBase.workspaceId)
+    await deleteSavedEntity(
+      'knowledge_base',
+      id,
+      accessCheck.knowledgeBase.workspaceId,
+      session.user.id
+    )
 
     logger.info(`[${requestId}] Knowledge base deleted: ${id} for user ${session.user.id}`)
 

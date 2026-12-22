@@ -24,11 +24,7 @@ vi.mock('@/lib/env', () => ({
 vi.mock('@tradinggoose/db', () => ({
   db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [state.file] }) }) }) },
 }))
-vi.mock('@/lib/billing/storage', () => ({
-  checkStorageQuota: vi.fn(),
-  decrementStorageUsage: vi.fn(),
-  incrementStorageUsage: vi.fn(),
-}))
+vi.mock('@/lib/billing/storage', () => ({}))
 vi.mock('@/lib/permissions/utils', () => ({
   checkWorkspaceAccess: async (_workspaceId: string, actor: string) => ({
     hasAccess: actor === 'actor',
