@@ -7,8 +7,7 @@ import { useLocale, useTranslations } from 'next-intl'
 import { Input, Skeleton } from '@/components/ui'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { useSession } from '@/lib/auth-client'
-import { openBillingPortal } from '@/lib/billing/billing-portal'
+import { client, useSession } from '@/lib/auth-client'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { canEditUsageLimit } from '@/lib/billing/subscriptions/utils'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
@@ -31,6 +30,7 @@ import { getPersonalPaygUiState } from './payg-ui'
 import {
   getSubscriptionSurfaceState,
   mergeAccessibleBillingTiers,
+  type SubscriptionSurfaceState,
 } from './subscription-permissions'
 
 const UPGRADE_ERROR_TIMEOUT = 3000
@@ -220,6 +220,110 @@ function openContactUrl(url: string | null) {
   if (url) window.open(url, '_blank')
 }
 
+export function BillingPlans({
+  surface,
+  access,
+  pending,
+  failedTier,
+  onPurchase,
+  annual = false,
+  activatePayg,
+  isFree,
+}: {
+  surface: SubscriptionSurfaceState
+  access: ReturnType<typeof usePrivateTierAccessForm>
+  pending: boolean
+  failedTier?: string | null
+  onPurchase: (tier: PublicBillingTierDisplay, annual: boolean) => Promise<void>
+  annual?: boolean
+  activatePayg?: boolean
+  isFree?: boolean
+}) {
+  const copy = useTranslations('workspace.settingsModal.subscription')
+  const locale = useLocale()
+  const { accessCode, errorCode, mutation, onChange, onSubmit } = access
+  const { currentTier, visiblePlanTiers, isOrganizationPlan } = surface
+  const id = isOrganizationPlan
+    ? 'organization-private-tier-access-code'
+    : 'private-tier-access-code'
+  const changeAction = isOrganizationPlan && !currentTier ? 'actions.upgradeTo' : 'actions.changeTo'
+
+  return (
+    <>
+      <div className='space-y-2 rounded-sm border p-3'>
+        <label htmlFor={id} className='font-medium text-sm'>
+          {copy('privateAccess.label')}
+        </label>
+        <form className='flex gap-2' onSubmit={onSubmit}>
+          <Input
+            id={id}
+            className='min-w-0 flex-1'
+            value={accessCode}
+            placeholder={copy('privateAccess.placeholder')}
+            autoComplete='off'
+            onChange={(event) => onChange(event.target.value)}
+          />
+          <Button type='submit' disabled={!accessCode.trim() || mutation.isPending}>
+            {copy('privateAccess.validate')}
+          </Button>
+        </form>
+        {errorCode ? (
+          <p role='alert' className='text-destructive text-xs'>
+            {copy(`privateAccess.errors.${errorCode}`)}
+          </p>
+        ) : mutation.isSuccess ? (
+          <p role='status' className='text-muted-foreground text-xs'>
+            {copy('privateAccess.success')}
+          </p>
+        ) : null}
+      </div>
+      {visiblePlanTiers.length > 0 && (
+        <div
+          className={cn(
+            'grid grid-cols-1 gap-2',
+            visiblePlanTiers.length > 1 && (isOrganizationPlan ? 'sm:grid-cols-2' : 'grid-cols-2')
+          )}
+        >
+          {visiblePlanTiers.map((tier) => {
+            const current = tier.id === currentTier?.id
+            const canActivate = current && activatePayg
+            const yearly = tier.yearlyPriceUsd !== null && (annual || tier.monthlyPriceUsd === null)
+            const price = yearly ? tier.yearlyPriceUsd : tier.monthlyPriceUsd
+            return (
+              <PlanCard
+                key={tier.id}
+                name={tier.displayName}
+                price={formatUsd(locale, price ?? 0)}
+                priceSubtext={
+                  price === null
+                    ? undefined
+                    : isOrganizationPlan
+                      ? copy(yearly ? 'periods.yearlyPerMember' : 'periods.monthlyPerMember')
+                      : copy(yearly ? 'periods.yearly' : 'periods.monthly')
+                }
+                features={tier.pricingFeatures}
+                buttonText={
+                  canActivate
+                    ? copy('badges.activatePayg')
+                    : current
+                      ? copy('titles.current')
+                      : isFree
+                        ? copy('titles.upgrade')
+                        : copy(changeAction, { name: tier.displayName })
+                }
+                onButtonClick={() => onPurchase(tier, yearly)}
+                buttonDisabled={pending}
+                isCurrent={current && !canActivate}
+                isError={failedTier === tier.id}
+              />
+            )
+          })}
+        </div>
+      )}
+    </>
+  )
+}
+
 export function Subscription({ onOpenChange }: SubscriptionProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
@@ -234,14 +338,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   } = useSubscriptionData()
   const { data: usageLimitResponse, isLoading: isUsageLimitLoading } = useUsageLimitData()
   const { data: publicBillingCatalog, isLoading: isCatalogLoading } = usePublicBillingCatalog()
-  const {
-    accessCode,
-    errorCode: privateAccessErrorCode,
-    mutation: privateTierAccessMutation,
-    onChange: onPrivateTierAccessCodeChange,
-    onSubmit: handlePrivateTierAccess,
-    query: privateTierAccess,
-  } = usePrivateTierAccessForm()
+  const access = usePrivateTierAccessForm()
 
   const [upgradeError, setUpgradeError] = useState<string | null>(null)
   const [isPrimaryActionPending, setIsPrimaryActionPending] = useState(false)
@@ -249,7 +346,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
 
   const availableTiers = mergeAccessibleBillingTiers(
     publicBillingCatalog?.publicTiers,
-    privateTierAccess.data?.privateTiers
+    access.query.data?.privateTiers
   ).filter((tier) => tier.ownerType === 'user')
   const billingPayload = subscriptionData?.data
   const subscription = getSubscriptionStatus(billingPayload)
@@ -287,21 +384,14 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
 
   const percentUsedClamped = Math.max(0, Math.min(Math.round(usage.percentUsed ?? 0), 100))
   const hasStripeSubscription = Boolean(billingPayload?.stripeSubscriptionId)
-  const selectedBillingBlocked = Boolean(billingPayload?.billingBlocked)
   const personalPaygUiState = getPersonalPaygUiState({
-    billingBlocked: selectedBillingBlocked,
-    hasPaymentMethodOnFile: Boolean(billingPayload?.hasPaymentMethodOnFile),
+    billingBlocked: billingStatus === 'blocked',
     hasStripeSubscription,
     hasStripeMonthlyPriceId: Boolean(subscription.tier.hasStripeMonthlyPriceId),
     subscriptionStatus: billingPayload?.status ?? null,
     canEditUsageLimit: canEditUsageLimit(billingPayload),
     tierCanEditUsageLimit: surfaceState.canEditUsageLimit,
   })
-  const normalizedBillingStatus = selectedBillingBlocked
-    ? 'blocked'
-    : billingStatus === 'unknown'
-      ? 'ok'
-      : (billingStatus as 'ok' | 'warning' | 'exceeded' | 'blocked')
   const showBadge = personalPaygUiState.showBadge
   const showUsageLimitControl =
     personalPaygUiState.showUsageLimitControl && surfaceState.canEditUsageLimit
@@ -309,16 +399,13 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const badgeText = copy(
     (
       {
-        resolve_payment: 'badges.resolvePayment',
-        add_payment_method: 'badges.addPaymentMethod',
+        resolve_payment: 'usageHeader.resolvePayment',
         activate_payg: 'badges.activatePayg',
         increase_limit: 'badges.increaseLimit',
         manage_billing: 'badges.manageBilling',
       } as const
     )[personalPaygUiState.primaryAction]
   )
-  const hasVisiblePlanCards =
-    surfaceState.visiblePlanTiers.length > 0 || surfaceState.showEnterprisePlaceholder
   const enterpriseContactUrl =
     surfaceState.enterprisePlaceholder?.contactUrl ??
     publicBillingCatalog?.enterpriseContactUrl ??
@@ -330,9 +417,9 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
       setIsPrimaryActionPending(true)
       try {
         await handleUpgrade(tier)
-      } catch {
+      } catch (error) {
         setUpgradeError(tier.id)
-        alert(copy('errors.unknown'))
+        alert(error instanceof Error ? error.message : copy('errors.unknown'))
       } finally {
         setIsPrimaryActionPending(false)
       }
@@ -340,8 +427,19 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     [copy, handleUpgrade]
   )
 
-  const handleOpenBillingPortal = () =>
-    void openBillingPortal().catch(() => alert(copy('errors.openBillingPortal')))
+  const handleOpenBillingPortal = async () => {
+    if (!userId) return
+    try {
+      const { error } = await client.subscription.billingPortal({
+        customerType: 'user',
+        referenceId: userId,
+        returnUrl: window.location.href,
+      })
+      if (error) alert(error.message || copy('errors.openBillingPortal'))
+    } catch (error) {
+      alert(error instanceof Error ? error.message : copy('errors.openBillingPortal'))
+    }
+  }
 
   const handleBadgeClick = () => {
     if (isPrimaryActionPending) return
@@ -373,10 +471,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     ) : null
   const isLoading = isSubscriptionError
     ? workspaceId && (settings.isLoading || settings.isPlaceholderData)
-    : isSubscriptionLoading ||
-      isUsageLimitLoading ||
-      isCatalogLoading ||
-      privateTierAccess.isLoading
+    : isSubscriptionLoading || isUsageLimitLoading || isCatalogLoading || access.query.isLoading
   const shouldClose = !isLoading && isSubscriptionError && !ownerEditor
 
   useEffect(() => {
@@ -401,10 +496,10 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
             onBadgeClick={handleBadgeClick}
             current={safeNumber(usage.current)}
             limit={safeNumber(usage.limit)}
-            isBlocked={selectedBillingBlocked}
-            status={normalizedBillingStatus}
+            status={
+              personalPaygUiState.primaryAction === 'resolve_payment' ? undefined : billingStatus
+            }
             percentUsed={percentUsedClamped}
-            onResolvePayment={handleOpenBillingPortal}
             rightContent={
               showUsageLimitControl ? (
                 <UsageLimit
@@ -421,99 +516,30 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           />
         </div>
 
-        <div className='space-y-2 rounded-sm border p-3'>
-          <label htmlFor='private-tier-access-code' className='font-medium text-sm'>
-            {copy('privateAccess.label')}
-          </label>
-          <form className='flex gap-2' onSubmit={handlePrivateTierAccess}>
-            <Input
-              id='private-tier-access-code'
-              value={accessCode}
-              placeholder={copy('privateAccess.placeholder')}
-              autoComplete='off'
-              onChange={(event) => onPrivateTierAccessCodeChange(event.target.value)}
-            />
-            <Button
-              type='submit'
-              disabled={!accessCode.trim() || privateTierAccessMutation.isPending}
-            >
-              {copy('privateAccess.validate')}
-            </Button>
-          </form>
-          {privateAccessErrorCode ? (
-            <p role='alert' className='text-destructive text-xs'>
-              {copy(`privateAccess.errors.${privateAccessErrorCode}`)}
-            </p>
-          ) : null}
-          {privateTierAccessMutation.isSuccess ? (
-            <p role='status' className='text-muted-foreground text-xs'>
-              {copy('privateAccess.success')}
-            </p>
-          ) : null}
-        </div>
+        <BillingPlans
+          surface={surfaceState}
+          access={access}
+          pending={isPrimaryActionPending}
+          failedTier={upgradeError}
+          onPurchase={handleUpgradeWithErrorHandling}
+          activatePayg={personalPaygUiState.primaryAction === 'activate_payg'}
+          isFree={subscription.isFree}
+        />
 
-        {hasVisiblePlanCards && (
-          <div className='flex flex-col gap-2'>
-            {surfaceState.visiblePlanTiers.length > 0 && (
-              <div
-                className={cn(
-                  'grid gap-2',
-                  surfaceState.visiblePlanTiers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
-                )}
-              >
-                {surfaceState.visiblePlanTiers.map((tier) => {
-                  const isCurrentTier = tier.id === surfaceState.currentTier?.id
-                  const canActivate =
-                    isCurrentTier && personalPaygUiState.primaryAction === 'activate_payg'
-
-                  return (
-                    <PlanCard
-                      key={tier.id}
-                      name={tier.displayName}
-                      price={formatUsd(locale, tier.monthlyPriceUsd ?? tier.yearlyPriceUsd ?? 0)}
-                      priceSubtext={
-                        tier.monthlyPriceUsd !== null
-                          ? copy('periods.monthly')
-                          : tier.yearlyPriceUsd !== null
-                            ? copy('periods.yearly')
-                            : undefined
-                      }
-                      features={tier.pricingFeatures}
-                      buttonText={
-                        canActivate
-                          ? copy('badges.activatePayg')
-                          : isCurrentTier
-                            ? copy('titles.current')
-                            : subscription.isFree
-                              ? copy('titles.upgrade')
-                              : copy('actions.changeTo', { name: tier.displayName })
-                      }
-                      onButtonClick={() => handleUpgradeWithErrorHandling(tier)}
-                      buttonDisabled={isPrimaryActionPending}
-                      isCurrent={isCurrentTier && !canActivate}
-                      isError={upgradeError === tier.id}
-                    />
-                  )
-                })}
-              </div>
-            )}
-
-            {surfaceState.showEnterprisePlaceholder && surfaceState.enterprisePlaceholder && (
-              <PlanCard
-                name={surfaceState.enterprisePlaceholder.displayName}
-                price={copy('titles.custom')}
-                priceSubtext={
-                  surfaceState.visiblePlanTiers.length !== 1
-                    ? surfaceState.enterprisePlaceholder.description
-                    : undefined
-                }
-                features={surfaceState.enterprisePlaceholder.pricingFeatures}
-                buttonText={copy('actions.contact')}
-                onButtonClick={() => openContactUrl(enterpriseContactUrl)}
-                layout={surfaceState.visiblePlanTiers.length === 1 ? 'vertical' : 'horizontal'}
-              />
-            )}
-          </div>
+        {surfaceState.showEnterprisePlaceholder && surfaceState.enterprisePlaceholder && (
+          <PlanCard
+            name={surfaceState.enterprisePlaceholder.displayName}
+            price={copy('titles.custom')}
+            priceSubtext={
+              surfaceState.visiblePlanTiers.length !== 1
+                ? surfaceState.enterprisePlaceholder.description
+                : undefined
+            }
+            features={surfaceState.enterprisePlaceholder.pricingFeatures}
+            buttonText={copy('actions.contact')}
+            onButtonClick={() => openContactUrl(enterpriseContactUrl)}
+            layout={surfaceState.visiblePlanTiers.length === 1 ? 'vertical' : 'horizontal'}
+          />
         )}
 
         {showManageSubscriptionRow && selectedPeriodEnd && (

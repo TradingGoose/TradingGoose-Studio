@@ -64,7 +64,7 @@ interface ProcessedEmailData {
   replyTo?: string
 }
 
-export interface EmailClients {
+interface EmailClients {
   resend: Resend | null
   azureEmailClient: EmailClient | null
 }

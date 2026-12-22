@@ -7,7 +7,6 @@ import { createAuthClient } from 'better-auth/react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { openBillingPortal } from '@/lib/billing/billing-portal'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import {
@@ -22,6 +21,7 @@ import { Subscription } from './subscription'
 
 const mocks = vi.hoisted(() => ({
   nativeUpgrade: vi.fn(),
+  portal: vi.fn(),
   workspace: null as Record<string, unknown> | null,
   personalBilling: null as Record<string, unknown> | null,
   privateTiers: [] as Array<Record<string, unknown>>,
@@ -36,13 +36,17 @@ vi.mock('@/hooks/queries/workspace', () => ({
   workspaceMutationOptions: { updateSettings: () => ({}) },
 }))
 vi.mock('@/hooks/queries/organization', () => ({
-  useOrganizations: () => ({}),
+  useAdministeredOrganizations: () => ({ organizations: [] }),
   useOrganizationBilling: () => ({ data: { organizationId: 'team', userRole: 'admin' } }),
-  organizationMutationOptions: { releaseWorkspace: () => ({}), assignWorkspace: () => ({}) },
+  organizationMutationOptions: {
+    releaseWorkspace: () => ({}),
+    assignWorkspace: () => ({}),
+    updateUsageLimit: () => ({}),
+  },
 }))
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: mocks.userId, email: 'user@example.com' } } }),
-  useSubscription: () => ({ upgrade: mocks.nativeUpgrade }),
+  client: { subscription: { upgrade: mocks.nativeUpgrade, billingPortal: mocks.portal } },
 }))
 vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
 
@@ -52,6 +56,7 @@ vi.mock('@/hooks/queries/subscription', () => ({
     isError: !mocks.personalBilling,
   }),
   useUsageLimitData: () => ({}),
+  subscriptionMutationOptions: { updateUsageLimit: () => ({}) },
 }))
 
 vi.mock('@/hooks/queries/public-billing-catalog', () => ({
@@ -107,13 +112,12 @@ function tier(
     hasStripeMonthlyPriceId: true,
     monthlyPriceUsd: 12.5,
     usageScope: ownerType === 'organization' ? 'pooled' : 'individual',
-    seatMode: ownerType === 'organization' ? 'adjustable' : 'fixed',
-    seatCount: ownerType === 'organization' ? 2 : null,
     ...overrides,
   }
 }
 
 const personal = {
+  billingBlocked: false,
   isPaid: true,
   status: 'active',
   stripeSubscriptionId: 'sub-personal',
@@ -166,66 +170,57 @@ describe('Subscription billing subject', () => {
     return onOpenChange
   }
 
-  it.each([false, true])(
-    'N8 real badge/card/hook opens native Checkout with saved method=%s',
-    async (hasPaymentMethodOnFile) => {
-      const current = tier('tier-payg', 'PAYG', 'user', {
-        isDefault: true,
-        monthlyPriceUsd: 0,
-      })
-      mocks.publicTiers = [current]
-      mocks.personalBilling = {
-        data: {
-          ...personal,
-          isPaid: false,
-          tier: current,
-          stripeSubscriptionId: null,
-          hasPaymentMethodOnFile,
-        },
-      }
-      const client = createAuthClient({
-        baseURL: window.location.origin,
-        plugins: [stripeClient({ subscription: true })],
-      })
-      mocks.nativeUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
-      const originalFetch = vi.mocked(fetch).getMockImplementation()!
-      vi.mocked(fetch).mockImplementation(async (url, init) => {
-        if (!String(url).includes('/subscription/upgrade')) return originalFetch(url, init)
-        expect(JSON.parse(String(init?.body))).toMatchObject({
-          plan: 'tier-payg',
-          referenceId: 'user-1',
-          customerType: 'user',
-        })
-        return Response.json({ url: `${window.location.origin}/#payg`, redirect: true })
-      })
-      render()
-      const actions = [...container.querySelectorAll<HTMLElement>('button, div')].filter(
-        (element) =>
-          element.textContent === 'Activate PAYG' &&
-          (element.tagName === 'BUTTON' || element.childElementCount === 0)
-      )
-      expect(actions).toHaveLength(2)
-      expect(actions.map((action) => action.tagName).sort()).toEqual(['BUTTON', 'DIV'])
-      for (const [index, action] of actions.entries()) {
-        window.history.replaceState({}, '', '/')
-        expect(action.matches(':disabled')).toBe(false)
-        await act(async () => {
-          action.click()
-          await vi.waitFor(() => expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(index + 1))
-          await mocks.nativeUpgrade.mock.results[index].value
-        })
-        expect(window.location.hash).toBe('#payg')
-      }
-      expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(2)
-      expect(
-        vi
-          .mocked(fetch)
-          .mock.calls.some(([url]) => /api\/billing\/(payg\/activate|portal)/.test(String(url)))
-      ).toBe(false)
+  it('opens native PAYG Checkout from the badge and plan card', async () => {
+    const current = tier('tier-payg', 'PAYG', 'user', {
+      isDefault: true,
+      monthlyPriceUsd: 0,
+    })
+    mocks.publicTiers = [current]
+    mocks.personalBilling = {
+      data: {
+        ...personal,
+        isPaid: false,
+        tier: current,
+        stripeSubscriptionId: null,
+      },
     }
-  )
+    const client = createAuthClient({
+      baseURL: window.location.origin,
+      plugins: [stripeClient({ subscription: true })],
+    })
+    mocks.nativeUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (!String(url).includes('/subscription/upgrade')) return originalFetch(url, init)
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        plan: 'tier-payg',
+        referenceId: 'user-1',
+        customerType: 'user',
+      })
+      return Response.json({ url: `${window.location.origin}/#payg`, redirect: true })
+    })
+    render()
+    const actions = [...container.querySelectorAll<HTMLElement>('button, div')].filter(
+      (element) =>
+        element.textContent === 'Activate PAYG' &&
+        (element.tagName === 'BUTTON' || element.childElementCount === 0)
+    )
+    expect(actions).toHaveLength(2)
+    expect(actions.map((action) => action.tagName).sort()).toEqual(['BUTTON', 'DIV'])
+    for (const [index, action] of actions.entries()) {
+      window.history.replaceState({}, '', '/')
+      expect(action.matches(':disabled')).toBe(false)
+      await act(async () => {
+        action.click()
+        await vi.waitFor(() => expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(index + 1))
+        await mocks.nativeUpgrade.mock.results[index].value
+      })
+      expect(window.location.hash).toBe('#payg')
+    }
+    expect(mocks.nativeUpgrade).toHaveBeenCalledTimes(2)
+  })
 
-  it('hides Add Payment Method on an editable default without a subscription or Price', async () => {
+  it('does not offer activation on an editable default without a Price', () => {
     const current = tier('tier-default', 'Default', 'user', {
       isDefault: true,
       monthlyPriceUsd: 0,
@@ -233,48 +228,66 @@ describe('Subscription billing subject', () => {
       canEditUsageLimit: true,
     })
     mocks.publicTiers = [current]
-    const data = { ...personal, isPaid: false, tier: current, hasPaymentMethodOnFile: false }
+    const data = { ...personal, isPaid: false, tier: current }
     mocks.personalBilling = { data: { ...data, stripeSubscriptionId: null } }
     render()
     expect(container.textContent).toContain('Default')
-    expect(container.textContent).not.toContain('Add Payment Method')
     expect(container.textContent).not.toContain('Activate PAYG')
-
-    mocks.personalBilling = { data }
-    render()
+  })
+  it.each([false, true])(
+    'prioritizes payment until refreshed billing clears the block on an active plan (paid tier %s)',
+    async (isPaid) => {
+      const active = {
+        ...personal,
+        isPaid,
+        usage: { current: 20, limit: 20, percentUsed: 100, isExceeded: true },
+        tier: tier('current', isPaid ? 'Pro' : 'PAYG', 'user', {
+          isDefault: !isPaid,
+          monthlyPriceUsd: isPaid ? 12.5 : 0,
+          canEditUsageLimit: true,
+        }),
+      }
+      mocks.personalBilling = { data: { ...active, billingBlocked: true } }
+      mocks.portal.mockResolvedValue({})
+      render()
+      expect(container.textContent).toContain('$20.00/$20.00')
+      expect(container.textContent).not.toContain('Increase Limit')
+      expect(container.textContent).not.toContain('Increase your limit')
+      const badge = [...container.querySelectorAll('div')].find(
+        (element) => element.textContent === 'Resolve payment'
+      )
+      await act(async () => badge!.click())
+      expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
+        customerType: 'user',
+        referenceId: mocks.userId,
+        returnUrl: window.location.href,
+      })
+      render()
+      expect(container.textContent).toContain('Resolve payment')
+      mocks.personalBilling = { data: active }
+      render()
+      expect(container.textContent).not.toContain('Resolve payment')
+      expect(container.textContent).toContain('Increase Limit')
+      expect(container.textContent).toContain('Increase your limit')
+    }
+  )
+  it('resolves a past-due personal plan through the native portal and surfaces its error', async () => {
+    mocks.personalBilling = { data: { ...personal, status: 'past_due' } }
     const alert = vi.fn()
     vi.stubGlobal('alert', alert)
-    vi.stubGlobal('fetch', async () => Response.json({}, { status: 500 }))
+    mocks.portal.mockResolvedValue({ error: { message: 'Customer not found' } })
+    render()
     const badge = [...container.querySelectorAll('div')].find(
-      (element) => element.textContent === 'Add Payment Method'
+      (element) => element.textContent === 'Resolve payment'
     )
     await act(async () => badge!.click())
-    expect(alert).toHaveBeenCalledWith('Failed to open billing portal')
-  })
-
-  it.each(['fetch', 'body'])('ignores team portal cancellation during %s', async (stage) => {
-    const controller = new AbortController()
-    const abort = async () => {
-      controller.abort()
-      controller.signal.throwIfAborted()
-    }
-    vi.stubGlobal('fetch', stage === 'fetch' ? abort : async () => ({ json: abort }))
-    await expect(openBillingPortal('team', controller.signal)).resolves.toBeUndefined()
-    expect(controller.signal.aborted).toBe(true)
-  })
-
-  it('opens subscription settings only when the personal Customer is missing', async () => {
-    const event = vi.fn()
-    const missing = 'Billing customer not found'
-    window.addEventListener('open-settings', event, { once: true })
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => Response.json({ error: missing }, { status: 404 }))
-    )
-    await expect(openBillingPortal('team')).rejects.toThrow(missing)
-    expect(event).not.toHaveBeenCalled()
-    await openBillingPortal()
-    expect(event.mock.calls[0][0].detail).toEqual({ tab: 'subscription' })
+    expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
+      customerType: 'user',
+      referenceId: mocks.userId,
+      returnUrl: window.location.href,
+    })
+    expect(alert).toHaveBeenCalledWith('Customer not found')
+    expect(container.textContent).toContain('$2.00')
   })
 
   it.each([

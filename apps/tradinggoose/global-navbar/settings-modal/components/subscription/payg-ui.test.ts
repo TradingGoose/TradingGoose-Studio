@@ -4,7 +4,6 @@ import { getPersonalPaygUiState } from './payg-ui'
 describe('getPersonalPaygUiState', () => {
   const base = {
     billingBlocked: false,
-    hasPaymentMethodOnFile: true,
     hasStripeSubscription: true,
     hasStripeMonthlyPriceId: true,
     subscriptionStatus: 'active',
@@ -14,8 +13,8 @@ describe('getPersonalPaygUiState', () => {
 
   it.each([
     [
-      'shows resolve payment for blocked billing',
-      { billingBlocked: true },
+      'prioritizes a payment block over increasing the limit of an active subscription',
+      { billingBlocked: true, canEditUsageLimit: true },
       {
         primaryAction: 'resolve_payment',
         showBadge: true,
@@ -23,16 +22,16 @@ describe('getPersonalPaygUiState', () => {
       },
     ],
     [
-      'opens native Checkout without a saved payment method',
-      { hasPaymentMethodOnFile: false, hasStripeSubscription: false, tierCanEditUsageLimit: false },
+      'offers payment resolution for a past due subscription',
+      { subscriptionStatus: 'past_due' },
       {
-        primaryAction: 'activate_payg',
+        primaryAction: 'resolve_payment',
         showBadge: true,
         showUsageLimitControl: false,
       },
     ],
     [
-      'opens native Checkout with a saved payment method',
+      'opens native Checkout for an unactivated subscription',
       { hasStripeSubscription: false, tierCanEditUsageLimit: false },
       {
         primaryAction: 'activate_payg',
@@ -61,13 +60,12 @@ describe('getPersonalPaygUiState', () => {
     [
       'hides the badge for non-Stripe-backed non-editable tiers',
       {
-        hasPaymentMethodOnFile: false,
         hasStripeSubscription: false,
         hasStripeMonthlyPriceId: false,
         tierCanEditUsageLimit: false,
       },
       {
-        primaryAction: 'add_payment_method',
+        primaryAction: 'manage_billing',
         showBadge: false,
         showUsageLimitControl: false,
       },

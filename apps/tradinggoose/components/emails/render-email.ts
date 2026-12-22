@@ -414,54 +414,27 @@ export async function renderFreeTierUpgradeEmail(params: {
   )
 }
 
-export async function renderPaymentFailedEmail(params: {
-  userName?: string
-  amountDue?: number
-  lastFourDigits?: string
-  paymentUrl: string
-  failureReason?: string
-  locale?: EmailLocale
-}): Promise<string> {
-  const copy = getEmailCopy(params.locale)
-  const details = [
-    text(params.locale, copy.billing.paymentFailed.amountDue, {
-      amount: formatEmailCurrency(params.locale, params.amountDue ?? 0),
-    }),
-  ]
-
-  if (params.lastFourDigits) {
-    details.push(
-      text(params.locale, copy.billing.paymentFailed.paymentMethod, {
-        lastFourDigits: params.lastFourDigits,
-      })
-    )
-  }
-  if (params.failureReason) {
-    details.push(
-      text(params.locale, copy.billing.paymentFailed.reason, {
-        reason: params.failureReason,
-      })
-    )
-  }
-
-  return await render(
+export async function renderPaymentFailedEmail({
+  locale,
+  userName,
+  amountDue,
+  paymentUrl,
+}: {
+  locale: EmailLocale
+  userName: string
+  amountDue: number
+  paymentUrl?: string | null
+}) {
+  const copy = getEmailCopy(locale).billing.paymentFailed
+  return render(
     LocalizedEmail({
-      locale: params.locale,
-      preview: getEmailSubject('payment-failed', params.locale),
-      title: copy.billing.paymentFailed.title,
-      paragraphs: [
-        text(params.locale, copy.billing.paymentFailed.greeting, {
-          userName: params.userName || copy.billing.paymentFailed.greetingFallback,
-        }),
-        copy.billing.paymentFailed.body,
-      ],
-      detailsTitle: copy.billing.paymentFailed.detailsTitle,
-      details,
-      cta: { href: params.paymentUrl, label: copy.billing.paymentFailed.cta },
-      muted: [copy.billing.paymentFailed.nextSteps, copy.billing.paymentFailed.help],
-      footerLine: text(params.locale, copy.billing.paymentFailed.sentLine, {
-        date: formatEmailDate(params.locale, new Date()),
-      }),
+      locale,
+      preview: getEmailSubject('payment-failed', locale),
+      title: copy.title,
+      paragraphs: [text(locale, copy.greeting, { userName }), text(locale, copy.body)],
+      detailsTitle: copy.detailsTitle,
+      details: [text(locale, copy.amountDue, { amount: formatEmailCurrency(locale, amountDue) })],
+      cta: paymentUrl ? { href: paymentUrl, label: copy.cta } : undefined,
     })
   )
 }
