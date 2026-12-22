@@ -440,40 +440,64 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
           store
         )
       },
-      getCheckoutSessionParams: async ({ plan, subscription, user }) => {
-        const params = {
-          allow_promotion_codes: (await getResolvedSystemSettings()).allowPromotionCodes,
-        }
-        if (
-          plan.seatPriceId ||
-          subscription.stripeSubscriptionId ||
-          subscription.plan !== plan.name ||
-          !subscription.periodStart
-        )
-          return { params }
-
-        // Better Auth may have just recovered the Customer. A paid PAYG Checkout can
-        // already be live before its return or webhook binds the subscription ID.
-        const customer = user.stripeCustomerId || (await billingCustomerId('user', user.id))
+      getCheckoutSessionParams: async ({ plan, subscription, user }, _, ctx) => {
+        const { id, referenceId, seats } = subscription
+        const { customerType, annual, successUrl, cancelUrl, locale, metadata } = ctx.body
+        const customer = await billingCustomerId(customerType, referenceId)
         if (!customer) throw new APIError('CONFLICT', { message: 'Billing customer is missing' })
-        for await (const sub of client.subscriptions.list({ customer, limit: 100 })) {
-          if (
-            isEntitled(sub.status) &&
-            sub.items.data.some(
-              ({ price }) => price.id === plan.priceId || price.id === plan.annualDiscountPriceId
-            )
-          )
+
+        // Read open sessions first under the payer lock. If Checkout has completed,
+        // the subscription can already be live before Better Auth knows its ID.
+        const price = annual ? plan.annualDiscountPriceId : plan.priceId
+        const { allowPromotionCodes } = await getResolvedSystemSettings()
+        const request = { successUrl, cancelUrl, locale, metadata, allowPromotionCodes }
+        const prefix = createHash('sha256')
+          .update(JSON.stringify([user.id, id, price, seats, request]))
+          .digest('hex')
+        let checkoutKey: string | undefined
+        for await (const session of client.checkout.sessions.list({
+          customer,
+          status: 'open',
+          limit: 100,
+        })) {
+          if (session.mode !== 'subscription' || session.client_reference_id !== referenceId)
+            continue
+          checkoutKey = session.metadata?.checkoutKey
+          if (!checkoutKey?.startsWith(prefix))
             throw new APIError('CONFLICT', {
-              message: 'This subscription already exists. Refresh billing to see its status.',
+              message: 'A different Checkout is already open for this account.',
             })
+          break
         }
+        let tiers: BillingTierRecord[] | undefined
+        for await (const sub of client.subscriptions.list({ customer, limit: 100 })) {
+          if (sub.status === 'canceled' || sub.status === 'incomplete_expired') continue
+          const linked =
+            sub.id === subscription.stripeSubscriptionId ||
+            sub.metadata.referenceId === referenceId ||
+            sub.metadata.subscriptionId === id
+          if (!linked) {
+            // Dashboard subscriptions can have no Studio metadata.
+            tiers ??= (await getResolvableStripeBillingTiers()).filter(
+              (t) => t.ownerType === customerType
+            )
+            const items = new Set<string | null>(sub.items.data.map(({ price }) => price.id))
+            if (
+              !tiers.some(
+                (tier) =>
+                  items.has(tier.stripeMonthlyPriceId) || items.has(tier.stripeYearlyPriceId)
+              )
+            )
+              continue
+          }
+          throw new APIError('CONFLICT', {
+            message: 'This account already has a subscription. Manage it in billing settings.',
+          })
+        }
+        checkoutKey ??= prefix + crypto.randomUUID()
         return {
-          params,
-          options: {
-            idempotencyKey: createHash('sha256')
-              .update(`payg:${subscription.id}:${subscription.periodStart.getTime()}`)
-              .digest('hex'),
-          },
+          params: { allow_promotion_codes: allowPromotionCodes, metadata: { checkoutKey } },
+          options: { idempotencyKey: checkoutKey },
         }
       },
       onSubscriptionComplete: initialize,

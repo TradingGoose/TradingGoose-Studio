@@ -59,7 +59,7 @@ const f = vi.hoisted(() => {
     customerSearch: vi.fn(),
     customerRetrieve: vi.fn(),
     customerUpdate: vi.fn(),
-    sessions: { create: vi.fn(), retrieve: vi.fn() },
+    sessions: { create: vi.fn(), retrieve: vi.fn(), list: vi.fn() },
   }
 })
 const camel = (name: string) =>
@@ -895,6 +895,7 @@ beforeEach(() => {
   f.customerRetrieve.mockReset().mockImplementation(async (id: string) => ({ id, deleted: false }))
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
   f.sessions.create.mockReset().mockResolvedValue(checkoutResponse)
+  f.sessions.list.mockReset().mockReturnValue([])
 })
 
 afterEach(() => vi.unstubAllEnvs())

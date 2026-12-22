@@ -43,7 +43,7 @@ import {
 } from './native-billing.fixture'
 
 describe('native subscription lifecycle', () => {
-  it('replaces unpaid PAYG without deletion and settles measured usage on the original contract', async () => {
+  it('requires unpaid PAYG to end before replacement and settles usage on the original contract', async () => {
     const { native, sub, created, completed } = await checkoutFixture()
     await native.expectDelivery(completed)
     const billingContext = await personalContext()
@@ -55,6 +55,9 @@ describe('native subscription lifecycle', () => {
     expect(contract().stripeSubscriptionId).toBeNull()
     const originalKey = f.sessions.create.mock.lastCall![1].idempotencyKey
     f.stripeSubscriptions = [sub]
+    expect((await native.upgrade('user', 1)).status).toBe(409)
+    expect(f.sessions.create).toHaveBeenCalledOnce()
+    sub.status = 'canceled'
     expect((await native.upgrade('user', 1)).status).toBe(200)
     expect(f.sessions.create.mock.lastCall![1].idempotencyKey).not.toBe(originalKey)
     const replacement = { ...sub, id: 'sub_new', status: 'active' as const }
@@ -76,50 +79,100 @@ describe('native subscription lifecycle', () => {
     expectPersonalBalance('0', '7')
   })
 
-  it('reuses the open PAYG request while ignoring unrelated subscriptions', async () => {
-    const { native, sub } = await checkoutFixture()
+  it.each(['PAYG', 'paid', 'team'])('keeps one payable %s Checkout until expiry', async (kind) => {
+    const owner = kind === 'team' ? 'organization' : 'user'
+    const { native, sub } = await checkoutFixture(owner, kind === 'PAYG')
     const [first, options] = f.sessions.create.mock.lastCall!
+    f.sessions.list.mockReturnValue([
+      { ...first, mode: 'payment', metadata: {} },
+      { ...first, client_reference_id: 'another', metadata: {} },
+      first,
+    ])
     const unrelated = structuredClone(sub)
     unrelated.items.data[0].price.id = 'price_other'
     unrelated.metadata = {}
     f.stripeSubscriptions = [unrelated, { ...sub, customer: 'cus_other' }]
-    expect((await native.upgrade('user')).status).toBe(200)
+    const retries = await Promise.all([native.upgrade(owner), native.upgrade(owner)])
+    expect(retries.map((response) => response.status)).toEqual([200, 200])
+    expect(f.sessions.list).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: sub.customer, status: 'open' })
+    )
     expect(options?.idempotencyKey).toBeTruthy()
+    const other = addTier('other', 'price_other_tier', {})
+    expect((await native.upgrade(owner, 1, { plan: other.id })).status).toBe(409)
+    expect((await native.upgrade(owner, 1, { successUrl: '/other-workspace' })).status).toBe(409)
     expect(f.sessions.create.mock.calls).toEqual([
       [first, options],
       [first, options],
+      [first, options],
     ])
+    f.sessions.list.mockReturnValue([])
+    expect((await native.upgrade(owner)).status).toBe(200)
+    expect(f.sessions.create.mock.lastCall![1].idempotencyKey).not.toBe(options.idempotencyKey)
   })
 
-  it.each(['active', 'trialing', 'past_due'] as const)(
-    'rejects a second PAYG Checkout while the %s purchase awaits return or webhook',
-    async (status) => {
-      const { native, sub, completed } = await checkoutFixture()
-      f.stripeSubscriptions = [{ ...sub, status }]
-      expect((await native.upgrade('user')).status).toBe(409)
+  it.each(['PAYG', 'paid', 'team'])(
+    'blocks a second %s purchase before return or webhook',
+    async (kind) => {
+      const owner = kind === 'team' ? 'organization' : 'user'
+      const { native, sub, completed } = await checkoutFixture(owner, kind === 'PAYG')
+      const other = addTier('other', 'price_other_tier', {})
+      // Payment completes after the plugin reads subscriptions, just before it would create Checkout.
+      f.sessions.list.mockImplementationOnce(() => {
+        f.stripeSubscriptions = [sub]
+        return []
+      })
+      expect((await native.upgrade(owner)).status).toBe(409)
+      for (const status of ['active', 'trialing', 'past_due', 'incomplete', 'unpaid'] as const) {
+        f.stripeSubscriptions = [{ ...sub, status }]
+        expect((await native.upgrade(owner)).status).toBe(409)
+        expect((await native.upgrade(owner, 1, { plan: other.id })).status).toBe(409)
+      }
       expect(f.sessions.create).toHaveBeenCalledOnce()
-      expect(contract().stripeSubscriptionId).toBeNull()
+      expect(contract().stripeSubscriptionId).toBeFalsy()
       expectPersonalBalance('3', '10')
       await native.expectDelivery([completed, completed])
-      expectNativeSubscription('user', sub)
-      expect(f.mail).toHaveBeenCalledOnce()
+      expectNativeSubscription(owner, sub)
+      expect(recipients()).toEqual(welcomeRecipients(owner))
     }
   )
 
-  it('checks the Customer recovered by native PAYG Checkout across billing intervals', async () => {
-    const sub = stripeObject(personalPurchase(true))
-    sub.items.data[0].price.id = 'price_yearly'
-    f.stripeSubscriptions = [sub]
-    f.tables.user[0].emailVerified = true
-    f.customerSearch.mockResolvedValueOnce({
-      data: [{ id: sub.customer, metadata: { userId: 'user_123' } }],
-    })
-    const { upgrade } = await nativeFixture('user_123')
-    expect((await upgrade('user')).status).toBe(409)
-    expect(f.tables.user[0].stripeCustomerId).toBe(sub.customer)
-    expect(f.customerCreate).not.toHaveBeenCalled()
-    expect(f.sessions.create).not.toHaveBeenCalled()
-  })
+  it.each(owners)(
+    'a stale local %s subscription ID cannot open a second Checkout',
+    async (owner) => {
+      const { native, sub } = await paidContract(owner === 'user' ? 'user' : 'pooled')
+      f.stripeSubscriptions = [{ ...sub, id: 'sub_other_id', metadata: {} }]
+      expect((await native.upgrade(owner, 1)).status).toBe(409)
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      expect(f.updateSubscription).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(owners)(
+    'checks recovered %s Customers across tiers and intervals without Checkout metadata',
+    async (owner) => {
+      const team = owner === 'organization'
+      const sub = stripeObject(team ? event() : personalPurchase(true))
+      sub.metadata = {}
+      sub.items.data[0].price.id = 'price_yearly'
+      const next = addTier('next', 'price_next', {})
+      f.stripeSubscriptions = [sub]
+      f.tables.user[0].emailVerified = true
+      const metadata = team
+        ? { organizationId: 'org_123', customerType: owner }
+        : { userId: 'user_123' }
+      f.customerSearch.mockResolvedValueOnce({ data: [{ id: sub.customer, metadata }] })
+      const { upgrade } = await nativeFixture(team ? 'owner-B' : 'user_123')
+      const buy = () => upgrade(owner, 1, { plan: next.id })
+      expect((await buy()).status).toBe(409)
+      expect(f.tables[owner][0].stripeCustomerId).toBe(sub.customer)
+      expect(f.customerCreate).not.toHaveBeenCalled()
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      sub.status = 'incomplete_expired'
+      expect((await buy()).status).toBe(200)
+      expect(f.sessions.create).toHaveBeenCalledOnce()
+    }
+  )
 
   async function returnedCheckout(payg: boolean) {
     const { native, sub, completed, session } = await checkoutFixture('user', payg)
@@ -201,27 +254,63 @@ describe('native subscription lifecycle', () => {
     expect(f.tables.idempotency_key.map((r) => r.result.accounted)).toEqual([true, true])
   })
 
-  it.each([null, 'cus_team'])(
-    'N1 native team Checkout owns first Customer creation/reuse: %s',
-    async (customerId) => {
-      f.tables.organization[0].stripeCustomerId = customerId
-      const { upgrade } = await nativeFixture()
-      expect((await upgrade('organization', 5)).status).toBe(200)
-      expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
-      expect(f.customerCreate).toHaveBeenCalledTimes(customerId ? 0 : 1)
+  it.each(['stored', 'metadata', 'new'])(
+    'A1/A2 native team Customer (%s) stays separate from personal billing across owners and cancellation',
+    async (mode) => {
+      const team = f.tables.organization[0]
+      f.tables.member[1].userId = 'user_123'
+      const metadata = { organizationId: team.id, customerType: 'organization' }
+      if (mode === 'stored') team.stripeCustomerId = 'cus_team'
+      if (mode === 'metadata')
+        f.customerSearch.mockResolvedValueOnce({ data: [{ id: 'cus_team', metadata }] })
+      const native = await nativeFixture()
+      const first = await native.upgrade('organization', 5)
+      expect(await first.json()).toMatchObject({
+        url: 'https://checkout.stripe.test/session',
+        redirect: false,
+      })
+      expect(f.customerSearch).toHaveBeenCalledTimes(mode === 'stored' ? 0 : 1)
+      if (mode === 'new') expect(f.customerCreate.mock.lastCall![0]).toMatchObject({ metadata })
+      expect(team.stripeCustomerId).toBe('cus_team')
       expect(f.tables.subscription).toHaveLength(1)
       expect(contract()).toMatchObject({
-        referenceId: 'org_123',
+        referenceId: team.id,
         stripeCustomerId: 'cus_team',
         seats: 2,
       })
-      const [params, options] = f.sessions.create.mock.lastCall!
-      expect(options).toBeUndefined()
-      expect(params).toMatchObject({
+      expect(f.sessions.create.mock.lastCall![0]).toMatchObject({
         customer: 'cus_team',
+        client_reference_id: team.id,
+        allow_promotion_codes: true,
         line_items: [{ price: 'price_monthly', quantity: 2 }],
       })
       expectNoWritesOrMail()
+
+      const purchase = event()
+      const sub = stripeObject(purchase)
+      sub.items.data[0].quantity = 2
+      await native.expectDelivery([completion(sub), deletionEvent(purchase)])
+      f.tables.member.shift()
+      const next = f.tables.member[0]
+      next.role = 'owner'
+      const { upgrade } = await nativeFixture(next.userId)
+      expect((await upgrade('organization')).status).toBe(200)
+      expect(f.sessions.create.mock.lastCall![0]).toMatchObject({
+        customer: 'cus_team',
+        line_items: [{ quantity: 1 }],
+      })
+      expect(f.customerCreate).toHaveBeenCalledTimes(mode === 'new' ? 1 : 0)
+      const { id: plan } = addTier('personal', 'price_personal', {
+        ownerType: 'user',
+        usageScope: 'individual',
+      })
+      f.tables.user[0].stripeCustomerId = 'cus_personal'
+      expect((await upgrade('user', 1, { plan, referenceId: team.id })).status).toBe(403)
+      expect((await upgrade('user', 1, { plan, referenceId: next.userId })).status).toBe(200)
+      expect(f.sessions.create.mock.lastCall![0]).toMatchObject({
+        customer: 'cus_personal',
+        client_reference_id: next.userId,
+      })
     }
   )
 
@@ -510,6 +599,9 @@ describe('native subscription lifecycle', () => {
       f.tables.member.push({ ...f.tables.member[0], id: 'other-owner', userId: 'user_123' })
       const firstOwner = await nativeFixture()
       const secondOwner = await nativeFixture('user_123')
+      f.sessions.list.mockImplementation(() =>
+        f.sessions.create.mock.calls.map(([params]) => params)
+      )
       const { promise: hold, release } = createBarrier()
       f.customerCreate.mockImplementation(async () => {
         expect(f.held).toBe(true)
@@ -530,18 +622,16 @@ describe('native subscription lifecycle', () => {
         release()
         expect((await Promise.all([first, second])).map((r) => r.status)).toEqual([
           200,
-          revoked ? 403 : 200,
+          revoked ? 403 : 409,
         ])
         expect(locks()).toEqual(['lock', 'unlock', 'lock', 'unlock'])
         expect(f.customerCreate).toHaveBeenCalledOnce()
         expect(f.customerSearch).toHaveBeenCalledOnce()
-        const purchases = f.sessions.create.mock.calls.map(([params]) => params)
-        expect(purchases.map((p) => p.customer)).toEqual(
-          revoked ? ['cus_team'] : ['cus_team', 'cus_team']
-        )
-        expect(purchases.map((p) => p.metadata.userId)).toEqual(
-          revoked ? ['owner-B'] : ['owner-B', 'user_123']
-        )
+        expect(f.sessions.create).toHaveBeenCalledOnce()
+        expect(f.sessions.create.mock.lastCall![0]).toMatchObject({
+          customer: 'cus_team',
+          metadata: { userId: 'owner-B' },
+        })
         expect(f.tables.organization[0].stripeCustomerId).toBe('cus_team')
       } finally {
         release()
@@ -794,6 +884,7 @@ describe('authenticated native actions', () => {
       f.updateSubscription.mockResolvedValueOnce({ ...sub, cancel_at_period_end: false })
       expect((await native.action('restore', body)).status).toBe(200)
       expect(f.updateSubscription).toHaveBeenCalledWith(sub.id, { cancel_at_period_end: false })
+      expect(contract()).toMatchObject({ stripeCustomerId: sub.customer, cancelAtPeriodEnd: false })
       if (owner === 'user') addTier('base', null, { isDefault: true, monthlyPriceUsd: '0' })
       const admitted = await admit()
       const key = usagePeriodKey(admitted.subscription!)

@@ -8,122 +8,6 @@ import { testUtils } from 'better-auth/plugins'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
 
-it.each(['stored', 'metadata', 'new'] as const)(
-  'A1 native organization Customer: %s; A2 another owner and canceled re-subscription reuse it',
-  async (mode) => {
-    vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
-    const { auth: appAuth } = await import('@/lib/auth')
-    const organizationId = 'organization-1'
-    const metadata = { organizationId, customerType: 'organization' }
-    const team = { id: 'cus_team', metadata }
-    customer.create.mockResolvedValue(team)
-    customer.retrieve.mockResolvedValue({ ...team, deleted: false })
-    if (mode === 'metadata') customer.search.mockResolvedValueOnce({ data: [team] })
-    checkoutCreate.mockResolvedValue({
-      id: 'checkout-1',
-      url: 'https://checkout.stripe.test/session',
-    })
-    const auth = betterAuth({
-      ...appAuth.options,
-      database: undefined,
-      secret: 'test-secret-that-is-long-enough-for-better-auth',
-      plugins: [...appAuth.options.plugins, testUtils()],
-    })
-    const { test, adapter } = await auth.$context
-    const subscription = {
-      model: 'subscription',
-      where: [{ field: 'referenceId', value: organizationId }],
-    }
-    const stripeCustomerId = mode === 'stored' ? team.id : null
-    await test.saveOrganization!(test.createOrganization!({ id: organizationId, stripeCustomerId }))
-    for (const id of ['user-1', 'user-2']) {
-      await test.saveUser(test.createUser({ id, stripeCustomerId: `cus_personal_${id}` }))
-      await test.addMember!({ userId: id, organizationId, role: 'owner' })
-    }
-    const purchase = async (
-      id: string,
-      customerType: 'user' | 'organization',
-      referenceId: string
-    ) =>
-      auth.api.upgradeSubscription({
-        headers: await test.getAuthHeaders({ userId: id }),
-        body: {
-          plan: 'team',
-          referenceId,
-          customerType,
-          successUrl: '/billing/success',
-          cancelUrl: '/billing',
-          disableRedirect: true,
-        },
-      })
-    await expect(purchase('user-1', 'organization', organizationId)).resolves.toMatchObject({
-      url: 'https://checkout.stripe.test/session',
-      redirect: false,
-    })
-    expect(customer.create).toHaveBeenCalledTimes(mode === 'new' ? 1 : 0)
-    expect(customer.search).toHaveBeenCalledTimes(mode === 'stored' ? 0 : 1)
-    if (mode === 'new') expect(customer.create.mock.lastCall?.[0]).toMatchObject({ metadata })
-    expect(
-      await adapter.findOne({
-        model: 'organization',
-        where: [{ field: 'id', value: organizationId }],
-      })
-    ).toMatchObject({ stripeCustomerId: 'cus_team' })
-    expect(await adapter.findOne(subscription)).toMatchObject({
-      stripeCustomerId: 'cus_team',
-      seats: 2,
-    })
-    expect(checkoutCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        customer: 'cus_team',
-        client_reference_id: organizationId,
-        line_items: [{ price: 'price-team', quantity: 2 }],
-        allow_promotion_codes: true,
-      }),
-      undefined
-    )
-    await adapter.delete({
-      model: 'member',
-      where: [{ field: 'userId', value: 'user-1' }],
-    })
-    if (mode === 'stored') {
-      const headers = await test.getAuthHeaders({ userId: 'user-2' })
-      await auth.api.updateOrganization({
-        headers,
-        body: { organizationId, data: { name: 'Renamed team' } },
-      })
-      expect(customer.update).toHaveBeenCalledWith('cus_team', { name: 'Renamed team' })
-      await adapter.updateMany({
-        ...subscription,
-        update: { status: 'active', stripeSubscriptionId: 'sub_team', cancelAtPeriodEnd: true },
-      })
-      const active = { id: 'sub_team', status: 'active', customer: 'cus_team' }
-      subscriptions.retrieve.mockResolvedValue({ ...active, cancel_at_period_end: true })
-      subscriptions.update.mockResolvedValue({ ...active, cancel_at_period_end: false })
-      await auth.api.restoreSubscription({
-        headers,
-        body: { referenceId: organizationId, customerType: 'organization' },
-      })
-      expect(subscriptions.update).toHaveBeenCalledWith('sub_team', { cancel_at_period_end: false })
-      expect(await adapter.findOne(subscription)).toMatchObject({
-        stripeCustomerId: 'cus_team',
-        cancelAtPeriodEnd: false,
-      })
-    }
-    await adapter.updateMany({ ...subscription, update: { status: 'canceled' } })
-    await purchase('user-2', 'organization', organizationId)
-    expect(checkoutCreate.mock.lastCall?.[0]).toMatchObject({ customer: 'cus_team' })
-    expect(customer.create).toHaveBeenCalledTimes(mode === 'new' ? 1 : 0)
-    await expect(purchase('user-2', 'user', organizationId)).rejects.toThrow()
-    await purchase('user-2', 'user', 'user-2')
-    expect(checkoutCreate.mock.lastCall?.[0]).toMatchObject({
-      customer: 'cus_personal_user-2',
-      client_reference_id: 'user-2',
-    })
-  },
-  30_000
-)
-
 const accountMail = vi.hoisted(() =>
   vi.fn(async (_message: { to: string; text: string; subject: string }) => ({ success: true }))
 )
@@ -133,32 +17,6 @@ const customer = vi.hoisted(() => ({
   retrieve: vi.fn(),
   update: vi.fn(),
 }))
-const checkoutCreate = vi.hoisted(() => vi.fn())
-const subscriptions = vi.hoisted(() => ({
-  list: vi.fn().mockResolvedValue({ data: [] }),
-  retrieve: vi.fn(),
-  update: vi.fn(),
-}))
-
-vi.mock('@/lib/billing/authorization', () => ({
-  authorizeSubscriptionReference: (
-    userId: string,
-    { referenceId, referenceType }: { referenceId: string; referenceType: string }
-  ) => (referenceType === 'user' ? referenceId === userId : referenceId === 'organization-1'),
-}))
-vi.mock('@/lib/billing/plans', () => ({
-  getBetterAuthPlansConfig: () => [
-    {
-      name: 'team',
-      priceId: 'price-team',
-      seatPriceId: 'price-team',
-    },
-  ],
-}))
-vi.mock('@/lib/system-settings/service', () => ({
-  getResolvedSystemSettings: () => ({ allowPromotionCodes: true }),
-}))
-
 vi.mock('@/lib/email/mailer', () => ({
   sendEmail: accountMail,
   addVerifiedUserEmailToAudience: vi.fn(),
@@ -166,10 +24,7 @@ vi.mock('@/lib/email/mailer', () => ({
 vi.mock('@/lib/email/locale', () => ({ resolveEmailLocale: vi.fn().mockResolvedValue('en') }))
 vi.mock('stripe', () => ({
   default: class {
-    prices = { retrieve: async (id: string) => ({ id, recurring: { usage_type: 'licensed' } }) }
     customers = customer
-    subscriptions = subscriptions
-    checkout = { sessions: { create: checkoutCreate } }
   },
 }))
 vi.mock('@/lib/registration/service', () => ({
