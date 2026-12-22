@@ -45,7 +45,6 @@ function resolveExecutionScope(
   workspaceId?: string
   userId?: string
   executionId?: string
-  pendingExecutionId?: string
   workflowLogId?: string
   toolExecutionId?: string
   submissionSource?: string
@@ -58,7 +57,6 @@ function resolveExecutionScope(
     workspaceId: executionContext?.workspaceId ?? context.workspaceId,
     userId: executionContext?.userId ?? context.userId,
     executionId: executionContext?.executionId ?? context.executionId,
-    pendingExecutionId: executionContext?.pendingExecutionId,
     workflowLogId: executionContext?.workflowLogId ?? context.workflowLogId,
     toolExecutionId: context.toolExecutionId,
     submissionSource: executionContext?.submissionSource ?? context.submissionSource,
@@ -205,9 +203,6 @@ function generateScopedInternalToken(scope: ExecutionScope, settlesModelUsage?: 
           source: 'workflow_block' as const,
           parentWorkflowId: scope.workflowId,
           ...(scope.executionId ? { parentExecutionId: scope.executionId } : {}),
-          ...(scope.pendingExecutionId
-            ? { parentPendingExecutionId: scope.pendingExecutionId }
-            : {}),
           parentBlockId: scope.toolExecutionId,
           ...(settlesModelUsage ? { settlesModelUsage } : {}),
         }
@@ -247,9 +242,23 @@ function isBodySizeLimitError(errorMessage: string): boolean {
     lowerMessage.includes('body size') ||
     lowerMessage.includes('payload too large') ||
     lowerMessage.includes('entity too large') ||
+    lowerMessage.includes('request entity too large') ||
     lowerMessage.includes('body_not_allowed') ||
     lowerMessage.includes('request body larger than')
   )
+}
+
+function handleBodySizeLimitError(error: unknown, requestId: string, context: string): boolean {
+  const errorMessage = error instanceof Error ? error.message : String(error)
+
+  if (isBodySizeLimitError(errorMessage)) {
+    logger.error(`[${requestId}] Request body size limit exceeded for ${context}:`, {
+      originalError: errorMessage,
+    })
+    throw new Error(BODY_SIZE_LIMIT_ERROR_MESSAGE)
+  }
+
+  return false
 }
 
 function throwIfToolRequestAborted(signal?: AbortSignal, completedOutput?: unknown): void {
@@ -850,9 +859,12 @@ async function executeToolRequest(
   } catch (error: any) {
     if (requestSignal?.didTimeout()) throw new Error(`Request timed out after ${timeout}ms`)
     if (error?.name !== 'AbortError') throwIfToolRequestAborted(requestSignal?.signal)
-    const message = error instanceof Error ? error.message : String(error)
-    logger.error(`[${requestId}] Internal request error for ${toolId}:`, { error: message })
-    if (isBodySizeLimitError(message)) throw new Error(BODY_SIZE_LIMIT_ERROR_MESSAGE)
+    handleBodySizeLimitError(error, requestId, toolId)
+
+    logger.error(`[${requestId}] Internal request error for ${toolId}:`, {
+      error: error instanceof Error ? error.message : String(error),
+    })
+
     throw error
   } finally {
     requestSignal?.cleanup()

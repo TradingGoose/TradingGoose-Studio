@@ -4,6 +4,7 @@ import { Agent } from '@mastra/core/agent'
 import { MastraLanguageModelV2Mock } from '@mastra/core/test-utils/llm-mock'
 import { db } from '@tradinggoose/db'
 import {
+  organization,
   organizationBillingLedger,
   subscription,
   userStats,
@@ -11,6 +12,7 @@ import {
   workflowExecutionLogs,
   workspace,
 } from '@tradinggoose/db/schema'
+import { createErrorTaskError, parseError, type TaskRunError } from '@trigger.dev/core/v3'
 import { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
@@ -20,6 +22,8 @@ import {
   type ModelUsageScope,
   recordModelUsage,
 } from '@/lib/billing/model-usage'
+import { admittedWorkflow } from '@/lib/billing/workspace-billing'
+import { withPendingWorkflowExecution } from '@/lib/execution/pending-execution'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
 import { buildTraceSpans } from '@/lib/logs/execution/trace-spans/trace-spans'
 import { createModelUsageAccounting } from '@/lib/mastra/request'
@@ -27,6 +31,7 @@ import { getInferenceFacts, type InferenceFacts } from '@/lib/mastra/result'
 import type { NativeUsage } from '@/lib/mastra/usage'
 import { usageProcessors } from '@/lib/mastra/usage-processors'
 import { GET as cleanup } from '@/app/api/logs/cleanup/route'
+import { executePendingExecution } from '@/background/pending-execution-worker'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { executeTool } from '@/tools'
 import { ExecutionLogger } from './logger'
@@ -46,9 +51,11 @@ const state = vi.hoisted(() => ({
   failWatermark: false,
   settings: vi.fn(),
   contextLookup: vi.fn(),
+  workloadLock: vi.fn(),
+  child: vi.fn(),
+  disconnect: undefined as Promise<never> | undefined,
   modelMultiplier: vi.fn(),
   baseMultiplier: vi.fn(),
-  threshold: vi.fn(),
   email: vi.fn(),
   emit: vi.fn(),
 }))
@@ -80,6 +87,7 @@ vi.mock('@tradinggoose/db', async () => {
       if (applied) return value
       applied = true
       const filter = predicate && dialect().sqlToQuery(predicate)
+      if (table === organization) return (value = [{ cap: '100' }])
       if (table === workspace) return (value = [{ id: 'workspace', ownerId: 'owner' }])
       if (table === workflowExecutionLogs && filter) {
         if (
@@ -111,7 +119,7 @@ vi.mock('@tradinggoose/db', async () => {
         return (value = [])
       }
       value = rows(table)
-      if (!update) return value
+      if (!update) return table === workflowExecutionLogs ? structuredClone(value) : value
       if (update === 'delete') {
         state.log = {}
         return value
@@ -173,6 +181,10 @@ vi.mock('@tradinggoose/db', async () => {
     return chain
   }
   const connection = {
+    execute: (statement: SQL) =>
+      dialect().sqlToQuery(statement).sql.includes('>= cap')
+        ? [{ cap: '100', exceeded: false }]
+        : state.workloadLock(statement),
     insert: (table: unknown) => ({
       values: (values: Record<string, any>) => ({
         onConflictDoNothing: () => {
@@ -196,6 +208,11 @@ vi.mock('@tradinggoose/db', async () => {
         return connection.select()
       },
       transaction: async (callback: (tx: typeof connection) => Promise<unknown>) => {
+        if (state.disconnect) {
+          const lost = state.disconnect
+          state.disconnect = undefined
+          return Promise.race([callback(connection), lost])
+        }
         const previous = state.lock
         let release = () => {}
         state.lock = new Promise<void>((resolve) => {
@@ -220,13 +237,33 @@ vi.mock('@tradinggoose/db', async () => {
   }
 })
 
+vi.mock('@/lib/execution/background-execution', async (original) => ({
+  ...(await original<object>()),
+  waitForBackgroundExecution: state.child,
+}))
+vi.mock('@/lib/execution/pending-execution', async (original) => ({
+  ...(await original<object>()),
+  getProcessingPendingExecution: async (id: string) => ({
+    id,
+    executionType: 'workflow',
+    billingScopeType: 'user',
+    payload: { resumeExecutionId: 'execution' },
+  }),
+  settlePendingExecutionOwner: vi.fn(),
+  wakePendingExecution: vi.fn(),
+}))
+vi.mock('@/lib/workflows/human-in-the-loop/service', () => ({
+  recoverWorkflowCheckpointSegment: async () => true,
+}))
+
 vi.mock('@/lib/billing/settings', () => ({
   getResolvedBillingSettings: state.settings,
   isBillingEnabledForRuntime: async () => (await state.settings()).billingEnabled,
 }))
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: vi.fn() }))
-vi.mock('@/lib/billing/workspace-billing', () => ({
+vi.mock('@/lib/billing/workspace-billing', async (original) => ({
+  ...(await original<object>()),
   resolveWorkspaceBillingContext: async () => ({ tier: { logRetentionDays: 30 } }),
   restoreBillingContext: (context: unknown) => context,
   resolveExecutionBillingContext: state.contextLookup,
@@ -236,8 +273,6 @@ vi.mock('@/lib/billing/tiers', async (original) => ({
   getTierWorkflowExecutionMultiplier: state.baseMultiplier,
   getTierWorkflowModelCostMultiplier: state.modelMultiplier,
   getTierDisplayName: () => 'Plan',
-  getTierUsageAllowanceUsd: () => 100,
-  getSubscriptionUsageAllowanceUsd: () => 100,
   isFreeBillingTier: () => false,
 }))
 function observeEffect(effect: typeof state.email) {
@@ -248,12 +283,7 @@ function observeEffect(effect: typeof state.email) {
 }
 
 vi.mock('@/lib/billing/core/usage', () => ({
-  personalLimits: () => ({ currentLimit: 100 }),
   maybeSendUsageThresholdEmail: observeEffect(state.email),
-}))
-vi.mock('@/lib/billing/usage-accrual', async (original) => ({
-  ...(await original<object>()),
-  checkAndBillOverageThreshold: observeEffect(state.threshold),
 }))
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: state.emit }))
 vi.mock('@/lib/logs/execution/snapshot/service', () => ({
@@ -352,7 +382,7 @@ beforeEach(async () => {
     scopeId: 'owner',
     subscription: null,
     rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
-    tier: {},
+    tier: { includedUsageLimitUsd: '100' },
   }
   state.contextLookup.mockImplementation(async ({ workflowId }) => {
     if (workflowId && state.log.workflowId === null)
@@ -580,6 +610,98 @@ describe('durable native observations', () => {
     return (await response.json()).results.enhancedLogs
   }
 
+  function failChild(pendingExecutionId: string, error: TaskRunError) {
+    const result = { id: 'run_child', taskIdentifier: 'workflow-execution', ok: false, error }
+    state.child.mockResolvedValue({ ...result, error: createErrorTaskError(error) })
+    vi.stubGlobal('fetch', async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/runs/run_child/result')
+      return Response.json(result)
+    })
+    return executePendingExecution({
+      pendingExecutionId,
+      billingScopeId: 'actor',
+      billingScopeType: 'user',
+    })
+  }
+
+  const exitCode = 'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE'
+  const exitMessage = 'Process exited with code 1 after signal null.'
+
+  it.each([
+    { type: 'INTERNAL_ERROR' as const, code: 'TASK_RUN_HEARTBEAT_TIMEOUT' as const },
+    parseError({ name: exitCode, message: exitMessage }),
+    parseError(Object.assign(new Error(exitMessage), { name: exitCode })),
+    parseError(Object.assign(new Error('Timeout'), { name: 'MAX_DURATION_EXCEEDED' })),
+  ])('keeps a surviving worker’s charge after lock loss with $type $name', async (error) => {
+    state.log.createdAt = new Date(0)
+    const owner = { id: 'execution:resume:1', userId: 'actor', context: null }
+    let disconnect!: () => void
+    let finish!: () => void
+    const lost = new Promise<never>((_, reject) => {
+      disconnect = () => reject(new Error('Lock connection closed'))
+    })
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    state.workloadLock.mockResolvedValue([{ acquired: true }])
+    state.disconnect = lost
+    const worker = withPendingWorkflowExecution(owner.id, () =>
+      admittedWorkflow.run(owner, async () => {
+        await beginWorkflowModelUsage(usageScope, 'survivor')
+        disconnect()
+        await pending
+        await recordModelUsage(usageScope, { totalTokens: 10 }, { total: 1 }, 'survivor')
+      })
+    )
+    await expect(lost).rejects.toThrow('Lock connection closed')
+    await logger.completeWorkflowExecution({ ...completion, success: false })
+    await failChild(owner.id, error)
+    const held = await cleanupExpired()
+    finish()
+    await expect(worker).rejects.toThrow('Lock connection closed')
+    expect(held).toMatchObject({ deleted: 0 })
+    expectUserUsage(3.25, 160)
+    expect(await cleanupExpired()).toMatchObject({ deleted: 1 })
+  })
+
+  it('retires only the killed resume worker’s unfinished observations, preserving late results', async () => {
+    state.log.createdAt = new Date(0)
+    const owner = { id: 'execution:resume:1', userId: 'actor', context: null }
+    await admittedWorkflow.run(owner, async () => {
+      await beginWorkflowModelUsage(usageScope, 'killed')
+      await beginWorkflowModelUsage(usageScope, 'draining')
+    })
+    await beginWorkflowModelUsage(usageScope, 'external')
+    await admittedWorkflow.run({ ...owner, id: 'execution:resume:2' }, () =>
+      beginWorkflowModelUsage(usageScope, 'sibling')
+    )
+    await logger.completeWorkflowExecution({ ...completion, success: false })
+    state.workloadLock
+      .mockResolvedValueOnce([{ acquired: false }])
+      .mockResolvedValue([{ acquired: true }])
+    const finalize = () =>
+      failChild(owner.id, { type: 'INTERNAL_ERROR', code: exitCode, message: exitMessage })
+    await expect(finalize()).rejects.toThrow('still draining')
+    const lock = new PgDialect().sqlToQuery(state.workloadLock.mock.calls[0][0])
+    expect(lock.sql).toContain('pg_try_advisory_xact_lock(')
+    expect(lock.params).toContain(owner.id)
+    expect(state.log.executionData.billing.nativeUsage.killed).not.toHaveProperty('tokens')
+    await recordModelUsage(usageScope, { totalTokens: 5 }, { total: 0.5 }, 'draining')
+    expect(await cleanupExpired()).toMatchObject({ deleted: 0 })
+    await finalize()
+    await finalize()
+    const { killed, external, sibling } = state.log.executionData.billing.nativeUsage
+    expect(killed).toMatchObject({ tokens: {}, cost: { status: 'unavailable' } })
+    expect(external).not.toHaveProperty('tokens')
+    expect(sibling).not.toHaveProperty('tokens')
+    expect(await cleanupExpired()).toMatchObject({ deleted: 0 })
+    await recordModelUsage(usageScope, { totalTokens: 10 }, { total: 1 }, 'external')
+    await recordModelUsage(usageScope, { totalTokens: 20 }, { total: 2 }, 'sibling')
+    expect(await cleanupExpired()).toMatchObject({ deleted: 1 })
+    expect(deleteExecutionLogAssets).toHaveBeenCalledOnce()
+    expectUserUsage(5.75, 185)
+  })
+
   it('retains the log and assets until the aborted native attempt drains', async () => {
     state.log.createdAt = new Date(0)
     const abort = new AbortController()
@@ -793,7 +915,6 @@ describe('canonical workflow usage settlement', () => {
       await logger.settleWorkflowExecutionUsage('execution')
       expect(ledger).toMatchObject({ totalCost: 83, totalTokensUsed: 300, totalApiCalls: 1 })
       expect(state.email).toHaveBeenCalledTimes(2)
-      expect(state.threshold).toHaveBeenCalledTimes(2)
       if (scopeType === 'organization_member')
         expect(state.ledgers.organization?.currentPeriodCost).toBe(183)
     }
@@ -1010,7 +1131,6 @@ describe('canonical workflow usage settlement', () => {
     await logger.settleWorkflowExecutionUsage('execution')
     await logger.completeWorkflowExecution({ ...completion, traceSpans: [span(0, tokens)] })
     expectUserUsage(0, tokens)
-    expect(state.threshold).not.toHaveBeenCalled()
     expect(state.email).not.toHaveBeenCalled()
   })
 
@@ -1057,7 +1177,6 @@ describe('canonical workflow usage settlement', () => {
       expect(state.log.executionData.billing.accountedCost).toBeUndefined()
       expect(state.ledgers.user?.totalCost).toBe(0)
       expect(state.ledgers.organization?.totalCost).toBe(0)
-      expect(state.threshold).not.toHaveBeenCalled()
       state.failLedger = state.failWatermark = false
       state.ledgers.member ??= {}
       await logger.settleWorkflowExecutionUsage('execution')
@@ -1089,24 +1208,23 @@ describe('canonical workflow usage settlement', () => {
     expect(state.emit).toHaveBeenCalledOnce()
   })
 
-  it.each([false, true])('warns once on payment failure (mail fails: %s)', async (mailFails) => {
-    const failure = failPayment()
+  it.each([false, true])('warns once on a committed charge (mail fails: %s)', async (mailFails) => {
+    prepareWarning()
     if (mailFails) state.email.mockRejectedValueOnce(new Error('mail unavailable'))
     const receipt = await db.transaction((tx) =>
       logger.settleWorkflowExecutionUsage('execution', tx)
     )
-    await expect(logger.notifyWorkflowUsage(receipt)).rejects.toBe(failure)
+    await logger.notifyWorkflowUsage(receipt)
     expect(state.email).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ percentBefore: 79, percentAfter: 81.25, currentUsageAfter: 81.25 })
     )
     await logger.settleWorkflowExecutionUsage('execution')
     expectUserUsage(2.25, 150)
     expect(state.email).toHaveBeenCalledOnce()
-    expect(state.threshold).toHaveBeenCalledTimes(2)
   })
 })
 
-function failPayment() {
+function prepareWarning() {
   state.context.subscription = {
     id: 'subscription',
     referenceType: 'user',
@@ -1116,13 +1234,10 @@ function failPayment() {
   }
   state.log.executionData.billing.context = structuredClone(state.context)
   state.ledgers.user!.currentPeriodCost = 79
-  const failure = new Error('final payment failed')
-  state.threshold.mockRejectedValueOnce(failure)
-  return failure
 }
 
-it('retains measured model charges when final payment fails and retries without accruing twice', async () => {
-  const failure = failPayment()
+it('retains late model charges without accruing twice', async () => {
+  prepareWarning()
   await beginWorkflowModelUsage(usageScope, 'late')
   state.log.endedAt = new Date()
   const complete = () =>
@@ -1132,14 +1247,10 @@ it('retains measured model charges when final payment fails and retries without 
       { total: 0.5, status: 'reported' },
       'late'
     )
-  await expect(complete()).rejects.toBe(failure)
+  await complete()
   expect(state.email).toHaveBeenCalledOnce()
   const accounted = structuredClone(state.ledgers)
   await complete()
   expect(state.ledgers).toEqual(accounted)
   expect(state.ledgers.user?.totalCost).toBe(2.75)
-  expect(state.threshold).toHaveBeenCalledTimes(2)
-  expect(state.threshold.mock.lastCall?.[0].billingContext.subscription.stripeSubscriptionId).toBe(
-    'sub_original'
-  )
 })

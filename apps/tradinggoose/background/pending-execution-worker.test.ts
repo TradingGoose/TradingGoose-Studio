@@ -1,7 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  createErrorTaskError,
+  internalErrorFromUnexpectedExit,
+  parseError,
+  UnexpectedExitError,
+} from '@trigger.dev/core/v3'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PendingExecutionClaim } from '@/lib/execution/pending-execution'
 
 const mocks = vi.hoisted(() => ({
@@ -16,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   listChildPendingWorkflowExecutions: vi.fn(),
   settlePendingExecutionOwner: vi.fn(),
   logLimit: vi.fn(),
+  closeFailedWorkflowAttempts: vi.fn(),
   loggerError: vi.fn(),
   loggingComplete: vi.fn(),
   completeWorkflowExecution: vi.fn(),
@@ -81,6 +88,7 @@ vi.mock('@/lib/permissions/utils', () => ({
 vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/execution/pending-execution')>()),
   getProcessingPendingExecution: mocks.getProcessingPendingExecution,
+  closeFailedWorkflowAttempts: mocks.closeFailedWorkflowAttempts,
   prepareWorkflowDispatch: mocks.prepareWorkflowDispatch,
   requestCancelledWorkflowSettlement: mocks.requestCancelledWorkflowSettlement,
   isWorkflowPendingExecution: mocks.isWorkflowPendingExecution,
@@ -294,6 +302,10 @@ describe('pending execution worker', () => {
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
   })
 
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.cancelPendingWorkflowExecution.mockResolvedValue({ status: 'cancelling' })
@@ -491,16 +503,26 @@ describe('pending execution worker', () => {
       const timeoutError = new Error('Task exceeded its maxDuration')
       timeoutError.name = 'MAX_DURATION_EXCEEDED'
       mocks.getProcessingPendingExecution.mockResolvedValue(row)
-      mocks.triggerAndWait.mockResolvedValueOnce({
+      const child = {
         ok: false,
         id: 'run-background-execution',
-        taskIdentifier: 'workflow-execution',
-        error: timeoutError,
+        taskIdentifier: `${executionType}-execution`,
+      }
+      mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error: timeoutError })
+      const read = vi.fn(async (url: URL) => {
+        expect(url.pathname).toBe(`/api/v1/runs/${child.id}/result`)
+        return Response.json({
+          ...child,
+          error: { type: 'INTERNAL_ERROR', code: timeoutError.name },
+        })
       })
+      vi.stubGlobal('fetch', read)
 
       await expect(runSupervisor(row, 45)).rejects.toThrow('Workflow execution time limit exceeded')
 
+      expect(read).toHaveBeenCalledTimes(executionType === 'workflow' ? 1 : 0)
       if (executionType === 'workflow') {
+        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledWith(row.id, row.id)
         expect(mocks.loggingComplete).toHaveBeenCalledWith(
           expect.objectContaining({
             totalDurationMs: 45_000,
@@ -520,6 +542,68 @@ describe('pending execution worker', () => {
       expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
     }
   )
+
+  const oom = internalErrorFromUnexpectedExit(new UnexpectedExitError(137, null, ''))
+  it.each([
+    ['confirmed exit', oom, true],
+    ['stall', { ...oom, message: 'Task stalled' }, false],
+    ['application error', parseError(createErrorTaskError(oom)), false],
+    ['custom object', parseError({ name: oom.code, message: oom.message }), false],
+  ] as const)(
+    'checks the raw OOM result before closing the exact resume attempt (%s)',
+    async (_, raw, exited) => {
+      const row = processingRow({
+        id: 'original:resume:1',
+        payload: { resumeExecutionId: 'original' },
+      })
+      mocks.getProcessingPendingExecution.mockResolvedValue(row)
+      const child = { ok: false, id: 'run-child', taskIdentifier: 'workflow-execution' }
+      mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error: createErrorTaskError(oom) })
+      const read = vi.fn(async () => Response.json({ ...child, error: raw }))
+      vi.stubGlobal('fetch', read)
+      await expect(runSupervisor(row)).rejects.toThrow(
+        'Process exited with code 137 after signal null.'
+      )
+      expect(read).toHaveBeenCalledOnce()
+      if (exited)
+        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledExactlyOnceWith(
+          'original',
+          row.id
+        )
+      else expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    'TASK_PROCESS_OOM_KILLED',
+    'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+    'TASK_PROCESS_SIGTERM',
+  ])('leaves observations open without proof of exit (%s)', async (name) => {
+    const row = processingRow()
+    const error = Object.assign(new Error('Process exited with code -1 after signal null.'), {
+      name,
+    })
+    mocks.getProcessingPendingExecution.mockResolvedValue(row)
+    const child = { ok: false, id: 'run-child', taskIdentifier: 'workflow-execution' }
+    mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error })
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ ...child, error: { type: 'INTERNAL_ERROR', code: 'MAX_DURATION_EXCEEDED' } })
+    )
+    await expect(runSupervisor(row)).rejects.toThrow(error.message)
+    expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    expect(mocks.loggingComplete).toHaveBeenCalledOnce()
+  })
+
+  it('does not infer worker exit from local failure', async () => {
+    await finalizePendingExecutionFailure(
+      processingRow({ billingScopeType: 'local' }),
+      'Failed',
+      10,
+      true
+    )
+    expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    expect(mocks.loggingComplete).toHaveBeenCalledOnce()
+  })
 
   it('leaves bounded child failures for the supervisor to finalize', async () => {
     const row = processingRow()
@@ -740,7 +824,8 @@ describe('pending execution worker', () => {
           },
         },
       })
-      await finalizePendingExecutionFailure(row, message, durationMs)
+      await finalizePendingExecutionFailure(row, message, durationMs, true)
+      expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledWith('original', row.id)
       expect(
         (await import('@/lib/logs/execution/logging-session')).LoggingSession
       ).toHaveBeenCalledWith('workflow-1', 'original', 'manual', expect.any(String), 'original-log')

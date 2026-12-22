@@ -49,7 +49,6 @@ export async function POST(req: NextRequest) {
       ...body,
       workflowId: workflowId || undefined,
       executionId: parent?.parentExecutionId,
-      pendingExecutionId: parent?.parentPendingExecutionId,
       workspaceId,
       userId: auth.userId,
     }

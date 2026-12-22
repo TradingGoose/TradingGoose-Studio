@@ -657,12 +657,11 @@ describe('executeTool Function', () => {
         'function_execute',
         {
           code: 'return { result: "hello world" }',
-          _context: { toolExecutionId: 'block', pendingExecutionId: 'unsigned' },
+          _context: { toolExecutionId: 'block' },
         },
         false,
         createMockExecutionContext({
           executionId: 'receipt',
-          pendingExecutionId: fail ? undefined : 'resume',
         })
       )
       expect(generateInternalToken).toHaveBeenCalledWith('user-123', {
@@ -670,7 +669,6 @@ describe('executeTool Function', () => {
           source: 'workflow_block',
           parentWorkflowId: 'test-workflow',
           parentExecutionId: 'receipt',
-          parentPendingExecutionId: fail ? undefined : 'resume',
           parentBlockId: 'block',
         },
       })

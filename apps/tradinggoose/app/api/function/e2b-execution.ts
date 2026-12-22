@@ -1,48 +1,50 @@
-import { MissingBillingSubscriptionError } from '@/lib/billing/core/subscription'
-import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
-import {
-  type E2BExecutionRequest,
-  executeInE2B,
-  isE2BWarmSandboxLimitError,
-} from '@/lib/execution/e2b'
-import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
+import { executeInE2B, isE2BWarmSandboxLimitError } from '@/lib/execution/e2b'
 import { resolveExecutionRuntimeConfig } from '@/lib/execution/runtime-config'
 import { buildPineTSFunctionIndicatorRuntimePrologue } from '@/lib/indicators/execution/e2b-script-builder'
-import { FUNCTION_INDICATOR_USAGE_HINT } from '@/lib/indicators/execution/function-indicator-runtime'
+import {
+  FUNCTION_INDICATOR_USAGE_HINT,
+  type FunctionIndicatorRuntimeManifest,
+} from '@/lib/indicators/execution/function-indicator-runtime'
 import { formatE2BError } from './error-formatting'
-import { executeFunctionInLocalVm, type LocalExecutionArgs } from './local-execution'
+import { executeFunctionInLocalVm } from './local-execution'
 import { extractJavaScriptImports } from './typescript-utils'
 
 const E2B_JS_WRAPPER_LINES = 3
 
-type FunctionExecutionArgs = LocalExecutionArgs & {
+type ExecuteFunctionInE2BArgs = {
+  transpiledCode: string
   resolvedCode: string
-  userId: string
-  workspaceId: string
-  billingContext: WorkspaceBillingContext | null
-  pendingExecutionId?: string
+  executionParams: Record<string, any>
+  envVars: Record<string, string>
+  contextVariables: Record<string, any>
+  indicatorRuntimeManifest: FunctionIndicatorRuntimeManifest
+  isCustomTool: boolean
+  timeout: number
+  e2bTemplate?: string
+  e2bKeepWarmMs?: number
+  e2bUserScope?: string
   onImportExtractionError?: (error: unknown) => void
   onSandboxResult?: (meta: { sandboxId?: string; stdoutPreview?: string; error?: string }) => void
 }
 
-async function executeFunctionInE2B(
-  {
-    transpiledCode,
-    resolvedCode,
-    executionParams,
-    envVars,
-    contextVariables,
-    indicatorRuntimeManifest,
-    isCustomTool,
-    timeout,
-    userId,
-    onImportExtractionError,
-    onSandboxResult,
-  }: FunctionExecutionArgs,
-  config: Awaited<ReturnType<typeof resolveExecutionRuntimeConfig>>,
-  beforeRun: NonNullable<E2BExecutionRequest['beforeRun']>,
-  onUnconfirmedTermination?: () => void
-) {
+export const executeFunctionInE2B = async ({
+  transpiledCode,
+  resolvedCode,
+  executionParams,
+  envVars,
+  contextVariables,
+  indicatorRuntimeManifest,
+  isCustomTool,
+  timeout,
+  e2bTemplate,
+  e2bKeepWarmMs,
+  e2bUserScope,
+  onImportExtractionError,
+  onSandboxResult,
+}: ExecuteFunctionInE2BArgs): Promise<
+  | { success: true; result: unknown; stdout: string; executionTime: number }
+  | { success: false; error: string; stdout: string; executionTime: number }
+> => {
   let prologue = ''
   let prologueLineCount = 0
 
@@ -92,31 +94,27 @@ async function executeFunctionInE2B(
   ].join('\n')
 
   const codeForE2B = importSection + prologue + wrapped
+  const execStart = Date.now()
 
   const {
     result: e2bResult,
     stdout: e2bStdout,
     sandboxId,
     error: e2bError,
-    rawError,
-    executionTime,
   } = await executeInE2B({
     code: codeForE2B,
     timeoutMs: timeout,
-    beforeRun,
-    onUnconfirmedTermination,
-    template: config.e2bTemplate ?? undefined,
-    keepWarmMs: config.e2bKeepWarmMs,
-    userScope: userId,
+    template: e2bTemplate,
+    keepWarmMs: e2bKeepWarmMs,
+    userScope: e2bUserScope,
   })
 
+  const executionTime = Date.now() - execStart
   onSandboxResult?.({
     sandboxId,
     stdoutPreview: e2bStdout?.slice(0, 200),
     error: e2bError,
   })
-
-  if (rawError) return { success: false as const, rawError, stdout: e2bStdout, executionTime }
 
   if (e2bError) {
     const { formattedError, cleanedOutput } = formatE2BError(
@@ -127,8 +125,7 @@ async function executeFunctionInE2B(
     )
 
     return {
-      success: false as const,
-      result: null,
+      success: false,
       error: formattedError,
       stdout: cleanedOutput,
       executionTime,
@@ -136,42 +133,180 @@ async function executeFunctionInE2B(
   }
 
   return {
-    success: true as const,
+    success: true,
     result: e2bResult ?? null,
     stdout: e2bStdout,
     executionTime,
   }
 }
 
-export async function executeFunctionWithRuntimeGate(args: FunctionExecutionArgs) {
-  const { requestId, userId, onWarn } = args
-  const config = await resolveExecutionRuntimeConfig()
-  if (config.useE2B) {
+type ExecuteFunctionWithRuntimeGateArgs = {
+  requestId: string
+  transpiledCode: string
+  resolvedCode: string
+  executionParams: Record<string, any>
+  envVars: Record<string, string>
+  contextVariables: Record<string, any>
+  indicatorRuntimeManifest: FunctionIndicatorRuntimeManifest
+  timeout: number
+  isCustomTool: boolean
+  e2bUserScope?: string
+  onImportExtractionError?: (error: unknown) => void
+  onSandboxResult?: (meta: { sandboxId?: string; stdoutPreview?: string; error?: string }) => void
+  onStdout: (chunk: string) => void
+  onWarn: (message: string, meta: Record<string, unknown>) => void
+  onError: (message: string) => void
+}
+
+type RuntimeGateResult =
+  | {
+      engine: 'e2b'
+      success: true
+      result: unknown
+      stdout: string
+      executionTime: number
+      userCodeStartLine: number
+    }
+  | {
+      engine: 'e2b'
+      success: false
+      result: null
+      stdout: string
+      executionTime: number
+      error: string
+      userCodeStartLine: number
+    }
+  | {
+      engine: 'local_vm'
+      success: true
+      result: unknown
+      stdout: string
+      executionTime: number
+      userCodeStartLine: number
+    }
+  | {
+      engine: 'local_vm'
+      success: false
+      result: null
+      stdout: string
+      executionTime: number
+      error: string
+      userCodeStartLine: number
+      rawError: unknown
+    }
+
+export const executeFunctionWithRuntimeGate = async ({
+  requestId,
+  transpiledCode,
+  resolvedCode,
+  executionParams,
+  envVars,
+  contextVariables,
+  indicatorRuntimeManifest,
+  timeout,
+  isCustomTool,
+  e2bUserScope,
+  onImportExtractionError,
+  onSandboxResult,
+  onStdout,
+  onWarn,
+  onError,
+}: ExecuteFunctionWithRuntimeGateArgs): Promise<RuntimeGateResult> => {
+  const runtimeConfig = await resolveExecutionRuntimeConfig()
+  const useE2B = runtimeConfig.useE2B
+
+  if (useE2B) {
     try {
-      const { withE2BExecution } = await import('@/lib/execution/pending-execution')
-      const result = await withE2BExecution(args, (beforeRun, retainSlot) =>
-        executeFunctionInE2B(args, config, beforeRun, retainSlot)
-      )
+      const e2bExecution = await executeFunctionInE2B({
+        transpiledCode,
+        resolvedCode,
+        executionParams,
+        envVars,
+        contextVariables,
+        indicatorRuntimeManifest,
+        isCustomTool,
+        timeout,
+        e2bTemplate: runtimeConfig.e2bTemplate ?? undefined,
+        e2bKeepWarmMs: runtimeConfig.e2bKeepWarmMs,
+        e2bUserScope,
+        onImportExtractionError,
+        onSandboxResult,
+      })
+
+      if (e2bExecution.success) {
+        return {
+          engine: 'e2b',
+          success: true,
+          result: e2bExecution.result,
+          stdout: e2bExecution.stdout,
+          executionTime: e2bExecution.executionTime,
+          userCodeStartLine: 3,
+        }
+      }
+
       return {
-        ...result,
-        engine: 'e2b' as const,
+        engine: 'e2b',
+        success: false,
+        result: null,
+        stdout: e2bExecution.stdout,
+        executionTime: e2bExecution.executionTime,
         userCodeStartLine: 3,
+        error: e2bExecution.error,
       }
     } catch (error) {
-      if (error instanceof MissingBillingSubscriptionError)
-        throw new ExecutionGateError(error.message)
-      if (!isE2BWarmSandboxLimitError(error)) throw error
+      if (!isE2BWarmSandboxLimitError(error)) {
+        throw error
+      }
       onWarn(`[${requestId}] E2B warm sandbox limit reached, falling back to local VM`, {
         error: error.message,
-        ...error.details,
+        activeWarmSandboxes: error.details?.activeWarmSandboxes,
+        pendingWarmSandboxes: error.details?.pendingWarmSandboxes,
+        maxConcurrentWarmSandboxes: error.details?.maxConcurrentWarmSandboxes,
       })
     }
   }
 
-  const start = Date.now()
-  const result = await executeFunctionInLocalVm({
-    ...args,
-    ownerKey: `scope:${userId}`,
-  })
-  return { ...result, engine: 'local_vm' as const, stdout: '', executionTime: Date.now() - start }
+  const localStart = Date.now()
+  try {
+    const localExecution = await executeFunctionInLocalVm({
+      requestId,
+      transpiledCode,
+      timeout,
+      executionParams,
+      envVars,
+      contextVariables,
+      indicatorRuntimeManifest,
+      isCustomTool,
+      ownerKey: e2bUserScope ? `scope:${e2bUserScope}` : undefined,
+      onStdout,
+      onWarn,
+      onError,
+    })
+
+    return {
+      engine: 'local_vm',
+      success: true,
+      result: localExecution.result,
+      stdout: '',
+      executionTime: Date.now() - localStart,
+      userCodeStartLine: localExecution.userCodeStartLine,
+    }
+  } catch (error) {
+    const userLineSource = error as { __userCodeStartLine?: number } | null
+    const userCodeStartLine =
+      error && typeof error === 'object' && typeof userLineSource?.__userCodeStartLine === 'number'
+        ? userLineSource.__userCodeStartLine
+        : 3
+
+    return {
+      engine: 'local_vm',
+      success: false,
+      result: null,
+      stdout: '',
+      executionTime: Date.now() - localStart,
+      userCodeStartLine,
+      error: error instanceof Error ? error.message : String(error),
+      rawError: error,
+    }
+  }
 }

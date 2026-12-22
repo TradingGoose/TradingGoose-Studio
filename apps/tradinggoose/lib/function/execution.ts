@@ -1,9 +1,15 @@
+import { db } from '@tradinggoose/db'
+import { idempotencyKey } from '@tradinggoose/db/schema'
+import { and, eq } from 'drizzle-orm'
 import { checkServerSideUsageLimits } from '@/lib/billing'
 import { getTierFunctionExecutionMultiplier } from '@/lib/billing/tiers'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
-import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
+import {
+  resolveExecutionBillingContext,
+  restoreBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
 import { DEFAULT_EXECUTION_TIMEOUT_MS } from '@/lib/execution/constants'
-import { ExecutionGateError } from '@/lib/execution/execution-concurrency-limit'
 import {
   getLocalVmSaturationLimitMessage,
   isLocalVmSaturationLimitError,
@@ -11,7 +17,6 @@ import {
 import { listCustomIndicatorRuntimeEntries } from '@/lib/indicators/custom/operations'
 import { DEFAULT_INDICATOR_RUNTIME_ENTRIES } from '@/lib/indicators/default/runtime'
 import { createLogger } from '@/lib/logs/console/logger'
-import { generateRequestId } from '@/lib/utils'
 import { resolveCodeVariables } from '@/app/api/function/code-resolution'
 import { executeFunctionWithRuntimeGate } from '@/app/api/function/e2b-execution'
 import {
@@ -24,11 +29,11 @@ import {
 } from '@/app/api/function/typescript-utils'
 
 const logger = createLogger('FunctionExecuteAPI')
+const FUNCTION_NAMESPACE = 'function-execution'
 
 type FunctionExecutionPayload = {
   userId: string
   executionId?: string
-  pendingExecutionId?: string
   code: string
   params?: Record<string, unknown>
   timeout?: number
@@ -58,10 +63,51 @@ type FunctionExecutionResponse = {
   body: FunctionExecutionResponseBody
 }
 
+type FunctionMeasurement = Pick<
+  FunctionExecutionPayload,
+  'userId' | 'workspaceId' | 'workflowId' | 'executionId'
+> & {
+  billingContext: WorkspaceBillingContext
+  executionTime: number
+  rate: number
+  multiplier: number
+  cost: number
+  accounted: boolean
+}
+
+export async function settleFunctionUsage(key: string) {
+  const where = and(eq(idempotencyKey.namespace, FUNCTION_NAMESPACE), eq(idempotencyKey.key, key))
+  const report = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(idempotencyKey).where(where).for('update')
+    if (!row) return
+    const measurement = row.result as FunctionMeasurement
+    if (measurement.accounted) return
+    const { userId, workspaceId, workflowId, billingContext, cost } = measurement
+    const accrued = await accrueUserUsageCost(
+      {
+        userId,
+        workspaceId,
+        workflowId,
+        billingContext: restoreBillingContext(billingContext)!,
+        cost,
+        reason: 'function_execution',
+      },
+      tx
+    )
+    await tx
+      .update(idempotencyKey)
+      .set({ result: { ...measurement, accounted: true } })
+      .where(where)
+    return accrued?.report
+  })
+  await report?.()
+}
+
 export async function executeFunctionRequest(
   payload: FunctionExecutionPayload
 ): Promise<FunctionExecutionResponse> {
-  const requestId = generateRequestId()
+  const key = crypto.randomUUID()
+  const requestId = key.slice(0, 8)
   const startTime = Date.now()
   let stdout = ''
   let userCodeStartLine = 3
@@ -82,12 +128,6 @@ export async function executeFunctionRequest(
   })
 
   const executionFailure = (error: unknown, executionTime: number, includeStack = false) => {
-    if (isLocalVmSaturationLimitError(error))
-      return respondFailure(
-        getLocalVmSaturationLimitMessage(error),
-        executionTime,
-        error.statusCode
-      )
     const enhanced = extractEnhancedError(error, userCodeStartLine, resolvedCode)
     const message = createUserFriendlyErrorMessage(enhanced, resolvedCode)
     const { line, column, lineContent, name: errorType } = enhanced
@@ -186,10 +226,7 @@ export async function executeFunctionRequest(
       resolvedCode,
       timeout,
       isCustomTool,
-      userId,
-      workspaceId,
-      billingContext,
-      pendingExecutionId: payload.pendingExecutionId,
+      e2bUserScope: userId,
       executionParams,
       envVars,
       contextVariables,
@@ -206,22 +243,40 @@ export async function executeFunctionRequest(
 
     stdout = runtimeExecution.stdout || stdout
     userCodeStartLine = runtimeExecution.userCodeStartLine
+    if (
+      'rawError' in runtimeExecution &&
+      isLocalVmSaturationLimitError(runtimeExecution.rawError)
+    ) {
+      const { rawError } = runtimeExecution
+      return respondFailure(
+        getLocalVmSaturationLimitMessage(rawError),
+        Date.now() - startTime,
+        rawError.statusCode
+      )
+    }
     try {
-      const seconds = Math.max(runtimeExecution.executionTime, 0) / 1000
-      const cost = billingContext
-        ? Math.max(billingContext.rates.functionExecutionChargeUsd, 0) *
-          seconds *
-          Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
-        : 0
-      const functionExecutionCost = Number(cost.toFixed(6))
-      if (billingContext && functionExecutionCost > 0) {
-        await accrueUserUsageCost({
-          ...scope,
-          userId,
-          billingContext,
-          cost: functionExecutionCost,
-          reason: 'function_execution',
-        })
+      if (billingContext) {
+        const { executionTime } = runtimeExecution
+        const seconds = Math.max(executionTime, 0) / 1000
+        const rate = Math.max(billingContext.rates.functionExecutionChargeUsd, 0)
+        const multiplier = Math.max(getTierFunctionExecutionMultiplier(billingContext.tier), 0)
+        const cost = Number((rate * seconds * multiplier).toFixed(6))
+        if (cost > 0) {
+          const result: FunctionMeasurement = {
+            ...scope,
+            userId,
+            executionId,
+            billingContext,
+            executionTime,
+            rate,
+            multiplier,
+            cost,
+            accounted: false,
+          }
+          // Commit the measurement first so a rolled-back charge can be retried without running code.
+          await db.insert(idempotencyKey).values({ namespace: FUNCTION_NAMESPACE, key, result })
+          await settleFunctionUsage(key)
+        }
       }
     } catch (error) {
       logger.error(`[${requestId}] Failed to record function execution billing`, {
@@ -236,7 +291,10 @@ export async function executeFunctionRequest(
     if (!runtimeExecution.success)
       return 'rawError' in runtimeExecution
         ? executionFailure(runtimeExecution.rawError, runtimeExecution.executionTime)
-        : respondFailure(runtimeExecution.error, runtimeExecution.executionTime)
+        : respondFailure(
+            runtimeExecution.error || 'Function execution failed',
+            runtimeExecution.executionTime
+          )
     return {
       statusCode: 200,
       body: {
@@ -246,8 +304,6 @@ export async function executeFunctionRequest(
     }
   } catch (error: any) {
     const executionTime = Date.now() - startTime
-    if (error instanceof ExecutionGateError)
-      return respondFailure(error.message, executionTime, error.statusCode)
     logger.error(`[${requestId}] Function execution failed`, {
       error: error.message || 'Unknown error',
       stack: error.stack,

@@ -6,7 +6,7 @@ import {
 } from '@/lib/indicators/execution/function-indicator-runtime'
 import { validateExternalUrl } from '@/lib/security/input-validation'
 
-export type LocalExecutionArgs = {
+type LocalExecutionArgs = {
   requestId: string
   transpiledCode: string
   timeout: number
@@ -60,7 +60,7 @@ export const executeFunctionInLocalVm = async ({
   onStdout,
   onWarn,
   onError,
-}: LocalExecutionArgs) => {
+}: LocalExecutionArgs): Promise<{ result: unknown; userCodeStartLine: number }> => {
   const indicator = createFunctionIndicatorRuntime({
     manifest: indicatorRuntimeManifest,
     requestId,
@@ -113,19 +113,21 @@ export const executeFunctionInLocalVm = async ({
     columnOffset: 0,
   })
 
-  return withLocalVmSaturationLimit({
-    ownerKey,
-    task: async () => {
-      try {
-        const result = await script.runInContext(context, {
+  try {
+    const result = await withLocalVmSaturationLimit({
+      ownerKey,
+      task: () =>
+        script.runInContext(context, {
           timeout,
           displayErrors: true,
           breakOnSigint: true,
-        })
-        return { success: true as const, result, userCodeStartLine }
-      } catch (rawError) {
-        return { success: false as const, rawError, userCodeStartLine }
-      }
-    },
-  })
+        }),
+    })
+    return { result, userCodeStartLine }
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      ;(error as { __userCodeStartLine?: number }).__userCodeStartLine = userCodeStartLine
+    }
+    throw error
+  }
 }

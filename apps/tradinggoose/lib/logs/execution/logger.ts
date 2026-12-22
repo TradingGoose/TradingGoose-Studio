@@ -12,7 +12,6 @@ import {
 } from '@/lib/billing/tiers'
 import {
   accrueUserUsageCost,
-  checkAndBillOverageThreshold,
   type UsageAccrual,
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
@@ -44,8 +43,7 @@ const logger = createLogger('ExecutionLogger')
 
 type UsageReceipt = {
   context: WorkspaceBillingContext
-  workflowId: string | null
-  accrued?: UsageAccrual & { costDelta: number }
+  accrued: UsageAccrual
 }
 
 function readExecutionActorUserId(executionData: Record<string, unknown>): string | null {
@@ -340,9 +338,7 @@ export class ExecutionLogger {
       const context = restoreBillingContext(billing.context)
       const cost = executionCost(billing)
       const delta = workflowUsageDelta(billing, cost)
-      let receipt: UsageReceipt | undefined = context
-        ? { context, workflowId: row.workflowId }
-        : undefined
+      let receipt: UsageReceipt | undefined
       if (context && delta) {
         const { costDelta, tokenDelta } = delta
         const counters = {
@@ -375,11 +371,7 @@ export class ExecutionLogger {
         billing.accountedCost = (billing.accountedCost ?? 0) + costDelta
         billing.accountedTokens = (billing.accountedTokens ?? 0) + tokenDelta
         billing.counted = true
-        receipt = {
-          context,
-          workflowId: row.workflowId,
-          accrued: accrued && { costDelta, ...accrued },
-        }
+        if (accrued && costDelta > 0) receipt = { context, accrued }
       }
       await tx
         .update(workflowExecutionLogs)
@@ -403,24 +395,8 @@ export class ExecutionLogger {
 
   async notifyWorkflowUsage(receipt?: UsageReceipt): Promise<void> {
     if (!receipt) return
-    const { context, workflowId, accrued } = receipt
-    const warn = accrued && accrued.costDelta > 0
-    if (!warn && !context.subscription?.stripeSubscriptionId) return
-    try {
-      await checkAndBillOverageThreshold({
-        retained: accrued?.retained,
-        userId: context.actorUserId ?? context.billingUserId,
-        workspaceId: context.workspaceId,
-        workflowId,
-        billingContext: context,
-      })
-    } finally {
-      // Retries have no new accrual, so only this attempt can warn for the committed interval.
-      if (warn) await this.warnUsage(context, accrued)
-    }
-  }
-
-  private async warnUsage(context: WorkspaceBillingContext, accrued: UsageAccrual) {
+    const { context, accrued } = receipt
+    await accrued.report?.()
     const { currentUsageBefore, currentUsageAfter } = accrued
     try {
       const [billingUser] = await db
@@ -428,7 +404,8 @@ export class ExecutionLogger {
         .from(userTable)
         .where(eq(userTable.id, context.billingUserId))
         .limit(1)
-      const { allowance: limit, tier } = await db.transaction((tx) => readUsagePeriod(tx, context))
+      const { allowance, tier } = await db.transaction((tx) => readUsagePeriod(tx, context))
+      const limit = Number(allowance)
       if (context.scopeType !== 'organization' && !billingUser?.email) return
       await maybeSendUsageThresholdEmail({
         ...(context.scopeType === 'organization'
