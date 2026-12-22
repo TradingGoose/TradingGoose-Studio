@@ -266,6 +266,7 @@ export async function accrueUserUsageCost(
 type UsageSettlement = PeriodBalance & {
   subscription: SubscriptionWithTier
   sharedPeriod?: string
+  closedBy?: string
   memberCosts: Record<string, PeriodBalance>
   billedOverage: string
   onboardingAllowanceUsd?: string
@@ -283,6 +284,8 @@ export type InvoicePayment = {
 }
 
 export type UsageMetadata = Record<string, unknown> & {
+  pendingSeatSync?: boolean
+  seatSyncEventId?: string
   invoicePayments?: InvoicePayment[]
   usageSubscription?: SubscriptionWithTier
   sharedPeriod?: string
@@ -508,7 +511,7 @@ async function issueOverageInvoice(
 }
 
 // After commit, lock the payer again so concurrent completions invoice each cent once.
-export async function billOverage(sub: SubscriptionWithTier) {
+export async function billOverage(sub: SubscriptionWithTier, source?: 'webhook') {
   const client = stripeClient
   if (!client || !sub.stripeSubscriptionId) return
   const team = sub.referenceType === 'organization'
@@ -584,6 +587,7 @@ export async function billOverage(sub: SubscriptionWithTier) {
       }
     })
   } catch (error) {
+    if (source === 'webhook') throw error
     logger.error('Failed to invoice overage', { subscriptionId: sub.id, error })
   }
 }

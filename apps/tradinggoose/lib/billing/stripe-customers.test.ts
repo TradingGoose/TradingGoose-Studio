@@ -230,55 +230,93 @@ describe('native subscription lifecycle', () => {
     }
   )
 
-  it('rolls back admission and removal when native seat synchronization fails', async () => {
-    const { native, sub, value } = await creation('organization')
-    sub.items.data[0].quantity = 2
-    await native.expectDelivery(value)
-    const organizationId = 'org_123'
-    const user = f.tables.user[0]
-    f.getSession.mockResolvedValue({ user })
-    f.tables.invitation.push({
-      id: 'invite',
-      organizationId,
-      email: user.email,
-      role: 'member',
-      status: 'pending',
-      expiresAt: new Date(Date.now() + 60_000),
-    })
-    const accept = () =>
-      respondToInvite(
-        new NextRequest('http://localhost/api/invitation', {
-          method: 'PUT',
-          body: JSON.stringify({ status: 'accepted' }),
-        }),
-        { params: Promise.resolve({ id: organizationId, invitationId: 'invite' }) }
-      )
-    const before = structuredClone(f.tables)
-    f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
-    expect((await accept()).status).toBe(502)
-    expect(f.tables).toEqual(before)
-    expect((await accept()).status).toBe(200)
-    expect(f.tables.invitation[0].status).toBe('accepted')
-    const added = f.tables.member.find((m) => m.userId === user.id)
-    expect(contract().seats).toBe(3)
-    sub.items.data[0].quantity = 3
-    f.currentSubscriptions.set(sub.id, sub)
-    const remove = () =>
-      withSubscriptionAdmission({ organizationId }, (tx) =>
-        createProfileAuth(tx).api.removeMember({
-          headers: native.headers,
-          body: { organizationId, memberIdOrEmail: added!.id },
-        })
-      )
-    f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
-    await expect(remove()).rejects.toMatchObject({ statusCode: 502 })
-    expect(f.tables.member).toHaveLength(3)
-    expect(contract().seats).toBe(3)
-    await remove()
-    expect(f.tables.member).toHaveLength(2)
-    expect(contract().seats).toBe(2)
-    expect(f.updateSubscription).toHaveBeenCalledTimes(4)
-  })
+  it.each([false, true])(
+    'keeps native seat sync retryable on admission and removal (overdue %s)',
+    async (overdue) => {
+      const { native, sub, value } = await creation('organization')
+      sub.items.data[0].quantity = 2
+      await native.expectDelivery(value)
+      const organizationId = 'org_123'
+      const user = f.tables.user[0]
+      f.getSession.mockResolvedValue({ user })
+      f.tables.invitation.push({
+        id: 'invite',
+        organizationId,
+        email: user.email,
+        role: 'member',
+        status: 'pending',
+        expiresAt: new Date(Date.now() + 60_000),
+      })
+      const accept = () =>
+        respondToInvite(
+          new NextRequest('http://localhost/api/invitation', {
+            method: 'PUT',
+            body: JSON.stringify({ status: 'accepted' }),
+          }),
+          { params: Promise.resolve({ id: organizationId, invitationId: 'invite' }) }
+        )
+      const recover = async (quantity: number) => {
+        const before = structuredClone(f.tables)
+        sub.status = 'active'
+        const recovery = updateEvent(value)
+        f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
+        await native.expectDelivery(recovery, 400)
+        expect(f.tables).toEqual(before)
+        await native.expectDelivery([recovery, recovery])
+        expect(f.updateSubscription.mock.lastCall).toEqual([
+          sub.id,
+          {
+            items: [{ id: sub.items.data[0].id, quantity }],
+            proration_behavior: 'create_prorations',
+          },
+        ])
+        expect(contract().metadata.usageSubscription.seats).toBe(quantity)
+      }
+      if (overdue) {
+        sub.status = 'past_due'
+        await native.expectDelivery(updateEvent(value))
+      } else {
+        const before = structuredClone(f.tables)
+        f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
+        expect((await accept()).status).toBe(502)
+        expect(f.tables).toEqual(before)
+      }
+      expect((await accept()).status).toBe(200)
+      expect(f.tables.invitation[0].status).toBe('accepted')
+      if (overdue) {
+        expect(f.updateSubscription).not.toHaveBeenCalled()
+        await recover(3)
+      }
+      const added = f.tables.member.find((m) => m.userId === user.id)
+      expect(contract().seats).toBe(3)
+      sub.items.data[0].quantity = 3
+      f.currentSubscriptions.set(sub.id, sub)
+      const remove = () =>
+        withSubscriptionAdmission({ organizationId }, (tx) =>
+          createProfileAuth(tx).api.removeMember({
+            headers: native.headers,
+            body: { organizationId, memberIdOrEmail: added!.id },
+          })
+        )
+      if (overdue) {
+        sub.status = 'past_due'
+        await native.expectDelivery(updateEvent(value))
+      } else {
+        f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
+        await expect(remove()).rejects.toMatchObject({ statusCode: 502 })
+        expect(f.tables.member).toHaveLength(3)
+        expect(contract().seats).toBe(3)
+      }
+      await remove()
+      expect(f.tables.member).toHaveLength(2)
+      if (overdue) {
+        expect(f.updateSubscription).toHaveBeenCalledTimes(2)
+        await recover(2)
+      }
+      expect(contract().seats).toBe(2)
+      expect(f.updateSubscription).toHaveBeenCalledTimes(4)
+    }
+  )
 
   it('verifies the current contract before personal plan changes', async () => {
     const { native, sub } = await paidContract('user')

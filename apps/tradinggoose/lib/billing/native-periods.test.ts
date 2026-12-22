@@ -964,13 +964,13 @@ describe('verified invoice payments', () => {
       const initial = await admit()
       await charge(initial, 4)
       sub.status = 'past_due'
-      const update = updateEvent(value)
-      await native.expectDelivery(update)
+      await native.expectDelivery(updateEvent(value))
       expect(await limits(initial)).toMatchObject({ isExceeded: false, limit: 5, currentUsage: 4 })
       for (const beforeRenewal of [true, false]) {
         const old = await admit()
         const failure = { ...bill, id: beforeRenewal ? 'in_first' : 'in_second' }
         renew(sub.items.data[0])
+        const update = updateEvent(value)
         await native.expectDelivery(
           beforeRenewal ? [failed(failure), update] : [update, failed(failure)]
         )
@@ -1359,6 +1359,65 @@ it.each(['user', 'pooled', 'individual'] as const)(
     expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4999, 1])
   }
 )
+
+it.each([false, true])(
+  'retries only the failed renewal invoice after rotation (later renewal %s)',
+  async (later) => {
+    const { native, value, sub, charge, admit } = await paidContract()
+    const context = await admit()
+    const key = usagePeriodKey(context.subscription!)
+    await charge(context, 55)
+    renew(sub.items.data[0])
+    const renewal = structuredClone(updateEvent(value))
+    f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
+    await native.expectDelivery(renewal, 500)
+    expect(contract().metadata.usageSettlements[key].billedOverage).toBe('0')
+    if (later) {
+      renew(sub.items.data[0])
+      await native.expectDelivery(updateEvent(value))
+    }
+    const current = await admit()
+    await charge(current, 3)
+    await native.expectDelivery([renewal, renewal])
+    expect(f.invoice).toHaveBeenCalledTimes(2)
+    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500])
+    expect(contract().metadata.usageSettlements[key].billedOverage).toBe('5')
+    expect(contract().periodStart).toEqual(current.subscription!.periodStart)
+    expect(ledger('organization')).toMatchObject({
+      currentPeriodCost: 3,
+      billedOverageThisPeriod: '0',
+    })
+  }
+)
+
+it('keeps the first activation notice when closing a past-due period needs redelivery', async () => {
+  const { native, value, sub } = await creation('organization')
+  sub.status = 'past_due'
+  await native.expectDelivery(value)
+  const key = usagePeriodKey(contract().metadata.usageSubscription)
+  ledger('organization').currentPeriodCost = '55'
+  sub.status = 'active'
+  renew(sub.items.data[0])
+  const renewal = updateEvent(value)
+  f.finalize.mockRejectedValueOnce(new Error('Interrupted'))
+  await native.expectDelivery(renewal, 500)
+  expect(recipients()).toEqual(welcomeRecipients('organization'))
+  f.invoice.mockResolvedValueOnce({
+    id: 'in_1',
+    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
+  })
+  f.retrieveInvoice.mockResolvedValueOnce({
+    id: 'in_1',
+    status: 'open',
+    lines: { data: [{ amount: 500 }] },
+  })
+  await native.expectDelivery(renewal)
+  expect(contract().metadata.usageSettlements[key].billedOverage).toBe('5')
+  expect(recipients()).toEqual(welcomeRecipients('organization'))
+  expect(f.item).toHaveBeenCalledOnce()
+  expect(f.finalize).toHaveBeenCalledOnce()
+})
 
 it('invoices shared usage once across handover, renewal and late work', async () => {
   f.threshold = 0

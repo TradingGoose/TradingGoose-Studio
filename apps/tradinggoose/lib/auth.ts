@@ -17,7 +17,7 @@ import type { GenericOAuthConfig } from 'better-auth/plugins/generic-oauth'
 type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 
 import { adminAc, defaultAc, defaultRoles } from 'better-auth/plugins/organization/access'
-import { eq, sql } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
 import {
@@ -445,10 +445,14 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = d
   })
 }
 
+type MemberChangeHook = (data: {
+  organization: { id: string; stripeCustomerId?: string | null }
+}) => Promise<void>
+
 function organizationPlugin(
   store: Pick<typeof db, 'select'> = db,
   leaving = false,
-  onMemberChange?: () => Promise<void>
+  onMemberChange?: MemberChangeHook
 ) {
   return organization({
     roles: {
@@ -1062,9 +1066,24 @@ export function createProfileAuth(tx: OrganizationTransaction, leaving = false) 
   const state: { nativeError?: Error } = {}
   let syncingSeats = false
   // Better Auth runs the app's member hook immediately before its Stripe seat sync.
-  const onMemberChange = async () => {
+  const onMemberChange: MemberChangeHook = async ({ organization }) => {
     syncingSeats = true
     state.nativeError = undefined
+    // Better Auth skips past_due contracts. Serialize the deferred sync with recovery on this row.
+    if (!stripeClient) return
+    const table = schema.subscription
+    await tx
+      .update(table)
+      .set({
+        metadata: sql`coalesce(${table.metadata}::jsonb, '{}'::jsonb) || ${JSON.stringify({ pendingSeatSync: true })}::jsonb`,
+      })
+      .where(
+        and(
+          eq(table.referenceType, 'organization'),
+          eq(table.referenceId, organization.id),
+          eq(table.status, 'past_due')
+        )
+      )
   }
   return betterAuth({
     ...auth.options,
@@ -1119,10 +1138,20 @@ export async function handleBillingWriteWithAuth(request: Request) {
   if (!client) return auth.handler(request)
   const checkoutReturn = request.method === 'GET'
   let queryError: unknown
+  let send: SubscriptionDelivery['send']
   const write = () =>
     db.transaction(
       async (tx) => {
-        const delivery: SubscriptionDelivery = { tx }
+        const org = organizationPlugin(tx)
+        const delivery: SubscriptionDelivery = {
+          tx,
+          async syncSeats(organization) {
+            // With no app member hooks the Stripe plugin installs its roster sync directly.
+            const sync = org.options.organizationHooks.afterAddMember
+            if (!sync) throw new Error('Native seat synchronization unavailable')
+            await sync({ organization })
+          },
+        }
         const scoped = betterAuth({
           ...auth.options,
           database: nativeAuthDatabase(tx),
@@ -1136,7 +1165,7 @@ export async function handleBillingWriteWithAuth(request: Request) {
             : auth.options.onAPIError,
           logger: billingLogger(delivery),
           plugins: auth.options.plugins.map((plugin) => {
-            if (plugin.id === 'organization') return organizationPlugin(tx)
+            if (plugin.id === 'organization') return org
             if (plugin.id === 'stripe') return stripePlugin(client, delivery)
             return plugin
           }),
@@ -1151,13 +1180,17 @@ export async function handleBillingWriteWithAuth(request: Request) {
               and metadata->'usageSubscription'->>'stripeSubscriptionId' is not null
             limit 1`)
           if (conflict) throw response
-        } else if (!response.ok || delivery.stale) throw response
-        return { response, send: delivery.send }
+        } else if (!response.ok) throw response
+        send = delivery.send
+        if (delivery.stale) throw response
+        return response
       },
       { isolationLevel: 'serializable' }
     )
   try {
-    const { response, send } = await write().catch((error) => {
+    const response = await write().catch((error) => {
+      // A replay can still owe collection on the already committed period.
+      if (error instanceof Response && error.ok) return error
       // Retry the complete GET once on a statement or commit serialization failure.
       let cause = error instanceof Response ? queryError : error
       while (checkoutReturn && cause instanceof Error) {

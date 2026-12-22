@@ -645,12 +645,14 @@ const {
 } = await vi.importActual<typeof import('@/lib/auth')>('@/lib/auth')
 const stripeObject = (value: Stripe.Event) => value.data.object as Stripe.Subscription
 const stripeEvent = (type: Stripe.Event.Type, object: Row) =>
-  ({ id: `event_${object.id}`, type, data: { object } }) as Stripe.Event
+  ({ id: crypto.randomUUID(), type, data: { object } }) as Stripe.Event
 const event = (customer = 'cus_team', id = 'sub_stripe') =>
   stripeEvent('customer.subscription.created', {
     id,
     customer,
     status: 'active',
+    collection_method: 'charge_automatically',
+    days_until_due: null,
     cancel_at_period_end: false,
     metadata: { referenceId: ' org_123 ' },
     items: {
@@ -666,7 +668,7 @@ const event = (customer = 'cus_team', id = 'sub_stripe') =>
     },
   })
 function updateEvent(created: Stripe.Event) {
-  return { ...created, type: 'customer.subscription.updated' } as Stripe.Event
+  return stripeEvent('customer.subscription.updated', created.data.object)
 }
 const deletionEvent = (created: Stripe.Event) =>
   stripeEvent('customer.subscription.deleted', { ...stripeObject(created), status: 'canceled' })
