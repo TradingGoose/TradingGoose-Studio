@@ -474,11 +474,11 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = d
     // The plugin catches lifecycle errors, then awaits onEvent for the verified event.
     onEvent: async (event) => {
       await delivery?.pending
-      if (delivery?.nativeError) throw delivery.nativeError
-      if (delivery && !delivery.stale) {
-        const notice = await handleInvoicePayment(event, delivery.tx)
-        if (notice) delivery.send = notice
+      if (delivery && !delivery.stale && !delivery.nativeError) {
+        const send = await handleInvoicePayment(event, delivery, client)
+        if (send) delivery.send = send
       }
+      if (delivery?.nativeError) throw delivery.nativeError
     },
   })
 }

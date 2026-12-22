@@ -522,7 +522,7 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
     }
   )
 
-  it.each(ownerStatuses('canceled', 'incomplete_expired', 'past_due', 'unpaid', 'paused'))(
+  it.each(ownerStatuses('canceled', 'incomplete_expired', 'past_due', 'unpaid'))(
     'I2.2 incomplete $owner to $status preserves accounting without activation',
     async ({ owner, status }) => {
       const { native, sub, updated, accounting } = await deferred(owner)
@@ -717,6 +717,81 @@ describe('verified invoice payments', () => {
     f.events = []
     return { ...purchase, bill: invoice(purchase.sub) }
   }
+
+  it.each(['user', 'pooled', 'individual'] as const)(
+    'rotates %s once when a paid renewal arrives before its subscription update',
+    async (scope) => {
+      const { native, bill, sub, value, limits, charge, admit } = await setup(scope)
+      const old = await admit()
+      const cap = scope === 'pooled' ? 50 : 10
+      await charge(old, cap + 1)
+      expect((await limits(old)).isExceeded).toBe(true)
+      const item = sub.items.data[0]
+      renew(item)
+      f.currentSubscriptions.set(sub.id, sub)
+      const cycle = {
+        ...bill,
+        billing_reason: 'subscription_cycle',
+        period_end: item.current_period_start,
+      }
+      await native.expectDelivery(stripeEvent('invoice.finalized', cycle))
+      expect((await limits(await admit())).isExceeded).toBe(true)
+      const payment = paid(cycle)
+      await native.expectDelivery(payment)
+      const live = await admit()
+      expect(await limits(live)).toMatchObject({ currentUsage: 0, isExceeded: false, limit: cap })
+      expect((await limits(old)).currentUsage).toBe(cap + 1)
+      await charge(live, 2)
+      await native.expectDelivery([payment, updateEvent(value), payment])
+      expect((await limits(await admit())).currentUsage).toBe(2)
+      expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([100])
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
+  it('preserves live usage on a paid current cycle and a non-renewal payment', async () => {
+    const { native, sub, bill, charge, admit, limits } = await setup()
+    await charge(await admit(), 4)
+    await native.expectDelivery(paid({ ...bill, billing_reason: 'subscription_cycle' }))
+    renew(sub.items.data[0])
+    f.currentSubscriptions.set(sub.id, sub)
+    await native.expectDelivery(
+      paid({ ...bill, id: 'in_change', billing_reason: 'subscription_update' })
+    )
+    expect(f.retrieve).toHaveBeenCalledOnce()
+    expect((await limits(await admit())).currentUsage).toBe(4)
+  })
+
+  it('binds a paid cycle to its Customer and retries only collection after a committed price change', async () => {
+    const { native, bill, sub, value, admit, charge, limits } = await setup('pooled')
+    const old = await admit()
+    await charge(old, 55)
+    const item = sub.items.data[0]
+    renew(item)
+    item.price.id = 'price_new'
+    addTier('new', item.price.id, { includedUsageLimitUsd: '20' })
+    const paidCycle = stripeEvent('invoice.payment_succeeded', {
+      ...bill,
+      billing_reason: 'subscription_cycle',
+      period_end: item.current_period_start,
+      status: 'paid',
+    })
+    f.retrieve.mockResolvedValueOnce({ ...sub, customer: 'cus_other' })
+    await native.expectDelivery(paidCycle, 400)
+    expect(payments()).toBeUndefined()
+    expect((await limits(await admit())).currentUsage).toBe(55)
+
+    f.currentSubscriptions.set(sub.id, sub)
+    f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
+    await native.expectDelivery(paidCycle, 500)
+    const live = await admit()
+    expect(await limits(live)).toMatchObject({ currentUsage: 0, limit: 100 })
+    await charge(live, 3)
+    await native.expectDelivery([updateEvent(value), paidCycle, paidCycle])
+    expect((await limits(await admit())).currentUsage).toBe(3)
+    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([500])
+  })
 
   it.each(['signature', 'payment-write', 'missing-payment', 'usage', 'missing-flag', 'commit'])(
     'rejects %s failure without a partial block or notice and accepts redelivery',

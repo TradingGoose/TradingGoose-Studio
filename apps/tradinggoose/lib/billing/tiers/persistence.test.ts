@@ -33,6 +33,7 @@ beforeEach(() => {
 })
 const record = {
   id: 'sub_local',
+  periodEnd: null,
   referenceId: 'org_team',
   referenceType: 'organization',
   stripeSubscriptionId: 'sub_stripe',

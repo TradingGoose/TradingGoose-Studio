@@ -4,7 +4,7 @@ import { and, eq, or, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import { lockBillingAccount } from '@/lib/billing/core/subscription'
-import { stripeId } from '@/lib/billing/subscriptions/utils'
+import { isEntitled, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 import {
   type InvoicePayment,
@@ -13,6 +13,11 @@ import {
   type UsageMetadata,
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
+import {
+  applySubscriptionSnapshot,
+  retryPeriodCollection,
+  type SubscriptionDelivery,
+} from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { resolveEmailClients, sendEmail } from '@/lib/email/mailer'
 import { getFromEmailAddress } from '@/lib/email/utils'
@@ -29,7 +34,12 @@ async function savePayments(tx: UsageTransaction, id: string, metadata: UsageMet
   if (!saved) throw new Error('Invoice outcome was not saved')
 }
 
-export async function handleInvoicePayment(event: Stripe.Event, tx: UsageTransaction) {
+export async function handleInvoicePayment(
+  event: Stripe.Event,
+  delivery: SubscriptionDelivery,
+  client: Stripe
+) {
+  const { tx } = delivery
   if (
     event.type !== 'invoice.payment_failed' &&
     event.type !== 'invoice.paid' &&
@@ -39,12 +49,10 @@ export async function handleInvoicePayment(event: Stripe.Event, tx: UsageTransac
   )
     return
   const pending = event.type === 'customer.subscription.updated'
-  // Stripe can apply a paused subscription's pending change on resume even without payment.
-  if (
-    pending &&
-    (!event.data.object.pending_update?.expires_at || event.data.object.status === 'paused')
-  )
-    return
+  if (pending) {
+    const { status, pending_update } = event.data.object
+    if (!pending_update?.expires_at || !isEntitled(status)) return
+  }
   const invoice = pending ? undefined : event.data.object
   const invoiceId = stripeId(pending ? event.data.object.latest_invoice : invoice)
   const parent = pending
@@ -108,7 +116,8 @@ export async function handleInvoicePayment(event: Stripe.Event, tx: UsageTransac
   if (!match(payer) || !(await lockBillingAccount(tx, payer))) return
   const row = await lockUsageSubscription(tx, payer.id)
   const payment = match(row)
-  if (!payment || payment.outcome === 'paid' || payment.outcome === 'void') return
+  if (!payment || payment.outcome === 'void') return
+  if (payment.outcome === 'paid') return retryPeriodCollection(row.metadata, event.id)
   if (evidence && payment.changeEvidence === evidence) return
   if (!failed || !payment.outcome) {
     const payments = (row.metadata.invoicePayments ??= [])
@@ -144,6 +153,20 @@ export async function handleInvoicePayment(event: Stripe.Event, tx: UsageTransac
       .where(where)
       .returning({ billingBlocked: table.billingBlocked })
     if (!updated) throw new Error('Invoice payment ledger was not updated')
+  }
+
+  // A paid cycle can arrive before its subscription update. Only advance an established contract.
+  if (
+    payment.outcome === 'paid' &&
+    invoice?.billing_reason === 'subscription_cycle' &&
+    row.stripeSubscriptionId === parent &&
+    row.stripeCustomerId === customer &&
+    row.metadata.usageSubscription?.stripeSubscriptionId === parent
+  ) {
+    const remote = await client.subscriptions.retrieve(parent)
+    if (remote.id !== parent || stripeId(remote.customer) !== customer)
+      throw new Error('Renewal does not match the paid subscription')
+    if (remote.status === 'active') await applySubscriptionSnapshot(row, remote, event, delivery)
   }
 
   if (!failed || invoice?.attempt_count !== 1 || payment.noticeAttempted) return

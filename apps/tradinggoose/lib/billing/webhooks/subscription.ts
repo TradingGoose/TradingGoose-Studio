@@ -9,11 +9,7 @@ import {
   selectUsageOwner,
   sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
-import {
-  BILLING_ENTITLED_SUBSCRIPTION_STATUSES,
-  isActiveOrTrialing,
-  stripeId,
-} from '@/lib/billing/subscriptions/utils'
+import { isActiveOrTrialing, isEntitled, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionWithTier } from '@/lib/billing/tiers'
 import { syncSubscriptionBillingTierFromStripeSubscription } from '@/lib/billing/tiers/persistence'
 import {
@@ -28,8 +24,6 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('StripeSubscriptionWebhooks')
-const isEntitled = (status: string | null) =>
-  BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
 function periodsOverlap(previous: SubscriptionWithTier, next: SubscriptionWithTier) {
   if (!previous.periodStart || !previous.periodEnd || !next.periodStart || !next.periodEnd)
@@ -86,7 +80,7 @@ async function reconcileUsage(
     const closed = await closeUsagePeriod(previous, tx, resumed, sharedPeriod)
     if (previous.id === next.id) {
       metadata = closed
-      if (event.type === 'customer.subscription.updated' && previous.stripeSubscriptionId)
+      if (previous.stripeSubscriptionId)
         closed.usageSettlements![usagePeriodKey(previous)].closedBy = event.id
     }
     // Closing a shared balance can also finalize an older receipt on the incoming row.
@@ -100,6 +94,11 @@ async function reconcileUsage(
   metadata.usageSubscription = { ...next, metadata: null }
   await tx.update(subscription).set({ metadata }).where(eq(subscription.id, next.id))
   return ended
+}
+
+export function retryPeriodCollection(metadata: UsageMetadata, eventId: string) {
+  const closed = Object.values(metadata.usageSettlements ?? {}).find((r) => r.closedBy === eventId)
+  if (closed) return () => billOverage(closed.subscription, 'webhook')
 }
 
 export type SubscriptionDelivery = {
@@ -149,8 +148,7 @@ export async function handleSubscriptionChange(
 
   if (event.type === 'customer.subscription.updated') {
     // Discard the plugin's duplicate or older write. A committed closeout may still need invoicing.
-    const receipts = Object.values(metadata.usageSettlements ?? {})
-    const retry = receipts.find((receipt) => receipt.closedBy === event.id)
+    const retry = retryPeriodCollection(metadata, event.id)
     const newer = (period?: SubscriptionWithTier) =>
       period?.stripeSubscriptionId === incoming.id &&
       period.periodStart &&
@@ -160,26 +158,41 @@ export async function handleSubscriptionChange(
       retry ||
       metadata.seatSyncEventId === event.id ||
       newer(metadata.usageSubscription) ||
-      receipts.some((receipt) => newer(receipt.subscription))
+      Object.values(metadata.usageSettlements ?? {}).some((receipt) => newer(receipt.subscription))
     ) {
-      if (retry) delivery.send = () => billOverage(retry.subscription, 'webhook')
+      if (retry) delivery.send = retry
       delivery.stale = true
       return
     }
   }
 
+  await applySubscriptionSnapshot(native, incoming, event, delivery)
+}
+
+// Both signed delivery paths have already verified and locked the payer and subscription.
+export async function applySubscriptionSnapshot(
+  native: Awaited<ReturnType<typeof lockUsageSubscription>>,
+  incoming: Stripe.Subscription,
+  event: Stripe.Event,
+  delivery: SubscriptionDelivery
+) {
+  const { tx } = delivery
+  const { metadata } = native
   const source =
     event.type === 'customer.subscription.deleted'
       ? 'deletion'
       : event.type === 'customer.subscription.created'
         ? 'creation'
-        : 'update'
+        : event.type === 'invoice.paid' || event.type === 'invoice.payment_succeeded'
+          ? 'renewal'
+          : 'update'
   const synced = await syncSubscriptionBillingTierFromStripeSubscription(
     native,
     incoming,
     tx,
     source
   )
+  if (!synced) return
   const record = { ...native, ...synced }
   if (isEntitled(record.status)) {
     const seats = record.seats ?? 1
@@ -196,7 +209,7 @@ export async function handleSubscriptionChange(
   const welcome = active && metadata.initializedStripeSubscriptionId !== incoming.id
   const recoverSeats = active && record.referenceType === 'organization' && metadata.pendingSeatSync
   if (recoverSeats) {
-    await delivery.syncSeats({ id: record.referenceId, stripeCustomerId: customer })
+    await delivery.syncSeats({ id: record.referenceId, stripeCustomerId: synced.stripeCustomerId })
     metadata.pendingSeatSync = undefined
     metadata.seatSyncEventId = event.id
   }

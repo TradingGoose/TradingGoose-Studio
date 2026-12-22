@@ -2,6 +2,7 @@ import type { db } from '@tradinggoose/db'
 import { organization, subscription, systemBillingTier, user } from '@tradinggoose/db/schema'
 import { and, eq, inArray, or } from 'drizzle-orm'
 import type Stripe from 'stripe'
+import { teamPlan } from '@/lib/billing/plans'
 import { stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 
@@ -10,11 +11,16 @@ const timestamp = (seconds: number | null) => (seconds == null ? null : new Date
 export async function syncSubscriptionBillingTierFromStripeSubscription(
   record: Pick<
     SubscriptionRecord,
-    'id' | 'referenceId' | 'referenceType' | 'stripeCustomerId' | 'stripeSubscriptionId'
+    | 'id'
+    | 'referenceId'
+    | 'referenceType'
+    | 'stripeCustomerId'
+    | 'stripeSubscriptionId'
+    | 'periodEnd'
   >,
   remote: Stripe.Subscription,
   store: Pick<typeof db, 'select' | 'update'>,
-  source: 'creation' | 'deletion' | 'update'
+  source: 'creation' | 'deletion' | 'update' | 'renewal'
 ) {
   const recurring = remote.items.data.filter((item) => item.price.recurring)
   const prices = recurring.map((item) => item.price.id)
@@ -64,10 +70,29 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   if (!stripeCustomerId || stripeCustomerId !== expectedCustomer)
     throw new Error('Subscription Customer does not match native canonical Customer')
 
+  const [item] = items
+  const renewal = source === 'renewal'
+  if (renewal) {
+    if (!record.periodEnd || item.current_period_start * 1000 < record.periodEnd.getTime()) return
+    if (!(item.current_period_end > item.current_period_start))
+      throw new Error('Invalid renewal period')
+  }
   const changes = {
     billingTierId: tier.id,
     referenceType: tier.ownerType,
     stripeCustomerId,
+    // For invoice-first delivery use only the verified recurring item, never an invoice proration.
+    ...(renewal && {
+      periodStart: timestamp(item.current_period_start),
+      periodEnd: timestamp(item.current_period_end),
+      seats: item.quantity ?? 1,
+      status: remote.status,
+      billingInterval: item.price.recurring!.interval,
+      plan:
+        tier.ownerType === 'organization'
+          ? teamPlan(tier, item.price.id === tier.stripeYearlyPriceId).name
+          : tier.id,
+    }),
     // Better Auth persists the plan, seats and period on creation, but omits cancellation fields.
     ...(source === 'creation' && {
       cancelAtPeriodEnd: remote.cancel_at_period_end,
