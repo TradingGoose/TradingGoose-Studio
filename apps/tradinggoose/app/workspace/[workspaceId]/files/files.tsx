@@ -74,6 +74,8 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
     deleteFile,
   } = useWorkspaceFilesManager(workspaceId)
   const [filePendingDelete, setFilePendingDelete] = useState<WorkspaceFileRecord | null>(null)
+  const [deleteFailed, setDeleteFailed] = useState(false)
+  const deleting = filePendingDelete?.id === deletingFileId
 
   const filteredFiles = useMemo(() => {
     if (!search) return files
@@ -327,19 +329,13 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
       <AlertDialog
         open={Boolean(filePendingDelete)}
         onOpenChange={(open, details) => {
-          if (!open) {
-            const isDeletingCurrent = filePendingDelete && deletingFileId === filePendingDelete.id
-            if (isDeletingCurrent) {
-              details.cancel()
-              return
-            }
-            setFilePendingDelete(null)
-          }
+          if (open) return
+          if (deleting) return details.cancel()
+          setFilePendingDelete(null)
+          setDeleteFailed(false)
         }}
       >
-        <AlertDialogContent
-          hideCloseButton={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
-        >
+        <AlertDialogContent hideCloseButton={deleting}>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('deleteDialog.title')}</AlertDialogTitle>
             <AlertDialogDescription>
@@ -348,26 +344,27 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                 : t('deleteDialog.description')}{' '}
               <span className='text-red-500 dark:text-red-500'>{t('deleteDialog.warning')}</span>
             </AlertDialogDescription>
+            {deleteFailed && (
+              <p role='alert' className='text-destructive text-sm'>
+                {t('deleteDialog.failed')}
+              </p>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter className='flex'>
-            <AlertDialogCancel
-              className='h-9 w-full rounded-sm'
-              disabled={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
-            >
+            <AlertDialogCancel className='h-9 w-full rounded-sm' disabled={deleting}>
               {t('deleteDialog.cancel')}
             </AlertDialogCancel>
             <Button
               onClick={async () => {
                 if (!filePendingDelete) return
-                await deleteFile(filePendingDelete)
-                setFilePendingDelete(null)
+                setDeleteFailed(false)
+                if (await deleteFile(filePendingDelete)) setFilePendingDelete(null)
+                else setDeleteFailed(true)
               }}
-              disabled={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
+              disabled={deleting}
               className='h-9 w-full rounded-sm bg-red-500 text-white transition-all duration-200 hover:bg-red-600 dark:bg-red-500 dark:hover:bg-red-600'
             >
-              {filePendingDelete && deletingFileId === filePendingDelete.id
-                ? t('deleteDialog.deleting')
-                : t('deleteDialog.confirm')}
+              {deleting ? t('deleteDialog.deleting') : t('deleteDialog.confirm')}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

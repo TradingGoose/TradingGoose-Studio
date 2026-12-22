@@ -125,10 +125,15 @@ it('reconciles a JSON 500 without assuming DELETE committed or repeating it', as
   remove.mockReturnValue(failed)
   const listed = defer(files)
   usage.mockReturnValue(meter(20))
-  await deleteFirst()
+  const file = state.files[0]
+  await act(async () => expect(await state.deleteFile(file)).toBe(false))
   expect(state.files.map((file) => file.id)).toEqual(['a', 'b'])
   await listed(list('b'))
   expect(remove).toHaveBeenCalledOnce()
+  check(['b'], 20)
+  remove.mockReturnValue({ success: true })
+  files.mockReturnValue(list('b'))
+  await act(async () => expect(await state.deleteFile(file)).toBe(true))
   check(['b'], 20)
 })
 

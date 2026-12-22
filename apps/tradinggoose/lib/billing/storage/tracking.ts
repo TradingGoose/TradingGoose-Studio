@@ -1,6 +1,7 @@
 import { document, knowledgeBase, workspace, workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq, isNull, like, max, ne, or, sql } from 'drizzle-orm'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
+import { stageWorkspaceFileDeletions } from '@/lib/idempotency/cleanup'
 import type { OrganizationTransaction } from '@/lib/organization/admission'
 import { getWorkspacePermission } from '@/lib/permissions/utils'
 import { StorageAccessError } from '@/lib/uploads/utils/file-utils'
@@ -120,16 +121,28 @@ async function workspaceFileBytes(tx: OrganizationTransaction, workspaceId: stri
   return files.bytes
 }
 
-export async function refundWorkspaceStorage(
+// The caller holds the workspace lock and runs the returned cleanup only after commit.
+export async function deleteWorkspaceFiles(
   tx: OrganizationTransaction,
   workspaceId: string,
-  owner: WorkspaceBillingOwner
+  owner: WorkspaceBillingOwner,
+  target: 'workspace' | { fileId: string }
 ) {
-  if (!(await isBillingEnabledForRuntime(tx))) return
-  await storageUsage(owner, tx)
-  const bytes =
-    (await workspaceFileBytes(tx, workspaceId)) + (await knowledgeBytes(tx, workspaceId, owner))
-  await adjust(tx, owner, -bytes)
+  const all = target === 'workspace'
+  const { id, key, size } = workspaceFile
+  const files = await tx
+    .delete(workspaceFile)
+    .where(and(all ? undefined : eq(id, target.fileId), eq(workspaceFile.workspaceId, workspaceId)))
+    .returning({ id, workspaceId: workspaceFile.workspaceId, key, size })
+  if (files.some((file) => file.workspaceId !== workspaceId || (!all && file.id !== target.fileId)))
+    throw new StorageAccessError()
+
+  if ((all || files.length) && (await isBillingEnabledForRuntime(tx))) {
+    await storageUsage(owner, tx)
+    const documents = all ? await knowledgeBytes(tx, workspaceId, owner) : 0
+    await adjust(tx, owner, -files.reduce((bytes, file) => bytes + file.size, documents))
+  }
+  return stageWorkspaceFileDeletions(tx, workspaceId, files, target)
 }
 
 export async function transferWorkspaceStorage(

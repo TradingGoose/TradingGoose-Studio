@@ -39,6 +39,7 @@ const f = vi.hoisted(() => ({
   actor: 'issuer' as string | null,
   allowed: ['issuer'],
   listError: false,
+  readError: false,
   provider: 'vercel',
   appUrl: 'https://studio.example',
   read: vi.fn(),
@@ -71,7 +72,10 @@ vi.mock('@tradinggoose/db', () => ({
                     : row.workspaceId === query.params[0]
             )
           return {
-            limit: async () => rows(),
+            limit: async () => {
+              if (f.readError) throw new Error('File SELECT failed')
+              return rows()
+            },
             orderBy: async () => {
               if (f.listError) throw new Error('List SELECT failed')
               return rows()
@@ -164,6 +168,7 @@ beforeEach(() => {
   f.provider = 'vercel'
   f.appUrl = 'https://studio.example'
   f.listError = false
+  f.readError = false
   f.rows = [
     {
       id: 'A',
@@ -260,6 +265,18 @@ it('B3.8 authorized live raw parse and genuine general-file fallbacks remain usa
     ).status
   ).toBe(200)
   expect(f.external).toHaveBeenCalledOnce()
+})
+it('keeps failed file lookups distinct from missing files before upload and download', async () => {
+  f.readError = true
+  await expect(
+    uploadWorkspaceFile(workspaceId, 'issuer', Buffer.from('x'), 'f.txt', 'text/plain')
+  ).rejects.toThrow('File SELECT failed')
+  expect(f.put).not.toHaveBeenCalled()
+  const response = await workspaceDownload(
+    request(`/api/workspaces/${workspaceId}/files/A/download`, {}),
+    { params: Promise.resolve({ id: workspaceId, fileId: 'A' }) }
+  )
+  expect(response.status).toBe(500)
 })
 it('B3.5 actual list GET and external parse deduplication propagate list failure instead of successful emptiness', async () => {
   f.listError = true

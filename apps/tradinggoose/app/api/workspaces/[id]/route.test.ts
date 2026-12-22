@@ -1,7 +1,7 @@
 /** @vitest-environment node */
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mockLogger } from '@/app/api/__test-utils__/utils'
+import { jsonRoute, mockLogger } from '@/app/api/__test-utils__/utils'
 
 const mockGetSession = vi.fn()
 const mockGetUserEntityPermissions = vi.fn()
@@ -55,7 +55,9 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: drainHarness.assets }))
-vi.mock('@/lib/billing/storage/tracking', () => ({ refundWorkspaceStorage: drainHarness.refund }))
+vi.mock('@/lib/billing/storage', () => ({
+  deleteWorkspaceFiles: drainHarness.refund,
+}))
 vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: drainHarness.memories }))
 vi.mock('@/background/pending-execution-worker', () => ({
   terminalizeWorkflowExecution: drainHarness.terminalize,
@@ -130,6 +132,11 @@ const executionLog = () => ({
     billing: { billable: false },
   },
 })
+
+async function update(method: 'PATCH' | 'PUT', status: number, body: unknown) {
+  const { PATCH, PUT } = await import('./route')
+  return jsonRoute({ PATCH, PUT }, { id: 'workspace-1' })(method, status, body)
+}
 
 async function deleteWorkspace() {
   const { DELETE } = await import('./route')
@@ -232,10 +239,12 @@ describe('Workspace by id route', () => {
       'user-1',
       tx
     )
-    expect(drainHarness.refund).toHaveBeenCalledExactlyOnceWith(tx, 'workspace-1', {
-      type: 'user',
-      userId: 'payer',
-    })
+    expect(drainHarness.refund).toHaveBeenCalledExactlyOnceWith(
+      tx,
+      'workspace-1',
+      { type: 'user', userId: 'payer' },
+      'workspace'
+    )
     expect(drainHarness.assets).not.toHaveBeenCalled()
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
   })
@@ -389,23 +398,10 @@ describe('Workspace by id route', () => {
   )
 
   it('returns 500 when the workspace update fails unexpectedly', async () => {
-    mockGetWorkspaceById.mockResolvedValue({
-      id: 'workspace-1',
-      ownerId: 'owner-1',
-    })
     mockUpdateWhere.mockRejectedValue(new Error('database offline'))
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new NextRequest('http://localhost/api/workspaces/workspace-1', {
-        method: 'PATCH',
-        body: JSON.stringify({ name: 'Updated workspace' }),
-      }),
-      { params: Promise.resolve({ id: 'workspace-1' }) }
-    )
-
-    expect(response.status).toBe(500)
-    expect(await response.json()).toEqual({ error: 'Failed to update workspace' })
+    expect(await update('PATCH', 500, { name: 'Updated workspace' })).toEqual({
+      error: 'Failed to update workspace',
+    })
   })
 
   it.each(['PATCH', 'PUT'] as const)(
@@ -417,15 +413,8 @@ describe('Workspace by id route', () => {
       })
       mockGetUserEntityPermissions.mockResolvedValueOnce('admin').mockResolvedValueOnce('read')
       mockUpdateWorkspaceBillingOwner.mockResolvedValue({ id: 'workspace-1', name: 'Returned' })
-      const handler = (await import('./route'))[method]
       const billingOwner = { type: 'user', userId: 'original' }
-      const result = await handler(
-        new NextRequest('http://localhost/workspace', {
-          method,
-          body: JSON.stringify({ billingOwner, name: 'Returned' }),
-        }),
-        { params: Promise.resolve({ id: 'workspace-1' }) }
-      )
+      const result = await update(method, 200, { billingOwner, name: 'Returned' })
       expect(mockUpdateWorkspaceBillingOwner).toHaveBeenCalledExactlyOnceWith({
         actingUserId: 'user-1',
         workspaceId: 'workspace-1',
@@ -435,38 +424,17 @@ describe('Workspace by id route', () => {
         updates: { name: 'Returned' },
       })
       expect(mockUpdateSet).not.toHaveBeenCalled()
-      expect(await result.json()).toMatchObject({ workspace: { permissions: 'read' } })
+      expect(result).toMatchObject({ workspace: { permissions: 'read' } })
     }
   )
 
   it('keeps billing owner validation errors as 400 responses', async () => {
     const { WorkspaceBillingOwnerUpdateError } = await import('@/lib/workspaces/billing-owner')
 
-    mockGetWorkspaceById.mockResolvedValue({
-      id: 'workspace-1',
-      ownerId: 'owner-1',
-    })
-    mockUpdateWorkspaceBillingOwner.mockRejectedValue(
-      new WorkspaceBillingOwnerUpdateError('Workspace billing owner user must have admin access')
-    )
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new NextRequest('http://localhost/api/workspaces/workspace-1', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          billingOwner: {
-            type: 'user',
-            userId: 'user-2',
-          },
-        }),
-      }),
-      { params: Promise.resolve({ id: 'workspace-1' }) }
-    )
-
-    expect(response.status).toBe(400)
-    expect(await response.json()).toEqual({
-      error: 'Workspace billing owner user must have admin access',
-    })
+    const error = 'Workspace billing owner user must have admin access'
+    mockUpdateWorkspaceBillingOwner.mockRejectedValue(new WorkspaceBillingOwnerUpdateError(error))
+    expect(
+      await update('PATCH', 400, { billingOwner: { type: 'user', userId: 'user-2' } })
+    ).toEqual({ error })
   })
 })

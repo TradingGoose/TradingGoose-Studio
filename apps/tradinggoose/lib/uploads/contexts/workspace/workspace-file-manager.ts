@@ -1,15 +1,16 @@
-/**
- * Workspace file storage system
- * Files uploaded at workspace level persist indefinitely and are accessible across all workflows
- */
-
 import { db } from '@tradinggoose/db'
 import { workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import { changeFileStorage, checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
-import { createLogger } from '@/lib/logs/console/logger'
+import {
+  changeFileStorage,
+  checkStorageQuota,
+  deleteWorkspaceFiles,
+  lockStorageWorkspace,
+} from '@/lib/billing/storage'
+import { stageWorkspaceFileDeletions } from '@/lib/idempotency/cleanup'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
-import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
+import { getServePathPrefix } from '@/lib/uploads/core/storage-client'
+import { uploadFile } from '@/lib/uploads/core/storage-service'
 import {
   assertStorageReferenceAccess,
   extractStorageKey,
@@ -18,25 +19,13 @@ import {
 } from '@/lib/uploads/utils/file-utils'
 import type { UserFile } from '@/executor/types'
 
-const logger = createLogger('WorkspaceFileStorage')
+export type WorkspaceFileRecord = typeof workspaceFile.$inferSelect & { path: string; url?: string }
 
-export interface WorkspaceFileRecord {
-  id: string
-  workspaceId: string
-  name: string
-  key: string
-  path: string // Full serve path including storage type
-  url?: string // Presigned URL for external access (optional, regenerated as needed)
-  size: number
-  type: string
-  uploadedBy: string
-  uploadedAt: Date
+function workspaceFilePath(workspaceId: string, fileId: string, key: string) {
+  const query = new URLSearchParams({ context: 'workspace', workspaceId, fileId })
+  return `${getServePathPrefix()}${encodeURIComponent(key)}?${query}`
 }
 
-/**
- * Generate workspace-scoped storage key
- * Pattern: {workspaceId}/{timestamp}-{filename}
- */
 export function generateWorkspaceFileKey(workspaceId: string, fileName: string): string {
   const timestamp = Date.now()
   const random = Math.random().toString(36).substring(2, 9)
@@ -44,9 +33,6 @@ export function generateWorkspaceFileKey(workspaceId: string, fileName: string):
   return `${workspaceId}/${timestamp}-${random}-${safeFileName}`
 }
 
-/**
- * Upload a file to workspace-scoped storage
- */
 export async function uploadWorkspaceFile(
   workspaceId: string,
   userId: string,
@@ -54,8 +40,6 @@ export async function uploadWorkspaceFile(
   fileName: string,
   contentType: string
 ): Promise<UserFile> {
-  logger.info(`Uploading workspace file: ${fileName} for workspace ${workspaceId}`)
-
   const exists = await fileExistsInWorkspace(workspaceId, fileName)
   if (exists) {
     throw new Error(`A file named "${fileName}" already exists in this workspace`)
@@ -73,121 +57,69 @@ export async function uploadWorkspaceFile(
     preserveKey: true,
     customKey: storageKey,
   })
+  const file = { id: fileId, key, name: fileName, size: fileBuffer.length, type: contentType }
   const uploadedAt = new Date()
   try {
     await db.transaction(async (tx) => {
       const payer = await lockStorageWorkspace(tx, workspaceId, userId)
-      await changeFileStorage(tx, payer, fileBuffer.length)
-      await tx.insert(workspaceFile).values({
-        id: fileId,
-        workspaceId,
-        name: fileName,
-        key,
-        size: fileBuffer.length,
-        type: contentType,
-        uploadedBy: userId,
-        uploadedAt,
-      })
+      await changeFileStorage(tx, payer, file.size)
+      await tx
+        .insert(workspaceFile)
+        .values({ ...file, workspaceId, uploadedBy: userId, uploadedAt })
     })
   } catch (error) {
-    await cleanupWorkspaceFile(key)
+    // A lost commit acknowledgement must never remove a saved upload.
+    const cleanup = await db.transaction(async (tx) => {
+      const [saved] = await tx
+        .select({ id: workspaceFile.id })
+        .from(workspaceFile)
+        .where(eq(workspaceFile.key, key))
+      if (!saved) return stageWorkspaceFileDeletions(tx, workspaceId, [file], { fileId })
+    })
+    await cleanup?.()
     throw error
   }
 
-  const { getServePathPrefix } = await import('@/lib/uploads')
   return {
-    id: fileId,
-    name: fileName,
-    size: fileBuffer.length,
-    type: contentType,
-    url: `${getServePathPrefix()}${encodeURIComponent(key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId })}`,
-    key,
+    ...file,
+    url: workspaceFilePath(workspaceId, fileId, key),
     uploadedAt: uploadedAt.toISOString(),
     expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(), // 1 year
     context: 'workspace',
   }
 }
 
-/**
- * Check if a file with the same name already exists in workspace
- */
 export async function fileExistsInWorkspace(
   workspaceId: string,
   fileName: string
 ): Promise<boolean> {
-  try {
-    const existing = await db
-      .select()
-      .from(workspaceFile)
-      .where(and(eq(workspaceFile.workspaceId, workspaceId), eq(workspaceFile.name, fileName)))
-      .limit(1)
-
-    return existing.length > 0
-  } catch (error) {
-    logger.error(`Failed to check file existence for ${fileName}:`, error)
-    return false
-  }
+  const [existing] = await db
+    .select({ id: workspaceFile.id })
+    .from(workspaceFile)
+    .where(and(eq(workspaceFile.workspaceId, workspaceId), eq(workspaceFile.name, fileName)))
+    .limit(1)
+  return !!existing
 }
 
-/**
- * List all files for a workspace
- */
 export async function listWorkspaceFiles(workspaceId: string): Promise<WorkspaceFileRecord[]> {
-  try {
-    const files = await db
-      .select()
-      .from(workspaceFile)
-      .where(eq(workspaceFile.workspaceId, workspaceId))
-      .orderBy(workspaceFile.uploadedAt)
-
-    const { getServePathPrefix } = await import('@/lib/uploads')
-    const pathPrefix = getServePathPrefix()
-
-    return files.map((file) => ({
-      ...file,
-      path: `${pathPrefix}${encodeURIComponent(file.key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId: file.id })}`,
-    }))
-  } catch (error) {
-    logger.error(`Failed to list workspace files for ${workspaceId}:`, error)
-    throw error
-  }
+  const files = await db
+    .select()
+    .from(workspaceFile)
+    .where(eq(workspaceFile.workspaceId, workspaceId))
+    .orderBy(workspaceFile.uploadedAt)
+  return files.map((file) => ({ ...file, path: workspaceFilePath(workspaceId, file.id, file.key) }))
 }
 
-/**
- * Get a specific workspace file
- */
 export async function getWorkspaceFile(
   workspaceId: string,
   fileId: string
 ): Promise<WorkspaceFileRecord | null> {
-  try {
-    const files = await db
-      .select()
-      .from(workspaceFile)
-      .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-      .limit(1)
-
-    if (files.length === 0) return null
-
-    const { getServePathPrefix } = await import('@/lib/uploads')
-    const pathPrefix = getServePathPrefix()
-
-    return {
-      ...files[0],
-      path: `${pathPrefix}${encodeURIComponent(files[0].key)}?${new URLSearchParams({ context: 'workspace', workspaceId, fileId: files[0].id })}`,
-    }
-  } catch (error) {
-    logger.error(`Failed to get workspace file ${fileId}:`, error)
-    return null
-  }
-}
-
-async function cleanupWorkspaceFile(key: string) {
-  try {
-    await deleteFile({ key, context: 'workspace' })
-  } catch (error) {
-    logger.error(`Failed to clean up workspace file ${key}`, error)
-  }
+  const [file] = await db
+    .select()
+    .from(workspaceFile)
+    .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
+    .limit(1)
+  return file ? { ...file, path: workspaceFilePath(workspaceId, file.id, file.key) } : null
 }
 
 export async function deleteWorkspaceFile(
@@ -195,23 +127,11 @@ export async function deleteWorkspaceFile(
   fileId: string,
   actorUserId: string
 ): Promise<void> {
-  const key = await db.transaction(async (tx) => {
+  const cleanup = await db.transaction(async (tx) => {
     const payer = await lockStorageWorkspace(tx, workspaceId, actorUserId)
-    const [removed] = await tx
-      .delete(workspaceFile)
-      .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-      .returning({
-        id: workspaceFile.id,
-        workspaceId: workspaceFile.workspaceId,
-        key: workspaceFile.key,
-        size: workspaceFile.size,
-      })
-    if (!removed) return
-    if (removed.workspaceId !== workspaceId || removed.id !== fileId) throw new StorageAccessError()
-    await changeFileStorage(tx, payer, -removed.size)
-    return removed.key
+    return deleteWorkspaceFiles(tx, workspaceId, payer, { fileId })
   })
-  if (key) await cleanupWorkspaceFile(key)
+  await cleanup()
 }
 
 /** A file's stored row owns its workspace; request contexts and URL locators grant no access. */

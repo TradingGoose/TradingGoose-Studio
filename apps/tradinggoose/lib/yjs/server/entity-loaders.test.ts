@@ -211,6 +211,7 @@ function storageFixture(action: Writer, first: Order, failure?: Failure, billing
   const waiting = deferred()
   const released = deferred()
   const order: string[] = []
+  let pendingFile: string | undefined
   let writerTx: ReturnType<typeof drizzle>
   const transaction = async (
     kind: 'writer' | 'transfer',
@@ -220,7 +221,14 @@ function storageFixture(action: Writer, first: Order, failure?: Failure, billing
     const log = moving ? movement : events
     let staged!: typeof original
     let outside = false
+    let cleanup = false
     const tx = drizzle(async (sql, params) => {
+      if (sql.startsWith('insert into "idempotency_key"')) pendingFile = params[2]
+      if (sql.startsWith('delete from "idempotency_key"')) {
+        expect(events.at(-1)).toBe('commit')
+        cleanup = true
+        return { rows: [[pendingFile]] }
+      }
       if (sql.includes('pg_try_advisory_xact_lock')) return { rows: [{ acquired: true }] }
       if (sql.includes('from "member"')) {
         expect(params.slice(0, 2)).toEqual(['team', 'owner'])
@@ -349,6 +357,7 @@ function storageFixture(action: Writer, first: Order, failure?: Failure, billing
     if (!moving) writerTx = tx
     try {
       const result = await write(tx)
+      if (cleanup) return result
       expect(mocks.gate).toHaveBeenCalledWith(tx)
       if (billingEnabled && (moving || (staged.payer === 'team' && adding)))
         expect(mocks.subscription).toHaveBeenCalledWith('team', tx)

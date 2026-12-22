@@ -3,6 +3,7 @@
 import { drizzle } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency/cleanup'
 import { uploadWorkspaceFile } from '@/lib/uploads/contexts/workspace'
 import { DELETE } from './route'
 
@@ -12,6 +13,7 @@ const f = vi.hoisted(() => ({
   transaction: vi.fn(),
   lock: vi.fn(),
   deleting: vi.fn(),
+  record: vi.fn(),
   change: vi.fn(),
   commit: vi.fn(),
   remove: vi.fn(),
@@ -37,7 +39,6 @@ vi.mock('@/lib/env', () => ({
     VERCEL_BLOB_ACCESS: 'private',
   },
 }))
-vi.mock('@/lib/uploads', () => ({ getServePathPrefix: () => '/api/files/serve/vercel/' }))
 vi.mock('@vercel/blob', () => ({ del: f.remove, get: vi.fn(), put: f.put }))
 
 const actor = 'current-writer'
@@ -46,11 +47,16 @@ const fileId = 'file-1'
 const file = { id: fileId, workspaceId, key: 'flat-shared-private-key.png', size: 70 }
 let live: boolean
 let balance: number
-let staged: { live: boolean; balance: number }
+let receiptId: string
+const namespace = 'workspace-file-delete'
+let pending: string | undefined
+let staged: { live: boolean; balance: number; pending?: string }
 let owner: string | null
 let grant: string | null
 let team: string | null
 let returned: typeof file
+const uploadText = () =>
+  uploadWorkspaceFile(workspaceId, actor, Buffer.from('abc'), 'a.txt', 'text')
 const call = (id = workspaceId, file = fileId) =>
   DELETE(
     new NextRequest(`https://studio.example/api/workspaces/${id}/files/${file}`, {
@@ -60,7 +66,10 @@ const call = (id = workspaceId, file = fileId) =>
   )
 
 async function read(sql: string, params: unknown[], locked = false) {
-  if (sql.includes('from "workspace_file"')) return { rows: [] }
+  if (sql.includes('from "idempotency_key"')) {
+    return { rows: pending && !sql.includes('created_at') ? [[receiptId, namespace]] : [] }
+  }
+  if (sql.includes('from "workspace_file"')) return { rows: locked && live ? [[fileId]] : [] }
   if (sql.includes('from "user_stats"')) {
     expect(params).toEqual(['payer'])
     return { rows: [[balance]] }
@@ -87,6 +96,20 @@ async function read(sql: string, params: unknown[], locked = false) {
 }
 
 const tx = drizzle(async (sql, params) => {
+  if (sql.startsWith('insert into "idempotency_key"')) {
+    if (params[2] === JSON.stringify('stored-key')) receiptId = params[0]
+    else expect(params).toEqual([receiptId, namespace, JSON.stringify(file.key)])
+    await f.record()
+    staged.pending = params[2]
+    return { rows: [] }
+  }
+  if (sql.startsWith('delete from "idempotency_key"')) {
+    expect(params[0]).toBe(namespace)
+    if (!staged.pending || params[1] !== receiptId) return { rows: [] }
+    const key = staged.pending
+    staged.pending = undefined
+    return { rows: [[key]] }
+  }
   if (sql.includes('"storage_used_bytes"')) {
     const table = team ? 'organization' : 'user_stats'
     expect(sql).toContain(`"${table}"`)
@@ -120,17 +143,20 @@ beforeEach(() => {
   team = null
   grant = 'write'
   live = true
+  pending = undefined
+  receiptId = `${workspaceId}/${fileId}`
   balance = 100
   returned = file
   f.session.mockResolvedValue({ user: { id: actor } })
   f.query.mockImplementation((sql, params) => read(sql, params))
   f.subscription.mockResolvedValue({ tier: { ownerType: 'organization', storageLimitGb: 1 } })
   f.transaction.mockImplementation(async (write) => {
-    staged = { live, balance }
+    staged = { live, balance, pending }
     const key = await write(tx)
     await f.commit()
     live = staged.live
     balance = staged.balance
+    pending = staged.pending
     return key
   })
 })
@@ -214,26 +240,86 @@ it('treats authorized absence as success without deleting a different row', asyn
   expect(f.remove).not.toHaveBeenCalled()
 })
 
-it.each(['deleting', 'change', 'commit'] as const)('retries after %s failure', async (step) => {
-  f[step].mockRejectedValueOnce(new Error('Database unavailable'))
+it.each(['deleting', 'change', 'record', 'commit'] as const)(
+  'retries after %s failure',
+  async (step) => {
+    f[step].mockRejectedValueOnce(new Error('Database unavailable'))
+    expect((await call()).status).toBe(500)
+    expect(balance).toBe(100)
+    expect(live).toBe(true)
+    expect(f.remove).not.toHaveBeenCalled()
+    expect((await call()).status).toBe(200)
+    expect(balance).toBe(30)
+    expect(live).toBe(false)
+    expect(f.remove).toHaveBeenCalledOnce()
+  }
+)
+
+it.each(['storage', 'acknowledgement'])(
+  'retains the exact key on %s failure until retry',
+  async (failure) => {
+    if (failure === 'storage')
+      f.remove.mockRejectedValueOnce(new Error('Provider refused deletion'))
+    else f.commit.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Commit failed'))
+    const response = await call()
+    expect(response.status).toBe(500)
+    expect(await response.json()).toEqual({
+      success: false,
+      error: 'File deletion could not be confirmed',
+    })
+    expect(pending).toBe(JSON.stringify(file.key))
+    expect(balance).toBe(30)
+    expect(live).toBe(false)
+    grant = null
+    expect((await call()).status).toBe(403)
+    grant = 'write'
+    expect((await call(workspaceId, 'other-file')).status).toBe(200)
+    expect(f.remove).toHaveBeenCalledOnce()
+    expect((await call()).status).toBe(200)
+    expect(pending).toBeUndefined()
+    expect((await call()).status).toBe(200)
+    expect(f.remove.mock.calls.map(([key]) => key)).toEqual([file.key, file.key])
+    expect(f.change).toHaveBeenCalledOnce()
+  }
+)
+
+it('finishes a failed deletion during cleanup without a browser retry', async () => {
+  f.remove.mockRejectedValue(new Error('Storage error'))
   expect((await call()).status).toBe(500)
-  expect(balance).toBe(100)
-  expect(live).toBe(true)
-  expect(f.remove).not.toHaveBeenCalled()
-  expect((await call()).status).toBe(200)
-  expect(balance).toBe(30)
-  expect(live).toBe(false)
-  expect(f.remove).toHaveBeenCalledOnce()
+  await expect(cleanupExpiredIdempotencyKeys({ maxAgeSeconds: 0 })).rejects.toThrow(
+    'File deletion could not be confirmed'
+  )
+  expect(pending).toBe(JSON.stringify(file.key))
+  f.remove.mockResolvedValue(undefined)
+  await cleanupExpiredIdempotencyKeys()
+  expect(pending).toBeUndefined()
+  expect(f.remove).toHaveBeenCalledTimes(3)
+  expect(f.change).toHaveBeenCalledOnce()
 })
 
-it('keeps a committed delete successful after failed cleanup and duplicate requests', async () => {
-  f.remove.mockRejectedValueOnce(new Error('Provider refused deletion'))
-  expect((await call()).status).toBe(200)
-  expect((await call()).status).toBe(200)
-  expect(live).toBe(false)
-  expect(f.change).toHaveBeenCalledOnce()
-  expect(f.remove).toHaveBeenCalledOnce()
-})
+it.each([true, false])(
+  'protects saved uploads and retries rejected upload cleanup (committed %s)',
+  async (committed) => {
+    live = false
+    f.put.mockResolvedValue({ pathname: 'stored-key' })
+    f.commit.mockImplementationOnce(() => {
+      if (committed) {
+        live = true
+        balance = 103
+      }
+      throw new Error('Lost acknowledgement')
+    })
+    f.remove.mockRejectedValueOnce(new Error('Storage unavailable'))
+    await expect(uploadText()).rejects.toThrow(
+      committed ? 'Lost acknowledgement' : 'File deletion could not be confirmed'
+    )
+    await cleanupExpiredIdempotencyKeys()
+    expect(f.remove.mock.calls.map(([key]) => key)).toEqual(
+      committed ? [] : ['stored-key', 'stored-key']
+    )
+    expect(balance).toBe(committed ? 103 : 100)
+  }
+)
 
 it.each([
   ['allowed', ''],
@@ -249,7 +335,7 @@ it.each([
       finish = () => resolve({ pathname: 'stored-key' })
     })
     f.put.mockReturnValueOnce(put)
-    const upload = uploadWorkspaceFile(workspaceId, actor, Buffer.from('abc'), 'a.txt', 'text')
+    const upload = uploadText()
     await vi.waitFor(() => expect(f.put).toHaveBeenCalledOnce())
     expect(f.transaction).not.toHaveBeenCalled()
     team = 'team'

@@ -204,28 +204,25 @@ export function useWorkspaceFilesManager(workspaceId: string) {
   }
 
   async function deleteFile(file: WorkspaceFileRecord) {
-    if (file.workspaceId !== workspaceId) return
+    if (file.workspaceId !== workspaceId) return false
     const active = generation.current
+    let deleted = false
     setDeletingFileId(file.id)
     try {
       const response = await fetch(`/api/workspaces/${workspaceId}/files/${file.id}`, {
         method: 'DELETE',
       })
-      if (!response.ok) {
-        logger.error('Failed to delete file:', response.status)
-        // Only authorization failures establish that the route rejected the deletion.
-        if (response.status === 401 || response.status === 403) return
-      } else {
-        const data = await response.json()
-        if (active !== generation.current || data.success === false) return
-        if (data.success === true) setFiles((rows) => rows.filter((row) => row.id !== file.id))
-      }
+      if (response.status === 401 || response.status === 403) return false
+      deleted = response.ok && (await response.json()).success === true
+      if (deleted && active === generation.current)
+        setFiles((rows) => rows.filter((row) => row.id !== file.id))
     } catch (error) {
       logger.error('Error deleting file:', error)
     } finally {
       if (active === generation.current) setDeletingFileId((id) => (id === file.id ? null : id))
     }
     if (active === generation.current) refresh()
+    return deleted
   }
 
   return {

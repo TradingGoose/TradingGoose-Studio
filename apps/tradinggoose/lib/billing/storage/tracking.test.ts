@@ -3,6 +3,7 @@ import { subscription, workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { getTableColumns } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/pg-proxy'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency/cleanup'
 import { createDocumentRecords } from '@/lib/knowledge/documents/service'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import type { InferenceFacts } from '@/lib/mastra/result'
@@ -47,7 +48,6 @@ vi.mock('@tradinggoose/db', async () => ({
 }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({ runYjsDrainFencedTransaction: f.fence }))
 vi.mock('@/lib/auth', () => ({ getSession: f.session }))
-vi.mock('@/lib/uploads', () => ({ getServePathPrefix: () => '/api/files/serve/' }))
 vi.mock('@/lib/uploads/core/storage-service', () => ({
   uploadFile: async () => ({ key: 'new-key' }),
   deleteFile: f.cleanup,
@@ -445,6 +445,10 @@ function expectGrantLock(sql: string, params: unknown[], ws: string) {
   expect(params).toEqual(['workspace', ws])
 }
 
+const removedUploads = (id: string, sizes: number[]) => ({
+  rows: sizes.map((size, i) => [String(i), id, `${id}/${i}`, size]),
+})
+
 function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async () => {}) {
   // T sorts before T0, but its individual scope T:actor sorts after T0.
   if (ws === 'old')
@@ -456,7 +460,14 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
       historicalLog('free', null, 0),
     ]
   data.costs = { A: 10, B: 20, T: 30, T0: 40, 'T:actor': 5, other: 70 }
+  let pending = new Map<string, string>()
   f.read.mockImplementation(async (sql: string, p: string[]) => {
+    if (sql.includes('from "idempotency_key"'))
+      return {
+        rows: sql.includes('created_at')
+          ? []
+          : Array.from(pending.keys(), (key) => [key, 'workspace-file-delete']),
+      }
     if (sql.includes('from "workspace"'))
       return { rows: data.deleted === p[0] ? [] : [workspaceRow(data, p[0])] }
     if (sql.includes('from "member"')) return { rows: [[data.role]] }
@@ -473,11 +484,33 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
     const counters = new Set<string>()
     const charges = new Set<string>()
     const updates = new Set<string>()
+    const receipts = new Map(pending)
     const tx = drizzle(async (sql, p) => {
+      if (sql.startsWith('select "key" from "idempotency_key"')) {
+        expect(sql).toContain('starts_with("idempotency_key"."key", $2)')
+        expect(p).toEqual(['workspace-file-delete', `${ws}/`])
+        return {
+          rows: [...receipts.keys()].filter((key) => key.startsWith(p[1])).map((key) => [key]),
+        }
+      }
+      if (sql.startsWith('insert into "idempotency_key"')) {
+        for (let i = 0; i < p.length; i += 3) receipts.set(p[i], p[i + 2])
+        return { rows: [] }
+      }
+      if (sql.startsWith('delete from "idempotency_key"')) {
+        const key = receipts.get(p[1])
+        receipts.delete(p[1])
+        return { rows: key ? [[key]] : [] }
+      }
       if (sql.startsWith('delete from "workspace_file"')) {
+        if (p.length === 1) {
+          expect(p).toEqual([ws])
+          return removedUploads(ws, ws === 'old' ? [2] : staged.uploads)
+        }
         expect(p).toEqual(['file', 'ws'])
         return { rows: [['file', 'ws', 'old-key', staged.uploads.shift()]] }
       }
+      if (sql.includes('from "workspace_file"') && sql.includes('"key" =')) return { rows: [] }
       if (sql.startsWith('insert into "workspace_file"')) staged.uploads.push(p[4])
       if (sql.startsWith('insert into "document"')) staged.inline.push(p[4])
       if (sql.startsWith('insert into')) return { rows: [] }
@@ -587,6 +620,7 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
     })
     const result = await write(tx as unknown as OrganizationTransaction)
     if (failure === 'commit') throw new Error('commit failed')
+    pending = receipts
     for (const id of counters) data.bytes[id] = staged.bytes[id]
     for (const id of charges) data.costs[id] = staged.costs[id]
     const { logs, deleted, uploads, inline } = staged
@@ -689,6 +723,7 @@ it.each(['write', 'delete', 'commit', 'settlement', 'assets'] as const)(
     await remove('DELETE', 500)
     if (cause === 'assets') expect(f.assets).toHaveBeenCalledOnce()
     expect(data).toEqual(initialState)
+    expect(f.cleanup).not.toHaveBeenCalled()
     failure = undefined
     await remove('DELETE', 200)
     expect(data).toEqual({
@@ -715,7 +750,7 @@ it.each(['pooled', 'individual', 'canceled'])(
     await deletionFixture()('DELETE', 200)
     expect(data.bytes).toEqual({ A: 200, B: 20, T: 10 })
     expect(data.stored).toEqual([survivor])
-    expect(f.cleanup).not.toHaveBeenCalled()
+    expect(f.cleanup).toHaveBeenCalledExactlyOnceWith({ key: 'ws/0', context: 'workspace' })
     expect(f.team).not.toHaveBeenCalled()
     expect(f.personal).not.toHaveBeenCalled()
   }
@@ -743,6 +778,33 @@ it.each([true, false])('skips empty or disabled refunds (billing %s)', async (en
   )
   expect(f.delta).not.toHaveBeenCalled()
   expect(data.deleted).toBe('ws')
+  expect(f.cleanup).toHaveBeenCalledTimes(enabled ? 0 : 2)
+})
+
+it('keeps only failed workspace uploads pending and attempts every file after commit', async () => {
+  const remove = deletionFixture()
+  f.cleanup.mockImplementationOnce(async () => {
+    expect(data.deleted).toBe('ws')
+    throw new Error('Storage unavailable')
+  })
+  await remove('DELETE', 500)
+  expect(f.cleanup.mock.calls.map(([file]) => file.key)).toEqual(['ws/0', 'ws/1'])
+  await cleanupExpiredIdempotencyKeys()
+  expect(f.cleanup.mock.calls.map(([file]) => file.key)).toEqual(['ws/0', 'ws/1', 'ws/0'])
+  expect(data.bytes.A).toBe(30)
+})
+
+it('completes an earlier failed file deletion when removing the workspace without a second refund', async () => {
+  const remove = deletionFixture()
+  f.cleanup.mockRejectedValueOnce(new Error('Storage unavailable'))
+  await expect(deleteWorkspaceFile('ws', 'file', 'A')).rejects.toThrow('could not be confirmed')
+  await remove('DELETE', 200)
+  expect(f.cleanup.mock.calls.map(([file]) => file.key).sort()).toEqual([
+    'old-key',
+    'old-key',
+    'ws/0',
+  ])
+  expect(data.bytes.A).toBe(30)
 })
 
 it('requires the payer row even for a refund', async () => {
@@ -866,8 +928,8 @@ it.each(['upload', 'remove', 'knowledge', 'transfer'] as const)(
       owner: A,
       bytes: { A: 30, T: 30 },
     })
-    if (action === 'upload')
-      expect(f.cleanup).toHaveBeenCalledExactlyOnceWith({ key: 'new-key', context: 'workspace' })
+    const keys = action === 'upload' ? ['new-key', 'ws/0', 'ws/1'] : ['ws/0', 'ws/1']
+    expect(f.cleanup.mock.calls.map(([file]) => file.key).sort()).toEqual(keys)
   }
 )
 
@@ -1102,6 +1164,9 @@ it.each(['shared survivor', 'rollback and retry', 'last two references'] as cons
             return { rows: [['owner']] }
           }
           if (sql.includes('from "workflow_execution_logs"')) return { rows: [] }
+          if (sql.startsWith('delete from "workspace_file"'))
+            return removedUploads(id, current.uploads)
+          if (sql.includes('"idempotency_key"')) return { rows: [] }
           if (sql.startsWith('delete from "knowledge_base"')) {
             expect(p).toEqual([id])
             staged.stored = staged.stored.filter((row) => row.workspaceId !== id)
@@ -1151,6 +1216,14 @@ it.each(['shared survivor', 'rollback and retry', 'last two references'] as cons
         }
       }
     f.writer
+      .mockImplementation((write) =>
+        write(
+          drizzle(async (sql) => {
+            expect(sql).toContain('delete from "idempotency_key"')
+            return { rows: [] }
+          })
+        )
+      )
       .mockImplementationOnce(transaction('W1', retry))
       .mockImplementationOnce(transaction('W2'))
     f.transaction.mockImplementationOnce(transaction('demote'))

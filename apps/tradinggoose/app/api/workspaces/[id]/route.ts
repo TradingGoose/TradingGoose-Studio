@@ -10,7 +10,7 @@ import { and, eq, isNull, ne, sql } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
-import { refundWorkspaceStorage } from '@/lib/billing/storage/tracking'
+import { deleteWorkspaceFiles } from '@/lib/billing/storage'
 import { PENDING_EXECUTION_CANCELLATION_ERROR } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
@@ -214,6 +214,7 @@ export async function DELETE(
     }
 
     const reports: (() => Promise<void>)[] = []
+    let cleanupFiles: (() => Promise<void>) | undefined
     const response = await runYjsDrainFencedTransaction(
       { workspaceIds: [workspaceId] },
       async (tx) => {
@@ -278,7 +279,8 @@ export async function DELETE(
               tx
             )
             if (receipt?.accrued?.report) reports.push(receipt.accrued.report)
-          } else await refundWorkspaceStorage(tx, workspaceId, billingOwner)
+          } else
+            cleanupFiles = await deleteWorkspaceFiles(tx, workspaceId, billingOwner, 'workspace')
         }
 
         // Delete live workflow definitions first. Durable execution logs and snapshots
@@ -299,7 +301,11 @@ export async function DELETE(
         return NextResponse.json({ success: true })
       }
     )
-    for (const report of reports) await report()
+    try {
+      for (const report of reports) await report()
+    } finally {
+      await cleanupFiles?.()
+    }
     return response
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)

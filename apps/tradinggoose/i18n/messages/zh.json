@@ -1840,6 +1840,7 @@
         "delete": "删除"
       },
       "deleteDialog": {
+        "failed": "无法确认文件是否已删除。请重试。",
         "title": "确认删除文件？",
         "descriptionWithName": "删除 \"{name}\" 将会将其从此工作区中永久移除。",
         "description": "删除此文件将会将其从此工作区中永久移除。",

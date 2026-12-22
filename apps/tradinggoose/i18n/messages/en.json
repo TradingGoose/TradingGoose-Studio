@@ -1853,6 +1853,7 @@
         "delete": "Delete"
       },
       "deleteDialog": {
+        "failed": "Couldn’t confirm file deletion. Try again.",
         "title": "Delete file?",
         "descriptionWithName": "Deleting \"{name}\" will permanently remove it from this workspace.",
         "description": "Deleting this file will permanently remove it from this workspace.",

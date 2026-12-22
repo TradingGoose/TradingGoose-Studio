@@ -102,6 +102,25 @@ describe('WorkspaceFiles', () => {
     return file
   }
 
+  it('retains the retry target when the refreshed list no longer contains the file', async () => {
+    const file = await confirmDeletion()
+    const manager = mockUseWorkspaceFilesManager()
+    manager.deleteFile.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const submit = () =>
+      act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[role="alertdialog"] button:last-child')
+          ?.click()
+      })
+    await submit()
+    manager.files = []
+    await act(() => renderWorkspaceFiles(root, 'en'))
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Try again')
+    await submit()
+    expect(manager.deleteFile.mock.calls).toEqual([[file], [file]])
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull()
+  })
+
   it('discards a pending deletion when navigating to another workspace', async () => {
     await confirmDeletion()
     mockWorkspaceId = 'ws-2'

@@ -4,4 +4,9 @@ export {
   storageMeter,
   UNLIMITED_STORAGE,
 } from './limits'
-export { changeFileStorage, lockStorageWorkspace, withKnowledgeStorage } from './tracking'
+export {
+  changeFileStorage,
+  deleteWorkspaceFiles,
+  lockStorageWorkspace,
+  withKnowledgeStorage,
+} from './tracking'

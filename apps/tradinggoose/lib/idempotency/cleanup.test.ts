@@ -21,7 +21,7 @@ it('retries pending measurements once and guards both expiry queries for a mixed
     ['poll-1', 'polling'],
   ]
   query
-    .mockResolvedValueOnce({ rows: [['pending']] })
+    .mockResolvedValueOnce({ rows: [['pending', 'function-execution']] })
     .mockResolvedValueOnce({ rows })
     .mockResolvedValueOnce({ rows: rows.map(([key]) => [key]) })
 
@@ -31,23 +31,28 @@ it('retries pending measurements once and guards both expiry queries for a mixed
   expect(pending[0]).toContain(
     `"namespace" = $1 and "idempotency_key"."result"::jsonb @> '{"accounted":false}'::jsonb`
   )
-  expect(pending[1]).toEqual(['function-execution'])
+  expect(pending[1]).toEqual(['function-execution', 'workspace-file-delete'])
   for (const [sql, params] of [selection, deletion]) {
     expect(sql).toContain(
-      `"created_at" < $1 and ("idempotency_key"."namespace" <> $2 or "idempotency_key"."result"::jsonb @> '{"accounted":true}'::jsonb)`
+      `"created_at" < $1 and "idempotency_key"."namespace" <> $2 and ("idempotency_key"."namespace" <> $3 or "idempotency_key"."result"::jsonb @> '{"accounted":true}'::jsonb)`
     )
-    expect(params[1]).toBe('function-execution')
+    expect(params.slice(1, 3)).toEqual(['workspace-file-delete', 'function-execution'])
   }
-  expect(selection[1][2]).toBe(3)
+  expect(selection[1][3]).toBe(3)
   expect(deletion[0]).toContain(
-    '("idempotency_key"."key" = $3 and "idempotency_key"."namespace" = $4) or ("idempotency_key"."key" = $5 and "idempotency_key"."namespace" = $6)'
+    '("idempotency_key"."key" = $4 and "idempotency_key"."namespace" = $5) or ("idempotency_key"."key" = $6 and "idempotency_key"."namespace" = $7)'
   )
-  expect(deletion[1]).toEqual([selection[1][0], 'function-execution', ...rows.flat()])
+  expect(deletion[1]).toEqual([
+    selection[1][0],
+    'workspace-file-delete',
+    'function-execution',
+    ...rows.flat(),
+  ])
 })
 
 it.each(['polling', 'function-execution'])('limits expiry and retries to %s', async (namespace) => {
   const functions = namespace === 'function-execution'
-  if (functions) query.mockResolvedValueOnce({ rows: [['pending']] })
+  if (functions) query.mockResolvedValueOnce({ rows: [['pending', 'function-execution']] })
   query
     .mockResolvedValueOnce({ rows: [['expired', namespace]] })
     .mockResolvedValueOnce({ rows: [['expired']] })

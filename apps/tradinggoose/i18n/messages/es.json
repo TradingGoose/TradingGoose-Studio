@@ -1853,6 +1853,7 @@
         "delete": "Eliminar"
       },
       "deleteDialog": {
+        "failed": "No se pudo confirmar la eliminación del archivo. Inténtalo de nuevo.",
         "title": "¿Eliminar archivo?",
         "descriptionWithName": "Eliminar \"{name}\" lo eliminará permanentemente de este espacio de trabajo.",
         "description": "Eliminar este archivo lo eliminará permanentemente de este espacio de trabajo.",
