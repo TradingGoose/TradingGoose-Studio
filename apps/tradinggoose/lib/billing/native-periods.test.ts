@@ -1322,6 +1322,25 @@ it.each(['user', 'pooled', 'individual'] as const)(
   }
 )
 it.each(['user', 'pooled', 'individual'] as const)(
+  'acknowledges a delayed %s update without reopening the previous period',
+  async (scope) => {
+    const { native, value, sub, charge, admit, limits } = await paidContract(scope)
+    const original = await admit()
+    await charge(original, 4, true)
+    const delayed = structuredClone(updateEvent(value))
+    renew(sub.items.data[0])
+    await native.expectDelivery(updateEvent(value))
+    const current = await admit()
+    await charge(current, 3)
+    const before = structuredClone(f.tables)
+    await native.expectDelivery([delayed, delayed])
+    expect(f.tables).toEqual(before)
+    await charge(original, 1)
+    expect((await limits(original)).currentUsage).toBe(5)
+    expect((await limits(current)).currentUsage).toBe(3)
+  }
+)
+it.each(['user', 'pooled', 'individual'] as const)(
   'bills the %s remainder only after a committed period close',
   async (scope) => {
     const { native, value, sub, charge, admit } = await paidContract(scope)

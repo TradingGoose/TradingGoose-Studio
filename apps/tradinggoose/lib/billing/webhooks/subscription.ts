@@ -94,6 +94,14 @@ async function reconcileUsage(record: SubscriptionWithTier, tx: UsageTransaction
   return ended
 }
 
+export type SubscriptionDelivery = {
+  tx: UsageTransaction
+  pending?: Promise<void>
+  send?: () => Promise<void>
+  nativeError?: Error
+  stale?: boolean
+}
+
 /** Add Studio's local facts to the row written by the verified native event. */
 export async function handleSubscriptionChange(
   input: {
@@ -101,14 +109,9 @@ export async function handleSubscriptionChange(
     subscription: { id: string }
     stripeSubscription: Stripe.Subscription
   },
-  {
-    transaction: tx,
-    afterCommit,
-  }: {
-    transaction: UsageTransaction
-    afterCommit: (send: () => Promise<void>) => void
-  }
+  delivery: SubscriptionDelivery
 ) {
+  const { tx } = delivery
   const { stripeSubscription: incoming, event } = input
   const customer = stripeId(incoming.customer)
   if (!customer) throw new Error('Missing native subscription Customer')
@@ -134,6 +137,25 @@ export async function handleSubscriptionChange(
       incoming.metadata.referenceId !== native.referenceId)
   )
     throw new Error('Update does not match the native subscription')
+
+  // Better Auth already wrote the event. Roll back its write but acknowledge an older period.
+  const start = native.periodStart
+  if (
+    event.type === 'customer.subscription.updated' &&
+    start &&
+    [
+      metadata.usageSubscription,
+      ...Object.values(metadata.usageSettlements ?? {}).map((r) => r.subscription),
+    ].some(
+      (period) =>
+        period?.stripeSubscriptionId === incoming.id &&
+        period.periodStart &&
+        new Date(period.periodStart) > start
+    )
+  ) {
+    delivery.stale = true
+    return
+  }
 
   const source =
     event.type === 'customer.subscription.deleted'
@@ -167,11 +189,11 @@ export async function handleSubscriptionChange(
   }
   const ended = await reconcileUsage(record, tx)
   if (!welcome && !ended?.stripeSubscriptionId) return
-  afterCommit(async () => {
+  delivery.send = async () => {
     if (ended) await billOverage(ended)
     if (welcome)
       await sendBillingTierWelcomeEmail(record).catch((error) =>
         logger.warn('Subscription welcome email failed', { subscriptionId: record.id, error })
       )
-  })
+  }
 }
