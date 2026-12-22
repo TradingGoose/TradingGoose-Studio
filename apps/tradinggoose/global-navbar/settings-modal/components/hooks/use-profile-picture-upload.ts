@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { upload as uploadToVercelBlob } from '@vercel/blob/client'
 import { createLogger } from '@/lib/logs/console/logger'
 
@@ -19,7 +19,7 @@ interface UseProfilePictureUploadProps {
   currentImage?: string | null
 }
 
-async function release(authorization: string) {
+export async function releaseProfileUpload(authorization: string) {
   try {
     const response = await fetch('/api/files/upload', {
       method: 'DELETE',
@@ -142,7 +142,7 @@ export function useProfilePictureUpload({
       try {
         const uploaded = await uploadFileToServer(file)
         authorization = uploaded.authorization
-        if (!mounted.current) return await release(authorization)
+        if (!mounted.current) return await releaseProfileUpload(authorization)
 
         URL.revokeObjectURL(newPreviewUrl)
         previewRef.current = null
@@ -151,7 +151,7 @@ export function useProfilePictureUpload({
         await onUpload(uploaded.url, authorization)
       } catch (error) {
         // The server checks committed references under the same key lock as profile writes.
-        if (authorization) void release(authorization)
+        if (authorization) void releaseProfileUpload(authorization)
         const errorMessage = error instanceof Error ? error.message : messages.uploadFailed
         onError?.(errorMessage)
 
@@ -166,7 +166,7 @@ export function useProfilePictureUpload({
     [onUpload, onError, uploadFileToServer, messages, currentImage]
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false

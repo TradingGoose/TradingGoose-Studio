@@ -6,6 +6,6 @@ interface TeamManagementSettingsProps {
   isActive: boolean
 }
 
-export function TeamManagementSettings(_props: TeamManagementSettingsProps) {
-  return <TeamManagement />
+export function TeamManagementSettings({ isActive }: TeamManagementSettingsProps) {
+  return isActive ? <TeamManagement /> : null
 }

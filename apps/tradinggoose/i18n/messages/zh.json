@@ -837,12 +837,6 @@
       "iAlreadyHaveAccount": "我已拥有账户",
       "signIn": "登录"
     },
-    "warning": {
-      "title": "已是团队成员",
-      "currentOrgWithName": "您当前是 \"{name}\" 的成员。在接受新邀请之前，您必须离开当前组织。",
-      "currentOrg": "您已经是一个组织的成员。在接受新邀请之前，请离开当前组织。",
-      "manageTeamSettings": "管理团队设置"
-    },
     "error": {
       "title": "邀请错误"
     },
@@ -864,8 +858,8 @@
       "email-mismatch": "此邀请发送给了不同的邮箱地址。请使用正确的账号登录。",
       "workspace-not-found": "找不到与此邀请关联的工作区。",
       "user-not-found": "找不到您的用户账号。请尝试注销后重新登录。",
+      "member-limit": "此团队的成员数量已达上限。请联系团队管理员。",
       "already-member": "您已是此组织或工作区的成员。",
-      "already-in-organization": "您已是某个组织的成员。在接受新邀请前，请先退出当前组织。",
       "invalid-invitation": "此邀请无效或已不存在。",
       "missing-invitation-id": "邀请链接缺少必要信息。请使用原始邀请链接。",
       "server-error": "处理您的邀请时发生意外错误。请稍后重试。",
@@ -2056,8 +2050,7 @@
           "error": "错误",
           "selectPlaceholder": "选择账单所有者",
           "organization": "组织",
-          "billingNotice": "个人计费必须分配给工作区管理员。组织计费需要有效的组织计费层级。",
-          "noActiveOrganization": "没有可用的活跃组织作为账单所有者。",
+          "billingNotice": "个人计费必须由工作区管理员承担。只有工作区所有者才能将工作区转移至自己管理的团队。",
           "invalidSelection": "无效的账单所有者选择。",
           "failedToUpdate": "更新账单所有者失败。",
           "updating": "正在更新计费负责人…"
@@ -2069,8 +2062,6 @@
           "changeTo": "切换至 {name}"
         },
         "badges": {
-          "resolvePayment": "解决付款问题",
-          "addPaymentMethod": "添加付款方式",
           "activatePayg": "激活按需付费",
           "increaseLimit": "提高限额",
           "manageBilling": "管理账单"
@@ -2082,13 +2073,14 @@
         },
         "usageHeader": {
           "paymentRequired": "需要付款",
-          "paymentFailed": "付款失败，请更新付款方式。",
           "resolvePayment": "处理付款问题",
           "limitExceeded": "已超出使用限额，请提高限额以继续使用。",
           "percentUsed": "已使用限额的 {percent}%。",
           "nearingLimit": "用量即将达到已配置的限额。"
         },
         "periods": {
+          "monthlyPerMember": "每位成员/月",
+          "yearlyPerMember": "每位成员/年",
           "monthly": "/月",
           "yearly": "/年"
         },
@@ -2097,74 +2089,40 @@
         }
       },
       "team": {
-        "error": "错误",
         "defaultTeamName": "{name} 的团队",
-        "billingHowWorksSeatCost": "您的团队每月至少支付 {amount}，共 {seats, plural, other {# 个授权席位}}。",
-        "billingHowWorksUsageTracked": "用量按此层级当前包含的额度进行统计。",
-        "billingHowWorksIncreaseLimit": "组织所有者可根据需要提高使用限额。",
-        "billingHowWorksOverage": "超出最低席位费用的用量将在计费周期结束时作为超额费用收取。",
-        "howBillingWorks": "此团队计费方式",
-        "usageNoteBody": "用户一次只能属于一个组织。他们需要先离开当前组织，才能加入另一个组织。",
-        "teamId": "团队 ID：",
-        "created": "创建时间：",
-        "yourRole": "您的角色：",
-        "upgradeToCreateTeam": "升级以创建团队",
-        "upgradeToCreateTeamDescription": "升级到组织套餐以创建团队工作空间。",
-        "openSubscriptionSettings": "打开订阅设置",
-        "createYourTeamWorkspace": "创建您的团队工作空间",
-        "createYourTeamWorkspaceDescription": "创建一个组织以便与您的团队协作。",
-        "teamName": "团队名称",
-        "teamNamePlaceholder": "我的团队",
-        "teamUrl": "团队 URL",
-        "teamSlugPlaceholder": "my-team",
-        "createTeamWorkspace": "创建团队工作空间",
-        "setUpTeamSubscription": "设置团队订阅",
-        "seats": "席位",
-        "pricePerSeat": "（每席位每月{price}）",
-        "used": "已使用 {count} 个",
-        "total": "总共 {count} 个",
-        "removeSeat": "移除席位",
-        "addSeat": "添加席位",
-        "seat": "席位",
-        "numberOfSeats": "席位数量",
-        "yourTeamWillHave": "您的团队将拥有 {count, plural, other {# 个席位}}，每月共计 {cost} 的推理额度。",
-        "minimumSeatsNoMax": "最少 {minimum} 个席位。此层级无最大席位上限。",
-        "chooseBetweenSeats": "请在此层级选择 {minimum} 到 {maximum} 个席位。",
-        "teamExceedsSeatMaximum": "此方案最多支持 {maximum} 个席位。您的团队已占用 {used} 个。",
-        "currentSeats": "当前席位：",
-        "newSeats": "新席位：",
-        "monthlyCostChange": "月度费用变动：",
-        "loading": "加载中...",
-        "reactivateSubscription": "要更新席位，请前往 订阅 > 管理 > 保留订阅 以重新激活",
+        "selectTeam": "选择团队",
+        "createTeam": "创建团队",
+        "noTeams": "暂无团队",
+        "actions": "团队操作",
+        "editProfile": "编辑团队资料",
+        "saveProfile": "保存更改",
+        "logo": "团队标志",
+        "teamName": "团队显示名称",
+        "teamSlug": "团队标识",
+        "tabs": {
+          "members": "成员",
+          "workspaces": "工作空间",
+          "billing": "账单"
+        },
+        "workspaceRestricted": "只有团队所有者和管理员可以管理工作空间。",
+        "billingDisabled": "计费已停用。",
         "leaveOrganization": "退出组织",
         "removeTeamMember": "移除团队成员",
         "leaveOrganizationDescription": "确定要退出此组织吗？您将失去所有团队资源的访问权限。",
         "removeMemberDescription": "确定要将 {name} 从团队中移除吗？",
-        "alsoReduceSeatCount": "同时减少订阅中的席位数量",
-        "reduceSeatCountDescription": "如果选中，您的团队席位数量将减少 1，从而降低您的月度费用。",
         "thisActionCannotBeUndone": "此操作无法撤销。",
         "cancel": "取消",
         "remove": "移除",
-        "inviteUnavailableMessage": "需要有效的组织订阅才能邀请团队成员。",
         "yourself": "您自己",
         "thisMember": "该成员",
-        "addSeats": {
-          "title": "添加团队席位",
-          "description": "每个席位每月费用为 {price}，并提供 {price} 的每月推理额度。请调整团队的授权席位数。",
-          "confirm": "更新席位"
-        },
         "billing": {
           "title": "工作区计费",
-          "description": "选择哪些工作区由此组织付费，哪些由其所有者付费。",
-          "organizationBillingRequired": "请先设置组织计费层级，再将工作区转为组织计费。",
           "organizationBilledTitle": "由组织付费的工作区",
           "organizationBilledEmpty": "目前没有由此组织付费的工作区。",
-          "availableOwnerBilledTitle": "可分配的所有者付费工作区",
-          "availableOwnerBilledEmpty": "没有您可管理且采用个人计费的工作区可供分配。",
+          "availableOwnerBilledTitle": "您的个人工作区",
+          "availableOwnerBilledEmpty": "您没有可转移的个人工作区。",
           "returnToOwner": "恢复为所有者计费",
           "billToOrganization": "由组织计费",
-          "organization": "组织",
-          "ownerBilling": "所有者计费",
           "returning": "正在转回…",
           "assigning": "正在分配…"
         },
@@ -2189,7 +2147,8 @@
           "hideWorkspaces": "隐藏工作区",
           "addWorkspaces": "添加工作区",
           "invite": "邀请",
-          "noSeats": "无可用席位",
+          "billedDescription": "用户接受邀请并加入团队后，将新增一个计费席位。待处理的邀请不收费。",
+          "inviteUnavailableMessage": "需要有效的组织订阅才能邀请团队成员。",
           "unavailable": "邀请不可用",
           "workspaceAccess": "工作区访问权限",
           "optional": "可选",
@@ -2218,20 +2177,20 @@
         },
         "creating": "正在创建…",
         "removing": "正在移除…",
-        "removingSeat": "正在移除席位…",
         "updating": "正在更新…",
         "plans": {
           "title": "组织套餐",
-          "description": "查看当前及可用的组织计费层级。",
-          "current": "当前套餐",
-          "empty": "目前没有可用的组织套餐。",
-          "monthly": "/月",
-          "yearly": "/年"
+          "empty": "目前没有可用的组织套餐。"
         },
         "errors": {
           "actionFailed": "组织操作失败，请重试。",
+          "nameRequired": "请输入团队名称。",
+          "invalidSlug": "团队标识只能包含小写英文字母、数字、连字符和下划线。",
+          "slugTaken": "此团队标识已被占用。",
+          "slugCheckFailed": "无法检查此团队标识。请重试。",
+          "slugCollision": "此团队标识刚刚被占用。请换一个。",
           "loadFailed": "无法加载组织数据，请重试。",
-          "loadOrganizationBilling": "无法加载组织计费信息，请重试后再选择套餐。"
+          "uploadFailed": "无法上传团队标志。请重试。"
         },
         "manageBilling": "管理团队账单"
       },
@@ -23123,13 +23082,6 @@
         "pooledUsage": "共享使用",
         "usageLabel": "{scope}使用"
       },
-      "seatModes": {
-        "fixed": "固定",
-        "adjustable": "可调整",
-        "fixedSeats": "固定席位",
-        "adjustableSeats": "可调整席位",
-        "seatBillingLabel": "{mode}席位计费"
-      },
       "commerce": {
         "custom": "自定义",
         "freeTier": "免费层级",
@@ -23148,13 +23100,7 @@
         "workflowExecutionLabel": "{value}x 工作流执行",
         "workflowModelsLabel": "{value}x 工作流模型",
         "functionRuntimeLabel": "{value}x 函数运行时",
-        "copilotLabel": "{value}x Copilot",
-        "seatCountUnset": "席位数量未设置",
-        "fixedSeatsCount": "{count} 个固定席位",
-        "baseSeatsCount": "{count} 个基础席位",
-        "maxSeatsCount": "{count} 个最大席位",
-        "noSelfServeSeatChanges": "不支持自助调整席位",
-        "unlimitedSeats": "无限席位"
+        "copilotLabel": "{value}x Copilot"
       },
       "overview": {
         "searchPlaceholder": "搜索层级...",
@@ -23254,7 +23200,6 @@
           "general": "常规信息",
           "pricing": "价格与结账",
           "access": "访问模型",
-          "seats": "席位",
           "limits": "容量与限制",
           "metering": "计量"
         },
@@ -23302,11 +23247,9 @@
         },
         "access": {
           "ownerType": "所有者类型",
-          "ownerTypeHint": "选择用户或组织。",
+          "ownerTypeHint": "团队按成员计费。成员加入或离开时，席位数会自动调整。",
           "usageScope": "使用范围",
           "usageScopeHint": "按账户或共享池跟踪使用量。",
-          "seatMode": "席位模式",
-          "seatModeHint": "使用固定席位数量或允许调整。",
           "canEditUsageLimit": "可编辑使用上限",
           "canEditUsageLimitHint": "允许修改使用上限。",
           "canConfigureSso": "可配置 SSO",
@@ -23315,18 +23258,11 @@
           "accessCodeHint": "使用区分大小写的访问码。",
           "accessCodeBlank": "留空将停止后续授权，直到设置新代码。"
         },
-        "seats": {
-          "seatCount": "席位数量",
-          "seatCountHint": "授权席位或起始席位数。",
-          "seatMaximum": "最大席位数",
-          "seatMaximumHint": "可调整层级的席位上限。",
-          "seatMaximumBlank": "不设上限可留空。"
-        },
         "limits": {
           "allowanceTitle": "额度与保留",
           "allowanceDescription": "设置用量、存储和日志保留。",
           "includedUsage": "包含用量 USD",
-          "includedUsageHint": "每月包含用量。",
+          "includedUsageHint": "每个计费周期的包含用量。团队请填写每位成员的额度。",
           "includedUsageBlank": "草稿阶段可留空。",
           "storageLimit": "存储限制 GB",
           "storageLimitHint": "GB 存储限制。",
@@ -23372,12 +23308,9 @@
           "noPricingBullets": "没有定价要点",
           "pricingBullets": "{count} 个定价要点",
           "defaultTierMustBePublic": "默认层级必须是公开的",
-          "defaultTierMustBePublicPlan": "默认层级必须是公开的用户计划，并使用独立用量和固定席位",
+          "defaultTierMustBePublicPlan": "默认层级必须是公开的用户计划，并使用独立用量",
           "userTiersIndividualUsage": "用户层级必须使用独立用量",
-          "userTiersFixedSeats": "用户层级不能使用可调整席位",
           "userTiersNoSso": "用户层级不能配置 SSO",
-          "orgSeatCountRequired": "组织层级必须配置席位数量",
-          "fixedOrgNoSeatCap": "固定组织层级不能配置最大席位上限",
           "monthlyStripePrice": "月度 Stripe 价格",
           "yearlyStripePrice": "年度 Stripe 价格",
           "freeTiersNoRecurring": "免费层级不能设置周期性价格",
@@ -23395,8 +23328,6 @@
           "fixedUsageCap": "固定用量上限",
           "ssoOn": "SSO 开启",
           "ssoOff": "SSO 关闭",
-          "userTiersNoOrgSeats": "用户层级不管理组织席位",
-          "seatMaxAboveCount": "最大席位数必须大于席位数量",
           "noLimitsConfigured": "未配置包含用量、存储、并发、速率或保留限制",
           "limitsConfigured": "已配置 {count}/{total} 项限制",
           "usingBasePricingOnly": "仅使用平台基础定价"
@@ -23581,16 +23512,10 @@
       "paymentFailed": {
         "title": "我们无法处理你的付款。",
         "greeting": "你好 {userName}，",
-        "greetingFallback": "there",
-        "body": "你的 {brandName} 账户已暂时阻止，以避免服务中断和意外费用。请更新付款方式以立即恢复访问。",
+        "body": "此 {brandName} 账户暂时无法开始新任务，直至所有未结清的账单得到处理。请在账单设置中查看发票。",
         "detailsTitle": "付款详情",
         "amountDue": "应付金额：{amount}",
-        "paymentMethod": "付款方式：**** {lastFourDigits}",
-        "reason": "原因：{reason}",
-        "cta": "更新付款方式",
-        "nextSteps": "你的工作流和自动化当前已暂停。更新付款方式即可立即恢复服务。付款更新后，Stripe 会自动重试扣款。",
-        "help": "常见失败原因包括卡片过期、余额不足或账单信息错误。如果问题持续，请联系支持。",
-        "sentLine": "发送时间：{date}。这是一条重要交易通知。"
+        "cta": "查看发票"
       }
     },
     "careers": {

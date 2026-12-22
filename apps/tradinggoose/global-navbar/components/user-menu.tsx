@@ -36,8 +36,7 @@ import {
   widgetHeaderMenuContentClassName,
   widgetHeaderMenuItemClassName,
 } from '@/components/widget-header-control'
-import { signOut } from '@/lib/auth-client'
-import { openBillingPortal } from '@/lib/billing/billing-portal'
+import { client, signOut } from '@/lib/auth-client'
 import { isHosted } from '@/lib/environment'
 import { createLogger } from '@/lib/logs/console/logger'
 import { cn } from '@/lib/utils'
@@ -272,12 +271,16 @@ export function UserMenu({
   }
 
   const handleOpenBillingPortal = async () => {
-    if (!billingEnabled) return
-    if (isOpeningBillingPortal) return
+    if (!billingEnabled || isOpeningBillingPortal || !userId) return
 
     setIsOpeningBillingPortal(true)
     try {
-      await openBillingPortal()
+      const { error } = await client.subscription.billingPortal({
+        customerType: 'user',
+        referenceId: userId,
+        returnUrl: window.location.href,
+      })
+      if (error) throw new Error(error.message || userMenuCopy.billingPortalFailed)
     } catch (error) {
       logger.error('Failed to open billing portal from user menu', { error })
       alert(error instanceof Error ? error.message : userMenuCopy.billingPortalFailed)

@@ -12,7 +12,23 @@ import { SidebarProvider } from '@/components/ui/sidebar'
 import { getPublicCopy } from '@/i18n/public-copy'
 import { locales } from '@/i18n/utils'
 import type { NavSection } from '../types'
-import { SidebarNav } from './sidebar-nav'
+import { SidebarNav, SidebarUsageIndicator } from './sidebar-nav'
+
+const portal = vi.hoisted(() => vi.fn().mockResolvedValue({}))
+const billing = {
+  status: 'active',
+  billingBlocked: false,
+  isPaid: false,
+  tier: { displayName: 'Personal' },
+  usage: { current: 3, limit: 10 },
+}
+vi.mock('@/lib/auth-client', () => ({
+  client: { subscription: { billingPortal: portal } },
+  useSession: () => ({ data: { user: { id: 'user-1' } } }),
+}))
+vi.mock('@/hooks/queries/subscription', () => ({
+  useSubscriptionData: () => ({ data: { data: billing } }),
+}))
 
 vi.mock('@/i18n/navigation', () => ({
   Link: ({
@@ -76,6 +92,45 @@ describe('SidebarNav', () => {
       writable: true,
     })
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+  })
+
+  it.each([
+    { status: 'past_due', billingBlocked: false, isPaid: true },
+    { status: 'active', billingBlocked: true, isPaid: false },
+    { status: 'active', billingBlocked: true, isPaid: true },
+  ])('resolves personal payments for $status, paid tier $isPaid', async (state) => {
+    Object.assign(billing, state)
+    portal.mockClear()
+    const open = vi.fn()
+    const render = () =>
+      act(async () =>
+        root.render(
+          <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+            <SidebarProvider>
+              <SidebarUsageIndicator onOpenSubscriptionSettings={open} />
+            </SidebarProvider>
+          </NextIntlClientProvider>
+        )
+      )
+    await render()
+    expect(container.textContent).toContain('$3.00')
+    expect(container.textContent).toContain('$10.00')
+    expect(container.querySelector('button')?.textContent).toBe('Resolve payment')
+    await act(async () => container.querySelector('button')!.click())
+    expect(portal).toHaveBeenCalledExactlyOnceWith({
+      customerType: 'user',
+      referenceId: 'user-1',
+      returnUrl: window.location.href,
+    })
+    expect(open).not.toHaveBeenCalled()
+    await render()
+    expect(container.textContent).toContain('Resolve payment')
+    billing.status = 'active'
+    billing.billingBlocked = false
+    await render()
+    expect(container.textContent).not.toContain('Resolve payment')
+    await act(async () => container.querySelector<HTMLElement>('[role="button"]')!.click())
+    expect(open).toHaveBeenCalledOnce()
   })
 
   it.each(locales)('adds the explicit %s docs link after integrations', async (locale) => {

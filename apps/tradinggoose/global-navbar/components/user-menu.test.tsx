@@ -44,12 +44,10 @@ vi.mock('@/i18n/navigation', () => ({
     mockReplaceLocaleDocument(...args),
 }))
 
+const portal = vi.hoisted(() => vi.fn().mockResolvedValue({}))
 vi.mock('@/lib/auth-client', () => ({
+  client: { subscription: { billingPortal: portal } },
   signOut: vi.fn(),
-}))
-
-vi.mock('@/lib/billing/billing-portal', () => ({
-  openBillingPortal: vi.fn(),
 }))
 
 vi.mock('@/lib/environment', () => ({
@@ -240,6 +238,20 @@ describe('UserMenu language selector', () => {
 
     const menu = document.body.querySelector('[role="menu"]')
     expect(menu?.className).toContain('w-[var(--anchor-width)]')
+  })
+
+  it('opens the personal billing portal from the menu', async () => {
+    await act(async () => renderUserMenu(root, 'en', { billingEnabled: true }))
+    await act(async () => openMenu(getUserMenuButton(container)))
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (entry) => entry.textContent === userMenuCopy.manageBilling
+    )
+    await act(async () => item!.click())
+    expect(portal).toHaveBeenCalledExactlyOnceWith({
+      customerType: 'user',
+      referenceId: 'user-1',
+      returnUrl: window.location.href,
+    })
   })
 
   it('owns the system admin menu item for authorized users', async () => {
