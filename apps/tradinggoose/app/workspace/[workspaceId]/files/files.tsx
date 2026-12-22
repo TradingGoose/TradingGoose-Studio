@@ -37,6 +37,15 @@ import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/provide
 import { GlobalNavbarHeader } from '@/global-navbar'
 import type { LocaleCode } from '@/i18n/utils'
 
+const fileColumns = (
+  <colgroup>
+    <col className='w-[55%]' />
+    <col className='w-[15%]' />
+    <col className='w-[20%]' />
+    <col className='w-[10%]' />
+  </colgroup>
+)
+
 export function WorkspaceFiles() {
   const { workspaceId } = useParams<{ workspaceId: string }>()
   return <WorkspaceFilesView key={workspaceId} workspaceId={workspaceId} />
@@ -72,6 +81,7 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
     return files.filter((f) => f.name.toLowerCase().includes(q))
   }, [files, search])
 
+  const emptyState = files.length ? 'searchEmpty' : 'emptyState'
   const uploadButtonLabel =
     uploading && uploadProgress.total > 0
       ? t('upload.uploadingWithCount', {
@@ -185,34 +195,16 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                   <div className='flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border'>
                     <div className='shrink-0 overflow-x-auto border-b bg-muted/40'>
                       <table className='w-full min-w-[720px] table-fixed'>
-                        <colgroup>
-                          <col className='w-[55%]' />
-                          <col className='w-[15%]' />
-                          <col className='w-[20%]' />
-                          <col className='w-[10%]' />
-                        </colgroup>
+                        {fileColumns}
                         <thead>
                           <tr>
-                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
-                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
-                                {t('headers.name')}
-                              </span>
-                            </th>
-                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
-                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
-                                {t('headers.size')}
-                              </span>
-                            </th>
-                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
-                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
-                                {t('headers.uploaded')}
-                              </span>
-                            </th>
-                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
-                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
-                                {t('headers.actions')}
-                              </span>
-                            </th>
+                            {(['name', 'size', 'uploaded', 'actions'] as const).map((header) => (
+                              <th key={header} className='px-4 pt-2 pb-3 text-left font-medium'>
+                                <span className='text-muted-foreground text-xs uppercase tracking-wide'>
+                                  {t(`headers.${header}`)}
+                                </span>
+                              </th>
+                            ))}
                           </tr>
                         </thead>
                       </table>
@@ -223,12 +215,7 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                       style={{ scrollbarGutter: 'stable' }}
                     >
                       <table className='w-full min-w-[720px] table-fixed'>
-                        <colgroup>
-                          <col className='w-[55%]' />
-                          <col className='w-[15%]' />
-                          <col className='w-[20%]' />
-                          <col className='w-[10%]' />
-                        </colgroup>
+                        {fileColumns}
                         <tbody>
                           {loading ? (
                             [0, 1, 2].map((row) => (
@@ -256,27 +243,18 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                                 </td>
                               </tr>
                             ))
-                          ) : files.length === 0 ? (
+                          ) : filteredFiles.length === 0 ? (
                             <tr>
                               <td colSpan={4} className='px-4 py-12 text-center'>
-                                <p className='font-medium text-lg'>{t('emptyState.title')}</p>
+                                <p className='font-medium text-lg'>{t(`${emptyState}.title`)}</p>
                                 <p className='mt-2 text-muted-foreground'>
-                                  {t('emptyState.description')}
+                                  {t(`${emptyState}.description`)}
                                 </p>
-                                {userPermissions.canEdit && (
+                                {!files.length && userPermissions.canEdit && (
                                   <Button className='mt-6' onClick={handleUploadClick}>
                                     {t('emptyState.button')}
                                   </Button>
                                 )}
-                              </td>
-                            </tr>
-                          ) : filteredFiles.length === 0 ? (
-                            <tr>
-                              <td colSpan={4} className='px-4 py-12 text-center'>
-                                <p className='font-medium text-lg'>{t('searchEmpty.title')}</p>
-                                <p className='mt-2 text-muted-foreground'>
-                                  {t('searchEmpty.description')}
-                                </p>
                               </td>
                             </tr>
                           ) : (
