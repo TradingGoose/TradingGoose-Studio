@@ -1112,7 +1112,7 @@ export function createProfileAuth(tx: OrganizationTransaction, leaving = false) 
   const onMemberChange: MemberChangeHook = async ({ organization }) => {
     syncingSeats = true
     state.nativeError = undefined
-    // Better Auth skips past_due contracts. Serialize the deferred sync with recovery on this row.
+    // Stripe can already be past due before its webhook changes the local status.
     if (!stripeClient) return
     const table = schema.subscription
     await tx
@@ -1124,7 +1124,7 @@ export function createProfileAuth(tx: OrganizationTransaction, leaving = false) 
         and(
           eq(table.referenceType, 'organization'),
           eq(table.referenceId, organization.id),
-          eq(table.status, 'past_due')
+          inArray(table.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
         )
       )
   }

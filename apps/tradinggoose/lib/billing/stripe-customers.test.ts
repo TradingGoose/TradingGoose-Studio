@@ -276,7 +276,7 @@ describe('native subscription lifecycle', () => {
     }
   )
 
-  it.each([false, true])(
+  it.each([false, true, 'webhook delayed'])(
     'keeps native seat sync retryable on admission and removal (overdue %s)',
     async (overdue) => {
       const { native, sub, value } = await creation('organization')
@@ -346,7 +346,7 @@ describe('native subscription lifecycle', () => {
         )
       if (overdue) {
         sub.status = 'past_due'
-        await native.expectDelivery(updateEvent(value))
+        if (overdue === true) await native.expectDelivery(updateEvent(value))
       } else {
         f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
         await expect(remove()).rejects.toMatchObject({ statusCode: 502 })
@@ -357,6 +357,10 @@ describe('native subscription lifecycle', () => {
       expect(f.tables.member).toHaveLength(2)
       if (overdue) {
         expect(f.updateSubscription).toHaveBeenCalledTimes(2)
+        if (overdue === 'webhook delayed') {
+          expect(contract().status).toBe('active')
+          await native.expectDelivery(updateEvent(value))
+        }
         await recover(2)
       }
       expect(contract().seats).toBe(2)
