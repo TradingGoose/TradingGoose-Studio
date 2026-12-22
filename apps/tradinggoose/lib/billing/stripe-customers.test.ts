@@ -292,9 +292,14 @@ describe('native subscription lifecycle', () => {
     expect((await change()).status).toBe(403)
     current.stripeCustomerId = 'cus_personal'
     f.stripeSubscriptions = [sub]
+    f.configurations.create.mockResolvedValueOnce({ id: 'annual' })
     expect((await change()).status).toBe(200)
+    expect(f.configurations.create.mock.lastCall![0].features.subscription_update.products).toEqual(
+      [{ product: 'prod_tier', prices: ['price_yearly'] }]
+    )
     expect(f.portal.mock.lastCall![0]).toMatchObject({
       customer: 'cus_personal',
+      configuration: 'annual',
       flow_data: {
         subscription_update_confirm: { items: [{ price: 'price_yearly', quantity: 1 }] },
       },
@@ -474,12 +479,26 @@ describe('authenticated native actions', () => {
     expect(f.portal.mock.lastCall![0].configuration).toBe('existing')
     expect(f.configurations.create).not.toHaveBeenCalled()
     f.tables.private_tier_access.push({ userId: 'user_123', billingTierId: tier.id })
+    f.configurations.create.mockResolvedValueOnce({ id: 'private' })
     expect((await change()).status).toBe(200)
+    const [configured] = f.configurations.create.mock.lastCall!
+    expect(configured.login_page.enabled).toBe(false)
+    expect(configured.features.subscription_update).toMatchObject({
+      enabled: true,
+      default_allowed_updates: ['price'],
+      proration_behavior: 'create_prorations',
+      products: [{ product: 'prod_tier', prices: ['price_private'] }],
+    })
     expect(f.portal.mock.lastCall![0].flow_data).toMatchObject({
       type: 'subscription_update_confirm',
       subscription_update_confirm: { items: [{ price: 'price_private' }] },
     })
-    expect(f.portal.mock.lastCall![0].configuration).toBeUndefined()
+    expect(f.portal.mock.lastCall![0].configuration).toBe('private')
+    f.configurations.list.mockReturnValue([{ id: 'private', ...configured }])
+    expect((await change()).status).toBe(200)
+    expect(f.portal.mock.lastCall![0].configuration).toBe('private')
+    expect(f.configurations.create).toHaveBeenCalledOnce()
+    expect(f.configurations.update).not.toHaveBeenCalled()
   })
 
   it('never opens a price-enabled portal when its management configuration is unsafe', async () => {

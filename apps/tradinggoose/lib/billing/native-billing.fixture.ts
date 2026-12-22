@@ -591,7 +591,12 @@ vi.mock('stripe', async (original) => {
   return {
     default: class {
       prices = {
-        retrieve: async (id: string) => ({ id, recurring: { usage_type: 'licensed' } }),
+        retrieve: async (id: string) => ({
+          id,
+          product: 'prod_tier',
+          active: true,
+          recurring: { usage_type: 'licensed' },
+        }),
       }
       static webhooks = Stripe.webhooks
       webhooks = { constructEventAsync: f.verify }
