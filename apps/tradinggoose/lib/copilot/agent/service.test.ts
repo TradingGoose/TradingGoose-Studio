@@ -103,7 +103,6 @@ const m = vi.hoisted(() => ({
   admit: vi.fn(),
   billingContext: vi.fn(),
   accrue: vi.fn(),
-  threshold: vi.fn(),
   accept: vi.fn(),
   route: vi.fn(),
   business: vi.fn(),
@@ -224,7 +223,6 @@ vi.mock('@/lib/billing/workspace-billing', async (original) => ({
 }))
 vi.mock('@/lib/billing/usage-accrual', () => ({
   accrueUserUsageCost: m.accrue,
-  checkAndBillOverageThreshold: m.threshold,
 }))
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: async () => ({ isExceeded: false }),
@@ -4772,13 +4770,14 @@ describe('Copilot background execution and native history', () => {
     })
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     const responding = message({ accessLevel: 'full' })
+    let initial: ReturnType<typeof suspended>
     try {
       await entered.promise
       expect(operations.filter((operation) => operation === 'active')).toHaveLength(1)
       await vi.advanceTimersByTimeAsync(2000)
       expect(operations.filter((operation) => operation === 'active')).toHaveLength(1)
       finish.resolve()
-      const initial = suspended((await responding).result)
+      initial = suspended((await responding).result)
       expect((await readCopilotThreadOwnership(scope, initial.threadId))?.live).toBe(false)
       await vi.advanceTimersByTimeAsync(2000)
       expect(operations.filter((operation) => operation === 'active')).toHaveLength(1)
@@ -4786,23 +4785,22 @@ describe('Copilot background execution and native history', () => {
       expect(await isCopilotRunCancelled(initial.runId)).toBe(false)
       expect(await pending(initial.threadId)).toEqual(initial.pending)
       expect(initial.pending[0]).toMatchObject({ stage: 'result', target: { toolName: 'sleep' } })
-      vi.useRealTimers()
-      expect(
-        (
-          await command({
-            command: 'tool.result',
-            target: initial.pending[0].target,
-            assertion: { kind: 'timer.completed', data: { success: true, seconds: 1 } },
-          })
-        ).result
-      ).toMatchObject({ status: 'success', text: 'Continued answer' })
     } finally {
       finish.resolve()
-      await responding
       provider.mockRestore()
       transport.mockRestore()
       vi.useRealTimers()
+      await responding
     }
+    expect(
+      (
+        await command({
+          command: 'tool.result',
+          target: initial.pending[0].target,
+          assertion: { kind: 'timer.completed', data: { success: true, seconds: 1 } },
+        })
+      ).result
+    ).toMatchObject({ status: 'success', text: 'Continued answer' })
   })
 
   it('honors Stop recorded between a Studio handback and the next native step', async () => {
@@ -5870,8 +5868,6 @@ describe('Copilot background execution and native history', () => {
       if (enabled) {
         m.accrue.mockRejectedValueOnce(new Error('Ledger rollback'))
         await expect(record()).rejects.toThrow('Ledger rollback')
-        m.threshold.mockRejectedValueOnce(new Error('Settlement failed'))
-        await expect(record()).rejects.toThrow('Settlement failed')
       }
       const first = await record()
       expect(first).toMatchObject({
