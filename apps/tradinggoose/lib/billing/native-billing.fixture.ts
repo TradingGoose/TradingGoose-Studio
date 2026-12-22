@@ -155,7 +155,9 @@ function amounts(statement: SQL) {
       maximumFractionDigits: 2,
       useGrouping: false,
     }).format(Number(total.toFixed(12)))
-    expect(sql).toContain('round(max(amount::numeric) * 100)')
+    expect(sql).toContain(
+      'round((select max(amount::numeric) from jsonb_array_elements_text($1::jsonb) as totals(amount)) * 100)'
+    )
     const cents = Math.round(Math.max(...JSON.parse(params[0] as string)) * 100)
     expect(sql).toContain('where total > reported and total - reported >= $5::numeric * 100')
     const delta = Math.round(Number(amount) * 100) - cents
@@ -306,7 +308,12 @@ function store(read: () => Tables, scope: string) {
                 const field = [...sql.matchAll(/"(\w+)"/g)].at(-1)?.[1]
                 if (key === 'metadata')
                   row[key] = { ...previous.metadata, ...JSON.parse(arg as string) }
-                else if (sql.includes('::jsonb ->')) {
+                else if (key === 'billedOverageThisPeriod') {
+                  expect(sql).toBe(
+                    '(select max(amount::numeric) from jsonb_array_elements_text($1::jsonb) as totals(amount))'
+                  )
+                  row[key] = String(Math.max(...JSON.parse(arg as string)))
+                } else if (sql.includes('::jsonb ->')) {
                   expect(sql).toBe(
                     'coalesce(($1::jsonb -> "organization_member_billing_ledger"."user_id" ->> $2::text)::numeric, 0)'
                   )

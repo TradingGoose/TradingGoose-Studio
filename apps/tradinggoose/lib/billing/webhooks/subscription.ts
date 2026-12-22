@@ -9,7 +9,12 @@ import {
   selectUsageOwner,
   sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
-import { isActiveOrTrialing, isEntitled, stripeId } from '@/lib/billing/subscriptions/utils'
+import {
+  isActiveOrTrialing,
+  isEntitled,
+  retrieveSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   subscriptionTierItem,
@@ -40,9 +45,7 @@ export async function syncOrganizationSeats(
 ) {
   metadata.pendingSeatSync = true
   if (!sub.stripeSubscriptionId || !isActiveOrTrialing(sub.status)) return { metadata }
-  const remote = await client.subscriptions.retrieve(sub.stripeSubscriptionId)
-  if (remote.id !== sub.stripeSubscriptionId || stripeId(remote.customer) !== sub.stripeCustomerId)
-    throw new Error('Seat subscription does not match team billing')
+  const remote = await retrieveSubscription(client, sub.stripeSubscriptionId, sub.stripeCustomerId)
   if (!isActiveOrTrialing(remote.status)) return { metadata }
   const item = subscriptionTierItem(remote, sub.tier)
   const [{ count: quantity }] = await tx
@@ -125,6 +128,7 @@ async function reconcileUsage(
     metadata.sharedPeriod = sharedPeriod ?? resumed?.sharedPeriod
   } else if (!previous) {
     await resetUsageForSubscription(next, tx, resumed)
+    metadata.sharedPeriod = resumed?.sharedPeriod
   }
   if (resumed) delete metadata.usageSettlements![key]
   metadata.usageSubscription = { ...next, metadata: null }
@@ -231,6 +235,25 @@ export async function applySubscriptionSnapshot(
   )
   if (!synced) return
   const record = { ...native, ...synced }
+  // A real return to a closed scope and a delayed update can have the same period start.
+  if (
+    event.type === 'customer.subscription.updated' &&
+    metadata.usageSettlements?.[usagePeriodKey(record)]
+  ) {
+    const live = await retrieveSubscription(delivery.client, incoming.id, record.stripeCustomerId)
+    const item = subscriptionTierItem(incoming, record.tier)
+    const current = live.items.data.find(({ id }) => id === item.id)
+    if (
+      live.status !== incoming.status ||
+      current?.price.id !== item.price.id ||
+      current.quantity !== item.quantity ||
+      current.current_period_start !== item.current_period_start ||
+      current.current_period_end !== item.current_period_end
+    ) {
+      delivery.stale = true
+      return
+    }
+  }
   if (isEntitled(record.status)) {
     const seats = record.seats ?? 1
     if (

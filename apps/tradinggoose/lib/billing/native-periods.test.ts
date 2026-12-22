@@ -1602,23 +1602,42 @@ it('uses the original manual subscription terms for threshold and closing invoic
     })
 })
 
+it('only reopens a settled scope on a confirmed same-period return', async () => {
+  f.threshold = 0
+  const { native, value, sub, charge, admit, limits } = await paidContract()
+  await charge(await admit(), 55)
+  const prior = structuredClone(updateEvent(value))
+  addTier('individual', 'price_individual', { usageScope: 'individual' })
+  sub.items.data[0].price.id = 'price_individual'
+  await native.expectDelivery(updateEvent(value))
+  await charge(await admit(), 3)
+  const before = structuredClone(f.tables)
+  f.retrieve.mockRejectedValueOnce(new Error('Lookup failed')).mockResolvedValueOnce(sub)
+  await native.expectDelivery(prior, 400)
+  await native.expectDelivery(prior)
+  expect(f.tables).toEqual(before)
+  await charge(await admit(), 5)
+  expect((await limits(await admit())).currentUsage).toBe(8)
+  await native.expectDelivery(updateEvent(prior))
+  expect((await limits(await admit())).currentUsage).toBe(55)
+  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500])
+})
+
 it('invoices shared usage once across handover, renewal and late work', async () => {
   f.threshold = 0
-  const { native, admit, userId } = await paidContract()
+  const { native, admit, charge } = await paidContract()
   const original = await admit()
   const next = event('cus_team', 'sub_next')
   const item = stripeObject(next).items.data[0]
   item.current_period_end++
-  const measure = (billingContext: typeof original, cost: number) =>
-    accrueUserUsageCost({ billingContext, cost, userId, reason: 'workflow' })
-  await measure(original, 51)
+  await charge(original, 51)
   await native.expectDelivery(next)
   const current = await admit()
-  await measure(current, 2)
+  await charge(current, 2)
   renew(item)
   await native.expectDelivery(updateEvent(next))
-  await measure(original, 3)
-  await measure(current, 4)
+  await charge(original, 3)
+  await charge(current, 4)
   expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([100, 200, 300, 400])
   expect(new Set(f.item.mock.calls.map(([, options]) => options.idempotencyKey)).size).toBe(4)
   expect(ledger('organization').billedOverageThisPeriod).toBe('0')
@@ -1956,6 +1975,16 @@ async function sharedTeam(ownerId: 'a' | 'b') {
   }
   return { ...team, original, current, next, owner, remove }
 }
+
+it('resumes the cumulative billed total after a shared successor changes scope and ends', async () => {
+  const { native, next, owner, admit, charge } = await sharedTeam('b')
+  addTier('pooled', 'price_pooled', { usageScope: 'pooled' })
+  owner.items.data[0].price.id = 'price_pooled'
+  await native.expectDelivery([updateEvent(next), deletionEvent(next)])
+  expect(ledger('organization').billedOverageThisPeriod).toBe('50')
+  await charge(await admit(), 1)
+  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500, 500, 100])
+})
 
 it('closes the latest shared period before team deletion and accepts both late charges', async () => {
   const { native, value, original, current, next, owner, charge, userId, remove } =

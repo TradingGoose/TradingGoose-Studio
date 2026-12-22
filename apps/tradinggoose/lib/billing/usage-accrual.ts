@@ -16,7 +16,7 @@ import {
 } from '@/lib/billing/core/subscription'
 import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { requireBillingLedger, stripeId } from '@/lib/billing/subscriptions/utils'
+import { requireBillingLedger, retrieveSubscription } from '@/lib/billing/subscriptions/utils'
 import {
   type BillingReference,
   getBillingTierById,
@@ -172,7 +172,7 @@ export async function accrueUserUsageCost(
     const live = await isUsagePeriodLive(tx, retained)
     const siblings =
       !live && period && retained?.sharedPeriod
-        ? await lockSharedReceipts(tx, period.row, retained.sharedPeriod)
+        ? await lockSharedReceipts(tx, retained.subscription, retained.sharedPeriod, period.row)
         : []
     const targets = []
     const usage: UsageAccrual = {
@@ -334,17 +334,45 @@ export async function retryPeriodCollection(
 
 async function lockSharedReceipts(
   tx: Pick<UsageTransaction, 'select'>,
-  row: Awaited<ReturnType<typeof lockUsageSubscription>>,
+  payer: BillingReference,
   sharedPeriod: string,
+  held?: Awaited<ReturnType<typeof lockUsageSubscription>>,
   options?: { noWait: true }
 ) {
   const path = `$.* ? (@.sharedPeriod == ${JSON.stringify(sharedPeriod)})`
-  const others = await periodReceipts(tx, row, path, row.id)
+  const others = await periodReceipts(tx, payer, path, held?.id)
     .orderBy(subscription.id)
     .for('update', options)
   // A returning subscription can hold multiple receipts for the same shared period.
-  return [row, ...others]
+  return held ? [held, ...others] : others
 }
+
+// Confirmed payments are cumulative across the shared period, including on resumption.
+async function reportedOverages(
+  tx: Pick<UsageTransaction, 'select'>,
+  balance: UsageSettlement,
+  held?: Awaited<ReturnType<typeof lockUsageSubscription>>
+) {
+  const reported = [balance.billedOverage]
+  const { sharedPeriod, subscription } = balance
+  if (!sharedPeriod) return reported
+  const rows = await lockSharedReceipts(
+    tx,
+    subscription,
+    sharedPeriod,
+    held,
+    held ? undefined : { noWait: true }
+  )
+  for (const row of rows) {
+    const receipts = (row.metadata as UsageMetadata).usageSettlements
+    for (const other of Object.values(receipts ?? {}))
+      if (other.sharedPeriod === sharedPeriod) reported.push(other.billedOverage)
+  }
+  return reported
+}
+
+const maximumReported = (amounts: string[]) =>
+  sql`(select max(amount::numeric) from jsonb_array_elements_text(${JSON.stringify(amounts)}::jsonb) as totals(amount))`
 
 // Each contract retains its own terms and payments. Only the ended spending is shared.
 async function syncSharedBalance(
@@ -367,7 +395,7 @@ async function syncSharedBalance(
 
 export async function resetUsageForSubscription(
   sub: SubscriptionWithTier,
-  tx: Pick<UsageTransaction, 'update'>,
+  tx: Pick<UsageTransaction, 'select' | 'update'>,
   resumed?: UsageSettlement
 ) {
   const members = organizationMemberBillingLedger
@@ -385,23 +413,17 @@ export async function resetUsageForSubscription(
       currentPeriodCopilotCost: amount('currentPeriodCopilotCost'),
     }
   }
-  if (sub.referenceType !== 'organization') {
-    await tx
-      .update(userStats)
-      .set({ ...reset(userStats), billedOverageThisPeriod: resumed?.billedOverage ?? '0' })
-      .where(eq(userStats.userId, sub.referenceId))
-    return
-  }
+  const billedOverageThisPeriod = resumed?.sharedPeriod
+    ? maximumReported(await reportedOverages(tx, resumed))
+    : (resumed?.billedOverage ?? '0')
+  const team = sub.referenceType === 'organization'
+  const { table, where } = payerLedger(sub.referenceId, team)
   const [ledger] = await tx
-    .update(organizationBillingLedger)
-    .set({
-      ...reset(organizationBillingLedger),
-      billedOverageThisPeriod: resumed?.billedOverage ?? '0',
-      updatedAt: new Date(),
-    })
-    .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-    .returning({ id: organizationBillingLedger.organizationId })
-  if (ledger)
+    .update(table)
+    .set({ ...reset(table), billedOverageThisPeriod, ...(team && { updatedAt: new Date() }) })
+    .where(where)
+    .returning({ updated: sql`true` })
+  if (team && ledger)
     await tx
       .update(members)
       .set({ ...reset(members), updatedAt: new Date() })
@@ -422,7 +444,7 @@ export async function closeUsagePeriod(
     // Native writes already hold a subscription that late accrual may be waiting for.
     const siblings =
       !sharedPeriod && metadata.sharedPeriod
-        ? await lockSharedReceipts(tx, row, metadata.sharedPeriod, { noWait: true })
+        ? await lockSharedReceipts(tx, previous, metadata.sharedPeriod, row, { noWait: true })
         : []
     const receipt = await readPeriodBalance(previous, row, tx)
     metadata.usageSettlements = { ...metadata.usageSettlements, [key]: receipt }
@@ -496,8 +518,7 @@ async function issueOverageInvoice(
   key: string,
   cents: number
 ) {
-  const contract = await client.subscriptions.retrieve(subscriptionId)
-  if (stripeId(contract.customer) !== customer) throw new Error('Overage Customer mismatch')
+  const contract = await retrieveSubscription(client, subscriptionId, customer)
   const manual = contract.collection_method === 'send_invoice'
   if (manual && contract.days_until_due == null) throw new Error('Missing invoice payment terms')
   const draft = await client.invoices.create(
@@ -567,23 +588,14 @@ export async function billOverage(sub: SubscriptionWithTier, source?: 'webhook')
         : [balance.currentPeriodCost]
       const seats = team && !individual ? captured.seats : 1
       if (!seats || seats < 1) throw new Error('Missing native seat quantity')
-      // A shared period has one cumulative billed amount across its receipts.
-      const reported = [balance.billedOverage]
-      if (closed?.sharedPeriod) {
-        for (const sibling of await lockSharedReceipts(tx, row, closed.sharedPeriod)) {
-          const receipts = (sibling.metadata as UsageMetadata).usageSettlements
-          for (const other of Object.values(receipts ?? {}))
-            if (other.sharedPeriod === closed.sharedPeriod) reported.push(other.billedOverage)
-        }
-      }
+      const reported = await reportedOverages(tx, balance, row)
       const period =
         (retained ? retained.sharedPeriod : row.metadata.sharedPeriod) ?? usagePeriodKey(captured)
       let billed: string | undefined
       for (;;) {
         const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
           select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
-          from (select (select round(max(amount::numeric) * 100)
-            from jsonb_array_elements_text(${JSON.stringify(reported)}::jsonb) as totals(amount)) as reported,
+          from (select round(${maximumReported(reported)} * 100) as reported,
             round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
             from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
           where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)

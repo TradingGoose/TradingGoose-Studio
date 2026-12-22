@@ -4,7 +4,7 @@ import { and, eq, or, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import { lockBillingAccount } from '@/lib/billing/core/subscription'
-import { isEntitled, stripeId } from '@/lib/billing/subscriptions/utils'
+import { isEntitled, retrieveSubscription, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 import {
   type InvoicePayment,
@@ -160,9 +160,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     row.stripeCustomerId === customer &&
     row.metadata.usageSubscription?.stripeSubscriptionId === parent
   ) {
-    const remote = await client.subscriptions.retrieve(parent)
-    if (remote.id !== parent || stripeId(remote.customer) !== customer)
-      throw new Error('Renewal does not match the paid subscription')
+    const remote = await retrieveSubscription(client, parent, customer)
     if (remote.status === 'active') await applySubscriptionSnapshot(row, remote, event, delivery)
   }
 

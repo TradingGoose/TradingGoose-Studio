@@ -1,3 +1,4 @@
+import type Stripe from 'stripe'
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
 
 export function parseBillingAmount(value: string | number | null | undefined): number {
@@ -24,6 +25,13 @@ export const BILLING_ENTITLED_SUBSCRIPTION_STATUSES = [
 
 export const stripeId = (value: string | { id?: string } | null | undefined) =>
   typeof value === 'string' ? value : value?.id
+
+export async function retrieveSubscription(client: Stripe, id: string, customer: string | null) {
+  const remote = await client.subscriptions.retrieve(id)
+  if (remote.id !== id || stripeId(remote.customer) !== customer)
+    throw new Error('Subscription does not match billing Customer')
+  return remote
+}
 
 export const isActiveOrTrialing = (status: string | null) =>
   BILLING_ACTIVE_SUBSCRIPTION_STATUSES.some((value) => value === status)
