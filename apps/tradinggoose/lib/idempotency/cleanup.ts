@@ -6,6 +6,7 @@ import { createLogger } from '@/lib/logs/console/logger'
 const logger = createLogger('IdempotencyCleanup')
 const functionNamespace = 'function-execution'
 const fileDeleteNamespace = 'workspace-file-delete'
+export const overageNamespace = 'usage-overage'
 
 export async function stageWorkspaceFileDeletions(
   tx: Pick<typeof db, 'insert' | 'select'>,
@@ -75,25 +76,31 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
   const { key, namespace, result } = idempotencyKey
   const scope = options.namespace ? eq(namespace, options.namespace) : undefined
   const files: string[] = []
-  if (!options.namespace || [functionNamespace, fileDeleteNamespace].includes(options.namespace)) {
+  const durable = [fileDeleteNamespace, overageNamespace]
+  if (!options.namespace || [functionNamespace, ...durable].includes(options.namespace)) {
     const measured = and(
       eq(namespace, functionNamespace),
       sql`${result}::jsonb @> '{"accounted":false}'::jsonb`
     )
     const pending = await db
-      .select({ key, namespace })
+      .select({ key, namespace, result })
       .from(idempotencyKey)
-      .where(and(scope, or(measured, eq(namespace, fileDeleteNamespace))))
+      .where(and(scope, or(measured, ...durable.map((name) => eq(namespace, name)))))
     for (const row of pending) {
       if (row.namespace === fileDeleteNamespace) {
         files.push(row.key)
         continue
       }
       try {
-        const { settleFunctionUsage } = await import('@/lib/function/execution')
-        await settleFunctionUsage(row.key)
+        if (row.namespace === overageNamespace) {
+          const { retryLateOverage } = await import('@/lib/billing/usage-accrual')
+          await retryLateOverage(row)
+        } else {
+          const { settleFunctionUsage } = await import('@/lib/function/execution')
+          await settleFunctionUsage(row.key)
+        }
       } catch (error) {
-        logger.error('Failed to account for measured Function usage', { key: row.key, error })
+        logger.error('Usage retry failed', { namespace: row.namespace, key: row.key, error })
       }
     }
   }
@@ -101,7 +108,7 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
   const expired = and(
     lt(idempotencyKey.createdAt, cutoff),
     scope,
-    ne(namespace, fileDeleteNamespace),
+    ...durable.map((name) => ne(namespace, name)),
     or(ne(namespace, functionNamespace), sql`${result}::jsonb @> '{"accounted":true}'::jsonb`)
   )
   while (true) {

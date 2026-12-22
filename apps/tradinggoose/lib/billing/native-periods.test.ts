@@ -1602,10 +1602,15 @@ it('uses the original manual subscription terms for threshold and closing invoic
     })
 })
 
+function mockPaidInvoice(id: string, amount: number) {
+  f.retrieveInvoice.mockResolvedValueOnce({ id, status: 'paid', lines: { data: [{ amount }] } })
+}
+
 it('only reopens a settled scope on a confirmed same-period return', async () => {
   f.threshold = 0
   const { native, value, sub, charge, admit, limits } = await paidContract()
-  await charge(await admit(), 55)
+  const original = await admit()
+  await charge(original, 55)
   const prior = structuredClone(updateEvent(value))
   addTier('individual', 'price_individual', { usageScope: 'individual' })
   sub.items.data[0].price.id = 'price_individual'
@@ -1618,30 +1623,46 @@ it('only reopens a settled scope on a confirmed same-period return', async () =>
   expect(f.tables).toEqual(before)
   await charge(await admit(), 5)
   expect((await limits(await admit())).currentUsage).toBe(8)
-  await native.expectDelivery(updateEvent(prior))
-  expect((await limits(await admit())).currentUsage).toBe(55)
   expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500])
+  f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+  await charge(original, 2)
+  await native.expectDelivery(updateEvent(prior))
+  expect((await limits(await admit())).currentUsage).toBe(57)
+  mockPaidInvoice('in_2', 200)
+  await charge(await admit(), 1)
+  await cleanReceipts()
+  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500, 200, 100])
+  expect(ledger('organization').billedOverageThisPeriod).toBe('8')
 })
 
-it('invoices shared usage once across handover, renewal and late work', async () => {
-  f.threshold = 0
-  const { native, admit, charge } = await paidContract()
-  const original = await admit()
-  const next = event('cus_team', 'sub_next')
-  const item = stripeObject(next).items.data[0]
-  item.current_period_end++
-  await charge(original, 51)
-  await native.expectDelivery(next)
-  const current = await admit()
-  await charge(current, 2)
-  renew(item)
-  await native.expectDelivery(updateEvent(next))
-  await charge(original, 3)
-  await charge(current, 4)
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([100, 200, 300, 400])
-  expect(new Set(f.item.mock.calls.map(([, options]) => options.idempotencyKey)).size).toBe(4)
-  expect(ledger('organization').billedOverageThisPeriod).toBe('0')
-})
+it.each([false, true])(
+  'invoices shared late work once after handover (lost acknowledgement %s)',
+  async (lost) => {
+    f.threshold = 0
+    const { native, admit, charge } = await paidContract()
+    const original = await admit()
+    const next = event('cus_team', 'sub_next')
+    const item = stripeObject(next).items.data[0]
+    item.current_period_end++
+    await charge(original, 51)
+    await native.expectDelivery(next)
+    const current = await admit()
+    await charge(current, 2)
+    renew(item)
+    await native.expectDelivery(updateEvent(next))
+    if (lost) f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+    await charge(original, 3)
+    if (lost) mockPaidInvoice('in_3', 300)
+    await charge(current, 4)
+    if (lost) expect(f.retrieveInvoice.mock.calls[1]).toEqual(['in_3'])
+    await cleanReceipts()
+    expect(f.tables.idempotency_key).toEqual([])
+    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([100, 200, 300, 400])
+    expect(f.invoice.mock.lastCall![0].subscription).toBe('sub_next')
+    expect(new Set(f.item.mock.calls.map(([, options]) => options.idempotencyKey)).size).toBe(4)
+    expect(ledger('organization').billedOverageThisPeriod).toBe('0')
+  }
+)
 
 it.each(['user', 'pooled', 'individual'] as const)(
   'finalizes shared %s spending for every admitted contract before renewal',
@@ -2037,11 +2058,13 @@ it('closes the latest shared period before team deletion and accepts both late c
   f.afterLock.mockClear()
   expect(await charge(original, 2)).toEqual({ currentUsageBefore: 60, currentUsageAfter: 62 })
   expect(await charge(current, 1)).toEqual({ currentUsageBefore: 62, currentUsageAfter: 63 })
+  // Each pass locks the first surviving row, the admitted subscription, then its sibling.
+  const originalLocks = ['a', 'a', 'b']
+  const currentLocks = ['a', 'b', 'a']
   expect(f.afterLock.mock.calls.map(([row, noWait]) => [row.id, noWait])).toEqual(
-    [
-      ['a', 'a', 'b'],
-      ['a', 'b', 'a'],
-    ].flatMap((locks) => [...locks, ...locks].map((id) => [id, undefined]))
+    [originalLocks, originalLocks, originalLocks, currentLocks, currentLocks]
+      .flat()
+      .map((id) => [id, undefined])
   )
   checkBalances(63, '52')
   expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500, 500, 200])
@@ -2211,6 +2234,46 @@ async function cleanReceipts(authorized = true) {
 }
 
 it.each(['user', 'pooled', 'individual'] as const)(
+  'retries late %s collection after renewal and recovers a lost finalization without another charge',
+  async (scope) => {
+    const { native, sub, value, charge, admit, balances } = await paidContract(scope)
+    const original = await admit()
+    renew(sub.items.data[0])
+    await native.expectDelivery(updateEvent(value))
+    f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
+    await charge(original, scope === 'pooled' ? 55 : 15)
+    await charge(await admit(), 3)
+    const receipt = () =>
+      contract().metadata.usageSettlements[usagePeriodKey(original.subscription!)]
+    f.invoice.mockResolvedValueOnce({
+      id: 'in_late',
+      lastResponse: { headers: { 'idempotent-replayed': 'true' } },
+    })
+    f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+    await cleanReceipts()
+    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(f.retrieveInvoice).toHaveBeenCalledExactlyOnceWith('in_late')
+    expect(f.finalize).toHaveBeenCalledOnce()
+    expect(receipt().billedOverage).toBe('0')
+    f.retrieveInvoice.mockRejectedValueOnce(new Error('Lookup failed'))
+    await charge(original, 1)
+    f.tables.idempotency_key[0].createdAt = new Date(Date.now() - 8 * 86_400_000)
+    f.retrieveInvoice.mockRejectedValueOnce(new Error('Lookup failed'))
+    await cleanReceipts()
+    expect(f.tables.idempotency_key).toHaveLength(1)
+    mockPaidInvoice('in_late', 500)
+    await Promise.all([cleanReceipts(), cleanReceipts()])
+    expect(f.invoice).toHaveBeenCalledTimes(3)
+    expect(f.retrieveInvoice).toHaveBeenNthCalledWith(4, 'in_late')
+    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500, 100])
+    expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(['in_late', 'in_3'])
+    expect(receipt().billedOverage).toBe('6')
+    for (const row of balances()) expect(row.currentPeriodCost).toBe(3)
+    expect(f.tables.idempotency_key).toEqual([])
+  }
+)
+
+it.each(['user', 'pooled', 'individual'] as const)(
   'retries failed %s Function accounting on its admitted payer and expires only accounted work',
   async (scope) => {
     const { userId, admit, balances } = await paidContract(scope)
@@ -2341,15 +2404,27 @@ async function lateCharge(kind: 'embedding' | 'Function' | 'custom tool', rollba
     expect((await admit()).subscription?.stripeSubscriptionId).toBe('sub_next')
     ledger('organization').currentPeriodCost = '3'
 
+    if (!rollback) f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
     f.failCommit = rollback
   }
   const recover = async () => {
-    await native.expectDelivery(cancel)
     if (rollback) {
+      await native.expectDelivery(cancel)
       expect(receipt().currentPeriodCost).toBe('0')
       expect(f.tables.idempotency_key[0].result).toMatchObject({ accounted: false, cost: 58 })
       await cleanReceipts()
       expect(f.tables.idempotency_key[0].result.accounted).toBe(true)
+    } else {
+      expect(receipt().billedOverage).toBe('0')
+      if (kind !== 'embedding') expect(f.tables.idempotency_key[0].result.accounted).toBe(true)
+      f.billingEnabled = false
+      await cleanReceipts()
+      expect(f.invoice).toHaveBeenCalledOnce()
+      f.billingEnabled = true
+      await cleanReceipts()
+      expect(receipt().billedOverage).toBe('8')
+      expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+      await native.expectDelivery(cancel)
     }
     expect(f.item).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ customer: 'cus_team', amount: 800, currency: 'usd' }),

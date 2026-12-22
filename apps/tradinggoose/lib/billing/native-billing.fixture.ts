@@ -387,6 +387,11 @@ function store(read: () => Tables, scope: string) {
           },
           onConflictDoNothing: async () => {
             const rows = read()[name]
+            if (name === 'idempotency_key') {
+              if (!rows.some((r) => r.namespace === row.namespace && r.key === row.key))
+                rows.push({ ...row, createdAt: new Date() })
+              return
+            }
             if (name === 'subscription') {
               expect(row.id).toBe(`sub_default_${row.referenceId}`)
               if (!rows.some((sub) => sub.id === row.id)) rows.push(row)
@@ -866,6 +871,9 @@ beforeEach(() => {
     lastResponse: { headers: {} },
   }))
   f.item.mockReset().mockResolvedValue({})
+  f.retrieveInvoice
+    .mockReset()
+    .mockImplementation(async (id: string) => ({ id, status: 'draft', lines: { data: [] } }))
   f.finalize.mockReset().mockResolvedValue({ status: 'open' })
   f.updateSubscription.mockReset().mockResolvedValue({})
   f.configurations.list.mockReturnValue([

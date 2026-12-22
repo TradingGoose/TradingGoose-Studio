@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import {
+  idempotencyKey,
   organization,
   organizationBillingLedger,
   organizationMemberBillingLedger,
   subscription,
   userStats,
 } from '@tradinggoose/db/schema'
-import { and, eq, ne, type SQL, sql } from 'drizzle-orm'
+import { and, eq, inArray, ne, type SQL, sql } from 'drizzle-orm'
+import type Stripe from 'stripe'
 import {
   compareUsage,
   lockBillingAccount,
@@ -25,6 +27,7 @@ import {
   usesIndividualBillingLedger,
 } from '@/lib/billing/tiers'
 import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { overageNamespace } from '@/lib/idempotency/cleanup'
 import { createLogger } from '@/lib/logs/console/logger'
 import { stripeClient } from '@/lib/system-services/stripe-runtime'
 
@@ -128,7 +131,7 @@ async function lockAdmittedPeriod(tx: UsageTransaction, sub: SubscriptionWithTie
     (sub.stripeSubscriptionId && captured.stripeCustomerId !== sub.stripeCustomerId)
   )
     throw new Error('Admitted billing period has no settlement receipt')
-  return { row, retained, account }
+  return { row, retained, account, key }
 }
 
 type UsageSource = {
@@ -249,6 +252,12 @@ export async function accrueUserUsageCost(
         }
       if (!live) usage.currentUsageAfter = Number(actor.currentPeriodCost)
       if (!cost) return usage
+      // The closing webhook may have succeeded before this work finished.
+      if (!live && retained.subscription.stripeSubscriptionId)
+        await tx
+          .insert(idempotencyKey)
+          .values({ namespace: overageNamespace, key: period.key, result: { id: period.row.id } })
+          .onConflictDoNothing()
       await syncSharedBalance(tx, siblings, retained)
       await tx
         .update(subscription)
@@ -348,14 +357,14 @@ async function lockSharedReceipts(
 }
 
 // Confirmed payments are cumulative across the shared period, including on resumption.
-async function reportedOverages(
+async function periodBalances(
   tx: Pick<UsageTransaction, 'select'>,
   balance: UsageSettlement,
   held?: Awaited<ReturnType<typeof lockUsageSubscription>>
 ) {
-  const reported = [balance.billedOverage]
+  const balances = [balance]
   const { sharedPeriod, subscription } = balance
-  if (!sharedPeriod) return reported
+  if (!sharedPeriod) return balances
   const rows = await lockSharedReceipts(
     tx,
     subscription,
@@ -366,13 +375,13 @@ async function reportedOverages(
   for (const row of rows) {
     const receipts = (row.metadata as UsageMetadata).usageSettlements
     for (const other of Object.values(receipts ?? {}))
-      if (other.sharedPeriod === sharedPeriod) reported.push(other.billedOverage)
+      if (other !== balance && other.sharedPeriod === sharedPeriod) balances.push(other)
   }
-  return reported
+  return balances
 }
 
-const maximumReported = (amounts: string[]) =>
-  sql`(select max(amount::numeric) from jsonb_array_elements_text(${JSON.stringify(amounts)}::jsonb) as totals(amount))`
+const maximumReported = (balances: UsageSettlement[]) =>
+  sql`(select max(amount::numeric) from jsonb_array_elements_text(${JSON.stringify(balances.map((row) => row.billedOverage))}::jsonb) as totals(amount))`
 
 // Each contract retains its own terms and payments. Only the ended spending is shared.
 async function syncSharedBalance(
@@ -414,7 +423,7 @@ export async function resetUsageForSubscription(
     }
   }
   const billedOverageThisPeriod = resumed?.sharedPeriod
-    ? maximumReported(await reportedOverages(tx, resumed))
+    ? maximumReported(await periodBalances(tx, resumed))
     : (resumed?.billedOverage ?? '0')
   const team = sub.referenceType === 'organization'
   const { table, where } = payerLedger(sub.referenceId, team)
@@ -511,17 +520,16 @@ async function readPeriodBalance(
   return receipt
 }
 
-async function issueOverageInvoice(
-  client: NonNullable<typeof stripeClient>,
+async function createOverageInvoice(
+  client: Stripe,
   customer: string,
   subscriptionId: string,
-  key: string,
-  cents: number
+  key: string
 ) {
   const contract = await retrieveSubscription(client, subscriptionId, customer)
   const manual = contract.collection_method === 'send_invoice'
   if (manual && contract.days_until_due == null) throw new Error('Missing invoice payment terms')
-  const draft = await client.invoices.create(
+  return client.invoices.create(
     {
       customer,
       subscription: subscriptionId,
@@ -532,13 +540,16 @@ async function issueOverageInvoice(
     },
     { idempotencyKey: `${key}-invoice` }
   )
-  const { id } = draft
+}
+
+async function confirmOverageInvoice(
+  client: Stripe,
+  customer: string,
+  invoice: Stripe.Invoice,
+  cents: number
+) {
+  const { id } = invoice
   if (!id) throw new Error('Missing overage invoice ID')
-  // Stripe replays the original empty draft, even if its item or finalization succeeded.
-  const invoice =
-    draft.lastResponse.headers['idempotent-replayed'] === 'true'
-      ? await client.invoices.retrieve(id)
-      : draft
   const line = invoice.lines.data[0]
   if (invoice.lines.has_more || invoice.lines.data.length > 1 || (line && line.amount <= 0))
     throw new Error('Invalid overage invoice lines')
@@ -565,21 +576,44 @@ async function issueOverageInvoice(
   return line?.amount ?? cents
 }
 
+type PendingOverage = { id: string; draft?: { id: string; cents: number } }
+
+export async function retryLateOverage({
+  result,
+  key,
+}: Pick<typeof idempotencyKey.$inferSelect, 'result' | 'key'>) {
+  const { id } = result as PendingOverage
+  const [row] = await db
+    .select({ metadata: subscription.metadata })
+    .from(subscription)
+    .where(eq(subscription.id, id))
+  const metadata = row?.metadata as UsageMetadata | undefined
+  const sub = metadata?.usageSettlements?.[key]?.subscription ?? metadata?.usageSubscription
+  if (!sub || sub.id !== id || usagePeriodKey(sub) !== key)
+    throw new Error('Missing overage period')
+  await billOverage(sub, 'cleanup')
+}
+
 // After commit, lock the payer again so concurrent completions invoice each cent once.
-export async function billOverage(sub: SubscriptionWithTier, source?: 'webhook') {
+export async function billOverage(
+  sub: SubscriptionWithTier,
+  source?: 'webhook' | 'cleanup'
+): Promise<void> {
   const client = stripeClient
   if (!client || !sub.stripeSubscriptionId) return
   const team = sub.referenceType === 'organization'
+  let target = sub
   try {
-    await db.transaction(async (tx) => {
+    const collect = async (tx: UsageTransaction) => {
       const { billingEnabled, overageThresholdDollars } = await getResolvedBillingSettings(tx)
       if (!billingEnabled) return
-      const { row, retained } = await lockAdmittedPeriod(tx, sub)
+      const { row, retained, key } = await lockAdmittedPeriod(tx, target)
       const closed = (await isUsagePeriodLive(tx, retained)) ? undefined : retained
-      const current = retained && !closed ? await readEffectiveSubscription(sub, tx) : null
+      const current = retained && !closed ? await readEffectiveSubscription(target, tx) : null
       const terms = retained ? (closed?.subscription ?? current) : row.metadata.usageSubscription
       if (!terms?.stripeCustomerId || !terms.stripeSubscriptionId)
         throw new Error('Missing overage billing terms')
+      const { stripeCustomerId: customer, stripeSubscriptionId } = terms
       const balance = closed ?? (await readPeriodBalance(terms, current ?? row, tx))
       const { subscription: captured } = balance
       const individual = team && usesIndividualBillingLedger(captured.tier)
@@ -588,39 +622,60 @@ export async function billOverage(sub: SubscriptionWithTier, source?: 'webhook')
         : [balance.currentPeriodCost]
       const seats = team && !individual ? captured.seats : 1
       if (!seats || seats < 1) throw new Error('Missing native seat quantity')
-      const reported = await reportedOverages(tx, balance, row)
+      const reported = await periodBalances(tx, balance, row)
+      const namespace = eq(idempotencyKey.namespace, overageNamespace)
+      if (reported.length > 1) {
+        // Resolve the original draft before a sibling invoices the same shared spending.
+        const keys = reported.map((r) => usagePeriodKey(r.subscription))
+        const receipts = await tx
+          .select()
+          .from(idempotencyKey)
+          .where(and(namespace, inArray(idempotencyKey.key, keys)))
+        const earlier = receipts.find((r) => (r.result as PendingOverage).draft)
+        if (earlier && earlier.key !== key) return reported[keys.indexOf(earlier.key)].subscription
+      }
       const period =
         (retained ? retained.sharedPeriod : row.metadata.sharedPeriod) ?? usagePeriodKey(captured)
-      let billed: string | undefined
-      for (;;) {
-        const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
+      const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
           select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
           from (select round(${maximumReported(reported)} * 100) as reported,
             round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
             from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
           where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
-        if (!due) break
-        const key = createHash('sha256')
-          .update(`${sub.referenceId}:${period}:${due.cents}`)
-          .digest('hex')
-        const issued = await issueOverageInvoice(
-          client,
-          terms.stripeCustomerId,
-          terms.stripeSubscriptionId,
-          key,
-          Number(due.delta)
-        )
-        if (issued === Number(due.delta)) {
-          billed = due.amount
-          break
-        }
-        // Reapply the same threshold to the remainder of a recovered invoice.
+      // A resumed scope can still have a late draft. Preserve it below the live threshold.
+      if (!due && !closed) return
+      const [pending] = await tx
+        .delete(idempotencyKey)
+        .where(and(namespace, eq(idempotencyKey.key, key)))
+        .returning()
+      if (!due || (!pending && (source === 'cleanup' || target !== sub))) return
+      const invoiceKey = createHash('sha256')
+        .update(`${sub.referenceId}:${period}:${due.cents}`)
+        .digest('hex')
+      const draft = (pending?.result as PendingOverage | undefined)?.draft
+      let invoice = draft
+        ? await client.invoices.retrieve(draft.id)
+        : await createOverageInvoice(client, customer, stripeSubscriptionId, invoiceKey)
+      if (!invoice.id) throw new Error('Missing overage invoice ID')
+      const delta = Number(due.delta)
+      if (pending && !draft) {
+        // Persist the draft before finalization. Daily retries can outlive Stripe's idempotency key.
+        const result = { id: target.id, draft: { id: invoice.id, cents: delta } }
+        await tx.insert(idempotencyKey).values({ ...pending, result })
+        return target
+      }
+      // Stripe replays the original empty draft, even if its item or finalization succeeded.
+      if (!draft && invoice.lastResponse.headers['idempotent-replayed'] === 'true')
+        invoice = await client.invoices.retrieve(invoice.id)
+      const issued = await confirmOverageInvoice(client, customer, invoice, draft?.cents ?? delta)
+      let billed = due.amount
+      if (issued !== delta) {
         const [confirmed] = await tx.execute<{ billed: string }>(sql`
           select trim_scale((${due.cents}::numeric + ${issued}::numeric) / 100)::text as billed`)
         billed = confirmed.billed
-        reported.push(billed)
+        if (pending && issued < delta && target === sub)
+          await tx.insert(idempotencyKey).values({ ...pending, result: { id: sub.id } })
       }
-      if (!billed) return
       if (closed) {
         closed.billedOverage = billed
         await tx
@@ -631,9 +686,15 @@ export async function billOverage(sub: SubscriptionWithTier, source?: 'webhook')
         const { table, where } = payerLedger(sub.referenceId, team)
         await tx.update(table).set({ billedOverageThisPeriod: billed }).where(where)
       }
-    })
+      if (issued < delta) return sub
+    }
+    for (;;) {
+      const next = await db.transaction(collect)
+      if (!next && target === sub) return
+      target = next ?? sub
+    }
   } catch (error) {
-    if (source === 'webhook') throw error
+    if (source) throw error
     logger.error('Failed to invoice overage', { subscriptionId: sub.id, error })
   }
 }
