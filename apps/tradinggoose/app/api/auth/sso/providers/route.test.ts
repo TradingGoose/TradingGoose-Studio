@@ -2,6 +2,7 @@
  * @vitest-environment node
  */
 
+import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const {
@@ -35,7 +36,7 @@ vi.mock('@tradinggoose/db', () => ({
     issuer: 'sso_provider.issuer',
     oidcConfig: 'sso_provider.oidc_config',
     samlConfig: 'sso_provider.saml_config',
-    userId: 'sso_provider.user_id',
+    domainVerified: 'sso_provider.domain_verified',
     organizationId: 'sso_provider.organization_id',
   },
 }))
@@ -64,10 +65,26 @@ vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => mockLogger,
 }))
 
+async function list(organizationId: string | null = 'org-1') {
+  const { GET } = await import('./route')
+  const request = new NextRequest('http://localhost/api/auth/sso/providers', {
+    headers: organizationId ? { 'x-sso-organization-id': organizationId } : {},
+  })
+  const response = await GET(request)
+  expect(mockGetSession).toHaveBeenCalledExactlyOnceWith(request.headers, {
+    disableCookieCache: true,
+  })
+  return response
+}
+
 describe('SSO providers route', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
+    mockGetSession.mockResolvedValue({
+      user: { id: 'user-1' },
+      session: { activeOrganizationId: 'org-1' },
+    })
     mockIsOrganizationOwnerOrAdmin.mockResolvedValue(true)
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: true })
     mockGetOrganizationSubscription.mockResolvedValue({
@@ -92,22 +109,13 @@ describe('SSO providers route', () => {
       },
     ])
 
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockSelect.mockReturnValue({
       from: vi.fn(() => ({
         where: mockWhere,
       })),
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
     const payload = await response.json()
 
     expect(response.status).toBe(200)
@@ -136,14 +144,6 @@ describe('SSO providers route', () => {
   })
 
   it('keeps org-admin provider management available when billing is disabled', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: false })
     mockGetOrganizationSubscription.mockResolvedValue({
       tier: null,
@@ -154,12 +154,24 @@ describe('SSO providers route', () => {
       })),
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
 
     expect(response.status).toBe(200)
     await expect(response.json()).resolves.toEqual({ providers: [] })
+    expect(mockGetOrganizationSubscription).not.toHaveBeenCalled()
   })
+
+  it.each([
+    [null, 400],
+    ['org-2', 409],
+  ] as const)(
+    'rejects intended organization %s before reading providers',
+    async (organizationId, status) => {
+      expect((await list(organizationId)).status).toBe(status)
+      expect(mockIsOrganizationOwnerOrAdmin).not.toHaveBeenCalled()
+      expect(mockSelect).not.toHaveBeenCalled()
+    }
+  )
 
   it('requires an active organization for authenticated management requests', async () => {
     mockGetSession.mockResolvedValue({
@@ -171,8 +183,7 @@ describe('SSO providers route', () => {
       },
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
 
     expect(response.status).toBe(400)
     await expect(response.json()).resolves.toEqual({
@@ -182,18 +193,9 @@ describe('SSO providers route', () => {
   })
 
   it('rejects members who are not org owners or admins', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockIsOrganizationOwnerOrAdmin.mockResolvedValue(false)
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
 
     expect(response.status).toBe(403)
     await expect(response.json()).resolves.toEqual({
@@ -203,14 +205,6 @@ describe('SSO providers route', () => {
   })
 
   it('rejects organizations whose tier cannot configure SSO', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockGetOrganizationSubscription.mockResolvedValue({
       tier: {
         ownerType: 'organization',
@@ -218,8 +212,7 @@ describe('SSO providers route', () => {
       },
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
 
     expect(response.status).toBe(403)
     await expect(response.json()).resolves.toEqual({
@@ -238,10 +231,12 @@ describe('SSO providers route', () => {
       ]),
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list(null)
 
     expect(response.status).toBe(200)
+    expect(mockSelect).toHaveBeenCalledExactlyOnceWith({ domain: 'sso_provider.domain' })
+    expect(mockGetOrganizationSubscription).not.toHaveBeenCalled()
+    expect(mockGetBillingGateState).not.toHaveBeenCalled()
     await expect(response.json()).resolves.toEqual({
       providers: [
         {
@@ -253,14 +248,6 @@ describe('SSO providers route', () => {
   })
 
   it('classifies saml-only providers correctly for org-owned providers', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockSelect.mockReturnValue({
       from: vi.fn(() => ({
         where: vi.fn().mockResolvedValue([
@@ -277,8 +264,7 @@ describe('SSO providers route', () => {
       })),
     })
 
-    const { GET } = await import('./route')
-    const response = await GET()
+    const response = await list()
 
     expect(response.status).toBe(200)
     const payload = await response.json()

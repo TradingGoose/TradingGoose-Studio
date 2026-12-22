@@ -20,10 +20,11 @@ vi.mock('@tradinggoose/db', async () => ({
   db: Object.assign((await import('drizzle-orm/pg-proxy')).drizzle(f.read), {
     transaction: f.transaction,
   }),
-  organizationAdmissionDb: { transaction: f.transaction },
+  organizationAdmissionDb: { $client: { options: { max: 10 } }, transaction: f.transaction },
 }))
 vi.mock('@/lib/auth', () => ({
   getSession: () => ({ user: { id: 'actor', email: 'actor@example.test' } }),
+  createProfileAuth: (tx: { leave: () => void }) => ({ api: { removeMember: tx.leave } }),
 }))
 vi.mock('@/lib/dashboard-layouts/operations', () => ({
   provisionDashboardLayoutForWorkspaceUserInTx: vi.fn(),
@@ -113,12 +114,6 @@ beforeEach(() => {
       if (sql.includes('not exists')) return { rows: [['ws', !grants.has('actor')]] }
       if (sql.startsWith('select "id", "user_id", "role"'))
         return { rows: [['id', 'actor', 'admin']] }
-      if (sql.startsWith('delete from "member"')) {
-        apply = () => {
-          member = false
-        }
-        return { rows: [['id']] }
-      }
       if (sql.startsWith('select "role"') || sql.startsWith('select "permission_type"'))
         return { rows: read(sql, params) }
       if (sql.includes('for no key update')) locked = true
@@ -147,7 +142,16 @@ beforeEach(() => {
       return { rows: [['id']] }
     })
     try {
-      const result = await work(tx)
+      const result = await work(
+        Object.assign(tx, {
+          leave() {
+            expect(ownsTeam).toBe(true)
+            apply = () => {
+              member = false
+            }
+          },
+        })
+      )
       if (apply) {
         commit()
         apply()

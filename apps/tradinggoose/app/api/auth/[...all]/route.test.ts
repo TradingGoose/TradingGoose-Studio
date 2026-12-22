@@ -1,9 +1,15 @@
 /** @vitest-environment node */
+import type { SQL } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { withOrganizationAdmission } from '@/lib/organization/admission'
 import { handleAuthRequest } from './route'
 
 const f = vi.hoisted(() => ({
   auth: vi.fn(),
+  authorize: vi.fn(),
+  options: { max: 10 },
+  transaction: vi.fn(),
   webhook: vi.fn(),
   credentials: vi.fn(),
   scoped: vi.fn((run: () => Promise<Response>) => run()),
@@ -17,11 +23,14 @@ vi.mock('@/lib/auth', () => ({
     $context: Promise.resolve({ internalAdapter: { findVerificationValue: f.verify } }),
   },
   createOAuthAuth: () => ({ handler: f.auth }),
-  handleStripeWebhookWithAuth: f.webhook,
+  authorizeUpgradeTier: f.authorize,
+  handleBillingWriteWithAuth: f.webhook,
   handleProfileWriteWithAuth: f.auth,
   getSession: f.session,
 }))
-vi.mock('@/lib/organization/admission', () => ({ withOrganizationAdmission: vi.fn() }))
+vi.mock('@tradinggoose/db', () => ({
+  organizationAdmissionDb: { $client: { options: f.options }, transaction: f.transaction },
+}))
 vi.mock('@/lib/oauth', () => ({
   isSignInOAuthProviderId: (id: string) => ['github', 'google'].includes(id),
 }))
@@ -42,6 +51,58 @@ describe('/api/auth/[...all] route', () => {
     f.auth.mockResolvedValue(new Response(null, { status: 204 }))
     f.credentials.mockResolvedValue({})
   })
+  it.each([
+    [10, 200],
+    [4, 409],
+    [3, 'throw'],
+  ] as const)(
+    'reserves two of %i connections and releases upgrades on %s',
+    async (max, outcome) => {
+      f.options.max = max
+      const execute = vi.fn(async (_lock: SQL) => [{ acquired: true }])
+      f.transaction.mockImplementation((run) => run({ execute }))
+      f.authorize.mockImplementation((_, { customerType, referenceId }) => ({
+        tier: { ownerType: customerType },
+        reference: { referenceId },
+      }))
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      f.auth.mockImplementation(async () => {
+        await pending
+        if (outcome === 'throw') throw new Error(outcome)
+        return new Response(null, { status: outcome })
+      })
+      const accounts = Array.from({ length: max }, (_, i) => ({
+        customerType: i % 2 ? 'user' : 'organization',
+        referenceId: `account-${i}`,
+      }))
+      const results = Promise.allSettled(
+        accounts.map((body) => request('subscription/upgrade', 'POST', body))
+      )
+      await vi.waitFor(() => expect(f.authorize).toHaveBeenCalledTimes(max))
+      expect(f.transaction).toHaveBeenCalledTimes(max - 2)
+      expect(f.auth).toHaveBeenCalledTimes(max - 2)
+      await expect(
+        withOrganizationAdmission({ organizationId: 'other' }, async () => 'ok')
+      ).resolves.toBe('ok')
+      release()
+      for (const result of await results)
+        expect(result.status === 'fulfilled' ? result.value.status : result.reason.message).toBe(
+          outcome
+        )
+      expect(f.auth).toHaveBeenCalledTimes(max)
+      const locks = execute.mock.calls.map(([lock]) => new PgDialect().sqlToQuery(lock).params)
+      expect(locks).toHaveLength(max + 1)
+      for (const { customerType, referenceId } of accounts)
+        expect(locks).toContainEqual([
+          customerType === 'user' ? 1910620201 : 1910620202,
+          referenceId,
+        ])
+    }
+  )
+
   it.each([200, 400, 500])(
     'G1 routes the original Stripe webhook request through atomic native handling and preserves status %s',
     async (status) => {
@@ -61,6 +122,8 @@ describe('/api/auth/[...all] route', () => {
 
   it.each([
     ['sign-in/sso', 'POST'],
+    ['subscription/billing-portal', 'POST'],
+    ['subscription/restore', 'POST'],
     ['callback/github', 'GET'],
   ])('delegates %s directly to Better Auth', async (path, method) => {
     expect((await request(path, method)).status).toBe(204)
@@ -70,8 +133,6 @@ describe('/api/auth/[...all] route', () => {
   })
 
   it.each([
-    'subscription/billing-portal',
-    'subscription/cancel',
     'organization/invite-member',
     'organization/update',
     'organization/cancel-invitation',

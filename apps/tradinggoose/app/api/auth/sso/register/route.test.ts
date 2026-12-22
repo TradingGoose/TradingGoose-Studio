@@ -21,7 +21,7 @@ const {
   mockIsOrganizationOwnerOrAdmin,
   mockGetOrganizationSubscription,
   mockGetBillingGateState,
-  mockValidateSeatAvailability,
+  profileAuth,
   mockLogger,
 } = vi.hoisted(() => ({
   mockGetSession: vi.fn(),
@@ -29,7 +29,7 @@ const {
   mockIsOrganizationOwnerOrAdmin: vi.fn(),
   mockGetOrganizationSubscription: vi.fn(),
   mockGetBillingGateState: vi.fn(),
-  mockValidateSeatAvailability: vi.fn(),
+  profileAuth: vi.fn(),
   mockLogger: {
     error: vi.fn(),
     info: vi.fn(),
@@ -44,10 +44,11 @@ vi.mock('@tradinggoose/db', async () => ({
 }))
 vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
 vi.mock('@/lib/organization/admission', () => ({
-  withOrganizationAdmission: (_target: unknown, callback: (tx: object) => unknown) => callback({}),
+  withSubscriptionAdmission: (_target: unknown, callback: (tx: object) => unknown) => callback({}),
 }))
 
 vi.mock('@/lib/auth', () => ({
+  createProfileAuth: profileAuth,
   auth: {
     api: {
       registerSSOProvider: (...args: unknown[]) => mockRegisterSSOProvider(...args),
@@ -58,10 +59,6 @@ vi.mock('@/lib/auth', () => ({
 
 vi.mock('@/lib/billing/core/organization', () => ({
   isOrganizationOwnerOrAdmin: (...args: unknown[]) => mockIsOrganizationOwnerOrAdmin(...args),
-}))
-
-vi.mock('@/lib/billing/validation/seat-management', () => ({
-  validateSeatAvailability: mockValidateSeatAvailability,
 }))
 
 vi.mock('@/lib/billing/core/billing', () => ({
@@ -87,10 +84,54 @@ vi.mock('@/lib/logs/console/logger', () => ({
   createLogger: () => mockLogger,
 }))
 
+const oidc = {
+  providerId: 'okta',
+  issuer: 'https://issuer.example.com',
+  domain: 'example.com',
+  providerType: 'oidc',
+  clientId: 'client-id',
+  clientSecret: 'client-secret',
+}
+
+function discoveryDocument() {
+  return Response.json({
+    issuer: oidc.issuer,
+    token_endpoint_auth_methods_supported: ['client_secret_post'],
+    authorization_endpoint: 'https://issuer.example.com/oauth2/v1/authorize',
+    token_endpoint: 'https://issuer.example.com/oauth2/v1/token',
+    userinfo_endpoint: 'https://issuer.example.com/oauth2/v1/userinfo',
+    jwks_uri: 'https://issuer.example.com/oauth2/v1/keys',
+  })
+}
+
+async function register(body: object = oidc, organizationId: string | null = 'org-1') {
+  const { POST } = await import('./route')
+  const request = new NextRequest('http://localhost/api/auth/sso/register', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: {
+      'content-type': 'application/json',
+      ...(organizationId && { 'x-sso-organization-id': organizationId }),
+    },
+  })
+  const response = await POST(request)
+  expect(mockGetSession).toHaveBeenCalledExactlyOnceWith(request.headers, {
+    disableCookieCache: true,
+  })
+  if (response.ok) {
+    expect(mockRegisterSSOProvider.mock.calls[0][0].headers).toBe(request.headers)
+  }
+  return response
+}
+
 describe('SSO register route', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
+    mockGetSession.mockResolvedValue({
+      user: { id: 'user-1' },
+      session: { activeOrganizationId: 'org-1' },
+    })
     mockIsOrganizationOwnerOrAdmin.mockResolvedValue(true)
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: true })
     mockGetOrganizationSubscription.mockResolvedValue({
@@ -114,23 +155,7 @@ describe('SSO register route', () => {
   it('requires an authenticated session', async () => {
     mockGetSession.mockResolvedValue(null)
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register()
 
     expect(response.status).toBe(401)
     await expect(response.json()).resolves.toEqual({
@@ -149,23 +174,7 @@ describe('SSO register route', () => {
       },
     })
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register()
 
     expect(response.status).toBe(400)
     await expect(response.json()).resolves.toEqual({
@@ -174,34 +183,23 @@ describe('SSO register route', () => {
     expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
   })
 
+  it.each([
+    [null, 400],
+    ['org-2', 409],
+  ] as const)(
+    'rejects intended organization %s before discovery',
+    async (organizationId, status) => {
+      expect((await register(oidc, organizationId)).status).toBe(status)
+      expect(mockIsOrganizationOwnerOrAdmin).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+      expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
+    }
+  )
+
   it('rejects members who are not org owners or admins', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockIsOrganizationOwnerOrAdmin.mockResolvedValue(false)
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register()
 
     expect(response.status).toBe(403)
     await expect(response.json()).resolves.toEqual({
@@ -211,14 +209,6 @@ describe('SSO register route', () => {
   })
 
   it('rejects organizations whose tier cannot configure SSO', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockGetOrganizationSubscription.mockResolvedValue({
       tier: {
         ownerType: 'organization',
@@ -226,23 +216,7 @@ describe('SSO register route', () => {
       },
     })
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register()
 
     expect(response.status).toBe(403)
     await expect(response.json()).resolves.toEqual({
@@ -252,14 +226,6 @@ describe('SSO register route', () => {
   })
 
   it('keeps org-admin SSO registration available when billing is disabled', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: false })
     mockGetOrganizationSubscription.mockResolvedValue({
       tier: null,
@@ -267,99 +233,27 @@ describe('SSO register route', () => {
     mockRegisterSSOProvider.mockResolvedValue({
       providerId: 'okta',
     })
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          issuer: 'https://issuer.example.com',
-          token_endpoint_auth_methods_supported: ['client_secret_post'],
-          authorization_endpoint: 'https://issuer.example.com/oauth2/v1/authorize',
-          token_endpoint: 'https://issuer.example.com/oauth2/v1/token',
-          userinfo_endpoint: 'https://issuer.example.com/oauth2/v1/userinfo',
-          jwks_uri: 'https://issuer.example.com/oauth2/v1/keys',
-        }),
-        {
-          status: 200,
-          headers: {
-            'content-type': 'application/json',
-          },
-        }
-      )
-    )
+    vi.mocked(fetch).mockResolvedValue(discoveryDocument())
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register()
 
     expect(response.status).toBe(200)
     expect(mockRegisterSSOProvider).toHaveBeenCalled()
+    expect(mockGetOrganizationSubscription).not.toHaveBeenCalled()
   })
 
   it('rejects domains that normalize to an empty list before discovery', async () => {
-    mockGetSession.mockResolvedValue({
-      user: { id: 'owner' },
-      session: { activeOrganizationId: 'org' },
-    })
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerType: 'oidc',
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: ' ,  , ',
-          clientId: 'client',
-          clientSecret: 'secret',
-        }),
-      })
-    )
+    const response = await register({ ...oidc, domain: ' ,  , ' })
     expect(response.status).toBe(400)
     expect(fetch).not.toHaveBeenCalled()
     expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
   })
 
   it('rejects legacy manual oidc endpoint override fields', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
+    const response = await register({
+      ...oidc,
+      authorizationEndpoint: 'https://issuer.example.com/oauth2/v1/authorize',
     })
-
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta',
-          issuer: 'https://issuer.example.com',
-          domain: 'example.com',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-          authorizationEndpoint: 'https://issuer.example.com/oauth2/v1/authorize',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
 
     expect(response.status).toBe(400)
     await expect(response.json()).resolves.toEqual({
@@ -371,24 +265,7 @@ describe('SSO register route', () => {
   })
 
   it.each(['tradier-live', 'a'.repeat(45)])('rejects %s before discovery', async (providerId) => {
-    mockGetSession.mockResolvedValue({
-      user: { id: 'owner' },
-      session: { activeOrganizationId: 'org' },
-    })
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerType: 'oidc',
-          providerId,
-          issuer: 'https://idp.example.com',
-          domain: 'example.com',
-          clientId: 'client',
-          clientSecret: 'secret',
-        }),
-      })
-    )
+    const response = await register({ ...oidc, providerId })
     expect(response.status).toBe(422)
     expect(fetch).not.toHaveBeenCalled()
     expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
@@ -396,53 +273,16 @@ describe('SSO register route', () => {
 
   it('registers a 44-character OIDC provider ID for the active organization via issuer discovery', async () => {
     const providerId = 'a'.repeat(44)
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockRegisterSSOProvider.mockResolvedValue({
       providerId,
     })
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          issuer: 'https://issuer.example.com',
-          token_endpoint_auth_methods_supported: ['client_secret_post'],
-          authorization_endpoint: 'https://issuer.example.com/oauth2/v1/authorize',
-          token_endpoint: 'https://issuer.example.com/oauth2/v1/token',
-          userinfo_endpoint: 'https://issuer.example.com/oauth2/v1/userinfo',
-          jwks_uri: 'https://issuer.example.com/oauth2/v1/keys',
-        }),
-        {
-          status: 200,
-          headers: {
-            'content-type': 'application/json',
-          },
-        }
-      )
-    )
+    vi.mocked(fetch).mockResolvedValue(discoveryDocument())
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId,
-          issuer: 'https://issuer.example.com',
-          domain: ' Example.COM, , https://Login.Example.org/path, example.com ',
-          providerType: 'oidc',
-          clientId: 'client-id',
-          clientSecret: 'client-secret',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register({
+      ...oidc,
+      providerId,
+      domain: ' Example.COM, , https://Login.Example.org/path, example.com ',
+    })
 
     expect(response.status).toBe(200)
     expect(fetch).toHaveBeenCalledTimes(1)
@@ -474,36 +314,19 @@ describe('SSO register route', () => {
   })
 
   it('registers manual SAML with distinct IdP and SP identities', async () => {
-    mockGetSession.mockResolvedValue({
-      user: {
-        id: 'user-1',
-      },
-      session: {
-        activeOrganizationId: 'org-1',
-      },
-    })
     mockRegisterSSOProvider.mockResolvedValue({
       providerId: 'okta-saml',
     })
 
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerId: 'okta-saml',
-          issuer: 'https://issuer.example.com/metadata',
-          domain: 'example.com',
-          providerType: 'saml',
-          entryPoint: 'https://idp.example.com/sso/saml',
-          cert: 'certificate',
-          idpEntityId: 'https://idp.example.com',
-        }),
-        headers: {
-          'content-type': 'application/json',
-        },
-      })
-    )
+    const response = await register({
+      providerId: 'okta-saml',
+      issuer: 'https://issuer.example.com/metadata',
+      domain: 'example.com',
+      providerType: 'saml',
+      entryPoint: 'https://idp.example.com/sso/saml',
+      cert: 'certificate',
+      idpEntityId: 'https://idp.example.com',
+    })
 
     expect(response.status).toBe(200)
     expect(mockRegisterSSOProvider).toHaveBeenCalledWith({
@@ -543,48 +366,21 @@ describe('SSO register route', () => {
       }),
     ],
   ] as const)('rejects %s before registration', async (_, issuer, doc) => {
-    mockGetSession.mockResolvedValue({
-      user: { id: 'user-1' },
-      session: { activeOrganizationId: 'org-1' },
-    })
     if (doc) vi.mocked(fetch).mockResolvedValue(doc)
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerType: 'oidc',
-          issuer,
-          domain: 'example.com',
-          providerId: 'okta',
-          clientId: 'client',
-          clientSecret: 'secret',
-        }),
-      })
-    )
+    const response = await register({ ...oidc, issuer })
     expect(response.status).toBe(400)
     expect(fetch).toHaveBeenCalledTimes(doc ? 1 : 0)
     expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
   })
   it('requires an IdP identity before saving a manual SAML provider', async () => {
-    mockGetSession.mockResolvedValue({
-      user: { id: 'user-1' },
-      session: { activeOrganizationId: 'org-1' },
+    const response = await register({
+      providerType: 'saml',
+      issuer: 'https://studio.example.com',
+      domain: 'example.com',
+      providerId: 'okta-saml',
+      entryPoint: 'https://idp.example.com/sso',
+      cert: 'certificate',
     })
-    const { POST } = await import('./route')
-    const response = await POST(
-      new NextRequest('http://localhost/api/auth/sso/register', {
-        method: 'POST',
-        body: JSON.stringify({
-          providerType: 'saml',
-          issuer: 'https://studio.example.com',
-          domain: 'example.com',
-          providerId: 'okta-saml',
-          entryPoint: 'https://idp.example.com/sso',
-          cert: 'certificate',
-        }),
-      })
-    )
     expect(response.status).toBe(400)
     expect(mockRegisterSSOProvider).not.toHaveBeenCalled()
   })
@@ -611,11 +407,16 @@ describe('SSO register route', () => {
       emailAndPassword: { enabled: true },
       plugins: [organization(), sso(ssoOptions)],
     })
-    const api = (path: string, body?: object, cookie = '') =>
+    const api = (path: string, body?: object, cookie = '', organizationId?: string) =>
       auth.handler(
         new Request(`${origin}/api/auth${path}`, {
           method: body ? 'POST' : 'GET',
-          headers: { origin, cookie, 'content-type': 'application/json' },
+          headers: {
+            origin,
+            cookie,
+            'content-type': 'application/json',
+            ...(organizationId && { 'x-sso-organization-id': organizationId }),
+          },
           ...(body ? { body: JSON.stringify(body) } : {}),
         })
       )
@@ -646,10 +447,7 @@ describe('SSO register route', () => {
     mockRegisterSSOProvider.mockImplementation((options) => auth.api.registerSSOProvider(options))
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: false })
     mockGetOrganizationSubscription.mockResolvedValue({ tier: null })
-    mockValidateSeatAvailability.mockResolvedValue({
-      canInvite: false,
-      reason: 'No active subscription found',
-    })
+    profileAuth.mockReturnValue(betterAuth({ ...auth.options, database: memory }))
 
     const { privateKey, publicKey } = await generateKeyPair('RS256')
     const jwk = await exportJWK(publicKey)
@@ -684,7 +482,12 @@ describe('SSO register route', () => {
     const registration = await POST(
       new NextRequest(`${origin}/api/auth/sso/register`, {
         method: 'POST',
-        headers: { origin, cookie, 'content-type': 'application/json' },
+        headers: {
+          origin,
+          cookie,
+          'content-type': 'application/json',
+          'x-sso-organization-id': org.id,
+        },
         body: JSON.stringify({
           providerType: 'oidc',
           providerId: 'okta',
@@ -703,7 +506,9 @@ describe('SSO register route', () => {
     const txt = vi.spyOn(dns, 'resolveTxt').mockResolvedValue([[domainVerificationToken]])
     syncBuiltinESMExports()
     const verifyDomain = async () => {
-      expect((await api('/sso/verify-domain', { providerId: 'okta' }, cookie)).status).toBe(204)
+      expect((await api('/sso/verify-domain', { providerId: 'okta' }, cookie, org.id)).status).toBe(
+        204
+      )
       expect(txt).toHaveBeenCalledWith('_better-auth-token-okta.example.com')
     }
     const complete = async () => {
@@ -724,7 +529,7 @@ describe('SSO register route', () => {
       await verifyDomain()
       await complete()
       expect(mockGetOrganizationSubscription).not.toHaveBeenCalled()
-      expect(mockValidateSeatAvailability).not.toHaveBeenCalled()
+      expect(profileAuth).toHaveBeenCalledOnce()
       expect(
         await adapter.findOne({ model: 'member', where: [{ field: 'userId', value: user.id }] })
       ).toMatchObject({
@@ -753,7 +558,8 @@ describe('SSO register route', () => {
       const challenge = await api(
         '/sso/request-domain-verification',
         { providerId: 'okta' },
-        cookie
+        cookie,
+        org.id
       )
       txt.mockResolvedValue([[(await challenge.json()).domainVerificationToken]])
       await verifyDomain()

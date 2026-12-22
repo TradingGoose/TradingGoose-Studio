@@ -1,11 +1,19 @@
-import { db, member, permissions, user, userStats, workspace } from '@tradinggoose/db'
+import {
+  db,
+  member,
+  organizationMemberBillingLedger,
+  permissions,
+  user,
+  workspace,
+} from '@tradinggoose/db'
+import { isAPIError } from 'better-auth/api'
 import { and, eq, inArray, notExists } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
+import { createProfileAuth, getSession } from '@/lib/auth'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
-import { getUserUsageData } from '@/lib/billing/core/usage'
+import { memberWhere } from '@/lib/billing/usage-accrual'
 import { createLogger } from '@/lib/logs/console/logger'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { withOrganizationAdmission, withSubscriptionAdmission } from '@/lib/organization/admission'
 import { buildWorkspaceAccessScope } from '@/lib/permissions/utils'
 import { runYjsDrainFencedTransaction } from '@/lib/yjs/server/snapshot-bridge'
 import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-response'
@@ -13,14 +21,12 @@ import { createSavedEntityErrorResponse } from '@/app/api/saved-entity-error-res
 const logger = createLogger('OrganizationMemberAPI')
 
 type MemberUsagePayload = {
-  currentPeriodCost: number | string | null
-  customUsageLimit: string | null
-  customUsageLimitUpdatedAt: Date | null
-  lastPeriodCost: string | null
-  billingPeriodStart: Date | null
-  billingPeriodEnd: Date | null
-  usageScope?: 'individual' | 'pooled'
-  sharedCurrentPeriodCost?: number | null
+  usageScope: 'individual' | 'pooled'
+  currentPeriodCost?: number
+  lastPeriodCost?: string
+  billingPeriodStart?: Date
+  billingPeriodEnd?: Date
+  sharedCurrentPeriodCost?: number
 }
 
 /**
@@ -43,24 +49,24 @@ export async function GET(
     const includeUsage = url.searchParams.get('include') === 'usage'
 
     // Verify user has access to this organization
-    const userMember = await db
-      .select()
+    const [userMember] = await db
+      .select({ role: member.role })
       .from(member)
       .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
       .limit(1)
 
-    if (userMember.length === 0) {
+    if (!userMember) {
       return NextResponse.json(
         { error: 'Forbidden - Not a member of this organization' },
         { status: 403 }
       )
     }
 
-    const userRole = userMember[0].role
+    const userRole = userMember.role
     const hasAdminAccess = ['owner', 'admin'].includes(userRole)
 
     // Get target member details
-    const memberQuery = db
+    const [memberData] = await db
       .select({
         id: member.id,
         userId: member.userId,
@@ -75,9 +81,7 @@ export async function GET(
       .where(and(eq(member.organizationId, organizationId), eq(member.userId, memberId)))
       .limit(1)
 
-    const memberEntry = await memberQuery
-
-    if (memberEntry.length === 0) {
+    if (!memberData) {
       return NextResponse.json({ error: 'Member not found' }, { status: 404 })
     }
 
@@ -88,65 +92,36 @@ export async function GET(
       return NextResponse.json({ error: 'Forbidden - Insufficient permissions' }, { status: 403 })
     }
 
-    let memberData: (typeof memberEntry)[number] & { usage?: MemberUsagePayload } = memberEntry[0]
-
-    // Include usage data if requested and user has permission
-    if (includeUsage && hasAdminAccess) {
-      const usageData = await db
-        .select({
-          currentPeriodCost: userStats.currentPeriodCost,
-          customUsageLimit: userStats.customUsageLimit,
-          customUsageLimitUpdatedAt: userStats.customUsageLimitUpdatedAt,
-          lastPeriodCost: userStats.lastPeriodCost,
-        })
-        .from(userStats)
-        .where(eq(userStats.userId, memberId))
-        .limit(1)
-
-      const organizationBillingData = await getOrganizationBillingData(organizationId)
-
-      if (organizationBillingData?.subscriptionTier) {
-        const usageScope = organizationBillingData.subscriptionTier.usageScope
-        const memberUsage = organizationBillingData.members.find(
-          (organizationMember) => organizationMember.userId === memberId
-        )
-        const defaultUsage = usageData[0] ?? {
-          currentPeriodCost: null,
-          customUsageLimit: null,
-          customUsageLimitUpdatedAt: null,
-          lastPeriodCost: null,
-        }
-
-        memberData = {
-          ...memberData,
-          usage: {
-            ...defaultUsage,
-            currentPeriodCost:
-              usageScope === 'individual' ? (memberUsage?.currentUsage ?? 0) : null,
-            billingPeriodStart: organizationBillingData.billingPeriodStart,
-            billingPeriodEnd: organizationBillingData.billingPeriodEnd,
-            usageScope,
-            sharedCurrentPeriodCost:
-              usageScope === 'pooled' ? organizationBillingData.totalCurrentUsage : null,
-          },
-        }
-      } else if (usageData.length > 0) {
-        const computed = await getUserUsageData(memberId)
-
-        memberData = {
-          ...memberData,
-          usage: {
-            ...usageData[0],
-            billingPeriodStart: computed.billingPeriodStart,
-            billingPeriodEnd: computed.billingPeriodEnd,
-          },
+    const billing =
+      includeUsage && hasAdminAccess ? await getOrganizationBillingData(organizationId) : null
+    let usage: MemberUsagePayload | undefined
+    if (billing?.subscriptionTier?.usageScope) {
+      usage = {
+        usageScope: billing.subscriptionTier.usageScope,
+        billingPeriodStart: billing.billingPeriodStart ?? undefined,
+        billingPeriodEnd: billing.billingPeriodEnd ?? undefined,
+      }
+      if (usage.usageScope === 'pooled') {
+        usage.sharedCurrentPeriodCost = billing.totalCurrentUsage
+      } else {
+        const [ledger] = await db
+          .select({
+            currentPeriodCost: organizationMemberBillingLedger.currentPeriodCost,
+            lastPeriodCost: organizationMemberBillingLedger.lastPeriodCost,
+          })
+          .from(organizationMemberBillingLedger)
+          .where(memberWhere(organizationId, memberId))
+          .limit(1)
+        if (ledger) {
+          usage.currentPeriodCost = Number(ledger.currentPeriodCost)
+          usage.lastPeriodCost = ledger.lastPeriodCost
         }
       }
     }
 
     return NextResponse.json({
       success: true,
-      data: memberData,
+      data: { ...memberData, usage },
       userRole,
       hasAdminAccess,
     })
@@ -182,7 +157,8 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
     if (!remove && role !== 'admin' && role !== 'member')
       return NextResponse.json({ error: 'Invalid role' }, { status: 400 })
 
-    const response = await withOrganizationAdmission({ organizationId }, async (tx) => {
+    const admit = remove ? withSubscriptionAdmission : withOrganizationAdmission
+    const response = await admit({ organizationId }, async (tx) => {
       const authorize = async () => {
         const members = await tx
           .select({ id: member.id, userId: member.userId, role: member.role })
@@ -215,11 +191,11 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
 
       const mutate = async (workspaceIds: string[] = []) => {
         if (remove) {
-          const [removed] = await tx
-            .delete(member)
-            .where(eq(member.id, target.id))
-            .returning({ id: member.id })
-          if (!removed) return NextResponse.json({ error: 'Member not found' }, { status: 404 })
+          // Better Auth's leaveOrganization skips the Stripe afterRemoveMember hook.
+          await createProfileAuth(tx, leaving).api.removeMember({
+            headers: request.headers,
+            body: { organizationId, memberIdOrEmail: target.id },
+          })
           return NextResponse.json({
             success: true,
             message: leaving ? 'You have left the organization' : 'Member removed successfully',
@@ -290,6 +266,8 @@ async function changeMember(request: NextRequest, params: MemberParams['params']
       })
     return response
   } catch (error) {
+    if (isAPIError(error))
+      return NextResponse.json({ error: error.message }, { status: error.statusCode })
     const realtimeResponse = createSavedEntityErrorResponse(error)
     if (realtimeResponse) return realtimeResponse
     logger.error('Failed to change organization membership', { error })

@@ -1,4 +1,3 @@
-import { randomUUID } from 'crypto'
 import { db } from '@tradinggoose/db'
 import {
   invitation,
@@ -8,12 +7,12 @@ import {
   user,
   workspaceInvitation,
 } from '@tradinggoose/db/schema'
+import { APIError, isAPIError } from 'better-auth/api'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
-import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
+import { createProfileAuth, getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { withOrganizationAdmission, withSubscriptionAdmission } from '@/lib/organization/admission'
 import { grantWorkspaceAccessInTx } from '@/lib/workspaces/service'
 
 const logger = createLogger('OrganizationInvitation')
@@ -83,7 +82,8 @@ export async function PUT(
       )
     }
 
-    const result = await withOrganizationAdmission(
+    const admit = status === 'accepted' ? withSubscriptionAdmission : withOrganizationAdmission
+    const result = await admit(
       { organizationId, userId: status === 'accepted' ? session.user.id : undefined },
       async (tx) => {
         const [orgInvitation] = await tx
@@ -113,38 +113,22 @@ export async function PUT(
         }
 
         if (status === 'accepted') {
-          const memberships = await tx
-            .select({ organizationId: member.organizationId })
+          const [existing] = await tx
+            .select({ id: member.id })
             .from(member)
-            .where(eq(member.userId, session.user.id))
+            .where(
+              and(eq(member.userId, session.user.id), eq(member.organizationId, organizationId))
+            )
 
-          if (memberships.some((m) => m.organizationId === organizationId)) {
+          if (existing) {
             return NextResponse.json(
               { error: 'You are already a member of this organization' },
               { status: 400 }
             )
           }
 
-          const seats = await validateSeatAvailability(organizationId, 'accept', tx)
-          // Seat validation may have waited for the team lock.
           if (orgInvitation.expiresAt <= new Date())
             return NextResponse.json({ error: 'expired' }, { status: 400 })
-          if (!seats.canInvite) return NextResponse.json({ error: seats.reason }, { status: 409 })
-
-          if (memberships.length > 0) {
-            await tx
-              .update(invitation)
-              .set({ status: 'rejected' })
-              .where(eq(invitation.id, invitationId))
-
-            return NextResponse.json(
-              {
-                error:
-                  'You are already a member of an organization. Leave your current organization before accepting a new invitation.',
-              },
-              { status: 409 }
-            )
-          }
         } else if (status === 'cancelled') {
           const [admin] = await tx
             .select({ id: member.id })
@@ -168,14 +152,8 @@ export async function PUT(
         await tx.update(invitation).set({ status }).where(eq(invitation.id, invitationId))
 
         if (status === 'accepted') {
-          await tx.insert(member).values({
-            id: randomUUID(),
-            userId: session.user.id,
-            organizationId,
-            role: orgInvitation.role,
-            createdAt: new Date(),
-          })
-
+          if (orgInvitation.role !== 'admin' && orgInvitation.role !== 'member')
+            throw new APIError('BAD_REQUEST', { message: 'Invalid role' })
           await tx
             .insert(organizationMemberBillingLedger)
             .values({
@@ -209,6 +187,10 @@ export async function PUT(
               permissionType: wsInvitation.permissions || 'read',
             })
           }
+          // addMember runs native seat sync without switching the session's active SSO team.
+          await createProfileAuth(tx).api.addMember({
+            body: { organizationId, userId: session.user.id, role: orgInvitation.role },
+          })
         } else if (status === 'cancelled') {
           await tx
             .update(workspaceInvitation)
@@ -232,6 +214,11 @@ export async function PUT(
       invitation: { ...result, status },
     })
   } catch (error) {
+    if (isAPIError(error))
+      return NextResponse.json(
+        { error: error.message, code: error.body?.code },
+        { status: error.statusCode }
+      )
     logger.error(`Error updating organization invitation:`, error)
     return NextResponse.json({ error: 'Failed to update invitation' }, { status: 500 })
   }

@@ -7,6 +7,8 @@ import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getInviteErrorCode, type InviteErrorCode } from '@/app/invite/[id]/utils'
 import { InviteLayout, InviteStatusCard } from '@/app/invite/components'
+import { getQueryClient } from '@/app/query-provider'
+import { refreshMemberships } from '@/hooks/queries/organization'
 import { useRouter } from '@/i18n/navigation'
 import { formatTemplate } from '@/i18n/utils'
 
@@ -20,26 +22,21 @@ export default function Invite() {
   const { data: session, isPending } = useSession()
   const copy = useMessages()
   const inviteCopy = copy.invite
-  const inviteErrors = inviteCopy.errors as Record<InviteErrorCode, string>
-  const [invitationDetails, setInvitationDetails] = useState<any>(null)
+  const [invitation, setInvitation] = useState<{ name: string; organizationId?: string }>()
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<InviteErrorCode | null>(null)
   const [isAccepting, setIsAccepting] = useState(false)
   const [accepted, setAccepted] = useState(false)
   const [isNewUser, setIsNewUser] = useState(false)
   const [token, setToken] = useState<string | null>(null)
-  const [invitationType, setInvitationType] = useState<'organization' | 'workspace'>('workspace')
-  const [currentOrgName, setCurrentOrgName] = useState<string | null>(null)
-  const fallbackInvitationName =
-    invitationType === 'organization'
-      ? inviteCopy.defaultOrganizationName
-      : inviteCopy.defaultWorkspaceName
 
   useEffect(() => {
     const errorReason = searchParams.get('error')
 
     if (errorReason) {
-      setError(getInviteErrorCode(errorReason))
+      setError(
+        Object.hasOwn(inviteCopy.errors, errorReason) ? (errorReason as InviteErrorCode) : 'unknown'
+      )
       setIsLoading(false)
       return
     }
@@ -54,7 +51,7 @@ export default function Invite() {
       setToken(effectiveToken)
       sessionStorage.setItem('inviteToken', effectiveToken)
     }
-  }, [searchParams, inviteId])
+  }, [searchParams, inviteId, inviteCopy.errors])
 
   useEffect(() => {
     if (!session?.user || !token) return
@@ -62,85 +59,50 @@ export default function Invite() {
     async function fetchInvitationDetails() {
       setIsLoading(true)
       try {
-        // Fetch invitation details using the invitation ID from the URL path
         const workspaceInviteResponse = await fetch(`/api/workspaces/invitations/${inviteId}`, {
           method: 'GET',
         })
 
         if (workspaceInviteResponse.ok) {
           const data = await workspaceInviteResponse.json()
-          setInvitationType('workspace')
-          setInvitationDetails({
-            type: 'workspace',
-            data,
-            name: data.workspaceName || inviteCopy.defaultWorkspaceName,
-          })
-          setIsLoading(false)
+          setInvitation({ name: data.workspaceName || inviteCopy.defaultWorkspaceName })
           return
         }
 
-        try {
-          const { data } = await client.organization.getInvitation({
-            query: { id: inviteId },
-          })
-
-          if (data) {
-            setInvitationType('organization')
-
-            // Check if user is already in an organization BEFORE showing the invitation
-            const activeOrgResponse = await client.organization
-              .getFullOrganization()
-              .catch(() => ({ data: null }))
-
-            if (activeOrgResponse?.data) {
-              // User is already in an organization
-              setCurrentOrgName(activeOrgResponse.data.name)
-              setError('already-in-organization')
-              setIsLoading(false)
-              return
-            }
-
-            setInvitationDetails({
-              type: 'organization',
-              data,
-              name: data.organizationName || inviteCopy.defaultOrganizationName,
-            })
-
-            if (data.organizationId) {
-              const orgResponse = await client.organization.getFullOrganization({
-                query: { organizationId: data.organizationId },
-              })
-
-              if (orgResponse.data) {
-                setInvitationDetails((prev: any) => ({
-                  ...prev,
-                  name: orgResponse.data.name || inviteCopy.defaultOrganizationName,
-                }))
-              }
-            }
-          } else {
-            throw new Error('invalid-invitation')
-          }
-        } catch (_err) {
-          throw new Error('invalid-invitation')
+        const { data, error } = await client.organization.getInvitation({ query: { id: inviteId } })
+        if (!data) {
+          setError(
+            error?.code === 'YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION'
+              ? 'email-mismatch'
+              : 'invalid-invitation'
+          )
+          return
         }
-      } catch (err: any) {
+        if (!data.organizationId) {
+          setError('missing-invitation-id')
+          return
+        }
+        setInvitation({
+          name: data.organizationName || inviteCopy.defaultOrganizationName,
+          organizationId: data.organizationId,
+        })
+      } catch (err) {
         logger.error('Error fetching invitation:', err)
-        setError(getInviteErrorCode(err.message || 'server-error'))
+        setError('server-error')
       } finally {
         setIsLoading(false)
       }
     }
 
     fetchInvitationDetails()
-  }, [session?.user, inviteId, token])
+  }, [session?.user, inviteId, token, inviteCopy])
 
   const handleAcceptInvitation = async () => {
-    if (!session?.user) return
+    if (!session?.user || !invitation) return
 
     setIsAccepting(true)
-
-    if (invitationType === 'workspace') {
+    const { organizationId } = invitation
+    if (!organizationId) {
       const acceptParams = new URLSearchParams({
         token: token || '',
       })
@@ -148,55 +110,30 @@ export default function Invite() {
       window.location.assign(
         `/api/workspaces/invitations/${encodeURIComponent(inviteId)}?${acceptParams.toString()}`
       )
-    } else {
-      try {
-        // Get the organizationId from invitation details
-        const orgId = invitationDetails?.data?.organizationId
+      return
+    }
 
-        if (!orgId) {
-          throw new Error('missing-invitation-id')
-        }
-
-        // Use our custom API endpoint that handles Pro usage snapshot
-        const response = await fetch(`/api/organizations/${orgId}/invitations/${inviteId}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          credentials: 'include',
-          body: JSON.stringify({ status: 'accepted' }),
-        })
-
-        if (!response.ok) {
-          const data = await response.json().catch(() => ({ error: 'server-error' }))
-          throw new Error(getInviteErrorCode(data.error || 'server-error'))
-        }
-
-        // Set the organization as active
-        await client.organization.setActive({
-          organizationId: orgId,
-        })
-
-        setAccepted(true)
-
-        setTimeout(() => {
-          router.push('/workspace')
-        }, 2000)
-      } catch (err: any) {
-        logger.error('Error accepting invitation:', err)
-
-        // Reset accepted state on error
-        setAccepted(false)
-
-        // Check if it's a 409 conflict (already in an organization)
-        if (err.status === 409) {
-          setError('already-in-organization')
-        } else {
-          setError(getInviteErrorCode(err.message || 'server-error'))
-        }
-
-        setIsAccepting(false)
+    try {
+      const response = await fetch(`/api/organizations/${organizationId}/invitations/${inviteId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ status: 'accepted' }),
+      })
+      if (!response.ok) {
+        setError(await getInviteErrorCode(response))
+        return
       }
+
+      await refreshMemberships(getQueryClient())
+      await client.organization.setActive({ organizationId })
+      setAccepted(true)
+      setTimeout(() => router.push('/workspace'), 2000)
+    } catch (err) {
+      logger.error('Error accepting invitation:', err)
+      setError('server-error')
+    } finally {
+      setIsAccepting(false)
     }
   }
 
@@ -268,53 +205,15 @@ export default function Invite() {
     )
   }
 
-  if (error) {
-    const errorReason = searchParams.get('error')
-    const isExpiredError = errorReason === 'expired'
-    const isAlreadyInOrg = error === 'already-in-organization'
-
-    // Special handling for already in organization
-    if (isAlreadyInOrg) {
-      return (
-        <InviteLayout>
-          <InviteStatusCard
-            type='warning'
-            title={inviteCopy.warning.title}
-            description={
-              currentOrgName
-                ? formatTemplate(inviteCopy.warning.currentOrgWithName, {
-                    name: currentOrgName,
-                  })
-                : inviteCopy.warning.currentOrg
-            }
-            icon='users'
-            actions={[
-              {
-                label: inviteCopy.warning.manageTeamSettings,
-                onClick: () => router.push('/workspace'),
-                variant: 'default' as const,
-              },
-              {
-                label: copy.auth.common.returnHome,
-                onClick: () => router.push('/'),
-                variant: 'ghost' as const,
-              },
-            ]}
-          />
-        </InviteLayout>
-      )
-    }
-
-    const inviteFailureCopy = inviteErrors[error] ?? inviteErrors.unknown
-
+  if (error || !invitation) {
     return (
       <InviteLayout>
         <InviteStatusCard
           type='error'
           title={inviteCopy.error.title}
-          description={inviteFailureCopy}
+          description={inviteCopy.errors[error ?? 'invalid-invitation']}
           icon='error'
-          isExpiredError={isExpiredError}
+          isExpiredError={error === 'expired'}
           actions={[
             {
               label: copy.auth.common.returnHome,
@@ -327,15 +226,13 @@ export default function Invite() {
     )
   }
 
-  // Show success only if accepted AND no error
-  if (accepted && !error) {
-    const invitationName = invitationDetails?.name || fallbackInvitationName
+  if (accepted) {
     return (
       <InviteLayout>
         <InviteStatusCard
           type='success'
           title={inviteCopy.success.title}
-          description={formatTemplate(inviteCopy.success.description, { name: invitationName })}
+          description={formatTemplate(inviteCopy.success.description, { name: invitation.name })}
           icon='success'
           actions={[
             {
@@ -353,14 +250,14 @@ export default function Invite() {
       <InviteStatusCard
         type='invitation'
         title={
-          invitationType === 'organization'
+          invitation.organizationId
             ? inviteCopy.invitation.organizationTitle
             : inviteCopy.invitation.workspaceTitle
         }
         description={formatTemplate(inviteCopy.invitation.description, {
-          name: invitationDetails?.name || fallbackInvitationName,
+          name: invitation.name,
         })}
-        icon={invitationType === 'organization' ? 'users' : 'mail'}
+        icon={invitation.organizationId ? 'users' : 'mail'}
         actions={[
           {
             label: inviteCopy.invitation.accept,

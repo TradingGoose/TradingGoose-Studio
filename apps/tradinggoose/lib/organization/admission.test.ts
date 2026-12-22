@@ -10,16 +10,16 @@ import { ssoAdmission } from '@/lib/sso/options'
 import { PUT as respond } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import { withOrganizationAdmission } from './admission'
 
-const { transaction, seats, tables, provision } = vi.hoisted(() => ({
+const { transaction, addMember, tables, provision } = vi.hoisted(() => ({
   transaction: vi.fn(),
-  seats: vi.fn(),
+  addMember: vi.fn(),
   provision: vi.fn(),
   tables: { member: [], invitation: [] } as Record<string, Record<string, unknown>[]>,
 }))
 vi.mock('@tradinggoose/db', async () => ({
   ...(await import('@tradinggoose/db/schema')),
   db: { transaction: provision },
-  organizationAdmissionDb: { transaction },
+  organizationAdmissionDb: { $client: { options: { max: 10 } }, transaction },
 }))
 vi.mock('better-auth/adapters/drizzle', async () => {
   const { memoryAdapter } = await import('better-auth/adapters/memory')
@@ -30,11 +30,13 @@ vi.mock('better-auth/adapters/drizzle', async () => {
 vi.mock('@/lib/billing/settings', () => ({
   getResolvedBillingSettings: async () => ({ billingEnabled: false, onboardingAllowanceUsd: 12 }),
 }))
-vi.mock('@/lib/billing/validation/seat-management', () => ({ validateSeatAvailability: seats }))
 vi.mock('@/lib/sso/management', () => ({
   requireOrganizationSsoEnabled: async () => ({ billingEnabled: true }),
 }))
-vi.mock('@/lib/auth', () => ({ getSession: async () => ({ user: { id: 'user' } }) }))
+vi.mock('@/lib/auth', () => ({
+  getSession: async () => ({ user: { id: 'user' } }),
+  createProfileAuth: () => ({ api: { addMember } }),
+}))
 
 const execute = vi.fn<(statement: SQL) => Promise<{ acquired: boolean }[]>>()
 const auth = betterAuth({
@@ -50,7 +52,7 @@ beforeEach(() => {
   tables.invitation.length = 0
   execute.mockReset().mockResolvedValue([{ acquired: true }])
   transaction.mockReset().mockImplementation((write) => write({ execute }))
-  seats.mockReset().mockResolvedValue({ canInvite: true })
+  addMember.mockReset()
 })
 
 it.each(['password', 'oauth'])('commits the %s signup and its grant together', async (method) => {
@@ -90,42 +92,57 @@ it.each(['password', 'oauth'])('commits the %s signup and its grant together', a
   )
 })
 
-it('reacquires the user lock before the team lock and runs the writer once after contention', async () => {
-  execute.mockResolvedValueOnce([{ acquired: true }]).mockResolvedValueOnce([{ acquired: false }])
+it('reacquires user, team and slug in order after team and slug contention', async () => {
+  for (const acquired of [true, false, true, true, false]) {
+    execute.mockResolvedValueOnce([{ acquired }])
+  }
   const write = vi.fn(async () => 'admitted')
-  await expect(
-    withOrganizationAdmission({ userId: 'user', organizationId: 'org' }, write)
-  ).resolves.toBe('admitted')
-  expect(transaction).toHaveBeenCalledTimes(2)
+  const target = { userId: 'user', organizationId: 'org', slug: 'chosen_team-2' }
+  await expect(withOrganizationAdmission(target, write)).resolves.toBe('admitted')
+  expect(transaction).toHaveBeenCalledTimes(3)
   const queries = execute.mock.calls.map(([statement]) => new PgDialect().sqlToQuery(statement))
   expect(queries.map(({ sql }) => sql)).toEqual(
-    Array(4).fill('select pg_try_advisory_xact_lock($1, hashtext($2)) as acquired')
+    Array(8).fill('select pg_try_advisory_xact_lock($1, hashtext($2)) as acquired')
   )
-  expect(queries.slice(2)).toEqual(queries.slice(0, 2))
-  const [userLock, orgLock] = queries.map(({ params }) => params)
-  expect(userLock[1]).toBe('user')
-  expect(orgLock[1]).toBe('org')
-  expect(userLock[0]).not.toBe(orgLock[0])
+  const user = [1910620201, target.userId]
+  const team = [1910620202, target.organizationId]
+  const locks = [user, team, [1910620204, target.slug]]
+  expect(queries.map(({ params }) => params)).toEqual([user, team, ...locks, ...locks])
   expect(write).toHaveBeenCalledExactlyOnceWith({ execute })
 })
 
-it('reuses membership in the same organization and refuses a different organization', async () => {
+it.each(['write', 'commit'])('never retries an admitted writer on %s failure', async (failure) => {
+  const write = vi.fn(async () => {
+    if (failure === 'write') throw new Error('write')
+  })
+  transaction.mockImplementationOnce(async (run) => {
+    await run({ execute })
+    throw new Error('commit')
+  })
+  await expect(withOrganizationAdmission({ slug: 'taken' }, write)).rejects.toThrow(failure)
+  expect(transaction).toHaveBeenCalledOnce()
+  expect(write).toHaveBeenCalledOnce()
+})
+
+it('admits one membership per organization and reuses each without consuming another seat', async () => {
   const { adapter } = await auth.$context
   const join = (organizationId: string) =>
     adapter.create({
       model: 'member',
       data: { userId: 'user', organizationId, role: 'member', createdAt: new Date() },
     })
-  const member = await join('first')
-  await expect(join('first')).resolves.toEqual(member)
-  await expect(join('second')).rejects.toMatchObject({ status: 'FORBIDDEN' })
-  expect(tables.member).toHaveLength(1)
-  expect(seats).toHaveBeenCalledOnce()
+  for (const id of ['first', 'second']) {
+    const member = await join(id)
+    expect(member.organizationId).toBe(id)
+    await expect(join(id)).resolves.toEqual(member)
+  }
+  expect(tables.member).toHaveLength(2)
 })
 
-it('preserves a pending invitation and refuses native provisioning when the last seat is occupied', async () => {
+it('preserves a pending invitation before using native SSO membership admission', async () => {
   const { adapter } = await auth.$context
   const identity = { organizationId: 'org', userId: 'user', email: 'user@example.test' }
+  tables.member.push({ userId: identity.userId, organizationId: 'other' })
   const provision = () =>
     runWithRequestState(new WeakMap(), async () => {
       await ssoAdmission.set(identity)
@@ -141,14 +158,15 @@ it('preserves a pending invitation and refuses native provisioning when the last
     expiresAt: new Date(Date.now() + 60_000),
   })
   await expect(provision()).rejects.toMatchObject({ status: 'CONFLICT' })
-  expect(seats).not.toHaveBeenCalled()
+  expect(addMember).not.toHaveBeenCalled()
   tables.invitation.length = 0
-  seats.mockResolvedValue({ canInvite: false, reason: 'No available seats' })
-  await expect(provision()).rejects.toMatchObject({ status: 'FORBIDDEN' })
-  expect(tables.member).toHaveLength(0)
+  await provision()
+  expect(addMember).toHaveBeenCalledExactlyOnceWith({
+    body: { organizationId: 'org', userId: 'user', role: 'member' },
+  })
 })
 
-it('restricts recipient responses and converts a reserved seat to membership once', async () => {
+it('restricts recipient responses and admits the invited role once', async () => {
   const invite = {
     id: 'invite',
     email: 'guest@example.com',
@@ -195,13 +213,13 @@ it('restricts recipient responses and converts a reserved seat to membership onc
   expect(await confirm('cancelled', { role: 'admin' })).toBe(200)
   expect(set).toHaveBeenLastCalledWith({ status: 'cancelled' })
   expect(values).not.toHaveBeenCalled()
-  expect(seats).not.toHaveBeenCalled()
+  expect(addMember).not.toHaveBeenCalled()
   set.mockClear()
   expect(await confirm('accepted', recipient)).toBe(200)
   expect(await confirm('accepted', recipient, 'accepted')).toBe(400)
   expect(set).toHaveBeenCalledExactlyOnceWith({ status: 'accepted' })
-  expect(values.mock.calls).toEqual([
-    [expect.objectContaining({ userId: 'user', organizationId: 'org', role: 'admin' })],
-    [{ userId: 'user', organizationId: 'org' }],
-  ])
+  expect(values).toHaveBeenCalledExactlyOnceWith({ userId: 'user', organizationId: 'org' })
+  expect(addMember).toHaveBeenCalledExactlyOnceWith({
+    body: { userId: 'user', organizationId: 'org', role: 'admin' },
+  })
 })

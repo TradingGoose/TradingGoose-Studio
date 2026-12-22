@@ -5,8 +5,8 @@ import {
   authorizeUpgradeTier,
   createOAuthAuth,
   getSession,
+  handleBillingWriteWithAuth,
   handleProfileWriteWithAuth,
-  handleStripeWebhookWithAuth,
 } from '@/lib/auth'
 import { isSignInOAuthProviderId } from '@/lib/oauth'
 import { ROBINHOOD_OAUTH_CALLBACK_PATH } from '@/lib/oauth/robinhood-constants'
@@ -14,7 +14,7 @@ import {
   loadSystemOAuthClientCredentials,
   runWithSystemOAuthClientCredentials,
 } from '@/lib/oauth/system-managed-config'
-import { withOrganizationAdmission } from '@/lib/organization/admission'
+import { withSubscriptionAdmission } from '@/lib/organization/admission'
 
 export const dynamic = 'force-dynamic'
 
@@ -22,8 +22,6 @@ const SUBSCRIPTION_UPGRADE_PATH = '/api/auth/subscription/upgrade'
 const APP_OWNED_AUTH_POST_PATHS = new Set([
   '/api/auth/organization/update',
   '/api/auth/organization/cancel-invitation',
-  '/api/auth/subscription/cancel',
-  '/api/auth/subscription/billing-portal',
   '/api/auth/organization/invite-member',
   '/api/auth/organization/update-member-role',
   '/api/auth/organization/remove-member',
@@ -52,8 +50,12 @@ export const handleAuthRequest = async (request: Request) => {
     return Response.json({ error: 'Not found' }, { status: 404 })
   }
 
-  if (request.method === 'POST' && pathname === '/api/auth/stripe/webhook') {
-    return handleStripeWebhookWithAuth(request)
+  if (
+    (request.method === 'GET' && pathname === '/api/auth/subscription/success') ||
+    (request.method === 'POST' &&
+      (pathname === '/api/auth/stripe/webhook' || pathname === '/api/auth/subscription/cancel'))
+  ) {
+    return handleBillingWriteWithAuth(request)
   }
 
   if (
@@ -68,13 +70,12 @@ export const handleAuthRequest = async (request: Request) => {
       .clone()
       .json()
       .catch(() => null)
-    const id = typeof body?.referenceId === 'string' && body.referenceId.trim()
-    if (!id || typeof body.plan !== 'string') return auth.handler(request)
     const session = await getSession(request.headers)
-    const target = await authorizeUpgradeTier(session?.user.id, body.plan.trim(), id)
+    const target = await authorizeUpgradeTier(session?.user.id, body)
     if (target instanceof Response) return target
+    const id = target.reference.referenceId
     // Active tier ownership is immutable. Recheck authority inside the native handler.
-    return withOrganizationAdmission(
+    return withSubscriptionAdmission(
       target.tier.ownerType === 'user' ? { userId: id } : { organizationId: id },
       () => auth.handler(request)
     )
