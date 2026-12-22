@@ -36,6 +36,7 @@ import {
 import { getBetterAuthPlansConfig, teamPlan } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
+import { withManagementPortal } from '@/lib/billing/stripe-portal'
 import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
 import { type BillingTierRecord, getBillingTierById, isFreeBillingTier } from '@/lib/billing/tiers'
 import { handleInvoicePayment } from '@/lib/billing/webhooks/invoices'
@@ -413,7 +414,7 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery, store = d
         },
       })))
   return stripe({
-    stripeClient: client,
+    stripeClient: withManagementPortal(client),
     stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET?.trim() ?? '',
     createCustomerOnSignUp: true,
     organization: { enabled: true },

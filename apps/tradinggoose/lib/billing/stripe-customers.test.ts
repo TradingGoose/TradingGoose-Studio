@@ -385,13 +385,82 @@ describe('authenticated native actions', () => {
       const body = { customerType: owner, referenceId: owner === 'user' ? 'user_123' : 'org_123' }
       const portal = () => native.action('billing-portal', body)
       expect(await (await portal()).json()).toMatchObject({ url: 'https://billing.example/portal' })
-      expect(f.portal.mock.lastCall![0]).toMatchObject({ customer: sub.customer })
+      expect(f.portal.mock.lastCall![0]).toMatchObject({
+        customer: sub.customer,
+        configuration: 'management',
+      })
+      expect(f.configurations.create.mock.lastCall![0]).toMatchObject({
+        features: {
+          subscription_update: { enabled: false },
+          payment_method_update: { enabled: true },
+        },
+        login_page: { enabled: false },
+      })
       f.portal.mockRejectedValueOnce(new Error('No such customer'))
       expect((await portal()).ok).toBe(false)
       expect(f.customerCreate).not.toHaveBeenCalled()
       expect(f.sessions.create).not.toHaveBeenCalled()
     }
   )
+  it('keeps private prices out of general sessions and confirms only authorized changes', async () => {
+    const { native, sub } = await paidContract('user')
+    const tier = addTier('private', 'price_private', { isPublic: false })
+    f.tables.private_tier_access = []
+    f.stripeSubscriptions = [sub]
+    const change = () => native.upgrade('user', 1, { plan: tier.id })
+    expect((await change()).status).toBe(403)
+    expect(f.portal).not.toHaveBeenCalled()
+    f.configurations.list.mockReturnValue([
+      {
+        id: 'existing',
+        is_default: false,
+        metadata: { tradinggoose_purpose: 'billing_management' },
+        features: { subscription_update: { enabled: false } },
+        login_page: { enabled: false },
+      },
+    ])
+    expect((await native.action('billing-portal', { configuration: 'default' })).status).toBe(200)
+    expect(f.portal.mock.lastCall![0].configuration).toBe('existing')
+    expect(f.configurations.create).not.toHaveBeenCalled()
+    f.tables.private_tier_access.push({ userId: 'user_123', billingTierId: tier.id })
+    expect((await change()).status).toBe(200)
+    expect(f.portal.mock.lastCall![0].flow_data).toMatchObject({
+      type: 'subscription_update_confirm',
+      subscription_update_confirm: { items: [{ price: 'price_private' }] },
+    })
+    expect(f.portal.mock.lastCall![0].configuration).toBeUndefined()
+  })
+
+  it('never opens a price-enabled portal when its management configuration is unsafe', async () => {
+    const { native } = await creation('user')
+    const open = () => native.action('billing-portal', {})
+    f.configurations.list.mockReturnValue([
+      {
+        id: 'management',
+        metadata: { tradinggoose_purpose: 'billing_management' },
+        features: { subscription_update: { enabled: true } },
+        login_page: { enabled: true },
+      },
+    ])
+    f.configurations.update.mockRejectedValueOnce(new Error('Configuration rejected'))
+    expect((await open()).ok).toBe(false)
+    expect(f.portal).not.toHaveBeenCalled()
+    expect(f.configurations.update).toHaveBeenCalledWith('management', {
+      features: { subscription_update: { enabled: false } },
+      login_page: { enabled: false },
+    })
+    f.configurations.list.mockReturnValue([
+      {
+        id: 'safe',
+        is_default: true,
+        features: { subscription_update: { enabled: false } },
+      },
+    ])
+    expect((await open()).ok).toBe(true)
+    expect(f.portal.mock.lastCall![0].configuration).toBe('safe')
+    expect(f.configurations.create).not.toHaveBeenCalled()
+  })
+
   it.each(['admin', 'member', 'departed'])(
     'denies new team billing actions for %s',
     async (role) => {
