@@ -10,6 +10,7 @@ import {
   type InvoicePayment,
   lockUsageSubscription,
   payerLedger,
+  retainedStripeSubscription,
   retryPeriodCollection,
   type UsageMetadata,
   type UsageTransaction,
@@ -74,7 +75,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     .where(
       or(
         eq(subscription.stripeSubscriptionId, parent),
-        sql`(${subscription.metadata}->'usageSettlements')::jsonb @? ${`$.* ? (@.subscription.stripeSubscriptionId == ${JSON.stringify(parent)})`}::jsonpath`,
+        retainedStripeSubscription(parent),
         contains({ invoiceId })
       )
     )

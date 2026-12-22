@@ -96,7 +96,7 @@ async function reconcileUsage(
   if (!next?.stripeSubscriptionId) {
     if (record.referenceType === 'user') {
       if (!next || previous?.stripeSubscriptionId)
-        await ensureDefaultUserSubscription(record.referenceId, tx, 'cancellation')
+        await ensureDefaultUserSubscription(record.referenceId, tx, event.id)
     } else if (previous) await closeUsagePeriod(previous, tx, event.id)
     return previous
   }

@@ -232,14 +232,14 @@ export async function readEffectiveSubscription(
 export async function ensureDefaultUserSubscription(
   userId: string,
   dbClient: Pick<typeof db, 'insert' | 'select' | 'update'> = db,
-  reason?: 'cancellation'
+  closingEventId?: string
 ): Promise<SubscriptionWithTier> {
   if (dbClient === db)
-    return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, reason))
+    return db.transaction((tx) => ensureDefaultUserSubscription(userId, tx, closingEventId))
   const reference = { referenceType: 'user', referenceId: userId } as const
   const id = defaultSubscriptionId(userId)
   // Cancellation already locked the account before its subscription.
-  if (!reason) await lockBillingAccount(dbClient, reference)
+  if (!closingEventId) await lockBillingAccount(dbClient, reference)
   const [owner] = await selectUsageOwner(reference, dbClient).for('update')
   const [previous] = await dbClient
     .select()
@@ -248,7 +248,7 @@ export async function ensureDefaultUserSubscription(
     .for('update')
   const existing = await readEffectiveSubscription(reference, dbClient)
   if (existing) {
-    if (!reason || !isOnboardingSubscription(existing)) return existing
+    if (!closingEventId || !isOnboardingSubscription(existing)) return existing
     // A separate paid row can leave the default active with its old period already captured.
     const receipts = (existing.metadata as UsageMetadata | null)?.usageSettlements
     const { usagePeriodKey } = await import('@/lib/billing/usage-accrual')
@@ -261,9 +261,9 @@ export async function ensureDefaultUserSubscription(
   const outgoing = (owner?.metadata as UsageMetadata | null)?.usageSubscription
   if (outgoing?.stripeSubscriptionId) {
     const { closeUsagePeriod } = await import('@/lib/billing/usage-accrual')
-    await closeUsagePeriod(outgoing, dbClient)
+    await closeUsagePeriod(outgoing, dbClient, closingEventId)
   }
-  if (outgoing?.stripeSubscriptionId || (reason === 'cancellation' && !grant)) {
+  if (outgoing?.stripeSubscriptionId || (closingEventId && !grant)) {
     const { resetUserDefaultUsageToOnboardingAllowanceBalance } = await import(
       '@/lib/billing/core/usage'
     )

@@ -297,6 +297,9 @@ export const usagePeriodKey = (
 ) =>
   `${sub.stripeSubscriptionId}:${sub.tier.usageScope}:${sub.periodStart ? new Date(sub.periodStart).toISOString() : ''}`
 
+export const retainedStripeSubscription = (id: string) =>
+  sql`(${subscription.metadata}->'usageSettlements')::jsonb @? ${`$.* ? (@.subscription.stripeSubscriptionId == ${JSON.stringify(id)})`}::jsonpath`
+
 function periodReceipts(
   tx: Pick<UsageTransaction, 'select'>,
   payer: BillingReference,

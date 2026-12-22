@@ -59,7 +59,7 @@ const f = vi.hoisted(() => {
     customerSearch: vi.fn(),
     customerRetrieve: vi.fn(),
     customerUpdate: vi.fn(),
-    sessions: { create: vi.fn(), retrieve: vi.fn(), list: vi.fn() },
+    sessions: { create: vi.fn(), retrieve: vi.fn(), list: vi.fn(), expire: vi.fn() },
   }
 })
 const camel = (name: string) =>
@@ -753,13 +753,9 @@ async function nativeFixture(userId = 'owner-B') {
     const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret })
     return authRequest('stripe/webhook', payload, { 'stripe-signature': signature })
   }
-  function request(body: Row, extra?: Record<string, string>) {
-    return authRequest('subscription/upgrade', JSON.stringify(body), {
-      ...Object.fromEntries(headers),
-      origin: 'http://localhost:3000',
-      ...extra,
-    })
-  }
+  const sessionHeaders = { ...Object.fromEntries(headers), origin: 'http://localhost:3000' }
+  const request = (body: Row, extra?: Record<string, string>) =>
+    authRequest('subscription/upgrade', JSON.stringify(body), { ...sessionHeaders, ...extra })
   return {
     auth,
     headers,
@@ -774,7 +770,7 @@ async function nativeFixture(userId = 'owner-B') {
       authRequest(
         `subscription/${path}`,
         JSON.stringify({ returnUrl: '/workspace', disableRedirect: true, ...body }),
-        { ...Object.fromEntries(headers), origin: 'http://localhost:3000' }
+        sessionHeaders
       ),
     upgrade: (customerType: Owner, seats?: number, overrides?: Row) =>
       request({ ...upgradeBody(customerType, seats), ...overrides }),
@@ -896,6 +892,7 @@ beforeEach(() => {
   f.customerUpdate.mockResolvedValue({ id: 'cus_team' })
   f.sessions.create.mockReset().mockResolvedValue(checkoutResponse)
   f.sessions.list.mockReset().mockReturnValue([])
+  f.sessions.expire.mockReset().mockResolvedValue({ id: 'cs_A', status: 'expired' })
 })
 
 afterEach(() => vi.unstubAllEnvs())

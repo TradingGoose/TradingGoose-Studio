@@ -46,7 +46,11 @@ import {
   getResolvableStripeBillingTiers,
   isFreeBillingTier,
 } from '@/lib/billing/tiers'
-import { lockUsageSubscription, retryPeriodCollection } from '@/lib/billing/usage-accrual'
+import {
+  lockUsageSubscription,
+  retainedStripeSubscription,
+  retryPeriodCollection,
+} from '@/lib/billing/usage-accrual'
 import { handleInvoicePayment } from '@/lib/billing/webhooks/invoices'
 import {
   handleSubscriptionChange,
@@ -454,22 +458,27 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
         const prefix = createHash('sha256')
           .update(JSON.stringify([user.id, id, price, seats, request]))
           .digest('hex')
+        const sessions = client.checkout.sessions
         let checkoutKey: string | undefined
-        for await (const session of client.checkout.sessions.list({
-          customer,
-          status: 'open',
-          limit: 100,
-        })) {
+        let replace: string | undefined
+        for await (const session of sessions.list({ customer, status: 'open', limit: 100 })) {
           if (session.mode !== 'subscription' || session.client_reference_id !== referenceId)
             continue
-          checkoutKey = session.metadata?.checkoutKey
-          if (!checkoutKey?.startsWith(prefix))
-            throw new APIError('CONFLICT', {
-              message: 'A different Checkout is already open for this account.',
-            })
-          break
+          const { userId, subscriptionId, checkoutKey: key } = session.metadata ?? {}
+          if (checkoutKey || replace || userId !== user.id || subscriptionId !== id || !key)
+            throw new APIError('CONFLICT', { message: 'Another Checkout is already open.' })
+          // Only replace with encodable redirects and options already accepted by Stripe.
+          if (key.startsWith(prefix)) checkoutKey = key
+          else if (
+            !successUrl.isWellFormed() ||
+            !cancelUrl.isWellFormed() ||
+            (locale !== undefined && locale !== session.locale) ||
+            Object.entries(metadata ?? {}).some(([k, v]) => session.metadata?.[k] !== v)
+          )
+            throw new APIError('BAD_REQUEST', { message: 'Invalid Checkout replacement options.' })
+          else replace = session.id
         }
-        let tiers: BillingTierRecord[] | undefined
+        let prices: Set<string | null> | undefined
         for await (const sub of client.subscriptions.list({ customer, limit: 100 })) {
           if (sub.status === 'canceled' || sub.status === 'incomplete_expired') continue
           const linked =
@@ -478,21 +487,22 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
             sub.metadata.subscriptionId === id
           if (!linked) {
             // Dashboard subscriptions can have no Studio metadata.
-            tiers ??= (await getResolvableStripeBillingTiers()).filter(
-              (t) => t.ownerType === customerType
+            prices ??= new Set(
+              (await getResolvableStripeBillingTiers())
+                .filter((t) => t.ownerType === customerType)
+                .flatMap((t) => [t.stripeMonthlyPriceId, t.stripeYearlyPriceId])
             )
-            const items = new Set<string | null>(sub.items.data.map(({ price }) => price.id))
-            if (
-              !tiers.some(
-                (tier) =>
-                  items.has(tier.stripeMonthlyPriceId) || items.has(tier.stripeYearlyPriceId)
-              )
-            )
-              continue
+            if (!sub.items.data.some(({ price }) => prices?.has(price.id))) continue
           }
           throw new APIError('CONFLICT', {
             message: 'This account already has a subscription. Manage it in billing settings.',
           })
+        }
+        // Stripe's Back button leaves the original session payable until expiry.
+        if (replace) {
+          const expired = await sessions.expire(replace).catch(() => null)
+          if (expired?.status !== 'expired')
+            throw new APIError('CONFLICT', { message: 'The previous Checkout is still pending.' })
         }
         checkoutKey ??= prefix + crypto.randomUUID()
         return {
@@ -508,22 +518,24 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
     },
     // The plugin catches lifecycle errors, then awaits onEvent for the verified event.
     onEvent: async (event) => {
-      await delivery?.pending
-      if (delivery?.nativeError) throw delivery.nativeError
-      if (delivery && !delivery.stale) {
-        // Better Auth skips onSubscriptionCreated when the row already exists.
-        if (!delivery.pending && event.type === 'customer.subscription.created') {
-          const table = schema.subscription
-          const [payer] = await delivery.tx
-            .select({ referenceType: table.referenceType, referenceId: table.referenceId })
-            .from(table)
-            .where(eq(table.stripeSubscriptionId, event.data.object.id))
-            .limit(1)
-          if (payer) delivery.send = await retryPeriodCollection(delivery.tx, payer, event.id)
-        } else {
-          const send = await handleInvoicePayment(event, delivery)
-          if (send) delivery.send = send
-        }
+      if (!delivery) return
+      await delivery.pending
+      if (delivery.nativeError) throw delivery.nativeError
+      if (delivery.stale) return
+      // Native redelivery skips existing creations and deletions whose default was restored.
+      const deleted = event.type === 'customer.subscription.deleted'
+      if (!delivery.pending && (deleted || event.type === 'customer.subscription.created')) {
+        const table = schema.subscription
+        const id = event.data.object.id
+        const [payer] = await delivery.tx
+          .select({ referenceType: table.referenceType, referenceId: table.referenceId })
+          .from(table)
+          .where(deleted ? retainedStripeSubscription(id) : eq(table.stripeSubscriptionId, id))
+          .limit(1)
+        if (payer) delivery.send = await retryPeriodCollection(delivery.tx, payer, event.id)
+      } else {
+        const send = await handleInvoicePayment(event, delivery)
+        if (send) delivery.send = send
       }
     },
   })
@@ -687,7 +699,7 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
     const plan = teamPlan(tier, body.annual)
     if (!plan.priceId) return reject(400, 'Team seat price is not configured for this interval')
     body.plan = plan.name
-    body.annual = false
+    if (body.annual === true) body.annual = false
   }
   return { context: { body: { ...body, referenceId, customerType: tier.ownerType } } }
 }
