@@ -3,6 +3,7 @@ import './native-billing.fixture'
 
 import { existsSync } from 'node:fs'
 import { db } from '@tradinggoose/db'
+import { ApiError } from '@trigger.dev/sdk'
 import { betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { type organization, testUtils } from 'better-auth/plugins'
@@ -566,6 +567,45 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
       expect(writesTo(ledgerTable(owner))).toHaveLength(1)
     }
   )
+
+  it('provisions the personal default for a queued 429 retry after billing is enabled', async () => {
+    const userId = 'user_123'
+    personal()
+    Object.assign(firstTier(), {
+      monthlyPriceUsd: '0',
+      concurrencyLimit: 1,
+      workflowExecutionTimeLimitSeconds: 45,
+    })
+    f.billingEnabled = false
+    f.trigger.mockRejectedValueOnce(new ApiError(429, undefined, 'Too many requests', undefined))
+    await expect(
+      enqueuePendingExecution({
+        executionType: 'workflow',
+        pendingExecutionId: 'retry',
+        userId,
+        source: 'workflow_api',
+        payload: {},
+      })
+    ).rejects.toThrow('rejected execution admission')
+    expect(f.tables.subscription).toHaveLength(0)
+    expect(f.tables.pending_execution[0]).toMatchObject({
+      status: 'pending',
+      payload: { billingContext: null },
+    })
+    f.billingEnabled = true
+    await expect(dispatchNextPendingExecution({ billingScopeId: userId })).rejects.toThrow(
+      'No active subscription'
+    )
+    expect(f.tables.pending_execution[0].status).toBe('pending')
+    firstTier().isDefault = true
+    expect(await dispatchNextPendingExecution({ billingScopeId: userId })).toMatchObject({
+      status: 'dispatched',
+    })
+    expect(f.trigger.mock.lastCall![1].executionMaxDuration).toBe(45)
+    expect(contract().billingTierId).toBe(firstTier().id)
+    expect(f.tables.pending_execution[0].payload.billingContext).toBeNull()
+    expectPersonalBalance('3', '10')
+  })
 
   it.each(['workflow', 'document'] as const)(
     'dispatches %s with live onboarding limits across incomplete Checkout and return',

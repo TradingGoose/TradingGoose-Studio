@@ -1,8 +1,8 @@
 import { db } from '@tradinggoose/db'
 import { AuthType } from '@/lib/auth/hybrid'
 import {
+  getActiveSubscriptionForReference,
   MissingBillingSubscriptionError,
-  readEffectiveSubscription,
   resolveUsageSubscription,
 } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
@@ -96,7 +96,7 @@ export async function resolveServerExecutionBillingContext(
 // Queued limits follow the saved scope’s current subscription. Usage keeps the admitted rates.
 export async function resolveServerExecutionBillingTierForScope(
   { billingScopeType, billingScopeId }: { billingScopeType: string; billingScopeId: string },
-  store: Pick<typeof db, 'select'> = db
+  store: Pick<typeof db, 'insert' | 'select' | 'update'> = db
 ) {
   if (!(await isBillingEnabledForRuntime(store))) return null
   const member = billingScopeType === 'organization_member'
@@ -106,7 +106,7 @@ export async function resolveServerExecutionBillingTierForScope(
   const [referenceId, actor] = member ? billingScopeId.split(':') : [billingScopeId]
   if (member && (!referenceId || !actor))
     throw new Error(`Invalid organization member billing scope: ${billingScopeId}`)
-  const current = await readEffectiveSubscription({ referenceType, referenceId }, store)
+  const current = await getActiveSubscriptionForReference({ referenceType, referenceId }, store)
   const subscription = await resolveUsageSubscription(current, store)
   if (!subscription && isProd)
     throw new MissingBillingSubscriptionError('No active subscription for queued execution')

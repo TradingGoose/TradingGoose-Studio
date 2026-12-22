@@ -102,7 +102,10 @@ vi.mock('@/lib/environment', async (original) => ({
     return environment.isProd
   },
 }))
-vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: billingEnabled }))
+vi.mock('@/lib/billing/settings', () => ({
+  isBillingEnabledForRuntime: billingEnabled,
+  getResolvedBillingSettings: vi.fn().mockRejectedValue(new Error('Billing settings unavailable')),
+}))
 vi.mock('@/lib/knowledge/documents/local-heartbeat', () => ({
   armLocalDocument: vi.fn(async () => 'local-nonce'),
   disarmLocalDocument: vi.fn(),
@@ -1971,6 +1974,19 @@ describe('enqueuePendingExecution', () => {
     }
   )
 
+  it('claims the next pending job when a competing wake claims the first during tier resolution', async () => {
+    billingEnabled.mockResolvedValue(true)
+    configuredTier = starterTier
+    txSelectLimitMock.mockResolvedValueOnce([createPendingRow()])
+    updateReturningMock.mockResolvedValueOnce([])
+    mockClaimableRow(createPendingRow({ id: 'next' }))
+    expect(await claimNextPendingExecution('scope-1')).toMatchObject({
+      status: 'claimed',
+      row: { id: 'next' },
+    })
+    expect(subscriptions.where).toHaveBeenCalledBefore(txExecuteMock)
+  })
+
   it('applies current provider limits after a billing-disabled admission without rebilling', async () => {
     getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
     billingEnabled.mockResolvedValue(false)
@@ -1980,14 +1996,15 @@ describe('enqueuePendingExecution', () => {
     expect(subscriptions.where).not.toHaveBeenCalled()
 
     billingEnabled.mockResolvedValue(true)
-    mockClaimableRow(row)
+    txSelectLimitMock.mockResolvedValueOnce([row])
     await expect(dispatchNextPendingExecution(row)).rejects.toThrow('No active subscription')
+    expect(triggerMock).not.toHaveBeenCalled()
     configuredTier = starterTier
     txSelectLimitMock.mockResolvedValueOnce([row])
     txSelectRowsMock.mockResolvedValueOnce([running])
     expect(await claimNextPendingExecution('scope-1')).toMatchObject({ status: 'capacity_blocked' })
 
-    txSelectLimitMock.mockResolvedValueOnce([row])
+    mockClaimableRow(row)
     idempotencyCreateMock.mockImplementationOnce(() => {
       configuredTier = { ...starterTier, workflowExecutionTimeLimitSeconds: 30 }
       return 'idempotency-key'

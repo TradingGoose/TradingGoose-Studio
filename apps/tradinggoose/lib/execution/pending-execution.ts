@@ -543,25 +543,28 @@ async function lockExecutionScope(store: Pick<typeof db, 'execute'>, billingScop
 export async function claimNextPendingExecution(
   billingScopeId: string
 ): Promise<PendingExecutionClaimResult> {
-  return db.transaction((tx) => claimNextPendingExecutionWithStore(billingScopeId, tx))
+  // Another claimant can take the candidate while we resolve its tier.
+  for (;;) {
+    const result = await db.transaction((tx) =>
+      claimNextPendingExecutionWithStore(billingScopeId, tx)
+    )
+    if (result) return result
+  }
 }
 
 async function claimNextPendingExecutionWithStore(
   billingScopeId: string,
-  store: Pick<typeof db, 'execute' | 'select' | 'update'>
-): Promise<PendingExecutionClaimResult> {
-  await lockExecutionScope(store, billingScopeId)
-
+  store: PendingExecutionTransaction
+): Promise<PendingExecutionClaimResult | undefined> {
+  const ready = and(
+    eq(pendingExecution.billingScopeId, billingScopeId),
+    eq(pendingExecution.status, 'pending'),
+    lte(pendingExecution.nextAttemptAt, new Date())
+  )
   const [candidate] = await store
     .select()
     .from(pendingExecution)
-    .where(
-      and(
-        eq(pendingExecution.billingScopeId, billingScopeId),
-        eq(pendingExecution.status, 'pending'),
-        lte(pendingExecution.nextAttemptAt, new Date())
-      )
-    )
+    .where(ready)
     .orderBy(
       sql`case when ${pendingExecution.source} = ${WORKFLOW_BLOCK_SOURCE} and exists (
         select 1 from ${pendingExecution} as "parent_pending_execution"
@@ -579,7 +582,9 @@ async function claimNextPendingExecutionWithStore(
     return { status: 'empty' }
   }
 
+  // As in enqueue, default provisioning must take the payer lock before the scope lock.
   const tier = await resolveServerExecutionBillingTierForScope(candidate, store)
+  await lockExecutionScope(store, billingScopeId)
   const concurrencyLimit = tier?.concurrencyLimit ?? null
   if (concurrencyLimit !== null && concurrencyLimit < 0)
     throw new Error(`Billing tier ${tier?.displayName} is missing concurrencyLimit`)
@@ -617,14 +622,10 @@ async function claimNextPendingExecutionWithStore(
       processingStartedAt: new Date(),
       updatedAt: new Date(),
     })
-    .where(and(eq(pendingExecution.id, candidate.id), eq(pendingExecution.status, 'pending')))
+    .where(and(eq(pendingExecution.id, candidate.id), ready))
     .returning()
 
-  if (!claimed) {
-    throw new Error(`Pending execution ${candidate.id} could not be claimed`)
-  }
-
-  return { status: 'claimed', row: asPendingExecutionClaim(claimed) }
+  if (claimed) return { status: 'claimed', row: asPendingExecutionClaim(claimed) }
 }
 
 function processingOwner(id: string) {

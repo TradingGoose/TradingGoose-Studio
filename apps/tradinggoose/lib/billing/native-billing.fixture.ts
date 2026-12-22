@@ -570,7 +570,8 @@ vi.mock('@/lib/mastra/connections', () => ({
 vi.mock('@/lib/mastra/pricing', () => ({ calculateNativeCost: async () => ({ total: 29 }) }))
 vi.mock('ai', async (original) => ({ ...(await original<object>()), embedMany: f.embed }))
 
-vi.mock('@/lib/trigger/settings', () => ({
+vi.mock('@/lib/trigger/settings', async (original) => ({
+  ...(await original<object>()),
   getTriggerExecutionState: async () => ({ mode: 'trigger' }),
 }))
 vi.mock('@trigger.dev/sdk', async (original) => ({
