@@ -598,6 +598,60 @@ it('keeps admitted personal usage while billing is disabled and invoices at the 
   )
 })
 
+it.each(['draft', 'open', 'paid'])(
+  'recovers the original %s invoice before billing additional usage',
+  async (status) => {
+    f.threshold = status === 'paid' ? 2 : 1
+    const { admit, charge } = await paidContract('user')
+    const context = await admit()
+    f.finalize.mockRejectedValueOnce(new Error('Finalization interrupted'))
+    await charge(context, 20)
+    expect(ledger('user').billedOverageThisPeriod).toBe('0')
+    f.invoice.mockResolvedValueOnce({
+      id: 'in_1',
+      lastResponse: { headers: { 'idempotent-replayed': 'true' } },
+    })
+    f.retrieveInvoice.mockResolvedValueOnce({
+      id: 'in_1',
+      status,
+      lines: { data: [{ amount: 1000 }] },
+    })
+    await charge(context, 1)
+    expect(f.retrieveInvoice).toHaveBeenCalledExactlyOnceWith('in_1')
+    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    if (status === 'paid') {
+      expect(f.item).toHaveBeenCalledOnce()
+      expect(ledger('user').billedOverageThisPeriod).toBe('10')
+      await charge(context, 1)
+    }
+    expect(f.invoice.mock.calls[2][1]).not.toEqual(f.invoice.mock.calls[0][1])
+    expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([1000, f.threshold * 100])
+    expect(new Set(f.item.mock.calls.map(([, opts]) => opts.idempotencyKey)).size).toBe(2)
+    expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(
+      status === 'draft' ? ['in_1', 'in_1', 'in_3'] : ['in_1', 'in_3']
+    )
+    expect(ledger('user').billedOverageThisPeriod).toBe(String(10 + f.threshold))
+  }
+)
+
+it('uses amount-specific keys when a failed item left the draft empty', async () => {
+  f.threshold = 10
+  const { admit, charge } = await paidContract('pooled')
+  const context = await admit()
+  f.item.mockRejectedValueOnce(new Error('No item created'))
+  await charge(context, 60)
+  f.invoice.mockResolvedValueOnce({
+    id: 'in_1',
+    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
+  })
+  f.retrieveInvoice.mockResolvedValueOnce({ id: 'in_1', status: 'draft', lines: { data: [] } })
+  await charge(context, 1)
+  expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([1000, 1100])
+  expect(f.item.mock.calls[0][1]).not.toEqual(f.item.mock.calls[1][1])
+  expect(f.finalize).toHaveBeenCalledOnce()
+  expect(ledger('organization').billedOverageThisPeriod).toBe('11')
+})
+
 it.each(['individual', 'pooled'] as const)(
   'invoices only cumulative %s excess on the team Customer',
   async (scope) => {
@@ -629,7 +683,6 @@ it.each(['individual', 'pooled'] as const)(
     f.failCommit = false
     await record(1.005)
     expect(f.item).toHaveBeenCalledOnce()
-    const key = f.item.mock.lastCall![1].idempotencyKey
     expect(f.invoice).toHaveBeenCalledExactlyOnceWith(
       {
         customer: 'cus_team',
@@ -637,7 +690,7 @@ it.each(['individual', 'pooled'] as const)(
         auto_advance: false,
         pending_invoice_items_behavior: 'exclude',
       },
-      { idempotencyKey: `${key}-invoice` }
+      { idempotencyKey: expect.stringMatching(/-invoice$/) }
     )
     expect(f.item.mock.lastCall![0]).toMatchObject({
       invoice: 'in_1',
@@ -648,7 +701,7 @@ it.each(['individual', 'pooled'] as const)(
     expect(f.finalize).toHaveBeenCalledExactlyOnceWith(
       'in_1',
       { auto_advance: true },
-      { idempotencyKey: `${key}-finalize` }
+      { idempotencyKey: 'in_1-finalize' }
     )
     await Promise.all([record(2), record(3)])
     expect(f.item.mock.calls.reduce((sum, [item]) => sum + item.amount, 0)).toBe(601)

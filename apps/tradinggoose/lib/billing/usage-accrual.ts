@@ -458,6 +458,55 @@ async function readPeriodBalance(
   return receipt
 }
 
+async function issueOverageInvoice(
+  client: NonNullable<typeof stripeClient>,
+  customer: string,
+  subscriptionId: string,
+  key: string,
+  cents: number
+) {
+  const draft = await client.invoices.create(
+    {
+      customer,
+      subscription: subscriptionId,
+      pending_invoice_items_behavior: 'exclude',
+      auto_advance: false,
+    },
+    { idempotencyKey: `${key}-invoice` }
+  )
+  const { id } = draft
+  if (!id) throw new Error('Missing overage invoice ID')
+  // Stripe replays the original empty draft, even if its item or finalization succeeded.
+  const invoice =
+    draft.lastResponse.headers['idempotent-replayed'] === 'true'
+      ? await client.invoices.retrieve(id)
+      : draft
+  const line = invoice.lines.data[0]
+  if (invoice.lines.has_more || invoice.lines.data.length > 1 || (line && line.amount <= 0))
+    throw new Error('Invalid overage invoice lines')
+  if (invoice.status === 'draft') {
+    if (!line)
+      await client.invoiceItems.create(
+        {
+          invoice: id,
+          customer,
+          currency: 'usd',
+          amount: cents,
+          description: 'Usage above included allowance',
+        },
+        { idempotencyKey: `${id}-usage-${cents}` }
+      )
+    await client.invoices.finalizeInvoice(
+      id,
+      { auto_advance: true },
+      { idempotencyKey: `${id}-finalize` }
+    )
+  } else if (!line || (invoice.status !== 'open' && invoice.status !== 'paid')) {
+    throw new Error('Unconfirmed overage invoice')
+  }
+  return line?.amount ?? cents
+}
+
 // After commit, lock the payer again so concurrent completions invoice each cent once.
 export async function billOverage(sub: SubscriptionWithTier) {
   const client = stripeClient
@@ -490,54 +539,48 @@ export async function billOverage(sub: SubscriptionWithTier) {
             if (other.sharedPeriod === closed.sharedPeriod) reported.push(other.billedOverage)
         }
       }
-      const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
-        select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
-        from (select (select round(max(amount::numeric) * 100)
-          from jsonb_array_elements_text(${JSON.stringify(reported)}::jsonb) as totals(amount)) as reported,
-          round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
-          from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
-        where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
-      if (!due) return
       const period =
         (retained ? retained.sharedPeriod : row.metadata.sharedPeriod) ?? usagePeriodKey(captured)
-      const key = createHash('sha256')
-        .update(`${sub.referenceId}:${period}:${due.cents}`)
-        .digest('hex')
-      // Isolate this charge from pending items. Stripe collects with the subscription's payment method.
-      const { id } = await client.invoices.create(
-        {
-          customer: terms.stripeCustomerId,
-          subscription: terms.stripeSubscriptionId,
-          pending_invoice_items_behavior: 'exclude',
-          auto_advance: false,
-        },
-        { idempotencyKey: `${key}-invoice` }
-      )
-      if (!id) throw new Error('Missing overage invoice ID')
-      await client.invoiceItems.create(
-        {
-          invoice: id,
-          customer: terms.stripeCustomerId,
-          currency: 'usd',
-          amount: Number(due.delta),
-          description: 'Usage above included allowance',
-        },
-        { idempotencyKey: key }
-      )
-      await client.invoices.finalizeInvoice(
-        id,
-        { auto_advance: true },
-        { idempotencyKey: `${key}-finalize` }
-      )
+      let billed: string | undefined
+      for (;;) {
+        const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
+          select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
+          from (select (select round(max(amount::numeric) * 100)
+            from jsonb_array_elements_text(${JSON.stringify(reported)}::jsonb) as totals(amount)) as reported,
+            round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
+            from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
+          where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
+        if (!due) break
+        const key = createHash('sha256')
+          .update(`${sub.referenceId}:${period}:${due.cents}`)
+          .digest('hex')
+        const issued = await issueOverageInvoice(
+          client,
+          terms.stripeCustomerId,
+          terms.stripeSubscriptionId,
+          key,
+          Number(due.delta)
+        )
+        if (issued === Number(due.delta)) {
+          billed = due.amount
+          break
+        }
+        // Reapply the same threshold to the remainder of a recovered invoice.
+        const [confirmed] = await tx.execute<{ billed: string }>(sql`
+          select trim_scale((${due.cents}::numeric + ${issued}::numeric) / 100)::text as billed`)
+        billed = confirmed.billed
+        reported.push(billed)
+      }
+      if (!billed) return
       if (closed) {
-        closed.billedOverage = due.amount
+        closed.billedOverage = billed
         await tx
           .update(subscription)
           .set({ metadata: row.metadata })
           .where(eq(subscription.id, row.id))
       } else {
         const { table, where } = payerLedger(sub.referenceId, team)
-        await tx.update(table).set({ billedOverageThisPeriod: due.amount }).where(where)
+        await tx.update(table).set({ billedOverageThisPeriod: billed }).where(where)
       }
     })
   } catch (error) {

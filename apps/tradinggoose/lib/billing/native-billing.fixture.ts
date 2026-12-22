@@ -39,6 +39,7 @@ const f = vi.hoisted(() => {
     getSession: vi.fn(),
     updateSubscription: vi.fn(),
     invoice: vi.fn(),
+    retrieveInvoice: vi.fn(),
     item: vi.fn(),
     finalize: vi.fn(),
     afterLock: vi.fn(),
@@ -48,6 +49,7 @@ const f = vi.hoisted(() => {
     error: vi.fn(),
     writes: vi.fn(),
     portal: vi.fn(),
+    configurations: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
     prepareMail: vi.fn(),
     mail: vi.fn(),
     native: vi.fn(),
@@ -160,6 +162,8 @@ function amounts(statement: SQL) {
       ? [{ cents: String(cents), delta: String(delta), amount }]
       : []
   }
+  if (sql.trim() === 'select trim_scale(($1::numeric + $2::numeric) / 100)::text as billed')
+    return [{ billed: String((a + b) / 100) }]
   if (sql.includes('round(')) return [{ amount: b ? a / b : 0 }]
   if (sql.includes('trim_scale')) {
     expect(sql.trim()).toMatch(
@@ -603,9 +607,9 @@ vi.mock('stripe', async (original) => {
         },
         update: f.updateSubscription,
       }
-      invoices = { create: f.invoice, finalizeInvoice: f.finalize }
+      invoices = { create: f.invoice, retrieve: f.retrieveInvoice, finalizeInvoice: f.finalize }
       invoiceItems = { create: f.item }
-      billingPortal = { sessions: { create: f.portal } }
+      billingPortal = { sessions: { create: f.portal }, configurations: f.configurations }
       customers = {
         create: f.customerCreate,
         search: f.customerSearch,
@@ -836,12 +840,26 @@ beforeEach(() => {
   })
   f.verify.mockImplementation(Stripe.webhooks.constructEventAsync.bind(Stripe.webhooks))
   f.render.mockReset().mockImplementation(async ({ planName }) => planName)
-  f.invoice
-    .mockReset()
-    .mockImplementation(async () => ({ id: `in_${f.invoice.mock.calls.length}` }))
+  f.invoice.mockReset().mockImplementation(async () => ({
+    id: `in_${f.invoice.mock.calls.length}`,
+    status: 'draft',
+    lines: { data: [] },
+    lastResponse: { headers: {} },
+  }))
   f.item.mockReset().mockResolvedValue({})
   f.finalize.mockReset().mockResolvedValue({ status: 'open' })
-  f.updateSubscription.mockResolvedValue({})
+  f.updateSubscription.mockReset().mockResolvedValue({})
+  f.configurations.list.mockReturnValue([
+    {
+      id: 'default',
+      is_default: true,
+      features: {
+        subscription_update: { enabled: true },
+        payment_method_update: { enabled: true },
+      },
+    },
+  ])
+  f.configurations.create.mockResolvedValue({ id: 'management' })
   f.portal.mockResolvedValue({ url: 'https://billing.example/portal' })
   f.mail.mockImplementation(async ({ emailType }) => {
     if (emailType === 'transactional') {
