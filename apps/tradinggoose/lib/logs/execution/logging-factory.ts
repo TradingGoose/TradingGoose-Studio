@@ -159,8 +159,7 @@ export function sameModelAttempt(admitted: InferenceFacts, result: InferenceFact
 export function executionCost(billing: ExecutionBilling) {
   const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
   const quote = billing.quote
-  const baseExecutionCharge =
-    billing.billable === false && !billing.counted ? 0 : (quote?.baseCharge ?? 0)
+  const baseExecutionCharge = billing.billable === false ? 0 : (quote?.baseCharge ?? 0)
   const multiplier = quote?.modelMultiplier ?? 1
   const scale = (value: number | undefined) =>
     value === undefined ? undefined : value * multiplier

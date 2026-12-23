@@ -1126,6 +1126,9 @@ describe('canonical workflow usage settlement', () => {
         tokens: { total: 150 },
         models: { model: { total: 3, tokens: { total: 150 } } },
       })
+      await logger.settleWorkflowExecutionUsage('execution')
+      expect(state.log.cost).toEqual(result.cost)
+      expect(pendingUsage()).toBeUndefined()
       expect(state.ledgers.user).toMatchObject({
         totalCost: billable ? 3.5 : 3,
         totalTokensUsed: 150,

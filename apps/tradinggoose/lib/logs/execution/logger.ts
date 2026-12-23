@@ -255,7 +255,8 @@ export class ExecutionLogger {
       if (!log) throw new Error(`Workflow log not found for execution ${executionId}`)
       if (log.endedAt) return false
       const { checkpoint, pause, ...data } = log.executionData as Record<string, any>
-      const billing: ExecutionBilling = { ...data.billing, billable }
+      const billing: ExecutionBilling = { ...data.billing }
+      if (!billing.counted) billing.billable = billable
       const owner = admittedWorkflow.getStore()
       if (
         owner?.uncommittedUsage &&
