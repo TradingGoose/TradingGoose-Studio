@@ -19,7 +19,7 @@ const { mockUpgrade, warn } = vi.hoisted(() => ({ mockUpgrade: vi.fn(), warn: vi
 
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: 'user-1' } } }),
-  client: { subscription: { upgrade: mockUpgrade } },
+  useSubscription: () => ({ upgrade: mockUpgrade }),
 }))
 
 vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => ({ warn }) }))
@@ -31,7 +31,7 @@ const organizationTarget: BillingUpgradeTarget = {
 }
 
 const list = organizationKeys.lists()
-const targets = [organizationKeys.billing('org-1'), organizationKeys.detail('org-1'), list]
+const targets = [organizationKeys.billing('org-1'), list]
 let queryClient: QueryClient
 let root: Root
 let handleUpgrade: ReturnType<typeof useSubscriptionUpgrade>['handleUpgrade']
@@ -135,9 +135,6 @@ describe('useSubscriptionUpgrade', () => {
   it.each(['close', 'B', 'B then A'])('refreshes only the original team after %s', async (next) => {
     const unrelated = [
       organizationKeys.billing('B'),
-      organizationKeys.detail('B'),
-      organizationKeys.members('org-1'),
-      organizationKeys.memberUsage('org-1'),
       organizationKeys.workspaces('org-1'),
       organizationKeys.availableWorkspaces('org-1'),
     ]
@@ -153,13 +150,11 @@ describe('useSubscriptionUpgrade', () => {
     if (next !== 'close') {
       render('B')
       observe(organizationKeys.billing('B'), loadB)
-      observe(organizationKeys.detail('B'), loadB)
       observe(list)
     }
     if (next === 'B then A') {
       render('org-1')
       observe(organizationKeys.billing('org-1'))
-      observe(organizationKeys.detail('org-1'))
     }
     pending.resolve({ data: { url: '#stale' } })
     await result
@@ -197,22 +192,25 @@ describe('useSubscriptionUpgrade', () => {
     for (const key of targets) expect(queryClient.getQueryData(key)).toBe('fresh')
   })
 
-  it.each([0, 1, 2])('warns on refresh failure %i and completes all other reads', async (index) => {
-    const error = new Error('Refresh failed')
-    const reads = targets.map((key) => observe(key))
-    reads[index].mockRejectedValueOnce(error)
-    mockUpgrade.mockResolvedValueOnce({ data: { url: '#checkout' } })
-    await upgrade()
-    expect(warn).toHaveBeenCalledExactlyOnceWith(
-      'Failed to refresh organization data after upgrade',
-      error
-    )
-    expect(window.location.hash).toBe('#checkout')
-    for (const [i, key] of targets.entries()) {
-      expect(reads[i]).toHaveBeenCalledOnce()
-      expect(queryClient.getQueryData(key)).toBe(i === index ? 'old' : 'fresh')
+  it.each(targets.map((_, i) => i))(
+    'warns on refresh failure %i and completes all other reads',
+    async (index) => {
+      const error = new Error('Refresh failed')
+      const reads = targets.map((key) => observe(key))
+      reads[index].mockRejectedValueOnce(error)
+      mockUpgrade.mockResolvedValueOnce({ data: { url: '#checkout' } })
+      await upgrade()
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        'Failed to refresh organization data after upgrade',
+        error
+      )
+      expect(window.location.hash).toBe('#checkout')
+      for (const [i, key] of targets.entries()) {
+        expect(reads[i]).toHaveBeenCalledOnce()
+        expect(queryClient.getQueryData(key)).toBe(i === index ? 'old' : 'fresh')
+      }
     }
-  })
+  )
 
   it('finishes refresh without navigating when cancelled during a read', async () => {
     const controller = new AbortController()
@@ -262,7 +260,8 @@ describe('useSubscriptionUpgrade', () => {
           successUrl: workspaceUrl,
           cancelUrl: workspaceUrl,
           returnUrl: workspaceUrl,
-          ...(team && { disableRedirect: true, annual: true }),
+          annual: true,
+          ...(team && { disableRedirect: true }),
         })
         return Response.json({
           url: `${workspaceUrl}#checkout`,
@@ -278,7 +277,7 @@ describe('useSubscriptionUpgrade', () => {
       mockUpgrade.mockImplementation((params) => client.subscription.upgrade(params))
       await handleUpgrade(
         { ...organizationTarget, ownerType },
-        team ? { organizationId: referenceId, annual: true } : undefined
+        { annual: true, ...(team && { organizationId: referenceId }) }
       )
       expect(window.location.hash).toBe('#checkout')
       expect(checkout).toHaveBeenCalledOnce()

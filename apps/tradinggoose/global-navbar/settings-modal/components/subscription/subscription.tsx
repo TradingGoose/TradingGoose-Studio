@@ -8,7 +8,7 @@ import { Input, Skeleton } from '@/components/ui'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { useSession } from '@/lib/auth-client'
-import { openPersonalBillingPortal } from '@/lib/billing/billing-portal'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { canEditUsageLimit } from '@/lib/billing/subscriptions/utils'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
@@ -414,10 +414,10 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const selectedPeriodEnd = billingPayload?.periodEnd
   const selectedCancelAtPeriodEnd = Boolean(billingPayload?.cancelAtPeriodEnd)
   const handleUpgradeWithErrorHandling = useCallback(
-    async (tier: PublicBillingTierDisplay) => {
+    async (tier: PublicBillingTierDisplay, annual?: boolean) => {
       setIsPrimaryActionPending(true)
       try {
-        await handleUpgrade(tier)
+        await handleUpgrade(tier, { annual })
       } catch (error) {
         setUpgradeError(tier.id)
         alert(error instanceof Error ? error.message : copy('errors.unknown'))
@@ -429,7 +429,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   )
 
   const handleOpenBillingPortal = () =>
-    openPersonalBillingPortal(userId, copy('errors.openBillingPortal'))
+    openBillingPortal().catch((error) => alert(error.message || copy('errors.openBillingPortal')))
 
   const handleBadgeClick = () => {
     if (isPrimaryActionPending) return

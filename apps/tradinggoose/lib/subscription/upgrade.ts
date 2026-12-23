@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { isSafeUrlScheme } from '@better-auth/core/utils/url'
 import { type QueryKey, useQueryClient } from '@tanstack/react-query'
-import { client, useSession } from '@/lib/auth-client'
+import { useSession, useSubscription } from '@/lib/auth-client'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { createLogger } from '@/lib/logs/console/logger'
 import { organizationKeys } from '@/hooks/queries/organization'
@@ -15,6 +15,7 @@ export type BillingUpgradeTarget = Pick<
 
 export function useSubscriptionUpgrade() {
   const { data: session } = useSession()
+  const { upgrade } = useSubscription()
   const queryClient = useQueryClient()
 
   const handleUpgrade = useCallback(
@@ -49,17 +50,15 @@ export function useSubscriptionUpgrade() {
       if (options?.signal?.aborted) return
       const currentUrl = `${window.location.origin}${window.location.pathname}`
       const team = targetTier.ownerType === 'organization'
-      const { data, error } = await client.subscription.upgrade({
+      const { data, error } = await upgrade({
         plan: targetTier.id,
         referenceId,
         customerType: targetTier.ownerType,
         successUrl: currentUrl,
         cancelUrl: currentUrl,
         returnUrl: currentUrl,
-        ...(team && {
-          annual: options?.annual,
-          disableRedirect: true,
-        }),
+        annual: options?.annual,
+        ...(team && { disableRedirect: true }),
       })
       if (error) {
         if (options?.signal?.aborted) return
@@ -67,11 +66,7 @@ export function useSubscriptionUpgrade() {
       }
       if (!team) return
 
-      const keys: QueryKey[] = [
-        organizationKeys.billing(referenceId),
-        organizationKeys.detail(referenceId),
-        organizationKeys.lists(),
-      ]
+      const keys: QueryKey[] = [organizationKeys.billing(referenceId), organizationKeys.lists()]
       await Promise.all(
         keys.map(async (queryKey) => {
           const filter = { queryKey, exact: true }
@@ -87,7 +82,7 @@ export function useSubscriptionUpgrade() {
         window.location.href = data.url
       }
     },
-    [session?.user?.id, queryClient]
+    [session?.user?.id, queryClient, upgrade]
   )
 
   return { handleUpgrade }

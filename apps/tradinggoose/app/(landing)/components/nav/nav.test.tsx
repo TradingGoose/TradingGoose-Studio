@@ -27,7 +27,7 @@ let mockSessionUser: {
 } | null = null
 let mockPathname = '/'
 let mockSearchParams = ''
-const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 vi.mock('@/lib/registration/service', () => ({
   getRegistrationModeForRender: vi.fn(),
@@ -98,6 +98,18 @@ vi.mock('@/lib/auth-client', () => ({
   signOut: vi.fn(),
 }))
 
+vi.mock('@/hooks/queries/organization', () => ({
+  useCurrentOrganizationAccessState: () => ({
+    billingEnabled: false,
+    canConfigureSso: false,
+    canOpenTeamSettings: false,
+  }),
+}))
+
+vi.mock('@/lib/billing/billing-portal', () => ({
+  openBillingPortal: vi.fn(),
+}))
+
 vi.mock('@/lib/environment', () => ({
   isHosted: false,
 }))
@@ -132,15 +144,6 @@ describe('landing nav registration mode', () => {
   beforeEach(() => {
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     vi.clearAllMocks()
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () =>
-        Response.json({
-          billingEnabled: true,
-          organizations: [{ id: 'a', name: 'Team', role: 'admin', canConfigureSso: true }],
-        })
-      )
-    )
     vi.mocked(getRegistrationModeForRender).mockReset()
     mockSessionUser = null
     mockPathname = '/'
@@ -154,32 +157,22 @@ describe('landing nav registration mode', () => {
     act(() => {
       root.unmount()
     })
-    queryClient.clear()
-    vi.unstubAllGlobals()
     container.remove()
     vi.restoreAllMocks()
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
   })
 
-  async function render(nav: React.ReactNode, locale: 'en' | 'es' = 'en') {
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-            {nav}
-          </NextIntlClientProvider>
-        </QueryClientProvider>
-      )
-    })
-    await act(flush)
-  }
-
   it('uses the shared landing nav for public pages via PublicNav', async () => {
     vi.mocked(getRegistrationModeForRender).mockResolvedValue('waitlist')
 
-    await render(await PublicNav())
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          {await PublicNav()}
+        </NextIntlClientProvider>
+      )
+    })
 
-    expect(fetch).not.toHaveBeenCalled()
     expect(getRegistrationModeForRender).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Docs')
     expect(container.textContent).toContain('Blog')
@@ -188,7 +181,13 @@ describe('landing nav registration mode', () => {
   })
 
   it('reuses an already resolved registration mode when provided', async () => {
-    await render(await PublicNav({ registrationMode: 'disabled' }))
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          {await PublicNav({ registrationMode: 'disabled' })}
+        </NextIntlClientProvider>
+      )
+    })
 
     expect(getRegistrationModeForRender).not.toHaveBeenCalled()
     expect(container.textContent).toContain('Docs')
@@ -198,7 +197,13 @@ describe('landing nav registration mode', () => {
   })
 
   it('renders public nav from scoped nav and registration messages', async () => {
-    await render(<Nav registrationMode='open' />)
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          <Nav registrationMode='open' />
+        </NextIntlClientProvider>
+      )
+    })
 
     expect(container.textContent).toContain(getPublicCopy('en').nav.docs)
     expect(container.textContent).toContain(getPublicCopy('en').nav.blog)
@@ -206,7 +211,13 @@ describe('landing nav registration mode', () => {
   })
 
   it('routes ordinary login navigation without reauth cleanup', async () => {
-    await render(<Nav registrationMode='open' />)
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          <Nav registrationMode='open' />
+        </NextIntlClientProvider>
+      )
+    })
 
     const loginButton = Array.from(container.querySelectorAll('button')).find(
       (button) => button.textContent === getPublicCopy('en').nav.login
@@ -231,7 +242,16 @@ describe('landing nav registration mode', () => {
       updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     }
 
-    await render(<Nav registrationMode='open' />)
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          <QueryClientProvider client={queryClient}>
+            <Nav registrationMode='open' />
+          </QueryClientProvider>
+        </NextIntlClientProvider>
+      )
+      await flush()
+    })
 
     expect(container.textContent).not.toContain(getPublicCopy('en').nav.login)
     expect(container.textContent).not.toContain(getPublicCopy('en').registration.open.primary)
@@ -260,7 +280,16 @@ describe('landing nav registration mode', () => {
       name: 'Ada Lovelace',
     }
 
-    await render(<Nav registrationMode='open' />)
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
+          <QueryClientProvider client={queryClient}>
+            <Nav registrationMode='open' />
+          </QueryClientProvider>
+        </NextIntlClientProvider>
+      )
+      await flush()
+    })
 
     const profileButton = Array.from(container.querySelectorAll('button')).find(
       (button) => button.getAttribute('aria-label') === 'Ada Lovelace Account Detail'
@@ -276,11 +305,6 @@ describe('landing nav registration mode', () => {
       await flush()
     })
 
-    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/billing?context=navigation', {
-      signal: expect.any(AbortSignal),
-    })
-    expect(document.body).toHaveTextContent('Team Management')
-    expect(document.body).toHaveTextContent('Single Sign-On')
     const accountItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
       (item) => item.textContent?.includes('Account Detail')
     )
@@ -297,7 +321,9 @@ describe('landing nav registration mode', () => {
   })
 
   it('does not render auth controls when auth buttons are hidden', async () => {
-    await render(<Nav variant='auth' hideAuthButtons />)
+    await act(async () => {
+      root.render(<Nav variant='auth' hideAuthButtons />)
+    })
 
     expect(container.textContent).not.toContain('Login')
     expect(container.textContent).not.toContain('Sign up')
@@ -305,7 +331,13 @@ describe('landing nav registration mode', () => {
   })
 
   it('shows locale names in their native language on the landing switcher', async () => {
-    await render(<Nav variant='auth' hideAuthButtons />, 'es')
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='es' messages={getPublicCopy('es')}>
+          <Nav variant='auth' hideAuthButtons />
+        </NextIntlClientProvider>
+      )
+    })
 
     const languageButton = container.querySelector('button')
     if (!(languageButton instanceof HTMLButtonElement)) {
@@ -319,7 +351,13 @@ describe('landing nav registration mode', () => {
     mockPathname = '/blog/trading-signals'
     mockSearchParams = 'from=nav&campaign=i18n'
 
-    await render(<Nav variant='auth' hideAuthButtons />, 'es')
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='es' messages={getPublicCopy('es')}>
+          <Nav variant='auth' hideAuthButtons />
+        </NextIntlClientProvider>
+      )
+    })
 
     const languageButton = container.querySelector('button')
     if (!(languageButton instanceof HTMLButtonElement)) {
@@ -358,7 +396,13 @@ describe('landing nav registration mode', () => {
 
     mockPathname = '/blog/trading-signals'
 
-    await render(<Nav variant='auth' hideAuthButtons />, 'es')
+    await act(async () => {
+      root.render(
+        <NextIntlClientProvider locale='es' messages={getPublicCopy('es')}>
+          <Nav variant='auth' hideAuthButtons />
+        </NextIntlClientProvider>
+      )
+    })
 
     expect(mockRefresh).not.toHaveBeenCalled()
   })

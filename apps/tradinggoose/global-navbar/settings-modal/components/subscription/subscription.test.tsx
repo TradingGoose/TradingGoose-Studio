@@ -7,8 +7,10 @@ import { createAuthClient } from 'better-auth/react'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SidebarProvider } from '@/components/ui/sidebar'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
+import { SidebarUsageIndicator } from '@/global-navbar/components/sidebar-nav'
 import {
   generalSettingsKeys,
   setTelemetryEnabled,
@@ -36,7 +38,7 @@ vi.mock('@/hooks/queries/workspace', () => ({
   workspaceMutationOptions: { updateSettings: () => ({}) },
 }))
 vi.mock('@/hooks/queries/organization', () => ({
-  useAdministeredOrganizations: () => ({ organizations: [] }),
+  useOrganizations: () => ({ data: { activeOrganization: null } }),
   useOrganizationBilling: () => ({ data: { organizationId: 'team', userRole: 'admin' } }),
   organizationMutationOptions: {
     releaseWorkspace: () => ({}),
@@ -46,7 +48,8 @@ vi.mock('@/hooks/queries/organization', () => ({
 }))
 vi.mock('@/lib/auth-client', () => ({
   useSession: () => ({ data: { user: { id: mocks.userId, email: 'user@example.com' } } }),
-  client: { subscription: { upgrade: mocks.nativeUpgrade, billingPortal: mocks.portal } },
+  useSubscription: () => ({ upgrade: mocks.nativeUpgrade }),
+  client: { subscription: { billingPortal: mocks.portal } },
 }))
 vi.mock('@/lib/theme-sync', () => ({ syncThemeToNextThemes: vi.fn() }))
 
@@ -170,16 +173,34 @@ describe('Subscription billing subject', () => {
     return onOpenChange
   }
 
-  async function resolvePayment() {
+  function renderPaymentSurfaces(open = vi.fn()) {
+    vi.stubGlobal('matchMedia', () => new EventTarget())
+    render(
+      'en',
+      undefined,
+      <SidebarProvider>
+        <SidebarUsageIndicator onOpenSubscriptionSettings={open} />
+      </SidebarProvider>
+    )
+    return open
+  }
+
+  async function resolvePayment(open: ReturnType<typeof vi.fn>) {
     const badge = [...container.querySelectorAll('div')].find(
       (element) => element.textContent === 'Resolve payment'
     )
-    await act(async () => badge!.click())
-    expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
-      customerType: 'user',
-      referenceId: mocks.userId,
-      returnUrl: window.location.href,
-    })
+    const sidebar = container.querySelector<HTMLElement>('[role="button"]')!
+    expect(sidebar).toHaveTextContent('Resolve payment')
+    expect(sidebar).toHaveTextContent('$20.00')
+    for (const action of [sidebar.querySelector('button')!, badge!]) {
+      mocks.portal.mockClear()
+      await act(async () => action.click())
+      expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
+        customerType: 'user',
+        returnUrl: window.location.href,
+      })
+    }
+    expect(open).not.toHaveBeenCalled()
   }
 
   it('opens native PAYG Checkout from the badge and plan card', async () => {
@@ -261,15 +282,17 @@ describe('Subscription billing subject', () => {
       }
       mocks.personalBilling = { data: { ...active, billingBlocked: true } }
       mocks.portal.mockResolvedValue({})
-      render()
+      const open = renderPaymentSurfaces()
       expect(container.textContent).toContain('$20.00/$20.00')
       expect(container.textContent).not.toContain('Increase Limit')
       expect(container.textContent).not.toContain('Increase your limit')
-      await resolvePayment()
-      render()
+      await resolvePayment(open)
+      renderPaymentSurfaces(open)
       expect(container.textContent).toContain('Resolve payment')
       mocks.personalBilling = { data: active }
-      render()
+      renderPaymentSurfaces(open)
+      await act(async () => container.querySelector<HTMLElement>('[role="button"]')!.click())
+      expect(open).toHaveBeenCalledOnce()
       expect(container.textContent).not.toContain('Resolve payment')
       expect(container.textContent).toContain('Increase Limit')
       expect(container.textContent).toContain('Increase your limit')
@@ -280,8 +303,7 @@ describe('Subscription billing subject', () => {
     const alert = vi.fn()
     vi.stubGlobal('alert', alert)
     mocks.portal.mockResolvedValue({ error: { message: 'Customer not found' } })
-    render()
-    await resolvePayment()
+    await resolvePayment(renderPaymentSurfaces())
     expect(alert).toHaveBeenCalledWith('Customer not found')
     expect(container.textContent).toContain('$2.00')
   })
@@ -407,7 +429,12 @@ describe('Subscription billing subject', () => {
       tier('team', 'Team Public', 'organization', { displayOrder: 1 }),
     ]
     mocks.privateTiers = [
-      tier('private-personal', 'Personal Private', 'user', { displayOrder: 2, isPublic: false }),
+      tier('private-personal', 'Personal Private', 'user', {
+        displayOrder: 2,
+        isPublic: false,
+        monthlyPriceUsd: null,
+        yearlyPriceUsd: 120,
+      }),
       tier('private-team', 'Team Private', 'organization', { displayOrder: 3, isPublic: false }),
     ]
     render()
@@ -418,9 +445,10 @@ describe('Subscription billing subject', () => {
     const card = [...container.querySelectorAll('article')].find((entry) =>
       entry.textContent?.includes('Personal Private')
     )!
+    expect(card).toHaveTextContent('/yr')
     await act(async () => card.querySelector('button')!.click())
     expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ plan: 'private-personal', customerType: 'user' })
+      expect.objectContaining({ plan: 'private-personal', customerType: 'user', annual: true })
     )
   })
 

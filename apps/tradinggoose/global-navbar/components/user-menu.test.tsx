@@ -1,10 +1,10 @@
 /** @vitest-environment jsdom */
 
-import { act, type ComponentProps } from 'react'
+import { act } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { getPublicCopy } from '@/i18n/public-copy'
 import type { LocaleCode } from '@/i18n/utils'
@@ -13,12 +13,19 @@ import { UserMenu } from './user-menu'
 const mockPush = vi.fn()
 const mockReplace = vi.fn()
 const mockRefresh = vi.fn()
-const mockReplaceLocaleDocument = vi.hoisted(() => vi.fn())
+const mockReplaceLocaleDocument = vi.fn()
 const queryClient = new QueryClient()
+const mockOpenSettings = vi.fn()
 const userMenuCopy = getPublicCopy('en').workspace.userMenu
+let mockPathname = '/workspace/ws-1/dashboard'
 let mockSearchParams = ''
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+const reactActEnvironment = globalThis as typeof globalThis & {
+  IS_REACT_ACT_ENVIRONMENT?: boolean
+}
+const previousActEnvironment = reactActEnvironment.IS_REACT_ACT_ENVIRONMENT
+const originalMatchMedia = window.matchMedia
 
 vi.mock('next/navigation', () => ({
   useSearchParams: () => ({
@@ -27,19 +34,22 @@ vi.mock('next/navigation', () => ({
 }))
 
 vi.mock('@/i18n/navigation', () => ({
-  usePathname: () => '/workspace/ws-1/dashboard',
+  usePathname: () => mockPathname,
   useRouter: () => ({
     push: mockPush,
     replace: mockReplace,
     refresh: mockRefresh,
   }),
-  replaceLocaleDocument: mockReplaceLocaleDocument,
+  replaceLocaleDocument: (...args: Parameters<typeof mockReplaceLocaleDocument>) =>
+    mockReplaceLocaleDocument(...args),
 }))
 
-const portal = vi.hoisted(() => vi.fn().mockResolvedValue({}))
 vi.mock('@/lib/auth-client', () => ({
-  client: { subscription: { billingPortal: portal } },
   signOut: vi.fn(),
+}))
+
+vi.mock('@/lib/billing/billing-portal', () => ({
+  openBillingPortal: vi.fn(),
 }))
 
 vi.mock('@/lib/environment', () => ({
@@ -54,6 +64,40 @@ vi.mock('@/global-navbar/settings-modal/components/help/help-modal', () => ({
   HelpModal: () => null,
 }))
 
+function renderUserMenu(
+  root: Root,
+  locale: LocaleCode,
+  options: {
+    billingEnabled?: boolean
+    canAccessSystemAdmin?: boolean
+    canConfigureSso?: boolean
+    canOpenTeamSettings?: boolean
+    sidebarTrigger?: boolean
+  } = {}
+) {
+  const userMenu = (
+    <UserMenu
+      userName='Ada Lovelace'
+      userEmail='ada@example.com'
+      userId='user-1'
+      onOpenSettings={mockOpenSettings}
+      billingEnabled={options.billingEnabled ?? false}
+      canAccessSystemAdmin={options.canAccessSystemAdmin}
+      canConfigureSso={options.canConfigureSso ?? false}
+      canOpenTeamSettings={options.canOpenTeamSettings ?? false}
+      sidebarTrigger={options.sidebarTrigger}
+    />
+  )
+
+  root.render(
+    <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+      <QueryClientProvider client={queryClient}>
+        {options.sidebarTrigger ? <SidebarProvider>{userMenu}</SidebarProvider> : userMenu}
+      </QueryClientProvider>
+    </NextIntlClientProvider>
+  )
+}
+
 async function openMenu(button: HTMLButtonElement) {
   button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
   button.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }))
@@ -61,17 +105,80 @@ async function openMenu(button: HTMLButtonElement) {
   await flush()
 }
 
-const languageButton = (language: string) =>
-  document.querySelector<HTMLButtonElement>(`button[aria-label$=": ${language}"]`)!
+function getUserMenuButton(container: HTMLElement) {
+  const button = Array.from(container.querySelectorAll('button')).find((candidate) =>
+    candidate.getAttribute('aria-label')?.startsWith('Ada Lovelace ')
+  )
+  if (!(button instanceof HTMLButtonElement)) {
+    throw new Error('Expected user menu trigger to render')
+  }
+
+  return button
+}
+
+function getLanguageButton(localeDisplayName: string) {
+  const button = Array.from(document.body.querySelectorAll('button')).find((candidate) =>
+    candidate.getAttribute('aria-label')?.endsWith(`: ${localeDisplayName}`)
+  )
+
+  if (!(button instanceof HTMLButtonElement)) {
+    throw new Error('Expected language menu trigger to render')
+  }
+
+  return button
+}
+
+function getThemeButton(themeLabel: string) {
+  const button = Array.from(document.body.querySelectorAll('button')).find(
+    (candidate) => candidate.getAttribute('aria-label') === themeLabel
+  )
+
+  if (!(button instanceof HTMLButtonElement)) {
+    throw new Error(`Expected ${themeLabel} theme button to render`)
+  }
+
+  return button
+}
+
+async function selectLanguage(label: string) {
+  const menuItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((item) =>
+    item.textContent?.includes(label)
+  )
+
+  if (!(menuItem instanceof HTMLElement)) {
+    throw new Error(`Expected ${label} menu item to render`)
+  }
+
+  menuItem.click()
+  await flush()
+}
 
 describe('UserMenu language selector', () => {
   let container: HTMLDivElement
   let root: Root
 
+  beforeAll(() => {
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+  })
+
   beforeEach(() => {
-    vi.clearAllMocks()
-    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.stubGlobal('matchMedia', () => new EventTarget())
+    mockPush.mockReset()
+    mockReplace.mockReset()
+    mockRefresh.mockReset()
+    mockReplaceLocaleDocument.mockReset()
+    vi.mocked(fetch).mockClear()
+    mockOpenSettings.mockReset()
+    mockPathname = '/workspace/ws-1/dashboard'
     mockSearchParams = ''
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -79,101 +186,84 @@ describe('UserMenu language selector', () => {
   })
 
   afterEach(() => {
-    act(() => root.unmount())
+    act(() => {
+      root.unmount()
+    })
     container.remove()
-    queryClient.clear()
-    vi.unstubAllGlobals()
   })
 
-  async function renderMenu(
-    locale: LocaleCode,
-    options: Partial<ComponentProps<typeof UserMenu>> = {}
-  ) {
-    const menu = (
-      <UserMenu
-        userName='Ada Lovelace'
-        userEmail='ada@example.com'
-        userId='user-1'
-        onOpenSettings={vi.fn()}
-        billingEnabled={false}
-        canConfigureSso={false}
-        canOpenTeamSettings={false}
-        {...options}
-      />
-    )
-    await act(async () => {
-      root.render(
-        <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-          <QueryClientProvider client={queryClient}>
-            {options.sidebarTrigger ? <SidebarProvider>{menu}</SidebarProvider> : menu}
-          </QueryClientProvider>
-        </NextIntlClientProvider>
-      )
-      await flush()
-    })
-    return container.querySelector<HTMLButtonElement>('button[aria-label^="Ada Lovelace "]')!
-  }
-
-  async function showMenu(...args: Parameters<typeof renderMenu>) {
-    const button = await renderMenu(...args)
-    await act(async () => openMenu(button))
-  }
-
-  const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+  afterAll(() => {
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    window.matchMedia = originalMatchMedia
+  })
 
   it('renders visible focus styles for the localized theme and language triggers', async () => {
-    await showMenu('zh')
-    expect(document.querySelector('button[aria-label="主题：系统"]')).toHaveClass(
-      'focus-visible:ring-2'
-    )
-    expect(languageButton('简体中文')).toHaveClass('focus-visible:ring-2')
+    await act(async () => {
+      renderUserMenu(root, 'zh')
+      await flush()
+    })
+
+    await act(async () => {
+      await openMenu(getUserMenuButton(container))
+    })
+
+    expect(getThemeButton('主题：系统')).toHaveClass('focus-visible:ring-2')
+    expect(getLanguageButton('简体中文')).toHaveClass('focus-visible:ring-2')
   })
 
   it('renders the compact avatar trigger outside a sidebar context', async () => {
-    const button = await renderMenu('en')
+    await act(async () => {
+      renderUserMenu(root, 'en')
+      await flush()
+    })
+
+    const button = getUserMenuButton(container)
     expect(button.textContent).toBe('AL')
     expect(container.querySelector('[data-sidebar="menu"]')).toBeNull()
     expect(container.querySelector('button[data-sidebar="menu-button"]')).toBeNull()
   })
 
   it('renders the sidebar trigger with user details inside the global navbar sidebar', async () => {
-    const button = await renderMenu('en', { sidebarTrigger: true })
+    await act(async () => {
+      renderUserMenu(root, 'en', { sidebarTrigger: true })
+      await flush()
+    })
+
+    const button = getUserMenuButton(container)
     expect(button.getAttribute('data-sidebar')).toBe('menu-button')
     expect(button.textContent).toContain('Ada Lovelace')
     expect(button.textContent).toContain('ada@example.com')
 
-    await act(async () => openMenu(button))
+    await act(async () => {
+      await openMenu(button)
+    })
 
     const menu = document.body.querySelector('[role="menu"]')
     expect(menu?.className).toContain('w-[var(--anchor-width)]')
   })
 
-  it('opens the personal billing portal from the menu', async () => {
-    await showMenu('en', { billingEnabled: true })
-    const manage = () => items().find((item) => item.textContent === userMenuCopy.manageBilling)!
-    const alert = vi.fn()
-    vi.stubGlobal('alert', alert)
-    portal.mockRejectedValueOnce(new Error('Portal unavailable'))
-    await act(async () => manage().click())
-    expect(alert).toHaveBeenCalledExactlyOnceWith('Portal unavailable')
-    expect(portal).toHaveBeenCalledOnce()
-    await act(async () => manage().click())
-    expect(portal).toHaveBeenCalledTimes(2)
-    for (const [params] of portal.mock.calls)
-      expect(params).toEqual({
-        customerType: 'user',
-        referenceId: 'user-1',
-        returnUrl: window.location.href,
-      })
-    expect(alert).toHaveBeenCalledOnce()
-  })
-
   it('owns the system admin menu item for authorized users', async () => {
-    await showMenu('en', { canAccessSystemAdmin: true })
-    const admin = items().find((item) =>
-      item.textContent?.includes(getPublicCopy('en').workspace.nav.systemAdmin)
-    )!
-    await act(async () => admin.click())
+    await act(async () => {
+      renderUserMenu(root, 'en', { canAccessSystemAdmin: true })
+      await flush()
+    })
+
+    await act(async () => {
+      await openMenu(getUserMenuButton(container))
+    })
+
+    const systemAdminItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (item) => item.textContent?.includes(getPublicCopy('en').workspace.nav.systemAdmin)
+    )
+    if (!(systemAdminItem instanceof HTMLElement)) {
+      throw new Error('Expected system admin menu item to render')
+    }
+
+    await act(async () => {
+      systemAdminItem.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await flush()
+    })
+
     expect(mockPush).toHaveBeenCalledWith('/admin')
   })
 
@@ -182,8 +272,18 @@ describe('UserMenu language selector', () => {
     ['team', { billingEnabled: false, canOpenTeamSettings: true }, [userMenuCopy.teamManagement]],
     ['SSO', { billingEnabled: false, canConfigureSso: true }, [userMenuCopy.singleSignOn]],
   ] as const)('shows only enabled %s capabilities', async (_name, options, visibleLabels) => {
-    await showMenu('en', options)
-    const menuText = items().map((item) => item.textContent)
+    await act(async () => {
+      renderUserMenu(root, 'en', options)
+      await flush()
+    })
+
+    await act(async () => {
+      await openMenu(getUserMenuButton(container))
+    })
+
+    const menuText = Array.from(document.body.querySelectorAll('[role="menuitem"]')).map(
+      (item) => item.textContent
+    )
     const capabilityLabels = [
       userMenuCopy.subscription,
       userMenuCopy.manageBilling,
@@ -197,40 +297,66 @@ describe('UserMenu language selector', () => {
     }
   })
 
-  it.each([
-    [
-      'switches to zh without dropping the workspace path or query string',
-      'en',
-      'zh',
-      'English',
-      '简体中文',
-      'layout=main',
-    ],
-    ['switches from zh to the default locale path', 'zh', 'en', '简体中文', 'English', ''],
-  ] as const)('%s', async (_name, from, to, current, next, search) => {
-    mockSearchParams = search
-    await showMenu(from)
+  it('switches to zh without dropping the workspace path or query string', async () => {
+    mockSearchParams = 'layout=main'
+
     await act(async () => {
-      await openMenu(languageButton(current))
-      items()
-        .find((item) => item.textContent?.includes(next))!
-        .click()
+      renderUserMenu(root, 'en')
       await flush()
     })
+
+    await act(async () => {
+      await openMenu(getUserMenuButton(container))
+      await openMenu(getLanguageButton('English'))
+      await selectLanguage('简体中文')
+    })
+
     expect(mockReplaceLocaleDocument).toHaveBeenCalledWith(
-      to,
-      search ? '/workspace/ws-1/dashboard?layout=main' : '/workspace/ws-1/dashboard'
+      'zh',
+      '/workspace/ws-1/dashboard?layout=main'
     )
     expect(mockReplace).not.toHaveBeenCalled()
     expect(fetch).toHaveBeenCalledWith(
       '/api/users/me/settings?userId=user-1',
       expect.objectContaining({
         method: 'PATCH',
-        body: JSON.stringify({ preferredLocale: to }),
+        body: JSON.stringify({ preferredLocale: 'zh' }),
       })
     )
     expect(mockRefresh).not.toHaveBeenCalled()
-    await renderMenu(from)
+
+    mockPathname = '/workspace/ws-1/dashboard'
+
+    await act(async () => {
+      renderUserMenu(root, 'en')
+      await flush()
+    })
+
     expect(mockRefresh).not.toHaveBeenCalled()
+  })
+
+  it('switches from zh to the default locale path', async () => {
+    mockPathname = '/workspace/ws-1/dashboard'
+
+    await act(async () => {
+      renderUserMenu(root, 'zh')
+      await flush()
+    })
+
+    await act(async () => {
+      await openMenu(getUserMenuButton(container))
+      await openMenu(getLanguageButton('简体中文'))
+      await selectLanguage('English')
+    })
+
+    expect(mockReplaceLocaleDocument).toHaveBeenCalledWith('en', '/workspace/ws-1/dashboard')
+    expect(mockReplace).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/users/me/settings?userId=user-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ preferredLocale: 'en' }),
+      })
+    )
   })
 })

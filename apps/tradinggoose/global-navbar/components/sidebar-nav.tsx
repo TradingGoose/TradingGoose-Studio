@@ -11,8 +11,7 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useSession } from '@/lib/auth-client'
-import { openPersonalBillingPortal } from '@/lib/billing/billing-portal'
+import { openBillingPortal } from '@/lib/billing/billing-portal'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
 import { needsPaymentResolution } from '@/global-navbar/settings-modal/components/subscription/payg-ui'
@@ -131,7 +130,6 @@ function UsageHeaderSkeleton() {
 
 export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsageIndicatorProps) {
   const { state } = useSidebar()
-  const userId = useSession().data?.user?.id
   const copy = useTranslations('workspace.userMenu')
   const {
     data: subscriptionData,
@@ -163,7 +161,8 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
     }
   }
 
-  const handleResolvePayment = () => openPersonalBillingPortal(userId, copy('billingPortalFailed'))
+  const handleResolvePayment = () =>
+    openBillingPortal().catch((error) => alert(error.message || copy('billingPortalFailed')))
 
   if (state === 'collapsed' || !billingEnabled || !shouldShowUsageHeader) return null
 

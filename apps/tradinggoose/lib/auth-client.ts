@@ -51,4 +51,13 @@ export function useSession(): SessionHookResult {
 
 export const { useActiveOrganization } = client
 
+export const useSubscription = () => {
+  return {
+    list: client.subscription?.list,
+    upgrade: client.subscription?.upgrade,
+    cancel: client.subscription?.cancel,
+    restore: client.subscription?.restore,
+  }
+}
+
 export const { signIn, signUp, signOut } = client
