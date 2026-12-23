@@ -164,9 +164,11 @@ function amounts(statement: SQL) {
       'round((select max(amount::numeric) from jsonb_array_elements_text($1::jsonb) as totals(amount)) * 100)'
     )
     const cents = Math.round(Math.max(...JSON.parse(params[0] as string)) * 100)
-    expect(sql).toContain('where total > reported and total - reported >= $5::numeric * 100')
+    expect(sql).toContain(
+      'where (total > reported and total - reported >= $5::numeric * 100) or $6'
+    )
     const delta = Math.round(Number(amount) * 100) - cents
-    return delta > 0 && delta >= e * 100
+    return (delta > 0 && delta >= e * 100) || params[5] === true
       ? [{ cents: String(cents), delta: String(delta), amount }]
       : []
   }

@@ -645,9 +645,9 @@ export async function billOverage(
           from (select round(${maximumReported(reported)} * 100) as reported,
             round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
             from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
-          where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
+          where (total > reported and total - reported >= ${overageThresholdDollars}::numeric * 100) or ${!!closed}`)
       // Below threshold, leave any shared draft pending without switching collection targets.
-      if (!due && !closed) return
+      if (!due) return
       const namespace = eq(idempotencyKey.namespace, overageNamespace)
       if (reported.length > 1) {
         // Resolve the original draft before a sibling invoices the same shared spending.
@@ -663,17 +663,20 @@ export async function billOverage(
         .delete(idempotencyKey)
         .where(and(namespace, eq(idempotencyKey.key, key)))
         .returning()
-      if (!due || (!pending && (source === 'cleanup' || target !== sub))) return
+      const draft = (pending?.result as PendingOverage | undefined)?.draft
+      const delta = Number(due.delta)
+      if (!draft && delta <= 0) return
+      if (!pending && (source === 'cleanup' || target !== sub)) return
       const period = balance.sharedPeriod ?? usagePeriodKey(captured)
       const invoiceKey = createHash('sha256')
         .update(`${sub.referenceId}:${period}:${due.cents}`)
         .digest('hex')
-      const draft = (pending?.result as PendingOverage | undefined)?.draft
       let invoice = draft
         ? await client.invoices.retrieve(draft.id)
         : await createOverageInvoice(client, customer, stripeSubscriptionId, invoiceKey)
       if (!invoice.id) throw new Error('Missing overage invoice ID')
-      const delta = Number(due.delta)
+      // A higher allowance can erase the debt, but not an invoice Stripe already finalized.
+      if (delta <= 0 && invoice.status === 'draft') return
       if (pending && !draft) {
         // Persist the draft before finalization. Daily retries can outlive Stripe's idempotency key.
         const result = { id: target.id, draft: { id: invoice.id, cents: delta } }

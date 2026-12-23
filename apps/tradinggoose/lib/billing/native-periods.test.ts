@@ -1600,6 +1600,46 @@ function mockPaidInvoice(id: string, amount: number) {
   f.retrieveInvoice.mockResolvedValueOnce({ id, status: 'paid', lines: { data: [{ amount }] } })
 }
 
+it.each(['paid', 'open', 'draft'])(
+  'checks a %s invoice when a higher allowance closes the period at zero',
+  async (status) => {
+    const { native, value, sub, charge, admit } = await paidContract()
+    const original = await admit()
+    const key = usagePeriodKey(original.subscription!)
+    const pooled = structuredClone(updateEvent(value))
+    await charge(original, 50)
+    addTier('individual', 'price_individual', { usageScope: 'individual' })
+    sub.items.data[0].price.id = 'price_individual'
+    await native.expectDelivery(updateEvent(value))
+    f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+    await charge(original, 5)
+    const [pending] = f.tables.idempotency_key
+    pending.createdAt = new Date(Date.now() - 8 * 86_400_000)
+    firstTier().includedUsageLimitUsd = '12'
+    await native.expectDelivery(pooled)
+    renew(stripeObject(pooled).items.data[0])
+    const renewal = updateEvent(pooled)
+    f.retrieveInvoice.mockRejectedValueOnce(new Error('Lookup failed'))
+    await native.expectDelivery(renewal, 500)
+    expect(f.tables.idempotency_key).toEqual([pending])
+    f.retrieveInvoice.mockResolvedValueOnce({
+      id: 'in_1',
+      status,
+      lines: { data: [{ amount: 500 }] },
+    })
+    await native.expectDelivery([renewal, renewal])
+    expect(f.retrieveInvoice).toHaveBeenLastCalledWith('in_1')
+    expect(f.finalize).toHaveBeenCalledOnce()
+    const issued = status !== 'draft'
+    expect(contract().metadata.usageSettlements[key].billedOverage).toBe(issued ? '5' : '0')
+    await charge(original, 20)
+    await cleanReceipts()
+    expect(invoiceAmounts()).toEqual([500, issued ? 1000 : 1500])
+    expect(contract().metadata.usageSettlements[key].billedOverage).toBe('15')
+    expect(f.tables.idempotency_key).toEqual([])
+  }
+)
+
 it('only reopens a settled scope on a confirmed same-period return', async () => {
   f.threshold = 0
   const { native, value, sub, charge, admit, limits } = await paidContract()
