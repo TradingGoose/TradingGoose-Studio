@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => {
   dbChain.where = vi.fn(() => dbChain)
   dbChain.limit = vi.fn(() => Promise.resolve(dbRowsQueue.shift() ?? []))
   return {
+    resolveBilling: vi.fn().mockResolvedValue(null),
     access: vi.fn(),
     execute,
     start,
@@ -63,7 +64,7 @@ vi.mock('@/lib/workflows/human-in-the-loop/notifications', () => ({
 }))
 
 vi.mock('@/lib/billing/workspace-billing', () => ({
-  resolveExecutionBillingContext: async () => null,
+  resolveExecutionBillingContext: mocks.resolveBilling,
 }))
 vi.mock('@/lib/billing', () => ({
   checkServerSideUsageLimits: mocks.checkServerSideUsageLimits,
@@ -181,15 +182,27 @@ describe('runPreparedWorkflowExecution', () => {
   })
 
   it.each(['manual', 'api', 'api-endpoint', 'chat', 'schedule', 'webhook'] as const)(
-    'observes cancellation of the active queued attempt for %s execution',
+    'uses the admitted payer and observes cancellation of the active queued attempt for %s',
     async (triggerType) => {
       const signal = new AbortController()
+      const billingContext = { actorUserId: 'user-1', scopeId: 'original' }
+      mocks.resolveBilling.mockResolvedValueOnce(billingContext)
       await runPreparedWorkflowExecution({
         ...baseRunParams,
         triggerType,
         signal: signal.signal,
         contextExtensions: { pendingExecutionId: 'execution-1:resume:2' },
       })
+      expect(mocks.resolveBilling).toHaveBeenCalledExactlyOnceWith({
+        actorUserId: 'user-1',
+        workspaceId: 'workspace-1',
+        pendingExecutionId: 'execution-1:resume:2',
+        executionId: undefined,
+      })
+      for (const read of [mocks.start, mocks.checkServerSideUsageLimits])
+        expect(read).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ billingContext, userId: 'user-1' })
+        )
       const { shouldCancelExecution } = mocks.executorConstructor.mock.calls[0][0].contextExtensions
       await expect(shouldCancelExecution()).resolves.toBe(false)
       expect(mocks.isPendingWorkflowExecutionCancellationRequested).toHaveBeenCalledWith(

@@ -8,12 +8,16 @@ import {
   UnexpectedExitError,
 } from '@trigger.dev/core/v3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { admittedWorkflow, resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import type { PendingExecutionClaim } from '@/lib/execution/pending-execution'
+import { LoggingSession } from '@/lib/logs/execution/logging-session'
 
 const mocks = vi.hoisted(() => ({
   authorize: vi.fn(),
   cancelPendingWorkflowExecution: vi.fn(),
   executeBackgroundExecution: vi.fn(),
+  blueprint: vi.fn(),
+  webhookInput: vi.fn(),
   failDocumentAttempt: vi.fn(),
   getProcessingPendingExecution: vi.fn(),
   prepareWorkflowDispatch: vi.fn(),
@@ -100,7 +104,14 @@ vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: mocks.emit }))
 
 vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ error: mocks.loggerError }),
+  createLogger: () => ({ info: vi.fn(), error: mocks.loggerError }),
+}))
+vi.mock('@/lib/workflows/execution-runner', () => ({
+  loadWorkflowExecutionBlueprint: mocks.blueprint,
+}))
+vi.mock('@/lib/webhooks/utils', () => ({
+  formatWebhookInput: mocks.webhookInput,
+  AirtableStageIntegrityError: class extends Error {},
 }))
 
 vi.mock('@/lib/logs/execution/logging-session', () => ({
@@ -356,6 +367,54 @@ describe('pending execution worker', () => {
     expect(mocks.settlePendingExecutionOwner).toHaveBeenCalledWith(row, { wake: false })
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['skipped', 'replacement'],
+    ['failed', 'replacement'],
+    ['skipped', null],
+    ['failed', null],
+  ])(
+    'keeps the admitted payer on %s webhook logs after transfer/release to %s',
+    async (branch, billingOwnerOrganizationId) => {
+      const { executeBackgroundExecution } =
+        await vi.importActual<typeof import('./execution-job')>('./execution-job')
+      mocks.executeBackgroundExecution.mockImplementationOnce(executeBackgroundExecution)
+      const billingContext = {
+        actorUserId: 'user-1',
+        billingOwner: { type: 'organization', organizationId: 'original' },
+      }
+      const row = processingRow({ executionType: 'webhook' })
+      Object.assign(row.payload, {
+        provider: 'airtable',
+        webhookId: 'hook',
+        blockId: 'block',
+        billingContext,
+      })
+      mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
+      mocks.blueprint.mockResolvedValueOnce({
+        workflowContext: { workspaceId: row.workspaceId, billingOwnerOrganizationId },
+        workflowData: { blocks: {} },
+      })
+      mocks.logLimit.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'hook' }])
+      if (branch === 'skipped') mocks.webhookInput.mockResolvedValueOnce({ input: null })
+      else mocks.webhookInput.mockRejectedValueOnce(new Error('Unauthorized'))
+      mocks.loggingStart.mockImplementationOnce(({ userId }) =>
+        resolveExecutionBillingContext({
+          actorUserId: userId,
+          pendingExecutionId: vi.mocked(LoggingSession).mock.calls[0][1],
+        })
+      )
+      await runExecution(row.id, 'webhook')
+      expect(mocks.loggingStart).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ userId: row.userId, workspaceId: row.workspaceId })
+      )
+      await expect(mocks.loggingStart.mock.results[0].value).resolves.toEqual(billingContext)
+      expect(mocks.loggingComplete).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ success: branch === 'skipped' })
+      )
+      expect(admittedWorkflow.getStore()).toBeUndefined()
+    }
+  )
 
   it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
     'O2 retains an aborted %s for the cancellation hook to retire and wake its scope',

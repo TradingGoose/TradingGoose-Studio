@@ -4,6 +4,7 @@ import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
 import {
+  admittedWorkflow,
   restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
@@ -101,13 +102,18 @@ export async function executePendingExecutionRun(
   if (!(await recoverPendingExecutionCheckpoint(row))) {
     if (typeof row.payload.cancelRequestedAt === 'string' && isWorkflowPendingExecution(row))
       throw new Error(PENDING_EXECUTION_CANCELLATION_ERROR)
-    if (
-      row.executionType === 'document' &&
-      ((row.billingScopeType === 'local') !== Boolean(localDocumentNonce) ||
-        row.payload.localDocumentNonce !== localDocumentNonce)
-    )
-      throw new Error('Document execution owner differs')
-    await executeBackgroundExecution(row, signal, localDocumentNonce)
+    const dispatch = () => executeBackgroundExecution(row, signal, localDocumentNonce)
+    if (row.executionType === 'document') {
+      if (
+        (row.billingScopeType === 'local') !== Boolean(localDocumentNonce) ||
+        row.payload.localDocumentNonce !== localDocumentNonce
+      )
+        throw new Error('Document execution owner differs')
+      await dispatch()
+    } else {
+      const context = row.payload.billingContext as WorkspaceBillingContext | null
+      await admittedWorkflow.run({ id: row.id, userId: row.userId, context }, dispatch)
+    }
     if (isWorkflowPendingExecution(row)) {
       const { reconcileWorkflowCheckpointChildren } = await import(
         '@/lib/workflows/human-in-the-loop/service'

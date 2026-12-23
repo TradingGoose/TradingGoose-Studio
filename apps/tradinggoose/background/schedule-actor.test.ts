@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { GET } from '@/app/api/schedules/execute/route'
-import { executeBackgroundExecution } from './execution-job'
+import { executePendingExecutionRun } from './pending-execution-worker'
 
 const f = vi.hoisted(() => ({
   pinnedActor: 'A',
@@ -9,6 +9,7 @@ const f = vi.hoisted(() => ({
   limited: false,
   pin: vi.fn(),
   enqueue: vi.fn(),
+  claim: vi.fn(),
   usage: vi.fn(),
   access: vi.fn(),
   env: vi.fn(),
@@ -17,7 +18,7 @@ const f = vi.hoisted(() => ({
   start: vi.fn(),
   complete: vi.fn(),
   settle: vi.fn(),
-  cancel: vi.fn(),
+  checkpointChildren: vi.fn().mockResolvedValue([]),
   occurrence: new Date('2026-12-09T12:00:00Z'),
 }))
 vi.mock('@tradinggoose/db', async () => {
@@ -74,6 +75,10 @@ vi.mock('@/lib/api-key/service', () => ({ getApiKeyOwnerUserId: (id: string) => 
 vi.mock('@/lib/auth/internal', () => ({ verifyCronAuth: () => null }))
 vi.mock('@/lib/execution/pending-execution', () => ({
   enqueuePendingExecution: f.enqueue,
+  getProcessingPendingExecution: f.claim,
+  isWorkflowPendingExecution: () => true,
+  listChildPendingWorkflowExecutions: async () => [],
+  settlePendingExecutionOwner: vi.fn(),
   isPendingExecutionLimitError: () => false,
   isPendingWorkflowExecutionCancellationRequested: async () => false,
 }))
@@ -103,13 +108,13 @@ vi.mock('@/lib/workflows/db-helpers', () => ({
 vi.mock('@/lib/workflows/utils', () => ({ updateWorkflowRunCounts: async () => {} }))
 vi.mock('@/lib/workflows/human-in-the-loop/service', () => ({
   completeWorkflowCheckpointChild: vi.fn(),
+  readWorkflowCheckpointChildren: f.checkpointChildren,
+  recoverWorkflowCheckpointSegment: async () => false,
+  reconcileWorkflowCheckpointChildren: vi.fn(),
   saveWorkflowCheckpoint: vi.fn(),
 }))
 vi.mock('@/lib/workflows/human-in-the-loop/notifications', () => ({
   dispatchWorkflowPauseNotifications: vi.fn(),
-}))
-vi.mock('@/background/pending-execution-worker', () => ({
-  cancelPendingExecutionDescendants: f.cancel,
 }))
 vi.mock('@/lib/execution/workflow-execution-events', () => ({
   readWorkflowExecutionEventState: async () => null,
@@ -177,13 +182,13 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     f.pinnedActor = 'B'
     f.authorized = status !== 'revoked'
     f.limited = status === 'allowance exhausted'
-    const billingContext =
-      status === 'authorized' ? { actorUserId: 'A', scopeId: 'original' } : null
-    await executeBackgroundExecution({
+    const billingContext = { actorUserId: 'A', scopeId: 'team:A' }
+    f.claim.mockResolvedValueOnce({
       ...queued,
-      payload: { ...queued.payload, billingContext },
       id: queued.pendingExecutionId,
+      payload: { ...queued.payload, billingContext },
     })
+    await executePendingExecutionRun(queued)
     expect(f.pin).toHaveBeenCalledOnce() // Dispatch never resolves the replacement key.
     expect(f.usage).toHaveBeenCalledWith({
       userId: 'A',
@@ -218,7 +223,7 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
           ),
         })
       )
-      expect(f.cancel).toHaveBeenCalledWith(queued.pendingExecutionId)
+      expect(f.checkpointChildren).toHaveBeenCalledExactlyOnceWith(queued.pendingExecutionId)
     }
     expect(f.settle).toHaveBeenCalledOnce()
     expect(f.settle.mock.calls[0][0].nextRunAt).toBeInstanceOf(Date)
@@ -228,13 +233,16 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     const next = f.enqueue.mock.calls[1][0]
     expect(next).toMatchObject({ userId: 'B', payload: { utcOffset: -240 } })
     expect(next.pendingExecutionId).not.toBe(queued.pendingExecutionId)
-    await executeBackgroundExecution({
+    f.claim.mockResolvedValueOnce({
       ...next,
       id: next.pendingExecutionId,
-      payload: { ...next.payload, userId: 'A' },
+      payload: { ...next.payload, userId: 'A', billingContext: null },
     })
+    await executePendingExecutionRun(next)
     expect(f.pin).toHaveBeenCalledTimes(2)
     expect(f.env).toHaveBeenLastCalledWith('B', 'ws')
-    expect(f.start).toHaveBeenLastCalledWith(expect.objectContaining({ userId: 'B' }))
+    expect(f.start).toHaveBeenLastCalledWith(
+      expect.objectContaining({ userId: 'B', billingContext: null })
+    )
   }
 )

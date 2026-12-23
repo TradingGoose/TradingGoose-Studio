@@ -1,5 +1,4 @@
 import { type TaskOptions, task } from '@trigger.dev/sdk'
-import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { backgroundTaskIds } from '@/lib/execution/background-execution'
 import type { PendingExecutionClaim, PendingExecutionType } from '@/lib/execution/pending-execution'
 import type { PendingExecutionTaskPayload } from './pending-execution-worker'
@@ -52,21 +51,12 @@ export function createBackgroundExecutionTask(
   })
 }
 
-type BackgroundJob = Pick<PendingExecutionClaim, 'id' | 'executionType' | 'userId' | 'payload'>
-
 export async function executeBackgroundExecution(
-  job: BackgroundJob,
+  job: Pick<PendingExecutionClaim, 'id' | 'executionType' | 'userId' | 'payload'>,
   signal?: AbortSignal,
   localDocumentNonce?: string
 ) {
   signal?.throwIfAborted()
-  if (job.executionType === 'document') return dispatch(job, signal, localDocumentNonce)
-  const context = job.payload.billingContext as WorkspaceBillingContext | null
-  const { admittedWorkflow } = await import('@/lib/billing/workspace-billing')
-  return admittedWorkflow.run({ id: job.id, userId: job.userId, context }, dispatch, job, signal)
-}
-
-async function dispatch(job: BackgroundJob, signal?: AbortSignal, localDocumentNonce?: string) {
   const payload = { ...job.payload, executionId: job.id }
   switch (job.executionType) {
     case 'workflow': {

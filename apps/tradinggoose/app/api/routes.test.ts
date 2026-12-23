@@ -5,7 +5,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { NextRequest } from 'next/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { formatWebhookInput } from '@/lib/webhooks/utils'
 import {
   createTeamsSubscription,
@@ -23,7 +22,6 @@ import {
   WebhookRevisionConflictError,
 } from '@/lib/webhooks/webhook-helpers'
 import { EnvironmentVariables } from '@/app/workspace/[workspaceId]/environment/components/environment-variables'
-import { executeBackgroundExecution } from '@/background/execution-job'
 import { executeWebhookJob } from '@/background/webhook-execution'
 import { useWebhookManagement } from '@/hooks/use-webhook-management'
 import { PUT as putPersonal } from './environment/route'
@@ -45,7 +43,6 @@ const {
   loadBlueprintMock,
   runWorkflowMock,
   loggingCompleteMock,
-  loggingStartMock,
   tables,
 } = vi.hoisted(() => {
   const table = () => new Proxy({}, { get: (_target, key) => String(key) })
@@ -67,7 +64,6 @@ const {
     loadBlueprintMock: vi.fn(),
     runWorkflowMock: vi.fn(),
     loggingCompleteMock: vi.fn(),
-    loggingStartMock: vi.fn(),
     tables: {
       credential: table(),
       environmentVariables: table(),
@@ -254,17 +250,16 @@ vi.mock('@/lib/credentials/oauth', () => ({
   getOAuthAccessTokenForUserCredential: tokenMock,
   resolveOAuthCredentialAccountForUser: vi.fn().mockResolvedValue({ id: 'credential-1' }),
 }))
+vi.mock('@/lib/logs/console/logger', () => ({
+  createLogger: () => ({ debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() }),
+}))
 vi.mock('@/lib/execution/pending-execution', () => ({
   enqueuePendingExecution: enqueueExecutionMock,
 }))
 vi.mock('@/lib/logs/execution/logging-session', () => ({
   LoggingSession: class {
-    constructor(
-      _workflowId: string,
-      private id: string
-    ) {}
     complete = loggingCompleteMock
-    start = (params: Row) => loggingStartMock(params, this.id)
+    start = vi.fn().mockResolvedValue('log-1')
   },
 }))
 vi.mock('@/lib/permissions/utils', () => ({ getUserEntityPermissions: () => 'write' }))
@@ -587,7 +582,6 @@ describe('Airtable payload durability', () => {
     })
     runWorkflowMock.mockReset()
     loggingCompleteMock.mockReset().mockResolvedValue(undefined)
-    loggingStartMock.mockReset()
     vi.stubGlobal('fetch', fetchMock)
   })
 
@@ -595,45 +589,6 @@ describe('Airtable payload durability', () => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
   })
-
-  it.each([
-    ['skipped', 'replacement'],
-    ['failed', 'replacement'],
-    ['skipped', null],
-    ['failed', null],
-  ])(
-    'keeps the admitted payer on %s webhook logs after transfer/release to %s',
-    async (branch, billingOwnerOrganizationId) => {
-      const billingContext = {
-        actorUserId: 'user-1',
-        billingOwner: { type: 'organization', organizationId: 'original' },
-      }
-      loadBlueprintMock.mockResolvedValue({
-        workflowContext: { workspaceId: 'workspace-1', billingOwnerOrganizationId },
-        workflowData: { blocks: {}, edges: [], loops: {}, parallels: {} },
-      })
-      const { id, payload } = pending('execution-a')
-      loggingStartMock.mockImplementationOnce(({ userId }, pendingExecutionId) =>
-        resolveExecutionBillingContext({ pendingExecutionId, actorUserId: userId })
-      )
-      if (branch === 'skipped') fetchMock.mockResolvedValue(page([], 1, false))
-      else fetchMock.mockResolvedValue(new Response(null, { status: 401 }))
-      await executeBackgroundExecution({
-        id,
-        executionType: 'webhook',
-        userId: payload.userId,
-        payload: { ...payload, billingContext },
-      })
-      expect(loggingStartMock).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ userId: 'user-1', workspaceId: 'workspace-1' }),
-        id
-      )
-      await expect(loggingStartMock.mock.results[0].value).resolves.toEqual(billingContext)
-      expect(loggingCompleteMock).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ success: branch === 'skipped' })
-      )
-    }
-  )
 
   it('rejects a declared Trigger execution without its processing row', async () => {
     state.pendingExecutions = []
