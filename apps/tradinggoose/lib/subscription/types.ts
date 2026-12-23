@@ -26,18 +26,19 @@ export interface UsageLimitData {
 export interface SubscriptionData {
   id?: string | null
   billingEnabled?: boolean
-  billingBlocked: boolean
   isPaid: boolean
   status: string | null
   seats: number | null
+  hasPaymentMethodOnFile?: boolean
   stripeSubscriptionId: string | null
   periodEnd: Date | null
   cancelAtPeriodEnd?: boolean
   tier: BillingTierSummary
   usage: UsageData
+  billingBlocked?: boolean
 }
 
-export type BillingStatus = 'ok' | 'warning' | 'exceeded' | 'blocked'
+export type BillingStatus = 'unknown' | 'ok' | 'warning' | 'exceeded' | 'blocked'
 
 export interface SubscriptionStatusData {
   isPaid: boolean
