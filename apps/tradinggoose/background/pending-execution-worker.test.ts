@@ -943,15 +943,25 @@ describe('pending execution worker', () => {
   )
 
   it('records pre-start cancellation without billing through the same log finalizer', async () => {
+    const billingContext = {
+      actorUserId: 'user-1',
+      billingOwner: { type: 'organization', organizationId: 'original' },
+    }
     const row = processingRow({
       payload: {
+        billingContext,
         triggerType: 'api-endpoint',
         executionTarget: 'live',
         workflowData: { blocks: {}, edges: [], loops: {}, parallels: {} },
         metadata: { parentExecutionId: 'parent', source: 'workflow_block' },
       },
     })
+    mocks.loggingStart.mockImplementationOnce(({ userId }) =>
+      resolveExecutionBillingContext({ actorUserId: userId, pendingExecutionId: row.id })
+    )
     await terminalizeWorkflowExecution(row, 0, 'Workflow execution was cancelled', false)
+    await expect(mocks.loggingStart.mock.results[0].value).resolves.toEqual(billingContext)
+    expect(admittedWorkflow.getStore()).toBeUndefined()
     expect(mocks.loggingStart).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: row.userId,

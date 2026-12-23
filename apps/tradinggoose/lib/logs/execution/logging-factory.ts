@@ -148,6 +148,14 @@ export type ExecutionBilling = {
   counted?: boolean
   nativeUsage?: Record<string, InferenceFacts & { pendingExecutionId?: string }>
 }
+
+export function sameModelAttempt(admitted: InferenceFacts, result: InferenceFacts) {
+  return (
+    admitted.model === result.model &&
+    (admitted.cost?.accountCost === null) === (result.cost?.accountCost === null)
+  )
+}
+
 export function executionCost(billing: ExecutionBilling) {
   const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
   const quote = billing.quote

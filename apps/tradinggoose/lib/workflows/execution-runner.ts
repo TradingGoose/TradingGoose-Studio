@@ -353,7 +353,6 @@ export async function runPreparedWorkflowExecution(params: {
       userId: params.actorUserId,
       workspaceId,
       workflowState: params.blueprint.workflowData,
-      billingContext,
       triggerData: params.triggerData,
     }))
 

@@ -199,10 +199,12 @@ describe('runPreparedWorkflowExecution', () => {
         pendingExecutionId: 'execution-1:resume:2',
         executionId: undefined,
       })
-      for (const read of [mocks.start, mocks.checkServerSideUsageLimits])
-        expect(read).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({ billingContext, userId: 'user-1' })
-        )
+      expect(mocks.start).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ userId: 'user-1', workspaceId: 'workspace-1' })
+      )
+      expect(mocks.checkServerSideUsageLimits).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ billingContext, userId: 'user-1' })
+      )
       const { shouldCancelExecution } = mocks.executorConstructor.mock.calls[0][0].contextExtensions
       await expect(shouldCancelExecution()).resolves.toBe(false)
       expect(mocks.isPendingWorkflowExecutionCancellationRequested).toHaveBeenCalledWith(

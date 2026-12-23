@@ -16,6 +16,7 @@ import {
   type SubscriptionWithTier,
 } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
+import type { InferenceFacts } from '@/lib/mastra/result'
 import {
   serializeWorkspaceBillingOwner,
   type WorkspaceBillingOwner,
@@ -260,6 +261,10 @@ export const admittedWorkflow = new AsyncLocalStorage<{
   id: string
   userId: string | null
   context: WorkspaceBillingContext | null
+  uncommittedUsage?: Map<
+    string,
+    { workspaceId: string; executionId: string; facts: InferenceFacts }
+  >
 }>()
 
 export async function resolveExecutionBillingContext(params: {

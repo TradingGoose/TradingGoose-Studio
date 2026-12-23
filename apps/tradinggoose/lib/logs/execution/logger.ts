@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { and, eq, isNull, sql } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import { readUsagePeriod } from '@/lib/billing/calculations/usage-monitor'
 import { maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
@@ -16,6 +16,7 @@ import {
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
 import {
+  admittedWorkflow,
   resolveExecutionBillingContext,
   restoreBillingContext,
   type WorkspaceBillingContext,
@@ -25,6 +26,7 @@ import { emitWorkflowExecutionCompleted } from '@/lib/logs/events'
 import {
   type ExecutionBilling,
   executionCost,
+  sameModelAttempt,
   workflowUsageDelta,
 } from '@/lib/logs/execution/logging-factory'
 import { snapshotService } from '@/lib/logs/execution/snapshot/service'
@@ -65,7 +67,6 @@ export class ExecutionLogger {
     workflowState: WorkflowState
     workflowSummary: WorkflowExecutionLog['workflowSummary']
     billable?: boolean
-    billingContext?: WorkspaceBillingContext | null
   }): Promise<{
     workflowLog: WorkflowExecutionLog
     snapshot: WorkflowExecutionSnapshot
@@ -74,14 +75,11 @@ export class ExecutionLogger {
 
     logger.debug(`Starting workflow execution ${executionId} for workflow ${workflowId}`)
 
-    const context =
-      params.billingContext === undefined
-        ? await resolveExecutionBillingContext({
-            pendingExecutionId: executionId,
-            workspaceId: environment.workspaceId,
-            actorUserId: environment.userId!,
-          })
-        : restoreBillingContext(params.billingContext)
+    const context = await resolveExecutionBillingContext({
+      pendingExecutionId: executionId,
+      workspaceId: environment.workspaceId,
+      actorUserId: environment.userId!,
+    })
     const billing: ExecutionBilling = {
       billable: params.billable ?? true,
       context,
@@ -246,39 +244,60 @@ export class ExecutionLogger {
       eq(workflowExecutionLogs.executionId, executionId),
       eq(workflowExecutionLogs.workspaceId, workspaceId)
     )
-    const [existingLog] = await db
-      .select()
-      .from(workflowExecutionLogs)
-      .where(workflowLogWhere)
-      .limit(1)
-    if (!existingLog) throw new Error(`Workflow log not found for execution ${executionId}`)
-
-    const existingData = existingLog.executionData as Record<string, any>
-    const cost = executionCost(existingData.billing ?? {})
     const executionFiles = extractExecutionFiles(traceSpans, finalOutput, workflowInput)
-    const completedExecutionData = {
-      ...(variables ? { environment: { ...existingData.environment, variables } } : {}),
-      traceSpans,
-      finalOutput,
-      ...(hasResponseBlock ? { hasResponseBlock: true } : {}),
-      ...(failureReason ? { errorMessage: failureReason } : {}),
-      tokenBreakdown: cost.tokens,
-      models: cost.models,
-    }
-
     // Terminal state survives a pricing/ledger outage; settlement retries only accounting.
-    const [updatedLog] = await db
-      .update(workflowExecutionLogs)
-      .set({
-        level: success ? 'info' : 'error',
-        endedAt: new Date(endedAt),
-        totalDurationMs,
-        files: executionFiles.length > 0 ? executionFiles : null,
-        executionData: sql`(coalesce(${workflowExecutionLogs.executionData}, '{}'::jsonb) || ${JSON.stringify(completedExecutionData)}::jsonb || jsonb_build_object('billing', coalesce(${workflowExecutionLogs.executionData}->'billing', '{}'::jsonb) || ${JSON.stringify({ billable })}::jsonb)) - 'checkpoint' - 'pause'`,
-        cost,
-      })
-      .where(and(workflowLogWhere, isNull(workflowExecutionLogs.endedAt)))
-      .returning()
+    const updatedLog = await db.transaction(async (tx) => {
+      const [log] = await tx
+        .select()
+        .from(workflowExecutionLogs)
+        .where(workflowLogWhere)
+        .for('update')
+      if (!log) throw new Error(`Workflow log not found for execution ${executionId}`)
+      if (log.endedAt) return false
+      const { checkpoint, pause, ...data } = log.executionData as Record<string, any>
+      const billing: ExecutionBilling = { ...data.billing, billable }
+      const owner = admittedWorkflow.getStore()
+      if (
+        owner?.uncommittedUsage &&
+        billing.nativeUsage &&
+        readExecutionActorUserId(data) === owner.userId
+      ) {
+        for (const [id, result] of owner.uncommittedUsage) {
+          const attempt = billing.nativeUsage[id]
+          if (
+            result.executionId === executionId &&
+            result.workspaceId === workspaceId &&
+            attempt?.pendingExecutionId === owner.id &&
+            !Object.hasOwn(attempt, 'tokens') &&
+            sameModelAttempt(attempt, result.facts)
+          )
+            billing.nativeUsage[id] = result.facts
+        }
+      }
+      const cost = executionCost(billing)
+      await tx
+        .update(workflowExecutionLogs)
+        .set({
+          level: success ? 'info' : 'error',
+          endedAt: new Date(endedAt),
+          totalDurationMs,
+          files: executionFiles.length > 0 ? executionFiles : null,
+          executionData: {
+            ...data,
+            billing,
+            ...(variables ? { environment: { ...data.environment, variables } } : {}),
+            traceSpans,
+            finalOutput,
+            ...(hasResponseBlock ? { hasResponseBlock: true } : {}),
+            ...(failureReason ? { errorMessage: failureReason } : {}),
+            tokenBreakdown: cost.tokens,
+            models: cost.models,
+          },
+          cost,
+        })
+        .where(workflowLogWhere)
+      return true
+    })
 
     let settlementFailure: { error: unknown } | undefined
     try {

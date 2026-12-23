@@ -3,11 +3,7 @@ import { db } from '@tradinggoose/db'
 import { workflowExecutionLogs } from '@tradinggoose/db/schema'
 import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
-import {
-  admittedWorkflow,
-  restoreBillingContext,
-  type WorkspaceBillingContext,
-} from '@/lib/billing/workspace-billing'
+import { admittedWorkflow, type WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import {
   type BackgroundExecutionTaskPayload,
   waitForBackgroundExecution,
@@ -86,6 +82,14 @@ function getWorkflowState(row: Pick<PendingExecutionClaim, 'payload'>): Workflow
   }
 }
 
+function workflowAdmission(row: Pick<PendingExecutionClaim, 'userId' | 'payload'>, id: string) {
+  return {
+    id,
+    userId: row.userId,
+    context: row.payload.billingContext as WorkspaceBillingContext | null,
+  }
+}
+
 export async function executePendingExecutionRun(
   payload: Exclude<BackgroundExecutionTaskPayload, { executionType: 'copilot' }>,
   signal?: AbortSignal,
@@ -111,8 +115,7 @@ export async function executePendingExecutionRun(
         throw new Error('Document execution owner differs')
       await dispatch()
     } else {
-      const context = row.payload.billingContext as WorkspaceBillingContext | null
-      await admittedWorkflow.run({ id: row.id, userId: row.userId, context }, dispatch)
+      await admittedWorkflow.run(workflowAdmission(row, row.id), dispatch)
     }
     if (isWorkflowPendingExecution(row)) {
       const { reconcileWorkflowCheckpointChildren } = await import(
@@ -334,16 +337,16 @@ export async function terminalizeWorkflowExecution(
   if (!existingLog) {
     const triggerData = isRecord(row.payload.triggerData) ? row.payload.triggerData : undefined
     const metadata = isRecord(row.payload.metadata) ? row.payload.metadata : undefined
-    await loggingSession.start({
+    const start = {
       userId: row.userId,
       workspaceId: row.workspaceId,
       workflowState: getWorkflowState(row),
-      billingContext: restoreBillingContext(
-        row.payload.billingContext as WorkspaceBillingContext | null
-      ),
       billable,
       triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
-    })
+    }
+    await admittedWorkflow.run(workflowAdmission(row, executionId), () =>
+      loggingSession.start(start)
+    )
   }
 
   await loggingSession.complete({

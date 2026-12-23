@@ -13,6 +13,7 @@ import {
   restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
+import { sameModelAttempt } from '@/lib/logs/execution/logging-factory'
 import type { InferenceFacts } from '@/lib/mastra/result'
 import { type NativeCost, type NativeUsage, resultAccounting } from '@/lib/mastra/usage'
 
@@ -64,7 +65,22 @@ async function writeWorkflowModelUsage(
 ) {
   const { workflowId, workspaceId, executionId } = scope
   if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
-  const pendingExecutionId = admittedWorkflow.getStore()?.id
+  const owner = admittedWorkflow.getStore()
+  const cost: NativeCost = {
+    ...(completed?.cost ?? { status: 'unavailable' }),
+    ...(scope.funding === 'byok' ? { accountCost: null } : {}),
+  }
+  const facts: InferenceFacts = {
+    model: scope.model,
+    cost,
+    ...(completed
+      ? { tokens: resultAccounting(completed.usage).tokens }
+      : { pendingExecutionId: owner?.id }),
+    generatedFields: completed ? ['model', 'tokens', 'cost'] : ['model', 'cost'],
+  }
+  // Keep the measurement with its worker until the observation commits.
+  if (completed && owner?.userId === scope.actorUserId)
+    (owner.uncommittedUsage ??= new Map()).set(attemptId, { workspaceId, executionId, facts })
   const observation = await db.transaction(async (tx) => {
     const [execution] = await tx
       .select()
@@ -87,26 +103,10 @@ async function writeWorkflowModelUsage(
     const previous = Object.hasOwn(nativeUsage, attemptId) ? nativeUsage[attemptId] : undefined
     // Completion can upgrade an owned attempt after cancellation, but cannot admit new work then.
     if (!previous && (completed || execution.endedAt)) return
-    if (
-      previous &&
-      (previous.model !== scope.model ||
-        (previous.cost?.accountCost === null) !== (scope.funding === 'byok'))
-    )
+    if (previous && !sameModelAttempt(previous, facts))
       throw new Error('Native workflow usage identity changed')
     if (previous && (!completed || Object.hasOwn(previous, 'tokens')))
       return { cost: previous.cost!, needsSettlement: Boolean(execution.endedAt || data.pause) }
-    const cost: NativeCost = {
-      ...(completed?.cost ?? { status: 'unavailable' }),
-      ...(scope.funding === 'byok' ? { accountCost: null } : {}),
-    }
-    const facts: InferenceFacts = {
-      model: scope.model,
-      cost,
-      ...(completed
-        ? { tokens: resultAccounting(completed.usage).tokens }
-        : { pendingExecutionId }),
-      generatedFields: completed ? ['model', 'tokens', 'cost'] : ['model', 'cost'],
-    }
     await tx
       .update(workflowExecutionLogs)
       .set({
@@ -118,6 +118,7 @@ async function writeWorkflowModelUsage(
       .where(eq(workflowExecutionLogs.id, execution.id))
     return { cost, needsSettlement: Boolean(execution.endedAt || data.pause) }
   })
+  if (completed) owner?.uncommittedUsage?.delete(attemptId)
   if (!observation) throw new Error('Workflow execution is not accepting model requests')
   // Commit observations before billing: a ledger outage must not erase completed usage.
   if (observation.needsSettlement) {

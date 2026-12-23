@@ -298,6 +298,26 @@ describe('Workspace by id route', () => {
     }
   )
 
+  it('allows deletion once a failed execution has recorded its last model result', async () => {
+    const nativeUsage = { request: { pendingExecutionId: 'execution' } }
+    drainHarness.logs = [
+      {
+        ...executionLog(),
+        workflowId: 'workflow',
+        level: 'error',
+        endedAt: new Date(),
+        executionData: { billing: { nativeUsage } },
+      },
+    ]
+    expect((await deleteWorkspace()).status).toBe(409)
+    expect(drainHarness.delete).not.toHaveBeenCalled()
+    expect(drainHarness.assets).not.toHaveBeenCalled()
+    Object.assign(nativeUsage.request, { tokens: { total: 5 } })
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(drainHarness.settleUsage).toHaveBeenCalledOnce()
+    expect(drainHarness.assets).toHaveBeenCalledOnce()
+  })
+
   it('finishes a deleted workflow pause under its original actor before workspace deletion', async () => {
     const log = executionLog()
     const foreign = {

@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { admittedWorkflow } from '@/lib/billing/workspace-billing'
 import { GET } from '@/app/api/schedules/execute/route'
 import { executePendingExecutionRun } from './pending-execution-worker'
 
@@ -93,7 +94,9 @@ vi.mock('@/lib/utils-server', () => ({
 }))
 vi.mock('@/lib/logs/execution/logging-session', () => ({
   LoggingSession: class {
-    start = f.start
+    start(params: unknown) {
+      return f.start(params, admittedWorkflow.getStore())
+    }
     complete = f.complete
   },
 }))
@@ -197,7 +200,8 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
       billingContext,
     })
     expect(f.start).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'A', workspaceId: 'ws', billingContext })
+      expect.objectContaining({ userId: 'A', workspaceId: 'ws' }),
+      { id: queued.pendingExecutionId, userId: 'A', context: billingContext }
     )
     if (status === 'authorized') {
       expect(f.access).toHaveBeenCalledWith('ws', 'A')
@@ -241,8 +245,10 @@ it.each(['authorized', 'revoked', 'allowance exhausted'])(
     await executePendingExecutionRun(next)
     expect(f.pin).toHaveBeenCalledTimes(2)
     expect(f.env).toHaveBeenLastCalledWith('B', 'ws')
-    expect(f.start).toHaveBeenLastCalledWith(
-      expect.objectContaining({ userId: 'B', billingContext: null })
-    )
+    expect(f.start).toHaveBeenLastCalledWith(expect.objectContaining({ userId: 'B' }), {
+      id: next.pendingExecutionId,
+      userId: 'B',
+      context: null,
+    })
   }
 )
