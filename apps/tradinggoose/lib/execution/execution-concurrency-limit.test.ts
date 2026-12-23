@@ -39,6 +39,7 @@ vi.mock('@tradinggoose/db', () => ({
             ids: new PgDialect().sqlToQuery(predicate).params,
             delta: new PgDialect().sqlToQuery(storageUsedBytes).params[0],
           })
+          return { returning: async () => [f.row] }
         },
       }),
     }),
