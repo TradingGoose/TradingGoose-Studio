@@ -19,6 +19,28 @@ export function subscriptionTierItem(remote: Stripe.Subscription, tier: BillingT
   return items[0]
 }
 
+export async function findSubscriptionTiers(
+  remote: Stripe.Subscription,
+  store: Pick<typeof db, 'select'>
+) {
+  const prices = remote.items.data.flatMap(({ price }) => (price.recurring ? [price.id] : []))
+  if (!prices.length) throw new Error(`Stripe subscription ${remote.id} has no recurring price`)
+
+  return store
+    .select()
+    .from(systemBillingTier)
+    .where(
+      and(
+        inArray(systemBillingTier.status, ['active', 'archived']),
+        or(
+          inArray(systemBillingTier.stripeMonthlyPriceId, prices),
+          inArray(systemBillingTier.stripeYearlyPriceId, prices)
+        )
+      )
+    )
+    .limit(2)
+}
+
 export async function syncSubscriptionBillingTierFromStripeSubscription(
   record: Pick<
     SubscriptionRecord,
@@ -33,22 +55,7 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
   store: Pick<typeof db, 'select' | 'update'>,
   source: 'creation' | 'deletion' | 'update' | 'renewal'
 ) {
-  const prices = remote.items.data.flatMap(({ price }) => (price.recurring ? [price.id] : []))
-  if (!prices.length) throw new Error(`Stripe subscription ${remote.id} has no recurring price`)
-
-  const tiers = await store
-    .select()
-    .from(systemBillingTier)
-    .where(
-      and(
-        inArray(systemBillingTier.status, ['active', 'archived']),
-        or(
-          inArray(systemBillingTier.stripeMonthlyPriceId, prices),
-          inArray(systemBillingTier.stripeYearlyPriceId, prices)
-        )
-      )
-    )
-    .limit(2)
+  const tiers = await findSubscriptionTiers(remote, store)
   if (tiers.length !== 1)
     throw new Error(`Stripe subscription ${remote.id} matched ${tiers.length} billing tiers`)
   const [tier] = tiers

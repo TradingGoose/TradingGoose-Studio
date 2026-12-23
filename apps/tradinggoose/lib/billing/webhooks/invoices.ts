@@ -6,6 +6,7 @@ import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/r
 import { lockBillingAccount } from '@/lib/billing/core/subscription'
 import { isEntitled, retrieveSubscription, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
+import { findSubscriptionTiers } from '@/lib/billing/tiers/persistence'
 import {
   type InvoicePayment,
   lockUsageSubscription,
@@ -80,8 +81,17 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
       )
     )
     .limit(2)
-  if (candidates.length !== 1) return
+  if (candidates.length > 1) return
   const [payer] = candidates
+  if (!payer?.billingTierId) {
+    // Stripe can send the invoice before Checkout or native creation binds its contract.
+    if (!pending && (await lockBillingAccount(tx, customer))) {
+      const remote = await retrieveSubscription(client, parent, customer)
+      if ((await findSubscriptionTiers(remote, tx)).length)
+        throw new Error('Waiting for native subscription binding')
+    }
+    return
+  }
 
   const match = (row: SubscriptionRecord): InvoicePayment | undefined => {
     if (row.referenceType !== payer.referenceType || row.referenceId !== payer.referenceId) return
@@ -116,6 +126,9 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
   if (!payment || payment.outcome === 'void') return
   if (payment.outcome === 'paid') return retryPeriodCollection(tx, row, event.id)
   if (evidence && payment.changeEvidence === evidence) return
+  // A paid event can itself be waiting for redelivery after the native binding.
+  if (failed && !payment.outcome && (await client.invoices.retrieve(invoiceId)).status === 'paid')
+    return
   if (!failed || !payment.outcome) {
     const payments = (row.metadata.invoicePayments ??= [])
     if (!payments.includes(payment)) payments.push(payment)

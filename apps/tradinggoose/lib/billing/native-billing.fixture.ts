@@ -263,7 +263,7 @@ function store(read: () => Tables, scope: string) {
         },
         execute: async () => rows(),
         for: async (mode: string, options?: { noWait?: boolean }) => {
-          if (table === 'workspace') expect(mode).toBe('key share')
+          if (table === 'workspace') expect(mode).toBe(fields ? 'key share' : 'update')
           else if (table === 'user') expect(mode).toBe('no key update')
           else if (table === 'organization')
             expect(['update', 'no key update', 'share']).toContain(mode)
@@ -350,7 +350,23 @@ function store(read: () => Tables, scope: string) {
             return rows
           }
           return {
-            returning: async () => structuredClone(write()),
+            returning: async (fields?: { bytes?: SQL }) => {
+              const rows = structuredClone(write())
+              if (getTableName(value) === 'workspace' && fields?.bytes) {
+                const { sql, params } = compile(fields.bytes)
+                expect(sql).toContain('sum("workspace_file"."size")')
+                expect(sql).toContain('"workspace_file"."workspace_id" = $1')
+                expect(sql).toContain('sum("document"."file_size")')
+                expect(sql).toContain('"knowledge_base"."workspace_id" = $2')
+                expect(sql).toContain('"knowledge_base"."deleted_at" is null')
+                expect(sql).toContain('"document"."deleted_at" is null')
+                expect(params).toEqual([rows[0].id, rows[0].id])
+                rows[0].bytes = read()
+                  .workspace_file.filter((file) => file.workspaceId === params[0])
+                  .reduce((sum, file) => sum + file.size, 0)
+              }
+              return rows
+            },
             then: (resolve: any, reject: any) =>
               Promise.resolve().then(write).then(resolve, reject),
           }
@@ -824,12 +840,6 @@ const newLedger = (cost = '0', copilot = '0') => ({
   billedOverageThisPeriod: '0',
 })
 export const invoiceAmounts = () => f.item.mock.calls.map(([item]) => item.amount)
-export function replayInvoice(id: string) {
-  f.invoice.mockResolvedValueOnce({
-    id,
-    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
-  })
-}
 
 const checkoutResponse = { id: 'checkout_native', url: 'https://checkout.stripe.test/session' }
 beforeEach(() => {
@@ -897,7 +907,6 @@ beforeEach(() => {
     id: `in_${f.invoice.mock.calls.length}`,
     status: 'draft',
     lines: { data: [] },
-    lastResponse: { headers: {} },
   }))
   f.item.mockReset().mockResolvedValue({})
   f.listInvoices.mockReset().mockReturnValue([])

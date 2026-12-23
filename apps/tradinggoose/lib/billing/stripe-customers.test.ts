@@ -40,7 +40,6 @@ import {
   personalContext,
   personalPurchase,
   recipients,
-  replayInvoice,
   runTimedFunction,
   stripeObject,
   updateEvent,
@@ -69,6 +68,10 @@ describe('native subscription lifecycle', () => {
     const replacement = { ...sub, id: 'sub_new', status: 'active' as const }
     await native.expectDelivery(completion(replacement))
     expectNativeSubscription('user', replacement)
+    const active = structuredClone(f.tables)
+    f.currentSubscriptions.set(sub.id, sub)
+    await native.expectDelivery(completed)
+    expect(f.tables).toEqual(active)
     expect((await personalContext()).subscription).toMatchObject({
       id: billingContext.subscription!.id,
       stripeSubscriptionId: replacement.id,
@@ -849,6 +852,20 @@ describe('authenticated native actions', () => {
     expect((await native.removeTeam()).status).toBe(200)
     expect(f.tables.organization).toHaveLength(0)
   })
+  it('keeps the team until its own outstanding Checkout expires', async () => {
+    const { native } = await checkoutFixture('organization')
+    const [checkout] = f.sessions.create.mock.lastCall!
+    f.sessions.list.mockReturnValue([{ ...checkout, id: 'cs_team' }])
+    expect((await native.removeTeam()).status).toBe(409)
+    expect(f.tables.organization).toHaveLength(1)
+    expect(f.sessions.list).toHaveBeenLastCalledWith({
+      customer: 'cus_team',
+      status: 'open',
+      limit: 100,
+    })
+    f.sessions.list.mockReturnValue([{ ...checkout, client_reference_id: 'another' }])
+    expect((await native.removeTeam()).status).toBe(200)
+  })
   it('releases admission after native Checkout fails', async () => {
     const { upgrade } = await nativeFixture()
     f.sessions.create.mockRejectedValueOnce(new Error('Checkout failed'))
@@ -1048,6 +1065,22 @@ describe('authenticated native actions', () => {
   )
 })
 
+it.each(owners)(
+  'rejects new %s Checkout and plan changes while billing is disabled',
+  async (owner) => {
+    const { native, sub, value } = await creation(owner)
+    f.billingEnabled = false
+    expect((await native.upgrade(owner)).status).toBe(409)
+    expect(f.sessions.create).not.toHaveBeenCalled()
+    await native.expectDelivery(value)
+    addTier('other', 'price_next', {})
+    f.stripeSubscriptions = [sub]
+    expect((await native.upgrade(owner, 1, { plan: 'other' })).status).toBe(409)
+    expect(f.updateSubscription).not.toHaveBeenCalled()
+    expect(f.portal).not.toHaveBeenCalled()
+  }
+)
+
 it('requires configured billing and quantity one for personal PAYG, preserving the onboarding grant until activation', async () => {
   personalPurchase(true)
   const { upgrade } = await nativeFixture('user_123')
@@ -1092,25 +1125,24 @@ it.each(['draft', 'open', 'paid'])(
     f.finalize.mockRejectedValueOnce(new Error('Finalization interrupted'))
     await charge(context, 20)
     expect(ledger('user').billedOverageThisPeriod).toBe('0')
-    replayInvoice('in_1')
     f.retrieveInvoice.mockResolvedValueOnce({
       id: 'in_1',
       status,
       lines: { data: [{ amount: 1000 }] },
     })
     await charge(context, 1)
-    expect(f.retrieveInvoice).toHaveBeenCalledExactlyOnceWith('in_1')
-    expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(f.retrieveInvoice).toHaveBeenCalledWith('in_1')
     if (status === 'paid') {
       expect(f.item).toHaveBeenCalledOnce()
       expect(ledger('user').billedOverageThisPeriod).toBe('10')
       await charge(context, 1)
     }
-    expect(f.invoice.mock.calls[2][1]).not.toEqual(f.invoice.mock.calls[0][1])
+    expect(f.invoice).toHaveBeenCalledTimes(2)
+    expect(f.invoice.mock.calls[1][1]).not.toEqual(f.invoice.mock.calls[0][1])
     expect(invoiceAmounts()).toEqual([1000, f.threshold * 100])
     expect(new Set(f.item.mock.calls.map(([, opts]) => opts.idempotencyKey)).size).toBe(2)
     expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(
-      status === 'draft' ? ['in_1', 'in_1', 'in_3'] : ['in_1', 'in_3']
+      status === 'draft' ? ['in_1', 'in_1', 'in_2'] : ['in_1', 'in_2']
     )
     expect(ledger('user').billedOverageThisPeriod).toBe(String(10 + f.threshold))
   }
@@ -1122,7 +1154,6 @@ it('uses amount-specific keys when a failed item left the draft empty', async ()
   const context = await admit()
   f.item.mockRejectedValueOnce(new Error('No item created'))
   await charge(context, 60)
-  replayInvoice('in_1')
   f.retrieveInvoice.mockResolvedValueOnce({ id: 'in_1', status: 'draft', lines: { data: [] } })
   await charge(context, 1)
   expect(invoiceAmounts()).toEqual([1000, 1100])

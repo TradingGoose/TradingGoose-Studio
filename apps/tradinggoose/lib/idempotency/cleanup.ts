@@ -32,8 +32,8 @@ export async function cleanupExpiredIdempotencyKeys(options: CleanupOptions = {}
     for (const row of pending) {
       try {
         if (row.namespace === overageNamespace) {
-          const { retryLateOverage } = await import('@/lib/billing/usage-accrual')
-          await retryLateOverage(row)
+          const { retryOverage } = await import('@/lib/billing/usage-accrual')
+          await retryOverage(row)
         } else {
           const { settleFunctionUsage } = await import('@/lib/function/execution')
           await settleFunctionUsage(row.key)

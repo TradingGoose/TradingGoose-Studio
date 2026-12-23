@@ -35,6 +35,9 @@ import { settleFunctionUsage } from '@/lib/function/execution'
 import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import { executionLogger } from '@/lib/logs/execution/logger'
+import { deleteWorkspaceFile } from '@/lib/uploads/contexts/workspace/workspace-file-manager'
+import { deleteFile } from '@/lib/uploads/core/storage-service'
+import { updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
 import { GET as getBilling } from '@/app/api/billing/route'
 import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
 import { PUT as setLimit } from '@/app/api/usage/route'
@@ -68,7 +71,6 @@ import {
   personalContext,
   personalSubscription,
   recipients,
-  replayInvoice,
   runTimedFunction,
   scopes,
   stripeEvent,
@@ -794,6 +796,44 @@ describe('verified invoice payments', () => {
     }
   )
 
+  it.each([
+    [true, true, 20],
+    [true, false, 0],
+    [false, true, 50],
+    [false, false, 0],
+  ] as const)(
+    'requires early invoice redelivery before binding (Checkout=%s, paid=%s)',
+    async (checkout, resolved, limit) => {
+      const purchase = checkout
+        ? await checkoutFixture('organization')
+        : await creation('organization')
+      const { native, sub } = purchase
+      sub.status = resolved ? 'active' : 'past_due'
+      f.currentSubscriptions.set(sub.id, sub)
+      const bill = invoice(sub)
+      const outcome = resolved ? paid(bill) : failed(bill)
+      await native.expectDelivery(outcome, 400)
+      expect(f.mail).not.toHaveBeenCalled()
+      await native.expectDelivery('completed' in purchase ? purchase.completed : purchase.value)
+      if (resolved) {
+        f.retrieveInvoice.mockResolvedValueOnce({ ...bill, status: 'paid' })
+        await native.expectDelivery(failed(bill))
+        expect(ledger('organization').billingBlocked).toBe(false)
+      }
+      await native.expectDelivery([outcome, failed(bill)])
+      expect(ledger('organization').billingBlocked).toBe(!resolved)
+      expect(payments()).toMatchObject([{ outcome: resolved ? 'paid' : 'failed' }])
+      f.tables.workspace = [
+        { id: 'ws', billingOwnerType: 'organization', billingOwnerOrganizationId: 'org_123' },
+      ]
+      const limits = await checkServerSideUsageLimits({ userId: 'member-C', workspaceId: 'ws' })
+      expect(limits).toMatchObject({ isExceeded: !resolved, limit })
+      expect(
+        f.mail.mock.calls.filter(([email]) => email.emailType === 'transactional')
+      ).toHaveLength(resolved ? 0 : 1)
+    }
+  )
+
   it('preserves live usage on a paid current cycle and a non-renewal payment', async () => {
     const { native, sub, bill, charge, admit, limits } = await setup()
     await charge(await admit(), 4)
@@ -984,6 +1024,10 @@ describe('verified invoice payments', () => {
   it('ignores unbound, conflicting and zero-attempt input and keeps terminal outcomes across contracts', async () => {
     const { native, bill, sub } = await setup()
     const before = structuredClone(f.tables)
+    const unrelated = structuredClone(sub)
+    unrelated.id = 'sub_other'
+    unrelated.items.data[0].price.id = 'price_unrelated'
+    f.currentSubscriptions.set(unrelated.id, unrelated)
     await native.expectDelivery([
       failed({ ...bill, attempt_count: 0 }),
       failed({ ...bill, id: '' }),
@@ -994,7 +1038,7 @@ describe('verified invoice payments', () => {
         parent: null,
         metadata: { subscriptionId: sub.id, settlementKey: 'unknown' },
       }),
-      failed(invoice({ ...sub, id: 'sub_other' })),
+      failed(invoice(unrelated)),
     ])
     expectUnchanged(before)
     const other = { ...sub, id: 'sub_other' }
@@ -1026,7 +1070,7 @@ describe('verified invoice payments', () => {
     await native.expectDelivery([paid(second), failed(second)])
     expect(ledger('user').billingBlocked).toBe(false)
     expect(f.mail).toHaveBeenCalledOnce()
-    expect(f.retrieve).not.toHaveBeenCalled()
+    expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(unrelated.id)
   })
 
   it.each([true, false])(
@@ -1088,7 +1132,7 @@ describe('verified invoice payments', () => {
       await native.expectDelivery(paid(bill))
       expect(ledger('user').billingBlocked).toBe(false)
       expect(f.mail).toHaveBeenCalledTimes(voidFirst ? 2 : 1)
-      expect(f.retrieve).not.toHaveBeenCalled()
+      expect(f.retrieve.mock.calls).toEqual(Array(voidFirst ? 2 : 3).fill([sub.id]))
     }
   )
 
@@ -1310,6 +1354,63 @@ it('restores a default before cancellation delivery for a separate paid row', as
     lastPeriodCopilotCost: '2',
   })
 })
+
+vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn() }))
+
+it.each(['pooled', 'individual'] as const)(
+  'keeps other storage intact through %s team transfer, release and deletion',
+  async (scope) => {
+    await paidContract(scope)
+    const bridge = await import('@/lib/yjs/server/snapshot-bridge')
+    const drain = vi
+      .spyOn(bridge, 'runYjsDrainFencedTransaction')
+      .mockImplementation((_, run, tx) => run(tx!))
+    onTestFinished(() => drain.mockRestore())
+    f.tables.member[0].userId = 'user_123'
+    f.tables.workspace_file = [
+      { id: 'file', workspaceId: 'ws', uploadedBy: 'member-C', key: 'ws/file', size: 80 },
+      { id: 'other', workspaceId: 'other-ws', size: 100 },
+    ]
+    f.tables.organization[0].storageUsedBytes = 80
+    f.tables.user_stats[0].storageUsedBytes = 100
+    const personal = addTier('personal', null, { ownerType: 'user', usageScope: 'individual' })
+    f.tables.subscription.push(personalSubscription(personal, { id: 'user', status: 'active' }))
+    const balances = () => [
+      f.tables.organization[0].storageUsedBytes,
+      f.tables.user_stats[0].storageUsedBytes,
+    ]
+    const change = (release: boolean) =>
+      updateWorkspaceBillingOwner({
+        actingUserId: 'user_123',
+        workspaceId: 'ws',
+        workspaceOwnerId: 'user_123',
+        sourceOrganizationId: release ? 'org_123' : null,
+        billingOwner: release
+          ? { type: 'user', userId: 'user_123' }
+          : { type: 'organization', organizationId: 'org_123' },
+      })
+    f.tables.workspace[0].ownerId = 'user_123'
+    f.failCommit = true
+    await expect(change(true)).rejects.toThrow('Commit failed')
+    expect(balances()).toEqual([80, 100])
+    f.failCommit = false
+    const stats = f.tables.user_stats
+    f.tables.user_stats = []
+    await expect(change(true)).rejects.toThrow('Missing storage account')
+    expect(f.tables.workspace[0].billingOwnerOrganizationId).toBe('org_123')
+    f.tables.user_stats = stats
+    expect(balances()).toEqual([80, 100])
+    await change(true)
+    expect(balances()).toEqual([0, 180])
+    await change(false)
+    expect(balances()).toEqual([80, 100])
+    await change(true)
+    await deleteWorkspaceFile('ws', 'file', 'user_123')
+    expect(deleteFile).toHaveBeenCalledExactlyOnceWith({ key: 'ws/file', context: 'workspace' })
+    expect(f.tables.workspace_file.map((file) => file.id)).toEqual(['other'])
+    expect(balances()).toEqual([0, 100])
+  }
+)
 
 it.each(owners)('writes only finite %s limits', async (owner) => {
   const personal = owner === 'user'
@@ -1550,7 +1651,23 @@ it.each([false, true])(
   }
 )
 
-it('keeps the first activation notice when closing a past-due period needs redelivery', async () => {
+it('collects the closed remainder once after billing resumes, without webhook replay', async () => {
+  const { native, value, sub, charge, admit } = await paidContract()
+  await charge(await admit(), 55)
+  f.billingEnabled = false
+  renew(sub.items.data[0])
+  await native.expectDelivery(updateEvent(value))
+  await cleanReceipts()
+  expect(f.invoice).not.toHaveBeenCalled()
+  f.billingEnabled = true
+  await cleanReceipts()
+  await cleanReceipts()
+  expect(invoiceAmounts()).toEqual([500])
+  expect(f.tables.idempotency_key).toEqual([])
+  expect(ledger('organization').currentPeriodCost).toBe('0')
+})
+
+it('keeps the first activation notice and original invoice across idempotency expiry', async () => {
   const { native, value, sub } = await creation('organization')
   sub.status = 'past_due'
   await native.expectDelivery(value)
@@ -1562,7 +1679,7 @@ it('keeps the first activation notice when closing a past-due period needs redel
   f.finalize.mockRejectedValueOnce(new Error('Interrupted'))
   await native.expectDelivery(renewal, 500)
   expect(recipients()).toEqual(welcomeRecipients('organization'))
-  replayInvoice('in_1')
+  // A fresh create now returns a different invoice, as it would after key expiry.
   f.retrieveInvoice.mockResolvedValueOnce({
     id: 'in_1',
     status: 'open',
@@ -1570,6 +1687,7 @@ it('keeps the first activation notice when closing a past-due period needs redel
   })
   await native.expectDelivery(renewal)
   expect(contract().metadata.usageSettlements[key].billedOverage).toBe('5')
+  expect(f.invoice).toHaveBeenCalledOnce()
   expect(recipients()).toEqual(welcomeRecipients('organization'))
   expect(f.item).toHaveBeenCalledOnce()
   expect(f.finalize).toHaveBeenCalledOnce()
@@ -1640,6 +1758,22 @@ it.each(['paid', 'open', 'draft'])(
   }
 )
 
+it('ignores an older same-scope price and an active update after cancellation', async () => {
+  const { native, value, sub, admit, limits } = await paidContract()
+  const stale = structuredClone(updateEvent(value))
+  addTier('small', 'price_small', { includedUsageLimitUsd: '2' })
+  sub.items.data[0].price.id = 'price_small'
+  await native.expectDelivery(updateEvent(value))
+  f.retrieve.mockResolvedValueOnce(sub)
+  await native.expectDelivery(stale)
+  expect((await limits(await admit())).limit).toBe(10)
+  await native.expectDelivery(deletionEvent(value))
+  const closed = structuredClone(f.tables)
+  f.retrieve.mockResolvedValueOnce({ ...sub, status: 'canceled' })
+  await native.expectDelivery(updateEvent(value))
+  expect(f.tables).toEqual(closed)
+})
+
 it('only reopens a settled scope on a confirmed same-period return', async () => {
   f.threshold = 0
   const { native, value, sub, charge, admit, limits } = await paidContract()
@@ -1688,7 +1822,7 @@ it.each([false, true])(
     await charge(original, 3)
     if (lost) mockPaidInvoice('in_3', 300)
     await charge(current, 4)
-    if (lost) expect(f.retrieveInvoice.mock.calls[1]).toEqual(['in_3'])
+    if (lost) expect(f.retrieveInvoice.mock.calls.slice(-3)).toEqual([['in_3'], ['in_3'], ['in_4']])
     await cleanReceipts()
     expect(f.tables.idempotency_key).toEqual([])
     expect(invoiceAmounts()).toEqual([100, 200, 300, 400])
@@ -2051,7 +2185,7 @@ it.each(['current', 'retained'])(
     expect(f.tables.idempotency_key).toHaveLength(1)
     await charge(resumed, 3)
     expect(invoiceAmounts()).toEqual([4500, 500, 100, 400])
-    expect(f.retrieveInvoice).toHaveBeenNthCalledWith(2, 'in_3')
+    expect(f.retrieveInvoice.mock.calls.slice(-3)).toEqual([['in_3'], ['in_3'], ['in_4']])
     expect(f.invoice.mock.lastCall![0].subscription).toBe(
       original.subscription!.stripeSubscriptionId
     )
@@ -2288,7 +2422,7 @@ it.each(scopes)(
     await charge(await admit(), 3)
     const receipt = () =>
       contract().metadata.usageSettlements[usagePeriodKey(original.subscription!)]
-    replayInvoice('in_late')
+    f.invoice.mockResolvedValueOnce({ id: 'in_late' })
     f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
     await cleanReceipts()
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])

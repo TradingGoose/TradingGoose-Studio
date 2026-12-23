@@ -258,10 +258,7 @@ export async function accrueUserUsageCost(
       if (!cost) return usage
       // The closing webhook may have succeeded before this work finished.
       if (!live && retained.subscription.stripeSubscriptionId)
-        await tx
-          .insert(idempotencyKey)
-          .values({ namespace: overageNamespace, key: period.key, result: { id: period.row.id } })
-          .onConflictDoNothing()
+        await queueOverage(tx, retained.subscription)
       await syncSharedBalance(tx, siblings, retained)
       await tx
         .update(subscription)
@@ -445,7 +442,7 @@ export async function resetUsageForSubscription(
 
 export async function closeUsagePeriod(
   previous: SubscriptionWithTier,
-  tx: Pick<UsageTransaction, 'select' | 'update'>,
+  tx: Pick<UsageTransaction, 'select' | 'update' | 'insert'>,
   eventId?: string,
   resumed?: UsageSettlement,
   sharedPeriod?: string
@@ -463,7 +460,10 @@ export async function closeUsagePeriod(
     metadata.usageSettlements = { ...metadata.usageSettlements, [key]: receipt }
     receipt.sharedPeriod = sharedPeriod ?? metadata.sharedPeriod
     if (!sharedPeriod) {
-      if (previous.stripeSubscriptionId) receipt.closedBy = eventId
+      if (previous.stripeSubscriptionId) {
+        receipt.closedBy = eventId
+        await queueOverage(tx, previous)
+      }
       await syncSharedBalance(tx, siblings, receipt)
       if (isOnboardingSubscription(previous))
         await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
@@ -592,9 +592,17 @@ async function confirmOverageInvoice(
   return line?.amount ?? cents
 }
 
-type PendingOverage = { id: string; draft?: { id: string; cents: number } }
+type PendingOverage = { id: string; invoiceId?: string }
 
-export async function retryLateOverage({
+// Closing and late accrual commit the same retry record, even while collection is disabled.
+async function queueOverage(tx: Pick<UsageTransaction, 'insert'>, sub: SubscriptionWithTier) {
+  await tx
+    .insert(idempotencyKey)
+    .values({ namespace: overageNamespace, key: usagePeriodKey(sub), result: { id: sub.id } })
+    .onConflictDoNothing()
+}
+
+export async function retryOverage({
   result,
   key,
 }: Pick<typeof idempotencyKey.$inferSelect, 'result' | 'key'>) {
@@ -656,37 +664,41 @@ export async function billOverage(
           .select()
           .from(idempotencyKey)
           .where(and(namespace, inArray(idempotencyKey.key, keys)))
-        const earlier = receipts.find((r) => (r.result as PendingOverage).draft)
+        const earlier = receipts.find((r) => (r.result as PendingOverage).invoiceId)
         if (earlier && earlier.key !== key) return reported[keys.indexOf(earlier.key)].subscription
       }
       const [pending] = await tx
         .delete(idempotencyKey)
         .where(and(namespace, eq(idempotencyKey.key, key)))
         .returning()
-      const draft = (pending?.result as PendingOverage | undefined)?.draft
+      const invoiceId = (pending?.result as PendingOverage | undefined)?.invoiceId
       const delta = Number(due.delta)
-      if (!draft && delta <= 0) return
       if (!pending && (source === 'cleanup' || target !== sub)) return
-      const period = balance.sharedPeriod ?? usagePeriodKey(captured)
-      const invoiceKey = createHash('sha256')
-        .update(`${sub.referenceId}:${period}:${due.cents}`)
-        .digest('hex')
-      let invoice = draft
-        ? await client.invoices.retrieve(draft.id)
-        : await createOverageInvoice(client, customer, stripeSubscriptionId, invoiceKey)
-      if (!invoice.id) throw new Error('Missing overage invoice ID')
-      // A higher allowance can erase the debt, but not an invoice Stripe already finalized.
-      if (delta <= 0 && invoice.status === 'draft') return
-      if (pending && !draft) {
-        // Persist the draft before finalization. Daily retries can outlive Stripe's idempotency key.
-        const result = { id: target.id, draft: { id: invoice.id, cents: delta } }
-        await tx.insert(idempotencyKey).values({ ...pending, result })
+      if (!invoiceId) {
+        if (delta <= 0) return
+        const period = balance.sharedPeriod ?? usagePeriodKey(captured)
+        const invoiceKey = createHash('sha256')
+          .update(`${sub.referenceId}:${period}:${due.cents}`)
+          .digest('hex')
+        const { id } = await createOverageInvoice(
+          client,
+          customer,
+          stripeSubscriptionId,
+          invoiceKey
+        )
+        if (!id) throw new Error('Missing overage invoice ID')
+        // Commit the ID before adding an item. Stripe's idempotency key can expire.
+        await tx.insert(idempotencyKey).values({
+          namespace: overageNamespace,
+          key,
+          result: { id: target.id, invoiceId: id },
+        })
         return target
       }
-      // Stripe replays the original empty draft, even if its item or finalization succeeded.
-      if (!draft && invoice.lastResponse.headers['idempotent-replayed'] === 'true')
-        invoice = await client.invoices.retrieve(invoice.id)
-      const issued = await confirmOverageInvoice(client, customer, invoice, draft?.cents ?? delta)
+      const invoice = await client.invoices.retrieve(invoiceId)
+      // A higher allowance can erase the debt, but not an invoice Stripe already finalized.
+      if (delta <= 0 && invoice.status === 'draft') return
+      const issued = await confirmOverageInvoice(client, customer, invoice, delta)
       let billed = due.amount
       if (issued !== delta) {
         const [confirmed] = await tx.execute<{ billed: string }>(sql`

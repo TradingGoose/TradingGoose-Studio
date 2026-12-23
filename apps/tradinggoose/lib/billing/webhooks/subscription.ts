@@ -42,14 +42,13 @@ export async function syncOrganizationSeats(
   sub: SubscriptionWithTier,
   metadata: UsageMetadata,
   eventId?: string,
-  checkout?: Stripe.Subscription
+  verified?: Stripe.Subscription
 ) {
   metadata.pendingSeatSync = true
   if (!sub.stripeSubscriptionId || !isActiveOrTrialing(sub.status)) return { metadata }
-  // Better Auth retrieves the subscription from Stripe before invoking the Checkout callback.
   const remote =
-    checkout?.id === sub.stripeSubscriptionId
-      ? checkout
+    verified?.id === sub.stripeSubscriptionId
+      ? verified
       : await retrieveSubscription(client, sub.stripeSubscriptionId, sub.stripeCustomerId)
   if (!isActiveOrTrialing(remote.status)) return { metadata }
   const item = subscriptionTierItem(remote, sub.tier)
@@ -86,7 +85,7 @@ async function reconcileUsage(
   record: SubscriptionWithTier,
   delivery: SubscriptionDelivery,
   event: Stripe.Event,
-  checkout?: Stripe.Subscription
+  verified?: Stripe.Subscription
 ) {
   const { tx } = delivery
   const next = await readEffectiveSubscription(record, tx)
@@ -142,7 +141,7 @@ async function reconcileUsage(
     next.referenceType === 'organization' &&
     (metadata.pendingSeatSync ||
       event.request?.idempotency_key?.startsWith(seatKey(next.stripeSubscriptionId)))
-      ? await syncOrganizationSeats(delivery, next, metadata, event.id, checkout)
+      ? await syncOrganizationSeats(delivery, next, metadata, event.id, verified)
       : { metadata }
   await tx.update(subscription).set(changes).where(eq(subscription.id, next.id))
   return ended
@@ -196,6 +195,7 @@ export async function handleSubscriptionChange(
   if (session || event.type === 'customer.subscription.updated') {
     // Discard the plugin's duplicate or older write. A committed closeout may still need invoicing.
     const retry = await retryPeriodCollection(tx, native, event.id)
+    const currentId = metadata.usageSubscription?.stripeSubscriptionId
     const newer = (period?: SubscriptionWithTier) =>
       period?.stripeSubscriptionId === incoming.id &&
       period.periodStart &&
@@ -203,6 +203,8 @@ export async function handleSubscriptionChange(
       new Date(period.periodStart) > native.periodStart
     if (
       retry ||
+      (currentId && currentId !== incoming.id) ||
+      (session && (incoming.status === 'canceled' || incoming.status === 'incomplete_expired')) ||
       metadata.seatSyncEventId === event.id ||
       newer(metadata.usageSubscription) ||
       Object.values(metadata.usageSettlements ?? {}).some((receipt) => newer(receipt.subscription))
@@ -241,16 +243,22 @@ export async function applySubscriptionSnapshot(
   )
   if (!synced) return
   const record = { ...native, ...synced }
-  // A real return to a closed scope and a delayed update can have the same period start.
+  // Checkout already retrieved the live subscription. Update snapshots can arrive out of order,
+  // including changes to price and quantity within the same period and scope.
+  let verified = event.type === 'checkout.session.completed' ? incoming : undefined
   if (
     event.type === 'customer.subscription.updated' &&
-    metadata.usageSettlements?.[usagePeriodKey(record)]
+    incoming.status !== 'canceled' &&
+    incoming.status !== 'incomplete_expired'
   ) {
     const live = await retrieveSubscription(delivery.client, incoming.id, record.stripeCustomerId)
     const item = subscriptionTierItem(incoming, record.tier)
     const current = live.items.data.find(({ id }) => id === item.id)
     if (
       live.status !== incoming.status ||
+      live.cancel_at_period_end !== incoming.cancel_at_period_end ||
+      live.cancel_at !== incoming.cancel_at ||
+      stripeId(live.schedule) !== stripeId(incoming.schedule) ||
       current?.price.id !== item.price.id ||
       current.quantity !== item.quantity ||
       current.current_period_start !== item.current_period_start ||
@@ -259,6 +267,7 @@ export async function applySubscriptionSnapshot(
       delivery.stale = true
       return
     }
+    verified = live
   }
   if (isEntitled(record.status)) {
     const seats = record.seats ?? 1
@@ -273,20 +282,19 @@ export async function applySubscriptionSnapshot(
   }
   const welcome =
     isActiveOrTrialing(record.status) && metadata.initializedStripeSubscriptionId !== incoming.id
-  const checkout = event.type === 'checkout.session.completed' ? incoming : undefined
   if (welcome) {
     metadata.initializedStripeSubscriptionId = incoming.id
     // Checkout snapshots seats before payment. A linked update can activate it first.
     if (
       record.referenceType === 'organization' &&
-      (checkout ||
+      (event.type === 'checkout.session.completed' ||
         (event.type === 'customer.subscription.updated' &&
           incoming.metadata.subscriptionId === record.id))
     )
       metadata.pendingSeatSync = true
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
   }
-  const ended = await reconcileUsage(record, delivery, event, checkout)
+  const ended = await reconcileUsage(record, delivery, event, verified)
   if (!welcome && !ended?.stripeSubscriptionId) return
   delivery.send = async () => {
     if (welcome)
