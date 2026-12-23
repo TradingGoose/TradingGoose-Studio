@@ -15,10 +15,9 @@ const logger = createLogger('Billing')
 
 export async function getOrganizationSubscription(
   organizationId: string,
-  store: Pick<typeof db, 'select'> = db,
-  mode?: 'admission'
+  store: Pick<typeof db, 'select'> = db
 ) {
-  if (mode === 'admission') {
+  if (store !== db) {
     // Admission serializes writers. Share the webhook's team row until admission commits.
     const [team] = await store
       .select({ id: organization.id })

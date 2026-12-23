@@ -43,15 +43,16 @@ export function authDatabase(options: BetterAuthOptions): DBAdapter {
       const { userId, organizationId } = input.data
       return withSubscriptionAdmission({ userId, organizationId }, async (tx) => {
         const writer = nativeAuthDatabase(tx)(options)
+        const where = [{ field: 'userId', value: userId }]
         const sameOrganization = await writer.findOne<R>({
           model: 'member',
-          where: [
-            { field: 'userId', value: userId },
-            { field: 'organizationId', value: organizationId },
-          ],
+          where: [...where, { field: 'organizationId', value: organizationId }],
           select: input.select,
         })
         if (sameOrganization) return sameOrganization
+        if (await writer.findOne({ model: 'member', where, select: ['id'] })) {
+          throw new APIError('FORBIDDEN', { message: 'Already a member of an organization' })
+        }
 
         const source = (await hasRequestState()) ? await ssoAdmission.get() : null
         if (!source || source.organizationId !== organizationId || source.userId !== userId)

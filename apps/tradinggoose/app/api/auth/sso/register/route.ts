@@ -98,11 +98,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'SSO is not enabled' }, { status: 400 })
     }
 
-    const session = await getSession(request.headers, { disableCookieCache: true })
-    const activeOrganizationId = await requireSsoOrganization(
-      session,
-      request.headers.get('x-sso-organization-id')
-    )
+    const session = await getSession(request.headers)
+    const activeOrganizationId = await requireSsoOrganization(session)
 
     const rawBody = await request.json()
     const rawProviderType = rawBody?.providerType === 'saml' ? 'saml' : 'oidc'

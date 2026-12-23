@@ -11,8 +11,7 @@ import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { getBillingGateState } from '@/lib/billing/settings'
 import { withSubscriptionAdmission } from '@/lib/organization/admission'
 import * as images from '@/lib/uploads/contexts/profile-images'
-import { handleAuthRequest } from '@/app/api/auth/[...all]/route'
-import { GET as listSso } from '@/app/api/auth/sso/providers/route'
+import { GET, POST } from '@/app/api/auth/[...all]/route'
 import { POST as registerSso } from '@/app/api/auth/sso/register/route'
 import { PUT } from '@/app/api/organizations/[id]/route'
 import { auth, createProfileAuth } from './auth'
@@ -45,6 +44,9 @@ const { tables, resolveDefinitions, registerClient, origin } = vi.hoisted(() => 
 
 vi.mock('@/lib/billing/core/organization', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/billing/core/organization')>()),
+  hasOrganizationMembership: vi.fn(async (userId: string) =>
+    tables.member.some((row) => row.userId === userId)
+  ),
   isOrganizationOwnerOrAdmin: async (userId: string, organizationId: string) =>
     tables.member.some(
       (row) =>
@@ -90,15 +92,15 @@ vi.mock('@/lib/system-integrations/resolver', () => ({
 }))
 
 const password = 'test account password'
-function request(path: string, body?: object, cookie = '', intendedId?: string) {
-  return handleAuthRequest(
+function request(path: string, body?: object, cookie = '') {
+  const handler = body ? POST : GET
+  return handler(
     new Request(`${origin}/api/auth${path}`, {
       method: body ? 'POST' : 'GET',
       headers: {
         origin,
         cookie,
         ...(body ? { 'content-type': 'application/json' } : {}),
-        ...(intendedId && { 'x-sso-organization-id': intendedId }),
       },
       body: body ? JSON.stringify(body) : undefined,
     })
@@ -430,7 +432,7 @@ describe('Organization and SSO access', () => {
     const role = userId === 'a' ? 'owner' : 'admin'
     const team = { id, slug: id, name: id, logo: `/${id}.png`, updatedAt: new Date(0) }
     tables.organization.push({ ...team, createdAt: new Date(0) })
-    tables.member.push({ id, organizationId: id, userId, role })
+    if (method !== 'create') tables.member.push({ id, organizationId: id, userId, role })
     vi.mocked(getBillingGateState).mockResolvedValue({
       billingEnabled: true,
       stripeConfigured: true,
@@ -446,11 +448,7 @@ describe('Organization and SSO access', () => {
       lock: create ? `1910620201:${userId}` : `1910620202:${id}`,
       write: (slug: string) =>
         create
-          ? request(
-              '/organization/create',
-              { ...fields, slug, keepCurrentActiveOrganization: true },
-              cookie
-            )
+          ? request('/organization/create', { ...fields, slug }, cookie)
           : put(id, cookie, JSON.stringify({ ...fields, slug: ` ${slug} ` })),
     }
   }
@@ -527,7 +525,9 @@ describe('Organization and SSO access', () => {
           expect(tables.organization).toContainEqual(expect.objectContaining(writer.team))
       }
       expect(tables.organization).toHaveLength(winner.create ? 3 : 2)
-      expect(tables.member).toHaveLength(winner.create ? 3 : 2)
+      expect(tables.member).toHaveLength(
+        [first, second].filter((writer) => !writer.create || writer === winner).length
+      )
       if (winner.create) {
         expect(tables.member).toContainEqual(
           expect.objectContaining({
@@ -562,7 +562,7 @@ describe('Organization and SSO access', () => {
   it('rejects malformed or invalid input before admission and keeps personal updates user-only', async () => {
     const { cookie, team } = await claimant('create', 'a')
     const malformed = () =>
-      handleAuthRequest(
+      POST(
         new Request(`${origin}/api/auth/organization/create`, {
           method: 'POST',
           headers: { cookie, origin, 'content-type': 'application/json' },
@@ -617,79 +617,32 @@ describe('Organization and SSO access', () => {
     expect(cleanup).not.toHaveBeenCalled()
   })
 
-  it('checks slug availability and creates a second team with its owner while keeping the active team', async () => {
-    expect(auth.options.plugins.find((plugin) => plugin.id === 'organization')).toMatchObject({
-      options: { membershipLimit: 50 },
-    })
+  it('checks the signed-in user’s membership and commits the first team with its active owner', async () => {
     const cookie = await ssoSession('member')
     const slug = 'example'
-    const check = () => request('/organization/check-slug', { slug }, cookie)
-    const body = { name: 'Example', slug, keepCurrentActiveOrganization: true }
-    const create = (cookie = '') => request('/organization/create', body, cookie)
+    const create = (cookie = '') =>
+      request('/organization/create', { name: 'Example', slug }, cookie)
     expect((await create()).status).toBe(401)
     const gate = vi.mocked(getBillingGateState)
+    gate.mockResolvedValue({ billingEnabled: true, stripeConfigured: true })
+    expect((await create(cookie)).status).toBe(403)
+    tables.member.length = 0
+    tables.session[0].activeOrganizationId = null
     gate.mockResolvedValueOnce({ billingEnabled: false, stripeConfigured: true })
     expect((await create(cookie)).status).toBe(403)
-    gate.mockResolvedValue({ billingEnabled: true, stripeConfigured: true })
-    expect(await (await check()).json()).toEqual({ status: true })
     commit.mockImplementationOnce(() => {
       throw new Error('Commit failed')
     })
     await expect(create(cookie)).rejects.toThrow('Commit failed')
     expect(tables.organization).toHaveLength(0)
-    expect(tables.member).toHaveLength(1)
+    expect(tables.member).toHaveLength(0)
+    expect(tables.session[0].activeOrganizationId).toBeNull()
     const created = await create(cookie)
     expect(created.status).toBe(200)
     const { id } = await created.json()
-    expect(await (await check()).json()).toMatchObject({ code: 'ORGANIZATION_SLUG_ALREADY_TAKEN' })
-    expect(await (await create(cookie)).json()).toMatchObject({
-      code: 'ORGANIZATION_ALREADY_EXISTS',
-    })
-    expect(tables.session[0].activeOrganizationId).toBe('org-a')
+    expect(tables.session[0].activeOrganizationId).toBe(id)
     expect(tables.organization).toMatchObject([{ id, slug }])
-    expect(tables.member).toMatchObject([
-      { organizationId: 'org-a', userId: 'sso-user', role: 'member' },
-      { organizationId: id, userId: 'sso-user', role: 'owner' },
-    ])
-  })
-
-  it('lists all 100 memberships and the newly created 101st team without changing active team', async () => {
-    const cookie = await signIn('viewer')
-    const createdAt = new Date()
-    const ids = Array.from({ length: 100 }, (_, i) => `org-${i}`)
-    const other = { userId: 'other', role: 'member', createdAt }
-    tables.user.push({ ...tables.user[0], id: other.userId, email: 'other@example.test' })
-    for (const id of [...ids, 'private']) {
-      tables.organization.push({ id, name: id, slug: id, createdAt })
-      const userId = id === 'private' ? other.userId : 'viewer'
-      tables.member.push({ id, userId, organizationId: id, role: 'member', createdAt })
-    }
-    tables.session[0].activeOrganizationId = ids[0]
-    const get = (path: string) => request(`/organization/${path}`, undefined, cookie)
-    const list = async () => {
-      const teams: { id: string }[] = await (await get('list')).json()
-      return teams.map(({ id }) => id).sort()
-    }
-    expect(await list()).toEqual([...ids].sort())
-    vi.mocked(getBillingGateState).mockResolvedValue({
-      billingEnabled: true,
-      stripeConfigured: true,
-    })
-    const created = await request(
-      '/organization/create',
-      { name: 'New', slug: 'new', keepCurrentActiveOrganization: true },
-      cookie
-    )
-    expect(created.status).toBe(200)
-    const { id } = await created.json()
-    expect(await list()).toEqual([...ids, id].sort())
-    expect(tables.session[0].activeOrganizationId).toBe(ids[0])
-
-    tables.member.push({ ...other, id: 'second', organizationId: id })
-    const page = await (await get(`list-members?organizationId=${id}&limit=1`)).json()
-    expect(page.total).toBe(2)
-    expect(page.members).toHaveLength(1)
-    expect((await get('list-members?organizationId=private')).status).toBe(403)
+    expect(tables.member).toMatchObject([{ organizationId: id, userId: 'sso-user', role: 'owner' }])
   })
 
   it('reserves managed OAuth IDs on the native SSO registration endpoint', async () => {
@@ -706,15 +659,14 @@ describe('Organization and SSO access', () => {
         domain: 'example.com',
         oidcConfig: { clientId: 'client', clientSecret: 'secret' },
       },
-      cookie,
-      'org-a'
+      cookie
     )
     expect(result.status).toBe(422)
     expect(outgoing).not.toHaveBeenCalled()
     expect(tables.ssoProvider).toEqual([])
   })
 
-  it('binds native registration to the intended team and enforces provider and domain limits', async () => {
+  it('binds native registration to the active team and enforces provider and domain limits', async () => {
     const cookie = await ssoSession()
     const issuer = 'https://idp.example.com'
     const providerId = 'a'.repeat(44)
@@ -722,8 +674,7 @@ describe('Organization and SSO access', () => {
     const register = (
       id: string,
       domain = ' EXAMPLE.com, Example.org,example.com, ',
-      organizationId = 'org-a',
-      intent = 'org-a'
+      organizationId = 'org-a'
     ) =>
       request(
         '/sso/register',
@@ -741,12 +692,9 @@ describe('Organization and SSO access', () => {
             skipDiscovery: true,
           },
         },
-        cookie,
-        intent
+        cookie
       )
     expect((await register(providerId, undefined, 'org-b')).status).toBe(409)
-    expect((await register(providerId, undefined, 'org-a', 'org-b')).status).toBe(409)
-    expect((await register(providerId, undefined, 'org-a', '')).status).toBe(400)
     expect(tables.ssoProvider).toEqual([])
     expect((await register(providerId)).status).toBe(200)
     expect(tables.ssoProvider[0].domain).toBe('example.com,example.org')
@@ -779,15 +727,13 @@ describe('Organization and SSO access', () => {
     syncBuiltinESMExports()
     const body = { providerId: 'okta' }
     for (const path of ['/sso/request-domain-verification', '/sso/verify-domain']) {
-      const call = () => request(path, body, cookie, 'org-a')
+      const call = () => request(path, body, cookie)
       expect((await request(path, body)).status).toBe(401)
       tables.session[0].activeOrganizationId = null
       expect((await call()).status).toBe(400)
       tables.session[0].activeOrganizationId = 'org-b'
-      expect((await call()).status).toBe(409)
-      expect((await request(path, body, cookie, 'org-b')).status).toBe(404)
+      expect((await call()).status).toBe(404)
       tables.session[0].activeOrganizationId = 'org-a'
-      expect((await request(path, body, cookie)).status).toBe(400)
       tables.member[0].role = 'member'
       expect((await call()).status).toBe(403)
       tables.member[0].role = 'admin'
@@ -799,10 +745,10 @@ describe('Organization and SSO access', () => {
     }
     expect(txt).not.toHaveBeenCalled()
     expect(tables.verification).toEqual([])
-    const token = await request('/sso/request-domain-verification', body, cookie, 'org-a')
+    const token = await request('/sso/request-domain-verification', body, cookie)
     expect(token.status).toBe(201)
     txt.mockResolvedValue([[(await token.json()).domainVerificationToken]])
-    expect((await request('/sso/verify-domain', body, cookie, 'org-a')).status).toBe(204)
+    expect((await request('/sso/verify-domain', body, cookie)).status).toBe(204)
     expect(txt).toHaveBeenCalledWith('_better-auth-token-okta.example.test')
     expect(tables.ssoProvider[0].domainVerified).toBe(true)
   })
@@ -817,13 +763,8 @@ describe('Organization and SSO access', () => {
       tables.session[0].activeOrganizationId = 'org-b'
       const stale = await request('/get-session', undefined, cached)
       expect((await stale.json()).session.activeOrganizationId).toBe('org-a')
-      const headers = { cookie: cached, 'x-sso-organization-id': 'org-a' }
-      expect((await listSso(new NextRequest(origin, { headers }))).status).toBe(409)
-      expect((await registerSso(new NextRequest(origin, { method: 'POST', headers }))).status).toBe(
-        409
-      )
       for (const path of ['/sso/request-domain-verification', '/sso/verify-domain']) {
-        expect((await request(path, { providerId: 'okta' }, cached, 'org-a')).status).toBe(409)
+        expect((await request(path, { providerId: 'okta' }, cached)).status).toBe(403)
       }
     } finally {
       options.session = original
@@ -862,7 +803,6 @@ describe('Organization and SSO access', () => {
             origin,
             cookie,
             'content-type': 'application/json',
-            'x-sso-organization-id': 'org-a',
           },
           body: JSON.stringify({
             providerId: 'okta',
@@ -875,7 +815,7 @@ describe('Organization and SSO access', () => {
         })
       )
       expect(discovery).toHaveBeenCalledOnce()
-      expect(response.status).toBe(change === 'team' ? 409 : 403)
+      expect(response.status).toBe(403)
       expect(tables.ssoProvider).toEqual([])
     }
   )
@@ -962,15 +902,14 @@ describe('Organization and SSO access', () => {
       expect(callback.headers.get('location')).toBe('/workspace')
       const session = await request('/get-session', undefined, cookies(callback))
       expect((await session.json()).user.id).toBe(userId)
-      if (scenario === 'member elsewhere without billing')
+      if (scenario.startsWith('member elsewhere'))
         expect(getOrganizationSubscription).not.toHaveBeenCalled()
       else
         expect(getOrganizationSubscription).toHaveBeenCalledExactlyOnceWith(
           organizationId,
-          expect.anything(),
-          'admission'
+          expect.anything()
         )
-      if (scenario === 'ineligible' || scenario === 'full') {
+      if (scenario !== 'eligible') {
         expect(tables.member).toEqual(previousMembers)
         return
       }

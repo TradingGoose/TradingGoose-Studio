@@ -3,7 +3,6 @@ import { useLocale, useTranslations } from 'next-intl'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { MemberUsageData } from '@/lib/billing/core/organization'
 import { canTierEditUsageLimit } from '@/lib/billing/tier-summary'
-import { isOrganizationAdminRole } from '@/lib/organization/access'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
 import {
   UsageLimit,
@@ -86,6 +85,7 @@ export function TeamUsage({ organizationId, viewerRole }: TeamUsageProps) {
     viewerRole === 'owner' &&
     organizationBillingPayload.userRole === 'owner' &&
     !resolvePayment &&
+    organizationBillingPayload.subscriptionTier?.usageScope === 'pooled' &&
     canTierEditUsageLimit(organizationBillingPayload.subscriptionTier)
 
   return (
@@ -101,7 +101,7 @@ export function TeamUsage({ organizationId, viewerRole }: TeamUsageProps) {
         seatsText={copy('seatsText', { count: totalSeats })}
         current={currentUsage}
         limit={currentCap}
-        status={resolvePayment ? undefined : status}
+        status={currentCap > 0 && !resolvePayment ? status : undefined}
         percentUsed={percentUsed}
         rightContent={
           canEditUsageLimit ? (
@@ -128,8 +128,8 @@ export function TeamUsage({ organizationId, viewerRole }: TeamUsageProps) {
         </p>
       )}
       {organizationBillingPayload.subscriptionTier?.usageScope === 'individual' &&
-        isOrganizationAdminRole(viewerRole) &&
-        isOrganizationAdminRole(organizationBillingPayload.userRole) && (
+        ['owner', 'admin'].includes(viewerRole) &&
+        ['owner', 'admin'].includes(organizationBillingPayload.userRole) && (
           <dl aria-label={copy('titles.organizationUsage')} className='space-y-3'>
             {organizationBillingPayload.members.map((actor: MemberUsageData) => (
               <div key={actor.userId} className='flex items-center justify-between gap-3 text-sm'>

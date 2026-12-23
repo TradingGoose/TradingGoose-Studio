@@ -264,12 +264,10 @@ function mockAcceptance(expiresAt = new Date(Date.now() + 60_000), afterLock?: (
                 return {
                   where(condition: SQL) {
                     const { sql, params } = new PgDialect().sqlToQuery(condition)
-                    expect(sql).toContain(
-                      '"member"."user_id" = $1 and "member"."organization_id" = $2'
-                    )
-                    expect(params).toEqual([id, 'org'])
-                    const organizationId = id === 'existing' ? 'org' : 'other'
-                    return organizationId === params[1] ? [{ id }] : []
+                    expect(sql).toBe('"member"."user_id" = $1')
+                    expect(params).toEqual([id])
+                    if (id === 'existing') return [{ organizationId: 'org' }]
+                    return id === 'other' ? [{ organizationId: 'other' }] : []
                   },
                 }
               if (table === workspaceInvitation)
@@ -328,7 +326,7 @@ function mockAcceptance(expiresAt = new Date(Date.now() + 60_000), afterLock?: (
   return { accept, decisions, linked, ledger }
 }
 
-it('rolls back a second-team acceptance on grant failure and commits its linked access once', async () => {
+it('rolls back acceptance on grant failure and commits its linked access once', async () => {
   const { accept, decisions, linked, ledger } = mockAcceptance()
   f.grant.mockRejectedValueOnce(new Error('Grant failed'))
   expect((await accept('a')).status).toBe(500)
@@ -357,6 +355,16 @@ it('rolls back linked access and keeps the invitation pending at the native memb
   expect(await response.json()).toMatchObject({ code })
   expect([members, pending, decisions.size, linked.size]).toEqual([1, 2, 0, 0])
   expect(ledger).not.toHaveBeenCalled()
+})
+
+it('rejects membership in a second team before granting access or adding a seat', async () => {
+  const { accept, decisions, linked, ledger } = mockAcceptance()
+  expect((await accept('other')).status).toBe(409)
+  expect(decisions.get('other')).toBe('rejected')
+  expect(linked.size).toBe(0)
+  expect(ledger).not.toHaveBeenCalled()
+  expect(f.grant).not.toHaveBeenCalled()
+  expect(f.addMember).not.toHaveBeenCalled()
 })
 
 it('rejects a duplicate membership before applying linked grants', async () => {

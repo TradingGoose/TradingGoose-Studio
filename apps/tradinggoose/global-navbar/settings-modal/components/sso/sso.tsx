@@ -1,16 +1,17 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
 import { Check, ChevronDown, Copy, Eye, EyeOff } from 'lucide-react'
 import { Alert, AlertDescription, Button, Input, Label } from '@/components/ui'
 import { Skeleton } from '@/components/ui/skeleton'
-import { client } from '@/lib/auth-client'
+import { client, useSession } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
+import { getOrganizationAccessState } from '@/lib/organization/access'
+import { getUserRole } from '@/lib/organization/helpers'
 import { normalizeSsoDomains } from '@/lib/sso/domains'
 import { getBaseUrl } from '@/lib/urls/utils'
 import { cn } from '@/lib/utils'
-import { organizationKeys, useSsoOrganizations } from '@/hooks/queries/organization'
+import { useOrganizationBilling, useOrganizations } from '@/hooks/queries/organization'
 
 const logger = createLogger('SSO')
 
@@ -58,7 +59,6 @@ const SSO_PROVIDER_IDS = [
 ]
 
 interface SSOProvider {
-  organizationId: string
   id: string
   providerId: string
   domain: string
@@ -93,157 +93,11 @@ const initialForm = {
 }
 
 export function SSO() {
-  const { data: session, isPending, refetch } = client.useSession()
-  const { organizations, isLoading } = useSsoOrganizations({ enabled: Boolean(session) })
-  if (isPending || (isLoading && !organizations.length)) return <SsoSkeleton />
-  if (!session || !organizations.length) return null
-  return (
-    <SsoTeams
-      key={session.session.id}
-      teams={organizations}
-      isLoading={isLoading}
-      activeId={session.session.activeOrganizationId}
-      refetchSession={refetch}
-    />
-  )
-}
-
-function SsoTeams({
-  teams,
-  isLoading,
-  activeId,
-  refetchSession,
-}: {
-  teams: { id: string; name: string }[]
-  isLoading: boolean
-  activeId?: string | null
-  refetchSession: ReturnType<typeof client.useSession>['refetch']
-}) {
-  const queryClient = useQueryClient()
-  const [choice, setChoice] = useState(() => ({
-    id: activeId ?? '',
-    activate: false,
-  }))
-  const [confirmed, setConfirmed] = useState('')
-  const [error, setError] = useState('')
-  const selected = teams.some((team) => team.id === choice.id) ? choice.id : ''
-  const waitingForDefault =
-    !selected && isLoading && !choice.activate && !confirmed && choice.id === activeId
-  const confirming = useRef('')
-  useEffect(() => {
-    if (confirming.current && confirming.current !== activeId) {
-      setConfirmed('')
-      setChoice({ id: '', activate: false })
-    }
-  }, [activeId])
-
-  const { mutateAsync: activate } = useMutation({
-    scope: { id: 'sso-team' },
-    mutationFn: async ({
-      organizationId,
-      stale,
-    }: {
-      organizationId: string
-      stale: () => boolean
-    }) => {
-      if (stale()) return
-      const { data, error } = await client.organization.setActive({ organizationId })
-      void queryClient.invalidateQueries({ queryKey: organizationKeys.all })
-      if (error || data?.id !== organizationId) throw new Error('Could not activate this team.')
-      // Supersede older hook reads before Better Auth's delayed setActive signal.
-      if (!stale()) void refetchSession({ query: { disableCookieCache: true } })
-    },
-  })
-
-  useEffect(() => {
-    if (!selected) {
-      if (choice.id && !waitingForDefault) {
-        setConfirmed('')
-        setChoice({ id: '', activate: false })
-      }
-      return
-    }
-    let stale = false
-    async function confirm() {
-      try {
-        if (choice.activate) await activate({ organizationId: selected, stale: () => stale })
-        if (stale) return
-        confirming.current = selected
-        const { data } = await client.getSession({ query: { disableCookieCache: true } })
-        if (data?.session.activeOrganizationId !== selected)
-          throw new Error('The active team changed. Select a team to continue.')
-        if (!stale) setConfirmed(selected)
-      } catch (error) {
-        if (stale) return
-        setChoice({ id: '', activate: false })
-        setError(error instanceof Error ? error.message : 'Could not confirm this team.')
-      }
-    }
-    void confirm()
-    return () => {
-      stale = true
-      confirming.current = ''
-    }
-  }, [activate, choice, selected, waitingForDefault])
-
-  return (
-    <div className='flex h-full flex-col'>
-      <div className='space-y-2 px-6 py-4'>
-        <Label htmlFor='sso-team'>Team</Label>
-        <select
-          id='sso-team'
-          className='w-full rounded-md border border-input bg-background px-3 py-2 text-sm'
-          value={selected}
-          onChange={(event) => {
-            setError('')
-            setConfirmed('')
-            setChoice({ id: event.target.value, activate: true })
-          }}
-        >
-          <option disabled value=''>
-            Select a team
-          </option>
-          {teams.map(({ id, name }) => (
-            <option key={id} value={id}>
-              {name}
-            </option>
-          ))}
-        </select>
-        {error && (
-          <Alert variant='destructive'>
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-      </div>
-      {selected &&
-        (confirmed === selected && confirmed === activeId ? (
-          <SsoManagement key={confirmed} organizationId={confirmed} />
-        ) : (
-          <SsoSkeleton />
-        ))}
-    </div>
-  )
-}
-
-async function loadProviders(organizationId: string): Promise<SSOProvider[]> {
-  const response = await fetch('/api/auth/sso/providers', {
-    headers: { 'x-sso-organization-id': organizationId },
-  })
-  if (!response.ok) {
-    const data = await response.json().catch(() => null)
-    throw new Error(
-      data?.details || data?.error || response.statusText || 'Failed to load SSO providers'
-    )
-  }
-  const data = await response.json()
-  return data.providers.filter(
-    (provider: SSOProvider) => provider.organizationId === organizationId
-  )
-}
-
-function SsoManagement({ organizationId }: { organizationId: string }) {
-  const headers = { 'x-sso-organization-id': organizationId }
-  const mounted = useRef(false)
+  const { data: session } = useSession()
+  const { data: organizationsData } = useOrganizations()
+  const activeOrganization = organizationsData?.activeOrganization
+  const activeOrganizationId = activeOrganization?.id
+  const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId || '')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [providerLoadError, setProviderLoadError] = useState<string | null>(null)
@@ -252,6 +106,7 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
   const [providers, setProviders] = useState<SSOProvider[]>([])
   const [verificationTokens, setVerificationTokens] = useState<Record<string, string>>({})
   const [isLoadingProviders, setIsLoadingProviders] = useState(true)
+  const [showConfigForm, setShowConfigForm] = useState(false)
 
   const [formData, setFormData] = useState(initialForm)
 
@@ -270,27 +125,105 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
   })
   const [showErrors, setShowErrors] = useState(false)
 
+  const userEmail = session?.user?.email
+  const userRole = getUserRole(activeOrganization, userEmail)
+  const isOwner = userRole === 'owner'
+  const isAdmin = userRole === 'admin'
+  const organizationAccess = getOrganizationAccessState({
+    billingEnabled:
+      organizationBillingData?.billingEnabled ??
+      organizationsData?.billingData?.data?.billingEnabled ??
+      true,
+    hasOrganization: Boolean(activeOrganizationId),
+    isOrganizationAdmin: isOwner || isAdmin,
+    organizationTier: organizationBillingData?.subscriptionTier,
+  })
+  const shouldFetchProviders = Boolean(activeOrganizationId && organizationAccess.canConfigureSso)
+
   useEffect(() => {
-    mounted.current = true
-    let stale = false
-    loadProviders(organizationId)
-      .then((data) => {
-        if (!stale) setProviders(data)
-      })
-      .catch((error) => {
-        if (!stale)
-          setProviderLoadError(
-            error instanceof Error ? error.message : 'Failed to load SSO providers'
+    let cancelled = false
+
+    const fetchProviders = async () => {
+      if (!shouldFetchProviders) {
+        setProviders([])
+        setProviderLoadError(null)
+        setIsLoadingProviders(false)
+        return
+      }
+
+      try {
+        setIsLoadingProviders(true)
+        const response = await fetch('/api/auth/sso/providers')
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => null)
+          throw new Error(
+            errorData?.details ||
+              errorData?.error ||
+              response.statusText ||
+              'Failed to load SSO providers'
           )
-      })
-      .finally(() => {
-        if (!stale) setIsLoadingProviders(false)
-      })
-    return () => {
-      mounted.current = false
-      stale = true
+        }
+
+        const data = await response.json()
+        if (!cancelled) {
+          setProviders(data.providers || [])
+          setProviderLoadError(null)
+        }
+      } catch (error) {
+        logger.error('Failed to fetch SSO providers', { error })
+        if (!cancelled) {
+          setProviders([])
+          setProviderLoadError(
+            error instanceof Error ? error.message : 'Failed to load SSO provider configuration'
+          )
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingProviders(false)
+        }
+      }
     }
-  }, [organizationId])
+
+    fetchProviders()
+
+    return () => {
+      cancelled = true
+    }
+  }, [activeOrganizationId, shouldFetchProviders])
+
+  if (!activeOrganization) {
+    return (
+      <div className='flex h-full items-center justify-center p-6'>
+        <Alert>
+          <AlertDescription>
+            You must be part of an organization to configure Single Sign-On.
+          </AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
+
+  if (!organizationAccess.canManageOrganization) {
+    return (
+      <div className='flex h-full items-center justify-center p-6'>
+        <Alert>
+          <AlertDescription>
+            Only organization owners and admins can configure Single Sign-On settings.
+          </AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
+
+  if (!organizationAccess.canConfigureSso) {
+    return (
+      <div className='flex h-full items-center justify-center p-6'>
+        <Alert>
+          <AlertDescription>Single Sign-On is not enabled for this billing tier.</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
 
   const validateProviderId = (value: string): string[] => {
     const out: string[] = []
@@ -437,7 +370,6 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
       const response = await fetch('/api/auth/sso/register', {
         method: 'POST',
         headers: {
-          ...headers,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(requestBody),
@@ -449,7 +381,6 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
       }
 
       const result = await response.json()
-      if (!mounted.current) return
       logger.info('SSO provider configured', { providerId: result.providerId })
 
       setFormData(initialForm)
@@ -458,7 +389,21 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
         [result.providerId]: result.domainVerificationToken,
       }))
 
-      setProviders(await loadProviders(organizationId))
+      const providersResponse = await fetch('/api/auth/sso/providers')
+      if (!providersResponse.ok) {
+        const errorData = await providersResponse.json().catch(() => null)
+        throw new Error(
+          errorData?.details ||
+            errorData?.error ||
+            providersResponse.statusText ||
+            'Failed to reload SSO providers'
+        )
+      }
+
+      const providersData = await providersResponse.json()
+      setProviders(providersData.providers || [])
+
+      setShowConfigForm(false)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error occurred'
       setError(message)
@@ -473,17 +418,14 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
     setIsLoading(true)
     try {
       if (requestToken) {
-        const { data, error } = await client.sso.requestDomainVerification({
-          providerId,
-          fetchOptions: { headers },
-        })
+        const { data, error } = await client.sso.requestDomainVerification({ providerId })
         if (error) throw new Error(error.message || 'Unable to request a verification token.')
         setVerificationTokens((tokens) => ({
           ...tokens,
           [providerId]: data.domainVerificationToken,
         }))
       } else {
-        const { error } = await client.sso.verifyDomain({ providerId, fetchOptions: { headers } })
+        const { error } = await client.sso.verifyDomain({ providerId })
         if (error) throw new Error(error.message || 'Unable to verify the DNS record.')
         setProviders((current) =>
           current.map((provider) =>
@@ -555,9 +497,12 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
     )
   }
 
+  const hasProviders = providers.length > 0
+  const showStatus = hasProviders && !showConfigForm
+
   return (
-    <div className='flex min-h-0 flex-col'>
-      <div className='overflow-y-auto px-6 pb-4'>
+    <div className='flex h-full flex-col'>
+      <div className='flex-1 overflow-y-auto px-6 pt-4 pb-4'>
         <div className='space-y-6'>
           {error && (
             <Alert variant='destructive' className='rounded-sm'>
@@ -565,7 +510,7 @@ function SsoManagement({ organizationId }: { organizationId: string }) {
             </Alert>
           )}
 
-          {providers.length > 0 ? (
+          {showStatus ? (
             // SSO Provider Status View
             <div className='space-y-4'>
               {providers.map((provider) => (

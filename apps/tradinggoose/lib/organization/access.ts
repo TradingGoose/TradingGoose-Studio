@@ -5,10 +5,6 @@ type OrganizationAccessTier = {
   canConfigureSso?: boolean | null
 }
 
-export function isOrganizationAdminRole(role: string | null) {
-  return role === 'owner' || role === 'admin'
-}
-
 export function isOrganizationSsoEnabled(
   billingEnabled: boolean,
   tier: OrganizationAccessTier | null | undefined
@@ -22,7 +18,7 @@ export function getOrganizationAccessState(input: {
   isOrganizationAdmin: boolean
   organizationTier?: OrganizationAccessTier | null
 }) {
-  const canCreateOrganization = input.billingEnabled
+  const canCreateOrganization = !input.hasOrganization && input.billingEnabled
   const canConfigureSso =
     input.hasOrganization &&
     input.isOrganizationAdmin &&

@@ -1,7 +1,7 @@
 import { db, ssoProvider } from '@tradinggoose/db'
 import { APIError } from 'better-auth/api'
 import { eq } from 'drizzle-orm'
-import { type NextRequest, NextResponse } from 'next/server'
+import { NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
 import { requireSsoOrganization } from '@/lib/sso/management'
@@ -23,9 +23,9 @@ function getProviderType(provider: {
   return 'oidc'
 }
 
-export async function GET(request: NextRequest) {
+export async function GET() {
   try {
-    const session = await getSession(request.headers, { disableCookieCache: true })
+    const session = await getSession()
 
     if (!session?.user?.id) {
       const results = await db
@@ -47,10 +47,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ providers })
     }
 
-    const activeOrganizationId = await requireSsoOrganization(
-      session,
-      request.headers.get('x-sso-organization-id')
-    )
+    const activeOrganizationId = await requireSsoOrganization(session)
 
     const results = await db
       .select({

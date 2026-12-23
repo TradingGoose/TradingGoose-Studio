@@ -6,13 +6,7 @@ import type React from 'react'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import messages from '@/i18n/messages/en.json'
 
-const organization = {
-  getFullOrganization: vi.fn(async () => ({ data: { id: 'A' } })),
-  getInvitation: vi.fn(),
-  setActive: vi.fn(),
-}
 const mockPush = vi.fn()
 const mockFetch = vi.fn()
 const mockSearchParamsValues = {
@@ -23,8 +17,14 @@ const mockSearchParamsValues = {
 const mockSearchParams = {
   get: (key: string) => mockSearchParamsValues[key as keyof typeof mockSearchParamsValues] ?? null,
 }
-const session = { user: { id: 'user-1' }, session: { activeOrganizationId: 'A' } }
-const mockSession = { data: session as typeof session | null, isPending: false }
+const mockSession = {
+  data: {
+    user: {
+      id: 'user-1',
+    },
+  } as { user: { id: string } } | null,
+  isPending: false,
+}
 const mockInvitationResponse = {
   ok: true,
   json: vi.fn(async () => ({
@@ -34,7 +34,6 @@ const mockInvitationResponse = {
 let mockInviteId = 'invitation-1'
 let lastStatusCardProps: {
   type?: string
-  description?: string
   actions?: Array<{
     label: string
     onClick: () => void | Promise<void>
@@ -55,8 +54,21 @@ vi.mock('@/i18n/navigation', () => ({
 }))
 
 vi.mock('@/lib/auth-client', () => ({
-  client: { organization },
+  client: {
+    organization: {
+      getFullOrganization: vi.fn(),
+      getInvitation: vi.fn(),
+      setActive: vi.fn(),
+    },
+  },
   useSession: () => mockSession,
+}))
+
+vi.mock('@/lib/logs/console/logger', () => ({
+  createLogger: () => ({
+    error: vi.fn(),
+    warn: vi.fn(),
+  }),
 }))
 
 vi.mock('@/app/invite/components', () => ({
@@ -69,7 +81,7 @@ vi.mock('@/app/invite/components', () => ({
   },
 }))
 
-describe('Invite page acceptance', () => {
+describe('Invite page workspace acceptance', () => {
   let container: HTMLDivElement
   let root: Root
   const reactActEnvironment = globalThis as typeof globalThis & {
@@ -81,7 +93,11 @@ describe('Invite page acceptance', () => {
     vi.resetModules()
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
     mockInviteId = 'invitation-1'
-    mockSession.data = session
+    mockSession.data = {
+      user: {
+        id: 'user-1',
+      },
+    }
     mockSession.isPending = false
     mockSearchParamsValues.error = null
     mockSearchParamsValues.new = null
@@ -108,68 +124,9 @@ describe('Invite page acceptance', () => {
       })
     }
     container?.remove()
-    vi.useRealTimers()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
     reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
-  })
-
-  it.each([
-    [200, {}, null],
-    [403, { error: 'Invitation recipient mismatch' }, 'email-mismatch'],
-    [403, { code: 'ORGANIZATION_MEMBERSHIP_LIMIT_REACHED' }, 'member-limit'],
-    [400, { error: 'expired' }, 'expired'],
-    [400, { error: 'Invitation already processed' }, 'already-processed'],
-    [400, { error: 'You are already a member of this organization' }, 'already-member'],
-    [404, { error: 'Invitation not found' }, 'invalid-invitation'],
-  ] as const)('accepts team B from team A only on success (%i %j)', async (status, body, code) => {
-    const Invite = (await import('./invite')).default
-    const cache = (await import('@/app/query-provider')).getQueryClient()
-    const key = (await import('@/hooks/queries/organization')).organizationKeys.lists()
-    cache.setQueryData(key, { organizations: [], billingEnabled: true })
-    mockFetch.mockResolvedValueOnce(new Response(null, { status: 404 }))
-    organization.getInvitation.mockResolvedValueOnce({
-      data: { organizationId: 'B', organizationName: 'Design' },
-    })
-    await act(async () => root.render(<Invite />))
-    expect(organization.getInvitation).toHaveBeenCalledExactlyOnceWith({
-      query: { id: mockInviteId },
-    })
-    expect(organization.getFullOrganization).not.toHaveBeenCalled()
-    expect(lastStatusCardProps?.description).toContain('Design')
-    expect(organization.setActive).not.toHaveBeenCalled()
-
-    vi.useFakeTimers()
-    mockFetch.mockResolvedValueOnce(Response.json(body, { status }))
-    await act(async () => lastStatusCardProps?.actions?.[0].onClick())
-    expect(mockFetch).toHaveBeenLastCalledWith(
-      '/api/organizations/B/invitations/invitation-1',
-      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ status: 'accepted' }) })
-    )
-    vi.advanceTimersByTime(2000)
-    expect(cache.getQueryState(key)?.isInvalidated).toBe(!code)
-    cache.clear()
-    if (code) {
-      expect(lastStatusCardProps?.description).toBe(messages.invite.errors[code])
-      expect(organization.setActive).not.toHaveBeenCalled()
-      expect(mockPush).not.toHaveBeenCalled()
-    } else {
-      expect(organization.setActive).toHaveBeenCalledExactlyOnceWith({ organizationId: 'B' })
-      expect(lastStatusCardProps?.type).toBe('success')
-      expect(mockPush).toHaveBeenCalledExactlyOnceWith('/workspace')
-    }
-  })
-
-  it('keeps a native recipient mismatch from reaching acceptance', async () => {
-    const Invite = (await import('./invite')).default
-    mockFetch.mockResolvedValueOnce(new Response(null, { status: 404 }))
-    organization.getInvitation.mockResolvedValueOnce({
-      error: { code: 'YOU_ARE_NOT_THE_RECIPIENT_OF_THE_INVITATION' },
-    })
-    await act(async () => root.render(<Invite />))
-    expect(lastStatusCardProps?.description).toBe(messages.invite.errors['email-mismatch'])
-    expect(mockFetch).toHaveBeenCalledOnce()
-    expect(organization.setActive).not.toHaveBeenCalled()
   })
 
   it('navigates through the canonical workspace invitation API path for non-default locales', async () => {

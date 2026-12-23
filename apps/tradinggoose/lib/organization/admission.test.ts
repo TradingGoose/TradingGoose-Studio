@@ -124,25 +124,22 @@ it.each(['write', 'commit'])('never retries an admitted writer on %s failure', a
   expect(write).toHaveBeenCalledOnce()
 })
 
-it('admits one membership per organization and reuses each without consuming another seat', async () => {
+it('reuses the same membership and rejects a second organization', async () => {
   const { adapter } = await auth.$context
   const join = (organizationId: string) =>
     adapter.create({
       model: 'member',
       data: { userId: 'user', organizationId, role: 'member', createdAt: new Date() },
     })
-  for (const id of ['first', 'second']) {
-    const member = await join(id)
-    expect(member.organizationId).toBe(id)
-    await expect(join(id)).resolves.toEqual(member)
-  }
-  expect(tables.member).toHaveLength(2)
+  const first = await join('first')
+  await expect(join('first')).resolves.toEqual(first)
+  await expect(join('second')).rejects.toMatchObject({ status: 'FORBIDDEN' })
+  expect(tables.member).toEqual([first])
 })
 
 it('preserves a pending invitation before using native SSO membership admission', async () => {
   const { adapter } = await auth.$context
   const identity = { organizationId: 'org', userId: 'user', email: 'user@example.test' }
-  tables.member.push({ userId: identity.userId, organizationId: 'other' })
   const provision = () =>
     runWithRequestState(new WeakMap(), async () => {
       await ssoAdmission.set(identity)

@@ -26,12 +26,11 @@ vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: mockGetBillingGateState,
 }))
 
-async function billing(context: 'user' | 'organization' | 'navigation', status = 200, id?: string) {
+async function billing(context: 'user' | 'organization', status = 200) {
   const { GET } = await import('./route')
   const url = new URL('http://localhost:3000/api/billing')
   url.searchParams.set('context', context)
   if (context === 'organization') url.searchParams.set('id', 'org-1')
-  if (id) url.searchParams.set('id', id)
   const response = await GET(new NextRequest(url))
   expect(response.status).toBe(status)
   return response.json()
@@ -79,96 +78,6 @@ describe('/api/billing route', () => {
 
     mockGetSimplifiedBillingSummary.mockResolvedValue(personalSummary)
   })
-
-  const noTier = [null, null, null]
-  const noSubscription = [null, null, ...noTier]
-
-  it.each([0, 3, 101])('reads %i own memberships in one navigation query', async (count) => {
-    const organizations = Array.from({ length: count }, (_, i) => ({
-      id: `team-${i}`,
-      name: 'Design',
-      role: ['member', 'owner', 'admin'][i % 3],
-      canConfigureSso: false,
-    }))
-    const rows = organizations.map(({ id, name, role }) => [id, name, role, ...noSubscription])
-    query.mockResolvedValue({ rows })
-    expect(await billing('navigation', 200, count === 3 ? 'other-team' : undefined)).toEqual({
-      billingEnabled: true,
-      organizations,
-    })
-    expect(mockGetBillingGateState).toHaveBeenCalledOnce()
-    expect(query).toHaveBeenCalledOnce()
-    const [sql, params] = query.mock.calls[0]
-    expect(sql).toMatch(/^select /)
-    expect(params).toEqual(['organization', 'active', 'trialing', 'past_due', 'user-1'])
-    expect(sql).toContain(
-      'from "member" inner join "organization" on "member"."organization_id" = "organization"."id"'
-    )
-    expect(sql).toContain(
-      'left join "subscription" on ("subscription"."reference_id" = "organization"."id" and "subscription"."reference_type" = $1 and "subscription"."status" in ($2, $3, $4))'
-    )
-    expect(sql).toContain(
-      'left join "system_billing_tier" on ("system_billing_tier"."id" = "subscription"."billing_tier_id" and "system_billing_tier"."owner_type" = "subscription"."reference_type")'
-    )
-    expect(sql).toMatch(/where "member"\."user_id" = \$5 order by .*"subscription"\."id"$/)
-    expect(sql).not.toMatch(
-      /is_public|"system_billing_tier"\."status"|metadata|stripe|ledger|price|access_code|limit/
-    )
-    expect(mockGetSimplifiedBillingSummary).not.toHaveBeenCalled()
-    expect(mockGetOrganizationBillingData).not.toHaveBeenCalled()
-  })
-
-  it('denies anonymous navigation and propagates failed reads', async () => {
-    mockGetSession.mockResolvedValueOnce(null)
-    await billing('navigation', 401)
-    expect(query).not.toHaveBeenCalled()
-    expect(mockGetBillingGateState).not.toHaveBeenCalled()
-    query.mockRejectedValueOnce(new Error('read failed'))
-    await billing('navigation', 500)
-  })
-
-  it.each([
-    [true, true],
-    [false, true],
-    [false, false],
-  ])(
-    'selects entitled tiers for navigation with billing %s and Stripe %s',
-    async (billingEnabled, stripeConfigured) => {
-      mockGetSession.mockResolvedValue(activeTeamSession)
-      mockGetBillingGateState.mockResolvedValue({ billingEnabled, stripeConfigured })
-      const row = (id: string, scope: string, sso: boolean, start = 1, end = 30) => [
-        id,
-        id,
-        id === 'member' ? 'member' : 'admin',
-        new Date(2026, 0, start),
-        new Date(2026, 0, end),
-        'organization',
-        scope,
-        sso,
-      ]
-      query.mockResolvedValue({
-        rows: [
-          row('pool', 'individual', false, 1, 31),
-          row('pool', 'pooled', true),
-          row('end', 'individual', true),
-          row('end', 'individual', false, 1, 31),
-          ['start', 'start', 'admin', null, new Date('2027-02-01'), ...noTier],
-          row('start', 'individual', false),
-          row('start', 'individual', true, 2),
-          row('tie', 'pooled', false),
-          row('tie', 'pooled', true),
-          ['inactive', 'inactive', 'owner', ...noSubscription],
-          row('member', 'pooled', true),
-        ],
-      })
-      const { organizations } = await billing('navigation')
-      expect(
-        organizations
-          .filter((team: { canConfigureSso: boolean }) => team.canConfigureSso)
-          .map((team: { id: string }) => team.id)
-      ).toEqual(billingEnabled ? ['pool', 'start'] : ['pool', 'end', 'start', 'tie', 'inactive'])
-    }
-  )
 
   it('returns the personal billing summary for context=user even when the session is org-active', async () => {
     mockGetSession.mockResolvedValue(activeTeamSession)

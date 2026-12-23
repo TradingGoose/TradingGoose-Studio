@@ -31,6 +31,7 @@ import { authDatabase, nativeAuthDatabase } from '@/lib/auth/database'
 import { emailChangeDeliveryFailed, hashEmailChangeIdentifier } from '@/lib/auth/email-change'
 import { authorizeSubscriptionReference } from '@/lib/billing/authorization'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { hasOrganizationMembership } from '@/lib/billing/core/organization'
 import {
   ensureDefaultUserSubscription,
   getActiveSubscriptionForReference,
@@ -85,6 +86,7 @@ import {
   type SystemOAuthClientCredentials,
   setSystemOAuthClientIdForRequest,
 } from '@/lib/oauth/system-managed-config'
+import { getOrganizationAccessState } from '@/lib/organization/access'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
@@ -564,7 +566,18 @@ function organizationPlugin(
         },
       },
     },
-    allowUserToCreateOrganization: async () => (await getBillingGateState(store)).billingEnabled,
+    allowUserToCreateOrganization: async (user) => {
+      const [{ billingEnabled }, hasOrganization] = await Promise.all([
+        getBillingGateState(store),
+        hasOrganizationMembership(user.id, store),
+      ])
+
+      return getOrganizationAccessState({
+        billingEnabled,
+        hasOrganization,
+        isOrganizationAdmin: false,
+      }).canCreateOrganization
+    },
     organizationHooks: {
       ...organizationProfileImageHooks(),
       afterAddMember: onMemberChange,
@@ -718,8 +731,6 @@ export const auth = betterAuth({
     ...(env.NEXT_PUBLIC_SOCKET_URL ? [env.NEXT_PUBLIC_SOCKET_URL] : []),
   ],
   advanced: {
-    // Better Auth 1.7.16 lists memberships without a limit and otherwise stops at 100.
-    database: { defaultFindManyLimit: Number.MAX_SAFE_INTEGER },
     crossSubDomainCookies: { enabled: false },
   },
   database: authDatabase,
@@ -961,8 +972,7 @@ export const auth = betterAuth({
         ctx.path === '/sso/verify-domain'
       ) {
         const organizationId = await requireSsoOrganization(
-          await getAuthoritativeSessionFromCtx(ctx),
-          ctx.headers?.get('x-sso-organization-id') ?? null
+          await getAuthoritativeSessionFromCtx(ctx)
         )
         if (ctx.path === '/sso/register') {
           if (ctx.body?.organizationId !== organizationId) {
@@ -1157,7 +1167,7 @@ export function createProfileAuth(tx: OrganizationTransaction, leaving = false) 
   // The plugin's automatic member hook picks the first active row, regardless of tier rank.
   const onMemberChange: MemberChangeHook = async ({ organization }) => {
     if (!stripeClient || !organization.stripeCustomerId) return
-    const current = await getOrganizationSubscription(organization.id, tx, 'admission')
+    const current = await getOrganizationSubscription(organization.id, tx)
     if (!current?.stripeSubscriptionId) return
     const { metadata } = await lockUsageSubscription(tx, current.id)
     try {

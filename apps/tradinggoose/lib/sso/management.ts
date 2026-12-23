@@ -18,11 +18,7 @@ export async function requireOrganizationSsoEnabled(
 ) {
   const gate = await getBillingGateState(store)
   if (!gate.billingEnabled) return gate
-  const subscription = await getOrganizationSubscription(
-    organizationId,
-    store,
-    store === db ? undefined : 'admission'
-  )
+  const subscription = await getOrganizationSubscription(organizationId, store)
   if (!isOrganizationSsoEnabled(gate.billingEnabled, subscription?.tier)) {
     throw new APIError('FORBIDDEN', {
       message: 'Single Sign-On is not enabled for this organization',
@@ -35,16 +31,12 @@ export async function requireSsoOrganization(
   session: {
     user: { id: string }
     session: { id: string; activeOrganizationId?: string | null }
-  } | null,
-  intendedId: string | null
+  } | null
 ) {
   if (!session?.user?.id) throw new APIError('UNAUTHORIZED', { message: 'Authentication required' })
   const organizationId = session.session.activeOrganizationId
   if (!organizationId)
     throw new APIError('BAD_REQUEST', { message: 'Active organization is required' })
-  if (!intendedId) throw new APIError('BAD_REQUEST', { message: 'SSO organization is required' })
-  if (organizationId !== intendedId)
-    throw new APIError('CONFLICT', { message: 'The active organization has changed' })
   if (!(await isOrganizationOwnerOrAdmin(session.user.id, organizationId))) {
     throw new APIError('FORBIDDEN', {
       message: 'Only organization owners and admins can manage SSO',

@@ -1,24 +1,34 @@
-import type { Messages } from 'next-intl'
+export type InviteErrorCode =
+  | 'missing-token'
+  | 'invalid-token'
+  | 'expired'
+  | 'already-processed'
+  | 'email-mismatch'
+  | 'workspace-not-found'
+  | 'user-not-found'
+  | 'already-member'
+  | 'already-in-organization'
+  | 'invalid-invitation'
+  | 'missing-invitation-id'
+  | 'server-error'
+  | 'unknown'
 
-export type InviteErrorCode = keyof Messages['invite']['errors']
-
-export async function getInviteErrorCode(response: Response): Promise<InviteErrorCode> {
-  if (response.status === 403) {
-    const { code } = await response.json()
-    return code === 'ORGANIZATION_MEMBERSHIP_LIMIT_REACHED' ? 'member-limit' : 'email-mismatch'
-  }
-  if (response.status === 404) return 'invalid-invitation'
-  if (response.status !== 400) return 'server-error'
-
-  const { error } = await response.json()
-  switch (error) {
+export function getInviteErrorCode(reason: string): InviteErrorCode {
+  switch (reason) {
+    case 'missing-token':
+    case 'invalid-token':
     case 'expired':
-      return 'expired'
-    case 'Invitation already processed':
-      return 'already-processed'
-    case 'You are already a member of this organization':
-      return 'already-member'
+    case 'already-processed':
+    case 'email-mismatch':
+    case 'workspace-not-found':
+    case 'user-not-found':
+    case 'already-member':
+    case 'already-in-organization':
+    case 'invalid-invitation':
+    case 'missing-invitation-id':
+    case 'server-error':
+      return reason
     default:
-      return 'invalid-invitation'
+      return 'unknown'
   }
 }

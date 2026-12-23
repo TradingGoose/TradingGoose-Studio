@@ -1,16 +1,12 @@
 import { db } from '@tradinggoose/db'
-import { member, organization, subscription, systemBillingTier } from '@tradinggoose/db/schema'
-import { and, eq, inArray } from 'drizzle-orm'
-import { groupBy } from 'lodash'
+import { member } from '@tradinggoose/db/schema'
+import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getSession } from '@/lib/auth'
 import { getSimplifiedBillingSummary } from '@/lib/billing/core/billing'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
 import { getBillingGateState } from '@/lib/billing/settings'
-import { BILLING_ENTITLED_SUBSCRIPTION_STATUSES } from '@/lib/billing/subscriptions/utils'
-import { selectEffectiveSubscription } from '@/lib/billing/tiers'
 import { createLogger } from '@/lib/logs/console/logger'
-import { isOrganizationAdminRole, isOrganizationSsoEnabled } from '@/lib/organization/access'
 
 const logger = createLogger('UnifiedBillingAPI')
 
@@ -33,7 +29,7 @@ function toOrganizationBillingPayload(
   billingEnabled: boolean,
   userRole: string
 ) {
-  const members = isOrganizationAdminRole(userRole)
+  const members = ['owner', 'admin'].includes(userRole)
     ? rawBillingData.members
     : rawBillingData.members.filter((row) => row.role !== null)
   return {
@@ -62,52 +58,6 @@ function toOrganizationBillingPayload(
   }
 }
 
-async function navigation(userId: string, billingEnabled: boolean) {
-  const rows = await db
-    .select({
-      id: organization.id,
-      name: organization.name,
-      role: member.role,
-      periodStart: subscription.periodStart,
-      periodEnd: subscription.periodEnd,
-      tier: {
-        ownerType: systemBillingTier.ownerType,
-        usageScope: systemBillingTier.usageScope,
-        canConfigureSso: systemBillingTier.canConfigureSso,
-      },
-    })
-    .from(member)
-    .innerJoin(organization, eq(member.organizationId, organization.id))
-    .leftJoin(
-      subscription,
-      and(
-        eq(subscription.referenceId, organization.id),
-        eq(subscription.referenceType, 'organization'),
-        inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
-      )
-    )
-    .leftJoin(
-      systemBillingTier,
-      and(
-        eq(systemBillingTier.id, subscription.billingTierId),
-        eq(systemBillingTier.ownerType, subscription.referenceType)
-      )
-    )
-    .where(eq(member.userId, userId))
-    .orderBy(member.createdAt, member.id, subscription.id)
-
-  const organizations = Object.values(groupBy(rows, 'id')).map((team) => {
-    const { id, name, role } = team[0]
-    const current = selectEffectiveSubscription(
-      team.flatMap(({ tier, ...row }) => (tier ? [{ ...row, tier }] : []))
-    )
-    const canConfigureSso =
-      isOrganizationAdminRole(role) && isOrganizationSsoEnabled(billingEnabled, current?.tier)
-    return { id, name, role, canConfigureSso }
-  })
-  return NextResponse.json({ billingEnabled, organizations })
-}
-
 export async function GET(request: NextRequest) {
   const session = await getSession()
 
@@ -120,7 +70,7 @@ export async function GET(request: NextRequest) {
     const context = searchParams.get('context') || 'user'
     const contextId = searchParams.get('id')
 
-    if (!['user', 'organization', 'navigation'].includes(context)) {
+    if (!['user', 'organization'].includes(context)) {
       return NextResponse.json({ error: 'Invalid billing context' }, { status: 400 })
     }
     if (context === 'organization' && !contextId) {
@@ -131,7 +81,6 @@ export async function GET(request: NextRequest) {
     }
 
     const { billingEnabled } = await getBillingGateState()
-    if (context === 'navigation') return await navigation(session.user.id, billingEnabled)
     if (context === 'user') {
       const summary = await getSimplifiedBillingSummary(session.user.id)
       return NextResponse.json({

@@ -1,4 +1,10 @@
-export { getUserRole } from '@/lib/organization/helpers'
+// Export helper functions
+export {
+  calculateSeatUsage as calculateSeatUsageHelper,
+  getUsedSeats,
+  getUserRole,
+  isAdminOrOwner,
+} from '@/lib/organization/helpers'
 // Export types
 export type {
   Invitation,
@@ -14,6 +20,8 @@ export type {
 } from '@/lib/organization/types'
 // Export utility functions
 export {
+  calculateSeatUsage,
+  generateSlug,
   validateEmail,
   validateSlug,
 } from '@/lib/organization/utils'

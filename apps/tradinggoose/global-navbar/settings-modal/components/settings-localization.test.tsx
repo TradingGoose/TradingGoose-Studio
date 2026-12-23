@@ -1,12 +1,7 @@
 /** @vitest-environment jsdom */
 
-import { act, cloneElement, Profiler, type ReactNode } from 'react'
-import {
-  QueryClient,
-  QueryClientProvider,
-  type QueryKey,
-  QueryObserver,
-} from '@tanstack/react-query'
+import { act, cloneElement, type ReactNode } from 'react'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,7 +12,7 @@ import { useSubscriptionUpgrade } from '@/lib/subscription/upgrade'
 import {
   type OrganizationWorkspaceRecord,
   organizationKeys,
-  useOrganization,
+  organizationMutationOptions,
   useOrganizationBilling,
 } from '@/hooks/queries/organization'
 import type { WorkspaceBillingOwner } from '@/hooks/queries/workspace'
@@ -26,7 +21,6 @@ import type { LocaleCode } from '@/i18n/utils'
 import { UsageHeader } from './shared/usage-header'
 import { WorkspaceBillingOwnerEditor } from './subscription/components/workspace-billing-owner'
 import { MemberInvitationCard } from './team-management/components/member-invitation-card/member-invitation-card'
-import { TeamMembers } from './team-management/components/team-members/team-members'
 import { TeamUsage } from './team-management/components/team-usage/team-usage'
 import { TeamManagement } from './team-management/team-management'
 import { TeamManagementSettings } from './team-management/team-management-settings'
@@ -34,18 +28,14 @@ import { TeamManagementSettings } from './team-management/team-management-settin
 vi.unmock('next-intl')
 
 const mocks = vi.hoisted(() => ({
-  teams: [] as Organization[],
+  team: null as Organization | null,
   active: null as string | null,
   billingEnabled: true,
-  list: vi.fn(),
   detail: vi.fn(),
   upgrade: vi.fn(),
-  checkSlug: vi.fn(),
   create: vi.fn(),
-  retainedDetail: null as Organization | null,
   billed: null as { organizationId: string; workspaces: OrganizationWorkspaceRecord[] } | null,
   available: null as { organizationId: string; workspaces: OrganizationWorkspaceRecord[] } | null,
-  setActive: vi.fn(),
   assign: vi.fn(),
   publicTiers: [] as PublicBillingTierDisplay[],
   privateTiers: [] as PublicBillingTierDisplay[],
@@ -58,14 +48,13 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/auth-client', () => ({
   client: {
-    subscription: { billingPortal: mocks.portal, upgrade: mocks.upgrade },
+    subscription: { billingPortal: mocks.portal },
     organization: {
       getFullOrganization: mocks.detail,
-      setActive: mocks.setActive,
-      checkSlug: mocks.checkSlug,
       create: mocks.create,
     },
   },
+  useSubscription: () => ({ upgrade: mocks.upgrade }),
   useSession: () => ({
     data: {
       user: { id: 'user-1', name: 'Ana', email: 'ana@example.com' },
@@ -83,14 +72,9 @@ vi.mock('@/hooks/queries/organization', async (importOriginal) => {
   const mutation = () => ({ mutationFn: mocks.mutate })
   return {
     ...original,
-    useOrganization: vi.fn((id: string) => ({
-      data: mocks.retainedDetail ?? mocks.teams.find((team) => team.id === id),
-      isSuccess: true,
-    })),
     useOrganizationBilling: vi.fn(() => ({
       data: mocks.billing && {
-        userRole: mocks.teams.find(({ id }) => id === mocks.billing?.organizationId)?.members?.[0]
-          ?.role,
+        userRole: mocks.team?.members?.[0]?.role,
         members: [],
         totalSeats: 0,
         totalCurrentUsage: 0,
@@ -107,8 +91,8 @@ vi.mock('@/hooks/queries/organization', async (importOriginal) => {
     organizationMutationOptions: {
       inviteMember: mutation,
       removeMember: mutation,
-      saveProfile: original.organizationMutationOptions.saveProfile,
-      updateUsageLimit: mutation,
+      createOrganization: original.organizationMutationOptions.createOrganization,
+      updateUsageLimit: original.organizationMutationOptions.updateUsageLimit,
       assignWorkspace: () => ({ mutationFn: mocks.assign }),
       cancelInvitation: mutation,
       releaseWorkspace: () => ({ mutationFn: mocks.release }),
@@ -149,28 +133,23 @@ describe('settings localization', () => {
   let queryClient: QueryClient
   const onIntlError = vi.fn()
   const flush = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
-  const navigation = () => ({
-    billingEnabled: mocks.billingEnabled,
-    organizations: mocks.teams.map(({ id, name, members }) => ({
-      id,
-      name,
-      role: members![0].role,
-      canConfigureSso: false,
-    })),
+
+  const teamSnapshot = () => ({
+    activeOrganization: mocks.team,
+    billingData: { data: { billingEnabled: mocks.billingEnabled } },
   })
 
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.publicTiers = []
     mocks.privateTiers = []
-    mocks.list.mockImplementation(navigation)
+    mocks.detail.mockImplementation(async () => ({ data: mocks.team }))
     vi.stubGlobal('fetch', async (url: string) =>
-      Response.json(url === '/api/billing?context=navigation' ? await mocks.list() : { data: [] })
+      Response.json(url === '/api/billing?context=user' ? teamSnapshot().billingData : { data: [] })
     )
-    mocks.teams = []
+    mocks.team = null
     mocks.active = null
     mocks.billingEnabled = true
-    mocks.retainedDetail = null
     mocks.billed = null
     mocks.available = null
     mocks.billing = null
@@ -193,7 +172,7 @@ describe('settings localization', () => {
 
   async function render(locale: LocaleCode, children: ReactNode) {
     await act(async () => {
-      queryClient.setQueryData(organizationKeys.lists(), navigation())
+      queryClient.setQueryData(organizationKeys.lists(), teamSnapshot())
       root.render(
         <NextIntlClientProvider
           locale={locale}
@@ -297,7 +276,7 @@ describe('settings localization', () => {
   )
 
   it('keeps personal admin reassignment on workspace settings', async () => {
-    mocks.teams = [{ ...designTeam, id: 'team', members: [{ id: 'me', role: 'admin' }] }]
+    mocks.team = { ...designTeam, id: 'team', members: [{ id: 'me', role: 'admin' }] }
     mocks.active = 'team'
     mocks.billing = {
       organizationId: 'team',
@@ -313,23 +292,18 @@ describe('settings localization', () => {
     expect(mocks.release).not.toHaveBeenCalled()
   })
 
-  it.each([null, 'A'])(
-    'assigns by team ID even with duplicate names and active %s',
-    async (active) => {
-      mocks.active = active
-      mocks.teams = ['owner', 'admin', 'member'].map((role, index) => ({
-        ...designTeam,
-        id: ['A', 'B', 'C'][index],
-        name: 'Design',
-        members: [{ id: 'member', role }],
-      }))
-      await render('en', billingEditor({ type: 'user', userId: 'user-2' }, 'user-1'))
-      await chooseBillingOption(['Ana', 'Bert', 'Design · A', 'Design · B'], 3)
-      expect(mocks.assign.mock.calls[0]?.[0]).toEqual({ workspaceId: 'ws', organizationId: 'B' })
-      expect(mocks.release).not.toHaveBeenCalled()
-      expect(mocks.setActive).not.toHaveBeenCalled()
+  it('assigns a personal workspace to the active team with a team tier', async () => {
+    mocks.team = { id: 'team', name: 'Design', slug: 'design', createdAt: new Date() }
+    mocks.billing = {
+      organizationId: 'team',
+      userRole: 'admin',
+      subscriptionTier: { ownerType: 'organization' },
     }
-  )
+    await render('en', billingEditor({ type: 'user', userId: 'user-1' }, 'user-1'))
+    await chooseBillingOption(['Ana', 'Bert', 'Design'], 2)
+    expect(mocks.assign.mock.calls[0]?.[0]).toEqual({ workspaceId: 'ws', organizationId: 'team' })
+    expect(mocks.release).not.toHaveBeenCalled()
+  })
 
   it.each(['owner', 'admin', 'member'])(
     'shows individual ledger attribution as read-only usage for %s',
@@ -338,7 +312,7 @@ describe('settings localization', () => {
         organizationId: 'A',
         billingEnabled: true,
         userRole,
-        subscriptionTier: { ...EMPTY_BILLING_TIER_SUMMARY, usageScope: 'individual' },
+        subscriptionTier: { ...plan, usageScope: 'individual', canEditUsageLimit: true },
         totalSeats: 1,
         totalCurrentUsage: 6,
         totalUsageLimit: 20,
@@ -351,6 +325,7 @@ describe('settings localization', () => {
         })),
       }
       await render('en', <TeamUsage organizationId='A' viewerRole={userRole} />)
+      expect(container).not.toHaveTextContent('Increase Limit')
       const rows = [...container.querySelectorAll('dl > div')]
       expect(rows).toHaveLength(userRole === 'member' ? 0 : 3)
       rows.forEach((row, i) => {
@@ -359,22 +334,22 @@ describe('settings localization', () => {
         expect(row.querySelector('button, select, [role="combobox"]')).toBeNull()
       })
       expect(container.textContent).toContain('1 seat')
-      mocks.teams = [{ ...designTeam, id: 'A', members: withRole(userRole) }]
+      mocks.team = { ...designTeam, id: 'A', members: withRole(userRole) }
       await render('en', <TeamManagement />)
-      expect((await tab('Billing')).querySelectorAll('dl > div')).toHaveLength(rows.length)
-      mocks.retainedDetail = mocks.teams[0]
-      mocks.teams = [{ ...designTeam, id: 'A', members: withRole('member') }]
+      expect(container.querySelectorAll('dl > div')).toHaveLength(rows.length)
+      mocks.team = { ...designTeam, id: 'A', members: withRole('member') }
       await render('en', <TeamManagement />)
       expect(container).not.toHaveTextContent('Grant-only actor')
       expect(container).toHaveTextContent('1 seat')
-      expect(button('Team actions')).toBeUndefined()
+      expect(button('Manage team billing')).toBeUndefined()
       await render('en', <TeamUsage organizationId='B' viewerRole='owner' />)
       expect(container.querySelector('dl')).toBeNull()
       mocks.billing = {
         ...mocks.billing,
-        subscriptionTier: { ...EMPTY_BILLING_TIER_SUMMARY, usageScope: 'pooled' },
+        subscriptionTier: { ...plan, canEditUsageLimit: true },
       }
       await render('en', <TeamUsage organizationId='A' viewerRole='owner' />)
+      expect(container.textContent?.includes('Increase Limit')).toBe(userRole === 'owner')
       expect(container.querySelector('dl')).toBeNull()
       expect(container.textContent).not.toContain('Grant-only actor')
     }
@@ -390,124 +365,10 @@ describe('settings localization', () => {
 
   const withRole = (role: string) => designTeam.members!.map((member) => ({ ...member, role }))
 
-  it('binds workspace actions to the displayed team and drops stale rows and failures', async () => {
-    const personal: OrganizationWorkspaceRecord = {
-      id: 'personal',
-      name: 'Personal project',
-      ownerId: 'user-1',
-      billingOwner: { type: 'user', userId: 'user-2' },
-    }
-    const teamRow = (id: string): OrganizationWorkspaceRecord => ({
-      id,
-      name: `Team project ${id}`,
-      ownerId: 'user-2',
-      billingOwner: { type: 'organization', organizationId: id },
-    })
-    mocks.teams = [
-      { ...designTeam, id: 'A' },
-      { ...designTeam, id: 'B', name: 'Other team' },
-    ]
-    mocks.available = { organizationId: 'A', workspaces: [personal] }
-    mocks.billed = { organizationId: 'A', workspaces: [teamRow('A')] }
-    let fail!: () => void
-    mocks.assign.mockImplementationOnce(
-      () =>
-        new Promise((_, reject) => {
-          fail = () => reject(new Error('denied'))
-        })
-    )
-    await render('en', <TeamManagement />)
-    await tab('Workspaces')
-    const previousRelease = button('Return to owner billing')!
-    await click('Bill to organization')
-    expect(mocks.assign.mock.calls[0]?.[0]).toEqual({
-      workspaceId: 'personal',
-      organizationId: 'A',
-    })
-
-    mocks.retainedDetail = mocks.teams[0]
-    await change(selector(), 'B')
-    expect(container.textContent).not.toContain('Workspace Billing')
-    expect(container.textContent).not.toContain('Personal project')
-    expect(container.textContent).not.toContain('Team project A')
-    await act(async () => fail())
-    expect(container.textContent).not.toContain(
-      getClientMessages('en').workspace.settingsModal.team.errors.actionFailed
-    )
-    await act(async () => previousRelease.click())
-    expect(mocks.release).not.toHaveBeenCalled()
-
-    mocks.retainedDetail = null
-    mocks.billed = { organizationId: 'B', workspaces: [teamRow('A'), teamRow('B')] }
-    mocks.available = { organizationId: 'B', workspaces: [{ ...personal, ownerId: 'user-2' }] }
-    await render('en', <TeamManagement />)
-    expect(await tab('Workspaces')).toHaveTextContent('Workspace Billing · Other team')
-    expect(button('Bill to organization')).toBeUndefined()
-    expect(container.textContent).not.toContain('Team project A')
-    await click('Return to owner billing')
-    expect(mocks.release.mock.calls[0]?.[0]).toEqual({ workspaceId: 'B', organizationId: 'B' })
-    expect(mocks.setActive).not.toHaveBeenCalled()
-  })
-
-  it.each(['switch teams', 'lose admin access'])(
-    'discards previous and pending member usage when viewers %s',
-    async (change) => {
-      const switchTeams = change === 'switch teams'
-      const frames: string[] = []
-      const show = (id: string, admin = true) =>
-        render(
-          'en',
-          <Profiler id='members' onRender={() => frames.push(container.textContent!)}>
-            <TeamMembers
-              organization={{ ...designTeam, id }}
-              currentUserEmail='ana@example.com'
-              isAdminOrOwner={admin}
-              actionsDisabled={false}
-              onRemoveMember={vi.fn()}
-              onCancelInvitation={vi.fn()}
-            />
-          </Profiler>
-        )
-      const individual = (currentPeriodCost?: number) =>
-        Response.json({ usageScope: 'individual', data: [{ userId: 'user-1', currentPeriodCost }] })
-      const pending = deferred<Response>()
-      const fetch = vi
-        .fn()
-        .mockResolvedValueOnce(
-          Response.json({ usageScope: 'pooled', sharedCurrentPeriodCost: 31, data: [] })
-        )
-        .mockReturnValueOnce(pending.promise)
-        .mockResolvedValueOnce(individual(switchTeams ? 7 : 0))
-        .mockResolvedValueOnce(individual())
-      vi.stubGlobal('fetch', fetch)
-
-      await show('pool')
-      expect(container.textContent).toContain('$31.00')
-      expect(container.textContent).toContain('Shared pool')
-      frames.length = 0
-      await show('A')
-      expect(fetch).toHaveBeenLastCalledWith('/api/organizations/A/members?include=usage')
-      await show(switchTeams ? 'B' : 'A', switchTeams)
-      if (switchTeams) {
-        expect(fetch).toHaveBeenLastCalledWith('/api/organizations/B/members?include=usage')
-      } else {
-        expect(fetch).toHaveBeenCalledTimes(2)
-        expect(container.querySelector('.tabular-nums')).toBeNull()
-        expect(container.textContent).toContain('ana@example.com')
-      }
-      await act(async () => pending.resolve(individual(42)))
-      if (!switchTeams) await show('A')
-      expect(container.textContent).toContain(switchTeams ? '$7.00' : '$0.00')
-      expect(frames.join('')).not.toMatch(/\$(31|42)\.00/)
-      await show('missing')
-      expect(container.querySelector('.tabular-nums .font-medium')?.textContent).toBe('-')
-    }
-  )
-
   it.each(['owner', 'admin', 'member'])(
     'keeps the blocked team warning visible for %s and restricts portal access to owners',
     async (role) => {
-      mocks.teams[0] = {
+      mocks.team = {
         ...designTeam,
         stripeCustomerId: 'cus_team',
         members: withRole(role),
@@ -538,17 +399,13 @@ describe('settings localization', () => {
 
       mocks.portal.mockResolvedValue({ data: { url: '#billing-A' } })
       await render('en', <TeamManagement />)
-      expect(await tab('Billing')).toHaveTextContent('Payment required')
-      expect(button('Manage team billing')).toBeUndefined()
+      expect(container).toHaveTextContent('Payment required')
       if (role !== 'owner') {
-        if (role === 'admin') {
-          await click('Team actions')
-          expect(menuItem('Manage team billing')).toBeUndefined()
-        } else expect(button('Team actions')).toBeUndefined()
+        expect(button('Manage team billing')).toBeUndefined()
         return
       }
       const returnUrl = window.location.href
-      await teamAction('Manage team billing')
+      await click('Manage team billing')
       expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
         customerType: 'organization',
         referenceId: designTeam.id,
@@ -560,21 +417,19 @@ describe('settings localization', () => {
       mocks.billing = { ...mocks.billing, billingBlocked: false }
       await render('en', <TeamManagement />)
       expect(container).not.toHaveTextContent('Payment required')
-      await click('Team actions')
-      expect(menuItem('Manage team billing')).toBeVisible()
+      expect(button('Manage team billing')).toBeVisible()
     }
   )
 
   it.each(['en', 'es', 'zh'] as const)('opens the team portal in %s', async (locale) => {
-    mocks.teams[0] = { ...designTeam, stripeCustomerId: 'cus_team' }
+    mocks.team = { ...designTeam, stripeCustomerId: 'cus_team' }
     mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
 
     const request = mocks.portal.mockResolvedValue({ data: { url: '#billing-A' } })
     await render(locale, <TeamManagement />)
-    const { manageBilling: portal, actions } =
-      getClientMessages(locale).workspace.settingsModal.team
+    const { manageBilling: portal } = getClientMessages(locale).workspace.settingsModal.team
     const returnUrl = window.location.href
-    await teamAction(portal, actions)
+    await click(portal)
     expect(request).toHaveBeenCalledExactlyOnceWith({
       customerType: 'organization',
       referenceId: 'org-1',
@@ -585,10 +440,9 @@ describe('settings localization', () => {
 
     const pending = deferred<unknown>()
     request.mockClear().mockReturnValueOnce(pending.promise)
-    await teamAction(portal, actions)
+    await click(portal)
     expect(request).toHaveBeenCalledOnce()
-    mocks.retainedDetail = mocks.teams[0]
-    mocks.teams[0] = { ...mocks.teams[0], id: 'org-2', stripeCustomerId: null }
+    mocks.team = { ...mocks.team, id: 'org-2', stripeCustomerId: null }
     await render(locale, <TeamManagement />)
     expect(container.textContent).not.toContain(portal)
     window.history.replaceState({}, '', '#team-B')
@@ -598,7 +452,6 @@ describe('settings localization', () => {
 
   const button = (label: string) =>
     [...container.querySelectorAll('button')].find((b) => b.textContent === label)
-  const selector = () => container.querySelector('select')!
   const input = (query: string) => container.querySelector<HTMLInputElement>(query)!
 
   async function change(field: HTMLInputElement | HTMLSelectElement, value: string | number) {
@@ -611,448 +464,42 @@ describe('settings localization', () => {
   }
 
   const click = (label: string) => act(async () => button(label)!.click())
-  const plus = () => container.querySelector<HTMLButtonElement>('[aria-label="Create team"]')
-  const create = () => act(async () => plus()!.click())
-  const submit = () => click('Create team')
-  async function tab(label: string) {
-    await click(label)
-    const trigger = button(label)!
-    expect(trigger).toHaveAttribute('aria-selected', 'true')
-    const panel = document.getElementById(trigger.getAttribute('aria-controls')!)!
-    expect(panel).toBeVisible()
-    return panel
-  }
-  function menuItem(label: string) {
-    const matches = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].filter(
-      (item) => item.textContent === label
-    )
-    expect(matches.length).toBeLessThanOrEqual(1)
-    return matches[0]
-  }
-  async function teamAction(label: string, trigger = 'Team actions') {
-    await click(trigger)
-    await act(async () => menuItem(label).click())
-  }
-  const memberTeam = {
-    ...designTeam,
-    id: 'B',
-    members: withRole('member'),
-  }
 
   it.each([true, false])(
-    'keeps all tabs for a team without a subscription (billing %s)',
+    'keeps team management available without an active plan (billing %s)',
     async (billingEnabled) => {
-      mocks.teams = [{ ...designTeam, stripeCustomerId: billingEnabled ? null : 'cus_team' }]
+      mocks.team = designTeam
       mocks.billingEnabled = billingEnabled
-      mocks.billing = { organizationId: designTeam.id, billingEnabled }
+      mocks.billing = { organizationId: designTeam.id, billingEnabled, warningThresholdPercent: 0 }
       await render('en', <TeamManagement />)
-      expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(
-        ['Members', 'Workspaces', 'Billing']
-      )
-      expect(button('Members')).toHaveAttribute('aria-selected', 'true')
-      expect(await tab('Members')).toHaveTextContent('Team members')
-      expect(await tab('Workspaces')).toHaveTextContent('Workspace Billing')
-      const billing = await tab('Billing')
-      expect(billing).not.toHaveTextContent('Team members')
-      expect(selector()).toBeVisible()
-      expect(!!plus()).toBe(billingEnabled)
-      await click('Team actions')
-      expect(menuItem('Manage team billing')).toBeUndefined()
-      expect(menuItem('Edit team profile')).toBeVisible()
+      expect(container).toHaveTextContent(designTeam.name)
+      expect(container).not.toHaveTextContent('0% of your limit used')
+      expect(button('Manage team billing')).toBeUndefined()
+      expect(input('[placeholder="Enter email address"]').disabled).toBe(billingEnabled)
     }
   )
 
-  const presign = '/api/files/presigned?type=profile-pictures'
-  const direct = 'https://storage.example/direct'
-  const logoPath = (name: string) => `/api/files/serve/${name}?context=profile-pictures`
-  const logo = () => container.querySelector('button[aria-label="Team logo"] img')
-  function profileTransport(directUpload?: Promise<void>) {
-    vi.stubGlobal(
-      'URL',
-      class extends URL {
-        static createObjectURL = () => 'blob:preview'
-        static revokeObjectURL = vi.fn()
-      }
-    )
-    const put = vi.fn().mockResolvedValue(new Response())
-    const discarded: string[] = []
-    const read = fetch
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === presign) {
-          const { fileName } = JSON.parse(String(init?.body))
-          return Response.json(
-            fileName === 'direct.png'
-              ? {
-                  directUploadSupported: true,
-                  presignedUrl: direct,
-                  storageProvider: 's3',
-                  fileInfo: { path: logoPath(fileName) },
-                  clientUploadAuthorization: fileName,
-                }
-              : { storageProvider: 'local' }
-          )
-        }
-        if (url === direct) {
-          await directUpload
-          return new Response()
-        }
-        if (url === '/api/files/upload?type=profile-pictures') {
-          const file = (init?.body as FormData).get('file') as File
-          return Response.json({ path: logoPath(file.name), clientUploadAuthorization: file.name })
-        }
-        if (url === '/api/files/upload' && init?.method === 'DELETE') {
-          discarded.push(JSON.parse(String(init.body)).clientUploadAuthorization)
-          return new Response()
-        }
-        if (init?.method === 'PUT') return put(url, init)
-        return read(url, init)
-      })
-    )
-    return { put, discarded }
-  }
-
-  function upload(name: string, type = 'image/png') {
-    const file = input('input[type=file]')
-    Object.defineProperty(file, 'files', {
-      configurable: true,
-      value: [new File(['image'], name, { type })],
-    })
-    return act(async () => {
-      file.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-  }
-
-  it('uses the account layout and releases only superseded and abandoned team logos', async () => {
-    const { discarded } = profileTransport()
-    await render('en', <TeamManagement />)
-    expect(logo()).toHaveAttribute('src', '/profile/avatar.png')
-    expect(input('#orgName')).toHaveFocus()
-    expect(logo()?.closest('.grid')).toHaveClass('grid-cols-1', 'gap-6', 'p-6')
-    const fields = input('#orgName').closest('.grid')
-    expect(fields).toHaveClass('items-end')
-    expect(input('#orgSlug').closest('.grid')).toBe(fields)
-    expect(input('#orgName')).toBeRequired()
-    expect(input('#orgSlug')).toBeRequired()
-    await upload('bad.txt', 'text/plain')
-    expect(container.querySelector('[role=alert]')).toHaveTextContent('bad.txt')
-    expect(fetch).not.toHaveBeenCalledWith(presign, expect.anything())
-    await upload('local.png')
-    expect(logo()).toHaveAttribute('src', logoPath('local.png'))
-    await upload('direct.png')
-    expect(fetch).toHaveBeenCalledWith(direct, expect.objectContaining({ method: 'PUT' }))
-    expect(logo()).toHaveAttribute('src', logoPath('direct.png'))
-    expect(discarded).toEqual(['local.png'])
-    await render('en', null)
-    expect(discarded).toEqual(['local.png', 'direct.png'])
+  it('refreshes the team limit without creating a second billing payload', async () => {
+    const team = organizationKeys.billing(designTeam.id)
+    const billing = { totalCurrentUsage: 6, totalUsageLimit: 10, userRole: 'owner' }
+    queryClient.setQueryData(team, billing)
+    await queryClient
+      .getMutationCache()
+      .build(queryClient, organizationMutationOptions.updateUsageLimit(queryClient))
+      .execute({ organizationId: designTeam.id, limit: 20 })
+    expect(queryClient.getQueryData(team)).toEqual(billing)
+    expect(queryClient.getQueryState(team)?.isInvalidated).toBe(true)
   })
 
-  it('releases a direct upload that finishes after the editor closes', async () => {
-    const pending = deferred<void>()
-    const { discarded } = profileTransport(pending.promise)
-    await render('en', <TeamManagement />)
-    await upload('direct.png')
-    expect(logo()?.closest('button')).toHaveAttribute('aria-busy', 'true')
-    await render('en', null)
-    await act(async () => pending.resolve())
-    expect(discarded).toEqual(['direct.png'])
-  })
-
-  async function editProfile(team = designTeam) {
-    const transport = profileTransport()
-    mocks.teams = [team, memberTeam]
-    await render('en', <TeamManagement />)
-    await teamAction('Edit team profile')
-    return transport
-  }
-
-  it('lets admins save only the changed name and preserves the slug and logo', async () => {
-    mocks.active = 'B'
-    const { put, discarded } = await editProfile({
-      ...designTeam,
-      logo: logoPath('saved.png'),
-      members: withRole('admin'),
-    })
-    expect(document.querySelector('[role=dialog]')).toBeNull()
-    expect(selector()).toHaveValue('org-1')
-    expect(plus()).toBeVisible()
-    expect(logo()).toHaveAttribute('src', logoPath('saved.png'))
-    await change(input('#orgName'), '  Renamed  ')
-    await click('Save changes')
-    expect(put).toHaveBeenCalledExactlyOnceWith(
-      '/api/organizations/org-1',
-      expect.objectContaining({ body: JSON.stringify({ name: 'Renamed' }) })
-    )
-    expect(mocks.checkSlug).not.toHaveBeenCalled()
-    expect(mocks.setActive).not.toHaveBeenCalled()
-    expect(discarded).toEqual([])
-    await change(selector(), 'B')
-    expect(button('Team actions')).toBeUndefined()
-  })
-
-  it('keeps an edit and its upload through refresh and native conflict, then retries', async () => {
-    const { put, discarded } = await editProfile()
-    await upload('logo.png')
-    await change(input('#orgName'), 'New name')
-    await change(input('#orgSlug'), 'new-slug')
-    mocks.teams = [{ ...designTeam, name: 'Background' }]
-    await render('en', <TeamManagement />)
-    mocks.checkSlug.mockResolvedValue({ data: { status: true } })
-    put.mockResolvedValueOnce(
-      Response.json({ code: 'ORGANIZATION_SLUG_ALREADY_TAKEN' }, { status: 400 })
-    )
-    await click('Save changes')
-    expect(mocks.checkSlug).toHaveBeenCalledExactlyOnceWith({ slug: 'new-slug' })
-    expect(container.querySelector('[role=alert]')).toHaveTextContent(
-      getClientMessages('en').workspace.settingsModal.team.errors.slugCollision
-    )
-    expect(input('#orgName')).toHaveValue('New name')
-    expect(input('#orgSlug')).toHaveValue('new-slug')
-    expect(logo()).toHaveAttribute('src', logoPath('logo.png'))
-    await click('Save changes')
-    expect(put).toHaveBeenCalledTimes(2)
-    expect(put.mock.calls[1]).toEqual(put.mock.calls[0])
-    expect(put.mock.calls[1][1].headers['x-profile-upload']).toBe('logo.png')
-    expect(JSON.parse(put.mock.calls[1][1].body)).toEqual({
-      name: 'New name',
-      slug: 'new-slug',
-      logo: logoPath('logo.png'),
-    })
-    expect(input('#orgSlug')).toBeNull()
-    expect(discarded).toEqual([])
-  })
-
-  it.each(['success', 'refused', 'uncertain'])(
-    'protects a submitted logo after leaving the editor (%s)',
-    async (outcome) => {
-      const { put, discarded } = await editProfile()
-      const pending = deferred<void>()
-      put.mockImplementationOnce(async () => {
-        await pending.promise
-        if (outcome === 'uncertain') throw new TypeError('Disconnected')
-        return outcome === 'refused'
-          ? Response.json({ code: 'FORBIDDEN' }, { status: 403 })
-          : new Response()
-      })
-      await upload('pending.png')
-      await click('Save changes')
-      expect(put).toHaveBeenCalledExactlyOnceWith(
-        '/api/organizations/org-1',
-        expect.objectContaining({ body: JSON.stringify({ logo: logoPath('pending.png') }) })
-      )
-      expect(mocks.checkSlug).not.toHaveBeenCalled()
-      if (outcome === 'uncertain') await render('en', null)
-      else {
-        await change(selector(), 'B')
-        await change(selector(), 'org-1')
-        await teamAction('Edit team profile')
-        await change(input('#orgName'), 'Fresh draft')
-      }
-      expect(discarded).toEqual([])
-      await act(async () => pending.resolve())
-      expect(discarded).toEqual(outcome === 'refused' ? ['pending.png'] : [])
-      if (outcome !== 'uncertain') expect(input('#orgName')).toHaveValue('Fresh draft')
-    }
-  )
-
-  it.each(['cancel', 'demote', 'switch'])('abandons a pending edit check on %s', async (reason) => {
-    const { put, discarded } = await editProfile()
-    const pending = deferred<unknown>()
-    mocks.checkSlug.mockReturnValueOnce(pending.promise)
-    await upload('draft.png')
-    await change(input('#orgSlug'), 'different')
-    await click('Save changes')
-    expect(mocks.checkSlug).toHaveBeenCalledExactlyOnceWith({ slug: 'different' })
-    if (reason === 'cancel') await click('Cancel')
-    else if (reason === 'switch') await change(selector(), 'B')
-    else {
-      mocks.teams[0] = { ...memberTeam, id: designTeam.id }
-      await render('en', <TeamManagement />)
-    }
-    await act(async () => pending.resolve({ data: { status: true } }))
-    expect(put).not.toHaveBeenCalled()
-    expect(discarded).toEqual(['draft.png'])
-    expect(input('#orgSlug')).toBeNull()
-    expect(button('Members')).toBeVisible()
-  })
-
-  it('selects inactive and ordinary memberships by ID and retires removed selections', async () => {
-    mocks.teams = [designTeam, memberTeam]
-    mocks.active = 'B'
-    await render('en', <TeamManagement />)
-    expect(selector()).toHaveAccessibleName('Select team')
-    expect(selector()).toHaveValue('org-1')
-    expect([...selector().options].map((option) => option.text)).toEqual([
-      'Design team · org-1',
-      'Design team · B',
-    ])
-    expect(button('Invite unavailable')).toBeDisabled()
-    await change(selector(), 'B')
-    expect(button('Invite unavailable')).toBeUndefined()
-    expect(useOrganizationBilling).toHaveBeenLastCalledWith('B')
-    await click('Leave organization')
-    expect(document.querySelector('[role="dialog"]')).toHaveTextContent('Leave Organization')
-    mocks.teams = [designTeam]
-    await render('en', <TeamManagement />)
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
-    expect(selector()).toHaveValue('org-1')
-    mocks.teams = []
-    await render('en', <TeamManagement />)
-    expect(selector()).toBeNull()
-    expect(input('#orgSlug')).toHaveValue('')
-    expect(mocks.setActive).not.toHaveBeenCalled()
-  })
-
-  it('checks the current slug only and keeps both drafts through native collisions', async () => {
-    const { discarded } = profileTransport()
-    mocks.teams = [designTeam]
-    await render('en', <TeamManagement />)
-    await create()
-    expect(plus()).toBeVisible()
-    expect(selector()).toBeEnabled()
-    const name = input('#orgName')
-    const slug = input('#orgSlug')
-    const { errors } = getClientMessages('en').workspace.settingsModal.team
-    await change(name, '  ')
-    await change(slug, 'team')
-    await submit()
-    expect(container).toHaveTextContent(errors.nameRequired)
-    await change(name, ' Another ')
-    expect(slug).toHaveValue('team')
-    await change(slug, 'bad slug')
-    await submit()
-    expect(container).toHaveTextContent(errors.invalidSlug)
-    expect(mocks.checkSlug).not.toHaveBeenCalled()
-
-    const pending = deferred<unknown>()
-    mocks.checkSlug.mockReturnValueOnce(pending.promise)
-    await change(slug, ' new-team ')
-    await submit()
-    await click('Creating…')
-    expect(mocks.checkSlug).toHaveBeenCalledExactlyOnceWith({ slug: 'new-team' })
-    await change(slug, 'temporary')
-    await change(slug, ' new-team ')
-    const available = { data: { status: true } }
-    await act(async () => pending.resolve(available))
-    mocks.checkSlug.mockResolvedValueOnce({ error: { code: 'ORGANIZATION_SLUG_ALREADY_TAKEN' } })
-    await submit()
-    expect(container).toHaveTextContent(errors.slugTaken)
-    mocks.checkSlug.mockRejectedValueOnce(new Error('offline'))
-    await submit()
-    expect(container).toHaveTextContent(errors.slugCheckFailed)
-    expect(mocks.create).not.toHaveBeenCalled()
-    mocks.checkSlug.mockResolvedValue(available)
-    await upload('create.png')
-    mocks.create.mockResolvedValueOnce({ error: { code: 'ORGANIZATION_ALREADY_EXISTS' } })
-    await submit()
-    expect(container).toHaveTextContent(errors.slugCollision)
-    expect(name).toHaveValue(' Another ')
-    expect(slug).toHaveValue(' new-team ')
-    expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
-      name: 'Another',
-      slug: 'new-team',
-      keepCurrentActiveOrganization: true,
-      logo: logoPath('create.png'),
-      fetchOptions: { headers: { 'x-profile-upload': 'create.png' } },
-    })
-    expect(logo()).toHaveAttribute('src', logoPath('create.png'))
-    expect(mocks.setActive).not.toHaveBeenCalled()
-    expect(discarded).toEqual([])
-    await click('Cancel')
-    expect(discarded).toEqual(['create.png'])
-  })
-
-  it.each([false, true])('retains team 101 on refresh (left form %s)', async (left) => {
-    mocks.teams = [designTeam, memberTeam]
-    for (let i = 2; i < 100; i++) mocks.teams.push({ ...memberTeam, id: `team-${i}` })
-    const { discarded } = profileTransport()
-    const pending = deferred<unknown>()
-    const refresh = deferred<unknown>()
-    mocks.list.mockReturnValueOnce(refresh.promise)
-    mocks.checkSlug.mockResolvedValue({ data: { status: true } })
-    mocks.create.mockReturnValueOnce(pending.promise)
-    await render('en', <TeamManagement />)
-    await create()
-    await change(input('#orgSlug'), 'new-team')
-    await upload('created.png')
-    await submit()
-    expect(input('#orgSlug')).toBeDisabled()
-    expect(mocks.create).toHaveBeenCalledOnce()
-    if (left) await change(selector(), 'B')
-    const team = { ...designTeam, id: 'new', slug: 'new-team' }
-    mocks.teams = [...mocks.teams, { ...team, name: 'Refreshed' }]
-    await act(async () => pending.resolve({ data: team }))
-    expect(mocks.list).toHaveBeenCalledOnce()
-    expect(selector()).toHaveValue(left ? 'B' : 'new')
-    if (left) await change(selector(), 'org-1')
-    await act(async () => refresh.resolve(navigation()))
-    await flush()
-    expect(discarded).toEqual([])
-    expect(selector().options).toHaveLength(101)
-    expect(selector().options[100].text).toBe('Refreshed')
-    expect(selector()).toHaveValue(left ? 'org-1' : 'new')
-    expect(mocks.setActive).not.toHaveBeenCalled()
-  })
-
-  it('isolates drafts, pending actions and invitation feedback across A → B → A', async () => {
-    mocks.teams = [designTeam, memberTeam]
-    mocks.billingEnabled = false
-    mocks.billing = { organizationId: designTeam.id, billingEnabled: false }
-    const old = deferred<void>()
-    const current = deferred<void>()
-    mocks.mutate.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
-    await render('en', <TeamManagement />)
-    expect(plus()).toBeNull()
-    const email = () => input('[placeholder="Enter email address"]')
-    expect(container).not.toHaveTextContent('billed seat')
-    await change(email(), 'first@example.com')
-    await tab('Billing')
-    await tab('Members')
-    expect(email()).toHaveValue('first@example.com')
-    await click('Invite')
-    expect(mocks.mutate.mock.calls[0][0]).toMatchObject({
-      orgId: 'org-1',
-      email: 'first@example.com',
-    })
-    await change(selector(), 'B')
-    expect(email()).toBeNull()
-    await change(selector(), 'org-1')
-    expect(email()).toHaveValue('')
-    await change(email(), 'next@example.com')
-    await click('Invite')
-    await act(async () => old.resolve())
-    expect(email()).toHaveValue('next@example.com')
-    expect(email()).toBeDisabled()
-    expect(container).not.toHaveTextContent('Invitation sent.')
-    vi.useFakeTimers()
-    await act(async () => current.resolve())
-    expect(container).toHaveTextContent('Invitation sent.')
-    await change(selector(), 'B')
-    await change(selector(), 'org-1')
-    expect(container).not.toHaveTextContent('Invitation sent.')
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(3000)
-    })
-    expect(email()).toBeEnabled()
-  })
-
-  it.each(['close', 'reselect'])('discards a pending portal redirect after %s', async (action) => {
-    mocks.teams = [{ ...designTeam, stripeCustomerId: 'cus_team' }, memberTeam]
+  it('discards a pending portal redirect after close', async () => {
+    mocks.team = { ...designTeam, stripeCustomerId: 'cus_team' }
     mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
     const pending = deferred<unknown>()
     mocks.portal.mockReturnValueOnce(pending.promise)
     await render('en', <TeamManagementSettings isActive />)
-    await teamAction('Manage team billing')
+    await click('Manage team billing')
     expect(mocks.portal).toHaveBeenCalledOnce()
-    if (action === 'close') {
-      await render('en', <TeamManagementSettings isActive={false} />)
-    } else {
-      await change(selector(), 'B')
-      await change(selector(), designTeam.id)
-      await click('Team actions')
-      expect(menuItem('Manage team billing')).toBeVisible()
-    }
+    await render('en', <TeamManagementSettings isActive={false} />)
     await act(async () => pending.resolve({ data: { url: '#stale' } }))
     expect(window.location.hash).toBe('')
   })
@@ -1076,7 +523,7 @@ describe('settings localization', () => {
   ] as const)(
     'displays the native member price and submits only the team and interval (%s)',
     async (locale, interval, label) => {
-      mocks.teams = [designTeam]
+      mocks.team = designTeam
       const annual = interval === 'year'
       mocks.billing = {
         organizationId: designTeam.id,
@@ -1089,7 +536,7 @@ describe('settings localization', () => {
         { ...plan, id: 'personal', ownerType: 'user', displayName: 'Personal plan' },
       ]
       await render(locale, <TeamManagement />)
-      const billing = await tab(getClientMessages(locale).workspace.settingsModal.team.tabs.billing)
+      const billing = container
       const card = billing.querySelector('article:not([aria-current])')!
       expect(card.querySelector('h3')).toHaveTextContent(plan.displayName)
       expect(card).toHaveTextContent(label)
@@ -1110,12 +557,10 @@ describe('settings localization', () => {
   )
 
   it('allows invitations when membership already fills the synced quantity', async () => {
-    mocks.teams = [
-      {
-        ...designTeam,
-        invitations: [{ id: 'pending', email: 'pat@example.com', status: 'pending' }],
-      },
-    ]
+    mocks.team = {
+      ...designTeam,
+      invitations: [{ id: 'pending', email: 'pat@example.com', status: 'pending' }],
+    }
     mocks.billing = {
       organizationId: designTeam.id,
       billingEnabled: true,
@@ -1130,14 +575,13 @@ describe('settings localization', () => {
       orgId: designTeam.id,
       email: 'new@example.com',
     })
-    const billing = await tab('Billing')
-    expect(billing).toHaveTextContent('1 seat')
+    expect(container).toHaveTextContent('1 seat')
     expect(button('Remove Seat')).toBeUndefined()
     expect(button('Add Seat')).toBeUndefined()
   })
 
-  it('keeps a private team plan pending across tabs, then shows the purchase error', async () => {
-    mocks.teams = [designTeam]
+  it('keeps a private team plan pending, then shows the purchase error', async () => {
+    mocks.team = designTeam
     mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
     mocks.privateTiers = [
       {
@@ -1155,19 +599,16 @@ describe('settings localization', () => {
       throw new Error('Purchase refused')
     })
     await render('en', <TeamManagement />)
-    const billing = await tab('Billing')
-    expect(billing.querySelector('article h3')).toHaveTextContent('Private team')
-    const buy = billing.querySelector<HTMLButtonElement>('article button')!
+    expect(container.querySelector('article h3')).toHaveTextContent('Private team')
+    const buy = container.querySelector<HTMLButtonElement>('article button')!
     await act(async () => buy.click())
-    await tab('Members')
-    await tab('Billing')
     expect(buy).toBeDisabled()
     await act(async () => pending.resolve())
     expect(buy).toBeEnabled()
     expect(buy).toHaveTextContent(
       getClientMessages('en').workspace.settingsModal.subscription.planCard.error
     )
-    expect(billing.querySelector('[role=alert]')).toHaveTextContent('Purchase refused')
+    expect(container.querySelector('[role=alert]')).toHaveTextContent('Purchase refused')
   })
 
   describe('purchase lifetime', () => {
@@ -1179,21 +620,14 @@ describe('settings localization', () => {
       const upgrade = await vi.importActual<typeof import('@/lib/subscription/upgrade')>(
         '@/lib/subscription/upgrade'
       )
-      const queries = await vi.importActual<typeof import('@/hooks/queries/organization')>(
-        '@/hooks/queries/organization'
-      )
       vi.mocked(useSubscriptionUpgrade).mockImplementation(upgrade.useSubscriptionUpgrade)
-      vi.mocked(useOrganization).mockImplementation(queries.useOrganization)
-      mocks.teams = [designTeam, memberTeam]
+      mocks.team = designTeam
       mocks.billing = {
         organizationId: designTeam.id,
         billingEnabled: true,
         subscriptionTier: { ...plan, id: 'current', hasStripeMonthlyPriceId: true },
       }
       mocks.publicTiers = [plan]
-      mocks.detail.mockImplementation(async ({ query }) => ({
-        data: mocks.teams.find((team) => team.id === query.organizationId),
-      }))
       mocks.upgrade.mockResolvedValue({ data: { url: '#checkout' } })
       const read = fetch
       vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
@@ -1202,9 +636,6 @@ describe('settings localization', () => {
           : read(url, init)
       )
       queryClient.setQueryDefaults(organizationKeys.lists(), { retry: false })
-      for (const team of mocks.teams) {
-        queryClient.setQueryData(organizationKeys.detail(team.id), team)
-      }
       pending = deferred<string>()
       queryClient.setQueryData(billing, 'old')
       const observer = new QueryObserver(queryClient, {
@@ -1214,78 +645,56 @@ describe('settings localization', () => {
       })
       stop = observer.subscribe(() => {})
       await render('en', <TeamManagementSettings isActive />)
-      await tab('Billing')
     })
 
     afterEach(() => {
       stop()
-      vi.mocked(useOrganization).mockReset()
       vi.mocked(useSubscriptionUpgrade).mockReset()
     })
 
-    it.each([
-      ['list', 'stay'],
-      ['detail', 'stay'],
-      ['list', 'recover'],
-      ['detail', 'recover'],
-      ['list', 'close'],
-      ['detail', 'switch'],
-      ['detail', 'reselect'],
-      ['list', 'removed'],
-    ])('handles %s refresh failure then %s', async (failed, action) => {
-      const list = failed === 'list'
-      const queryKey: QueryKey = list
-        ? organizationKeys.lists()
-        : organizationKeys.detail(designTeam.id)
-      const read = list ? mocks.list : mocks.detail
-      read.mockRejectedValueOnce(new Error('Temporary refresh error'))
-      await click('Change to Design plan')
-      await flush()
-      expect(mocks.upgrade).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          referenceId: designTeam.id,
-          plan: plan.id,
-          disableRedirect: true,
-        })
-      )
-      expect(queryClient.getQueryState(queryKey)?.status).toBe('error')
-      expect(container.querySelector('[role="alert"]')).not.toBeNull()
-      expect(button('Change to Design plan')).toBeUndefined()
-      expect(window.location.hash).toBe('')
+    it.each(['stay', 'recover', 'close', 'removed'])(
+      'handles refresh failure then %s',
+      async (action) => {
+        const queryKey = organizationKeys.lists()
+        mocks.detail.mockRejectedValueOnce(new Error('Temporary refresh error'))
+        await click('Change to Design plan')
+        await flush()
+        expect(mocks.upgrade).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            referenceId: designTeam.id,
+            plan: plan.id,
+            disableRedirect: true,
+          })
+        )
+        expect(queryClient.getQueryState(queryKey)?.status).toBe('error')
+        expect(container.querySelector('[role="alert"]')).not.toBeNull()
+        expect(button('Change to Design plan')).toBeUndefined()
+        expect(window.location.hash).toBe('')
 
-      if (action === 'close') {
-        await render('en', <TeamManagementSettings isActive={false} />)
-        await render('en', <TeamManagementSettings isActive />)
-      } else if (action === 'switch' || action === 'reselect') {
-        await change(selector(), 'B')
-        if (action === 'reselect') await change(selector(), designTeam.id)
-      } else if (action !== 'stay') {
-        if (action === 'removed') mocks.teams = [memberTeam]
-        await act(async () => queryClient.refetchQueries({ queryKey, exact: true }))
+        if (action === 'close') {
+          await render('en', <TeamManagementSettings isActive={false} />)
+          await render('en', <TeamManagementSettings isActive />)
+        } else if (action !== 'stay') {
+          if (action === 'removed') mocks.team = null
+          await act(async () => queryClient.refetchQueries({ queryKey, exact: true }))
+        }
+        await flush()
+        await act(async () => pending.resolve('fresh'))
+        await flush()
+        expect(queryClient.getQueryData(billing)).toBe('fresh')
+        const current = action === 'stay' || action === 'recover'
+        expect(window.location.hash).toBe(current ? '#checkout' : '')
+        if (action !== 'stay') expect(container.querySelector('[role="alert"]')).toBeNull()
       }
-      await flush()
-      if (['recover', 'reselect', 'close'].includes(action)) {
-        await tab('Billing')
-        expect(button('Change to Design plan')).toBeEnabled()
-      }
-      await act(async () => pending.resolve('fresh'))
-      await flush()
-      expect(queryClient.getQueryData(billing)).toBe('fresh')
-      const current = action === 'stay' || action === 'recover'
-      expect(window.location.hash).toBe(current ? '#checkout' : '')
-      if (action === 'removed' || action === 'switch') expect(selector()).toHaveValue('B')
-      if (action !== 'stay') expect(container.querySelector('[role="alert"]')).toBeNull()
-      expect(mocks.setActive).not.toHaveBeenCalled()
-    })
+    )
 
     it.each(['success', 'error'])('isolates late %s during a new plan change', async (outcome) => {
       const old = deferred<unknown>()
       const current = deferred<unknown>()
       mocks.upgrade.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
       await click('Change to Design plan')
-      await change(selector(), 'B')
-      await change(selector(), designTeam.id)
-      await tab('Billing')
+      await render('en', <TeamManagementSettings isActive={false} />)
+      await render('en', <TeamManagementSettings isActive />)
       await click('Change to Design plan')
       expect(mocks.upgrade).toHaveBeenCalledTimes(2)
       await act(async () => {
@@ -1313,7 +722,6 @@ describe('settings localization', () => {
       await render(locale, <TeamManagement />)
       expect(input('#orgName')).toHaveValue(name)
       expect(input('#orgSlug')).toHaveValue('')
-      expect(selector()).toBeNull()
     }
   )
 
@@ -1413,13 +821,16 @@ describe('settings localization', () => {
   ] as const)('localizes team creation status in %s', async (locale, creating) => {
     await render(locale, <TeamManagement />)
 
-    mocks.checkSlug.mockReturnValueOnce(deferred<unknown>().promise)
+    mocks.create.mockReturnValueOnce(deferred<unknown>().promise)
     await change(input('#orgSlug'), 'create-team')
     const team = getClientMessages(locale).workspace.settingsModal.team
     expect(input('#orgName')).toHaveAccessibleName(team.teamName)
-    expect(input('#orgSlug')).toHaveAccessibleName(team.teamSlug)
-    expect(container.querySelector('img')).toHaveAccessibleName(team.logo)
-    await click(team.createTeam)
+    expect(input('#orgSlug')).toHaveAccessibleName(team.teamUrl)
+    await click(team.createTeamWorkspace)
+    expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+      name: input('#orgName').value,
+      slug: 'create-team',
+    })
     expect(container.querySelector('button[aria-busy="true"]')).toHaveTextContent(creating)
   })
 })

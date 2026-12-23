@@ -87,12 +87,7 @@ export async function validateBulkInvitations(
 
   const { billingEnabled } = await getBillingGateState(store)
   const reason =
-    billingEnabled &&
-    !(await getOrganizationSubscription(
-      organizationId,
-      store,
-      store === db ? undefined : 'admission'
-    ))
+    billingEnabled && !(await getOrganizationSubscription(organizationId, store))
       ? 'No active subscription found'
       : undefined
 

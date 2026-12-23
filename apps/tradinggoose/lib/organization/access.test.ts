@@ -2,19 +2,31 @@ import { describe, expect, it } from 'vitest'
 import { getOrganizationAccessState } from './access'
 
 describe('getOrganizationAccessState', () => {
-  it.each([
-    [false, false, false],
-    [false, true, true],
-    [true, false, true],
-    [true, true, true],
-  ])(
-    'gates creation and entry with billing %s and existing membership %s',
-    (billingEnabled, hasOrganization, canOpenTeamSettings) => {
-      expect(
-        getOrganizationAccessState({ billingEnabled, hasOrganization, isOrganizationAdmin: false })
-      ).toMatchObject({ canCreateOrganization: billingEnabled, canOpenTeamSettings })
-    }
-  )
+  it('hides organization creation when billing is disabled', () => {
+    expect(
+      getOrganizationAccessState({
+        billingEnabled: false,
+        hasOrganization: false,
+        isOrganizationAdmin: false,
+      })
+    ).toMatchObject({
+      canCreateOrganization: false,
+      canOpenTeamSettings: false,
+    })
+  })
+
+  it('allows a bare organization shell when billing is enabled', () => {
+    expect(
+      getOrganizationAccessState({
+        billingEnabled: true,
+        hasOrganization: false,
+        isOrganizationAdmin: false,
+      })
+    ).toMatchObject({
+      canCreateOrganization: true,
+      canOpenTeamSettings: true,
+    })
+  })
 
   it('gates SSO by organization admin role, and only uses tier access when billing is enabled', () => {
     expect(

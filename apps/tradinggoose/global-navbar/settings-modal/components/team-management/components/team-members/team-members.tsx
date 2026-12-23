@@ -44,7 +44,7 @@ interface InvitationItem extends BaseItem {
 }
 
 type TeamMemberItem = MemberItem | InvitationItem
-type MemberUsage = { teamId: string; costs: Map<string, number>; shared?: number }
+type MemberUsageMode = 'individual' | 'pooled'
 
 export function TeamMembers({
   organization,
@@ -59,44 +59,60 @@ export function TeamMembers({
   const copy = useTranslations('workspace.settingsModal.team.members')
   const roles = useTranslations('workspace.switcher.roles')
   const locale = useLocale()
-  const teamId = isAdminOrOwner ? organization.id : undefined
-  const [usage, setUsage] = useState<MemberUsage>()
-  const current = usage?.teamId === teamId ? usage : undefined
-  const sharedUsageTotal = current?.shared
+  const [memberUsageData, setMemberUsageData] = useState<Record<string, number>>({})
+  const [memberUsageMode, setMemberUsageMode] = useState<MemberUsageMode>('individual')
+  const [sharedUsageTotal, setSharedUsageTotal] = useState<number | null>(null)
+  const [isLoadingUsage, setIsLoadingUsage] = useState(false)
 
+  // Fetch member usage data when organization changes and user is admin
   useEffect(() => {
-    setUsage(undefined)
-    if (!teamId) return
-
-    let ignore = false
     const fetchMemberUsage = async () => {
-      const next: MemberUsage = { teamId, costs: new Map() }
+      if (!organization?.id || !isAdminOrOwner) {
+        setMemberUsageData({})
+        setMemberUsageMode('individual')
+        setSharedUsageTotal(null)
+        return
+      }
+
+      setIsLoadingUsage(true)
       try {
-        const response = await fetch(`/api/organizations/${teamId}/members?include=usage`)
+        const response = await fetch(`/api/organizations/${organization.id}/members?include=usage`)
         if (response.ok) {
           const result = await response.json()
-          if (
-            result.usageScope === 'pooled' &&
+          const usageMap: Record<string, number> = {}
+          const usageMode =
+            result.usageScope === 'pooled' || result.usageScope === 'individual'
+              ? result.usageScope
+              : 'individual'
+          const pooledUsageTotal =
             typeof result.sharedCurrentPeriodCost === 'number'
-          ) {
-            next.shared = result.sharedCurrentPeriodCost
-          } else if (result.usageScope === 'individual') {
-            for (const { userId, currentPeriodCost } of result.data) {
-              if (typeof currentPeriodCost === 'number') next.costs.set(userId, currentPeriodCost)
-            }
+              ? result.sharedCurrentPeriodCost
+              : null
+
+          if (result.data) {
+            result.data.forEach((member: any) => {
+              if (member.currentPeriodCost !== null && member.currentPeriodCost !== undefined) {
+                usageMap[member.userId] = Number.parseFloat(member.currentPeriodCost.toString())
+              }
+            })
           }
+
+          setMemberUsageData(usageMap)
+          setMemberUsageMode(usageMode)
+          setSharedUsageTotal(pooledUsageTotal)
         }
       } catch (error) {
-        if (!ignore) logger.error('Failed to fetch member usage data', { error })
+        logger.error('Failed to fetch member usage data', { error })
+        setMemberUsageData({})
+        setMemberUsageMode('individual')
+        setSharedUsageTotal(null)
+      } finally {
+        setIsLoadingUsage(false)
       }
-      if (!ignore) setUsage(next)
     }
 
-    void fetchMemberUsage()
-    return () => {
-      ignore = true
-    }
-  }, [teamId])
+    fetchMemberUsage()
+  }, [organization?.id, isAdminOrOwner])
 
   // Combine members and pending invitations into a single list
   const teamItems: TeamMemberItem[] = []
@@ -105,14 +121,10 @@ export function TeamMembers({
   if (organization.members) {
     organization.members.forEach((member: Member) => {
       const userId = member.user?.id
-      const usageAmount = userId ? current?.costs.get(userId) : undefined
+      const usageAmount = userId ? (memberUsageData[userId] ?? 0) : 0
       const name = member.user?.name || copy('unknown')
       const usage =
-        sharedUsageTotal !== undefined
-          ? copy('sharedPool')
-          : usageAmount === undefined
-            ? '-'
-            : formatUsd(locale, usageAmount)
+        memberUsageMode === 'pooled' ? copy('sharedPool') : formatUsd(locale, usageAmount)
 
       const memberItem: MemberItem = {
         type: 'member',
@@ -167,7 +179,7 @@ export function TeamMembers({
       {/* Header - simple like account page */}
       <div>
         <h4 className='font-medium text-sm'>{copy('title')}</h4>
-        {sharedUsageTotal !== undefined && (
+        {isAdminOrOwner && memberUsageMode === 'pooled' && sharedUsageTotal !== null && (
           <p className='mt-1 text-muted-foreground text-xs'>
             {copy('sharedUsage', { amount: formatUsd(locale, sharedUsageTotal) })}
           </p>
@@ -235,10 +247,10 @@ export function TeamMembers({
                 <div className='hidden items-center text-xs tabular-nums sm:flex'>
                   <div className='text-center'>
                     <div className='text-muted-foreground'>
-                      {sharedUsageTotal !== undefined ? copy('billing') : copy('usage')}
+                      {memberUsageMode === 'pooled' ? copy('billing') : copy('usage')}
                     </div>
                     <div className='font-medium'>
-                      {!current && item.type === 'member' ? (
+                      {isLoadingUsage && item.type === 'member' ? (
                         <span className='inline-block h-3 w-12 animate-pulse rounded bg-muted' />
                       ) : (
                         item.usage

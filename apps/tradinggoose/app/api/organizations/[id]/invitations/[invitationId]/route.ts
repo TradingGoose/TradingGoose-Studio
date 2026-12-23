@@ -8,7 +8,7 @@ import {
   workspaceInvitation,
 } from '@tradinggoose/db/schema'
 import { APIError, isAPIError } from 'better-auth/api'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, getTableColumns } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { createProfileAuth, getSession } from '@/lib/auth'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -30,21 +30,20 @@ export async function GET(
   }
 
   try {
-    const orgInvitation = await db
+    const [orgInvitation] = await db
       .select()
       .from(invitation)
       .where(and(eq(invitation.id, invitationId), eq(invitation.organizationId, organizationId)))
-      .then((rows) => rows[0])
 
     if (!orgInvitation) {
       return NextResponse.json({ error: 'Invitation not found' }, { status: 404 })
     }
 
-    const org = await db
-      .select()
+    const { stripeCustomerId: _, ...details } = getTableColumns(organization)
+    const [org] = await db
+      .select(details)
       .from(organization)
       .where(eq(organization.id, organizationId))
-      .then((rows) => rows[0])
 
     if (!org) {
       return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
@@ -113,22 +112,30 @@ export async function PUT(
         }
 
         if (status === 'accepted') {
+          if (orgInvitation.expiresAt <= new Date())
+            return NextResponse.json({ error: 'expired' }, { status: 400 })
           const [existing] = await tx
-            .select({ id: member.id })
+            .select({ organizationId: member.organizationId })
             .from(member)
-            .where(
-              and(eq(member.userId, session.user.id), eq(member.organizationId, organizationId))
-            )
-
-          if (existing) {
+            .where(eq(member.userId, session.user.id))
+          if (existing?.organizationId === organizationId)
             return NextResponse.json(
               { error: 'You are already a member of this organization' },
               { status: 400 }
             )
+          if (existing) {
+            await tx
+              .update(invitation)
+              .set({ status: 'rejected' })
+              .where(eq(invitation.id, invitationId))
+            return NextResponse.json(
+              {
+                error:
+                  'You are already a member of an organization. Leave your current organization before accepting a new invitation.',
+              },
+              { status: 409 }
+            )
           }
-
-          if (orgInvitation.expiresAt <= new Date())
-            return NextResponse.json({ error: 'expired' }, { status: 400 })
         } else if (status === 'cancelled') {
           const [admin] = await tx
             .select({ id: member.id })
@@ -187,7 +194,7 @@ export async function PUT(
               permissionType: wsInvitation.permissions || 'read',
             })
           }
-          // addMember runs the seat hook without switching the session's active SSO team.
+          // Run the native member hook inside the same admission transaction.
           await createProfileAuth(tx).api.addMember({
             body: { organizationId, userId: session.user.id, role: orgInvitation.role },
           })

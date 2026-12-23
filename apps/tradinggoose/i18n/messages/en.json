@@ -850,6 +850,12 @@
       "iAlreadyHaveAccount": "I already have an account",
       "signIn": "Sign in"
     },
+    "warning": {
+      "title": "Already Part of a Team",
+      "currentOrgWithName": "You are currently a member of \"{name}\". You must leave your current organization before accepting a new invitation.",
+      "currentOrg": "You are already a member of an organization. Leave your current organization before accepting a new invitation.",
+      "manageTeamSettings": "Manage Team Settings"
+    },
     "error": {
       "title": "Invitation Error"
     },
@@ -871,8 +877,8 @@
       "email-mismatch": "This invitation was sent to a different email address. Please log in with the correct account.",
       "workspace-not-found": "The workspace associated with this invitation could not be found.",
       "user-not-found": "Your user account could not be found. Please try logging out and logging back in.",
-      "member-limit": "This team has reached its member limit. Contact the team administrator.",
       "already-member": "You are already a member of this organization or workspace.",
+      "already-in-organization": "You are already a member of an organization. Leave your current organization before accepting a new invitation.",
       "invalid-invitation": "This invitation is invalid or no longer exists.",
       "missing-invitation-id": "The invitation link is missing required information. Please use the original invitation link.",
       "server-error": "An unexpected error occurred while processing your invitation. Please try again later.",
@@ -2064,7 +2070,8 @@
           "error": "Error",
           "selectPlaceholder": "Select billing owner",
           "organization": "Organization",
-          "billingNotice": "Personal billing requires a workspace admin. Only the workspace owner can transfer the workspace to a team they manage.",
+          "billingNotice": "User billing must point at a workspace admin. Organization billing requires an active organization billing tier.",
+          "noActiveOrganization": "No active organization is available for billing ownership.",
           "invalidSelection": "Invalid billing owner selection.",
           "failedToUpdate": "Failed to update billing owner.",
           "updating": "Updating billing owner…"
@@ -2104,21 +2111,7 @@
       },
       "team": {
         "defaultTeamName": "{name}'s Team",
-        "selectTeam": "Select team",
-        "createTeam": "Create team",
-        "noTeams": "No teams yet",
-        "actions": "Team actions",
-        "editProfile": "Edit team profile",
-        "saveProfile": "Save changes",
-        "logo": "Team logo",
         "teamName": "Team display name",
-        "teamSlug": "Team slug",
-        "tabs": {
-          "members": "Members",
-          "workspaces": "Workspaces",
-          "billing": "Billing"
-        },
-        "workspaceRestricted": "Only team owners and admins can manage workspaces.",
         "billingDisabled": "Billing is disabled.",
         "leaveOrganization": "Leave Organization",
         "removeTeamMember": "Remove Team Member",
@@ -2131,12 +2124,16 @@
         "thisMember": "this member",
         "billing": {
           "title": "Workspace Billing",
+          "description": "Choose which workspaces are billed to this organization and which stay with their owner.",
+          "organizationBillingRequired": "Set up an organization billing tier before moving workspaces onto organization billing.",
           "organizationBilledTitle": "Organization-billed workspaces",
           "organizationBilledEmpty": "No workspaces are currently billed to this organization.",
-          "availableOwnerBilledTitle": "Your personal workspaces",
-          "availableOwnerBilledEmpty": "You have no personal workspaces to transfer.",
+          "availableOwnerBilledTitle": "Available owner-billed workspaces",
+          "availableOwnerBilledEmpty": "No personal-billed admin workspaces are available to attach.",
           "returnToOwner": "Return to owner billing",
           "billToOrganization": "Bill to organization",
+          "organization": "Organization",
+          "ownerBilling": "Owner billing",
           "returning": "Returning…",
           "assigning": "Assigning…"
         },
@@ -2200,13 +2197,22 @@
           "actionFailed": "The organization action failed. Please try again.",
           "nameRequired": "Enter a team name.",
           "invalidSlug": "Use only lowercase letters, numbers, hyphens and underscores in the team slug.",
-          "slugTaken": "This team slug is already taken.",
-          "slugCheckFailed": "We couldn’t check this team slug. Try again.",
-          "slugCollision": "This team slug was just taken. Choose another one.",
-          "loadFailed": "Failed to load organization data. Please try again.",
-          "uploadFailed": "Couldn’t upload the team logo. Try again."
+          "loadFailed": "Failed to load organization data. Please try again."
         },
-        "manageBilling": "Manage team billing"
+        "manageBilling": "Manage team billing",
+        "teamNamePlaceholder": "My Team",
+        "teamSlugPlaceholder": "my-team",
+        "teamId": "Team ID:",
+        "created": "Created:",
+        "yourRole": "Your Role:",
+        "error": "Error",
+        "upgradeToCreateTeam": "Upgrade To Create a Team",
+        "upgradeToCreateTeamDescription": "Upgrade to an organization tier to create a team workspace.",
+        "openSubscriptionSettings": "Open Subscription Settings",
+        "createYourTeamWorkspace": "Create Your Team Workspace",
+        "createYourTeamWorkspaceDescription": "Create an organization to collaborate with your team.",
+        "teamUrl": "Team URL",
+        "createTeamWorkspace": "Create Team Workspace"
       },
       "sso": {
         "providerStatus": "Single Sign-On Provider",

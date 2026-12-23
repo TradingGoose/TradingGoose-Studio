@@ -12,7 +12,10 @@ import {
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import { settleFunctionUsage } from '@/lib/function/execution'
 import { withSubscriptionAdmission } from '@/lib/organization/admission'
-import { PUT as respondToInvite } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
+import {
+  GET as readInvite,
+  PUT as respondToInvite,
+} from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
 import {
   addTier,
   checkoutFixture,
@@ -361,6 +364,23 @@ describe('native subscription lifecycle', () => {
     { items: [{ id, quantity }], proration_behavior: 'create_prorations' },
     { idempotencyKey: expect.any(String) },
   ]
+
+  it('keeps the team Customer out of the invitation details shown to a recipient', async () => {
+    const user = f.tables.user[0]
+    f.getSession.mockResolvedValue({ user })
+    f.tables.organization[0].stripeCustomerId = 'cus_team'
+    const invite = { id: 'invite', organizationId, email: user.email }
+    f.tables.invitation.push(invite)
+    const response = await readInvite(new NextRequest('http://localhost/api/invitation'), {
+      params: Promise.resolve({ id: organizationId, invitationId: invite.id }),
+    })
+    const data = await response.json()
+    expect(data).toMatchObject({
+      invitation: invite,
+      organization: { id: organizationId, name: 'Team' },
+    })
+    expect(data.organization).not.toHaveProperty('stripeCustomerId')
+  })
 
   it.each(['archived', 'private'])(
     'syncs membership on an existing %s tier without reopening Checkout',

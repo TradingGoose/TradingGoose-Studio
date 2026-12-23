@@ -850,6 +850,12 @@
       "iAlreadyHaveAccount": "Ya tengo una cuenta",
       "signIn": "Iniciar sesión"
     },
+    "warning": {
+      "title": "Ya formas parte de un equipo",
+      "currentOrgWithName": "Actualmente eres miembro de \"{name}\". Debes salir de tu organización actual antes de aceptar una nueva invitación.",
+      "currentOrg": "Ya eres miembro de una organización. Sal de tu organización actual antes de aceptar una nueva invitación.",
+      "manageTeamSettings": "Administrar configuración del equipo"
+    },
     "error": {
       "title": "Error de invitación"
     },
@@ -871,8 +877,8 @@
       "email-mismatch": "Esta invitación fue enviada a una dirección de correo diferente. Inicia sesión con la cuenta correcta.",
       "workspace-not-found": "No se pudo encontrar el espacio de trabajo asociado con esta invitación.",
       "user-not-found": "No se pudo encontrar tu cuenta. Intenta cerrar sesión y volver a iniciarla.",
-      "member-limit": "Este equipo ha alcanzado su límite de miembros. Contacta al administrador del equipo.",
       "already-member": "Ya eres miembro de esta organización o espacio de trabajo.",
+      "already-in-organization": "Ya eres miembro de una organización. Sal de tu organización actual antes de aceptar una nueva invitación.",
       "invalid-invitation": "Esta invitación no es válida o ya no existe.",
       "missing-invitation-id": "Al enlace de invitación le falta información requerida. Usa el enlace original.",
       "server-error": "Ocurrió un error inesperado al procesar tu invitación. Inténtalo de nuevo más tarde.",
@@ -2064,7 +2070,8 @@
           "error": "Error",
           "selectPlaceholder": "Seleccione el propietario de facturación",
           "organization": "Organización",
-          "billingNotice": "La facturación personal requiere un administrador del espacio de trabajo. Solo el propietario puede transferir el espacio a un equipo que administre.",
+          "billingNotice": "La facturación personal debe asignarse a un administrador del espacio de trabajo. La facturación de la organización requiere un nivel de facturación activo.",
+          "noActiveOrganization": "No hay ninguna organización activa disponible para la propiedad de facturación.",
           "invalidSelection": "Selección de propietario de facturación no válida.",
           "failedToUpdate": "No se pudo actualizar el propietario de facturación.",
           "updating": "Actualizando el responsable de facturación…"
@@ -2104,21 +2111,7 @@
       },
       "team": {
         "defaultTeamName": "Equipo de {name}",
-        "selectTeam": "Seleccionar equipo",
-        "createTeam": "Crear equipo",
-        "noTeams": "Aún no hay equipos",
-        "actions": "Acciones del equipo",
-        "editProfile": "Editar perfil del equipo",
-        "saveProfile": "Guardar cambios",
-        "logo": "Logotipo del equipo",
         "teamName": "Nombre visible del equipo",
-        "teamSlug": "Slug del equipo",
-        "tabs": {
-          "members": "Miembros",
-          "workspaces": "Espacios de trabajo",
-          "billing": "Facturación"
-        },
-        "workspaceRestricted": "Solo los propietarios y administradores del equipo pueden gestionar los espacios de trabajo.",
         "billingDisabled": "La facturación está desactivada.",
         "leaveOrganization": "Salir de la organización",
         "removeTeamMember": "Eliminar miembro del equipo",
@@ -2131,12 +2124,16 @@
         "thisMember": "este miembro",
         "billing": {
           "title": "Facturación de espacios de trabajo",
+          "description": "Elige qué espacios de trabajo se facturan a esta organización y cuáles a su propietario.",
+          "organizationBillingRequired": "Configura un nivel de facturación para la organización antes de asignarle espacios de trabajo.",
           "organizationBilledTitle": "Espacios de trabajo facturados a la organización",
           "organizationBilledEmpty": "Actualmente no hay espacios de trabajo facturados a esta organización.",
-          "availableOwnerBilledTitle": "Tus espacios de trabajo personales",
-          "availableOwnerBilledEmpty": "No tienes espacios de trabajo personales para transferir.",
+          "availableOwnerBilledTitle": "Espacios disponibles facturados al propietario",
+          "availableOwnerBilledEmpty": "No hay espacios de trabajo con facturación personal que administres disponibles para asignar.",
           "returnToOwner": "Volver a facturación por propietario",
           "billToOrganization": "Facturar a la organización",
+          "organization": "Organización",
+          "ownerBilling": "Facturación por propietario",
           "returning": "Devolviendo…",
           "assigning": "Asignando…"
         },
@@ -2200,13 +2197,22 @@
           "actionFailed": "La acción de la organización ha fallado. Inténtalo de nuevo.",
           "nameRequired": "Escribe un nombre para el equipo.",
           "invalidSlug": "Usa solo letras minúsculas, números, guiones y guiones bajos en el slug del equipo.",
-          "slugTaken": "Este slug de equipo ya está en uso.",
-          "slugCheckFailed": "No pudimos comprobar el slug del equipo. Inténtalo de nuevo.",
-          "slugCollision": "Alguien acaba de usar este slug de equipo. Elige otro.",
-          "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo.",
-          "uploadFailed": "No se pudo subir el logotipo del equipo. Inténtalo de nuevo."
+          "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo."
         },
-        "manageBilling": "Administrar facturación del equipo"
+        "manageBilling": "Administrar facturación del equipo",
+        "teamNamePlaceholder": "Mi equipo",
+        "teamSlugPlaceholder": "mi-equipo",
+        "teamId": "ID del equipo:",
+        "created": "Creado:",
+        "yourRole": "Tu rol:",
+        "error": "Error",
+        "upgradeToCreateTeam": "Actualizar para crear un equipo",
+        "upgradeToCreateTeamDescription": "Actualiza a un plan de organización para crear un espacio de trabajo en equipo.",
+        "openSubscriptionSettings": "Abrir configuración de suscripción",
+        "createYourTeamWorkspace": "Crear tu espacio de trabajo en equipo",
+        "createYourTeamWorkspaceDescription": "Crea una organización para colaborar con tu equipo.",
+        "teamUrl": "URL del equipo",
+        "createTeamWorkspace": "Crear espacio de trabajo en equipo"
       },
       "sso": {
         "providerStatus": "Proveedor de inicio de sesión único",

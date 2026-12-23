@@ -1,3 +1,4 @@
+import { Building2, UserRound } from 'lucide-react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -7,12 +8,14 @@ import { formatLocalizedNumber } from '@/i18n/formatters'
 interface WorkspaceBillingProps {
   billedWorkspaces: OrganizationWorkspaceRecord[]
   availableWorkspaces: OrganizationWorkspaceRecord[]
-  organizationName: string
+  canManage: boolean
+  hasOrganizationBilling: boolean
   isLoading: boolean
   isPending: boolean
   pendingAction?: string | null
   error?: string | null
-  onAction: (workspace: OrganizationWorkspaceRecord) => Promise<void>
+  onAssignWorkspace: (workspaceId: string) => Promise<void>
+  onReleaseWorkspace: (workspaceId: string) => Promise<void>
 }
 
 function WorkspaceBillingSkeleton() {
@@ -34,8 +37,9 @@ function WorkspaceRow(props: {
   actionDisabled?: boolean
   isActive?: boolean
   actionVariant?: 'default' | 'outline'
-  onAction: WorkspaceBillingProps['onAction']
+  onAction: (workspaceId: string) => Promise<void>
 }) {
+  const copy = useTranslations('workspace.settingsModal.team.billing')
   const {
     workspace,
     actionLabel,
@@ -48,7 +52,20 @@ function WorkspaceRow(props: {
   return (
     <div className='flex items-center justify-between gap-3 rounded-sm border bg-muted/30 p-3'>
       <div className='min-w-0 space-y-1'>
-        <p className='truncate font-medium text-sm'>{workspace.name}</p>
+        <div className='flex items-center gap-2'>
+          <span className='truncate font-medium text-sm'>{workspace.name}</span>
+          {workspace.billingOwner.type === 'organization' ? (
+            <span className='inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 text-[11px] text-blue-700'>
+              <Building2 className='h-3 w-3' />
+              {copy('organization')}
+            </span>
+          ) : (
+            <span className='inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground'>
+              <UserRound className='h-3 w-3' />
+              {copy('ownerBilling')}
+            </span>
+          )}
+        </div>
         <p className='truncate text-muted-foreground text-xs'>
           {workspace.ownerName || workspace.ownerId}
         </p>
@@ -61,7 +78,7 @@ function WorkspaceRow(props: {
         focusableWhenDisabled={isActive}
         aria-busy={isActive || undefined}
         className='h-8 rounded-sm'
-        onClick={() => void onAction(workspace)}
+        onClick={() => void onAction(workspace.id)}
       >
         {actionLabel}
       </Button>
@@ -72,15 +89,20 @@ function WorkspaceRow(props: {
 export function WorkspaceBilling({
   billedWorkspaces,
   availableWorkspaces,
-  organizationName,
+  canManage,
+  hasOrganizationBilling,
   isLoading,
   isPending,
   pendingAction,
   error,
-  onAction,
+  onAssignWorkspace,
+  onReleaseWorkspace,
 }: WorkspaceBillingProps) {
   const copy = useTranslations('workspace.settingsModal.team.billing')
   const locale = useLocale()
+  if (!canManage) {
+    return null
+  }
 
   if (isLoading) {
     return <WorkspaceBillingSkeleton />
@@ -88,9 +110,17 @@ export function WorkspaceBilling({
 
   return (
     <div className='space-y-4 rounded-sm border bg-background p-4 shadow-xs'>
-      <h4 className='font-medium text-sm'>
-        {copy('title')} · {organizationName}
-      </h4>
+      <div className='space-y-1'>
+        <h4 className='font-medium text-sm'>{copy('title')}</h4>
+        <p className='text-muted-foreground text-xs'>{copy('description')}</p>
+      </div>
+
+      {!hasOrganizationBilling ? (
+        <div className='rounded-sm border border-dashed bg-muted/30 p-3 text-muted-foreground text-xs'>
+          {copy('organizationBillingRequired')}
+        </div>
+      ) : null}
+
       {error ? (
         <p role='alert' className='text-destructive text-xs'>
           {error}
@@ -122,7 +152,7 @@ export function WorkspaceBilling({
                 actionVariant='outline'
                 actionDisabled={isPending}
                 isActive={pendingAction === `release:${workspace.id}`}
-                onAction={onAction}
+                onAction={onReleaseWorkspace}
               />
             ))}
           </div>
@@ -151,9 +181,9 @@ export function WorkspaceBilling({
                     ? copy('assigning')
                     : copy('billToOrganization')
                 }
-                actionDisabled={isPending}
+                actionDisabled={!hasOrganizationBilling || isPending}
                 isActive={pendingAction === `assign:${workspace.id}`}
-                onAction={onAction}
+                onAction={onAssignWorkspace}
               />
             ))}
           </div>

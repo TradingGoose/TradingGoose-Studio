@@ -837,6 +837,12 @@
       "iAlreadyHaveAccount": "我已拥有账户",
       "signIn": "登录"
     },
+    "warning": {
+      "title": "已是团队成员",
+      "currentOrgWithName": "您当前是 \"{name}\" 的成员。在接受新邀请之前，您必须离开当前组织。",
+      "currentOrg": "您已经是一个组织的成员。在接受新邀请之前，请离开当前组织。",
+      "manageTeamSettings": "管理团队设置"
+    },
     "error": {
       "title": "邀请错误"
     },
@@ -858,8 +864,8 @@
       "email-mismatch": "此邀请发送给了不同的邮箱地址。请使用正确的账号登录。",
       "workspace-not-found": "找不到与此邀请关联的工作区。",
       "user-not-found": "找不到您的用户账号。请尝试注销后重新登录。",
-      "member-limit": "此团队的成员数量已达上限。请联系团队管理员。",
       "already-member": "您已是此组织或工作区的成员。",
+      "already-in-organization": "您已是某个组织的成员。在接受新邀请前，请先退出当前组织。",
       "invalid-invitation": "此邀请无效或已不存在。",
       "missing-invitation-id": "邀请链接缺少必要信息。请使用原始邀请链接。",
       "server-error": "处理您的邀请时发生意外错误。请稍后重试。",
@@ -2051,7 +2057,8 @@
           "error": "错误",
           "selectPlaceholder": "选择账单所有者",
           "organization": "组织",
-          "billingNotice": "个人计费必须由工作区管理员承担。只有工作区所有者才能将工作区转移至自己管理的团队。",
+          "billingNotice": "个人计费必须分配给工作区管理员。组织计费需要有效的组织计费层级。",
+          "noActiveOrganization": "没有可用的活跃组织作为账单所有者。",
           "invalidSelection": "无效的账单所有者选择。",
           "failedToUpdate": "更新账单所有者失败。",
           "updating": "正在更新计费负责人…"
@@ -2091,21 +2098,7 @@
       },
       "team": {
         "defaultTeamName": "{name} 的团队",
-        "selectTeam": "选择团队",
-        "createTeam": "创建团队",
-        "noTeams": "暂无团队",
-        "actions": "团队操作",
-        "editProfile": "编辑团队资料",
-        "saveProfile": "保存更改",
-        "logo": "团队标志",
         "teamName": "团队显示名称",
-        "teamSlug": "团队标识",
-        "tabs": {
-          "members": "成员",
-          "workspaces": "工作空间",
-          "billing": "账单"
-        },
-        "workspaceRestricted": "只有团队所有者和管理员可以管理工作空间。",
         "billingDisabled": "计费已停用。",
         "leaveOrganization": "退出组织",
         "removeTeamMember": "移除团队成员",
@@ -2118,12 +2111,16 @@
         "thisMember": "该成员",
         "billing": {
           "title": "工作区计费",
+          "description": "选择哪些工作区由此组织付费，哪些由其所有者付费。",
+          "organizationBillingRequired": "请先设置组织计费层级，再将工作区转为组织计费。",
           "organizationBilledTitle": "由组织付费的工作区",
           "organizationBilledEmpty": "目前没有由此组织付费的工作区。",
-          "availableOwnerBilledTitle": "您的个人工作区",
-          "availableOwnerBilledEmpty": "您没有可转移的个人工作区。",
+          "availableOwnerBilledTitle": "可分配的所有者付费工作区",
+          "availableOwnerBilledEmpty": "没有您可管理且采用个人计费的工作区可供分配。",
           "returnToOwner": "恢复为所有者计费",
           "billToOrganization": "由组织计费",
+          "organization": "组织",
+          "ownerBilling": "所有者计费",
           "returning": "正在转回…",
           "assigning": "正在分配…"
         },
@@ -2187,13 +2184,22 @@
           "actionFailed": "组织操作失败，请重试。",
           "nameRequired": "请输入团队名称。",
           "invalidSlug": "团队标识只能包含小写英文字母、数字、连字符和下划线。",
-          "slugTaken": "此团队标识已被占用。",
-          "slugCheckFailed": "无法检查此团队标识。请重试。",
-          "slugCollision": "此团队标识刚刚被占用。请换一个。",
-          "loadFailed": "无法加载组织数据，请重试。",
-          "uploadFailed": "无法上传团队标志。请重试。"
+          "loadFailed": "无法加载组织数据，请重试。"
         },
-        "manageBilling": "管理团队账单"
+        "manageBilling": "管理团队账单",
+        "teamNamePlaceholder": "我的团队",
+        "teamSlugPlaceholder": "my-team",
+        "teamId": "团队 ID：",
+        "created": "创建时间：",
+        "yourRole": "您的角色：",
+        "error": "错误",
+        "upgradeToCreateTeam": "升级以创建团队",
+        "upgradeToCreateTeamDescription": "升级到组织套餐以创建团队工作空间。",
+        "openSubscriptionSettings": "打开订阅设置",
+        "createYourTeamWorkspace": "创建您的团队工作空间",
+        "createYourTeamWorkspaceDescription": "创建一个组织以便与您的团队协作。",
+        "teamUrl": "团队 URL",
+        "createTeamWorkspace": "创建团队工作空间"
       },
       "sso": {
         "providerStatus": "单点登录提供商",
