@@ -8,6 +8,7 @@ import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SidebarProvider } from '@/components/ui/sidebar'
+import { toBillingTierDisplay } from '@/lib/billing/catalog'
 import { PRIVATE_TIER_ACCESS_ERROR_CODES } from '@/lib/billing/private-tier-access-contract'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import { SidebarUsageIndicator } from '@/global-navbar/components/sidebar-nav'
@@ -26,7 +27,7 @@ const mocks = vi.hoisted(() => ({
   portal: vi.fn(),
   workspace: null as Record<string, unknown> | null,
   personalBilling: null as Record<string, unknown> | null,
-  privateTiers: [] as Array<Record<string, unknown>>,
+  privateTiers: [] as Array<ReturnType<typeof toBillingTierDisplay> | ReturnType<typeof tier>>,
   privateTierAccessError: null as Error | null,
   publicTiers: [] as Array<Record<string, unknown>>,
   userId: 'user-1',
@@ -423,34 +424,45 @@ describe('Subscription billing subject', () => {
     expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
   })
 
-  it('offers only personal public and private tiers', async () => {
-    mocks.publicTiers = [
-      tier('personal', 'Personal Public', 'user'),
-      tier('team', 'Team Public', 'organization', { displayOrder: 1 }),
-    ]
-    mocks.privateTiers = [
-      tier('private-personal', 'Personal Private', 'user', {
+  it.each([true, false])(
+    'offers personal tiers with a configured annual Price (%s)',
+    async (annual) => {
+      mocks.publicTiers = [
+        tier('personal', 'Personal Public', 'user'),
+        tier('team', 'Team Public', 'organization', { displayOrder: 1 }),
+      ]
+      const privateTier = {
+        ...EMPTY_BILLING_TIER_SUMMARY,
+        id: 'private-personal',
+        displayName: 'Personal Private',
+        description: '',
+        isDefault: false,
         displayOrder: 2,
-        isPublic: false,
         monthlyPriceUsd: null,
-        yearlyPriceUsd: 120,
-      }),
-      tier('private-team', 'Team Private', 'organization', { displayOrder: 3, isPublic: false }),
-    ]
-    render()
-    expect(container.textContent).toContain('Personal Public')
-    expect(container.textContent).toContain('Personal Private')
-    expect(container.textContent).not.toContain('Team Public')
-    expect(container.textContent).not.toContain('Team Private')
-    const card = [...container.querySelectorAll('article')].find((entry) =>
-      entry.textContent?.includes('Personal Private')
-    )!
-    expect(card).toHaveTextContent('/yr')
-    await act(async () => card.querySelector('button')!.click())
-    expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ plan: 'private-personal', customerType: 'user', annual: true })
-    )
-  })
+        yearlyPriceUsd: '120',
+        stripeMonthlyPriceId: 'price_month',
+        stripeYearlyPriceId: annual ? 'price_year' : null,
+      }
+      mocks.privateTiers = [
+        toBillingTierDisplay(privateTier),
+        tier('private-team', 'Team Private', 'organization', { displayOrder: 3, isPublic: false }),
+      ]
+      render()
+      expect(container.textContent).toContain('Personal Public')
+      expect(container.textContent).toContain('Personal Private')
+      expect(container.textContent).not.toContain('Team Public')
+      expect(container.textContent).not.toContain('Team Private')
+      const card = [...container.querySelectorAll('article')].find((entry) =>
+        entry.textContent?.includes('Personal Private')
+      )!
+      expect(card.textContent?.includes('/yr')).toBe(annual)
+      expect(card).toHaveTextContent(annual ? '$120.00' : 'Custom')
+      await act(async () => card.querySelector('button')!.click())
+      expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ plan: 'private-personal', customerType: 'user', annual })
+      )
+    }
+  )
 
   it('renders private access errors through locale copy', () => {
     mocks.privateTierAccessError = new Error(PRIVATE_TIER_ACCESS_ERROR_CODES.loadFailed)

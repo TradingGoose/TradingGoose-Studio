@@ -294,7 +294,11 @@ export function BillingPlans({
               <PlanCard
                 key={tier.id}
                 name={tier.displayName}
-                price={formatUsd(locale, price ?? 0)}
+                price={
+                  price === null && !tier.isDefault
+                    ? copy('titles.custom')
+                    : formatUsd(locale, price ?? 0)
+                }
                 priceSubtext={
                   price === null
                     ? undefined

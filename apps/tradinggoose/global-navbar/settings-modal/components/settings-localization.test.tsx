@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { toBillingTierDisplay } from '@/lib/billing/catalog'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { Organization } from '@/lib/organization'
@@ -582,17 +583,17 @@ describe('settings localization', () => {
 
   it('keeps a private team plan pending, then shows the purchase error', async () => {
     mocks.team = designTeam
-    mocks.billing = { organizationId: designTeam.id, billingEnabled: true }
-    mocks.privateTiers = [
-      {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'private',
-        displayName: 'Private team',
-        ownerType: 'organization',
-        description: '',
-        isDefault: false,
-      },
-    ]
+    mocks.billing = { organizationId: designTeam.id, billingEnabled: true, billingInterval: 'year' }
+    const privateTier = {
+      ...plan,
+      id: 'private',
+      displayName: 'Private team',
+      monthlyPriceUsd: null,
+      yearlyPriceUsd: '120',
+      stripeMonthlyPriceId: 'price_month',
+      stripeYearlyPriceId: null,
+    }
+    mocks.privateTiers = [toBillingTierDisplay(privateTier)]
     const pending = deferred<void>()
     mocks.mutate.mockImplementationOnce(async () => {
       await pending.promise
@@ -600,8 +601,13 @@ describe('settings localization', () => {
     })
     await render('en', <TeamManagement />)
     expect(container.querySelector('article h3')).toHaveTextContent('Private team')
+    expect(container.querySelector('article header')).toHaveTextContent('Custom')
     const buy = container.querySelector<HTMLButtonElement>('article button')!
     await act(async () => buy.click())
+    expect(mocks.mutate).toHaveBeenCalledWith(
+      mocks.privateTiers[0],
+      expect.objectContaining({ annual: false })
+    )
     expect(buy).toBeDisabled()
     await act(async () => pending.resolve())
     expect(buy).toBeEnabled()
