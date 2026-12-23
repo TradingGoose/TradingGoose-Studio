@@ -98,7 +98,7 @@ describe('localized auth entry pages', () => {
 
     const LoginPage = (await import('./login/page')).default
 
-    await expect(LoginPage()).rejects.toThrow('redirect:/es/workspace')
+    await expect(LoginPage({})).rejects.toThrow('redirect:/es/workspace')
     expect(mockGetSession).toHaveBeenCalledWith()
     expect(mockGetOAuthProviderStatus).not.toHaveBeenCalled()
     expect(mockGetRegistrationModeForRender).not.toHaveBeenCalled()
@@ -125,7 +125,7 @@ describe('localized auth entry pages', () => {
   it('renders login when the session check is empty', async () => {
     const LoginPage = (await import('./login/page')).default
 
-    const result = await LoginPage()
+    const result = await LoginPage({})
     const markup = renderToStaticMarkup(result)
 
     expect(markup).toContain('data-testid="login-form"')

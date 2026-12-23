@@ -3,7 +3,7 @@ import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { withOrganizationAdmission } from '@/lib/organization/admission'
-import { handleAuthRequest } from './route'
+import { GET, POST } from './route'
 
 const f = vi.hoisted(() => ({
   auth: vi.fn(),
@@ -40,7 +40,8 @@ vi.mock('@/lib/oauth/system-managed-config', () => ({
 }))
 
 function request(path: string, method = 'GET', body?: unknown) {
-  return handleAuthRequest(
+  const handler = method === 'POST' ? POST : GET
+  return handler(
     new Request(`http://localhost/api/auth/${path}`, { method, body: JSON.stringify(body) })
   )
 }
@@ -113,7 +114,7 @@ describe('/api/auth/[...all] route', () => {
       })
       const result = Response.json({ status }, { status })
       f.webhook.mockResolvedValue(result)
-      expect(await handleAuthRequest(request)).toBe(result)
+      expect(await POST(request)).toBe(result)
       expect(f.webhook).toHaveBeenCalledExactlyOnceWith(request)
       expect(f.auth).not.toHaveBeenCalled()
       expect(f.session).not.toHaveBeenCalled()

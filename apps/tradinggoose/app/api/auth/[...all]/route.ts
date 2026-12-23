@@ -43,7 +43,7 @@ async function getExplicitLinkContext(providerId: string, state: string | null) 
     : null
 }
 
-export const handleAuthRequest = async (request: Request) => {
+const handleAuthRequest = async (request: Request) => {
   const pathname = new URL(request.url).pathname
 
   if (request.method === 'POST' && APP_OWNED_AUTH_POST_PATHS.has(pathname)) {
