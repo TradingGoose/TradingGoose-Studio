@@ -36,8 +36,6 @@ vi.mock('@/services/queue', () => ({
   },
 }))
 vi.mock('@/lib/workflows/db-helpers', () => ({}))
-vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => ({ error: vi.fn() }) }))
-
 const auth = vi.spyOn(hybrid, 'checkHybridAuth')
 const payer = vi.spyOn(owners, 'serializeWorkspaceBillingOwner')
 const GB = 1024 ** 3

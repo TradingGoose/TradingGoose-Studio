@@ -59,13 +59,6 @@ vi.mock('@/lib/auth-client', () => ({
   useSession: () => mockSession,
 }))
 
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({
-    error: vi.fn(),
-    warn: vi.fn(),
-  }),
-}))
-
 vi.mock('@/app/invite/components', () => ({
   InviteLayout: ({ children }: { children: React.ReactNode }) => (
     <div data-testid='invite-layout'>{children}</div>

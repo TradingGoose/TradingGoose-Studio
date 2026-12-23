@@ -11,24 +11,16 @@ const {
   mockGetOrganizationSubscription,
   mockGetBillingGateState,
   mockSelect,
-  mockLogger,
 } = vi.hoisted(() => ({
   mockGetSession: vi.fn(),
   mockIsOrganizationOwnerOrAdmin: vi.fn(),
   mockGetOrganizationSubscription: vi.fn(),
   mockGetBillingGateState: vi.fn(),
   mockSelect: vi.fn(),
-  mockLogger: {
-    error: vi.fn(),
-    info: vi.fn(),
-    warn: vi.fn(),
-  },
 }))
 
 vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: (...args: unknown[]) => mockSelect(...args),
-  },
+  db: { select: mockSelect },
   ssoProvider: {
     id: 'sso_provider.id',
     providerId: 'sso_provider.provider_id',
@@ -46,23 +38,19 @@ vi.mock('drizzle-orm', () => ({
 }))
 
 vi.mock('@/lib/auth', () => ({
-  getSession: (...args: unknown[]) => mockGetSession(...args),
+  getSession: mockGetSession,
 }))
 
 vi.mock('@/lib/billing/core/organization', () => ({
-  isOrganizationOwnerOrAdmin: (...args: unknown[]) => mockIsOrganizationOwnerOrAdmin(...args),
+  isOrganizationOwnerOrAdmin: mockIsOrganizationOwnerOrAdmin,
 }))
 
 vi.mock('@/lib/billing/core/billing', () => ({
-  getOrganizationSubscription: (...args: unknown[]) => mockGetOrganizationSubscription(...args),
+  getOrganizationSubscription: mockGetOrganizationSubscription,
 }))
 
 vi.mock('@/lib/billing/settings', () => ({
-  getBillingGateState: (...args: unknown[]) => mockGetBillingGateState(...args),
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => mockLogger,
+  getBillingGateState: mockGetBillingGateState,
 }))
 
 async function list(organizationId: string | null = 'org-1') {

@@ -22,7 +22,6 @@ const {
   mockGetOrganizationSubscription,
   mockGetBillingGateState,
   profileAuth,
-  mockLogger,
 } = vi.hoisted(() => ({
   mockGetSession: vi.fn(),
   mockRegisterSSOProvider: vi.fn(),
@@ -30,11 +29,6 @@ const {
   mockGetOrganizationSubscription: vi.fn(),
   mockGetBillingGateState: vi.fn(),
   profileAuth: vi.fn(),
-  mockLogger: {
-    error: vi.fn(),
-    info: vi.fn(),
-    warn: vi.fn(),
-  },
 }))
 
 vi.mock('better-auth/adapters/drizzle', () => ({ drizzleAdapter: vi.fn() }))
@@ -49,24 +43,20 @@ vi.mock('@/lib/organization/admission', () => ({
 
 vi.mock('@/lib/auth', () => ({
   createProfileAuth: profileAuth,
-  auth: {
-    api: {
-      registerSSOProvider: (...args: unknown[]) => mockRegisterSSOProvider(...args),
-    },
-  },
-  getSession: (...args: unknown[]) => mockGetSession(...args),
+  auth: { api: { registerSSOProvider: mockRegisterSSOProvider } },
+  getSession: mockGetSession,
 }))
 
 vi.mock('@/lib/billing/core/organization', () => ({
-  isOrganizationOwnerOrAdmin: (...args: unknown[]) => mockIsOrganizationOwnerOrAdmin(...args),
+  isOrganizationOwnerOrAdmin: mockIsOrganizationOwnerOrAdmin,
 }))
 
 vi.mock('@/lib/billing/core/billing', () => ({
-  getOrganizationSubscription: (...args: unknown[]) => mockGetOrganizationSubscription(...args),
+  getOrganizationSubscription: mockGetOrganizationSubscription,
 }))
 
 vi.mock('@/lib/billing/settings', () => ({
-  getBillingGateState: (...args: unknown[]) => mockGetBillingGateState(...args),
+  getBillingGateState: mockGetBillingGateState,
 }))
 
 vi.mock('@/lib/env', () => ({
@@ -78,10 +68,6 @@ vi.mock('@/lib/env', () => ({
   ),
   isTruthy: (value: string | boolean | number | undefined) =>
     typeof value === 'string' ? value.toLowerCase() === 'true' || value === '1' : Boolean(value),
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => mockLogger,
 }))
 
 const oidc = {

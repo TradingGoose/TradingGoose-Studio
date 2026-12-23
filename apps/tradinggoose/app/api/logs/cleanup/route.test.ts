@@ -47,9 +47,6 @@ vi.mock('@/lib/billing/settings', () => ({ isBillingEnabledForRuntime: async () 
 vi.mock('@/lib/billing/workspace-billing', () => ({
   resolveWorkspaceBillingContext: async () => ({ tier: { logRetentionDays: 30 } }),
 }))
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ error: vi.fn(), info: vi.fn(), warn: vi.fn() }),
-}))
 vi.mock('@/lib/logs/execution/logger', () => ({
   executionLogger: { settleWorkflowExecutionUsage: f.settle },
 }))

@@ -19,9 +19,6 @@ vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => f.enabled,
   getResolvedBillingSettings: async () => ({ billingEnabled: f.enabled }),
 }))
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ error: vi.fn(), warn: vi.fn() }),
-}))
 vi.mock('@tradinggoose/db', () => {
   const db = {
     select: () => ({ from: f.from }),

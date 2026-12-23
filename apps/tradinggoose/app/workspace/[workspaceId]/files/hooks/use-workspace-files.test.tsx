@@ -8,8 +8,6 @@ vi.mock('next-intl', () => {
   const translate = (key: string) => key
   return { useTranslations: () => translate }
 })
-vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => ({ error: vi.fn() }) }))
-
 const personal = { type: 'user', userId: 'alice' }
 const team = { type: 'organization', organizationId: 'alice' }
 const workspace = (billingOwner: object, updatedAt = '2026-01-01') => ({

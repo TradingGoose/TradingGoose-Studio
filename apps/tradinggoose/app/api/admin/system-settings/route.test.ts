@@ -13,7 +13,6 @@ const {
   mockIsBillingConfigurationReady,
   mockIsTriggerConfigurationReady,
   mockUpsertSystemSettings,
-  mockLogger,
   MockTriggerExecutionBusyError,
 } = vi.hoisted(() => ({
   mockGetSystemAdminAccess: vi.fn(),
@@ -23,12 +22,6 @@ const {
   mockIsBillingConfigurationReady: vi.fn(),
   mockIsTriggerConfigurationReady: vi.fn(),
   mockUpsertSystemSettings: vi.fn(),
-  mockLogger: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  },
   MockTriggerExecutionBusyError: class TriggerExecutionBusyError extends Error {
     code = 'trigger_execution_busy' as const
 
@@ -51,10 +44,6 @@ vi.mock('@/lib/billing/settings', () => ({
 
 vi.mock('@/lib/trigger/settings', () => ({
   isTriggerConfigurationReady: mockIsTriggerConfigurationReady,
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => mockLogger,
 }))
 
 vi.mock('@/lib/system-settings/service', () => ({

@@ -1,7 +1,7 @@
 /** @vitest-environment node */
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { jsonRoute, mockLogger } from '@/app/api/__test-utils__/utils'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
 
 const mockGetSession = vi.fn()
 const mockGetUserEntityPermissions = vi.fn()
@@ -100,8 +100,6 @@ vi.mock('@/lib/workspaces/billing-owner', async (importOriginal) => ({
   updateWorkspaceBillingOwner: mockUpdateWorkspaceBillingOwner,
   toWorkspaceApiRecord: (workspace: unknown) => workspace,
 }))
-
-vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => mockLogger }))
 
 vi.mock('@/lib/workspaces/service', () => ({
   getUserWorkspaces: drainHarness.userWorkspaces,

@@ -254,9 +254,6 @@ vi.mock('@/lib/credentials/oauth', () => ({
   getOAuthAccessTokenForUserCredential: tokenMock,
   resolveOAuthCredentialAccountForUser: vi.fn().mockResolvedValue({ id: 'credential-1' }),
 }))
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() }),
-}))
 vi.mock('@/lib/execution/pending-execution', () => ({
   enqueuePendingExecution: enqueueExecutionMock,
 }))
