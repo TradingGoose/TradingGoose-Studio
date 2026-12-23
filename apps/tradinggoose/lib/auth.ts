@@ -49,6 +49,7 @@ import {
 } from '@/lib/billing/tiers'
 import {
   lockUsageSubscription,
+  resumeOverageInvoices,
   retainedStripeSubscription,
   retryPeriodCollection,
 } from '@/lib/billing/usage-accrual'
@@ -534,10 +535,18 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
           .from(table)
           .where(deleted ? retainedStripeSubscription(id) : eq(table.stripeSubscriptionId, id))
           .limit(1)
-        if (payer) delivery.send = await retryPeriodCollection(delivery.tx, payer, event.id)
+        if (!payer) return
+        delivery.send = await retryPeriodCollection(delivery.tx, payer, event.id)
       } else {
         const send = await handleInvoicePayment(event, delivery)
         if (send) delivery.send = send
+      }
+      if (deleted) {
+        const close = delivery.send
+        delivery.send = async () => {
+          await close?.()
+          await resumeOverageInvoices(client, event.data.object)
+        }
       }
     },
   })

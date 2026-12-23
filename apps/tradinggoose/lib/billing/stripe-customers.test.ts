@@ -9,7 +9,7 @@ import {
   type ModelUsageScope,
   recordModelUsage,
 } from '@/lib/billing/model-usage'
-import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
+import { accrueUserUsageCost, billOverage, usagePeriodKey } from '@/lib/billing/usage-accrual'
 import { settleFunctionUsage } from '@/lib/function/execution'
 import { withSubscriptionAdmission } from '@/lib/organization/admission'
 import {
@@ -946,6 +946,62 @@ describe('authenticated native actions', () => {
     }
   )
   it.each(owners)(
+    'resumes only paused %s overage invoices after cancellation commits',
+    async (owner) => {
+      const { native, sub, created, completed } = await checkoutFixture(owner)
+      if (owner === 'organization')
+        Object.assign(sub, { collection_method: 'send_invoice', days_until_due: 14 })
+      await native.expectDelivery(completed)
+      sub.cancel_at_period_end = true
+      await native.expectDelivery(updateEvent(created))
+      f.threshold = 0
+      const period = contract().metadata.usageSubscription
+      ledger(owner).currentPeriodCost = owner === 'user' ? '5' : '25'
+      await billOverage(period)
+      expect(invoiceAmounts()).toEqual([500])
+      await native.expectDelivery(deletionEvent(event('cus_other', 'sub_other')))
+      const end = deletionEvent(created)
+      f.failCommit = true
+      await native.expectDelivery(end, 500)
+      f.failCommit = false
+      expect(f.listInvoices).not.toHaveBeenCalled()
+      const [issued] = f.invoice.mock.lastCall!
+      expect(issued.collection_method).toBe(sub.collection_method)
+      const open = { id: 'in_1', auto_advance: false, metadata: issued.metadata }
+      f.listInvoices.mockImplementation(async function* () {
+        expect(f.held).toBe(false)
+        yield { ...open, id: 'in_other', metadata: null }
+        yield { ...open, id: 'in_running', auto_advance: true }
+        yield open
+      })
+      if (owner === 'user') {
+        f.updateInvoice.mockRejectedValueOnce(new Error('Interrupted'))
+        await native.expectDelivery(end, 500)
+        expect(contract().stripeSubscriptionId).toBeNull()
+      }
+      await native.expectDelivery(end)
+      expect(f.listInvoices).toHaveBeenLastCalledWith({
+        customer: sub.customer,
+        subscription: sub.id,
+        status: 'open',
+        limit: 100,
+      })
+      open.auto_advance = true
+      await native.expectDelivery(end)
+      expect(f.updateInvoice.mock.calls).toEqual(
+        Array(owner === 'user' ? 2 : 1).fill([
+          'in_1',
+          { auto_advance: true },
+          { idempotencyKey: 'in_1-resume' },
+        ])
+      )
+      expect(f.invoice).toHaveBeenCalledOnce()
+      expect(f.finalize).toHaveBeenCalledOnce()
+      expect(contract().metadata.usageSettlements[usagePeriodKey(period)].billedOverage).toBe('5')
+    }
+  )
+
+  it.each(owners)(
     'preserves the %s ledger on a rejected native cancellation, then records late usage once',
     async (owner) => {
       const { native, sub, admit, charge, value } = await paidContract(
@@ -1111,6 +1167,7 @@ it.each(['individual', 'pooled'] as const)(
         customer: 'cus_team',
         subscription: sub.id,
         collection_method: 'charge_automatically',
+        metadata: { tradinggoose_purpose: 'usage-overage' },
         auto_advance: false,
         pending_invoice_items_behavior: 'exclude',
       },

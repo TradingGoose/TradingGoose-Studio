@@ -18,7 +18,11 @@ import {
 } from '@/lib/billing/core/subscription'
 import { decrementGrantedOnboardingAllowanceByCurrentPeriodUsage } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { requireBillingLedger, retrieveSubscription } from '@/lib/billing/subscriptions/utils'
+import {
+  requireBillingLedger,
+  retrieveSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
 import {
   type BillingReference,
   getBillingTierById,
@@ -533,6 +537,7 @@ async function createOverageInvoice(
     {
       customer,
       subscription: subscriptionId,
+      metadata: { tradinggoose_purpose: overageNamespace },
       collection_method: contract.collection_method,
       ...(manual && { days_until_due: contract.days_until_due! }),
       pending_invoice_items_behavior: 'exclude',
@@ -540,6 +545,17 @@ async function createOverageInvoice(
     },
     { idempotencyKey: `${key}-invoice` }
   )
+}
+
+// Stripe disables collection and reminders on open invoices when a subscription ends.
+export async function resumeOverageInvoices(client: Stripe, sub: Stripe.Subscription) {
+  const customer = stripeId(sub.customer)
+  if (!customer) return
+  const params = { customer, subscription: sub.id, status: 'open', limit: 100 } as const
+  for await (const { id, auto_advance, metadata } of client.invoices.list(params)) {
+    if (id && auto_advance === false && metadata?.tradinggoose_purpose === overageNamespace)
+      await client.invoices.update(id, { auto_advance: true }, { idempotencyKey: `${id}-resume` })
+  }
 }
 
 async function confirmOverageInvoice(

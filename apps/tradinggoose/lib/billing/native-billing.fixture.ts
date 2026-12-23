@@ -42,6 +42,8 @@ const f = vi.hoisted(() => {
     getSession: vi.fn(),
     updateSubscription: vi.fn(),
     invoice: vi.fn(),
+    listInvoices: vi.fn(),
+    updateInvoice: vi.fn(),
     retrieveInvoice: vi.fn(),
     item: vi.fn(),
     finalize: vi.fn(),
@@ -630,7 +632,13 @@ vi.mock('stripe', async (original) => {
         },
         update: f.updateSubscription,
       }
-      invoices = { create: f.invoice, retrieve: f.retrieveInvoice, finalizeInvoice: f.finalize }
+      invoices = {
+        create: f.invoice,
+        list: f.listInvoices,
+        update: f.updateInvoice,
+        retrieve: f.retrieveInvoice,
+        finalizeInvoice: f.finalize,
+      }
       invoiceItems = { create: f.item }
       billingPortal = { sessions: { create: f.portal }, configurations: f.configurations }
       customers = {
@@ -890,6 +898,8 @@ beforeEach(() => {
     lastResponse: { headers: {} },
   }))
   f.item.mockReset().mockResolvedValue({})
+  f.listInvoices.mockReset().mockReturnValue([])
+  f.updateInvoice.mockReset().mockResolvedValue({})
   f.retrieveInvoice
     .mockReset()
     .mockImplementation(async (id: string) => ({ id, status: 'draft', lines: { data: [] } }))
