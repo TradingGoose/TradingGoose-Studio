@@ -148,6 +148,7 @@ describe('settings localization', () => {
   let root: Root
   let queryClient: QueryClient
   const onIntlError = vi.fn()
+  const flush = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
   const navigation = () => ({
     billingEnabled: mocks.billingEnabled,
     organizations: mocks.teams.map(({ id, name, members }) => ({
@@ -177,7 +178,7 @@ describe('settings localization', () => {
     container = document.createElement('div')
     document.body.append(container)
     root = createRoot(container)
-    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   })
 
   afterEach(async () => {
@@ -418,7 +419,7 @@ describe('settings localization', () => {
     await render('en', <TeamManagement />)
     await tab('Workspaces')
     const previousRelease = button('Return to owner billing')!
-    await act(async () => button('Bill to organization')!.click())
+    await click('Bill to organization')
     expect(mocks.assign.mock.calls[0]?.[0]).toEqual({
       workspaceId: 'personal',
       organizationId: 'A',
@@ -443,7 +444,7 @@ describe('settings localization', () => {
     expect(await tab('Workspaces')).toHaveTextContent('Workspace Billing · Other team')
     expect(button('Bill to organization')).toBeUndefined()
     expect(container.textContent).not.toContain('Team project A')
-    await act(async () => button('Return to owner billing')!.click())
+    await click('Return to owner billing')
     expect(mocks.release.mock.calls[0]?.[0]).toEqual({ workspaceId: 'B', organizationId: 'B' })
     expect(mocks.setActive).not.toHaveBeenCalled()
   })
@@ -986,7 +987,7 @@ describe('settings localization', () => {
     expect(selector()).toHaveValue(left ? 'B' : 'new')
     if (left) await change(selector(), 'org-1')
     await act(async () => refresh.resolve(navigation()))
-    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+    await flush()
     expect(discarded).toEqual([])
     expect(selector().options).toHaveLength(101)
     expect(selector().options[100].text).toBe('Refreshed')
@@ -1173,7 +1174,6 @@ describe('settings localization', () => {
     const billing = organizationKeys.billing(designTeam.id)
     let pending: ReturnType<typeof deferred<string>>
     let stop: () => void
-    const flush = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
     beforeEach(async () => {
       const upgrade = await vi.importActual<typeof import('@/lib/subscription/upgrade')>(
@@ -1264,9 +1264,10 @@ describe('settings localization', () => {
         await act(async () => queryClient.refetchQueries({ queryKey, exact: true }))
       }
       await flush()
-      if (['recover', 'reselect', 'close'].includes(action)) await tab('Billing')
-      if (['recover', 'reselect', 'close'].includes(action))
+      if (['recover', 'reselect', 'close'].includes(action)) {
+        await tab('Billing')
         expect(button('Change to Design plan')).toBeEnabled()
+      }
       await act(async () => pending.resolve('fresh'))
       await flush()
       expect(queryClient.getQueryData(billing)).toBe('fresh')

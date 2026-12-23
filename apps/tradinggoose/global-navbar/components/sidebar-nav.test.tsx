@@ -10,7 +10,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { getPublicCopy } from '@/i18n/public-copy'
-import { locales } from '@/i18n/utils'
+import { type LocaleCode, locales } from '@/i18n/utils'
 import type { NavSection } from '../types'
 import { SidebarNav, SidebarUsageIndicator } from './sidebar-nav'
 
@@ -47,52 +47,33 @@ vi.mock('@/i18n/navigation', () => ({
   ),
 }))
 
-const matchMedia = vi.fn().mockImplementation((query: string) => ({
-  matches: false,
-  media: query,
-  onchange: null,
-  addEventListener: vi.fn(),
-  removeEventListener: vi.fn(),
-  addListener: vi.fn(),
-  removeListener: vi.fn(),
-  dispatchEvent: vi.fn(),
-}))
-
 describe('SidebarNav', () => {
   let container: HTMLDivElement
   let root: Root
-  const reactActEnvironment = globalThis as typeof globalThis & {
-    IS_REACT_ACT_ENVIRONMENT?: boolean
-  }
-  const originalMatchMedia = window.matchMedia
-  const originalInnerWidth = window.innerWidth
 
   beforeEach(() => {
-    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('matchMedia', () => new EventTarget())
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)
-    window.matchMedia = matchMedia
-    Object.defineProperty(window, 'innerWidth', {
-      configurable: true,
-      value: 1280,
-      writable: true,
-    })
   })
 
   afterEach(() => {
-    act(() => {
-      root.unmount()
-    })
+    act(() => root.unmount())
     container.remove()
-    window.matchMedia = originalMatchMedia
-    Object.defineProperty(window, 'innerWidth', {
-      configurable: true,
-      value: originalInnerWidth,
-      writable: true,
-    })
-    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    vi.unstubAllGlobals()
   })
+
+  const renderSidebar = (content: React.ReactNode, locale: LocaleCode = 'en') =>
+    act(async () =>
+      root.render(
+        <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
+          <SidebarProvider>{content}</SidebarProvider>
+        </NextIntlClientProvider>
+      )
+    )
 
   it.each([
     { status: 'past_due', billingBlocked: false, isPaid: true },
@@ -102,16 +83,7 @@ describe('SidebarNav', () => {
     Object.assign(billing, state)
     portal.mockClear()
     const open = vi.fn()
-    const render = () =>
-      act(async () =>
-        root.render(
-          <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
-            <SidebarProvider>
-              <SidebarUsageIndicator onOpenSubscriptionSettings={open} />
-            </SidebarProvider>
-          </NextIntlClientProvider>
-        )
-      )
+    const render = () => renderSidebar(<SidebarUsageIndicator onOpenSubscriptionSettings={open} />)
     await render()
     expect(container.textContent).toContain('$3.00')
     expect(container.textContent).toContain('$10.00')
@@ -152,15 +124,7 @@ describe('SidebarNav', () => {
     ]
     const docsLabel = getPublicCopy(locale).nav.docs
 
-    await act(async () => {
-      root.render(
-        <NextIntlClientProvider locale={locale} messages={getPublicCopy(locale)}>
-          <SidebarProvider>
-            <SidebarNav navItems={navItems} />
-          </SidebarProvider>
-        </NextIntlClientProvider>
-      )
-    })
+    await renderSidebar(<SidebarNav navItems={navItems} />, locale)
 
     const links = Array.from(container.querySelectorAll('a'))
     const docsLink = links.find((link) => link.textContent?.includes(docsLabel))

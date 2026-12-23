@@ -131,7 +131,7 @@ describe('Subscription billing subject', () => {
   let root: Root
 
   beforeEach(() => {
-    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     mocks.personalBilling = { data: personal }
     mocks.workspace = null
     mocks.nativeUpgrade.mockReset().mockResolvedValue({})
@@ -168,6 +168,18 @@ describe('Subscription billing subject', () => {
       )
     })
     return onOpenChange
+  }
+
+  async function resolvePayment() {
+    const badge = [...container.querySelectorAll('div')].find(
+      (element) => element.textContent === 'Resolve payment'
+    )
+    await act(async () => badge!.click())
+    expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
+      customerType: 'user',
+      referenceId: mocks.userId,
+      returnUrl: window.location.href,
+    })
   }
 
   it('opens native PAYG Checkout from the badge and plan card', async () => {
@@ -253,15 +265,7 @@ describe('Subscription billing subject', () => {
       expect(container.textContent).toContain('$20.00/$20.00')
       expect(container.textContent).not.toContain('Increase Limit')
       expect(container.textContent).not.toContain('Increase your limit')
-      const badge = [...container.querySelectorAll('div')].find(
-        (element) => element.textContent === 'Resolve payment'
-      )
-      await act(async () => badge!.click())
-      expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
-        customerType: 'user',
-        referenceId: mocks.userId,
-        returnUrl: window.location.href,
-      })
+      await resolvePayment()
       render()
       expect(container.textContent).toContain('Resolve payment')
       mocks.personalBilling = { data: active }
@@ -277,15 +281,7 @@ describe('Subscription billing subject', () => {
     vi.stubGlobal('alert', alert)
     mocks.portal.mockResolvedValue({ error: { message: 'Customer not found' } })
     render()
-    const badge = [...container.querySelectorAll('div')].find(
-      (element) => element.textContent === 'Resolve payment'
-    )
-    await act(async () => badge!.click())
-    expect(mocks.portal).toHaveBeenCalledExactlyOnceWith({
-      customerType: 'user',
-      referenceId: mocks.userId,
-      returnUrl: window.location.href,
-    })
+    await resolvePayment()
     expect(alert).toHaveBeenCalledWith('Customer not found')
     expect(container.textContent).toContain('$2.00')
   })
