@@ -505,6 +505,14 @@ function storageFixture(action: Writer, first: Order, failure?: Failure, billing
   }
 }
 
+async function expectCopyCleanup(files: Set<string>, kept: Set<string>) {
+  const target = withKnowledgeStorageContext((await mocks.put.mock.results[0].value).path)
+  expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith([target])
+  expect(files).toEqual(kept)
+  expect(mocks.refresh).not.toHaveBeenCalled()
+  expect(mocks.enqueue).not.toHaveBeenCalled()
+}
+
 async function exerciseStorage(action: Writer, first: Order, failure?: Failure) {
   const fixture = storageFixture(action, first, failure)
   const rolledBack = await fixture.race()
@@ -512,10 +520,7 @@ async function exerciseStorage(action: Writer, first: Order, failure?: Failure) 
   const expectedFiles = new Set([source.fileUrl, other.fileUrl])
   if (action === 'revoked') {
     expect(events).toEqual(['provider', 'source', 'target', 'rollback', 'cleanup'])
-    const newUrl = withKnowledgeStorageContext((await mocks.put.mock.results[0].value).path)
-    expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith([newUrl])
-    expect(files).toEqual(expectedFiles)
-    return
+    return expectCopyCleanup(files, expectedFiles)
   }
   const copy = action === 'copy'
   // The target starts with a 7-byte upload. Only copy keeps the 5-byte document elsewhere.
@@ -586,18 +591,14 @@ async function exerciseStorage(action: Writer, first: Order, failure?: Failure) 
   const base = first === 'standalone' ? original : afterMove
   expect(committed.payer).toBe('team')
   expect(committed.bytes).toEqual({ ...base.bytes, team: base.bytes.team + delta })
-  expect(committed.uploads).toEqual(
-    action === 'removeFile'
-      ? [original.uploads[1]]
-      : action === 'upload'
-        ? [
-            ...original.uploads,
-            { id: expect.any(String), workspaceId: 'target', key: 'new-key', size: 3 },
-          ]
-        : original.uploads
-  )
-  if (action === 'removeFile')
+  const uploads = [...original.uploads]
+  if (action === 'removeFile') {
+    uploads.shift()
     expect(mocks.remove).toHaveBeenCalledExactlyOnceWith({ key: 'old-key', context: 'workspace' })
+  } else if (action === 'upload') {
+    uploads.push({ id: expect.any(String), workspaceId: 'target', key: 'new-key', size: 3 })
+  }
+  expect(committed.uploads).toEqual(uploads)
   if (action === 'delete') expectedFiles.delete(source.fileUrl)
   if (copy || action === 'create') {
     const knowledgeBaseId = copy ? committed.bases[2][0] : 'kb'
@@ -732,13 +733,15 @@ describe('knowledge copy quota', () => {
     await expect(race()).rejects.toThrow('Storage limit exceeded')
     expect(mocks.workspace).toHaveBeenCalledExactlyOnceWith('target')
     expect(committed).toEqual(expected)
-    const end = events.slice(-6)
-    expect(end).toEqual(['lock:team', 'base', 'tag', 'document', 'rollback', 'cleanup'])
-    const target = withKnowledgeStorageContext((await mocks.put.mock.results[0].value).path)
-    expect(mocks.cleanup).toHaveBeenCalledExactlyOnceWith([target])
-    expect(files).toEqual(kept)
-    expect(mocks.refresh).not.toHaveBeenCalled()
-    expect(mocks.enqueue).not.toHaveBeenCalled()
+    expect(events.slice(-6)).toEqual([
+      'lock:team',
+      'base',
+      'tag',
+      'document',
+      'rollback',
+      'cleanup',
+    ])
+    await expectCopyCleanup(files, kept)
   })
 })
 
