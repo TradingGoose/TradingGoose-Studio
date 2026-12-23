@@ -392,6 +392,29 @@ it('rejects another actor before a Function can use the captured parent quote', 
   ).rejects.toThrow('Workflow billing receipt not found')
 })
 
+it('does not dispatch a Function block if the parent identity cannot be signed', async () => {
+  const ctx = {
+    ...createMockContext({ workflowId: 'wf', workspaceId: 'ws' }),
+    userId: 'actor',
+    executionId: 'parent',
+  }
+  const transport = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('unexpected dispatch'))
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
+  vi.stubEnv('INTERNAL_API_SECRET', '')
+  try {
+    await expect(
+      new FunctionBlockHandler().execute(ctx.workflow.blocks[1], { code: 'return 1' }, ctx)
+    ).rejects.toThrow('INTERNAL_API_SECRET')
+    expect(transport).not.toHaveBeenCalled()
+    expect(runtime).not.toHaveBeenCalled()
+  } finally {
+    transport.mockRestore()
+    vi.unstubAllEnvs()
+  }
+})
+
 it.each([undefined, 'approval-2'])(
   'bills a signed Function block or approval tool separately from its parent and model (%s)',
   async (currentVirtualBlockId) => {
