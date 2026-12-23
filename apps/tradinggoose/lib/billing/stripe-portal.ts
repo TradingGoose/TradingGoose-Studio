@@ -1,12 +1,19 @@
 import type Stripe from 'stripe'
 import { stripeId } from '@/lib/billing/subscriptions/utils'
 
-export async function subscriptionPriceProduct(client: Stripe, priceId: string) {
+export async function subscriptionPriceProduct(
+  client: Stripe,
+  priceId: string,
+  interval?: 'month' | 'year'
+) {
   const price = await client.prices.retrieve(priceId).catch((error) => {
     if (error.code === 'resource_missing') return null
     throw error
   })
-  return price?.active && price.recurring ? stripeId(price.product) : null
+  if (!price?.active || price.recurring?.usage_type !== 'licensed') return null
+  if (interval && (price.recurring.interval !== interval || price.recurring.interval_count !== 1))
+    return null
+  return stripeId(price.product)
 }
 
 async function portalConfiguration(client: Stripe, priceId?: string) {

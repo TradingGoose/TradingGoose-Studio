@@ -35,8 +35,10 @@ export async function parseBillingTierMutation(request: Request, id?: string) {
       if (!current || current.status === 'active') return { data, requireActive: true }
     }
     for (const priceId of priceIds(data)) {
-      const product = await subscriptionPriceProduct(stripeClient!, priceId)
-      if (!product) return `Stripe price ${priceId} must be an active recurring price`
+      const interval = priceId === data.stripeMonthlyPriceId ? 'month' : 'year'
+      const product = await subscriptionPriceProduct(stripeClient!, priceId, interval)
+      if (!product)
+        return `Stripe price ${priceId} must be active, licensed and recur every ${interval}`
       if (data.stripeProductId && product !== data.stripeProductId)
         return `Stripe price ${priceId} does not belong to ${data.stripeProductId}`
     }

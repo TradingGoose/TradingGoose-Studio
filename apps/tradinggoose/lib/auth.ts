@@ -45,7 +45,6 @@ import {
   type BillingTierRecord,
   getBillingTierById,
   getResolvableStripeBillingTiers,
-  isFreeBillingTier,
 } from '@/lib/billing/tiers'
 import {
   lockUsageSubscription,
@@ -423,6 +422,20 @@ function stripeCustomerOptions(client: Stripe) {
   }
 }
 
+async function openCheckout(client: Stripe, customer: string, referenceId: string) {
+  let open: Stripe.Checkout.Session | undefined
+  for await (const session of client.checkout.sessions.list({
+    customer,
+    status: 'open',
+    limit: 100,
+  })) {
+    if (session.mode !== 'subscription' || session.client_reference_id !== referenceId) continue
+    if (open) throw new APIError('CONFLICT', { message: 'Another Checkout is already open.' })
+    open = session
+  }
+  return open
+}
+
 function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
   const store = delivery?.tx
   // A scheduled cancellation triggers both cancel and update for the same snapshot.
@@ -461,14 +474,12 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
         const prefix = createHash('sha256')
           .update(JSON.stringify([user.id, id, price, seats, request]))
           .digest('hex')
-        const sessions = client.checkout.sessions
         let checkoutKey: string | undefined
         let replace: string | undefined
-        for await (const session of sessions.list({ customer, status: 'open', limit: 100 })) {
-          if (session.mode !== 'subscription' || session.client_reference_id !== referenceId)
-            continue
+        const session = await openCheckout(client, customer, referenceId)
+        if (session) {
           const { userId, subscriptionId, checkoutKey: key } = session.metadata ?? {}
-          if (checkoutKey || replace || userId !== user.id || subscriptionId !== id || !key)
+          if (userId !== user.id || subscriptionId !== id || !key)
             throw new APIError('CONFLICT', { message: 'Another Checkout is already open.' })
           // Only replace with encodable redirects and options already accepted by Stripe.
           if (key.startsWith(prefix)) checkoutKey = key
@@ -503,7 +514,7 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
         }
         // Stripe's Back button leaves the original session payable until expiry.
         if (replace) {
-          const expired = await sessions.expire(replace).catch(() => null)
+          const expired = await client.checkout.sessions.expire(replace).catch(() => null)
           if (expired?.status !== 'expired')
             throw new APIError('CONFLICT', { message: 'The previous Checkout is still pending.' })
         }
@@ -552,14 +563,14 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
   })
 }
 
-type MemberChangeHook = (data: {
+type OrganizationBillingEvent = {
   organization: { id: string; stripeCustomerId?: string | null }
-}) => Promise<void>
+}
 
 function organizationPlugin(
   store: Pick<typeof db, 'select'> = db,
   leaving = false,
-  onMemberChange?: MemberChangeHook
+  onMemberChange?: (data: OrganizationBillingEvent) => Promise<void>
 ) {
   return organization({
     roles: {
@@ -589,6 +600,17 @@ function organizationPlugin(
     },
     organizationHooks: {
       ...organizationProfileImageHooks(),
+      beforeDeleteOrganization: async ({ organization }: OrganizationBillingEvent) => {
+        const { id, stripeCustomerId } = organization
+        if (
+          stripeClient &&
+          stripeCustomerId &&
+          (await openCheckout(stripeClient, stripeCustomerId, id))
+        )
+          throw new APIError('CONFLICT', {
+            message: 'Cannot delete a team while Checkout is open.',
+          })
+      },
       afterAddMember: onMemberChange,
       afterRemoveMember: onMemberChange,
     },
@@ -696,18 +718,11 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
   const { referenceId } = reference
   if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
     return reject(400, 'Personal subscriptions require exactly one seat')
+  if (!(await getBillingGateState()).billingEnabled) return reject(409, BILLING_DISABLED_ERROR)
 
   const current = await getActiveSubscriptionForReference(reference)
   if (body.subscriptionId && body.subscriptionId !== current?.stripeSubscriptionId)
     return reject(403, 'Subscription does not match the billing subject')
-  if (
-    tier.ownerType === 'user' &&
-    !current?.stripeSubscriptionId &&
-    tier.stripeMonthlyPriceId &&
-    isFreeBillingTier(tier) &&
-    !(await getBillingGateState()).billingEnabled
-  )
-    return reject(409, BILLING_DISABLED_ERROR)
 
   if (current?.stripeSubscriptionId) {
     if (!isActiveOrTrialing(current.status))
@@ -1174,7 +1189,7 @@ export const auth = betterAuth({
 
 export function createProfileAuth(tx: OrganizationTransaction, leaving = false) {
   // The plugin's automatic member hook picks the first active row, regardless of tier rank.
-  const onMemberChange: MemberChangeHook = async ({ organization }) => {
+  const onMemberChange = async ({ organization }: OrganizationBillingEvent) => {
     if (!stripeClient || !organization.stripeCustomerId) return
     const current = await getOrganizationSubscription(organization.id, tx)
     if (!current?.stripeSubscriptionId) return

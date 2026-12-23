@@ -57,7 +57,9 @@ vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: f.enabled,
 }))
 
-const price = { active: true, recurring: {}, product: 'prod_tier' }
+const monthly = { interval: 'month', interval_count: 1, usage_type: 'licensed' }
+const yearly = { ...monthly, interval: 'year' }
+const price = { active: true, recurring: monthly, product: 'prod_tier' }
 const personal = {
   ...EMPTY_BILLING_TIER_SUMMARY,
   description: 'Personal',
@@ -112,7 +114,10 @@ describe('Admin billing tiers', () => {
     data.clear()
     f.where.mockReset()
     data.set(systemBillingTier, { ...tier, monthlyPriceUsd: '49', yearlyPriceUsd: '499' })
-    f.price.mockResolvedValue(price)
+    f.price.mockImplementation(async (id) => ({
+      ...price,
+      recurring: id === 'price_yearly' ? yearly : monthly,
+    }))
     f.set.mockReturnValue({ where: f.where })
     f.update.mockReturnValue({ set: f.set })
     f.transaction.mockImplementation(async (callback) => callback(tx))
@@ -131,13 +136,22 @@ describe('Admin billing tiers', () => {
 
   it.each([
     ['POST', 'price_monthly', personal, { recurring: null }],
+    ['POST', 'price_monthly', tier, { recurring: { ...monthly, usage_type: 'metered' } }],
+    ['POST', 'price_monthly', tier, { recurring: yearly }],
+    ['PATCH', 'price_yearly', tier, { recurring: monthly }],
+    ['PATCH', 'price_monthly', personal, { recurring: { ...monthly, interval_count: 12 } }],
     ['POST', 'price_yearly', tier, { active: false }],
     ['PATCH', 'price_monthly', tier, null],
     ['PATCH', 'price_yearly', { ...tier, stripeProductId: price.product }, { product: 'prod_b' }],
   ] as const)('%s rejects invalid %s before activation', async (method, id, input, invalid) => {
     data.set(systemBillingTier, { ...input, status: 'draft' })
     if (id === 'price_yearly') f.price.mockResolvedValueOnce(price)
-    if (invalid) f.price.mockResolvedValueOnce({ ...price, ...invalid })
+    if (invalid)
+      f.price.mockResolvedValueOnce({
+        ...price,
+        recurring: id === 'price_yearly' ? yearly : monthly,
+        ...invalid,
+      })
     else f.price.mockRejectedValueOnce({ code: 'resource_missing' })
     const response = await saveTier(input, undefined, method)
     expect(response.status).toBe(400)
