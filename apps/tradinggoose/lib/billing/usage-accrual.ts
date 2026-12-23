@@ -615,6 +615,7 @@ export async function billOverage(
         throw new Error('Missing overage billing terms')
       const { stripeCustomerId: customer, stripeSubscriptionId } = terms
       const balance = closed ?? (await readPeriodBalance(terms, current ?? row, tx))
+      if (!closed) balance.sharedPeriod = (retained ?? row.metadata).sharedPeriod
       const { subscription: captured } = balance
       const individual = team && usesIndividualBillingLedger(captured.tier)
       const costs = individual
@@ -623,6 +624,14 @@ export async function billOverage(
       const seats = team && !individual ? captured.seats : 1
       if (!seats || seats < 1) throw new Error('Missing native seat quantity')
       const reported = await periodBalances(tx, balance, row)
+      const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
+          select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
+          from (select round(${maximumReported(reported)} * 100) as reported,
+            round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
+            from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
+          where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
+      // Below threshold, leave any shared draft pending without switching collection targets.
+      if (!due && !closed) return
       const namespace = eq(idempotencyKey.namespace, overageNamespace)
       if (reported.length > 1) {
         // Resolve the original draft before a sibling invoices the same shared spending.
@@ -634,21 +643,12 @@ export async function billOverage(
         const earlier = receipts.find((r) => (r.result as PendingOverage).draft)
         if (earlier && earlier.key !== key) return reported[keys.indexOf(earlier.key)].subscription
       }
-      const period =
-        (retained ? retained.sharedPeriod : row.metadata.sharedPeriod) ?? usagePeriodKey(captured)
-      const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
-          select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
-          from (select round(${maximumReported(reported)} * 100) as reported,
-            round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
-            from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
-          where total > reported and total - reported >= ${closed ? 0 : overageThresholdDollars}::numeric * 100`)
-      // A resumed scope can still have a late draft. Preserve it below the live threshold.
-      if (!due && !closed) return
       const [pending] = await tx
         .delete(idempotencyKey)
         .where(and(namespace, eq(idempotencyKey.key, key)))
         .returning()
       if (!due || (!pending && (source === 'cleanup' || target !== sub))) return
+      const period = balance.sharedPeriod ?? usagePeriodKey(captured)
       const invoiceKey = createHash('sha256')
         .update(`${sub.referenceId}:${period}:${due.cents}`)
         .digest('hex')

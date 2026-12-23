@@ -1986,6 +1986,42 @@ it('resumes the cumulative billed total after a shared successor changes scope a
   expect(invoiceAmounts()).toEqual([4500, 500, 100])
 })
 
+it.each(['current', 'retained'])(
+  'reconciles a sibling invoice before billing %s work in a resumed period',
+  async (source) => {
+    const {
+      native,
+      next,
+      owner,
+      original,
+      current: successor,
+      admit,
+      charge,
+    } = await sharedTeam('b')
+    addTier('pooled', 'price_pooled', { usageScope: 'pooled' })
+    owner.items.data[0].price.id = 'price_pooled'
+    await native.expectDelivery(updateEvent(next))
+    f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+    await charge(source === 'current' ? successor : original, 1)
+    mockPaidInvoice('in_3', 100)
+    await native.expectDelivery(deletionEvent(next))
+    const resumed = source === 'current' ? await admit() : successor
+    f.threshold = 4
+    await charge(resumed, 1)
+    expect(f.tables.idempotency_key).toHaveLength(1)
+    await charge(resumed, 3)
+    expect(invoiceAmounts()).toEqual([4500, 500, 100, 400])
+    expect(f.retrieveInvoice).toHaveBeenNthCalledWith(2, 'in_3')
+    expect(f.invoice.mock.lastCall![0].subscription).toBe(
+      original.subscription!.stripeSubscriptionId
+    )
+    expect(ledger('organization').billedOverageThisPeriod).toBe('55')
+    await cleanReceipts()
+    expect(f.tables.idempotency_key).toEqual([])
+    expect(f.invoice).toHaveBeenCalledTimes(4)
+  }
+)
+
 it('closes the latest shared period before team deletion and accepts both late charges', async () => {
   const { native, value, original, current, next, owner, charge, userId, remove } =
     await sharedTeam('b')
