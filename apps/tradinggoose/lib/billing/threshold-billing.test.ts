@@ -1,16 +1,14 @@
 /** @vitest-environment jsdom */
-import { act } from 'react'
+import { act, createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { systemBillingSettings } from '@tradinggoose/db/schema'
-import { NextIntlClientProvider } from 'next-intl'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
+import { AdminBilling } from '@/app/admin/billing/billing-admin'
 import { GET } from '@/app/api/admin/billing/route'
 import { PATCH } from '@/app/api/admin/billing/settings/route'
 import { adminBillingKeys } from '@/hooks/queries/admin-billing'
-import { getPublicCopy } from '@/i18n/public-copy'
-import { AdminBilling } from './billing-admin'
 
 const settings = {
   onboardingAllowanceUsd: '7',
@@ -22,7 +20,7 @@ const settings = {
   enterpriseContactUrl: null,
 }
 const read = vi.fn(() => [settings])
-const update = vi.fn()
+const update = vi.fn(({ set }: { set: typeof settings }) => read.mockReturnValue([set]))
 const insert = vi.fn(() => ({ onConflictDoUpdate: update }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -45,7 +43,6 @@ vi.mock('@/lib/admin/access', () => ({
   requireSystemAdminUserId: () => 'admin',
 }))
 vi.mock('@/global-navbar', () => ({ GlobalNavbarHeader: () => null }))
-vi.mock('@/i18n/navigation', () => ({ useRouter: () => ({}) }))
 
 it('defaults the global threshold to $50, respects zero and rejects invalid charges', async () => {
   read.mockReturnValueOnce([])
@@ -76,13 +73,7 @@ it('edits the global overage threshold through the billing form and both upsert 
     vi.unstubAllGlobals()
   })
   await act(async () =>
-    root.render(
-      <QueryClientProvider client={client}>
-        <NextIntlClientProvider locale='en' messages={getPublicCopy('en')}>
-          <AdminBilling />
-        </NextIntlClientProvider>
-      </QueryClientProvider>
-    )
+    root.render(createElement(QueryClientProvider, { client }, createElement(AdminBilling)))
   )
   const form = node.querySelector('form')!
   const threshold = form.querySelector<HTMLInputElement>('#overageThresholdDollars')!
@@ -107,6 +98,7 @@ it('edits the global overage threshold through the billing form and both upsert 
   }
   expect(insert).toHaveBeenCalledExactlyOnceWith({ id: 'global', ...values })
   expect(update).toHaveBeenCalledExactlyOnceWith({ target: systemBillingSettings.id, set: values })
+  expect((await getResolvedBillingSettings()).overageThresholdDollars).toBe(24.75)
   for (const invalid of [
     { onboardingAllowanceUsd: -1 },
     { overageThresholdDollars: -1 },

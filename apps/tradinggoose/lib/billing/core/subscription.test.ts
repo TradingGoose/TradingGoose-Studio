@@ -1,7 +1,8 @@
 /** @vitest-environment node */
-import { subscription } from '@tradinggoose/db/schema'
+import { subscription, userRateLimits } from '@tradinggoose/db/schema'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
+import { checkApiEndpointRateLimit } from '@/lib/api/rate-limit'
 import { type BillingTierRecord, toBillingTierSummary } from '../tiers'
 import {
   getActiveSubscriptionForReference,
@@ -25,14 +26,29 @@ vi.mock('@tradinggoose/db', () => {
     },
     insert: () => ({
       values: (values: any) => ({
+        onConflictDoUpdate: ({ target }: any) => ({
+          returning() {
+            f.writes.push({ values, target })
+            return [values]
+          },
+        }),
         onConflictDoNothing: ({ target }: any) => f.writes.push({ values, target }),
       }),
     }),
   }
   return { db: { ...db, transaction: (write: any) => write(db) } }
 })
-vi.mock('@/lib/billing/settings', () => ({ getResolvedBillingSettings: f.settings }))
-const tier = { id: 'tier_default', isDefault: true, ownerType: 'user', includedUsageLimitUsd: '40' }
+vi.mock('@/lib/billing/settings', () => ({
+  getResolvedBillingSettings: f.settings,
+  isBillingEnabledForRuntime: async () => (await f.settings()).billingEnabled,
+}))
+const tier = {
+  id: 'tier_default',
+  apiEndpointRateLimitPerMinute: 10,
+  isDefault: true,
+  ownerType: 'user',
+  includedUsageLimitUsd: '40',
+}
 const restored = {
   id: 'sub_default_user_123',
   referenceType: 'user',
@@ -98,11 +114,39 @@ it('returns unlimited disabled-billing snapshots', async () => {
     currentPeriodCost: 12.5,
   })
 })
+const missingSubscription = () => [[], [{ id: 'user_123' }], [], [], [], [tier], [restored], [tier]]
+
+it('applies the default tier on the first API request after enabling billing', async () => {
+  const request = () => checkApiEndpointRateLimit('user_123', 'logs')
+  f.settings.mockResolvedValueOnce({ billingEnabled: false })
+  f.rows = missingSubscription()
+  expect(await request()).toMatchObject({ allowed: true, limit: Number.MAX_SAFE_INTEGER })
+  expect(f.writes).toEqual([])
+  expect(await request()).toMatchObject({ allowed: true, limit: 10, remaining: 9 })
+  expect(f.writes).toMatchObject([
+    { target: subscription.id, values: restored },
+    {
+      target: userRateLimits.referenceId,
+      values: { referenceId: 'user_123:logs', apiEndpointRequests: 1 },
+    },
+  ])
+})
+
+it('preserves the API limiter default when no personal tier exists', async () => {
+  f.rows = [[], [{ id: 'user_123' }], [], [], [], []]
+  expect(await checkApiEndpointRateLimit('user_123', 'logs')).toMatchObject({
+    allowed: true,
+    limit: Number.MAX_SAFE_INTEGER,
+    remaining: Number.MAX_SAFE_INTEGER,
+  })
+  expect(f.writes).toEqual([])
+})
+
 it.each([false, true])(
   'restores missing personal entitlement only when billing is enabled: %s',
   async (enabled) => {
     f.settings.mockResolvedValue({ billingEnabled: enabled })
-    f.rows = enabled ? [[], [{ id: 'user_123' }], [], [], [], [tier], [restored], [tier]] : [[]]
+    f.rows = enabled ? missingSubscription() : [[]]
     expect(
       await getActiveSubscriptionForReference({ referenceType: 'user', referenceId: 'user_123' })
     ).toEqual(enabled ? { ...restored, tier } : null)
