@@ -41,11 +41,16 @@ export async function syncOrganizationSeats(
   { tx, client }: Pick<SubscriptionDelivery, 'tx' | 'client'>,
   sub: SubscriptionWithTier,
   metadata: UsageMetadata,
-  eventId?: string
+  eventId?: string,
+  checkout?: Stripe.Subscription
 ) {
   metadata.pendingSeatSync = true
   if (!sub.stripeSubscriptionId || !isActiveOrTrialing(sub.status)) return { metadata }
-  const remote = await retrieveSubscription(client, sub.stripeSubscriptionId, sub.stripeCustomerId)
+  // Better Auth retrieves the subscription from Stripe before invoking the Checkout callback.
+  const remote =
+    checkout?.id === sub.stripeSubscriptionId
+      ? checkout
+      : await retrieveSubscription(client, sub.stripeSubscriptionId, sub.stripeCustomerId)
   if (!isActiveOrTrialing(remote.status)) return { metadata }
   const item = subscriptionTierItem(remote, sub.tier)
   const [{ count: quantity }] = await tx
@@ -80,7 +85,8 @@ function periodsOverlap(previous: SubscriptionWithTier, next: SubscriptionWithTi
 async function reconcileUsage(
   record: SubscriptionWithTier,
   delivery: SubscriptionDelivery,
-  event: Stripe.Event
+  event: Stripe.Event,
+  checkout?: Stripe.Subscription
 ) {
   const { tx } = delivery
   const next = await readEffectiveSubscription(record, tx)
@@ -136,7 +142,7 @@ async function reconcileUsage(
     next.referenceType === 'organization' &&
     (metadata.pendingSeatSync ||
       event.request?.idempotency_key?.startsWith(seatKey(next.stripeSubscriptionId)))
-      ? await syncOrganizationSeats(delivery, next, metadata, event.id)
+      ? await syncOrganizationSeats(delivery, next, metadata, event.id, checkout)
       : { metadata }
   await tx.update(subscription).set(changes).where(eq(subscription.id, next.id))
   return ended
@@ -267,11 +273,20 @@ export async function applySubscriptionSnapshot(
   }
   const welcome =
     isActiveOrTrialing(record.status) && metadata.initializedStripeSubscriptionId !== incoming.id
+  const checkout = event.type === 'checkout.session.completed' ? incoming : undefined
   if (welcome) {
     metadata.initializedStripeSubscriptionId = incoming.id
+    // Checkout snapshots seats before payment. A linked update can activate it first.
+    if (
+      record.referenceType === 'organization' &&
+      (checkout ||
+        (event.type === 'customer.subscription.updated' &&
+          incoming.metadata.subscriptionId === record.id))
+    )
+      metadata.pendingSeatSync = true
     await tx.update(subscription).set({ metadata }).where(eq(subscription.id, record.id))
   }
-  const ended = await reconcileUsage(record, delivery, event)
+  const ended = await reconcileUsage(record, delivery, event, checkout)
   if (!welcome && !ended?.stripeSubscriptionId) return
   delivery.send = async () => {
     if (welcome)

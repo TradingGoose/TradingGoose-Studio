@@ -1017,6 +1017,7 @@ export function personalPurchase(payg: boolean) {
 export function completion(sub: Stripe.Subscription) {
   const params = f.sessions.create.mock.lastCall![0]
   sub.metadata = params.subscription_data.metadata
+  sub.items.data[0].quantity = params.line_items[0].quantity
   f.currentSubscriptions.set(sub.id, sub)
   return stripeEvent('checkout.session.completed', {
     mode: 'subscription',

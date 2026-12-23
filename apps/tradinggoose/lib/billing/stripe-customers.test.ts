@@ -16,6 +16,7 @@ import {
   GET as readInvite,
   PUT as respondToInvite,
 } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
+import { DELETE as deleteMember } from '@/app/api/organizations/[id]/members/[memberId]/route'
 import {
   addTier,
   checkoutFixture,
@@ -305,9 +306,7 @@ describe('native subscription lifecycle', () => {
       expectNoWritesOrMail()
 
       const purchase = event()
-      const sub = stripeObject(purchase)
-      sub.items.data[0].quantity = 2
-      await native.expectDelivery([completion(sub), deletionEvent(purchase)])
+      await native.expectDelivery([completion(stripeObject(purchase)), deletionEvent(purchase)])
       f.tables.member.shift()
       const next = f.tables.member[0]
       next.role = 'owner'
@@ -364,6 +363,86 @@ describe('native subscription lifecycle', () => {
     { items: [{ id, quantity }], proration_behavior: 'create_prorations' },
     { idempotencyKey: expect.any(String) },
   ]
+
+  function pendingInvitation() {
+    const user = f.tables.user[0]
+    f.tables.invitation.push({
+      id: 'invite',
+      organizationId,
+      email: user.email,
+      role: 'member',
+      status: 'pending',
+      expiresAt: new Date(Date.now() + 60_000),
+    })
+    return () => {
+      f.getSession.mockResolvedValueOnce({ user })
+      return respondToInvite(
+        new NextRequest('http://localhost/api/invitation', {
+          method: 'PUT',
+          body: JSON.stringify({ status: 'accepted' }),
+        }),
+        { params: Promise.resolve({ id: organizationId, invitationId: 'invite' }) }
+      )
+    }
+  }
+
+  it.each([1, 3])('reconciles replacement Checkout with %i current members', async (quantity) => {
+    const { native, value } = await creation('organization')
+    await native.expectDelivery(value)
+    const accept = pendingInvitation()
+    await native.expectDelivery(deletionEvent(value))
+    expect((await native.upgrade('organization')).status).toBe(200)
+    const replacement = stripeObject(event('cus_team', 'sub_replacement'))
+    expect(f.sessions.create.mock.lastCall![0].line_items[0].quantity).toBe(2)
+    const response =
+      quantity === 3
+        ? await accept()
+        : await deleteMember(
+            new NextRequest('http://localhost/api/member', {
+              method: 'DELETE',
+              headers: native.headers,
+            }),
+            { params: Promise.resolve({ id: organizationId, memberId: 'member-C' }) }
+          )
+    expect(response.status).toBe(200)
+    expect(f.tables.member).toHaveLength(quantity)
+    expect(f.updateSubscription).not.toHaveBeenCalled()
+    const completed = completion(replacement)
+    await native.expectDelivery(completed)
+    expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(replacement.id)
+    const committed = structuredClone(f.tables)
+    await native.expectDelivery(completed)
+    expect(f.tables).toEqual(committed)
+    expect(f.updateSubscription.mock.calls).toEqual([
+      seatUpdate(replacement.id, replacement.items.data[0].id, quantity),
+    ])
+    expect(f.tables.subscription.at(-1)).toMatchObject({
+      stripeSubscriptionId: replacement.id,
+      seats: quantity,
+      metadata: { usageSubscription: { seats: quantity } },
+    })
+  })
+
+  it('retries seat reconciliation when a linked update activates Checkout first', async () => {
+    const { native, created, completed, sub } = await checkoutFixture('organization')
+    await addMember()
+    const updated = updateEvent(created)
+    const before = structuredClone(f.tables)
+    f.updateSubscription.mockRejectedValueOnce(new Error('Seat update rejected'))
+    await native.expectDelivery(updated, 400)
+    expect(f.tables).toEqual(before)
+    expect(f.mail).not.toHaveBeenCalled()
+    await native.expectDelivery([updated, updated])
+    expect(f.updateSubscription.mock.calls).toEqual(
+      Array(2).fill(seatUpdate(sub.id, sub.items.data[0].id, 3))
+    )
+    const remote = structuredClone(sub)
+    remote.items.data[0].quantity = 3
+    f.currentSubscriptions.set(sub.id, remote)
+    await native.expectDelivery(completed)
+    expect(contract().metadata.usageSubscription.seats).toBe(3)
+    expect(f.mail).toHaveBeenCalledTimes(3)
+  })
 
   it('keeps the team Customer out of the invitation details shown to a recipient', async () => {
     const user = f.tables.user[0]
@@ -444,24 +523,7 @@ describe('native subscription lifecycle', () => {
       sub.items.data[0].quantity = 2
       await native.expectDelivery([individualContract(), value])
       const current = () => f.tables.subscription[1]
-      const user = f.tables.user[0]
-      f.getSession.mockResolvedValue({ user })
-      f.tables.invitation.push({
-        id: 'invite',
-        organizationId,
-        email: user.email,
-        role: 'member',
-        status: 'pending',
-        expiresAt: new Date(Date.now() + 60_000),
-      })
-      const accept = () =>
-        respondToInvite(
-          new NextRequest('http://localhost/api/invitation', {
-            method: 'PUT',
-            body: JSON.stringify({ status: 'accepted' }),
-          }),
-          { params: Promise.resolve({ id: organizationId, invitationId: 'invite' }) }
-        )
+      const accept = pendingInvitation()
       const recover = async (quantity: number) => {
         const before = structuredClone(f.tables)
         sub.status = 'active'
@@ -490,7 +552,7 @@ describe('native subscription lifecycle', () => {
         expect(f.updateSubscription).not.toHaveBeenCalled()
         await recover(3)
       }
-      const added = f.tables.member.find((m) => m.userId === user.id)
+      const added = f.tables.member.find((m) => m.userId === f.tables.user[0].id)
       expect(current().seats).toBe(3)
       sub.items.data[0].quantity = 3
       f.currentSubscriptions.set(sub.id, sub)
@@ -812,15 +874,23 @@ describe('authenticated native actions', () => {
       f.tail = Promise.resolve()
       const newer = structuredClone(sub)
       if (change === 'subscription' || change === 'past_due') newer.id = 'sub_new'
-      if (change !== 'subscription') newer.items.data[0].quantity = 7
+      const completed = completion(newer)
+      if (change !== 'subscription') {
+        f.tables.member.push({
+          id: 'ma',
+          organizationId: 'org_123',
+          userId: 'user_123',
+          role: 'member',
+        })
+        newer.items.data[0].quantity = 3
+      }
       if (change.startsWith('past_due')) newer.status = 'past_due'
       if (change === 'past_due') sub.status = 'canceled'
       if (change === 'seats from a second return') {
-        f.currentSubscriptions.set(newer.id, newer)
         expect((await native.success(session)).status).toBe(302)
-        expect(contract().seats).toBe(7)
+        expect(contract().seats).toBe(3)
       } else {
-        await native.expectDelivery(completion(newer))
+        await native.expectDelivery(completed)
         expectNativeSubscription('organization', newer)
       }
       const saved = structuredClone(contract())
@@ -871,6 +941,7 @@ describe('authenticated native actions', () => {
       }
       await native.expectDelivery(completed)
       expectNativeSubscription(owner, sub)
+      expect(f.updateSubscription).not.toHaveBeenCalled()
       expect(recipients()).toEqual(welcomeRecipients(owner))
     }
   )
