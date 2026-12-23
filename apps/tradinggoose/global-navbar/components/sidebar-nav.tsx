@@ -11,8 +11,8 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
-import { client, useSession } from '@/lib/auth-client'
-import { createLogger } from '@/lib/logs/console/logger'
+import { useSession } from '@/lib/auth-client'
+import { openPersonalBillingPortal } from '@/lib/billing/billing-portal'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
 import { needsPaymentResolution } from '@/global-navbar/settings-modal/components/subscription/payg-ui'
@@ -133,7 +133,6 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
   const { state } = useSidebar()
   const userId = useSession().data?.user?.id
   const copy = useTranslations('workspace.userMenu')
-  const logger = createLogger('SidebarUsageIndicator')
   const {
     data: subscriptionData,
     isLoading: isSubscriptionLoading,
@@ -164,20 +163,7 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
     }
   }
 
-  const handleResolvePayment = async () => {
-    try {
-      if (!userId) return
-      const { error } = await client.subscription.billingPortal({
-        customerType: 'user',
-        referenceId: userId,
-        returnUrl: window.location.href,
-      })
-      if (error) throw new Error(error.message || copy('billingPortalFailed'))
-    } catch (error) {
-      logger.error('Failed to open billing portal from sidebar usage indicator', { error })
-      alert(error instanceof Error ? error.message : copy('billingPortalFailed'))
-    }
-  }
+  const handleResolvePayment = () => openPersonalBillingPortal(userId, copy('billingPortalFailed'))
 
   if (state === 'collapsed' || !billingEnabled || !shouldShowUsageHeader) return null
 

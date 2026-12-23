@@ -7,7 +7,8 @@ import { useLocale, useTranslations } from 'next-intl'
 import { Input, Skeleton } from '@/components/ui'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { client, useSession } from '@/lib/auth-client'
+import { useSession } from '@/lib/auth-client'
+import { openPersonalBillingPortal } from '@/lib/billing/billing-portal'
 import type { PublicBillingTierDisplay } from '@/lib/billing/public-catalog'
 import { canEditUsageLimit } from '@/lib/billing/subscriptions/utils'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
@@ -427,19 +428,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
     [copy, handleUpgrade]
   )
 
-  const handleOpenBillingPortal = async () => {
-    if (!userId) return
-    try {
-      const { error } = await client.subscription.billingPortal({
-        customerType: 'user',
-        referenceId: userId,
-        returnUrl: window.location.href,
-      })
-      if (error) alert(error.message || copy('errors.openBillingPortal'))
-    } catch (error) {
-      alert(error instanceof Error ? error.message : copy('errors.openBillingPortal'))
-    }
-  }
+  const handleOpenBillingPortal = () =>
+    openPersonalBillingPortal(userId, copy('errors.openBillingPortal'))
 
   const handleBadgeClick = () => {
     if (isPrimaryActionPending) return
