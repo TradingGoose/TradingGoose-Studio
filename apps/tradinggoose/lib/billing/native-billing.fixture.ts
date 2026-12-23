@@ -3,18 +3,21 @@ import { betterAuth } from 'better-auth'
 import { organization, testUtils } from 'better-auth/plugins'
 import { getTableName, SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
+import { NextRequest } from 'next/server'
 import Stripe from 'stripe'
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { executeFunctionRequest } from '@/lib/function/execution'
 import { GET as authGet, POST as authPost } from '@/app/api/auth/[...all]/route'
+import { DELETE as deleteTeam } from '@/app/api/organizations/[id]/route'
 import { executePendingExecutionRun } from '@/background/pending-execution-worker'
 
 vi.mock('@/lib/environment', async (original) => ({ ...(await original<object>()), isProd: true }))
 
 type Row = Record<string, any>
-type Tables = Record<string, Row[]>
+export type Tables = Record<string, Row[]>
 const f = vi.hoisted(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   const initialState = () => ({
@@ -409,7 +412,7 @@ function store(read: () => Tables, scope: string) {
     },
   }
 }
-function createBarrier() {
+export function createBarrier() {
   let release!: () => void
   const promise = new Promise<void>((done) => {
     release = done
@@ -658,10 +661,10 @@ const {
   createProfileAuth,
   handleBillingWriteWithAuth: actualWebhook,
 } = await vi.importActual<typeof import('@/lib/auth')>('@/lib/auth')
-const stripeObject = (value: Stripe.Event) => value.data.object as Stripe.Subscription
-const stripeEvent = (type: Stripe.Event.Type, object: Row) =>
+export const stripeObject = (value: Stripe.Event) => value.data.object as Stripe.Subscription
+export const stripeEvent = (type: Stripe.Event.Type, object: Row) =>
   ({ id: crypto.randomUUID(), type, data: { object } }) as Stripe.Event
-const event = (customer = 'cus_team', id = 'sub_stripe') =>
+export const event = (customer = 'cus_team', id = 'sub_stripe') =>
   stripeEvent('customer.subscription.created', {
     id,
     customer,
@@ -688,20 +691,20 @@ export function individualContract() {
   stripeObject(first).items.data[0].price.id = 'price_individual'
   return first
 }
-function updateEvent(created: Stripe.Event) {
+export function updateEvent(created: Stripe.Event) {
   return stripeEvent('customer.subscription.updated', created.data.object)
 }
-const deletionEvent = (created: Stripe.Event) =>
+export const deletionEvent = (created: Stripe.Event) =>
   stripeEvent('customer.subscription.deleted', { ...stripeObject(created), status: 'canceled' })
 
-function expectNoWritesOrMail() {
+export function expectNoWritesOrMail() {
   expect(f.writes).not.toHaveBeenCalled()
   expect(f.mail).not.toHaveBeenCalled()
 }
 
-const recipients = () => f.mail.mock.calls.map(([message]) => message.to)
+export const recipients = () => f.mail.mock.calls.map(([message]) => message.to)
 
-function personal() {
+export function personal() {
   Object.assign(firstTier(), {
     id: 'tier_personal',
     displayName: 'Personal',
@@ -717,13 +720,13 @@ function personal() {
   sub.items.data[0].quantity = 1
   return value
 }
-function authRequest(path: string, body: string, extra?: Record<string, string>) {
+export function authRequest(path: string, body: string, extra?: Record<string, string>) {
   const headers = { 'content-type': 'application/json', ...extra }
   return authPost(
     new Request(`http://localhost:3000/api/auth/${path}`, { method: 'POST', headers, body })
   )
 }
-const upgradeBody = (customerType: Owner, seats?: number) => ({
+export const upgradeBody = (customerType: Owner, seats?: number) => ({
   plan: firstTier().id,
   customerType,
   seats,
@@ -732,7 +735,7 @@ const upgradeBody = (customerType: Owner, seats?: number) => ({
   cancelUrl: '/workspace',
   disableRedirect: true,
 })
-async function nativeFixture(userId = 'owner-B') {
+export async function nativeFixture(userId = 'owner-B') {
   const auth = betterAuth({
     ...configuredAuth.options,
     advanced: {
@@ -772,6 +775,14 @@ async function nativeFixture(userId = 'owner-B') {
     auth,
     headers,
     request,
+    removeTeam: () =>
+      deleteTeam(
+        new NextRequest('http://localhost:3000/api/organizations/org_123', {
+          method: 'DELETE',
+          headers,
+        }),
+        { params: Promise.resolve({ id: 'org_123' }) }
+      ),
     success(session: Row) {
       f.sessions.retrieve.mockResolvedValue({ payment_status: 'paid', ...session })
       const url = new URL(f.sessions.create.mock.lastCall![0].success_url)
@@ -793,7 +804,7 @@ async function nativeFixture(userId = 'owner-B') {
     },
   }
 }
-const usageCosts = (currentPeriodCost: string, currentPeriodCopilotCost: string) => ({
+export const usageCosts = (currentPeriodCost: string, currentPeriodCopilotCost: string) => ({
   currentPeriodCost,
   currentPeriodCopilotCost,
 })
@@ -802,6 +813,14 @@ const newLedger = (cost = '0', copilot = '0') => ({
   billingBlocked: false,
   billedOverageThisPeriod: '0',
 })
+export const invoiceAmounts = () => f.item.mock.calls.map(([item]) => item.amount)
+export function replayInvoice(id: string) {
+  f.invoice.mockResolvedValueOnce({
+    id,
+    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
+  })
+}
+
 const checkoutResponse = { id: 'checkout_native', url: 'https://checkout.stripe.test/session' }
 beforeEach(() => {
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
@@ -912,7 +931,7 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllEnvs())
 
-async function creation(owner: Owner) {
+export async function creation(owner: Owner) {
   const value = owner === 'user' ? personal() : event()
   f.tables.user[0].stripeCustomerId = 'cus_personal'
   f.tables.organization[0].stripeCustomerId = 'cus_team'
@@ -920,7 +939,7 @@ async function creation(owner: Owner) {
   return { native, value, sub: stripeObject(value) }
 }
 
-function expectNativeSubscription(owner: Owner, sub: Stripe.Subscription) {
+export function expectNativeSubscription(owner: Owner, sub: Stripe.Subscription) {
   const item = sub.items.data[0]
   expect(f.tables.subscription).toHaveLength(1)
   expect(contract()).toMatchObject({
@@ -938,26 +957,26 @@ function expectNativeSubscription(owner: Owner, sub: Stripe.Subscription) {
   )
 }
 
-const owners = ['user', 'organization'] as const
-const welcomeRecipients = (owner: Owner) =>
+export const owners = ['user', 'organization'] as const
+export const welcomeRecipients = (owner: Owner) =>
   owner === 'user' ? ['personal@example.test'] : ['b@example.test', 'c@example.test']
-type Owner = (typeof owners)[number]
-const ledgerTable = (owner: Owner) =>
+export type Owner = (typeof owners)[number]
+export const ledgerTable = (owner: Owner) =>
   owner === 'user' ? 'user_stats' : 'organization_billing_ledger'
-const firstTier = () => f.tables.system_billing_tier[0]
-function addTier(id: string, stripeMonthlyPriceId: string | null, values: Row) {
+export const firstTier = () => f.tables.system_billing_tier[0]
+export function addTier(id: string, stripeMonthlyPriceId: string | null, values: Row) {
   const tier = { ...firstTier(), id, stripeMonthlyPriceId, stripeYearlyPriceId: null, ...values }
   f.tables.system_billing_tier.push(tier)
   return tier
 }
-const contract = () => f.tables.subscription[0]
-const ledger = (owner: Owner) => f.tables[ledgerTable(owner)][0]
-function expectPersonalBalance(cost: string, grant: string | number) {
+export const contract = () => f.tables.subscription[0]
+export const ledger = (owner: Owner) => f.tables[ledgerTable(owner)][0]
+export function expectPersonalBalance(cost: string, grant: string | number) {
   expect(ledger('user').currentPeriodCost).toBe(cost)
   expect(ledger('user').grantedOnboardingAllowanceUsd).toBe(grant)
 }
-const personalContext = () => resolveWorkspaceBillingContext({ actorUserId: 'user_123' })
-function personalSubscription(tier: Row, values: Row) {
+export const personalContext = () => resolveWorkspaceBillingContext({ actorUserId: 'user_123' })
+export function personalSubscription(tier: Row, values: Row) {
   const row: Row = {
     referenceId: 'user_123',
     referenceType: 'user',
@@ -969,7 +988,7 @@ function personalSubscription(tier: Row, values: Row) {
   return row
 }
 
-function personalPurchase(payg: boolean) {
+export function personalPurchase(payg: boolean) {
   const created = personal()
   const tier = payg ? firstTier() : { ...firstTier(), id: 'tier_default' }
   if (!payg) {
@@ -995,7 +1014,7 @@ function personalPurchase(payg: boolean) {
   return created
 }
 
-function completion(sub: Stripe.Subscription) {
+export function completion(sub: Stripe.Subscription) {
   const params = f.sessions.create.mock.lastCall![0]
   sub.metadata = params.subscription_data.metadata
   f.currentSubscriptions.set(sub.id, sub)
@@ -1008,7 +1027,7 @@ function completion(sub: Stripe.Subscription) {
   })
 }
 
-async function checkoutFixture(owner: Owner = 'user', payg = true) {
+export async function checkoutFixture(owner: Owner = 'user', payg = true) {
   const user = owner === 'user'
   const created = user ? personalPurchase(payg) : event()
   const native = await nativeFixture(user ? 'user_123' : 'owner-B')
@@ -1019,18 +1038,17 @@ async function checkoutFixture(owner: Owner = 'user', payg = true) {
   return { native, created, sub, completed, session }
 }
 
-function setupTeamWorkspace() {
-  const team = { billingOwnerType: 'organization', billingOwnerOrganizationId: 'org_123' }
-  f.tables.workspace = [{ id: 'ws', ownerId: 'owner-B', ...team }]
-}
-
-async function paidContract(scope: 'user' | 'pooled' | 'individual' = 'pooled') {
+export const scopes = ['user', 'pooled', 'individual'] as const
+export async function paidContract(scope: (typeof scopes)[number] = 'pooled') {
   const team = scope !== 'user'
   const owner = team ? 'organization' : 'user'
   const purchase = await creation(owner)
   if (team) firstTier().usageScope = scope
   await purchase.native.expectDelivery(purchase.value)
-  if (team) setupTeamWorkspace()
+  if (team) {
+    const billingOwner = { billingOwnerType: 'organization', billingOwnerOrganizationId: 'org_123' }
+    f.tables.workspace = [{ id: 'ws', ownerId: 'owner-B', ...billingOwner }]
+  }
   const userId = team ? 'member-C' : 'user_123'
   const admit = (actorUserId = userId) =>
     resolveWorkspaceBillingContext({ actorUserId, workspaceId: team ? 'ws' : null })
@@ -1047,39 +1065,23 @@ async function paidContract(scope: 'user' | 'pooled' | 'individual' = 'pooled') 
   return { ...purchase, userId, admit, balances, charge, limits }
 }
 
-export {
-  type Owner,
-  type Tables,
-  addTier,
-  authRequest,
-  checkoutFixture,
-  completion,
-  configuredAuth,
-  contract,
-  createBarrier,
-  createOAuthAuth,
-  creation,
-  deletionEvent,
-  event,
-  expectNativeSubscription,
-  expectNoWritesOrMail,
-  expectPersonalBalance,
-  f,
-  firstTier,
-  ledger,
-  ledgerTable,
-  nativeFixture,
-  owners,
-  paidContract,
-  personal,
-  personalContext,
-  personalPurchase,
-  personalSubscription,
-  recipients,
-  stripeEvent,
-  stripeObject,
-  updateEvent,
-  upgradeBody,
-  usageCosts,
-  welcomeRecipients,
+type FunctionRequest = Parameters<typeof executeFunctionRequest>[0]
+export function runTimedFunction(
+  seconds: number,
+  request: Pick<FunctionRequest, 'userId'> & Partial<FunctionRequest>,
+  during?: () => void | Promise<void>
+) {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.mocked(fetch).mockImplementationOnce(async () => {
+    await during?.()
+    vi.setSystemTime(Date.now() + seconds * 1000)
+    return new Response()
+  })
+  return executeFunctionRequest({
+    workspaceId: 'ws',
+    code: 'await fetch("https://example.com/"); return 42',
+    ...request,
+  }).finally(() => vi.useRealTimers())
 }
+
+export { configuredAuth, createOAuthAuth, f }

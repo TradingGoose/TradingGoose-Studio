@@ -2,7 +2,7 @@
 import './native-billing.fixture'
 
 import { NextRequest } from 'next/server'
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createProfileAuth } from '@/lib/auth'
 import {
   assertModelUsageAllowed,
@@ -10,10 +10,9 @@ import {
   recordModelUsage,
 } from '@/lib/billing/model-usage'
 import { accrueUserUsageCost, usagePeriodKey } from '@/lib/billing/usage-accrual'
-import { executeFunctionRequest, settleFunctionUsage } from '@/lib/function/execution'
+import { settleFunctionUsage } from '@/lib/function/execution'
 import { withSubscriptionAdmission } from '@/lib/organization/admission'
 import { PUT as respondToInvite } from '@/app/api/organizations/[id]/invitations/[invitationId]/route'
-import { DELETE as deleteTeam } from '@/app/api/organizations/[id]/route'
 import {
   addTier,
   checkoutFixture,
@@ -29,6 +28,7 @@ import {
   f,
   firstTier,
   individualContract,
+  invoiceAmounts,
   ledger,
   nativeFixture,
   owners,
@@ -36,6 +36,8 @@ import {
   personalContext,
   personalPurchase,
   recipients,
+  replayInvoice,
+  runTimedFunction,
   stripeObject,
   updateEvent,
   upgradeBody,
@@ -92,7 +94,7 @@ describe('native subscription lifecycle', () => {
     await native.expectDelivery([end, end])
     expect(f.invoice).toHaveBeenCalledTimes(2)
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500])
+    expect(invoiceAmounts()).toEqual([4500])
     expect(contract().metadata.usageSettlements[key].billedOverage).toBe('45')
     expectPersonalBalance('3', '7')
   })
@@ -244,21 +246,7 @@ describe('native subscription lifecycle', () => {
   it('retains measured Function usage from Checkout return through activation and retry', async () => {
     const { native, completed, original } = await returnedCheckout(true)
     f.tables.workspace = [{ id: 'ws', billingOwnerUserId: 'user_123', billingOwnerType: 'user' }]
-    vi.useFakeTimers({ toFake: ['Date'] })
-    onTestFinished(() => {
-      vi.useRealTimers()
-    })
-    const run = () => {
-      vi.mocked(fetch).mockImplementationOnce(async () => {
-        vi.setSystemTime(Date.now() + 2000)
-        return new Response()
-      })
-      return executeFunctionRequest({
-        workspaceId: 'ws',
-        userId: 'user_123',
-        code: 'await fetch("https://example.com/"); return 42',
-      })
-    }
+    const run = () => runTimedFunction(2, { userId: 'user_123' })
     f.failure = 'usage'
     expect((await run()).body.output.result).toBe(42)
     const [receipt] = f.tables.idempotency_key
@@ -771,20 +759,12 @@ describe('authenticated native actions', () => {
   it.each(['owner', 'admin'])('runs native deletion hooks for the team %s', async (role) => {
     const { native, sub } = await creation('organization')
     f.tables.member[0].role = role
-    const remove = () =>
-      deleteTeam(
-        new NextRequest('http://localhost:3000/api/organizations/org_123', {
-          method: 'DELETE',
-          headers: native.headers,
-        }),
-        { params: Promise.resolve({ id: 'org_123' }) }
-      )
     f.stripeSubscriptions = [sub]
-    const rejected = await remove()
+    const rejected = await native.removeTeam()
     expect((await rejected.json()).error).toMatch(/active subscription/i)
     expect(f.tables.organization).toHaveLength(1)
     f.stripeSubscriptions = []
-    expect((await remove()).status).toBe(200)
+    expect((await native.removeTeam()).status).toBe(200)
     expect(f.tables.organization).toHaveLength(0)
   })
   it('releases admission after native Checkout fails', async () => {
@@ -965,10 +945,7 @@ it.each(['draft', 'open', 'paid'])(
     f.finalize.mockRejectedValueOnce(new Error('Finalization interrupted'))
     await charge(context, 20)
     expect(ledger('user').billedOverageThisPeriod).toBe('0')
-    f.invoice.mockResolvedValueOnce({
-      id: 'in_1',
-      lastResponse: { headers: { 'idempotent-replayed': 'true' } },
-    })
+    replayInvoice('in_1')
     f.retrieveInvoice.mockResolvedValueOnce({
       id: 'in_1',
       status,
@@ -983,7 +960,7 @@ it.each(['draft', 'open', 'paid'])(
       await charge(context, 1)
     }
     expect(f.invoice.mock.calls[2][1]).not.toEqual(f.invoice.mock.calls[0][1])
-    expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([1000, f.threshold * 100])
+    expect(invoiceAmounts()).toEqual([1000, f.threshold * 100])
     expect(new Set(f.item.mock.calls.map(([, opts]) => opts.idempotencyKey)).size).toBe(2)
     expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(
       status === 'draft' ? ['in_1', 'in_1', 'in_3'] : ['in_1', 'in_3']
@@ -998,13 +975,10 @@ it('uses amount-specific keys when a failed item left the draft empty', async ()
   const context = await admit()
   f.item.mockRejectedValueOnce(new Error('No item created'))
   await charge(context, 60)
-  f.invoice.mockResolvedValueOnce({
-    id: 'in_1',
-    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
-  })
+  replayInvoice('in_1')
   f.retrieveInvoice.mockResolvedValueOnce({ id: 'in_1', status: 'draft', lines: { data: [] } })
   await charge(context, 1)
-  expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([1000, 1100])
+  expect(invoiceAmounts()).toEqual([1000, 1100])
   expect(f.item.mock.calls[0][1]).not.toEqual(f.item.mock.calls[1][1])
   expect(f.finalize).toHaveBeenCalledOnce()
   expect(ledger('organization').billedOverageThisPeriod).toBe('11')

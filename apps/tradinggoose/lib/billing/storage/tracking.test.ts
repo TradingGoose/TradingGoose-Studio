@@ -380,24 +380,16 @@ function deferred() {
 
 it('admits competing workspaces against fresh capacity after the first team lock releases', async () => {
   data.bytes.T = GB - 170
-  const held = deferred()
-  const waiting = deferred()
-  const second = connection(data, async (id) => {
-    if (id === 'T') {
-      waiting.resolve()
-      await held.promise
-    }
-  })
-  const first = connection(data, async (id) => {
-    if (id === 'T') await waiting.promise
-  })
-  const winner = transferWorkspaceStorage(first, 'ws', A, T)
-  const loser = transferWorkspaceStorage(second, 'other', B, T)
-  await waiting.promise
-  expect(locks).toEqual(['T', 'T'])
-  await winner
-  held.resolve()
-  await expect(loser).rejects.toThrow('Storage limit exceeded')
+  const tx = () => connection(data, (id) => f.lock('storage', id))
+  await contend(
+    'storage',
+    () => transferWorkspaceStorage(tx(), 'ws', A, T),
+    () =>
+      expect(transferWorkspaceStorage(tx(), 'other', B, T)).rejects.toThrow(
+        'Storage limit exceeded'
+      )
+  )
+  expect(locks).toEqual(['T', 'T', 'A', 'B'])
   expect(data.bytes).toEqual({ A: 30, B: 20, T: GB })
 })
 
@@ -449,7 +441,7 @@ const removedUploads = (id: string, sizes: number[]) => ({
   rows: sizes.map((size, i) => [String(i), id, `${id}/${i}`, size]),
 })
 
-function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async () => {}) {
+function deletionFixture(ws = 'ws', lock?: (id: string) => Promise<void>) {
   // T sorts before T0, but its individual scope T:actor sorts after T0.
   if (ws === 'old')
     data.logs = [
@@ -515,34 +507,31 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
       if (sql.startsWith('insert into "document"')) staged.inline.push(p[4])
       if (sql.startsWith('insert into')) return { rows: [] }
       if (sql.startsWith('delete from')) {
-        if (sql.startsWith('delete from "workspace"')) {
-          expect(sql).toContain('returning "id"')
-          expect(p).toEqual([ws])
-          if (failure === 'delete') return { rows: [] }
-          for (const {
-            executionData: { billing },
-          } of staged.logs) {
-            const costs = Object.values(billing.nativeUsage)
-            expect(billing.accountedCost).toBe(
-              costs.reduce((sum, call) => sum + (call.cost?.total ?? 0), billing.quote.baseCharge)
-            )
-          }
-          staged.deleted = ws
-          staged.logs = []
-          if (ws === 'ws') {
-            staged.uploads = []
-            staged.inline = []
-          }
-          return { rows: [[ws]] }
+        if (!sql.startsWith('delete from "workspace"')) return { rows: [] }
+        expect(sql).toContain('returning "id"')
+        expect(p).toEqual([ws])
+        if (failure === 'delete') return { rows: [] }
+        for (const log of staged.logs) {
+          const { billing } = log.executionData
+          const costs = Object.values(billing.nativeUsage)
+          expect(billing.accountedCost).toBe(
+            costs.reduce((sum, call) => sum + (call.cost?.total ?? 0), billing.quote.baseCharge)
+          )
         }
-        return { rows: [] }
+        staged.deleted = ws
+        staged.logs = []
+        if (ws === 'ws') {
+          staged.uploads = []
+          staged.inline = []
+        }
+        return { rows: [[ws]] }
       }
       if (sql.includes('from "knowledge_base"')) return { rows: [['kb']] }
       if (/from "(workspace_file|document)"|"storage_used_bytes"/.test(sql)) {
         if (sql.startsWith('update')) counters.add(p.at(-1))
         return storageQuery(staged, sql, p, async (id) => {
           await f.lock('storage', id)
-          await lock(id)
+          await lock?.(id)
         })
       }
       if (sql.includes('left join "permissions"')) {
@@ -603,13 +592,13 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
       }
       if (sql.endsWith('for no key update')) {
         await f.lock('settle', p[0])
-        if (sql.includes('from "organization"')) await lock(p[0])
+        if (sql.includes('from "organization"')) await lock?.(p[0])
         return { rows: [[p[0]]] }
       }
       const member = sql.includes('"organization_member_billing_ledger"')
       const id = member ? p.slice(-2).join(':') : p.at(-1)
       if (sql.endsWith('for update')) {
-        if (sql.includes('from "user_stats"')) await lock(id)
+        if (sql.includes('from "user_stats"')) await lock?.(id)
       } else {
         const index = Number(sql.match(/total_cost \+ \$(\d+)/)![1]) - 1
         if (failure === 'settlement') throw new Error('accrual failed')
@@ -624,12 +613,14 @@ function deletionFixture(ws = 'ws', lock: (id: string) => Promise<void> = async 
     for (const id of counters) data.bytes[id] = staged.bytes[id]
     for (const id of charges) data.costs[id] = staged.costs[id]
     const { logs, deleted, uploads, inline } = staged
-    if (deleted) Object.assign(data, { deleted, logs })
-    else
+    if (deleted) {
+      Object.assign(data, { deleted, logs })
+      data.stored = data.stored.filter((row) => row.workspaceId !== deleted)
+    } else {
       for (const log of logs)
         if (updates.has(log.id))
           data.logs.find((l) => l.id === log.id)!.executionData = log.executionData
-    if (deleted) data.stored = data.stored.filter((row) => row.workspaceId !== deleted)
+    }
     if (deleted === 'ws' || (counters.size && !deleted)) Object.assign(data, { uploads, inline })
     return result
   }
@@ -781,6 +772,8 @@ it.each([true, false])('skips empty or disabled refunds (billing %s)', async (en
   expect(f.cleanup).toHaveBeenCalledTimes(enabled ? 0 : 2)
 })
 
+const cleanupKeys = () => f.cleanup.mock.calls.map(([file]) => file.key)
+
 it('keeps only failed workspace uploads pending and attempts every file after commit', async () => {
   const remove = deletionFixture()
   f.cleanup.mockImplementationOnce(async () => {
@@ -788,9 +781,9 @@ it('keeps only failed workspace uploads pending and attempts every file after co
     throw new Error('Storage unavailable')
   })
   await remove('DELETE', 500)
-  expect(f.cleanup.mock.calls.map(([file]) => file.key)).toEqual(['ws/0', 'ws/1'])
+  expect(cleanupKeys()).toEqual(['ws/0', 'ws/1'])
   await cleanupExpiredIdempotencyKeys()
-  expect(f.cleanup.mock.calls.map(([file]) => file.key)).toEqual(['ws/0', 'ws/1', 'ws/0'])
+  expect(cleanupKeys()).toEqual(['ws/0', 'ws/1', 'ws/0'])
   expect(data.bytes.A).toBe(30)
 })
 
@@ -799,11 +792,7 @@ it('completes an earlier failed file deletion when removing the workspace withou
   f.cleanup.mockRejectedValueOnce(new Error('Storage unavailable'))
   await expect(deleteWorkspaceFile('ws', 'file', 'A')).rejects.toThrow('could not be confirmed')
   await remove('DELETE', 200)
-  expect(f.cleanup.mock.calls.map(([file]) => file.key).sort()).toEqual([
-    'old-key',
-    'old-key',
-    'ws/0',
-  ])
+  expect(cleanupKeys().sort()).toEqual(['old-key', 'old-key', 'ws/0'])
   expect(data.bytes.A).toBe(30)
 })
 
@@ -929,7 +918,7 @@ it.each(['upload', 'remove', 'knowledge', 'transfer'] as const)(
       bytes: { A: 30, T: 30 },
     })
     const keys = action === 'upload' ? ['new-key', 'ws/0', 'ws/1'] : ['ws/0', 'ws/1']
-    expect(f.cleanup.mock.calls.map(([file]) => file.key).sort()).toEqual(keys)
+    expect(cleanupKeys().sort()).toEqual(keys)
   }
 )
 
@@ -954,6 +943,8 @@ it('preserves terminal logs until every model finishes, then settles late usage 
   })
 })
 
+const lockCalls = (...kinds: string[]) => f.lock.mock.calls.filter(([key]) => kinds.includes(key))
+
 it('locks logs before payers and observes concurrent standalone settlement exactly once', async () => {
   const remove = deletionFixture('old')
   data.logs = data.logs.filter((log) => log.id === 'A')
@@ -966,7 +957,7 @@ it('locks logs before payers and observes concurrent standalone settlement exact
       ),
     () => remove('DELETE', 200)
   )
-  expect(f.lock.mock.calls.filter(([key]) => ['storage', 'settle', 'log'].includes(key))).toEqual([
+  expect(lockCalls('storage', 'settle', 'log')).toEqual([
     ['log', 'execution-4'],
     ['log', 'execution-4'],
     ['settle', 'A'],
@@ -1024,10 +1015,8 @@ it.each(['write', 'admin', ''])(
     await contend(grant ? 'grant' : 'fence', demote, () =>
       remove('DELETE', grant === 'admin' ? 200 : 403)
     )
-    expect(f.lock.mock.calls.filter(([key]) => key === 'fence')).toEqual(
-      Array(grant ? 1 : 2).fill(['fence', ['old']])
-    )
-    expect(f.lock.mock.calls.filter(([key]) => key === 'demoted' || key === 'authority')).toEqual([
+    expect(lockCalls('fence')).toEqual(Array(grant ? 1 : 2).fill(['fence', ['old']]))
+    expect(lockCalls('demoted', 'authority')).toEqual([
       ['demoted', ''],
       ['authority', 'member'],
     ])
@@ -1037,7 +1026,7 @@ it.each(['write', 'admin', ''])(
       expect(data.bytes.T).toBe(28)
     } else {
       expect(data).toEqual({ ...before, role: 'member' })
-      expect(f.lock.mock.calls.some(([key]) => key === 'log' || key === 'storage')).toBe(false)
+      expect(lockCalls('log', 'storage')).toEqual([])
       expect(f.assets).not.toHaveBeenCalled()
     }
   }
@@ -1051,7 +1040,7 @@ it.each([200, 500])(
     if (status === 500) failure = 'delete'
     const before = structuredClone(data)
     await contend('grant', () => remove('DELETE', status), demote)
-    expect(f.lock.mock.calls.filter(([key]) => key === 'demoted' || key === 'authority')).toEqual([
+    expect(lockCalls('demoted', 'authority')).toEqual([
       ['authority', 'admin'],
       ['demoted', status === 200 ? 'old' : ''],
     ])
@@ -1254,18 +1243,11 @@ it.each(['shared survivor', 'rollback and retry', 'last two references'] as cons
     if (last) {
       expect(refunds).toEqual([['W2', 10]])
       expect(f.delta).toHaveBeenCalledExactlyOnceWith('T', -10)
-    } else
-      expect(refunds).toEqual(
-        retry
-          ? [
-              ['W2', 20],
-              ['W1', 40],
-            ]
-          : [
-              ['W1', 40],
-              ['W2', 20],
-            ]
-      )
+    } else {
+      const firstRefund = ['W1', 40]
+      const secondRefund = ['W2', 20]
+      expect(refunds).toEqual(retry ? [secondRefund, firstRefund] : [firstRefund, secondRefund])
+    }
   }
 )
 

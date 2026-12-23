@@ -31,12 +31,12 @@ import {
   dispatchNextPendingExecution,
   enqueuePendingExecution,
 } from '@/lib/execution/pending-execution'
-import { executeFunctionRequest, settleFunctionUsage } from '@/lib/function/execution'
+import { settleFunctionUsage } from '@/lib/function/execution'
 import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import { executionLogger } from '@/lib/logs/execution/logger'
 import { GET as getBilling } from '@/app/api/billing/route'
-import { DELETE as deleteTeam, PUT as profileRoute } from '@/app/api/organizations/[id]/route'
+import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
 import { PUT as setLimit } from '@/app/api/usage/route'
 import { GET as cleanupKeys } from '@/app/api/webhooks/cleanup/idempotency/route'
 import { executePendingExecution } from '@/background/pending-execution-worker'
@@ -57,6 +57,7 @@ import {
   f,
   firstTier,
   individualContract,
+  invoiceAmounts,
   ledger,
   ledgerTable,
   nativeFixture,
@@ -67,6 +68,9 @@ import {
   personalContext,
   personalSubscription,
   recipients,
+  replayInvoice,
+  runTimedFunction,
+  scopes,
   stripeEvent,
   stripeObject,
   type Tables,
@@ -752,14 +756,14 @@ describe('verified invoice payments', () => {
   const voided = (bill: object) =>
     stripeEvent('invoice.voided', { ...bill, status: 'void', amount_paid: 0 })
   const payments = () => contract().metadata.invoicePayments
-  async function setup(scope: 'user' | 'pooled' | 'individual' = 'user') {
+  async function setup(scope: (typeof scopes)[number] = 'user') {
     const purchase = await paidContract(scope)
     vi.clearAllMocks()
     f.events = []
     return { ...purchase, bill: invoice(purchase.sub) }
   }
 
-  it.each(['user', 'pooled', 'individual'] as const)(
+  it.each(scopes)(
     'rotates %s once when a paid renewal arrives before its subscription update',
     async (scope) => {
       const { native, bill, sub, value, limits, charge, admit } = await setup(scope)
@@ -785,7 +789,7 @@ describe('verified invoice payments', () => {
       await charge(live, 2)
       await native.expectDelivery([payment, updateEvent(value), payment])
       expect((await limits(await admit())).currentUsage).toBe(2)
-      expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([100])
+      expect(invoiceAmounts()).toEqual([100])
       expect(f.mail).not.toHaveBeenCalled()
     }
   )
@@ -831,7 +835,7 @@ describe('verified invoice payments', () => {
     await native.expectDelivery([updateEvent(value), paidCycle, paidCycle])
     expect((await limits(await admit())).currentUsage).toBe(3)
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
-    expect(f.item.mock.calls.map(([params]) => params.amount)).toEqual([500])
+    expect(invoiceAmounts()).toEqual([500])
   })
 
   it.each(['signature', 'payment-write', 'missing-payment', 'usage', 'missing-flag', 'commit'])(
@@ -1088,59 +1092,55 @@ describe('verified invoice payments', () => {
     }
   )
 
-  it.each(['user', 'pooled', 'individual'] as const)(
-    'blocks %s admissions across renewal in both delivery orders',
-    async (scope) => {
-      const { native, bill, sub, value, limits, charge, balances, admit, userId } =
-        await setup(scope)
-      firstTier().includedUsageLimitUsd = scope === 'pooled' ? '1' : '5'
-      const initial = await admit()
-      await charge(initial, 4)
-      sub.status = 'past_due'
-      await native.expectDelivery(updateEvent(value))
-      expect(await limits(initial)).toMatchObject({ isExceeded: false, limit: 5, currentUsage: 4 })
-      for (const beforeRenewal of [true, false]) {
-        const old = await admit()
-        const failure = { ...bill, id: beforeRenewal ? 'in_first' : 'in_second' }
-        renew(sub.items.data[0])
-        const update = updateEvent(value)
-        await native.expectDelivery(
-          beforeRenewal ? [failed(failure), update] : [update, failed(failure)]
-        )
-        const live = await admit()
-        await charge(live, 4)
-        await native.expectDelivery(update)
-        const blocked = { isExceeded: true, currentUsage: 4, limit: 0 }
-        expect(await limits(live)).toMatchObject(blocked)
-        expect(await limits(old)).toMatchObject(blocked)
-        if (scope === 'user')
-          expect(await checkServerSideUsageLimits({ userId })).toMatchObject(blocked)
-        const report =
-          scope === 'user'
-            ? await getBilling(new NextRequest('http://localhost/api/billing'))
-            : await teamReport()
-        const { data } = await report.json()
-        expect(data.billingBlocked).toBe(true)
-        if (scope === 'user') expect(data).toMatchObject({ usageLimit: 5, currentUsage: 4 })
-        else if (scope === 'pooled')
-          expect(data).toMatchObject({ totalUsageLimit: 5, totalCurrentUsage: 4 })
-        else
-          expect(data.members.find((m: { userId: string }) => m.userId === userId)).toMatchObject({
-            usageLimit: 5,
-            currentUsage: 4,
-          })
-        await charge(old, 1)
-        await native.expectDelivery([
-          stripeEvent('invoice.payment_succeeded', { ...failure, status: 'paid' }),
-          failed(failure),
-        ])
-        expect(await limits(live)).toMatchObject({ isExceeded: false, currentUsage: 4, limit: 5 })
-        expect((await limits(old)).currentUsage).toBe(5)
-        expect(balances()[0].lastPeriodCost).toBe(4)
-      }
-      expect(f.mail).toHaveBeenCalledTimes(2)
+  it.each(scopes)('blocks %s admissions across renewal in both delivery orders', async (scope) => {
+    const { native, bill, sub, value, limits, charge, balances, admit, userId } = await setup(scope)
+    firstTier().includedUsageLimitUsd = scope === 'pooled' ? '1' : '5'
+    const initial = await admit()
+    await charge(initial, 4)
+    sub.status = 'past_due'
+    await native.expectDelivery(updateEvent(value))
+    expect(await limits(initial)).toMatchObject({ isExceeded: false, limit: 5, currentUsage: 4 })
+    for (const beforeRenewal of [true, false]) {
+      const old = await admit()
+      const failure = { ...bill, id: beforeRenewal ? 'in_first' : 'in_second' }
+      renew(sub.items.data[0])
+      const update = updateEvent(value)
+      await native.expectDelivery(
+        beforeRenewal ? [failed(failure), update] : [update, failed(failure)]
+      )
+      const live = await admit()
+      await charge(live, 4)
+      await native.expectDelivery(update)
+      const blocked = { isExceeded: true, currentUsage: 4, limit: 0 }
+      expect(await limits(live)).toMatchObject(blocked)
+      expect(await limits(old)).toMatchObject(blocked)
+      if (scope === 'user')
+        expect(await checkServerSideUsageLimits({ userId })).toMatchObject(blocked)
+      const report =
+        scope === 'user'
+          ? await getBilling(new NextRequest('http://localhost/api/billing'))
+          : await teamReport()
+      const { data } = await report.json()
+      expect(data.billingBlocked).toBe(true)
+      if (scope === 'user') expect(data).toMatchObject({ usageLimit: 5, currentUsage: 4 })
+      else if (scope === 'pooled')
+        expect(data).toMatchObject({ totalUsageLimit: 5, totalCurrentUsage: 4 })
+      else
+        expect(data.members.find((m: { userId: string }) => m.userId === userId)).toMatchObject({
+          usageLimit: 5,
+          currentUsage: 4,
+        })
+      await charge(old, 1)
+      await native.expectDelivery([
+        stripeEvent('invoice.payment_succeeded', { ...failure, status: 'paid' }),
+        failed(failure),
+      ])
+      expect(await limits(live)).toMatchObject({ isExceeded: false, currentUsage: 4, limit: 5 })
+      expect((await limits(old)).currentUsage).toBe(5)
+      expect(balances()[0].lastPeriodCost).toBe(4)
     }
-  )
+    expect(f.mail).toHaveBeenCalledTimes(2)
+  })
 })
 
 it('initializes a new team before purchase and keeps one ledger on activation', async () => {
@@ -1169,7 +1169,7 @@ it.each(['active', 'past_due'] as const)(
       currentPeriodCost: '58',
       billedOverage: '8',
     })
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([800])
+    expect(invoiceAmounts()).toEqual([800])
 
     const rows = f.tables.organization_billing_ledger
     f.tables.organization_billing_ledger = []
@@ -1190,7 +1190,7 @@ it.each(['active', 'past_due'] as const)(
   }
 )
 
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'rejects a missing %s payer ledger and settles the restored balance once',
   async (scope) => {
     const { native, value, userId, admit, balances } = await paidContract(scope)
@@ -1303,7 +1303,7 @@ it('restores a default before cancellation delivery for a separate paid row', as
   expect(f.invoice).not.toHaveBeenCalled()
   ledger('user').currentPeriodCost = '1'
   await native.expectDelivery([deletionEvent(value), deletionEvent(value)])
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([400])
+  expect(invoiceAmounts()).toEqual([400])
   expect(ledger('user')).toMatchObject({
     currentPeriodCost: '1',
     lastPeriodCost: '14',
@@ -1367,7 +1367,7 @@ it.each([50, 150])('keeps the closed pooled cap when the next cap is $%i', async
   )
 })
 
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'applies an allowance edit to the current %s balance without a new period',
   async (scope) => {
     const { limits, charge, admit, balances, value, native } = await paidContract(scope)
@@ -1390,7 +1390,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
     await native.expectDelivery(deletionEvent(value))
   }
 )
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'reports the live %s warning interval across overlapping subscriptions and a ranked return',
   async (scope) => {
     const { native, value, sub, admit, balances, charge, limits } = await paidContract(scope)
@@ -1454,7 +1454,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
     })
   }
 )
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'acknowledges a delayed %s update without reopening the previous period',
   async (scope) => {
     const { native, value, sub, charge, admit, limits } = await paidContract(scope)
@@ -1473,25 +1473,22 @@ it.each(['user', 'pooled', 'individual'] as const)(
     expect((await limits(current)).currentUsage).toBe(3)
   }
 )
-it.each(['user', 'pooled', 'individual'] as const)(
-  'bills the %s remainder only after a committed period close',
-  async (scope) => {
-    const { native, value, sub, charge, admit } = await paidContract(scope)
-    const context = await admit()
-    await charge(context, scope === 'pooled' ? 99.99 : 59.99)
-    expect(f.invoice).not.toHaveBeenCalled()
-    renew(sub.items.data[0])
-    const renewal = updateEvent(value)
-    f.failCommit = true
-    await native.expectDelivery(renewal, 500)
-    expect(f.invoice).not.toHaveBeenCalled()
-    f.failCommit = false
-    await native.expectDelivery([renewal, renewal])
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4999])
-    await charge(context, 0.01)
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4999, 1])
-  }
-)
+it.each(scopes)('bills the %s remainder only after a committed period close', async (scope) => {
+  const { native, value, sub, charge, admit } = await paidContract(scope)
+  const context = await admit()
+  await charge(context, scope === 'pooled' ? 99.99 : 59.99)
+  expect(f.invoice).not.toHaveBeenCalled()
+  renew(sub.items.data[0])
+  const renewal = updateEvent(value)
+  f.failCommit = true
+  await native.expectDelivery(renewal, 500)
+  expect(f.invoice).not.toHaveBeenCalled()
+  f.failCommit = false
+  await native.expectDelivery([renewal, renewal])
+  expect(invoiceAmounts()).toEqual([4999])
+  await charge(context, 0.01)
+  expect(invoiceAmounts()).toEqual([4999, 1])
+})
 
 it.each(['created', 'checkout', 'updated'])(
   'collects the outgoing individual receipt on %s redelivery after a pooled handover',
@@ -1516,7 +1513,7 @@ it.each(['created', 'checkout', 'updated'])(
     expect(f.invoice).toHaveBeenCalledTimes(2)
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
     expect(f.invoice.mock.calls[1][0].subscription).toBe('sub_first')
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500])
+    expect(invoiceAmounts()).toEqual([4500])
     expect(ledger('organization').currentPeriodCost).toBe('3')
     expect(recipients()).toEqual(notices)
   }
@@ -1543,7 +1540,7 @@ it.each([false, true])(
     await native.expectDelivery([renewal, renewal])
     expect(f.invoice).toHaveBeenCalledTimes(2)
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500])
+    expect(invoiceAmounts()).toEqual([500])
     expect(contract().metadata.usageSettlements[key].billedOverage).toBe('5')
     expect(contract().periodStart).toEqual(current.subscription!.periodStart)
     expect(ledger('organization')).toMatchObject({
@@ -1565,10 +1562,7 @@ it('keeps the first activation notice when closing a past-due period needs redel
   f.finalize.mockRejectedValueOnce(new Error('Interrupted'))
   await native.expectDelivery(renewal, 500)
   expect(recipients()).toEqual(welcomeRecipients('organization'))
-  f.invoice.mockResolvedValueOnce({
-    id: 'in_1',
-    lastResponse: { headers: { 'idempotent-replayed': 'true' } },
-  })
+  replayInvoice('in_1')
   f.retrieveInvoice.mockResolvedValueOnce({
     id: 'in_1',
     status: 'open',
@@ -1592,7 +1586,7 @@ it('uses the original manual subscription terms for threshold and closing invoic
   await charge(context, 1)
   renew(sub.items.data[0])
   await native.expectDelivery(updateEvent(value))
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([1000, 100])
+  expect(invoiceAmounts()).toEqual([1000, 100])
   for (const [params] of f.invoice.mock.calls)
     expect(params).toMatchObject({
       customer: sub.customer,
@@ -1623,7 +1617,7 @@ it('only reopens a settled scope on a confirmed same-period return', async () =>
   expect(f.tables).toEqual(before)
   await charge(await admit(), 5)
   expect((await limits(await admit())).currentUsage).toBe(8)
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500])
+  expect(invoiceAmounts()).toEqual([500])
   f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
   await charge(original, 2)
   await native.expectDelivery(updateEvent(prior))
@@ -1631,7 +1625,7 @@ it('only reopens a settled scope on a confirmed same-period return', async () =>
   mockPaidInvoice('in_2', 200)
   await charge(await admit(), 1)
   await cleanReceipts()
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500, 200, 100])
+  expect(invoiceAmounts()).toEqual([500, 200, 100])
   expect(ledger('organization').billedOverageThisPeriod).toBe('8')
 })
 
@@ -1657,14 +1651,14 @@ it.each([false, true])(
     if (lost) expect(f.retrieveInvoice.mock.calls[1]).toEqual(['in_3'])
     await cleanReceipts()
     expect(f.tables.idempotency_key).toEqual([])
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([100, 200, 300, 400])
+    expect(invoiceAmounts()).toEqual([100, 200, 300, 400])
     expect(f.invoice.mock.lastCall![0].subscription).toBe('sub_next')
     expect(new Set(f.item.mock.calls.map(([, options]) => options.idempotencyKey)).size).toBe(4)
     expect(ledger('organization').billedOverageThisPeriod).toBe('0')
   }
 )
 
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'finalizes shared %s spending for every admitted contract before renewal',
   async (scope) => {
     const { native, value, sub, admit, balances, charge, limits, userId } =
@@ -1832,82 +1826,75 @@ it('rotates once when the next subscription starts at the prior period end', asy
   await native.expectDelivery([other, updateEvent(other)])
   expect(ledger('organization')).toMatchObject({ ...usageCosts('0', '0'), lastPeriodCost: 55 })
 })
-it.each(['user', 'pooled', 'individual'] as const)(
-  'compares exact %s costs before and after rotation',
-  async (scope) => {
-    const { native, sub, balances, value, admit, charge, limits } = await paidContract(scope)
-    firstTier().includedUsageLimitUsd = scope === 'pooled' ? '0.201' : '1.005'
-    const context = await admit()
-    const below = '1.004999999999999999'
-    const equal = '1.005'
-    const above = '1.005000000000000001'
-    f.compare = (value, cap) => {
-      expect(cap).toBe(1.005)
-      expect([below, equal, above]).toContain(value)
-      return value !== below
-    }
-    f.add = (value, delta) => {
-      if (!delta) return String(value)
-      expect(delta).toBe(1e-18)
-      return value === below ? equal : above
-    }
-    const check = async (isExceeded: boolean) => {
-      expect(await limits(context)).toMatchObject({ currentUsage: 1.005, limit: 1.005, isExceeded })
-    }
-    for (const amount of [above, equal, below]) {
-      for (const row of balances()) row.currentPeriodCost = amount
-      await check(amount !== below)
-      if (scope === 'user')
-        expect((await getPersonalBillingSnapshot(context.billingUserId)).isExceeded).toBe(
-          amount !== below
-        )
-    }
-    renew(sub.items.data[0])
-    await native.expectDelivery(updateEvent(value))
-    await check(false)
-    for (const expected of [equal, above]) {
-      await charge(context, 1e-18)
-      expect(
-        contract().metadata.usageSettlements[usagePeriodKey(context.subscription!)]
-          .currentPeriodCost
-      ).toBe(expected)
-      await check(true)
-    }
+it.each(scopes)('compares exact %s costs before and after rotation', async (scope) => {
+  const { native, sub, balances, value, admit, charge, limits } = await paidContract(scope)
+  firstTier().includedUsageLimitUsd = scope === 'pooled' ? '0.201' : '1.005'
+  const context = await admit()
+  const below = '1.004999999999999999'
+  const equal = '1.005'
+  const above = '1.005000000000000001'
+  f.compare = (value, cap) => {
+    expect(cap).toBe(1.005)
+    expect([below, equal, above]).toContain(value)
+    return value !== below
   }
-)
-it.each(['user', 'pooled', 'individual'] as const)(
-  'restores exact %s decimal receipts after late accrual',
-  async (scope) => {
-    const { native, sub, balances, value, admit, charge } = await paidContract(scope)
-    const original = await admit()
-    const key = usagePeriodKey(original.subscription!)
-    for (const row of balances()) Object.assign(row, usageCosts('0.1', '0.100000000000000001'))
-    balances()[0].billedOverageThisPeriod = '0.123456789123456789'
-    renew(sub.items.data[0])
-    await native.expectDelivery(updateEvent(value))
-    f.add = (value, delta) => {
-      if (!delta) return String(value)
-      const sums: Record<string, string> = {
-        '0.1+0.2': '0.3',
-        '0.100000000000000001+0.2': '0.300000000000000001',
-        '0.3+0.7049999': '1.0049999',
-        '1.0049999+1e-7': '1.005',
-      }
-      return sums[`${value}+${delta}`]
-    }
-    await charge(original, 0.2, true)
-    expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe('0.3')
-    await charge(original, 0.7049999)
-    await charge(original, 1e-7)
-    const receipt = JSON.parse(JSON.stringify(contract().metadata.usageSettlements[key]))
-    await db.transaction((tx) => resetUsageForSubscription(original.subscription!, tx, receipt))
-    expect(balances()).toHaveLength(scope === 'individual' ? 2 : 1)
-    for (const row of balances())
-      expect(row).toMatchObject(usageCosts('1.005', '0.300000000000000001'))
-    expect(balances()[0].billedOverageThisPeriod).toBe('0.123456789123456789')
+  f.add = (value, delta) => {
+    if (!delta) return String(value)
+    expect(delta).toBe(1e-18)
+    return value === below ? equal : above
   }
-)
-it.each(['user', 'pooled', 'individual'] as const)(
+  const check = async (isExceeded: boolean) => {
+    expect(await limits(context)).toMatchObject({ currentUsage: 1.005, limit: 1.005, isExceeded })
+  }
+  for (const amount of [above, equal, below]) {
+    for (const row of balances()) row.currentPeriodCost = amount
+    await check(amount !== below)
+    if (scope === 'user')
+      expect((await getPersonalBillingSnapshot(context.billingUserId)).isExceeded).toBe(
+        amount !== below
+      )
+  }
+  renew(sub.items.data[0])
+  await native.expectDelivery(updateEvent(value))
+  await check(false)
+  for (const expected of [equal, above]) {
+    await charge(context, 1e-18)
+    expect(
+      contract().metadata.usageSettlements[usagePeriodKey(context.subscription!)].currentPeriodCost
+    ).toBe(expected)
+    await check(true)
+  }
+})
+it.each(scopes)('restores exact %s decimal receipts after late accrual', async (scope) => {
+  const { native, sub, balances, value, admit, charge } = await paidContract(scope)
+  const original = await admit()
+  const key = usagePeriodKey(original.subscription!)
+  for (const row of balances()) Object.assign(row, usageCosts('0.1', '0.100000000000000001'))
+  balances()[0].billedOverageThisPeriod = '0.123456789123456789'
+  renew(sub.items.data[0])
+  await native.expectDelivery(updateEvent(value))
+  f.add = (value, delta) => {
+    if (!delta) return String(value)
+    const sums: Record<string, string> = {
+      '0.1+0.2': '0.3',
+      '0.100000000000000001+0.2': '0.300000000000000001',
+      '0.3+0.7049999': '1.0049999',
+      '1.0049999+1e-7': '1.005',
+    }
+    return sums[`${value}+${delta}`]
+  }
+  await charge(original, 0.2, true)
+  expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe('0.3')
+  await charge(original, 0.7049999)
+  await charge(original, 1e-7)
+  const receipt = JSON.parse(JSON.stringify(contract().metadata.usageSettlements[key]))
+  await db.transaction((tx) => resetUsageForSubscription(original.subscription!, tx, receipt))
+  expect(balances()).toHaveLength(scope === 'individual' ? 2 : 1)
+  for (const row of balances())
+    expect(row).toMatchObject(usageCosts('1.005', '0.300000000000000001'))
+  expect(balances()[0].billedOverageThisPeriod).toBe('0.123456789123456789')
+})
+it.each(scopes)(
   'preserves same-period %s totals and rotates only on committed renewal',
   async (scope) => {
     const { native, sub, balances, value, admit } = await paidContract(scope)
@@ -1948,9 +1935,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
       billedOverage: scope === 'pooled' ? '5' : '45',
     })
     // The previously invoiced $2 is never collected twice.
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([
-      scope === 'pooled' ? 300 : 4300,
-    ])
+    expect(invoiceAmounts()).toEqual([scope === 'pooled' ? 300 : 4300])
     expect(recipients()).toEqual(notices)
   }
 )
@@ -1979,13 +1964,7 @@ async function sharedTeam(ownerId: 'a' | 'b') {
       },
     ]
   const remove = async () => {
-    const response = await deleteTeam(
-      new NextRequest('http://localhost:3000/api/organizations/org_123', {
-        method: 'DELETE',
-        headers: native.headers,
-      }),
-      { params: Promise.resolve({ id: 'org_123' }) }
-    )
+    const response = await native.removeTeam()
     if (response.ok) {
       expect(f.tables.organization).toEqual([])
       // Mirror the two cascading foreign keys in the memory adapter.
@@ -2004,7 +1983,7 @@ it('resumes the cumulative billed total after a shared successor changes scope a
   await native.expectDelivery([updateEvent(next), deletionEvent(next)])
   expect(ledger('organization').billedOverageThisPeriod).toBe('50')
   await charge(await admit(), 1)
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500, 500, 100])
+  expect(invoiceAmounts()).toEqual([4500, 500, 100])
 })
 
 it('closes the latest shared period before team deletion and accepts both late charges', async () => {
@@ -2067,7 +2046,7 @@ it('closes the latest shared period before team deletion and accepts both late c
       .map((id) => [id, undefined])
   )
   checkBalances(63, '52')
-  expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([4500, 500, 200])
+  expect(invoiceAmounts()).toEqual([4500, 500, 200])
   expect(f.tables.organization_billing_ledger).toEqual([])
   expect(f.tables.organization_member_billing_ledger).toEqual([])
 })
@@ -2198,26 +2177,14 @@ it('lets a measured Function commit before redelivering a contended cancellation
   const { native, value, userId, admit } = await paidContract()
   const key = usagePeriodKey((await admit()).subscription!)
   const cancel = deletionEvent(value)
-  vi.useFakeTimers({ toFake: ['Date'] })
-  try {
-    vi.mocked(fetch).mockImplementationOnce(async () => {
-      f.failure = 'payer-busy'
-      await native.expectDelivery(cancel, 400)
-      expect(contract().status).toBe('active')
-      vi.setSystemTime(Date.now() + 2000)
-      return new Response()
-    })
-    const result = await executeFunctionRequest({
-      userId,
-      workspaceId: 'ws',
-      code: 'await fetch("https://example.com/"); return 42',
-    })
-    expect(result.statusCode).toBe(200)
-    expect(ledger('organization').currentPeriodCost).toBe(2)
-  } finally {
-    f.failure = ''
-    vi.useRealTimers()
-  }
+  const result = await runTimedFunction(2, { userId }, async () => {
+    f.failure = 'payer-busy'
+    await native.expectDelivery(cancel, 400)
+    expect(contract().status).toBe('active')
+  })
+  expect(result.statusCode).toBe(200)
+  expect(ledger('organization').currentPeriodCost).toBe(2)
+  f.failure = ''
   await native.expectDelivery([cancel, cancel])
   expect(contract().metadata.usageSettlements[key].currentPeriodCost).toBe('2')
   expect(ledger('organization').totalCost).toBe(2)
@@ -2233,7 +2200,7 @@ async function cleanReceipts(authorized = true) {
   return (await response.json()).result?.deleted
 }
 
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'retries late %s collection after renewal and recovers a lost finalization without another charge',
   async (scope) => {
     const { native, sub, value, charge, admit, balances } = await paidContract(scope)
@@ -2245,10 +2212,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
     await charge(await admit(), 3)
     const receipt = () =>
       contract().metadata.usageSettlements[usagePeriodKey(original.subscription!)]
-    f.invoice.mockResolvedValueOnce({
-      id: 'in_late',
-      lastResponse: { headers: { 'idempotent-replayed': 'true' } },
-    })
+    replayInvoice('in_late')
     f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
     await cleanReceipts()
     expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
@@ -2265,7 +2229,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
     await Promise.all([cleanReceipts(), cleanReceipts()])
     expect(f.invoice).toHaveBeenCalledTimes(3)
     expect(f.retrieveInvoice).toHaveBeenNthCalledWith(4, 'in_late')
-    expect(f.item.mock.calls.map(([item]) => item.amount)).toEqual([500, 100])
+    expect(invoiceAmounts()).toEqual([500, 100])
     expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(['in_late', 'in_3'])
     expect(receipt().billedOverage).toBe('6')
     for (const row of balances()) expect(row.currentPeriodCost).toBe(3)
@@ -2273,7 +2237,7 @@ it.each(['user', 'pooled', 'individual'] as const)(
   }
 )
 
-it.each(['user', 'pooled', 'individual'] as const)(
+it.each(scopes)(
   'retries failed %s Function accounting on its admitted payer and expires only accounted work',
   async (scope) => {
     const { userId, admit, balances } = await paidContract(scope)
@@ -2284,20 +2248,11 @@ it.each(['user', 'pooled', 'individual'] as const)(
         executionData: { environment: { userId }, billing: { context: await admit() } },
       },
     ]
-    vi.useFakeTimers({ toFake: ['Date'] })
-    onTestFinished(() => {
-      vi.useRealTimers()
-    })
     f.failure = 'usage'
     for (const seconds of [1, 2]) {
-      vi.mocked(fetch).mockImplementationOnce(async () => {
-        vi.setSystemTime(Date.now() + seconds * 1000)
-        return new Response()
-      })
-      const run = await executeFunctionRequest({
+      const run = await runTimedFunction(seconds, {
         userId,
         ...parent,
-        code: 'await fetch("https://example.com/"); return 42',
         isCustomTool: seconds === 2,
       })
       expect(run.body.output.result).toBe(42)
@@ -2346,14 +2301,9 @@ it('serializes Function cleanup with the first charge even if its commit acknowl
   const retry = createBarrier()
   const transaction = db.transaction.bind(db)
   const lost = new Error('Lost acknowledgement')
-  vi.useFakeTimers({ toFake: ['Date'] })
   const spy = vi.spyOn(db, 'transaction')
-  onTestFinished(() => {
-    spy.mockRestore()
-    vi.useRealTimers()
-  })
-  vi.mocked(fetch).mockImplementationOnce(async () => {
-    vi.setSystemTime(Date.now() + 2000)
+  onTestFinished(() => spy.mockRestore())
+  const running = runTimedFunction(2, { userId }, () => {
     f.afterLock.mockClear().mockImplementationOnce(() => {
       locked.release()
       return retry.promise
@@ -2367,12 +2317,6 @@ it('serializes Function cleanup with the first charge even if its commit acknowl
         retry.release()
         return transaction(write)
       })
-    return new Response()
-  })
-  const running = executeFunctionRequest({
-    userId,
-    workspaceId: 'ws',
-    code: 'await fetch("https://example.com/"); return 42',
   })
   await locked.promise
   const [run, deleted] = await Promise.all([running, cleanReceipts()])
@@ -2496,39 +2440,28 @@ it.each([
   'preserves late %s results through signed cancellation resend (success %s, rollback %s)',
   async (kind, success, rollback) => {
     const { userId, error, replace, recover } = await lateCharge(kind, rollback)
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.mocked(fetch).mockImplementationOnce(async () => {
-      await replace()
-      vi.setSystemTime(Date.now() + 29_000)
-      return new Response()
+    const code =
+      'await fetch("https://example.com/"); console.log("ran"); ' +
+      (success ? 'return 42' : 'throw new Error("runtime failure")')
+    const { body, statusCode } = await runTimedFunction(
+      29,
+      { userId, code, isCustomTool: kind === 'custom tool' },
+      replace
+    )
+    f.failCommit = false
+    expect(statusCode).toBe(success ? 200 : 500)
+    expect(body.success).toBe(success)
+    expect(body.output).toMatchObject({
+      result: success ? 42 : null,
+      stdout: expect.stringContaining('ran'),
+      executionTime: 29_000,
     })
-    try {
-      const code =
-        'await fetch("https://example.com/"); console.log("ran"); ' +
-        (success ? 'return 42' : 'throw new Error("runtime failure")')
-      const { body, statusCode } = await executeFunctionRequest({
-        userId,
-        workspaceId: 'ws',
-        code,
-        isCustomTool: kind === 'custom tool',
-      })
-      expect(statusCode).toBe(success ? 200 : 500)
-      expect(body.success).toBe(success)
-      expect(body.output).toMatchObject({
-        result: success ? 42 : null,
-        stdout: expect.stringContaining('ran'),
-        executionTime: 29_000,
-      })
-      if (!success) expect(body.error).toContain('runtime failure')
-      if (rollback)
-        expect(f.error).toHaveBeenCalledWith(
-          expect.stringContaining('Failed to record function execution billing'),
-          expect.objectContaining({ error, runtimeSuccess: success })
-        )
-    } finally {
-      vi.useRealTimers()
-      f.failCommit = false
-    }
+    if (!success) expect(body.error).toContain('runtime failure')
+    if (rollback)
+      expect(f.error).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to record function execution billing'),
+        expect.objectContaining({ error, runtimeSuccess: success })
+      )
     await recover()
     expect(fetch).toHaveBeenCalledOnce()
   }
