@@ -35,7 +35,7 @@ import { executePendingExecution } from '@/background/pending-execution-worker'
 import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
 import { executeTool } from '@/tools'
 import { ExecutionLogger } from './logger'
-import { hasUnsettledWorkflowUsage } from './logging-factory'
+import { workflowUsageDelta } from './logging-factory'
 
 const transactionContext = new AsyncLocalStorage<boolean>()
 const effectContext = vi.fn()
@@ -326,6 +326,8 @@ const completion = {
 }
 let logger: ExecutionLogger
 
+const pendingUsage = () => workflowUsageDelta(state.log.executionData.billing)
+
 function expectUserUsage(
   totalCost: number | undefined,
   totalTokensUsed: number,
@@ -603,8 +605,6 @@ describe('durable native observations', () => {
     expect(state.ledgers.user).toMatchObject({ totalCost: 2.75, totalTokensUsed: 180 })
   })
 
-  const unsettled = () => hasUnsettledWorkflowUsage(state.log.executionData.billing)
-
   async function cleanupExpired() {
     const response = await cleanup(new NextRequest('http://localhost/api/logs/cleanup'))
     return (await response.json()).results.enhancedLogs
@@ -742,11 +742,11 @@ describe('durable native observations', () => {
     if (deleted) state.log.workflowId = null
     await logger.completeWorkflowExecution({ ...completion, success: false })
     expect(state.ledgers.user?.totalCost).toBe(6.25)
-    expect(unsettled()).toBe(false)
+    expect(pendingUsage()).toBeUndefined()
     expect(await cleanupExpired()).toMatchObject({ total: 0, deleted: 0 })
     state.modelMultiplier.mockReturnValue(9)
     await recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
-    expect(unsettled()).toBe(false)
+    expect(pendingUsage()).toBeUndefined()
     expect(state.log.cost).toMatchObject({
       total: expect.closeTo(6.28, 12),
       tokens: { total: 250 },
@@ -821,7 +821,7 @@ describe('durable native observations', () => {
       const charged = structuredClone(state.ledgers.user)
 
       expect(await beginWorkflowModelUsage(usageScope, 'new-unknown-attempt')).toBe(true)
-      expect(unsettled()).toBe(false)
+      expect(pendingUsage()).toBeUndefined()
       if (paused) {
         expect(state.log.cost).toMatchObject({ status: 'partial', availableTotal: 6.25 })
         expect(state.log.cost.total).toBeUndefined()
@@ -846,7 +846,7 @@ describe('durable native observations', () => {
     await expect(
       recordModelUsage(usageScope, { totalTokens: 100 }, { total: 0.01 }, 'late')
     ).rejects.toThrow('ledger unavailable')
-    expect(unsettled()).toBe(true)
+    expect(pendingUsage()).toEqual({ costDelta: expect.closeTo(0.01, 12), tokenDelta: 100 })
     expect(state.log.executionData.billing.nativeUsage.late).toMatchObject({
       tokens: { total: 100 },
       cost: { total: 0.01 },
@@ -1127,7 +1127,7 @@ describe('canonical workflow usage settlement', () => {
     state.log.executionData.billing.quote.baseCharge = 0
     state.log.executionData.traceSpans = [span(0, tokens)]
     await replaceObservations(span(0, tokens).inference)
-    expect(hasUnsettledWorkflowUsage(state.log.executionData.billing)).toBe(false)
+    expect(pendingUsage()).toEqual({ costDelta: 0, tokenDelta: tokens })
     await logger.settleWorkflowExecutionUsage('execution')
     await logger.completeWorkflowExecution({ ...completion, traceSpans: [span(0, tokens)] })
     expectUserUsage(0, tokens)

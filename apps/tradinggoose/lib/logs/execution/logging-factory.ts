@@ -211,7 +211,3 @@ export function workflowUsageDelta(billing: ExecutionBilling, cost = executionCo
   const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
   if (costDelta > 0 || tokenDelta > 0 || !billing.counted) return { costDelta, tokenDelta }
 }
-
-export function hasUnsettledWorkflowUsage(billing: ExecutionBilling) {
-  return (executionCost(billing).availableTotal ?? 0) > (billing.accountedCost ?? 0)
-}
