@@ -2,7 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { db } from '@tradinggoose/db'
 import { workflow, workflowExecutionLogs, workspace } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
-import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import {
   getActiveSubscriptionForReference,
   MissingBillingSubscriptionError,
@@ -101,12 +100,8 @@ async function getBillingOwnerSubscription(
   billingOwner: WorkspaceBillingOwner,
   store: Pick<typeof db, 'insert' | 'select' | 'update'>
 ): Promise<SubscriptionWithTier | null> {
-  if (billingOwner.type === 'organization') {
-    return getOrganizationSubscription(billingOwner.organizationId, store)
-  }
-
   const current = await getActiveSubscriptionForReference(
-    { referenceType: 'user', referenceId: billingOwner.userId },
+    { referenceType: billingOwner.type, referenceId: getBillingOwnerId(billingOwner) },
     store
   )
   return resolveUsageSubscription(current, store)

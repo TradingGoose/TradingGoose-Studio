@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { recoverInterruptedDocumentsOnRead } from '@/lib/knowledge/documents/claim'
 import {
-  bulkDocumentOperation,
   createDocumentRecords,
   enqueueDocumentProcessingJobs,
   getDocuments,
@@ -29,7 +28,6 @@ vi.mock('@/app/api/knowledge/utils', () => ({
 
 vi.mock('@/lib/knowledge/documents/service', () => ({
   getDocuments: vi.fn(),
-  bulkDocumentOperation: vi.fn(),
   createDocumentRecords: vi.fn(),
   enqueueDocumentProcessingJobs: vi.fn(),
 }))
@@ -37,7 +35,7 @@ vi.mock('@/lib/knowledge/documents/service', () => ({
 mockConsoleLogger()
 
 const auth = mockAuth()
-const { GET, POST, PATCH } = await import('./route')
+const { GET, POST } = await import('./route')
 
 describe('Knowledge Base Documents API Route', () => {
   const validDocumentData = {
@@ -46,27 +44,11 @@ describe('Knowledge Base Documents API Route', () => {
     fileSize: 1024,
     mimeType: 'application/pdf',
   }
-  const request = jsonRoute({ GET, POST, PATCH }, { id: 'kb-123' })
+  const request = jsonRoute({ GET, POST }, { id: 'kb-123' })
   beforeEach(() => {
     vi.clearAllMocks()
     auth.mockAuthenticatedUser()
     vi.mocked(checkKnowledgeBaseAccess).mockResolvedValue({ hasAccess: true, knowledgeBase })
-  })
-
-  it('binds bulk deletion to the authenticated actor and authorized workspace', async () => {
-    vi.mocked(bulkDocumentOperation).mockResolvedValueOnce({
-      success: true,
-      successCount: 1,
-      updatedDocuments: [{ id: 'doc' }],
-    })
-    await request('PATCH', 200, { operation: 'delete', documentIds: ['doc'] })
-    expect(bulkDocumentOperation).toHaveBeenCalledWith(
-      'kb-123',
-      'delete',
-      ['doc'],
-      expect.any(String),
-      { userId: 'user-123', workspaceId: knowledgeBase.workspaceId }
-    )
   })
 
   describe('GET /api/knowledge/[id]/documents', () => {
@@ -183,7 +165,7 @@ describe('Knowledge Base Documents API Route', () => {
         [validDocumentData],
         'kb-123',
         expect.any(String),
-        { userId: 'user-123', workspaceId: knowledgeBase.workspaceId }
+        'user-123'
       )
       expect(vi.mocked(enqueueDocumentProcessingJobs)).toHaveBeenCalled()
     })
@@ -243,7 +225,7 @@ describe('Knowledge Base Documents API Route', () => {
         validBulkData.documents,
         'kb-123',
         expect.any(String),
-        { userId: 'user-123', workspaceId: knowledgeBase.workspaceId }
+        'user-123'
       )
       expect(vi.mocked(enqueueDocumentProcessingJobs)).toHaveBeenCalled()
     })

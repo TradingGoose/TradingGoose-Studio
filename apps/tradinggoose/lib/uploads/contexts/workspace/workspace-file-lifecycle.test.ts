@@ -39,7 +39,6 @@ const f = vi.hoisted(() => ({
   actor: 'issuer' as string | null,
   allowed: ['issuer'],
   listError: false,
-  readError: false,
   provider: 'vercel',
   appUrl: 'https://studio.example',
   read: vi.fn(),
@@ -55,8 +54,11 @@ const f = vi.hoisted(() => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
-    transaction: (write: (tx: unknown) => Promise<void>) =>
-      write({ insert: () => ({ values: (row: unknown) => f.rows.push(row) }) }),
+    insert: () => ({
+      values: async (row: unknown) => {
+        f.rows.push(row)
+      },
+    }),
     select: () => ({
       from: () => ({
         where: (condition: any) => {
@@ -72,10 +74,7 @@ vi.mock('@tradinggoose/db', () => ({
                     : row.workspaceId === query.params[0]
             )
           return {
-            limit: async () => {
-              if (f.readError) throw new Error('File SELECT failed')
-              return rows()
-            },
+            limit: async () => rows(),
             orderBy: async () => {
               if (f.listError) throw new Error('List SELECT failed')
               return rows()
@@ -92,9 +91,8 @@ vi.mock('@/lib/auth', () => ({
 vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: f.hybrid }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
 vi.mock('@/lib/billing/storage', () => ({
-  checkStorageQuota: vi.fn(),
-  lockStorageWorkspace: vi.fn(),
-  changeFileStorage: vi.fn(),
+  checkStorageQuota: async () => ({ allowed: true }),
+  incrementStorageUsage: vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'b3-test-only-secret' },
@@ -168,7 +166,6 @@ beforeEach(() => {
   f.provider = 'vercel'
   f.appUrl = 'https://studio.example'
   f.listError = false
-  f.readError = false
   f.rows = [
     {
       id: 'A',
@@ -265,18 +262,6 @@ it('B3.8 authorized live raw parse and genuine general-file fallbacks remain usa
     ).status
   ).toBe(200)
   expect(f.external).toHaveBeenCalledOnce()
-})
-it('keeps failed file lookups distinct from missing files before upload and download', async () => {
-  f.readError = true
-  await expect(
-    uploadWorkspaceFile(workspaceId, 'issuer', Buffer.from('x'), 'f.txt', 'text/plain')
-  ).rejects.toThrow('File SELECT failed')
-  expect(f.put).not.toHaveBeenCalled()
-  const response = await workspaceDownload(
-    request(`/api/workspaces/${workspaceId}/files/A/download`, {}),
-    { params: Promise.resolve({ id: workspaceId, fileId: 'A' }) }
-  )
-  expect(response.status).toBe(500)
 })
 it('B3.5 actual list GET and external parse deduplication propagate list failure instead of successful emptiness', async () => {
   f.listError = true

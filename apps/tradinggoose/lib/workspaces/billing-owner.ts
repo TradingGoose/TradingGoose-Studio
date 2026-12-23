@@ -1,6 +1,8 @@
 import { member, subscription, workspace } from '@tradinggoose/db'
 import { and, eq, or } from 'drizzle-orm'
 import { z } from 'zod'
+import { getOrganizationSubscription } from '@/lib/billing/core/billing'
+import { isOrganizationSubscription } from '@/lib/billing/tiers'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
@@ -23,24 +25,7 @@ export const workspaceBillingOwnerSchema = z.discriminatedUnion('type', [
   }),
 ])
 
-export type WorkspaceBillingOwner = z.infer<typeof workspaceBillingOwnerSchema>
-
-function billingOwnerLockKey(owner: WorkspaceBillingOwner | null) {
-  if (!owner) return ''
-  return owner.type === 'organization'
-    ? `organization:${owner.organizationId}`
-    : `user:${owner.userId}`
-}
-
-// Transfers and historical usage settlement share organization and user_stats locks.
-export function compareBillingOwnerLocks(
-  a: WorkspaceBillingOwner | null,
-  b: WorkspaceBillingOwner | null
-) {
-  const left = billingOwnerLockKey(a)
-  const right = billingOwnerLockKey(b)
-  return left < right ? -1 : left > right ? 1 : 0
-}
+type WorkspaceBillingOwnerInput = z.infer<typeof workspaceBillingOwnerSchema>
 
 export class WorkspaceBillingOwnerUpdateError extends Error {
   constructor(message: string) {
@@ -48,6 +33,16 @@ export class WorkspaceBillingOwnerUpdateError extends Error {
     this.name = 'WorkspaceBillingOwnerUpdateError'
   }
 }
+
+export type WorkspaceBillingOwner =
+  | {
+      type: 'user'
+      userId: string
+    }
+  | {
+      type: 'organization'
+      organizationId: string
+    }
 
 export type WorkspacePermissionUpdate = {
   userId: string
@@ -58,12 +53,24 @@ export function serializeWorkspaceBillingOwner(
   record: WorkspaceBillingOwnerRecord
 ): WorkspaceBillingOwner {
   if (record.billingOwnerType === 'organization') {
-    if (!record.billingOwnerOrganizationId)
+    if (!record.billingOwnerOrganizationId) {
       throw new Error('Workspace billing owner is missing organizationId')
-    return { type: 'organization', organizationId: record.billingOwnerOrganizationId }
+    }
+
+    return {
+      type: 'organization',
+      organizationId: record.billingOwnerOrganizationId,
+    }
   }
-  if (!record.billingOwnerUserId) throw new Error('Workspace billing owner is missing userId')
-  return { type: 'user', userId: record.billingOwnerUserId }
+
+  if (!record.billingOwnerUserId) {
+    throw new Error('Workspace billing owner is missing userId')
+  }
+
+  return {
+    type: 'user',
+    userId: record.billingOwnerUserId,
+  }
 }
 
 export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
@@ -76,7 +83,10 @@ export function toWorkspaceApiRecord<T extends WorkspaceBillingOwnerRecord>(
     ...rest
   } = record
 
-  return { ...rest, billingOwner: serializeWorkspaceBillingOwner(record) }
+  return {
+    ...rest,
+    billingOwner: serializeWorkspaceBillingOwner(record),
+  }
 }
 
 async function hasOrganizationBilledWorkspaces(
@@ -178,7 +188,7 @@ export async function updateWorkspaceBillingOwner(args: {
   workspaceId: string
   workspaceOwnerId: string
   sourceOrganizationId: string | null
-  billingOwner: WorkspaceBillingOwner
+  billingOwner: WorkspaceBillingOwnerInput
   updates?: { name?: string; allowPersonalApiKeys?: boolean }
 }) {
   const { actingUserId, workspaceId, workspaceOwnerId, sourceOrganizationId, billingOwner } = args
@@ -224,7 +234,16 @@ export async function updateWorkspaceBillingOwner(args: {
           'Workspace ownership changed; retry the operation'
         )
       await requireTeamAccess()
-      if (billingOwner.type === 'user' && !sourceOrganizationId) {
+      if (billingOwner.type === 'organization') {
+        if (
+          !isOrganizationSubscription(
+            await getOrganizationSubscription(billingOwner.organizationId, tx)
+          )
+        )
+          throw new WorkspaceBillingOwnerUpdateError(
+            'Organization must have an active organization billing tier before workspaces can bill to it'
+          )
+      } else if (!sourceOrganizationId) {
         if ((await getWorkspacePermission(current, actingUserId, tx)) !== 'admin')
           throw new WorkspaceBillingOwnerUpdateError('Workspace admin access required')
         if ((await getWorkspacePermission(current, billingOwner.userId, tx)) !== 'admin')
@@ -233,13 +252,6 @@ export async function updateWorkspaceBillingOwner(args: {
           )
       }
 
-      const { transferWorkspaceStorage } = await import('@/lib/billing/storage/tracking')
-      await transferWorkspaceStorage(
-        tx,
-        workspaceId,
-        serializeWorkspaceBillingOwner(current),
-        billingOwner
-      )
       const [updated] = await tx
         .update(workspace)
         .set({
@@ -252,7 +264,6 @@ export async function updateWorkspaceBillingOwner(args: {
         })
         .where(eq(workspace.id, workspaceId))
         .returning()
-      if (!updated) throw new WorkspaceBillingOwnerUpdateError('Workspace ownership changed')
       return updated
     }
     if (!organizationId) return mutate()

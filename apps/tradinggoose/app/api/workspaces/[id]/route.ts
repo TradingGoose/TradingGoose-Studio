@@ -10,7 +10,6 @@ import { and, eq, isNull, ne, sql } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
-import { deleteWorkspaceFiles } from '@/lib/billing/storage'
 import { PENDING_EXECUTION_CANCELLATION_ERROR } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
@@ -27,11 +26,8 @@ import {
 } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
 import {
-  compareBillingOwnerLocks,
-  serializeWorkspaceBillingOwner,
   toWorkspaceApiRecord,
   updateWorkspaceBillingOwner,
-  type WorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
   workspaceBillingOwnerSchema,
 } from '@/lib/workspaces/billing-owner'
@@ -214,7 +210,6 @@ export async function DELETE(
     }
 
     const reports: (() => Promise<void>)[] = []
-    let cleanupFiles: (() => Promise<void>) | undefined
     const response = await runYjsDrainFencedTransaction(
       { workspaceIds: [workspaceId] },
       async (tx) => {
@@ -249,38 +244,32 @@ export async function DELETE(
           await lockSavedEntityList(tx, entityKind, workspaceId)
         }
         // Standalone settlement locks its log before its payer.
+        const payer = sql`${workflowExecutionLogs.executionData}->'billing'->'context'->'billingOwner'`
         const logs = await tx
           .select({
             id: workflowExecutionLogs.id,
             workspaceId: workflowExecutionLogs.workspaceId,
             executionId: workflowExecutionLogs.executionId,
             files: workflowExecutionLogs.files,
-            billingOwner: sql<WorkspaceBillingOwner | null>`${workflowExecutionLogs.executionData}->'billing'->'context'->'billingOwner'`,
             ready: workflowLogComplete(),
           })
           .from(workflowExecutionLogs)
           .where(eq(workflowExecutionLogs.workspaceId, workspaceId))
-          .orderBy(workflowExecutionLogs.id)
+          .orderBy(
+            sql`${payer}->>'type'`,
+            sql`${payer}->>'organizationId'`,
+            sql`${payer}->>'userId'`,
+            workflowExecutionLogs.id
+          )
           .for('update')
         if (logs.some((log) => !log.ready))
           return NextResponse.json(
             { error: 'Wait for workflows and model requests to finish before deletion' },
             { status: 409 }
           )
-        const billingOwner = serializeWorkspaceBillingOwner(current)
-        // Stable sort keeps the refund after every settlement for the same account.
-        const settlementOrder = [...logs, { billingOwner }].sort((a, b) =>
-          compareBillingOwnerLocks(a.billingOwner, b.billingOwner)
-        )
-        for (const entry of settlementOrder) {
-          if ('executionId' in entry) {
-            const receipt = await executionLogger.settleWorkflowExecutionUsage(
-              entry.executionId,
-              tx
-            )
-            if (receipt?.accrued?.report) reports.push(receipt.accrued.report)
-          } else
-            cleanupFiles = await deleteWorkspaceFiles(tx, workspaceId, billingOwner, 'workspace')
+        for (const log of logs) {
+          const receipt = await executionLogger.settleWorkflowExecutionUsage(log.executionId, tx)
+          if (receipt?.accrued?.report) reports.push(receipt.accrued.report)
         }
 
         // Delete live workflow definitions first. Durable execution logs and snapshots
@@ -301,11 +290,7 @@ export async function DELETE(
         return NextResponse.json({ success: true })
       }
     )
-    try {
-      for (const report of reports) await report()
-    } finally {
-      await cleanupFiles?.()
-    }
+    for (const report of reports) await report()
     return response
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)

@@ -7,15 +7,10 @@ import {
   knowledgeBaseTagDefinitions,
 } from '@tradinggoose/db/schema'
 import { and, count, eq, inArray, isNull } from 'drizzle-orm'
-import {
-  checkStorageQuota,
-  lockStorageWorkspace,
-  withKnowledgeStorage,
-} from '@/lib/billing/storage'
+import { checkStorageQuota, incrementStorageUsage } from '@/lib/billing/storage'
 import { ENTITY_KIND_KNOWLEDGE_BASE } from '@/lib/copilot/review-sessions/types'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import {
-  buildKnowledgeStorageKey,
   copyKnowledgeDocumentFile,
   deleteKnowledgeDocumentFiles,
 } from '@/lib/knowledge/documents/storage'
@@ -74,6 +69,11 @@ export async function createKnowledgeBase(
   const kbId = randomUUID()
   const now = new Date()
 
+  const hasPermission = await getUserEntityPermissions(data.userId, 'workspace', data.workspaceId)
+  if (hasPermission !== 'write' && hasPermission !== 'admin') {
+    throw new Error('User does not have permission to create knowledge bases in this workspace')
+  }
+
   const newKnowledgeBase = {
     id: kbId,
     name: data.name,
@@ -104,7 +104,6 @@ export async function createKnowledgeBase(
   }
 
   await db.transaction(async (tx) => {
-    await lockStorageWorkspace(tx, data.workspaceId, data.userId)
     await lockSavedEntityList(tx, 'knowledge_base', data.workspaceId)
     await options?.beforeInsert?.(tx)
     await tx.insert(knowledgeBase).values(newKnowledgeBase)
@@ -141,16 +140,15 @@ export async function copyKnowledgeBaseToWorkspace(
     .from(document)
     .where(and(eq(document.knowledgeBaseId, sourceKnowledgeBaseId), isNull(document.deletedAt)))
 
-  const newKnowledgeBaseId = randomUUID()
-  // Normalized filenames can share a destination. Accounting uses the largest size per stored URL.
-  const sizes = new Map<string, number>()
-  for (const { filename, fileSize } of sourceDocuments) {
-    const key = buildKnowledgeStorageKey(targetWorkspaceId, newKnowledgeBaseId, filename)
-    sizes.set(key, Math.max(sizes.get(key) ?? 0, fileSize))
+  const totalDocumentSize = sourceDocuments.reduce((sum, doc) => sum + doc.fileSize, 0)
+  if (totalDocumentSize > 0) {
+    const quotaCheck = await checkStorageQuota(userId, totalDocumentSize, targetWorkspaceId)
+    if (!quotaCheck.allowed) {
+      throw new Error(quotaCheck.error || 'Storage limit exceeded')
+    }
   }
-  const additionalBytes = [...sizes.values()].reduce((sum, size) => sum + size, 0)
-  if (additionalBytes > 0) await checkStorageQuota(targetWorkspaceId, additionalBytes)
 
+  const newKnowledgeBaseId = randomUUID()
   const now = new Date()
   const processingJobs: Parameters<typeof enqueueDocumentProcessingJobs>[0] = []
   const copiedDocuments: Array<{
@@ -158,8 +156,29 @@ export async function copyKnowledgeBaseToWorkspace(
     fileUrl: string
   }> = []
 
+  try {
+    for (const sourceDocument of sourceDocuments) {
+      copiedDocuments.push({
+        sourceDocument,
+        fileUrl: await copyKnowledgeDocumentFile({
+          sourceFileUrl: sourceDocument.fileUrl,
+          targetWorkspaceId,
+          targetKnowledgeBaseId: newKnowledgeBaseId,
+          filename: sourceDocument.filename,
+          mimeType: sourceDocument.mimeType,
+        }),
+      })
+    }
+  } catch (error) {
+    if (copiedDocuments.length > 0) {
+      await deleteKnowledgeDocumentFiles(copiedDocuments.map(({ fileUrl }) => fileUrl))
+    }
+    throw error
+  }
+
   const copiedName = `${sourceKnowledgeBase.name} (Copy)`
-  const insertCopy = async (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => {
+  const copyTransaction = db.transaction(async (tx) => {
+    await lockSavedEntityList(tx, 'knowledge_base', targetWorkspaceId)
     await tx.insert(knowledgeBase).values({
       id: newKnowledgeBaseId,
       userId,
@@ -289,49 +308,10 @@ export async function copyKnowledgeBaseToWorkspace(
         )
       }
     }
-  }
+  })
 
   try {
-    for (const sourceDocument of sourceDocuments) {
-      copiedDocuments.push({
-        sourceDocument,
-        fileUrl: await copyKnowledgeDocumentFile({
-          sourceFileUrl: sourceDocument.fileUrl,
-          targetWorkspaceId,
-          targetKnowledgeBaseId: newKnowledgeBaseId,
-          filename: sourceDocument.filename,
-          mimeType: sourceDocument.mimeType,
-        }),
-      })
-    }
-
-    await db.transaction(async (tx) => {
-      const sourceId = sourceKnowledgeBase.workspaceId
-      const lockSource = () => lockStorageWorkspace(tx, sourceId, userId, 'read')
-      if (sourceId < targetWorkspaceId) await lockSource()
-      const payer = await lockStorageWorkspace(tx, targetWorkspaceId, userId)
-      if (sourceId > targetWorkspaceId) await lockSource()
-      const [base] = await tx
-        .select({ id: knowledgeBase.id })
-        .from(knowledgeBase)
-        .where(
-          and(
-            eq(knowledgeBase.id, sourceKnowledgeBaseId),
-            eq(knowledgeBase.workspaceId, sourceId),
-            isNull(knowledgeBase.deletedAt)
-          )
-        )
-      if (!base) throw new Error(`Knowledge base ${sourceKnowledgeBaseId} not found`)
-      const live = await tx
-        .select({ id: document.id })
-        .from(document)
-        .where(and(eq(document.knowledgeBaseId, sourceKnowledgeBaseId), isNull(document.deletedAt)))
-      const ids = new Set(live.map((row) => row.id))
-      if (sourceDocuments.some((doc) => !ids.has(doc.id)))
-        throw new Error('Source document deleted during copy')
-      await lockSavedEntityList(tx, 'knowledge_base', targetWorkspaceId)
-      await withKnowledgeStorage(tx, targetWorkspaceId, payer, 'add', () => insertCopy(tx))
-    })
+    await copyTransaction
   } catch (error) {
     if (copiedDocuments.length > 0) {
       await deleteKnowledgeDocumentFiles(copiedDocuments.map(({ fileUrl }) => fileUrl))
@@ -354,6 +334,14 @@ export async function copyKnowledgeBaseToWorkspace(
   }
 
   await refreshEntityListSession('knowledge_base', targetWorkspaceId)
+
+  if (totalDocumentSize > 0) {
+    try {
+      await incrementStorageUsage(userId, totalDocumentSize, targetWorkspaceId)
+    } catch (error) {
+      logger.error(`[${requestId}] Failed to update copied knowledge base storage usage:`, error)
+    }
+  }
 
   if (processingJobs.length > 0) {
     await enqueueDocumentProcessingJobs(processingJobs, requestId, userId)

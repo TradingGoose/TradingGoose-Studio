@@ -31,19 +31,18 @@ it('retries pending measurements once and guards both expiry queries for a mixed
   expect(pending[0]).toContain(
     `"namespace" = $1 and "idempotency_key"."result"::jsonb @> '{"accounted":false}'::jsonb`
   )
-  const durable = ['workspace-file-delete', 'usage-overage']
-  expect(pending[1]).toEqual(['function-execution', ...durable])
+  expect(pending[1]).toEqual(['function-execution', 'usage-overage'])
   for (const [sql, params] of [selection, deletion]) {
     expect(sql).toContain(
-      `"created_at" < $1 and "idempotency_key"."namespace" <> $2 and "idempotency_key"."namespace" <> $3 and ("idempotency_key"."namespace" <> $4 or "idempotency_key"."result"::jsonb @> '{"accounted":true}'::jsonb)`
+      `"created_at" < $1 and "idempotency_key"."namespace" <> $2 and ("idempotency_key"."namespace" <> $3 or "idempotency_key"."result"::jsonb @> '{"accounted":true}'::jsonb)`
     )
-    expect(params.slice(1, 4)).toEqual([...durable, 'function-execution'])
+    expect(params.slice(1, 3)).toEqual(['usage-overage', 'function-execution'])
   }
-  expect(selection[1][4]).toBe(3)
+  expect(selection[1][3]).toBe(3)
   expect(deletion[0]).toContain(
-    '("idempotency_key"."key" = $5 and "idempotency_key"."namespace" = $6) or ("idempotency_key"."key" = $7 and "idempotency_key"."namespace" = $8)'
+    '("idempotency_key"."key" = $4 and "idempotency_key"."namespace" = $5) or ("idempotency_key"."key" = $6 and "idempotency_key"."namespace" = $7)'
   )
-  expect(deletion[1]).toEqual([...selection[1].slice(0, 4), ...rows.flat()])
+  expect(deletion[1]).toEqual([...selection[1].slice(0, 3), ...rows.flat()])
 })
 
 it.each(['polling', 'function-execution'])('limits expiry and retries to %s', async (namespace) => {

@@ -37,21 +37,9 @@ import { useUserPermissionsContext } from '@/app/workspace/[workspaceId]/provide
 import { GlobalNavbarHeader } from '@/global-navbar'
 import type { LocaleCode } from '@/i18n/utils'
 
-const fileColumns = (
-  <colgroup>
-    <col className='w-[55%]' />
-    <col className='w-[15%]' />
-    <col className='w-[20%]' />
-    <col className='w-[10%]' />
-  </colgroup>
-)
-
 export function WorkspaceFiles() {
-  const { workspaceId } = useParams<{ workspaceId: string }>()
-  return <WorkspaceFilesView key={workspaceId} workspaceId={workspaceId} />
-}
-
-function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
+  const params = useParams<{ workspaceId: string }>()
+  const workspaceId = params.workspaceId
   const locale = useLocale() as LocaleCode
   const t = useTranslations('workspace.files')
   const userPermissions = useUserPermissionsContext()
@@ -74,8 +62,6 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
     deleteFile,
   } = useWorkspaceFilesManager(workspaceId)
   const [filePendingDelete, setFilePendingDelete] = useState<WorkspaceFileRecord | null>(null)
-  const [deleteFailed, setDeleteFailed] = useState(false)
-  const deleting = filePendingDelete?.id === deletingFileId
 
   const filteredFiles = useMemo(() => {
     if (!search) return files
@@ -83,7 +69,6 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
     return files.filter((f) => f.name.toLowerCase().includes(q))
   }, [files, search])
 
-  const emptyState = files.length ? 'searchEmpty' : 'emptyState'
   const uploadButtonLabel =
     uploading && uploadProgress.total > 0
       ? t('upload.uploadingWithCount', {
@@ -197,16 +182,34 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                   <div className='flex h-full min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border'>
                     <div className='shrink-0 overflow-x-auto border-b bg-muted/40'>
                       <table className='w-full min-w-[720px] table-fixed'>
-                        {fileColumns}
+                        <colgroup>
+                          <col className='w-[55%]' />
+                          <col className='w-[15%]' />
+                          <col className='w-[20%]' />
+                          <col className='w-[10%]' />
+                        </colgroup>
                         <thead>
                           <tr>
-                            {(['name', 'size', 'uploaded', 'actions'] as const).map((header) => (
-                              <th key={header} className='px-4 pt-2 pb-3 text-left font-medium'>
-                                <span className='text-muted-foreground text-xs uppercase tracking-wide'>
-                                  {t(`headers.${header}`)}
-                                </span>
-                              </th>
-                            ))}
+                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
+                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
+                                {t('headers.name')}
+                              </span>
+                            </th>
+                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
+                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
+                                {t('headers.size')}
+                              </span>
+                            </th>
+                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
+                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
+                                {t('headers.uploaded')}
+                              </span>
+                            </th>
+                            <th className='px-4 pt-2 pb-3 text-left font-medium'>
+                              <span className='text-muted-foreground text-xs uppercase tracking-wide'>
+                                {t('headers.actions')}
+                              </span>
+                            </th>
                           </tr>
                         </thead>
                       </table>
@@ -217,7 +220,12 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                       style={{ scrollbarGutter: 'stable' }}
                     >
                       <table className='w-full min-w-[720px] table-fixed'>
-                        {fileColumns}
+                        <colgroup>
+                          <col className='w-[55%]' />
+                          <col className='w-[15%]' />
+                          <col className='w-[20%]' />
+                          <col className='w-[10%]' />
+                        </colgroup>
                         <tbody>
                           {loading ? (
                             [0, 1, 2].map((row) => (
@@ -245,18 +253,27 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                                 </td>
                               </tr>
                             ))
-                          ) : filteredFiles.length === 0 ? (
+                          ) : files.length === 0 ? (
                             <tr>
                               <td colSpan={4} className='px-4 py-12 text-center'>
-                                <p className='font-medium text-lg'>{t(`${emptyState}.title`)}</p>
+                                <p className='font-medium text-lg'>{t('emptyState.title')}</p>
                                 <p className='mt-2 text-muted-foreground'>
-                                  {t(`${emptyState}.description`)}
+                                  {t('emptyState.description')}
                                 </p>
-                                {!files.length && userPermissions.canEdit && (
+                                {userPermissions.canEdit && (
                                   <Button className='mt-6' onClick={handleUploadClick}>
                                     {t('emptyState.button')}
                                   </Button>
                                 )}
+                              </td>
+                            </tr>
+                          ) : filteredFiles.length === 0 ? (
+                            <tr>
+                              <td colSpan={4} className='px-4 py-12 text-center'>
+                                <p className='font-medium text-lg'>{t('searchEmpty.title')}</p>
+                                <p className='mt-2 text-muted-foreground'>
+                                  {t('searchEmpty.description')}
+                                </p>
                               </td>
                             </tr>
                           ) : (
@@ -329,13 +346,19 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
       <AlertDialog
         open={Boolean(filePendingDelete)}
         onOpenChange={(open, details) => {
-          if (open) return
-          if (deleting) return details.cancel()
-          setFilePendingDelete(null)
-          setDeleteFailed(false)
+          if (!open) {
+            const isDeletingCurrent = filePendingDelete && deletingFileId === filePendingDelete.id
+            if (isDeletingCurrent) {
+              details.cancel()
+              return
+            }
+            setFilePendingDelete(null)
+          }
         }}
       >
-        <AlertDialogContent hideCloseButton={deleting}>
+        <AlertDialogContent
+          hideCloseButton={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
+        >
           <AlertDialogHeader>
             <AlertDialogTitle>{t('deleteDialog.title')}</AlertDialogTitle>
             <AlertDialogDescription>
@@ -344,27 +367,26 @@ function WorkspaceFilesView({ workspaceId }: { workspaceId: string }) {
                 : t('deleteDialog.description')}{' '}
               <span className='text-red-500 dark:text-red-500'>{t('deleteDialog.warning')}</span>
             </AlertDialogDescription>
-            {deleteFailed && (
-              <p role='alert' className='text-destructive text-sm'>
-                {t('deleteDialog.failed')}
-              </p>
-            )}
           </AlertDialogHeader>
           <AlertDialogFooter className='flex'>
-            <AlertDialogCancel className='h-9 w-full rounded-sm' disabled={deleting}>
+            <AlertDialogCancel
+              className='h-9 w-full rounded-sm'
+              disabled={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
+            >
               {t('deleteDialog.cancel')}
             </AlertDialogCancel>
             <Button
               onClick={async () => {
                 if (!filePendingDelete) return
-                setDeleteFailed(false)
-                if (await deleteFile(filePendingDelete)) setFilePendingDelete(null)
-                else setDeleteFailed(true)
+                await deleteFile(filePendingDelete)
+                setFilePendingDelete(null)
               }}
-              disabled={deleting}
+              disabled={Boolean(filePendingDelete) && deletingFileId === filePendingDelete?.id}
               className='h-9 w-full rounded-sm bg-red-500 text-white transition-all duration-200 hover:bg-red-600 dark:bg-red-500 dark:hover:bg-red-600'
             >
-              {deleting ? t('deleteDialog.deleting') : t('deleteDialog.confirm')}
+              {filePendingDelete && deletingFileId === filePendingDelete.id
+                ? t('deleteDialog.deleting')
+                : t('deleteDialog.confirm')}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

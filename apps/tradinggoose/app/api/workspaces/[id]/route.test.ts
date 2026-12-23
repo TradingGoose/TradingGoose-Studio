@@ -18,7 +18,6 @@ const drainHarness = vi.hoisted(() => ({
   workspaces: [] as Record<string, unknown>[],
   userWorkspaces: vi.fn(),
   permission: vi.fn(),
-  refund: vi.fn(),
   returning: vi.fn(),
   terminalize: vi.fn(),
   settleUsage: vi.fn(),
@@ -55,9 +54,6 @@ vi.mock('@tradinggoose/db', () => ({
 }))
 
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: drainHarness.assets }))
-vi.mock('@/lib/billing/storage', () => ({
-  deleteWorkspaceFiles: drainHarness.refund,
-}))
 vi.mock('@/lib/mastra/workflow-memory', () => ({ deleteWorkflowMemories: drainHarness.memories }))
 vi.mock('@/background/pending-execution-worker', () => ({
   terminalizeWorkflowExecution: drainHarness.terminalize,
@@ -230,18 +226,12 @@ describe('Workspace by id route', () => {
       drainHarness.select.mock.invocationCallOrder.at(-1)!
     )
     expect(drainHarness.select.mock.invocationCallOrder.at(-1)!).toBeLessThan(
-      drainHarness.refund.mock.invocationCallOrder[0]
+      drainHarness.delete.mock.invocationCallOrder[0]
     )
     expect(drainHarness.permission).toHaveBeenCalledExactlyOnceWith(
       drainHarness.workspaces[0],
       'user-1',
       tx
-    )
-    expect(drainHarness.refund).toHaveBeenCalledExactlyOnceWith(
-      tx,
-      'workspace-1',
-      { type: 'user', userId: 'payer' },
-      'workspace'
     )
     expect(drainHarness.assets).not.toHaveBeenCalled()
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
@@ -276,14 +266,12 @@ describe('Workspace by id route', () => {
     expect((await deleteWorkspace()).status).toBe(status)
     expect(drainHarness.fenced).toHaveBeenCalledOnce()
     expect(drainHarness.lockList).not.toHaveBeenCalled()
-    expect(drainHarness.refund).not.toHaveBeenCalled()
     expect(drainHarness.delete).not.toHaveBeenCalled()
   })
 
   it.each([null, 'other'])('refuses to commit an unexpected deleted ID %s', async (id) => {
     drainHarness.returning.mockResolvedValueOnce(id ? [{ id }] : [])
     expect((await deleteWorkspace()).status).toBe(500)
-    expect(drainHarness.refund).toHaveBeenCalledOnce()
     expect(drainHarness.events).toEqual(['fence-begin'])
   })
 
@@ -303,7 +291,6 @@ describe('Workspace by id route', () => {
       ]
       const response = await deleteWorkspace()
       expect(response.status).toBe(409)
-      expect(drainHarness.refund).not.toHaveBeenCalled()
       expect(drainHarness.delete).not.toHaveBeenCalled()
       expect(drainHarness.assets).not.toHaveBeenCalled()
       expect(drainHarness.memories).not.toHaveBeenCalled()
@@ -345,9 +332,6 @@ describe('Workspace by id route', () => {
       drainHarness.assets.mock.invocationCallOrder[0]
     )
     expect(drainHarness.assets).toHaveBeenCalledExactlyOnceWith({ ...log, ready: true })
-    expect(drainHarness.refund.mock.invocationCallOrder[0]).toBeLessThan(
-      drainHarness.delete.mock.invocationCallOrder[0]
-    )
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
   })
 

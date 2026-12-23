@@ -9,7 +9,7 @@ import {
 } from '@tradinggoose/db/schema'
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import type { EmbeddingScope } from '@/lib/embeddings/utils'
-import { TAG_SLOTS, type TagSlot } from '@/lib/knowledge/consts'
+import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
@@ -35,96 +35,111 @@ type DocumentProcessingRequestPayload = Omit<
   DocumentProcessingPayload,
   'userId' | 'workspaceId' | 'billingContext'
 >
-
-type DocumentActor = Pick<DocumentProcessingPayload, 'userId' | 'workspaceId'>
-type DocumentTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
-
-function mutateDocuments<T>(
-  knowledgeBaseId: string,
-  { workspaceId, userId }: DocumentActor,
-  mode: 'add' | 'remove',
-  write: (tx: DocumentTransaction) => Promise<T>
-) {
-  return db.transaction(async (tx) => {
-    const { lockStorageWorkspace, withKnowledgeStorage } = await import('@/lib/billing/storage')
-    const payer = await lockStorageWorkspace(tx, workspaceId, userId)
-    const [base] = await tx
-      .select({ id: knowledgeBase.id })
-      .from(knowledgeBase)
-      .where(
-        and(
-          eq(knowledgeBase.id, knowledgeBaseId),
-          eq(knowledgeBase.workspaceId, workspaceId),
-          isNull(knowledgeBase.deletedAt)
-        )
-      )
-    if (!base) throw new Error('Knowledge base not found')
-    return withKnowledgeStorage(tx, workspaceId, payer, mode, () => write(tx))
-  })
+type DocumentDeletionTarget = {
+  id: string
+  knowledgeBaseId: string
+  fileUrl: string
+  fileSize: number
 }
 
-async function deleteDocumentTargets(
-  knowledgeBaseId: string,
-  targetIds: string[],
-  actor: DocumentActor
-) {
-  const deleted = await mutateDocuments(knowledgeBaseId, actor, 'remove', async (tx) => {
-    // Follow document processing's marker-before-document order. Embeddings cascade.
-    await tx
-      .delete(pendingExecution)
-      .where(
-        and(
-          eq(pendingExecution.executionType, 'document'),
-          eq(pendingExecution.workspaceId, actor.workspaceId),
-          eq(sql`${pendingExecution.payload}->>'knowledgeBaseId'`, knowledgeBaseId),
-          inArray(sql`${pendingExecution.payload}->>'documentId'`, targetIds)
-        )
-      )
-    const rows = await tx
-      .delete(document)
-      .where(
-        and(
-          eq(document.knowledgeBaseId, knowledgeBaseId),
-          inArray(document.id, targetIds),
-          isNull(document.deletedAt)
-        )
-      )
-      .returning({ id: document.id, fileUrl: document.fileUrl })
-    if (!rows.length) throw new Error('No valid documents found to update')
-    return rows
-  })
-
-  // Different payers can delete concurrently. Check survivors after our deletion commits.
-  const files = new Set(
-    deleted
-      .map((row) => row.fileUrl)
-      .filter((url) => !url.startsWith('data:') && url.includes('/api/files/serve/'))
-  )
-  if (files.size) {
-    try {
-      const active = await db
-        .select({ fileUrl: document.fileUrl })
-        .from(document)
-        .innerJoin(knowledgeBase, eq(knowledgeBase.id, document.knowledgeBaseId))
+async function deleteQueuedDocumentExecutions(documentIds: string[]) {
+  await Promise.all(
+    documentIds.map((documentId) =>
+      db
+        .delete(pendingExecution)
         .where(
           and(
-            inArray(document.fileUrl, [...files]),
-            isNull(document.deletedAt),
-            isNull(knowledgeBase.deletedAt)
+            eq(pendingExecution.executionType, 'document'),
+            sql<boolean>`${pendingExecution.id} like ${`document_processing:${documentId}:%`}`
           )
         )
-      for (const row of active) files.delete(row.fileUrl)
-      if (files.size) {
-        const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
-        await deleteKnowledgeDocumentFiles([...files])
-      }
-    } catch (error) {
-      logger.error(`Failed to clean up document files for knowledge base ${knowledgeBaseId}`, error)
-    }
+    )
+  )
+}
+
+async function getUnreferencedDocumentFileUrls(targets: DocumentDeletionTarget[]) {
+  const fileUrls = [
+    ...new Set(
+      targets
+        .map((target) => target.fileUrl)
+        .filter((fileUrl) => fileUrl.includes('/api/files/serve/'))
+    ),
+  ]
+
+  if (fileUrls.length === 0) {
+    return []
   }
 
+  const activeReferences = await db
+    .select({ fileUrl: document.fileUrl })
+    .from(document)
+    .where(and(inArray(document.fileUrl, fileUrls), isNull(document.deletedAt)))
+
+  const stillReferenced = new Set(activeReferences.map((reference) => reference.fileUrl))
+  return fileUrls.filter((fileUrl) => !stillReferenced.has(fileUrl))
+}
+
+async function decrementStorageUsageForDeletedDocuments(
+  targets: DocumentDeletionTarget[],
+  requestId: string
+) {
+  const sizesByKnowledgeBaseId = new Map<string, number>()
+
+  for (const target of targets) {
+    sizesByKnowledgeBaseId.set(
+      target.knowledgeBaseId,
+      (sizesByKnowledgeBaseId.get(target.knowledgeBaseId) ?? 0) + target.fileSize
+    )
+  }
+
+  for (const [knowledgeBaseId, totalSize] of sizesByKnowledgeBaseId) {
+    if (totalSize <= 0) continue
+
+    const [kb] = await db
+      .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
+      .from(knowledgeBase)
+      .where(eq(knowledgeBase.id, knowledgeBaseId))
+      .limit(1)
+
+    if (!kb) continue
+
+    try {
+      const { decrementStorageUsage } = await import('@/lib/billing/storage')
+      await decrementStorageUsage(kb.userId, totalSize, kb.workspaceId)
+      logger.info(`[${requestId}] Updated knowledge base owner storage usage for -${totalSize}`)
+    } catch (error) {
+      logger.error(`[${requestId}] Failed to update knowledge base owner storage usage:`, error)
+    }
+  }
+}
+
+async function deleteDocumentTargets(targets: DocumentDeletionTarget[], requestId: string) {
+  const targetIds = targets.map((target) => target.id)
   const deletedAt = new Date()
-  return deleted.map(({ id }) => ({ id, deletedAt }))
+
+  const result = await db.transaction(async (tx) => {
+    await tx.delete(embedding).where(inArray(embedding.documentId, targetIds))
+
+    return tx
+      .delete(document)
+      .where(and(inArray(document.id, targetIds), isNull(document.deletedAt)))
+      .returning({ id: document.id })
+  })
+
+  const deletedIds = new Set(result.map((row) => row.id))
+  const deletedTargets = targets.filter((target) => deletedIds.has(target.id))
+  const fileUrlsToDelete = await getUnreferencedDocumentFileUrls(deletedTargets)
+  const storageUsageTargets = fileUrlsToDelete.flatMap((fileUrl) => {
+    const target = deletedTargets.find((target) => target.fileUrl === fileUrl)
+    return target ? [target] : []
+  })
+
+  const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
+  await deleteKnowledgeDocumentFiles(fileUrlsToDelete)
+  await deleteQueuedDocumentExecutions([...deletedIds])
+  await decrementStorageUsageForDeletedDocuments(storageUsageTargets, requestId)
+
+  return result.map((row) => ({ ...row, deletedAt }))
 }
 
 export interface DocumentData {
@@ -143,7 +158,7 @@ export interface DocumentData {
   tag7?: string | null
 }
 
-interface DocumentTagData {
+export interface DocumentTagData {
   tagName: string
   fieldType: string
   value: string
@@ -152,52 +167,79 @@ interface DocumentTagData {
 /**
  * Process structured document tags and create tag definitions
  */
-async function processDocumentTags(
-  tx: DocumentTransaction,
+export async function processDocumentTags(
   knowledgeBaseId: string,
   tagData: DocumentTagData[],
   requestId: string
 ): Promise<Record<string, string | null>> {
   const result: Record<string, string | null> = {}
 
-  if (!tagData.length) return result
+  const textSlots = getSlotsForFieldType('text')
+  textSlots.forEach((slot) => {
+    result[slot] = null
+  })
 
-  const existingDefinitions = await tx
-    .select()
-    .from(knowledgeBaseTagDefinitions)
-    .where(eq(knowledgeBaseTagDefinitions.knowledgeBaseId, knowledgeBaseId))
-
-  const existingByName = new Map(existingDefinitions.map((def) => [def.displayName, def]))
-  const existingBySlot = new Map(existingDefinitions.map((def) => [def.tagSlot as string, def]))
-
-  for (const tag of tagData) {
-    if (typeof tag?.tagName !== 'string' || typeof tag.value !== 'string') continue
-    const tagName = tag.tagName.trim()
-    const value = tag.value.trim()
-    if (!tagName || !value) continue
-    let definition = existingByName.get(tagName)
-    if (!definition) {
-      const { getNextAvailableSlot } = await import('@/lib/knowledge/tags/service')
-      const slot = await getNextAvailableSlot(knowledgeBaseId, tag.fieldType, existingBySlot)
-      if (!slot) continue
-      definition = {
-        id: randomUUID(),
-        knowledgeBaseId,
-        tagSlot: slot as TagSlot,
-        displayName: tagName,
-        fieldType: tag.fieldType,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      }
-      await tx.insert(knowledgeBaseTagDefinitions).values(definition)
-      existingBySlot.set(slot, definition)
-      existingByName.set(tagName, definition)
-      logger.info(`[${requestId}] Created tag definition: ${tagName} -> ${slot}`)
-    }
-    result[definition.tagSlot] = value
+  if (!Array.isArray(tagData) || tagData.length === 0) {
+    return result
   }
 
-  return result
+  try {
+    const existingDefinitions = await db
+      .select()
+      .from(knowledgeBaseTagDefinitions)
+      .where(eq(knowledgeBaseTagDefinitions.knowledgeBaseId, knowledgeBaseId))
+
+    const existingByName = new Map(existingDefinitions.map((def) => [def.displayName, def]))
+    const existingBySlot = new Map(existingDefinitions.map((def) => [def.tagSlot as string, def]))
+
+    for (const tag of tagData) {
+      if (!tag.tagName?.trim() || !tag.value?.trim()) continue
+
+      const tagName = tag.tagName.trim()
+      const fieldType = tag.fieldType
+      const value = tag.value.trim()
+
+      let targetSlot: string | null = null
+
+      // Check if tag definition already exists
+      const existingDef = existingByName.get(tagName)
+      if (existingDef) {
+        targetSlot = existingDef.tagSlot
+      } else {
+        // Find next available slot using the tags service function
+        const { getNextAvailableSlot } = await import('@/lib/knowledge/tags/service')
+        targetSlot = await getNextAvailableSlot(knowledgeBaseId, fieldType, existingBySlot)
+
+        // Create new tag definition if we have a slot
+        if (targetSlot) {
+          const newDefinition = {
+            id: randomUUID(),
+            knowledgeBaseId,
+            tagSlot: targetSlot as (typeof TAG_SLOT_CONFIG.text.slots)[number],
+            displayName: tagName,
+            fieldType,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          }
+
+          await db.insert(knowledgeBaseTagDefinitions).values(newDefinition)
+          existingBySlot.set(targetSlot, newDefinition)
+
+          logger.info(`[${requestId}] Created tag definition: ${tagName} -> ${targetSlot}`)
+        }
+      }
+
+      // Assign value to the slot
+      if (targetSlot) {
+        result[targetSlot] = value
+      }
+    }
+
+    return result
+  } catch (error) {
+    logger.error(`[${requestId}] Error processing document tags:`, error)
+    return result
+  }
 }
 
 /**
@@ -468,9 +510,33 @@ export async function createDocumentRecords(
   }>,
   knowledgeBaseId: string,
   requestId: string,
-  actor: DocumentActor
+  userId?: string
 ): Promise<DocumentData[]> {
-  return mutateDocuments(knowledgeBaseId, actor, 'add', async (tx) => {
+  // Check storage limits before creating documents
+  if (userId) {
+    const totalSize = documents.reduce((sum, doc) => sum + doc.fileSize, 0)
+
+    // Get knowledge base owner
+    const kb = await db
+      .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
+      .from(knowledgeBase)
+      .where(eq(knowledgeBase.id, knowledgeBaseId))
+      .limit(1)
+
+    if (kb.length === 0) {
+      throw new Error('Knowledge base not found')
+    }
+
+    // Always meter the knowledge base owner
+    const { checkStorageQuota } = await import('@/lib/billing/storage')
+    const quotaCheck = await checkStorageQuota(kb[0].userId, totalSize, kb[0].workspaceId)
+
+    if (!quotaCheck.allowed) {
+      throw new Error(quotaCheck.error || 'Storage limit exceeded')
+    }
+  }
+
+  return await db.transaction(async (tx) => {
     const now = new Date()
     const documentRecords = []
     const returnData: DocumentData[] = []
@@ -478,16 +544,25 @@ export async function createDocumentRecords(
     for (const docData of documents) {
       const documentId = randomUUID()
 
-      let processedTags: Record<string, string | null> = {}
+      let processedTags: Record<string, string | null> = {
+        tag1: null,
+        tag2: null,
+        tag3: null,
+        tag4: null,
+        tag5: null,
+        tag6: null,
+        tag7: null,
+      }
+
       if (docData.documentTagsData) {
-        let tagData: unknown
         try {
-          tagData = JSON.parse(docData.documentTagsData)
+          const tagData = JSON.parse(docData.documentTagsData)
+          if (Array.isArray(tagData)) {
+            processedTags = await processDocumentTags(knowledgeBaseId, tagData, requestId)
+          }
         } catch (error) {
           logger.warn(`[${requestId}] Failed to parse documentTagsData for bulk document:`, error)
         }
-        if (Array.isArray(tagData))
-          processedTags = await processDocumentTags(tx, knowledgeBaseId, tagData, requestId)
       }
 
       const newDocument = {
@@ -536,6 +611,34 @@ export async function createDocumentRecords(
       logger.info(
         `[${requestId}] Bulk created ${documentRecords.length} document records in knowledge base ${knowledgeBaseId}`
       )
+
+      // Increment storage usage tracking
+      if (userId) {
+        const totalSize = documents.reduce((sum, doc) => sum + doc.fileSize, 0)
+
+        // Get knowledge base owner
+        const kb = await db
+          .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
+          .from(knowledgeBase)
+          .where(eq(knowledgeBase.id, knowledgeBaseId))
+          .limit(1)
+
+        if (kb.length > 0) {
+          // Always meter the knowledge base owner
+          try {
+            const { incrementStorageUsage } = await import('@/lib/billing/storage')
+            await incrementStorageUsage(kb[0].userId, totalSize, kb[0].workspaceId)
+            logger.info(
+              `[${requestId}] Updated knowledge base owner storage usage for ${totalSize} bytes`
+            )
+          } catch (error) {
+            logger.error(
+              `[${requestId}] Failed to update knowledge base owner storage usage:`,
+              error
+            )
+          }
+        }
+      }
     }
 
     return returnData
@@ -724,8 +827,7 @@ export async function bulkDocumentOperation(
   knowledgeBaseId: string,
   operation: 'enable' | 'disable' | 'delete',
   documentIds: string[],
-  requestId: string,
-  actor: DocumentActor
+  requestId: string
 ): Promise<{
   success: boolean
   successCount: number
@@ -739,22 +841,61 @@ export async function bulkDocumentOperation(
     `[${requestId}] Starting bulk ${operation} operation on ${documentIds.length} documents in knowledge base ${knowledgeBaseId}`
   )
 
-  const updateResult =
-    operation === 'delete'
-      ? await deleteDocumentTargets(knowledgeBaseId, documentIds, actor)
-      : await db
-          .update(document)
-          .set({ enabled: operation === 'enable' })
-          .where(
-            and(
-              eq(document.knowledgeBaseId, knowledgeBaseId),
-              inArray(document.id, documentIds),
-              isNull(document.deletedAt)
-            )
-          )
-          .returning({ id: document.id, enabled: document.enabled })
+  // Verify all documents belong to this knowledge base
+  const documentsToUpdate = await db
+    .select({
+      id: document.id,
+      knowledgeBaseId: document.knowledgeBaseId,
+      enabled: document.enabled,
+      fileUrl: document.fileUrl,
+      fileSize: document.fileSize,
+    })
+    .from(document)
+    .where(
+      and(
+        eq(document.knowledgeBaseId, knowledgeBaseId),
+        inArray(document.id, documentIds),
+        isNull(document.deletedAt)
+      )
+    )
 
-  if (!updateResult.length) throw new Error('No valid documents found to update')
+  if (documentsToUpdate.length === 0) {
+    throw new Error('No valid documents found to update')
+  }
+
+  if (documentsToUpdate.length !== documentIds.length) {
+    logger.warn(
+      `[${requestId}] Some documents not found or don't belong to knowledge base. Requested: ${documentIds.length}, Found: ${documentsToUpdate.length}`
+    )
+  }
+
+  let updateResult: Array<{
+    id: string
+    enabled?: boolean
+    deletedAt?: Date | null
+  }>
+
+  if (operation === 'delete') {
+    updateResult = await deleteDocumentTargets(documentsToUpdate, requestId)
+  } else {
+    // Handle bulk enable/disable
+    const enabled = operation === 'enable'
+
+    updateResult = await db
+      .update(document)
+      .set({
+        enabled,
+      })
+      .where(
+        and(
+          eq(document.knowledgeBaseId, knowledgeBaseId),
+          inArray(document.id, documentIds),
+          isNull(document.deletedAt)
+        )
+      )
+      .returning({ id: document.id, enabled: document.enabled })
+  }
+
   const successCount = updateResult.length
 
   logger.info(
@@ -881,6 +1022,8 @@ export async function updateDocument(
     tag6: string | null
     tag7: string | null
   }> = {}
+  const TAG_SLOTS = ['tag1', 'tag2', 'tag3', 'tag4', 'tag5', 'tag6', 'tag7'] as const
+  type TagSlot = (typeof TAG_SLOTS)[number]
 
   // Regular field updates
   if (updateData.filename !== undefined) dbUpdateData.filename = updateData.filename
@@ -962,12 +1105,26 @@ export async function updateDocument(
 }
 
 export async function deleteDocument(
-  knowledgeBaseId: string,
   documentId: string,
-  requestId: string,
-  actor: DocumentActor
+  requestId: string
 ): Promise<{ success: boolean; message: string }> {
-  await deleteDocumentTargets(knowledgeBaseId, [documentId], actor)
+  const [documentToDelete] = await db
+    .select({
+      id: document.id,
+      knowledgeBaseId: document.knowledgeBaseId,
+      fileUrl: document.fileUrl,
+      fileSize: document.fileSize,
+    })
+    .from(document)
+    .where(and(eq(document.id, documentId), isNull(document.deletedAt)))
+    .limit(1)
+
+  if (!documentToDelete) {
+    throw new Error(`Document ${documentId} not found`)
+  }
+
+  await deleteDocumentTargets([documentToDelete], requestId)
+
   logger.info(`[${requestId}] Document deleted: ${documentId}`)
 
   return {

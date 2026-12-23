@@ -237,10 +237,7 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const result = await deleteDocument(knowledgeBaseId, documentId, requestId, {
-      userId: session.user.id,
-      workspaceId: accessCheck.knowledgeBase.workspaceId,
-    })
+    const result = await deleteDocument(documentId, requestId)
 
     logger.info(
       `[${requestId}] Document deleted: ${documentId} from knowledge base ${knowledgeBaseId}`

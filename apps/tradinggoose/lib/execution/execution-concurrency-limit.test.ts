@@ -2,6 +2,11 @@
 import { getTableName, type SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
+import {
+  decrementStorageUsage,
+  getUserStorageUsage,
+  incrementStorageUsage,
+} from '@/lib/billing/storage'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
@@ -13,9 +18,9 @@ import { resolveServerExecutionBillingContext } from './execution-concurrency-li
 const f = vi.hoisted(() => ({
   prod: false,
   row: {} as any,
-  getTeam: vi.fn(),
+  getSubscription: vi.fn(),
   subscription: {} as any,
-  writes: [] as { table: string; ids: unknown[] }[],
+  writes: [] as { table: string; ids: unknown[]; delta?: unknown }[],
   reads: [] as { table: string; ids: unknown[] }[],
 }))
 vi.mock('@/lib/environment', async (original) => ({
@@ -26,23 +31,39 @@ vi.mock('@/lib/environment', async (original) => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    update: (table: Parameters<typeof getTableName>[0]) => ({
+      set: ({ storageUsedBytes }: { storageUsedBytes: SQL }) => ({
+        where: (predicate: SQL) => {
+          f.writes.push({
+            table: getTableName(table),
+            ids: new PgDialect().sqlToQuery(predicate).params,
+            delta: new PgDialect().sqlToQuery(storageUsedBytes).params[0],
+          })
+        },
+      }),
+    }),
     select: () => {
+      let table: string
       const q: any = {
-        from: () => q,
+        from: (source: Parameters<typeof getTableName>[0]) => {
+          table = getTableName(source)
+          return q
+        },
         leftJoin: () => q,
-        where: () => q,
+        where: (predicate: SQL) => {
+          if (table === 'organization' || table === 'user_stats')
+            f.reads.push({ table, ids: new PgDialect().sqlToQuery(predicate).params })
+          return q
+        },
         limit: async () => [f.row],
       }
       return q
     },
   },
 }))
-vi.mock('@/lib/billing/core/billing', () => ({
-  getOrganizationSubscription: f.getTeam,
-}))
 vi.mock('@/lib/billing/core/subscription', async (original) => ({
   ...(await original<object>()),
-  getActiveSubscriptionForReference: async () => f.subscription,
+  getActiveSubscriptionForReference: f.getSubscription,
 }))
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: async () => true,
@@ -76,7 +97,7 @@ beforeEach(() => {
     tier: { ownerType: 'organization', usageScope: 'individual' },
   }
   f.prod = false
-  f.getTeam.mockImplementation(async () => f.subscription)
+  f.getSubscription.mockImplementation(async () => f.subscription)
   f.writes = []
   f.reads = []
 })
@@ -101,7 +122,7 @@ it.each(['database connection failed', 'No active subscription query failed'])(
   'propagates local lookup errors: %s',
   async (message) => {
     const warn = vi.fn()
-    f.getTeam.mockRejectedValueOnce(new Error(message))
+    f.getSubscription.mockRejectedValueOnce(new Error(message))
     await expect(
       resolveServerExecutionBillingContext({ ...scope, logger: { warn } })
     ).rejects.toThrow(message)
@@ -217,3 +238,31 @@ it('A18 never substitutes the retained owner for a missing team execution actor'
     'requires an actor'
   )
 })
+
+it.each(['individual', 'pooled', 'personal'])(
+  'uses the storage payer independently of execution scope (%s)',
+  async (mode) => {
+    const personal = mode === 'personal'
+    f.row.storageUsedBytes = 14
+    if (personal) {
+      f.row.billingOwnerType = 'user'
+      f.row.billingOwnerUserId = 'A'
+      f.subscription = {
+        referenceType: 'user',
+        referenceId: 'A',
+        tier: { ownerType: 'user', usageScope: 'individual' },
+      }
+    } else f.subscription.tier.usageScope = mode
+    const payer = personal
+      ? { table: 'user_stats', ids: ['A'] }
+      : { table: 'organization', ids: ['team'] }
+    expect(await getUserStorageUsage('B', 'ws')).toBe(14)
+    await incrementStorageUsage('B', 5, 'ws')
+    await decrementStorageUsage('A', 5, 'ws')
+    expect(f.reads).toEqual([payer])
+    expect(f.writes).toEqual([
+      { ...payer, delta: 5 },
+      { ...payer, delta: -5 },
+    ])
+  }
+)

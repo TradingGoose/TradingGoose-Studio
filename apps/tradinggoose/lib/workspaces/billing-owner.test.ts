@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { OrganizationTransaction } from '@/lib/organization/admission'
 import {
+  assertOrganizationCanBeDeleted,
   assertWorkspaceBillingOwnerCanBeRemoved,
   assertWorkspaceBillingOwnerRetainsAdminAccess,
   updateWorkspaceBillingOwner,
@@ -7,13 +9,14 @@ import {
 
 const f = vi.hoisted(() => ({
   organization: vi.fn(),
-  move: vi.fn(),
+  subscription: vi.fn(),
   drain: vi.fn(),
   access: vi.fn(),
 }))
 vi.mock('@/lib/organization/admission', () => ({ withOrganizationAdmission: f.organization }))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({ runYjsDrainFencedTransaction: f.drain }))
-vi.mock('@/lib/billing/storage/tracking', () => ({ transferWorkspaceStorage: f.move }))
+vi.mock('@/lib/billing/core/billing', () => ({ getOrganizationSubscription: f.subscription }))
+vi.mock('@/lib/billing/tiers', () => ({ isOrganizationSubscription: (row: unknown) => !!row }))
 vi.mock('@/lib/permissions/utils', () => ({ getWorkspacePermission: f.access }))
 
 describe('workspace billing owner helpers', () => {
@@ -31,7 +34,7 @@ describe('workspace billing owner helpers', () => {
       from: () => ({
         where: () => {
           const rows = results.shift() ?? []
-          return { limit: () => rows, for: () => rows }
+          return Object.assign([...rows], { limit: () => rows, for: () => rows })
         },
       }),
     }),
@@ -48,6 +51,7 @@ describe('workspace billing owner helpers', () => {
       return write(tx)
     })
     f.access.mockReset().mockResolvedValue('admin')
+    f.subscription.mockReset().mockResolvedValue({ id: 'subscription' })
   })
   const identity = {
     actingUserId: 'actor',
@@ -98,39 +102,54 @@ describe('workspace billing owner helpers', () => {
       expect.any(Function),
       tx
     )
-    expect(f.move).toHaveBeenCalledExactlyOnceWith(
-      tx,
-      'ws',
-      { type: 'user', userId: 'owner' },
-      { type: 'organization', organizationId: 'team' }
-    )
+    expect(f.subscription).toHaveBeenCalledExactlyOnceWith('team', tx)
     expect(f.access).not.toHaveBeenCalled()
   })
 
-  it('rejects a missing or lost team role and stale ownership before accounting', async () => {
-    results.push([], team, [initial], [{ role: 'member' }], team, [
-      { ...initial, ownerId: 'other' },
-    ])
+  it('rejects a missing or lost team role, stale ownership and inactive tier', async () => {
+    results.push(
+      [],
+      team,
+      [initial],
+      [{ role: 'member' }],
+      team,
+      [{ ...initial, ownerId: 'other' }],
+      team,
+      [initial],
+      team
+    )
     await expect(transfer()).rejects.toThrow('Team owner or admin')
     await expect(transfer()).rejects.toThrow('Team owner or admin')
     await expect(transfer()).rejects.toThrow('Workspace ownership changed')
-    expect(f.move).not.toHaveBeenCalled()
+    f.subscription.mockResolvedValueOnce(null)
+    await expect(transfer()).rejects.toThrow(
+      'Organization must have an active organization billing tier'
+    )
     expect(tx.update).not.toHaveBeenCalled()
   })
 
   it('only allows a team admin to release to the original owner', async () => {
-    await expect(
-      updateWorkspaceBillingOwner({
-        ...identity,
-        actingUserId: 'owner',
-        sourceOrganizationId: 'team',
-        billingOwner: { type: 'organization', organizationId: 'another' },
-      })
-    ).rejects.toThrow('original owner')
     await expect(changeUser('owner', 'team')).rejects.toThrow('Team owner or admin')
     await expect(changeUser('other', 'team')).rejects.toThrow('original owner')
     expect(f.drain).not.toHaveBeenCalled()
     expect(tx.update).not.toHaveBeenCalled()
+  })
+
+  it('blocks deleting an organization while workspaces are still billed to it', async () => {
+    results.push([{ id: 'workspace-1' }])
+
+    await expect(
+      assertOrganizationCanBeDeleted('org-1', tx as unknown as OrganizationTransaction)
+    ).rejects.toThrow('Cannot delete an organization while workspaces are billed to it')
+  })
+
+  it('blocks deleting an organization while it still has a billing subscription', async () => {
+    results.push([])
+    results.push([{ id: 'subscription-1' }])
+
+    await expect(
+      assertOrganizationCanBeDeleted('org-1', tx as unknown as OrganizationTransaction)
+    ).rejects.toThrow('Cannot delete an organization while it still has a billing subscription')
   })
 
   it('blocks downgrading the workspace billing owner away from admin', async () => {

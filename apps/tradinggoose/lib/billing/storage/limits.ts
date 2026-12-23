@@ -1,95 +1,150 @@
+/**
+ * Storage limit management
+ * Similar to cost limits but for file storage quotas
+ */
+
 import { db } from '@tradinggoose/db'
 import { organization, userStats } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
-import { getOrganizationSubscription } from '@/lib/billing/core/billing'
-import { getActiveSubscriptionForReference } from '@/lib/billing/core/subscription'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import { type BillingTierRecord, isFreeBillingTier } from '@/lib/billing/tiers'
-import { getWorkspaceById } from '@/lib/permissions/utils'
-import {
-  serializeWorkspaceBillingOwner,
-  type WorkspaceBillingOwner,
-} from '@/lib/workspaces/billing-owner'
+import type { BillingTierRecord } from '@/lib/billing/tiers'
+import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { createLogger } from '@/lib/logs/console/logger'
 
-export const UNLIMITED_STORAGE = {
-  usedBytes: 0,
-  limitBytes: Number.MAX_SAFE_INTEGER,
-  percentUsed: 0,
-}
-const GB = 1024 ** 3
+const logger = createLogger('StorageLimits')
 
-export function storageAccount(owner: WorkspaceBillingOwner) {
-  return owner.type === 'organization'
-    ? { table: organization, where: eq(organization.id, owner.organizationId) }
-    : { table: userStats, where: eq(userStats.userId, owner.userId) }
+/**
+ * Convert GB to bytes
+ */
+function gbToBytes(gb: number): number {
+  return gb * 1024 * 1024 * 1024
 }
 
-async function storageTier(
-  owner: WorkspaceBillingOwner,
-  store: Pick<typeof db, 'select' | 'insert' | 'update'>
-) {
-  const subscription =
-    owner.type === 'organization'
-      ? await getOrganizationSubscription(owner.organizationId, store)
-      : await getActiveSubscriptionForReference(
-          { referenceType: 'user', referenceId: owner.userId },
-          store
-        )
-  return subscription?.tier?.ownerType === owner.type ? subscription.tier : null
+function parseStorageLimitGb(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value
+  }
+
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number.parseInt(value, 10)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+
+  return null
 }
 
-function tierLimit(tier: BillingTierRecord | null) {
-  if (!tier) return 0
-  const gb = tier.storageLimitGb
-  if (gb === null || !Number.isFinite(gb) || gb < 0)
+function getTierStorageLimitBytes(tier: BillingTierRecord): number {
+  const storageLimitGb = parseStorageLimitGb(tier.storageLimitGb)
+
+  if (storageLimitGb === null) {
     throw new Error(`Billing tier ${tier.displayName} is missing storageLimitGb`)
-  return gb * GB
-}
+  }
 
-export function storageMeter(usedBytes: number, tier: BillingTierRecord | null) {
-  const limitBytes = tierLimit(tier)
-  return { usedBytes, limitBytes, percentUsed: limitBytes > 0 ? (usedBytes / limitBytes) * 100 : 0 }
+  return gbToBytes(storageLimitGb)
 }
+export async function getUserStorageLimit(
+  userId: string,
+  workspaceId?: string | null
+): Promise<number> {
+  if (!(await isBillingEnabledForRuntime())) {
+    return Number.MAX_SAFE_INTEGER
+  }
 
-export async function storageLimit(
-  owner: WorkspaceBillingOwner,
-  store: Pick<typeof db, 'select' | 'insert' | 'update'>
-) {
-  return tierLimit(await storageTier(owner, store))
-}
-
-export async function getStorageDisplay(owner: WorkspaceBillingOwner) {
-  if (!(await isBillingEnabledForRuntime())) return { storage: UNLIMITED_STORAGE, tier: null }
-  const [usedBytes, tier] = await Promise.all([storageUsage(owner), storageTier(owner, db)])
-  return {
-    storage: storageMeter(usedBytes, tier),
-    tier: tier && { displayName: tier.displayName, isPaid: !isFreeBillingTier(tier) },
+  try {
+    const billingContext = await resolveWorkspaceBillingContext({
+      workspaceId,
+      actorUserId: userId,
+    })
+    return getTierStorageLimitBytes(billingContext.tier)
+  } catch (error) {
+    logger.error('Error getting user storage limit:', error)
+    return 0
   }
 }
 
-export async function storageUsage(owner: WorkspaceBillingOwner, tx?: Pick<typeof db, 'select'>) {
-  const { table, where } = storageAccount(owner)
-  const query = (tx ?? db).select({ bytes: table.storageUsedBytes }).from(table).where(where)
-  const [row] = await (tx ? query.for('no key update') : query)
-  if (!row) throw new Error('Missing storage account')
-  return row.bytes
+/**
+ * Get current storage usage for a user
+ * Returns usage in bytes
+ */
+export async function getUserStorageUsage(
+  userId: string,
+  workspaceId?: string | null
+): Promise<number> {
+  if (!(await isBillingEnabledForRuntime())) {
+    return 0
+  }
+
+  try {
+    const { billingOwner } = await resolveWorkspaceBillingContext({
+      workspaceId,
+      actorUserId: userId,
+    })
+    if (billingOwner.type === 'organization') {
+      const orgRecord = await db
+        .select({ storageUsedBytes: organization.storageUsedBytes })
+        .from(organization)
+        .where(eq(organization.id, billingOwner.organizationId))
+        .limit(1)
+
+      return orgRecord.length > 0 ? orgRecord[0].storageUsedBytes || 0 : 0
+    }
+
+    const stats = await db
+      .select({ storageUsedBytes: userStats.storageUsedBytes })
+      .from(userStats)
+      .where(eq(userStats.userId, billingOwner.userId))
+      .limit(1)
+
+    return stats.length > 0 ? stats[0].storageUsedBytes || 0 : 0
+  } catch (error) {
+    logger.error('Error getting user storage usage:', error)
+    return 0
+  }
 }
 
-export function storageQuotaError(currentUsage: number, increase: number, limit: number) {
-  const used = currentUsage + increase
-  if (used <= limit) return
-  return `Storage limit exceeded. Used: ${(used / GB).toFixed(2)}GB, Limit: ${limit / GB}GB`
-}
+/**
+ * Check if user has storage quota available
+ * Always allows uploads when billing is disabled
+ */
+export async function checkStorageQuota(
+  userId: string,
+  additionalBytes: number,
+  workspaceId?: string | null
+): Promise<{ allowed: boolean; currentUsage: number; limit: number; error?: string }> {
+  if (!(await isBillingEnabledForRuntime())) {
+    return {
+      allowed: true,
+      currentUsage: 0,
+      limit: Number.MAX_SAFE_INTEGER,
+    }
+  }
 
-export async function checkStorageQuota(workspaceId: string, additionalBytes: number) {
-  if (!(await isBillingEnabledForRuntime())) return
-  const current = await getWorkspaceById(workspaceId)
-  if (!current) throw new Error('Workspace not found')
-  const owner = serializeWorkspaceBillingOwner(current)
-  const error = storageQuotaError(
-    await storageUsage(owner),
-    additionalBytes,
-    await storageLimit(owner, db)
-  )
-  if (error) throw new Error(error)
+  try {
+    const [currentUsage, limit] = await Promise.all([
+      getUserStorageUsage(userId, workspaceId),
+      getUserStorageLimit(userId, workspaceId),
+    ])
+
+    const newUsage = currentUsage + additionalBytes
+    const allowed = newUsage <= limit
+
+    return {
+      allowed,
+      currentUsage,
+      limit,
+      error: allowed
+        ? undefined
+        : `Storage limit exceeded. Used: ${(newUsage / (1024 * 1024 * 1024)).toFixed(2)}GB, Limit: ${(limit / (1024 * 1024 * 1024)).toFixed(0)}GB`,
+    }
+  } catch (error) {
+    logger.error('Error checking storage quota:', error)
+    return {
+      allowed: false,
+      currentUsage: 0,
+      limit: 0,
+      error: 'Failed to check storage quota',
+    }
+  }
 }

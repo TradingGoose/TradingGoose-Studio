@@ -26,14 +26,8 @@ vi.mock('@/lib/logs/execution/logger', () => ({}))
 vi.mock('@/lib/mastra/workflow-memory', () => ({}))
 vi.mock('@/lib/execution/pending-execution', () => ({}))
 vi.mock('@/lib/workspaces/service', () => ({}))
-vi.mock('@/lib/billing/core/billing', () => ({ getOrganizationSubscription: () => null }))
-vi.mock('@/lib/billing/core/subscription', () => ({}))
-vi.mock('@/lib/billing/settings', () => ({
-  isBillingEnabledForRuntime: (store: unknown) => {
-    expect(store).toBe(tx)
-    return true
-  },
-}))
+vi.mock('@/lib/billing/core/billing', () => ({ getOrganizationSubscription: () => ({}) }))
+vi.mock('@/lib/billing/tiers', () => ({ isOrganizationSubscription: () => true }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'fixture' },
   getInternalRealtimeUrl: () => 'http://socket.test',
@@ -46,11 +40,6 @@ const workspace = () => [
   ...(f.currentTeam ? ['organization', null, f.currentTeam] : ['user', 'original', null]),
 ]
 const tx = drizzle(async (sql, params) => {
-  if (sql.includes('for no key update')) {
-    f.events.push(`storage:${params[0]}`)
-    return { rows: [[0]] }
-  }
-  if (sql.includes('sum(')) return { rows: [[0]] }
   if (sql.includes('pg_try_advisory_xact_lock')) {
     f.events.push(params[1])
     return { rows: [{ acquired: true }] }
@@ -153,8 +142,6 @@ it.each(['POST', 'PATCH'])(
       'drain',
       'lock',
       'authorize',
-      'storage:team',
-      'storage:original',
       'assign',
       'commit',
     ])
@@ -190,8 +177,6 @@ it('drains the workspace before release and preserves independent grants on reco
     'drain',
     'lock',
     'authorize',
-    'storage:team',
-    'storage:original',
     'release',
     'commit',
   ])
