@@ -59,7 +59,13 @@ vi.mock('@/lib/billing/settings', () => ({
 
 const monthly = { interval: 'month', interval_count: 1, usage_type: 'licensed' }
 const yearly = { ...monthly, interval: 'year' }
-const price = { active: true, recurring: monthly, product: 'prod_tier' }
+const price = {
+  active: true,
+  recurring: monthly,
+  product: 'prod_tier',
+  currency: 'usd',
+  unit_amount: 4900,
+}
 const personal = {
   ...EMPTY_BILLING_TIER_SUMMARY,
   description: 'Personal',
@@ -116,6 +122,7 @@ describe('Admin billing tiers', () => {
     data.set(systemBillingTier, { ...tier, monthlyPriceUsd: '49', yearlyPriceUsd: '499' })
     f.price.mockImplementation(async (id) => ({
       ...price,
+      unit_amount: id === 'price_yearly' ? 49900 : 4900,
       recurring: id === 'price_yearly' ? yearly : monthly,
     }))
     f.set.mockReturnValue({ where: f.where })
@@ -136,6 +143,9 @@ describe('Admin billing tiers', () => {
 
   it.each([
     ['POST', 'price_monthly', personal, { recurring: null }],
+    ['POST', 'price_monthly', personal, { unit_amount: 4900 }],
+    ['POST', 'price_monthly', tier, { currency: 'eur' }],
+    ['PATCH', 'price_yearly', tier, { unit_amount: 499 }],
     ['POST', 'price_monthly', tier, { recurring: { ...monthly, usage_type: 'metered' } }],
     ['POST', 'price_monthly', tier, { recurring: yearly }],
     ['PATCH', 'price_yearly', tier, { recurring: monthly }],
@@ -150,6 +160,7 @@ describe('Admin billing tiers', () => {
       f.price.mockResolvedValueOnce({
         ...price,
         recurring: id === 'price_yearly' ? yearly : monthly,
+        unit_amount: id === 'price_yearly' ? 49900 : input.monthlyPriceUsd * 100,
         ...invalid,
       })
     else f.price.mockRejectedValueOnce({ code: 'resource_missing' })
@@ -164,6 +175,13 @@ describe('Admin billing tiers', () => {
     expect((await saveTier({})).status).toBe(404)
     expect((await saveTier({ status: 'draft' }, undefined, 'POST')).status).toBe(201)
     expect(f.price).not.toHaveBeenCalled()
+  })
+
+  it('checks the Stripe amount when an undisplayed active price becomes the free default', async () => {
+    const input = { ...personal, monthlyPriceUsd: null }
+    data.set(systemBillingTier, { ...input, isDefault: false })
+    expect((await saveTier(input)).status).toBe(400)
+    expect(f.transaction).not.toHaveBeenCalled()
   })
 
   it('does not reactivate a tier archived while an active edit waits for the lock', async () => {
@@ -265,6 +283,7 @@ describe('Admin billing tiers', () => {
 
       if (method === 'PATCH')
         data.set(systemBillingTier, { ...personal, status: 'draft', isDefault: false })
+      f.price.mockResolvedValueOnce({ ...price, unit_amount: 0 })
       const response = await saveTier(personal, 'replacement', method)
       expect(response.status).toBe(method === 'POST' ? 201 : 200)
       expect(f.price).toHaveBeenCalledExactlyOnceWith('price_monthly')

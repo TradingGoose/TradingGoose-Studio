@@ -7,7 +7,8 @@ import {
   adminBillingTierMutationSchema,
   validateAdminBillingTierInput,
 } from '@/lib/admin/billing/tier-mutations'
-import { subscriptionPriceProduct } from '@/lib/billing/stripe-portal'
+import { getSubscriptionPrice } from '@/lib/billing/stripe-portal'
+import { stripeId } from '@/lib/billing/subscriptions/utils'
 import { getBillingTierById } from '@/lib/billing/tiers'
 import { stripeClient } from '@/lib/system-services/stripe-runtime'
 
@@ -32,14 +33,26 @@ export async function parseBillingTierMutation(request: Request, id?: string) {
   if (data.status === 'active' && data.stripeMonthlyPriceId) {
     if (id) {
       const current = await getBillingTierById(id)
-      if (!current || current.status === 'active') return { data, requireActive: true }
+      // Promoting an undisplayed price to default makes a zero recurring amount mandatory.
+      if (!current || (current.status === 'active' && (!data.isDefault || current.isDefault)))
+        return { data, requireActive: true }
     }
     for (const priceId of priceIds(data)) {
       const interval = priceId === data.stripeMonthlyPriceId ? 'month' : 'year'
-      const product = await subscriptionPriceProduct(stripeClient!, priceId, interval)
-      if (!product)
+      const price = await getSubscriptionPrice(stripeClient!, priceId)
+      if (price?.recurring?.interval !== interval || price.recurring.interval_count !== 1)
         return `Stripe price ${priceId} must be active, licensed and recur every ${interval}`
-      if (data.stripeProductId && product !== data.stripeProductId)
+      const usd = data.isDefault
+        ? 0
+        : interval === 'month'
+          ? data.monthlyPriceUsd
+          : data.yearlyPriceUsd
+      if (
+        price.currency !== 'usd' ||
+        (usd !== null && (price.unit_amount == null || price.unit_amount / 100 !== usd))
+      )
+        return `Stripe price ${priceId} must match the tier's USD price`
+      if (data.stripeProductId && stripeId(price.product) !== data.stripeProductId)
         return `Stripe price ${priceId} does not belong to ${data.stripeProductId}`
     }
   }

@@ -1,19 +1,14 @@
 import type Stripe from 'stripe'
 import { stripeId } from '@/lib/billing/subscriptions/utils'
 
-export async function subscriptionPriceProduct(
-  client: Stripe,
-  priceId: string,
-  interval?: 'month' | 'year'
-) {
+export async function getSubscriptionPrice(client: Stripe, priceId: string) {
   const price = await client.prices.retrieve(priceId).catch((error) => {
     if (error.code === 'resource_missing') return null
     throw error
   })
-  if (!price?.active || price.recurring?.usage_type !== 'licensed') return null
-  if (interval && (price.recurring.interval !== interval || price.recurring.interval_count !== 1))
+  if (!price?.active || price.recurring?.usage_type !== 'licensed' || !stripeId(price.product))
     return null
-  return stripeId(price.product)
+  return price
 }
 
 async function portalConfiguration(client: Stripe, priceId?: string) {
@@ -47,7 +42,7 @@ async function portalConfiguration(client: Stripe, priceId?: string) {
     enabled: Boolean(priceId),
   }
   if (priceId) {
-    const product = await subscriptionPriceProduct(client, priceId)
+    const product = stripeId((await getSubscriptionPrice(client, priceId))?.product)
     if (!product) throw new Error('Invalid subscription Price')
     update.default_allowed_updates = ['price']
     update.proration_behavior = 'create_prorations'
