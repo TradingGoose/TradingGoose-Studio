@@ -9,7 +9,12 @@ import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { getHiddenEnterprisePlaceholderTier, getPublicBillingTiers } from '@/lib/billing/tiers'
 
 export function toBillingTierDisplay(
-  tier: Pick<BillingTierRecord, keyof PublicBillingTierDisplay | 'stripeYearlyPriceId'>
+  tier: Pick<
+    BillingTierRecord,
+    | (keyof PublicBillingTierDisplay & keyof BillingTierRecord)
+    | 'stripeMonthlyPriceId'
+    | 'stripeYearlyPriceId'
+  >
 ): PublicBillingTierDisplay {
   return {
     id: tier.id,
@@ -20,6 +25,7 @@ export function toBillingTierDisplay(
     usageScope: tier.usageScope,
     displayOrder: tier.displayOrder,
     monthlyPriceUsd: tier.monthlyPriceUsd === null ? null : Number(tier.monthlyPriceUsd),
+    hasStripeMonthlyPriceId: Boolean(tier.stripeMonthlyPriceId),
     yearlyPriceUsd:
       tier.stripeYearlyPriceId && tier.yearlyPriceUsd !== null ? Number(tier.yearlyPriceUsd) : null,
     seatCount: tier.seatCount ?? null,

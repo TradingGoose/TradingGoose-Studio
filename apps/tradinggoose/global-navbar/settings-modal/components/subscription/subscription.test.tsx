@@ -22,14 +22,16 @@ import type { LocaleCode } from '@/i18n/utils'
 import { useGeneralStore } from '@/stores/settings/general/store'
 import { Subscription } from './subscription'
 
+type DisplayTier = ReturnType<typeof toBillingTierDisplay> | ReturnType<typeof tier>
+
 const mocks = vi.hoisted(() => ({
   nativeUpgrade: vi.fn(),
   portal: vi.fn(),
   workspace: null as Record<string, unknown> | null,
   personalBilling: null as Record<string, unknown> | null,
-  privateTiers: [] as Array<ReturnType<typeof toBillingTierDisplay> | ReturnType<typeof tier>>,
+  privateTiers: [] as DisplayTier[],
   privateTierAccessError: null as Error | null,
-  publicTiers: [] as Array<Record<string, unknown>>,
+  publicTiers: [] as DisplayTier[],
   userId: 'user-1',
 }))
 
@@ -204,17 +206,30 @@ describe('Subscription billing subject', () => {
     expect(open).not.toHaveBeenCalled()
   }
 
-  it('opens native PAYG Checkout from the badge and plan card', async () => {
-    const current = tier('tier-payg', 'PAYG', 'user', {
-      isDefault: true,
-      monthlyPriceUsd: 0,
-    })
-    mocks.publicTiers = [current]
+  it.each(['current', 'private', 'archived'])('activates PAYG from a %s grant', async (grant) => {
+    mocks.publicTiers = [
+      toBillingTierDisplay({
+        ...EMPTY_BILLING_TIER_SUMMARY,
+        id: 'tier-payg',
+        displayName: 'PAYG',
+        description: '',
+        isDefault: true,
+        monthlyPriceUsd: '0',
+        yearlyPriceUsd: null,
+        stripeMonthlyPriceId: 'price_payg',
+        stripeYearlyPriceId: null,
+      }),
+    ]
     mocks.personalBilling = {
       data: {
         ...personal,
         isPaid: false,
-        tier: current,
+        tier: tier(grant === 'current' ? 'tier-payg' : 'former', 'PAYG', 'user', {
+          monthlyPriceUsd: 0,
+          status: grant === 'archived' ? 'archived' : 'active',
+          isPublic: grant === 'current',
+          hasStripeMonthlyPriceId: grant !== 'archived',
+        }),
         stripeSubscriptionId: null,
       },
     }
@@ -262,10 +277,27 @@ describe('Subscription billing subject', () => {
       canEditUsageLimit: true,
     })
     mocks.publicTiers = [current]
-    const data = { ...personal, isPaid: false, tier: current }
+    const data = {
+      ...personal,
+      isPaid: false,
+      tier: { ...current, id: 'former', hasStripeMonthlyPriceId: true },
+    }
     mocks.personalBilling = { data: { ...data, stripeSubscriptionId: null } }
     render()
     expect(container.textContent).toContain('Default')
+    expect(container.textContent).not.toContain('Activate PAYG')
+  })
+  it('keeps the subscribed PAYG plan when the catalog default changes', () => {
+    mocks.publicTiers = [tier('new', 'New default', 'user', { isDefault: true })]
+    mocks.personalBilling = {
+      data: {
+        ...personal,
+        isPaid: false,
+        tier: tier('former', 'Subscribed PAYG', 'user', { monthlyPriceUsd: 0, isPublic: false }),
+      },
+    }
+    render()
+    expect(container.textContent).toContain('Subscribed PAYG')
     expect(container.textContent).not.toContain('Activate PAYG')
   })
   it.each([false, true])(

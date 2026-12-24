@@ -9,6 +9,7 @@ export interface PublicBillingTierDisplay {
   usageScope: 'individual' | 'pooled'
   displayOrder: number
   monthlyPriceUsd: number | null
+  hasStripeMonthlyPriceId: boolean
   yearlyPriceUsd: number | null
   seatCount: number | null
   seatMaximum: number | null

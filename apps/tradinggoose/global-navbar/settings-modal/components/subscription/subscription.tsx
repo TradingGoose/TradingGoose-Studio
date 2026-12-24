@@ -372,9 +372,8 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
 
   const surfaceState = getSubscriptionSurfaceState({
     subscription: {
-      isFree: subscription.isFree,
-      isPaid: subscription.isPaid,
-      tier: subscription.tier,
+      ...subscription,
+      stripeSubscriptionId: billingPayload?.stripeSubscriptionId,
     },
     userRole: {
       isOrganizationOwner: false,
@@ -388,7 +387,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
   const personalPaygUiState = getPersonalPaygUiState({
     billingBlocked: billingStatus === 'blocked',
     hasStripeSubscription,
-    hasStripeMonthlyPriceId: Boolean(subscription.tier.hasStripeMonthlyPriceId),
+    hasStripeMonthlyPriceId: Boolean(surfaceState.currentTier?.hasStripeMonthlyPriceId),
     subscriptionStatus: billingPayload?.status ?? null,
     canEditUsageLimit: canEditUsageLimit(billingPayload),
     tierCanEditUsageLimit: surfaceState.canEditUsageLimit,
