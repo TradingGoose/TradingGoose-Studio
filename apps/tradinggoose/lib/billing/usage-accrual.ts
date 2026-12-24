@@ -429,6 +429,16 @@ export async function resetUsageForSubscription(
   const billedOverageThisPeriod = resumed?.sharedPeriod
     ? maximumReported(await periodBalances(tx, resumed))
     : (resumed?.billedOverage ?? '0')
+  if (isOnboardingSubscription(sub))
+    return decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(
+      sub.referenceId,
+      tx,
+      resumed && {
+        ...periodBalance(resumed),
+        billedOverageThisPeriod,
+        customUsageLimit: resumed.customUsageLimit,
+      }
+    )
   const team = sub.referenceType === 'organization'
   const { table, where } = payerLedger(sub.referenceId, team)
   const [ledger] = await tx
@@ -468,9 +478,7 @@ export async function closeUsagePeriod(
         await queueOverage(tx, previous)
       }
       await syncSharedBalance(tx, siblings, receipt, true)
-      if (isOnboardingSubscription(previous))
-        await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
-      else await resetUsageForSubscription(previous, tx, resumed)
+      await resetUsageForSubscription(previous, tx, resumed)
     }
   }
   metadata.usageSubscription = undefined

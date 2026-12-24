@@ -1,6 +1,6 @@
 import { db } from '@tradinggoose/db'
 import { member, settings, user, userStats } from '@tradinggoose/db/schema'
-import { eq, sql } from 'drizzle-orm'
+import { eq, type SQL, sql } from 'drizzle-orm'
 import {
   getPersonalEffectiveSubscription,
   getSubscribedPersonalUsageMinimumLimit,
@@ -36,23 +36,35 @@ export async function handleNewUser(userId: string, tx: Pick<typeof db, 'select'
 
 export async function decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(
   userId: string,
-  dbClient: Pick<typeof db, 'select' | 'update'> = db
+  dbClient: Pick<typeof db, 'select' | 'update'> = db,
+  resumed?: {
+    currentPeriodCost: string
+    currentPeriodCopilotCost: string
+    billedOverageThisPeriod: string | SQL
+    customUsageLimit?: string
+  }
 ): Promise<void> {
   const stats = await readUserStats(userId, dbClient)
 
-  const cost = parseBillingAmount(stats.currentPeriodCost)
-  if (!cost && !parseBillingAmount(stats.currentPeriodCopilotCost)) return
+  const spent =
+    parseBillingAmount(stats.currentPeriodCost) ||
+    parseBillingAmount(stats.currentPeriodCopilotCost)
+  if (!spent && !resumed) return
   parseBillingAmount(stats.grantedOnboardingAllowanceUsd)
   const remaining = sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${userStats.currentPeriodCost})`
   await dbClient
     .update(userStats)
     .set({
-      billedOverageThisPeriod: '0',
       grantedOnboardingAllowanceUsd: remaining,
-      lastPeriodCopilotCost: stats.currentPeriodCopilotCost,
-      lastPeriodCost: stats.currentPeriodCost,
-      currentPeriodCopilotCost: '0',
-      currentPeriodCost: '0',
+      ...(spent && {
+        lastPeriodCopilotCost: stats.currentPeriodCopilotCost,
+        lastPeriodCost: stats.currentPeriodCost,
+      }),
+      ...(resumed ?? {
+        billedOverageThisPeriod: '0',
+        currentPeriodCopilotCost: '0',
+        currentPeriodCost: '0',
+      }),
     })
     .where(eq(userStats.userId, userId))
 }

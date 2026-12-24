@@ -153,6 +153,7 @@ async function reconcileUsage(
     next.referenceType === 'organization' &&
     (metadata.pendingSeatSync ||
       resumed ||
+      (!previous && metadata.usageSettlements) ||
       next.id !== record.id ||
       planChanged ||
       isRosterUpdate(event))
