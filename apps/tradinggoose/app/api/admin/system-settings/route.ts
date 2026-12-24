@@ -180,8 +180,7 @@ export async function PATCH(request: NextRequest) {
     if (isEnablingBilling && !billingReady) {
       return NextResponse.json(
         {
-          error:
-            'Billing cannot be enabled until an active public default user tier is configured.',
+          error: 'Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.',
           code: ADMIN_ERROR_CODES.BILLING_NOT_READY,
         },
         { status: 409, headers: NO_STORE_HEADERS }

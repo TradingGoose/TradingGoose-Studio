@@ -22860,7 +22860,7 @@
         "registrationMode": "注册模式",
         "billingEnabled": "计费已启用",
         "billingEnabledHint": "在整个平台上启用付费计费流程。",
-        "billingEnabledLocked": "需要一个处于活动状态的公共默认用户层级才能启用计费。",
+        "billingEnabledLocked": "启用计费需要配置 STRIPE_WEBHOOK_SECRET 并启用公开的默认用户层级。",
         "allowPromotionCodes": "允许促销码",
         "allowPromotionCodesHint": "控制结账时是否允许使用促销码。",
         "triggerDevEnabled": "Trigger.dev 已启用",
@@ -22887,7 +22887,7 @@
         "helper": "留空则使用根据邮件域名构建的默认发件人。"
       },
       "alerts": {
-        "billingDisabledUntilTier": "在存在处于活动状态的公共默认用户层级之前，计费将保持禁用。你可以在编辑时让默认层级保持草稿状态，随后激活它并在这里重新启用计费。"
+        "billingDisabledUntilTier": "请先配置 Stripe Webhook 签名密钥并启用公开的默认用户层级，然后再启用计费。"
       },
       "errors": {
         "load": "无法加载系统设置。",
@@ -22896,7 +22896,7 @@
         "forbidden": "禁止。",
         "invalidRequest": "请求数据无效。",
         "billingNotConfigured": "在配置 STRIPE_SECRET_KEY 之前无法启用计费。",
-        "billingNotReady": "在配置处于活动状态的公共默认用户层级之前无法启用计费。",
+        "billingNotReady": "启用计费需要配置 STRIPE_WEBHOOK_SECRET 并启用公开的默认用户层级。",
         "triggerNotReady": "在配置 TRIGGER_PROJECT_ID 和 TRIGGER_SECRET_KEY 之前无法启用 Trigger.dev。",
         "unknown": "出了点问题。"
       }

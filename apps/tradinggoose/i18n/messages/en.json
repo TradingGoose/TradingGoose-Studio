@@ -22873,7 +22873,7 @@
         "registrationMode": "Registration mode",
         "billingEnabled": "Billing enabled",
         "billingEnabledHint": "Turns paid billing flows on across the platform.",
-        "billingEnabledLocked": "Requires an active public default user tier before billing can be enabled.",
+        "billingEnabledLocked": "Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.",
         "allowPromotionCodes": "Allow promotion codes",
         "allowPromotionCodesHint": "Controls whether promo codes are allowed during checkout.",
         "triggerDevEnabled": "Trigger.dev enabled",
@@ -22900,7 +22900,7 @@
         "helper": "Leave blank to use the default sender built from the email domain."
       },
       "alerts": {
-        "billingDisabledUntilTier": "Billing stays disabled until an active public default user tier exists. You can keep the default tier in draft while editing, then activate it and turn billing back on here."
+        "billingDisabledUntilTier": "Set the Stripe webhook signing secret and activate a public default user tier before enabling billing."
       },
       "errors": {
         "load": "Failed to load system settings.",
@@ -22909,7 +22909,7 @@
         "forbidden": "Forbidden.",
         "invalidRequest": "Invalid request data.",
         "billingNotConfigured": "Billing cannot be enabled until STRIPE_SECRET_KEY is configured.",
-        "billingNotReady": "Billing cannot be enabled until an active public default user tier is configured.",
+        "billingNotReady": "Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.",
         "triggerNotReady": "Trigger.dev cannot be enabled until TRIGGER_PROJECT_ID and TRIGGER_SECRET_KEY are configured.",
         "unknown": "Something went wrong."
       }

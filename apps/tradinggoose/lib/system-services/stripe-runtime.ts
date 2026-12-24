@@ -7,3 +7,7 @@ export const stripeClient = key ? new Stripe(key) : null
 export function hasStripeSecretKey() {
   return Boolean(stripeClient)
 }
+
+export function getStripeWebhookSecret() {
+  return env.STRIPE_WEBHOOK_SECRET?.trim()
+}

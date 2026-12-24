@@ -3,7 +3,7 @@ import { systemBillingSettings } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import { getDefaultBillingTier } from '@/lib/billing/tiers'
-import { hasStripeSecretKey } from '@/lib/system-services/stripe-runtime'
+import { getStripeWebhookSecret, hasStripeSecretKey } from '@/lib/system-services/stripe-runtime'
 import { getSystemSettingsRecord, resolveSystemSettingsFlags } from '@/lib/system-settings/service'
 
 type BillingSettingsRecord = typeof systemBillingSettings.$inferSelect
@@ -34,7 +34,9 @@ async function getBillingSettings(
 }
 
 export async function isBillingConfigurationReady(): Promise<boolean> {
-  return Boolean(await getDefaultBillingTier())
+  return Boolean(
+    hasStripeSecretKey() && getStripeWebhookSecret() && (await getDefaultBillingTier())
+  )
 }
 
 export async function getResolvedBillingSettings(store: Pick<typeof db, 'select'> = db) {

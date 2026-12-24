@@ -187,7 +187,7 @@ describe('/api/admin/system-settings route', () => {
 
     expect(response.status).toBe(409)
     expect(payload).toMatchObject({
-      error: 'Billing cannot be enabled until an active public default user tier is configured.',
+      error: 'Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.',
       code: ADMIN_ERROR_CODES.BILLING_NOT_READY,
     })
     expect(mockUpsertSystemSettings).not.toHaveBeenCalled()

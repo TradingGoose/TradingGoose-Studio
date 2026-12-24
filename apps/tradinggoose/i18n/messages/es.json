@@ -22873,7 +22873,7 @@
         "registrationMode": "Modo de registro",
         "billingEnabled": "Facturación habilitada",
         "billingEnabledHint": "Activa los flujos de facturación de pago en toda la plataforma.",
-        "billingEnabledLocked": "Requiere un nivel público predeterminado activo para habilitar la facturación.",
+        "billingEnabledLocked": "La facturación requiere STRIPE_WEBHOOK_SECRET y un nivel de usuario predeterminado, público y activo.",
         "allowPromotionCodes": "Permitir códigos promocionales",
         "allowPromotionCodesHint": "Controla si se permiten códigos promocionales durante el pago.",
         "triggerDevEnabled": "Trigger.dev habilitado",
@@ -22900,7 +22900,7 @@
         "helper": "Déjalo en blanco para usar el remitente predeterminado construido a partir del dominio de correo."
       },
       "alerts": {
-        "billingDisabledUntilTier": "La facturación permanecerá deshabilitada hasta que exista un nivel público predeterminado activo. Puedes dejar el nivel predeterminado en borrador mientras lo editas, luego activarlo y volver a habilitar la facturación aquí."
+        "billingDisabledUntilTier": "Configura el secreto de firma del webhook de Stripe y activa un nivel de usuario predeterminado y público antes de habilitar la facturación."
       },
       "errors": {
         "load": "No se pudo cargar la configuración del sistema.",
@@ -22909,7 +22909,7 @@
         "forbidden": "Prohibido.",
         "invalidRequest": "Datos de solicitud no válidos.",
         "billingNotConfigured": "La facturación no se puede habilitar hasta que STRIPE_SECRET_KEY esté configurada.",
-        "billingNotReady": "La facturación no se puede habilitar hasta que se configure un nivel público predeterminado activo.",
+        "billingNotReady": "La facturación requiere STRIPE_WEBHOOK_SECRET y un nivel de usuario predeterminado, público y activo.",
         "triggerNotReady": "Trigger.dev no se puede habilitar hasta que TRIGGER_PROJECT_ID y TRIGGER_SECRET_KEY estén configurados.",
         "unknown": "Algo salió mal."
       }
