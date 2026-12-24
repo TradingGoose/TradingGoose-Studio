@@ -13,7 +13,10 @@ import { getBillingGateState } from '@/lib/billing/settings'
 import { usesIndividualBillingLedger } from '@/lib/billing/tiers'
 import { quickValidateEmail } from '@/lib/email/validation'
 import { createLogger } from '@/lib/logs/console/logger'
-import type { OrganizationTransaction } from '@/lib/organization/admission'
+import {
+  ORGANIZATION_MEMBERSHIP_LIMIT,
+  type OrganizationTransaction,
+} from '@/lib/organization/admission'
 
 const logger = createLogger('SeatManagement')
 
@@ -76,30 +79,38 @@ export async function validateBulkInvitations(
     .innerJoin(user, eq(member.userId, user.id))
     .where(eq(member.organizationId, organizationId))
 
-  const existingEmails = existingMembers.map((m) => m.userEmail)
-  const newEmails = validEmails.filter((email) => !existingEmails.includes(email))
+  const existingEmails = new Set(existingMembers.map((m) => m.userEmail.toLowerCase()))
 
   const pendingInvitations = await store
     .select({ email: invitation.email })
     .from(invitation)
     .where(pendingFor(organizationId))
 
-  const pendingEmails = pendingInvitations.map((i) => i.email)
-  const finalEmailsToInvite = newEmails.filter((email) => !pendingEmails.includes(email))
+  const pendingEmails = new Set(
+    pendingInvitations
+      .map((i) => i.email.toLowerCase())
+      .filter((email) => !existingEmails.has(email))
+  )
+  const finalEmailsToInvite = validEmails.filter(
+    (email) => !existingEmails.has(email) && !pendingEmails.has(email)
+  )
 
   const { billingEnabled } = await getBillingGateState(store)
   const reason =
     billingEnabled && !(await getOrganizationSubscription(organizationId, store))
       ? 'No active subscription found'
-      : undefined
+      : existingMembers.length + pendingEmails.size + finalEmailsToInvite.length >
+          ORGANIZATION_MEMBERSHIP_LIMIT
+        ? `Team membership is limited to ${ORGANIZATION_MEMBERSHIP_LIMIT} members`
+        : undefined
 
   return {
     reason,
     canInviteAll: !reason && finalEmailsToInvite.length > 0,
     validEmails: finalEmailsToInvite,
     duplicateEmails,
-    existingMembers: validEmails.filter((email) => existingEmails.includes(email)),
-    pendingInvitations: validEmails.filter((email) => pendingEmails.includes(email)),
+    existingMembers: validEmails.filter((email) => existingEmails.has(email)),
+    pendingInvitations: validEmails.filter((email) => pendingEmails.has(email)),
   }
 }
 

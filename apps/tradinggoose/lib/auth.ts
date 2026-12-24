@@ -93,6 +93,7 @@ import {
 } from '@/lib/oauth/system-managed-config'
 import { getOrganizationAccessState } from '@/lib/organization/access'
 import {
+  ORGANIZATION_MEMBERSHIP_LIMIT,
   type OrganizationTransaction,
   withOrganizationAdmission,
   withSubscriptionAdmission,
@@ -642,7 +643,7 @@ function organizationPlugin(
       afterAddMember: onMemberChange,
       afterRemoveMember: onMemberChange,
     },
-    membershipLimit: 50,
+    membershipLimit: ORGANIZATION_MEMBERSHIP_LIMIT,
     sendInvitationEmail: async (data: any) => {
       try {
         const { invitation, organization, inviter } = data

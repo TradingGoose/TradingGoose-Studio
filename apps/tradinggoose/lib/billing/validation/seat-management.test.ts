@@ -54,8 +54,12 @@ function select(fields?: object) {
       where() {
         if (table === organization) return { for: share, limit: () => [{ name: 'TradingGoose' }] }
         if (table === member && fields && 'memberSeats' in fields) return [{ memberSeats: members }]
+        if (table === member)
+          return Array.from({ length: members }, (_, i) => ({ userEmail: `m${i}@example.com` }))
         if (table === invitation && fields && 'pendingInvitations' in fields)
           return [{ pendingInvitations: pending }]
+        if (table === invitation)
+          return Array.from({ length: pending }, (_, i) => ({ email: `p${i}@example.com` }))
         return []
       },
     }),
@@ -125,6 +129,23 @@ it('allows reinvitation after expiry while excluding live pending addresses', as
   expect(values).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(['expired@example.com']))
   expect(values.mock.calls[0][0]).not.toContain('pending@example.com')
 })
+
+it.each([true, false])(
+  'reserves only the remaining native membership slots (billing %s)',
+  async (billingEnabled) => {
+    f.gate.mockReturnValue({ billingEnabled })
+    pending = 0
+    members = 50
+    expect((await reserve('a@example.com')).invitations).toEqual([])
+    members = 48
+    pending = 1
+    expect((await reserve('a@example.com', 'b@example.com')).invitations).toEqual([])
+    expect(
+      (await reserve('a@example.com', 'A@example.com', 'p0@example.com')).invitations
+    ).toHaveLength(1)
+    expect(values).toHaveBeenCalledOnce()
+  }
+)
 
 it('invites each address once without counting pending invitations as billable members', async () => {
   members = 3

@@ -6,6 +6,8 @@ export type OrganizationTransaction = Parameters<
   Parameters<typeof organizationAdmissionDb.transaction>[0]
 >[0]
 
+export const ORGANIZATION_MEMBERSHIP_LIMIT = 50
+
 // Creation and profile edits must claim the same slug before Better Auth checks availability.
 const USER_MEMBERSHIP_LOCK = 1_910_620_201
 const ORGANIZATION_ADMISSION_LOCK = 1_910_620_202
