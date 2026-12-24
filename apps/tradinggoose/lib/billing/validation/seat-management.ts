@@ -17,6 +17,13 @@ import type { OrganizationTransaction } from '@/lib/organization/admission'
 
 const logger = createLogger('SeatManagement')
 
+const pendingFor = (organizationId: string) =>
+  and(
+    eq(invitation.organizationId, organizationId),
+    eq(invitation.status, 'pending'),
+    gt(invitation.expiresAt, new Date())
+  )
+
 async function readOrganizationSeats(organizationId: string) {
   try {
     const [team] = await db
@@ -33,12 +40,7 @@ async function readOrganizationSeats(organizationId: string) {
         .select({ memberSeats: count() })
         .from(member)
         .where(eq(member.organizationId, organizationId)),
-      db
-        .select({ pendingInvitations: count() })
-        .from(invitation)
-        .where(
-          and(eq(invitation.organizationId, organizationId), eq(invitation.status, 'pending'))
-        ),
+      db.select({ pendingInvitations: count() }).from(invitation).where(pendingFor(organizationId)),
     ])
     const seatInfo = {
       organizationId,
@@ -80,7 +82,7 @@ export async function validateBulkInvitations(
   const pendingInvitations = await store
     .select({ email: invitation.email })
     .from(invitation)
-    .where(and(eq(invitation.organizationId, organizationId), eq(invitation.status, 'pending')))
+    .where(pendingFor(organizationId))
 
   const pendingEmails = pendingInvitations.map((i) => i.email)
   const finalEmailsToInvite = newEmails.filter((email) => !pendingEmails.includes(email))

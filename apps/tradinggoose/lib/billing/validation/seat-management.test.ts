@@ -96,6 +96,36 @@ it('rejects invitations if the active subscription ended while waiting for the t
   expect(values).not.toHaveBeenCalled()
 })
 
+it('allows reinvitation after expiry while excluding live pending addresses', async () => {
+  const store = drizzle(async (sql, params) => {
+    if (sql.includes('from "organization"')) return { rows: [['org']] }
+    if (sql.startsWith('insert into "invitation"')) values(params)
+    if (!sql.includes('from "invitation"')) return { rows: [] }
+    expect(sql).toContain('"invitation"."expires_at" >')
+    const cutoff = Date.parse(String(params.at(-1)))
+    return {
+      rows: [
+        ['expired@example.com', 0],
+        ['pending@example.com', Date.now() + 60000],
+      ]
+        .filter(([, expiry]) => Number(expiry) > cutoff)
+        .map(([email]) => [email]),
+    }
+  })
+  const { validation } = await reserveOrganizationInvitations(
+    store as unknown as OrganizationTransaction,
+    {
+      organizationId: 'org',
+      emails: ['expired@example.com', 'pending@example.com'],
+      inviterId: 'owner',
+      role: 'member',
+    }
+  )
+  expect(validation.pendingInvitations).toEqual(['pending@example.com'])
+  expect(values).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(['expired@example.com']))
+  expect(values.mock.calls[0][0]).not.toContain('pending@example.com')
+})
+
 it('invites each address once without counting pending invitations as billable members', async () => {
   members = 3
   expect((await reserve('guest@example.com', 'GUEST@example.com')).invitations).toHaveLength(1)
