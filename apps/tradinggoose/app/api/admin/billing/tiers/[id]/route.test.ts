@@ -145,6 +145,15 @@ describe('Admin billing tiers', () => {
   it.each([
     ['POST', 'price_monthly', personal, { recurring: null }],
     ['POST', 'price_monthly', personal, { unit_amount: 4900 }],
+    ...(['POST', 'PATCH'] as const).map(
+      (method) =>
+        [
+          method,
+          'price_monthly',
+          { ...personal, isDefault: false, monthlyPriceUsd: 49 },
+          { transform_quantity: { divide_by: 5, round: 'down' } },
+        ] as const
+    ),
     ['POST', 'price_monthly', tier, { currency: 'eur' }],
     ['POST', 'price_monthly', tier, { transform_quantity: { divide_by: 5, round: 'up' } }],
     ['PATCH', 'price_yearly', tier, { billing_scheme: 'tiered' }],
