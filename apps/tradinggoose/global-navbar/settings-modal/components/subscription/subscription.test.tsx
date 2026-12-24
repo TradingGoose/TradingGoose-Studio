@@ -476,7 +476,7 @@ describe('Subscription billing subject', () => {
         entry.textContent?.includes('Personal Private')
       )!
       expect(card.textContent?.includes('/yr')).toBe(annual)
-      expect(card).toHaveTextContent(annual ? '$120.00' : 'Custom')
+      expect(card).toHaveTextContent(annual ? '$120.00' : '$0.00')
       await act(async () => card.querySelector('button')!.click())
       expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ plan: 'private-personal', customerType: 'user', annual })

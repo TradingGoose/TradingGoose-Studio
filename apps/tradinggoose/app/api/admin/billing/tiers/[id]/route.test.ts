@@ -2,11 +2,15 @@
 import { subscription, systemBillingTier, userStats } from '@tradinggoose/db/schema'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { toBillingTierDisplay } from '@/lib/billing/catalog'
 import {
   ensureDefaultUserSubscription,
   getSubscribedPersonalUsageMinimumLimit,
 } from '@/lib/billing/core/subscription'
+import { getPlans } from '@/lib/billing/plans'
+import { formatBillingPriceLabel } from '@/lib/billing/public-catalog'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
+import { getTierBasePrice, isFreeBillingTier } from '@/lib/billing/tiers'
 import {
   accrueUserUsageCost,
   closeUsagePeriod,
@@ -188,6 +192,40 @@ describe('Admin billing tiers', () => {
     expect((await saveTier({ status: 'draft' }, undefined, 'POST')).status).toBe(201)
     expect(f.price).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['POST', 'draft', tier],
+    ['PATCH', 'draft', { ...personal, isDefault: false, isPublic: false, accessCode: 'invite' }],
+    ['PATCH', 'archived', tier],
+  ] as const)(
+    '%s activates %s tiers with blank amounts at the native Prices',
+    async (method, status, input) => {
+      const request = {
+        ...input,
+        monthlyPriceUsd: null,
+        yearlyPriceUsd: null,
+        stripeYearlyPriceId: 'price_yearly',
+      }
+      data.set(systemBillingTier, { ...request, status })
+      f.price.mockResolvedValueOnce({ ...price, unit_amount: 25 })
+      expect((await saveTier(request, 'tier-pro', method)).status).toBe(
+        method === 'POST' ? 201 : 200
+      )
+      const saved = { id: 'tier-pro', ...f.set.mock.calls[0][0] }
+      data.set(systemBillingTier, saved)
+      const display = toBillingTierDisplay(saved)
+      expect(display).toMatchObject({ monthlyPriceUsd: 0.25, yearlyPriceUsd: 499 })
+      expect(formatBillingPriceLabel(display)).toBe('$0.25')
+      expect(isFreeBillingTier(saved)).toBe(false)
+      expect(getTierBasePrice(saved, 'year')).toBe(499)
+      expect(await getPlans(tx)).toMatchObject(
+        input.ownerType === 'organization'
+          ? [{ seatPriceId: 'price_monthly' }, { seatPriceId: 'price_yearly' }]
+          : [{ priceId: 'price_monthly', annualDiscountPriceId: 'price_yearly' }]
+      )
+      expect(f.price.mock.calls.flat()).toEqual(['price_monthly', 'price_yearly'])
+    }
+  )
 
   it('checks the Stripe amount when an undisplayed active price becomes the free default', async () => {
     const input = { ...personal, monthlyPriceUsd: null }

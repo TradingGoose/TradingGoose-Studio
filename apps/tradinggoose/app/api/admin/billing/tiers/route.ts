@@ -40,7 +40,7 @@ export async function POST(request: Request) {
       }
       await tx.insert(systemBillingTier).values({
         id: tierId,
-        ...toBillingTierMutationValues(parsed.data, userId),
+        ...toBillingTierMutationValues(parsed.values, userId),
       })
     })
 

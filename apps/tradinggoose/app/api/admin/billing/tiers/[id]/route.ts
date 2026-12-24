@@ -116,7 +116,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
         }
       }
 
-      const values = toBillingTierMutationValues(parsed.data, userId)
+      const values = toBillingTierMutationValues(parsed.values, userId)
       if (parsed.data.isDefault) {
         await tx.update(systemBillingTier).set({ isDefault: false })
       }

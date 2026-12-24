@@ -30,35 +30,34 @@ export async function parseBillingTierMutation(request: Request, id?: string) {
   const error = validateAdminBillingTierInput(data, { requireStripeMonthlyPriceId: !id })
   if (error) return error
 
+  // Locked tier fields are compared to the submitted values before applying Stripe amounts.
+  const values = { ...data }
   if (data.status === 'active' && data.stripeMonthlyPriceId) {
     if (id) {
       const current = await getBillingTierById(id)
       // Promoting an undisplayed price to default makes a zero recurring amount mandatory.
       if (!current || (current.status === 'active' && (!data.isDefault || current.isDefault)))
-        return { data, requireActive: true }
+        return { data, values, requireActive: true }
     }
     for (const priceId of priceIds(data)) {
-      const interval = priceId === data.stripeMonthlyPriceId ? 'month' : 'year'
+      const interval: 'month' | 'year' = priceId === data.stripeMonthlyPriceId ? 'month' : 'year'
       const price = await getSubscriptionPrice(stripeClient!, priceId)
       if (price?.recurring?.interval !== interval || price.recurring.interval_count !== 1)
         return `Stripe price ${priceId} must be active, licensed and recur every ${interval}`
       if (price.transform_quantity || price.billing_scheme !== 'per_unit')
         return `Stripe price ${priceId} must charge per unit without a quantity transformation`
-      const usd = data.isDefault
-        ? 0
-        : interval === 'month'
-          ? data.monthlyPriceUsd
-          : data.yearlyPriceUsd
-      if (
-        price.currency !== 'usd' ||
-        (usd !== null && (price.unit_amount == null || price.unit_amount / 100 !== usd))
-      )
+      const field = interval === 'month' ? 'monthlyPriceUsd' : 'yearlyPriceUsd'
+      const expected = data.isDefault ? 0 : data[field]
+      const cents = price.unit_amount ?? price.unit_amount_decimal
+      const usd = cents == null ? null : Number(cents) / 100
+      if (price.currency !== 'usd' || (expected !== null && usd !== expected))
         return `Stripe price ${priceId} must match the tier's USD price`
       if (data.stripeProductId && stripeId(price.product) !== data.stripeProductId)
         return `Stripe price ${priceId} does not belong to ${data.stripeProductId}`
+      if (usd !== null && usd > 0) values[field] ??= usd
     }
   }
-  return { data }
+  return { data, values }
 }
 
 export async function validateBillingTierStripeMutation(
