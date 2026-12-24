@@ -5,17 +5,22 @@ import {
   ensureDefaultUserSubscription,
   getOrganizationBillingLedger,
   lockBillingAccount,
-  readEffectiveSubscription,
+  readEntitledSubscriptions,
   selectUsageOwner,
   sendBillingTierWelcomeEmail,
 } from '@/lib/billing/core/subscription'
 import {
   isActiveOrTrialing,
   isEntitled,
+  isTerminalSubscription,
   retrieveSubscription,
   stripeId,
 } from '@/lib/billing/subscriptions/utils'
-import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
+import {
+  type BillingReference,
+  type SubscriptionWithTier,
+  selectEffectiveSubscription,
+} from '@/lib/billing/tiers'
 import {
   subscriptionTierItem,
   syncSubscriptionBillingTierFromStripeSubscription,
@@ -78,14 +83,42 @@ export async function syncOrganizationSeats(
   return { metadata, seats: quantity }
 }
 
-function periodsOverlap(previous: SubscriptionWithTier, next: SubscriptionWithTier) {
-  if (!previous.periodStart || !previous.periodEnd || !next.periodStart || !next.periodEnd)
-    return false
-  // The previous period comes from JSON, the next from timestamp columns.
-  return (
-    new Date(previous.periodStart) < next.periodEnd &&
-    new Date(previous.periodEnd) > next.periodStart
+function sharesUsagePeriod(
+  previous: SubscriptionWithTier,
+  next: SubscriptionWithTier,
+  entitled: SubscriptionWithTier[],
+  before: SubscriptionDelivery['updateTarget']
+) {
+  const { periodStart, periodEnd } = next
+  if (!previous.periodStart || !previous.periodEnd || !periodStart || !periodEnd) return false
+  const activeStart = new Date(previous.periodStart)
+  if (activeStart >= periodEnd || new Date(previous.periodEnd) <= periodStart) return false
+  if (
+    periodStart <= activeStart ||
+    before?.id !== next.id ||
+    !before.periodStart ||
+    before.periodStart >= periodStart
   )
+    return true
+
+  // The first renewal closes the old balance. Later siblings join the fresh one even
+  // if they never owned usage. Check the preceding native windows, not all history.
+  return entitled.some((sub) => {
+    if (
+      sub.stripeCustomerId !== next.stripeCustomerId ||
+      sub.tier.usageScope !== next.tier.usageScope
+    )
+      return false
+    const key = usagePeriodKey(
+      sub.id === next.id ? { ...sub, periodStart: before.periodStart } : sub
+    )
+    const receipt = (sub.metadata as UsageMetadata | null)?.usageSettlements?.[key]
+    return (
+      receipt?.closedBy &&
+      receipt.subscription.periodEnd &&
+      new Date(receipt.subscription.periodEnd) >= periodStart
+    )
+  })
 }
 
 async function reconcileUsage(
@@ -95,7 +128,8 @@ async function reconcileUsage(
   verified?: Stripe.Subscription
 ) {
   const { tx } = delivery
-  const next = await readEffectiveSubscription(record, tx)
+  const entitled = await readEntitledSubscriptions(record, tx)
+  const next = selectEffectiveSubscription(entitled)
   const [owner] = await selectUsageOwner(record, tx).for('update', { noWait: true })
   const prior = owner?.metadata as UsageMetadata | undefined
   const previous = prior?.usageSubscription
@@ -121,7 +155,6 @@ async function reconcileUsage(
   const key = usagePeriodKey(next)
   const resumed = metadata.usageSettlements?.[key]
   if (previous && usagePeriodKey(previous) !== key) {
-    // Ranking can change the effective contract without ending the payer's usage period.
     const carry =
       previous.id !== next.id &&
       previous.stripeSubscriptionId &&
@@ -129,7 +162,8 @@ async function reconcileUsage(
       previous.tier.usageScope === next.tier.usageScope &&
       (resumed
         ? resumed.sharedPeriod && resumed.sharedPeriod === prior?.sharedPeriod
-        : isEntitled(owner.status) && periodsOverlap(previous, next))
+        : isEntitled(owner.status) &&
+          sharesUsagePeriod(previous, next, entitled, delivery.updateTarget))
     const sharedPeriod = carry ? (prior?.sharedPeriod ?? usagePeriodKey(previous)) : undefined
     if (!carry) ended = previous
     const closed = await closeUsagePeriod(previous, tx, event.id, resumed, sharedPeriod)
@@ -166,7 +200,7 @@ async function reconcileUsage(
 export type SubscriptionDelivery = {
   tx: UsageTransaction
   client: Stripe
-  updateTarget?: string
+  updateTarget?: Pick<SubscriptionWithTier, 'id' | 'periodStart'>
   pending?: Promise<void>
   send?: () => Promise<void>
   nativeError?: Error
@@ -220,9 +254,9 @@ export async function handleSubscriptionChange(
       new Date(period.periodStart) > native.periodStart
     if (
       retry ||
-      (event.type === 'customer.subscription.updated' && delivery.updateTarget !== native.id) ||
+      (event.type === 'customer.subscription.updated' && delivery.updateTarget?.id !== native.id) ||
       (currentId && currentId !== incoming.id) ||
-      (session && (incoming.status === 'canceled' || incoming.status === 'incomplete_expired')) ||
+      (session && isTerminalSubscription(incoming.status)) ||
       metadata.seatSyncEventId === event.id ||
       newer(metadata.usageSubscription) ||
       Object.values(metadata.usageSettlements ?? {}).some((receipt) => newer(receipt.subscription))
@@ -236,7 +270,7 @@ export async function handleSubscriptionChange(
   if (event.type === 'customer.subscription.created') {
     // Dashboard creation may be the first binding even after a newer event has arrived.
     const live = await retrieveSubscription(delivery.client, incoming.id, customer)
-    if (live.status === 'canceled' || live.status === 'incomplete_expired') {
+    if (isTerminalSubscription(live.status)) {
       delivery.stale = native
       return
     }
@@ -273,11 +307,7 @@ export async function applySubscriptionSnapshot(
   // Checkout already retrieved the live subscription. Update snapshots can arrive out of order,
   // including changes to price and quantity within the same period and scope.
   let verified = event.type === 'checkout.session.completed' ? incoming : undefined
-  if (
-    event.type === 'customer.subscription.updated' &&
-    incoming.status !== 'canceled' &&
-    incoming.status !== 'incomplete_expired'
-  ) {
+  if (event.type === 'customer.subscription.updated' && !isTerminalSubscription(incoming.status)) {
     const live = await retrieveSubscription(delivery.client, incoming.id, record.stripeCustomerId)
     const item = subscriptionTierItem(incoming, record.tier)
     const current = live.items.data.find(({ id }) => id === item.id)

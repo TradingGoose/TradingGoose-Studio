@@ -601,7 +601,8 @@ async function confirmOverageInvoice(
     )
     return Math.min(line?.amount ?? cents, cents)
   }
-  if (!line || (invoice.status !== 'open' && invoice.status !== 'paid')) {
+  // Voiding or writing off a finalized invoice does not make its usage billable again.
+  if (!line || !invoice.status) {
     throw new Error('Unconfirmed overage invoice')
   }
   return line.amount

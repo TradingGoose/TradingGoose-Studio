@@ -39,6 +39,9 @@ export const isActiveOrTrialing = (status: string | null) =>
 export const isEntitled = (status: string | null) =>
   BILLING_ENTITLED_SUBSCRIPTION_STATUSES.some((value) => value === status)
 
+export const isTerminalSubscription = (status: Stripe.Subscription.Status) =>
+  status === 'canceled' || status === 'incomplete_expired'
+
 type ActiveSubscriptionLike =
   | {
       status: string | null

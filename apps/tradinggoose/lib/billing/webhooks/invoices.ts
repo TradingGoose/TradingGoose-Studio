@@ -4,7 +4,12 @@ import { and, eq, or, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
 import { getOrganizationBillingLedger, lockBillingAccount } from '@/lib/billing/core/subscription'
-import { isEntitled, retrieveSubscription, stripeId } from '@/lib/billing/subscriptions/utils'
+import {
+  isEntitled,
+  isTerminalSubscription,
+  retrieveSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 import { findSubscriptionTiers } from '@/lib/billing/tiers/persistence'
 import {
@@ -101,6 +106,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     // Stripe can send the invoice before Checkout or native creation binds its contract.
     if (!pending) {
       const remote = await retrieveSubscription(client, parent, customer)
+      if (isTerminalSubscription(remote.status)) return
       if ((await findSubscriptionTiers(remote, tx)).length)
         throw new Error('Waiting for native subscription binding')
     }

@@ -205,6 +205,13 @@ export async function readEffectiveSubscription(
   reference: BillingReference,
   dbClient: Pick<typeof db, 'select'>
 ) {
+  return selectEffectiveSubscription(await readEntitledSubscriptions(reference, dbClient))
+}
+
+export async function readEntitledSubscriptions(
+  reference: BillingReference,
+  dbClient: Pick<typeof db, 'select'>
+) {
   const entitled = inArray(subscription.status, [...BILLING_ENTITLED_SUBSCRIPTION_STATUSES])
   const rows = await dbClient
     .select()
@@ -230,7 +237,7 @@ export async function readEffectiveSubscription(
     const grant = await openOnboardingPeriod(rows[0].metadata as UsageMetadata | null)
     if (grant) active.push(grant)
   }
-  return selectEffectiveSubscription(await hydrateSubscriptionsWithTiers(active, dbClient))
+  return hydrateSubscriptionsWithTiers(active, dbClient)
 }
 
 export async function ensureDefaultUserSubscription(

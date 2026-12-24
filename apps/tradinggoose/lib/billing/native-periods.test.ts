@@ -1001,6 +1001,20 @@ describe('verified invoice payments', () => {
     }
   )
 
+  it.each(['incomplete_expired', 'canceled'] as const)(
+    'acknowledges early invoices once an unbound contract is %s',
+    async (status) => {
+      const { native, sub } = await creation('organization')
+      sub.status = status
+      f.currentSubscriptions.set(sub.id, sub)
+      const bill = invoice(sub, { billing_reason: 'subscription_create' })
+      const before = structuredClone(f.tables)
+      await native.expectDelivery([failed(bill), voided(bill), failed(bill), paid(bill)])
+      expect(f.tables).toEqual(before)
+      expect(f.mail).not.toHaveBeenCalled()
+    }
+  )
+
   it.each([
     [true, true, 20],
     [true, false, 0],
@@ -2189,8 +2203,8 @@ it('uses the original manual subscription terms for threshold and closing invoic
     })
 })
 
-function mockPaidInvoice(id: string, amount: number) {
-  f.retrieveInvoice.mockResolvedValueOnce({ id, status: 'paid', lines: { data: [{ amount }] } })
+function mockIssuedInvoice(id: string, amount: number, status = 'paid') {
+  f.retrieveInvoice.mockResolvedValueOnce({ id, status, lines: { data: [{ amount }] } })
 }
 
 it.each(['lookup', 'create'])(
@@ -2352,7 +2366,7 @@ it('only reopens a settled scope on a confirmed same-period return', async () =>
   await charge(original, 2)
   await native.expectDelivery(updateEvent(prior))
   expect((await limits(await admit())).currentUsage).toBe(57)
-  mockPaidInvoice('in_2', 200)
+  mockIssuedInvoice('in_2', 200)
   await charge(await admit(), 1)
   await cleanReceipts()
   expect(invoiceAmounts()).toEqual([500, 200, 100])
@@ -2402,7 +2416,7 @@ it.each([false, true])(
     await native.expectDelivery(updateEvent(next))
     if (lost) f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
     await charge(original, 3)
-    if (lost) mockPaidInvoice('in_3', 300)
+    if (lost) mockIssuedInvoice('in_3', 300)
     await charge(current, 4)
     if (lost) expect(f.retrieveInvoice.mock.calls.slice(-3)).toEqual([['in_3'], ['in_3'], ['in_4']])
     await cleanReceipts()
@@ -2493,33 +2507,64 @@ it.each(scopes)(
       })
   }
 )
-it.each([true, false])(
-  'keeps earlier shared receipts on the returning row (overlap %s)',
-  async (overlap) => {
-    const { native, value, sub, admit, limits, charge } = await paidContract('individual')
+it('starts a fresh allowance when the first renewing subscription was never the usage owner', async () => {
+  const { native, value, sub, admit, limits, charge } = await paidContract()
+  const first = event('cus_team', 'sub_short')
+  const second = event('cus_team', 'sub_middle')
+  stripeObject(first).items.data[0].current_period_end -= 2
+  stripeObject(second).items.data[0].current_period_end--
+  await native.expectDelivery([first, second])
+  const original = await admit()
+  expect(original.subscription?.stripeSubscriptionId).toBe(sub.id)
+  await charge(original, 55)
+  for (const [index, contract] of [first, second, value].entries()) {
+    renew(stripeObject(contract).items.data[0])
+    await native.expectDelivery(updateEvent(contract))
+    const renewed = await admit()
+    expect((await limits(renewed)).currentUsage).toBe(index * 5)
+    await charge(renewed, 5)
+  }
+  expect(invoiceAmounts()).toEqual([500])
+})
+it.each([
+  ['individual', true, 10],
+  ['individual', false, 10],
+  ['pooled', true, 50],
+  ['pooled', false, 50],
+] as const)(
+  'rotates shared %s usage once when both contracts renew (earlier end first %s)',
+  async (scope, earlierFirst, included) => {
+    const { native, value, sub, admit, limits, charge } = await paidContract(scope)
     const original = await admit()
-    await charge(original, 55)
+    await charge(original, included)
     const other = event('cus_team', 'sub_next')
-    stripeObject(other).items.data[0].current_period_end++
+    const secondItem = stripeObject(other).items.data[0]
+    secondItem.current_period_end++
     await native.expectDelivery(other)
     const second = await admit()
     await charge(second, 5)
-    const firstItem = sub.items.data[0]
-    renew(firstItem)
-    if (!overlap) firstItem.current_period_start++
-    await native.expectDelivery(updateEvent(value))
-    const returning = await admit()
-    expect(returning.subscription?.stripeSubscriptionId).toBe(sub.id)
-    await charge(returning, 3)
-    renew(firstItem)
-    await native.expectDelivery(updateEvent(value))
-    const ended = overlap ? 65 : 62
-    expect((await limits(original)).currentUsage).toBe(ended - 2)
+    const rotate = async (earlier: boolean) => {
+      renew(sub.items.data[0])
+      renew(secondItem)
+      await native.expectDelivery(updateEvent(earlier ? value : other))
+      const fresh = await admit()
+      expect(await limits(fresh)).toMatchObject({ currentUsage: 0, isExceeded: false })
+      await charge(fresh, 4)
+      await native.expectDelivery(updateEvent(earlier ? other : value))
+      expect((await limits(await admit())).currentUsage).toBe(4)
+      return fresh
+    }
+    const returning = await rotate(earlierFirst)
+    await charge(await admit(), 6)
+    await rotate(!earlierFirst)
+    expect(invoiceAmounts()).toEqual([500])
+    expect((await limits(original)).currentUsage).toBe(included + 5)
     await charge(original, 2, true)
-    expect((await limits(original)).currentUsage).toBe(ended)
-    expect((await limits(second)).currentUsage).toBe(ended)
-    expect((await limits(returning)).currentUsage).toBe(overlap ? ended : 3)
-    expect((await limits(await admit())).currentUsage).toBe(0)
+    expect((await limits(original)).currentUsage).toBe(included + 7)
+    expect((await limits(second)).currentUsage).toBe(included + 7)
+    expect((await limits(returning)).currentUsage).toBe(10)
+    expect((await limits(await admit())).currentUsage).toBe(4)
+    expect(invoiceAmounts()).toEqual([500, 200])
   }
 )
 it.each(['pooled', 'individual'] as const)(
@@ -2759,7 +2804,7 @@ it.each(['current', 'retained'])(
     await native.expectDelivery(updateEvent(next))
     f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
     await charge(source === 'current' ? successor : original, 1)
-    mockPaidInvoice('in_3', 100)
+    mockIssuedInvoice('in_3', 100)
     await native.expectDelivery(deletionEvent(next))
     const resumed = source === 'current' ? await admit() : successor
     f.threshold = 4
@@ -2991,9 +3036,11 @@ async function cleanReceipts(authorized = true) {
   return (await response.json()).result?.deleted
 }
 
-it.each(scopes)(
-  'retries late %s collection after renewal and recovers a lost finalization without another charge',
-  async (scope) => {
+it.each(
+  scopes.flatMap((scope) => ['paid', 'void', 'uncollectible'].map((status) => ({ scope, status })))
+)(
+  'recovers a $status invoice after lost finalization and bills only new $scope usage',
+  async ({ scope, status }) => {
     const { native, sub, value, charge, admit, balances } = await paidContract(scope)
     const original = await admit()
     renew(sub.items.data[0])
@@ -3011,18 +3058,18 @@ it.each(scopes)(
     expect(f.finalize).toHaveBeenCalledOnce()
     expect(receipt().billedOverage).toBe('0')
     f.retrieveInvoice.mockRejectedValueOnce(new Error('Lookup failed'))
-    await charge(original, 1)
+    await charge(original, 12)
     f.tables.idempotency_key[0].createdAt = new Date(Date.now() - 8 * 86_400_000)
     f.retrieveInvoice.mockRejectedValueOnce(new Error('Lookup failed'))
     await cleanReceipts()
     expect(f.tables.idempotency_key).toHaveLength(1)
-    mockPaidInvoice('in_late', 500)
+    mockIssuedInvoice('in_late', 500, status)
     await Promise.all([cleanReceipts(), cleanReceipts()])
     expect(f.invoice).toHaveBeenCalledTimes(3)
     expect(f.retrieveInvoice).toHaveBeenNthCalledWith(4, 'in_late')
-    expect(invoiceAmounts()).toEqual([500, 100])
+    expect(invoiceAmounts()).toEqual([500, 1200])
     expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(['in_late', 'in_3'])
-    expect(receipt().billedOverage).toBe('6')
+    expect(receipt().billedOverage).toBe('17')
     for (const row of balances()) expect(row.currentPeriodCost).toBe(3)
     expect(f.tables.idempotency_key).toEqual([])
   }

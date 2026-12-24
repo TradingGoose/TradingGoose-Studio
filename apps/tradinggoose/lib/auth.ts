@@ -43,6 +43,7 @@ import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/setti
 import { withPortalConfiguration } from '@/lib/billing/stripe-portal'
 import {
   isActiveOrTrialing,
+  isTerminalSubscription,
   retrieveSubscription,
   stripeId,
 } from '@/lib/billing/subscriptions/utils'
@@ -474,7 +475,7 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
         const { id, metadata } = event.data.object
         const table = schema.subscription
         const [row] = await delivery.tx
-          .select({ id: table.id })
+          .select({ id: table.id, periodStart: table.periodStart })
           .from(table)
           .where(
             or(
@@ -485,7 +486,7 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
             )
           )
           .limit(1)
-        delivery.updateTarget = row?.id
+        delivery.updateTarget = row
       }
       return event
     }
@@ -553,7 +554,7 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
         }
         let prices: Set<string | null> | undefined
         for await (const sub of client.subscriptions.list({ customer, limit: 100 })) {
-          if (sub.status === 'canceled' || sub.status === 'incomplete_expired') continue
+          if (isTerminalSubscription(sub.status)) continue
           const linked =
             sub.id === subscription.stripeSubscriptionId ||
             sub.metadata.referenceId === referenceId ||
