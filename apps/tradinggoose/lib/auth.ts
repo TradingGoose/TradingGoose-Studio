@@ -631,13 +631,20 @@ function organizationPlugin(
       ...organizationProfileImageHooks(),
       beforeDeleteOrganization: async ({ organization }: OrganizationBillingEvent) => {
         const { id, stripeCustomerId } = organization
-        if (
-          stripeClient &&
-          stripeCustomerId &&
-          (await openCheckout(stripeClient, stripeCustomerId, id))
-        )
+        if (!stripeClient || !stripeCustomerId) return
+        if (await openCheckout(stripeClient, stripeCustomerId, id))
           throw new APIError('CONFLICT', {
             message: 'Cannot delete a team while Checkout is open.',
+          })
+        // Better Auth permits incomplete subscriptions, but their first invoice is still payable.
+        const { data } = await stripeClient.subscriptions.list({
+          customer: stripeCustomerId,
+          status: 'incomplete',
+          limit: 1,
+        })
+        if (data.length)
+          throw new APIError('CONFLICT', {
+            message: 'Cannot delete a team while its first payment is pending.',
           })
       },
       afterAddMember: onMemberChange,
