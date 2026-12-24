@@ -329,9 +329,11 @@ export async function enqueuePendingExecution(
         .where(eq(workspace.id, params.workspaceId))
         .for('key share', { of: workspace })
     }
-    const billingContext =
-      params.billingContext === undefined
-        ? await resolveServerExecutionBillingContext(
+    // A resume uses today's workspace capacity but keeps the original execution's quote.
+    const capacity =
+      triggerState.mode === 'local' && params.billingContext !== undefined
+        ? params.billingContext
+        : await resolveServerExecutionBillingContext(
             {
               actorUserId: params.userId,
               workflowId: params.workflowId,
@@ -341,7 +343,6 @@ export async function enqueuePendingExecution(
             },
             tx
           )
-        : params.billingContext
 
     if (params.executionType === 'document' && params.beforeEnqueue) {
       const [existing] = await tx
@@ -364,7 +365,7 @@ export async function enqueuePendingExecution(
       workspaceId: params.workspaceId ?? null,
       payload: {
         ...params.payload,
-        billingContext,
+        billingContext: params.billingContext === undefined ? capacity : params.billingContext,
         ...(nonce ? { localDocumentNonce: nonce } : {}),
       },
     }
@@ -391,13 +392,9 @@ export async function enqueuePendingExecution(
       return { mode: 'local' as const, inserted: true }
     }
 
-    const billingScopeId = billingContext ? billingContext.scopeId : params.userId
-    const billingScopeType = billingContext ? billingContext.scopeType : 'user'
-    const tier =
-      params.billingContext === undefined
-        ? billingContext?.tier
-        : await resolveServerExecutionBillingTierForScope({ billingScopeId, billingScopeType }, tx)
-    const { maxPendingAgeSeconds = null, maxPendingCount = null } = tier ?? {}
+    const billingScopeId = capacity?.scopeId ?? params.userId
+    const billingScopeType = capacity?.scopeType ?? 'user'
+    const { maxPendingAgeSeconds = null, maxPendingCount = null } = capacity?.tier ?? {}
     const queueResult = (inserted: boolean) => ({
       mode: 'trigger' as const,
       billingScopeId,

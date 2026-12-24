@@ -1887,9 +1887,14 @@ describe('enqueuePendingExecution', () => {
         'rejects a resume without current entitlement (billed at admission=%s)',
         async (billed) => {
           getTriggerExecutionStateMock.mockResolvedValue(triggerEnabledState)
+          resolveServerExecutionBillingContextMock.mockRejectedValueOnce(
+            new Error('No active subscription')
+          )
           await expect(
             enqueuePendingExecution({
               ...checkpointAdmission,
+              workflowId: job.workflowId,
+              workspaceId: job.workspaceId,
               userId,
               continuation: true,
               billingContext: billed
@@ -1897,6 +1902,14 @@ describe('enqueuePendingExecution', () => {
                 : null,
             })
           ).rejects.toThrow('No active subscription')
+          expect(resolveServerExecutionBillingContextMock).toHaveBeenCalledWith(
+            expect.objectContaining({
+              actorUserId: userId,
+              workflowId: job.workflowId,
+              workspaceId: job.workspaceId,
+            }),
+            expect.objectContaining({ execute: txExecuteMock })
+          )
           expect(txInsertValuesMock).not.toHaveBeenCalled()
         }
       )
