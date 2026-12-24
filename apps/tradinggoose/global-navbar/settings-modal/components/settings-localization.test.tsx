@@ -19,6 +19,7 @@ import {
   type OrganizationWorkspaceRecord,
   organizationKeys,
   organizationMutationOptions,
+  useCurrentOrganizationAccessState,
   useOrganizationBilling,
 } from '@/hooks/queries/organization'
 import type { WorkspaceBillingOwner } from '@/hooks/queries/workspace'
@@ -116,7 +117,10 @@ vi.mock('@/hooks/queries/workspace', () => ({
 }))
 
 vi.mock('@/hooks/queries/public-billing-catalog', () => ({
-  usePublicBillingCatalog: () => ({ data: { publicTiers: mocks.publicTiers }, isLoading: false }),
+  usePublicBillingCatalog: () => ({
+    data: { publicTiers: mocks.publicTiers, billingEnabled: mocks.billingEnabled },
+    isLoading: false,
+  }),
 }))
 
 vi.mock('@/hooks/queries/private-tier-access', () => ({
@@ -144,11 +148,6 @@ describe('settings localization', () => {
   const onIntlError = vi.fn()
   const flush = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-  const teamSnapshot = () => ({
-    activeOrganization: mocks.team,
-    billingData: { data: { billingEnabled: mocks.billingEnabled } },
-  })
-
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.publicTiers = []
@@ -159,9 +158,7 @@ describe('settings localization', () => {
       mocks.active = organizationId
       return { data: mocks.team }
     })
-    vi.stubGlobal('fetch', async (url: string) =>
-      Response.json(url === '/api/billing?context=user' ? teamSnapshot().billingData : { data: [] })
-    )
+    vi.stubGlobal('fetch', async () => Response.json({ data: [] }))
     mocks.team = null
     mocks.active = null
     mocks.billingEnabled = true
@@ -187,7 +184,7 @@ describe('settings localization', () => {
 
   async function render(locale: LocaleCode, children: ReactNode) {
     await act(async () => {
-      queryClient.setQueryData(organizationKeys.lists(), teamSnapshot())
+      queryClient.setQueryData(organizationKeys.lists(), { activeOrganization: mocks.team })
       root.render(
         <NextIntlClientProvider
           locale={locale}
@@ -417,6 +414,35 @@ describe('settings localization', () => {
     }
   )
 
+  it('keeps team billing independent of the personal usage summary', async () => {
+    mocks.team = { ...designTeam, stripeCustomerId: 'cus_team' }
+    mocks.billingEnabled = false
+    mocks.billing = { organizationId: designTeam.id, billingEnabled: true, userRole: 'owner' }
+    queryClient.setQueryData(organizationKeys.billing(designTeam.id), mocks.billing)
+    const access = vi.fn()
+    function Settings() {
+      access(useCurrentOrganizationAccessState())
+      return <TeamManagement />
+    }
+    const request = vi.fn(async () => new Response(null, { status: 500 }))
+    vi.stubGlobal('fetch', request)
+    const queryKey = organizationKeys.lists()
+    queryClient.setQueryDefaults(queryKey, { retry: false })
+    await render('en', <Settings />)
+    await act(async () => queryClient.invalidateQueries({ queryKey }))
+    await flush()
+    expect(mocks.detail).toHaveBeenCalled()
+    expect(access).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        canOpenTeamSettings: true,
+        canManageOrganization: true,
+        canConfigureSso: false,
+      })
+    )
+    expect(request).not.toHaveBeenCalledWith('/api/billing?context=user', expect.anything())
+    expect(button('Manage team billing')).toBeVisible()
+  })
+
   it.each(['owner', 'admin', 'member'])(
     'keeps the blocked team warning visible for %s and restricts portal access to owners',
     async (role) => {
@@ -634,7 +660,12 @@ describe('settings localization', () => {
 
   it('keeps a private team plan pending, then shows the purchase error', async () => {
     mocks.team = designTeam
-    mocks.billing = { organizationId: designTeam.id, billingEnabled: true, billingInterval: 'year' }
+    mocks.billing = {
+      organizationId: designTeam.id,
+      billingEnabled: true,
+      billingInterval: 'year',
+      subscriptionTier: { ...plan, hasStripeMonthlyPriceId: true },
+    }
     const privateTier = {
       ...plan,
       id: 'private',
@@ -651,9 +682,10 @@ describe('settings localization', () => {
       throw new Error('Purchase refused')
     })
     await render('en', <TeamManagement />)
-    expect(container.querySelector('article h3')).toHaveTextContent('Private team')
-    expect(container.querySelector('article header')).toHaveTextContent('Custom')
-    const buy = container.querySelector<HTMLButtonElement>('article button')!
+    const card = container.querySelector('article:not([aria-current])')!
+    expect(card.querySelector('h3')).toHaveTextContent('Private team')
+    expect(card.querySelector('header')).toHaveTextContent('$0.00')
+    const buy = card.querySelector('button')!
     await act(async () => buy.click())
     expect(mocks.mutate).toHaveBeenCalledWith(
       mocks.privateTiers[0],
@@ -686,12 +718,6 @@ describe('settings localization', () => {
       }
       mocks.publicTiers = [plan]
       mocks.upgrade.mockResolvedValue({ data: { url: '#checkout' } })
-      const read = fetch
-      vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
-        url === '/api/organizations'
-          ? Response.json({ organizations: [{ id: designTeam.id, role: 'owner' }] })
-          : read(url, init)
-      )
       queryClient.setQueryDefaults(organizationKeys.lists(), { retry: false })
       pending = deferred<string>()
       queryClient.setQueryData(billing, 'old')

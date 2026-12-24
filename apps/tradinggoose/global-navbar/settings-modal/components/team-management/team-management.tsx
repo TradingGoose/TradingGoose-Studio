@@ -60,19 +60,14 @@ export function TeamManagement() {
         {copy('errors.loadFailed')}
       </p>
     )
-  const billingEnabled = list.data.billingData.data.billingEnabled === true
-  if (!organization) return <CreateTeam billingEnabled={billingEnabled} />
+  if (!organization) return <CreateTeam />
   return (
-    <ActiveTeam
-      key={organization.id}
-      organization={organization}
-      billingEnabled={billingEnabled}
-      purchaseSignal={purchaseSignal}
-    />
+    <ActiveTeam key={organization.id} organization={organization} purchaseSignal={purchaseSignal} />
   )
 }
 
-function CreateTeam({ billingEnabled }: { billingEnabled: boolean }) {
+function CreateTeam() {
+  const { data: catalog } = usePublicBillingCatalog()
   const { data: session } = useSession()
   const copy = useTranslations('workspace.settingsModal.team')
   const create = useMutation(organizationMutationOptions.createOrganization(useQueryClient()))
@@ -82,7 +77,7 @@ function CreateTeam({ billingEnabled }: { billingEnabled: boolean }) {
   const [slug, setSlug] = useState('')
   const [error, setError] = useState<string | null>(null)
   const { canCreateOrganization } = getOrganizationAccessState({
-    billingEnabled,
+    billingEnabled: catalog?.billingEnabled === true,
     hasOrganization: false,
     isOrganizationAdmin: false,
   })
@@ -111,11 +106,9 @@ function CreateTeam({ billingEnabled }: { billingEnabled: boolean }) {
 
 function ActiveTeam({
   organization,
-  billingEnabled,
   purchaseSignal,
 }: {
   organization: Organization
-  billingEnabled: boolean
   purchaseSignal: RefObject<AbortSignal | undefined>
 }) {
   const { data: session } = useSession()
@@ -230,13 +223,12 @@ function ActiveTeam({
     enterprisePlaceholder: publicBillingCatalog?.enterprisePlaceholder ?? null,
   })
   const canManageBilling =
-    billingEnabled &&
     isOrganizationOwner &&
     organizationBillingPayload?.billingEnabled &&
     organizationBillingPayload.userRole === 'owner'
   const canShowOrganizationPlans =
     canManageBilling && !isLoadingPublicBillingCatalog && !access.query.isLoading
-  const billingDisabled = !billingEnabled || organizationBillingPayload?.billingEnabled === false
+  const billingDisabled = organizationBillingPayload?.billingEnabled === false
 
   useEffect(() => {
     if (session?.user?.id && adminOrOwner) {

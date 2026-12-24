@@ -41,9 +41,8 @@ export function WorkspaceBillingOwnerEditor({
   const { data: organizations } = useOrganizations({ enabled: !teamId })
   const activeOrganization = organizations?.activeOrganization
   const organizationId = teamId ?? activeOrganization?.id ?? ''
-  const { data, isError, isPlaceholderData } = useOrganizationBilling(organizationId)
-  const billing =
-    !isError && !isPlaceholderData && data?.organizationId === organizationId ? data : null
+  const { data, isError } = useOrganizationBilling(organizationId)
+  const billing = !isError && data?.organizationId === organizationId ? data : null
   const [error, setError] = useState<string | null>(null)
   const changeLockRef = useRef(false)
   const queryClient = useQueryClient()

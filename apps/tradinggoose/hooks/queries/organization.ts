@@ -2,6 +2,7 @@ import { mutationOptions, type QueryClient, useQuery } from '@tanstack/react-que
 import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getOrganizationAccessState } from '@/lib/organization/access'
+import { usePublicBillingCatalog } from '@/hooks/queries/public-billing-catalog'
 import { workspaceKeys } from '@/hooks/queries/workspace'
 import { refreshWorkspaceAccess } from '@/hooks/use-workspace-permissions'
 import type { LocaleCode } from '@/i18n/utils'
@@ -36,11 +37,8 @@ export function useOrganizations(options?: { enabled?: boolean }) {
     queryFn: async ({ signal }) => {
       const fetchOptions = { signal }
       const readActive = () => client.organization.getFullOrganization({ fetchOptions })
-      const [billing, team] = await Promise.all([
-        fetch('/api/billing?context=user', { signal }),
-        readActive(),
-      ])
-      if (!billing.ok || team.error) throw new Error('Failed to fetch organization')
+      const team = await readActive()
+      if (team.error) throw new Error('Failed to fetch organization')
       let activeOrganization = team.data
       // Membership is account-wide, but creation activates only the creating session.
       if (!activeOrganization) {
@@ -56,7 +54,7 @@ export function useOrganizations(options?: { enabled?: boolean }) {
           activeOrganization = details.data
         }
       }
-      return { activeOrganization, billingData: await billing.json() }
+      return { activeOrganization }
     },
     enabled: options?.enabled ?? true,
     staleTime: (query) => (query.state.data?.activeOrganization ? 30 * 1000 : 0),
@@ -92,6 +90,7 @@ export function useOrganizationBilling(orgId: string) {
 
 export function useCurrentOrganizationAccessState(options?: { enabled?: boolean }) {
   const { data: organizationsData } = useOrganizations(options)
+  const { data: catalog } = usePublicBillingCatalog()
   const activeOrganizationId = organizationsData?.activeOrganization?.id ?? ''
   const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId)
   const activeOrganizationBilling =
@@ -99,12 +98,14 @@ export function useCurrentOrganizationAccessState(options?: { enabled?: boolean 
       ? organizationBillingData
       : null
   const organizationRole = activeOrganizationBilling?.userRole
-  const billingEnabled = organizationsData?.billingData.data.billingEnabled === true
+  const billingEnabled = catalog?.billingEnabled === true
 
   return {
     billingEnabled,
     ...getOrganizationAccessState({
-      billingEnabled,
+      billingEnabled: activeOrganizationId
+        ? activeOrganizationBilling?.billingEnabled !== false
+        : Boolean(organizationsData) && billingEnabled,
       hasOrganization: Boolean(activeOrganizationId),
       isOrganizationAdmin: organizationRole === 'owner' || organizationRole === 'admin',
       organizationTier: activeOrganizationBilling?.subscriptionTier,
