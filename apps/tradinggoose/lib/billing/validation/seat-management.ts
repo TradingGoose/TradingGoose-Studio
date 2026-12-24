@@ -63,16 +63,10 @@ export async function getOrganizationSeatInfo(organizationId: string) {
   return (await readOrganizationSeats(organizationId))?.seatInfo ?? null
 }
 
-export async function validateBulkInvitations(
+export async function readMembershipReservations(
   organizationId: string,
-  emailList: string[],
-  store: Pick<typeof db, 'select'> = db
+  store: Pick<typeof db, 'select'>
 ) {
-  const normalized = emailList.map((email) => email.trim().toLowerCase())
-  const uniqueEmails = [...new Set(normalized)]
-  const validEmails = uniqueEmails.filter((email) => quickValidateEmail(email).isValid)
-  const duplicateEmails = normalized.filter((email, index) => normalized.indexOf(email) !== index)
-
   const existingMembers = await store
     .select({ userEmail: user.email })
     .from(member)
@@ -91,6 +85,23 @@ export async function validateBulkInvitations(
       .map((i) => i.email.toLowerCase())
       .filter((email) => !existingEmails.has(email))
   )
+  const remaining = ORGANIZATION_MEMBERSHIP_LIMIT - existingMembers.length - pendingEmails.size
+  return { existingEmails, pendingEmails, remaining }
+}
+
+export async function validateBulkInvitations(
+  organizationId: string,
+  emailList: string[],
+  store: Pick<typeof db, 'select'> = db
+) {
+  const normalized = emailList.map((email) => email.trim().toLowerCase())
+  const uniqueEmails = [...new Set(normalized)]
+  const validEmails = uniqueEmails.filter((email) => quickValidateEmail(email).isValid)
+  const duplicateEmails = normalized.filter((email, index) => normalized.indexOf(email) !== index)
+  const { existingEmails, pendingEmails, remaining } = await readMembershipReservations(
+    organizationId,
+    store
+  )
   const finalEmailsToInvite = validEmails.filter(
     (email) => !existingEmails.has(email) && !pendingEmails.has(email)
   )
@@ -99,8 +110,7 @@ export async function validateBulkInvitations(
   const reason =
     billingEnabled && !(await getOrganizationSubscription(organizationId, store))
       ? 'No active subscription found'
-      : existingMembers.length + pendingEmails.size + finalEmailsToInvite.length >
-          ORGANIZATION_MEMBERSHIP_LIMIT
+      : finalEmailsToInvite.length > remaining
         ? `Team membership is limited to ${ORGANIZATION_MEMBERSHIP_LIMIT} members`
         : undefined
 

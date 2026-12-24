@@ -6,6 +6,7 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { APIError } from 'better-auth/api'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
 import { handleNewUser } from '@/lib/billing/core/usage'
+import { readMembershipReservations } from '@/lib/billing/validation/seat-management'
 import {
   type OrganizationTransaction,
   withSubscriptionAdmission,
@@ -57,20 +58,13 @@ export function authDatabase(options: BetterAuthOptions): DBAdapter {
         const source = (await hasRequestState()) ? await ssoAdmission.get() : null
         if (!source || source.organizationId !== organizationId || source.userId !== userId)
           return writer.create(input)
-        if (
-          await writer.findOne({
-            model: 'invitation',
-            where: [
-              { field: 'organizationId', value: organizationId },
-              { field: 'email', value: source.email.toLowerCase() },
-              { field: 'status', value: 'pending' },
-              { field: 'expiresAt', value: new Date(), operator: 'gt' },
-            ],
-          })
-        ) {
+        const { pendingEmails, remaining } = await readMembershipReservations(organizationId, tx)
+        if (pendingEmails.has(source.email.toLowerCase())) {
           throw new APIError('CONFLICT', { message: 'Accept your pending organization invitation' })
         }
         await requireOrganizationSsoEnabled(organizationId, tx)
+        if (remaining < 1)
+          throw new APIError('FORBIDDEN', { message: 'No unreserved organization seats remain' })
         // SSO creates through the adapter. Bind the native member hook to this admission transaction.
         const { createProfileAuth } = await import('@/lib/auth')
         return runWithAdapter(writer as Parameters<typeof runWithAdapter>[0], () =>

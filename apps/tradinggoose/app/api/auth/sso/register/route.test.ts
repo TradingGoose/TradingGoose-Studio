@@ -9,6 +9,7 @@ import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { organization } from 'better-auth/plugins'
+import { drizzle } from 'drizzle-orm/pg-proxy'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -43,8 +44,14 @@ vi.mock('@tradinggoose/db', async () => ({
   db: { transaction: (write: (tx: object) => unknown) => write({}) },
 }))
 vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
-vi.mock('@/lib/organization/admission', () => ({
-  withSubscriptionAdmission: (_target: unknown, callback: (tx: object) => unknown) => callback({}),
+vi.mock('@/lib/organization/admission', async (original) => ({
+  ...(await original<typeof import('@/lib/organization/admission')>()),
+  withSubscriptionAdmission: (_target: unknown, callback: (tx: object) => unknown) =>
+    callback(
+      drizzle(async (sql) => ({
+        rows: sql.includes('from "member"') ? [['owner@example.com']] : [],
+      }))
+    ),
 }))
 
 vi.mock('@/lib/auth', () => ({

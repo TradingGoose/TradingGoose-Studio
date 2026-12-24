@@ -344,8 +344,25 @@ describe('managed OAuth through the auth handler', () => {
 function selectRows(read: (id: unknown, user: unknown) => unknown) {
   return () => ({
     from: () => ({
+      innerJoin() {
+        return this
+      },
       where(statement: SQL) {
-        const [id, user] = new PgDialect().sqlToQuery(statement).params
+        const {
+          sql,
+          params: [id, user, after],
+        } = new PgDialect().sqlToQuery(statement)
+        if (sql.includes('"member"."organization_id"') && !user)
+          return tables.member
+            .filter((m) => m.organizationId === id)
+            .map((m) => ({ userEmail: `${m.userId}@example.test` }))
+        if (sql.includes('"invitation"."expires_at"'))
+          return tables.invitation.filter(
+            (i) =>
+              i.organizationId === id &&
+              i.status === user &&
+              Number(i.expiresAt) > Date.parse(String(after))
+          )
         return { limit: () => read(id, user) }
       },
     }),
@@ -839,6 +856,7 @@ describe('Organization and SSO access', () => {
   it.each([
     'ineligible',
     'full',
+    'reserved',
     'member elsewhere',
     'member elsewhere without billing',
     'eligible',
@@ -861,10 +879,17 @@ describe('Organization and SSO access', () => {
         tables.member.push({ id: 'member-b', organizationId: 'org-b', userId, role: 'admin' })
       }
       tables.organization.push({ id: organizationId, name: 'SSO', slug: 'sso' })
-      if (scenario === 'full') {
-        for (let i = 0; i < 50; i++)
+      if (scenario === 'full' || scenario === 'reserved') {
+        for (let i = 0; i < (scenario === 'full' ? 50 : 49); i++)
           tables.member.push({ id: String(i), organizationId, userId: String(i), role: 'member' })
       }
+      if (scenario === 'reserved')
+        tables.invitation.push({
+          organizationId,
+          email: 'invited@example.test',
+          status: 'pending',
+          expiresAt: new Date(Date.now() + 60_000),
+        })
       const previousMembers = [...tables.member]
       vi.mocked(getBillingGateState).mockResolvedValue({
         billingEnabled: scenario !== 'member elsewhere without billing',

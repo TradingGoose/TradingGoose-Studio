@@ -3,6 +3,7 @@ import { betterAuth } from 'better-auth'
 import { organization } from 'better-auth/plugins'
 import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
+import { drizzle } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { authDatabase } from '@/lib/auth/database'
@@ -139,6 +140,16 @@ it('reuses the same membership and rejects a second organization', async () => {
 
 it('preserves a pending invitation before using native SSO membership admission', async () => {
   const { adapter } = await auth.$context
+  const seats = drizzle(async (query, params) => {
+    if (query.includes('from "member"'))
+      return { rows: Array.from({ length: 49 }, (_, i) => [`member${i}@example.test`]) }
+    expect(query).toContain('"invitation"."expires_at" > $3')
+    expect(params.slice(0, 2)).toEqual(['org', 'pending'])
+    return {
+      rows: tables.invitation.filter((i) => Number(i.expiresAt) > Date.now()).map((i) => [i.email]),
+    }
+  })
+  transaction.mockImplementation((write) => write({ execute, select: seats.select.bind(seats) }))
   const identity = { organizationId: 'org', userId: 'user', email: 'user@example.test' }
   const provision = () =>
     runWithRequestState(new WeakMap(), async () => {
@@ -155,8 +166,10 @@ it('preserves a pending invitation before using native SSO membership admission'
     expiresAt: new Date(Date.now() + 60_000),
   })
   await expect(provision()).rejects.toMatchObject({ status: 'CONFLICT' })
+  tables.invitation[0].email = 'reserved@example.test'
+  await expect(provision()).rejects.toMatchObject({ status: 'FORBIDDEN' })
   expect(addMember).not.toHaveBeenCalled()
-  tables.invitation.length = 0
+  tables.invitation[0].expiresAt = new Date(0)
   await provision()
   expect(addMember).toHaveBeenCalledExactlyOnceWith({
     body: { organizationId: 'org', userId: 'user', role: 'member' },
