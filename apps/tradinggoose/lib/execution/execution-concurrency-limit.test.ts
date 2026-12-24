@@ -1,12 +1,9 @@
 /** @vitest-environment node */
+import { db } from '@tradinggoose/db'
 import { getTableName, type SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
-import {
-  decrementStorageUsage,
-  getUserStorageUsage,
-  incrementStorageUsage,
-} from '@/lib/billing/storage'
+import { getUserStorageUsage, lockStorageWorkspace } from '@/lib/billing/storage'
 import { accrueUserUsageCost } from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
@@ -31,6 +28,9 @@ vi.mock('@/lib/environment', async (original) => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    transaction(run: (tx: unknown) => unknown) {
+      return run(this)
+    },
     update: (table: Parameters<typeof getTableName>[0]) => ({
       set: ({ storageUsedBytes }: { storageUsedBytes: SQL }) => ({
         where: (predicate: SQL) => {
@@ -57,6 +57,7 @@ vi.mock('@tradinggoose/db', () => ({
           return q
         },
         limit: async () => [f.row],
+        for: async () => [f.row],
       }
       return q
     },
@@ -258,8 +259,11 @@ it.each(['individual', 'pooled', 'personal'])(
       ? { table: 'user_stats', ids: ['A'] }
       : { table: 'organization', ids: ['team'] }
     expect(await getUserStorageUsage('B', 'ws')).toBe(14)
-    await incrementStorageUsage('B', 5, 'ws')
-    await decrementStorageUsage('A', 5, 'ws')
+    await db.transaction(async (tx) => {
+      const track = await lockStorageWorkspace(tx, 'ws')
+      await track(5)
+      await track(-5)
+    })
     expect(f.reads).toEqual([payer])
     expect(f.writes).toEqual([
       { ...payer, delta: 5 },

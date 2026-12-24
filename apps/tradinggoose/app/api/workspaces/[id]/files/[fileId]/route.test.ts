@@ -59,6 +59,9 @@ function predicate(table: string, condition: SQL, operation: string) {
 }
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    transaction(run: (tx: unknown) => unknown) {
+      return run(this)
+    },
     select: () => ({
       from: (table: Parameters<typeof getTableName>[0]) => ({
         where: (condition: SQL) => ({
@@ -75,14 +78,15 @@ vi.mock('@tradinggoose/db', () => ({
       }),
     }),
     delete: (table: Parameters<typeof getTableName>[0]) => ({
-      where: async (condition: SQL) => predicate(getTableName(table), condition, 'delete'),
+      where: (condition: SQL) => ({
+        returning: async () => predicate(getTableName(table), condition, 'delete'),
+      }),
     }),
   },
 }))
 vi.mock('@/lib/auth', () => ({ getSession: state.session }))
 vi.mock('@/lib/billing/storage', () => ({
-  decrementStorageUsage: state.decrement,
-  incrementStorageUsage: vi.fn(),
+  lockStorageWorkspace: async () => state.decrement,
   checkStorageQuota: vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
@@ -169,7 +173,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
         expect.objectContaining({ operation: 'delete', params: [fileId, workspaceId] }),
       ])
       expect(state.rows).toEqual([])
-      expect(state.decrement).toHaveBeenCalledExactlyOnceWith('original-uploader', 70, workspaceId)
+      expect(state.decrement).toHaveBeenCalledExactlyOnceWith(-70)
     }
   )
   it('allows a current workspace owner without manufacturing a permission row', async () => {

@@ -86,7 +86,7 @@ function resolveBillingUserId(params: {
   throw new Error('Organization execution requires an actor')
 }
 
-const billingOwnerColumns = () => ({
+export const billingOwnerColumns = () => ({
   billingOwnerType: workspace.billingOwnerType,
   billingOwnerUserId: workspace.billingOwnerUserId,
   billingOwnerOrganizationId: workspace.billingOwnerOrganizationId,

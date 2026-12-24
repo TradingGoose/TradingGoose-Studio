@@ -4,36 +4,37 @@
  * Only tracks when billing is enabled
  */
 
-import { db } from '@tradinggoose/db'
+import type { db } from '@tradinggoose/db'
 import {
   document,
   knowledgeBase,
   organization,
   userStats,
+  workspace,
   workspaceFile,
 } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
+import { billingOwnerColumns } from '@/lib/billing/workspace-billing'
 import type { OrganizationTransaction } from '@/lib/organization/admission'
-import type { WorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
+import {
+  serializeWorkspaceBillingOwner,
+  type WorkspaceBillingOwner,
+} from '@/lib/workspaces/billing-owner'
 
-export function incrementStorageUsage(userId: string, bytes: number, workspaceId?: string | null) {
-  return changeStorageUsage(userId, bytes, workspaceId)
-}
-
-export function decrementStorageUsage(userId: string, bytes: number, workspaceId?: string | null) {
-  return changeStorageUsage(userId, -bytes, workspaceId)
-}
-
-async function changeStorageUsage(userId: string, delta: number, workspaceId?: string | null) {
-  if (!(await isBillingEnabledForRuntime())) return
-
-  const { billingOwner } = await resolveWorkspaceBillingContext({
-    workspaceId,
-    actorUserId: userId,
-  })
-  await adjust(db, billingOwner, delta)
+// Transfers take FOR UPDATE before counting the workspace. Hold its payer through the same commit
+// as the file/document write, without serializing unrelated writers on this workspace.
+export async function lockStorageWorkspace(tx: OrganizationTransaction, workspaceId: string) {
+  const [row] = await tx
+    .select(billingOwnerColumns())
+    .from(workspace)
+    .where(eq(workspace.id, workspaceId))
+    .for('key share')
+  if (!row) throw new Error('Workspace not found')
+  return async (delta: number) => {
+    if (delta && (await isBillingEnabledForRuntime(tx)))
+      await adjust(tx, serializeWorkspaceBillingOwner(row), delta)
+  }
 }
 
 async function adjust(

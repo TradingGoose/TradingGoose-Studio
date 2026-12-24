@@ -6,11 +6,7 @@
 import { db } from '@tradinggoose/db'
 import { workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import {
-  checkStorageQuota,
-  decrementStorageUsage,
-  incrementStorageUsage,
-} from '@/lib/billing/storage'
+import { checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
@@ -88,23 +84,30 @@ export async function uploadWorkspaceFile(
 
     logger.info(`Upload returned key: ${uploadResult.key}`)
 
-    await db.insert(workspaceFile).values({
-      id: fileId,
-      workspaceId,
-      name: fileName,
-      key: uploadResult.key, // This is what actually got stored in S3
-      size: fileBuffer.length,
-      type: contentType,
-      uploadedBy: userId,
-      uploadedAt: new Date(),
-    })
-
-    logger.info(`Successfully uploaded workspace file: ${fileName} with key: ${uploadResult.key}`)
-
     try {
-      await incrementStorageUsage(userId, fileBuffer.length, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
+      await db.transaction(async (tx) => {
+        const track = await lockStorageWorkspace(tx, workspaceId)
+        await tx.insert(workspaceFile).values({
+          id: fileId,
+          workspaceId,
+          name: fileName,
+          key: uploadResult.key,
+          size: fileBuffer.length,
+          type: contentType,
+          uploadedBy: userId,
+          uploadedAt: new Date(),
+        })
+        await track(fileBuffer.length)
+      })
+    } catch (error) {
+      // A lost commit acknowledgement must not remove a published file.
+      const [stored] = await db
+        .select({ id: workspaceFile.id })
+        .from(workspaceFile)
+        .where(eq(workspaceFile.key, uploadResult.key))
+        .limit(1)
+      if (!stored) await deleteFile({ key: uploadResult.key, context: 'workspace' })
+      throw error
     }
 
     const { getServePathPrefix } = await import('@/lib/uploads')
@@ -222,15 +225,14 @@ export async function deleteWorkspaceFile(
 
     await deleteFile({ key: fileRecord.key, context: 'workspace' })
 
-    await db
-      .delete(workspaceFile)
-      .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-
-    try {
-      await decrementStorageUsage(fileRecord.uploadedBy, fileRecord.size, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
-    }
+    await db.transaction(async (tx) => {
+      const track = await lockStorageWorkspace(tx, workspaceId)
+      const [deleted] = await tx
+        .delete(workspaceFile)
+        .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
+        .returning({ size: workspaceFile.size })
+      if (deleted) await track(-deleted.size)
+    })
 
     logger.info(`Successfully deleted workspace file: ${fileRecord.name}`)
   } catch (error) {
