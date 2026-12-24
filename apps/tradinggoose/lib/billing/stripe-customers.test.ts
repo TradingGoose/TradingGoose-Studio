@@ -89,6 +89,45 @@ describe('native subscription lifecycle', () => {
     expectPersonalBalance('0', '7')
   })
 
+  it.each([true, false])(
+    'restores the same paid period after unpaid recovery (PAYG %s)',
+    async (payg) => {
+      const { native, created, completed, sub } = await checkoutFixture('user', payg)
+      f.threshold = 0
+      await native.expectDelivery(completed)
+      ledger('user').customUsageLimit = '37'
+      const charge = async (cost: number, isCopilotCharge = false) =>
+        accrueUserUsageCost({
+          userId: 'user_123',
+          billingContext: await personalContext(),
+          cost,
+          isCopilotCharge,
+          reason: 'usage',
+        })
+      await charge(15, true)
+      const issued = payg ? 1500 : 500
+      expect(invoiceAmounts()).toEqual([issued])
+      sub.status = 'unpaid'
+      await native.expectDelivery(updateEvent(created))
+      expect(contract()).toMatchObject({ stripeSubscriptionId: null, billingInterval: null })
+      expect(ledger('user').customUsageLimit).toBe('7')
+      if (!payg) await charge(1)
+      sub.status = 'active'
+      const recovery = updateEvent(created)
+      await native.expectDelivery([recovery, recovery])
+      expectPersonalBalance('15', payg ? '7' : '6')
+      expect(ledger('user')).toMatchObject({
+        customUsageLimit: '37',
+        currentPeriodCopilotCost: '15',
+        billedOverageThisPeriod: String(issued / 100),
+      })
+      await charge(2)
+      expect(invoiceAmounts()).toEqual([issued, 200])
+      expect(f.invoice.mock.calls[1][1]).not.toEqual(f.invoice.mock.calls[0][1])
+      expect(f.mail).toHaveBeenCalledOnce()
+    }
+  )
+
   it.each([true, false])('retries final usage on a restored default (PAYG %s)', async (payg) => {
     const { native, created, completed } = await checkoutFixture('user', payg)
     await native.expectDelivery(completed)
@@ -401,6 +440,30 @@ describe('native subscription lifecycle', () => {
       metadata: { usageSubscription: { seats: quantity } },
     })
   })
+
+  it.each([false, true])(
+    'reconciles removals while unpaid on recovery (new period %s)',
+    async (renew) => {
+      const { native, sub, value } = await creation('organization')
+      const item = sub.items.data[0]
+      item.quantity = 2
+      await native.expectDelivery(value)
+      sub.status = 'unpaid'
+      await native.expectDelivery(updateEvent(value))
+      await removeMember(native.headers, 'mc')
+      expect(f.tables.member).toHaveLength(1)
+      expect(f.updateSubscription).not.toHaveBeenCalled()
+      if (renew) {
+        item.current_period_start = item.current_period_end
+        item.current_period_end += 2_592_000
+      }
+      sub.status = 'active'
+      const recovery = updateEvent(value)
+      await native.expectDelivery([recovery, recovery])
+      expect(f.updateSubscription.mock.calls).toEqual([seatUpdate(sub.id, item.id, 1)])
+      expect(contract()).toMatchObject({ seats: 1, metadata: { usageSubscription: { seats: 1 } } })
+    }
+  )
 
   function pendingInvitation() {
     const user = f.tables.user[0]
@@ -949,6 +1012,26 @@ describe('authenticated native actions', () => {
     f.stripeSubscriptions = [stripeObject(ended)]
     expect((await native.removeTeam()).status).toBe(200)
   })
+
+  it.each([false, true])(
+    'protects a payable first invoice without open Checkout (bound %s)',
+    async (bound) => {
+      const { native, sub, value } = await creation('organization')
+      sub.status = 'incomplete'
+      f.stripeSubscriptions = [sub]
+      if (bound) await native.expectDelivery(value)
+      expect((await native.removeTeam()).status).toBe(409)
+      expect(f.tables.organization).toHaveLength(1)
+      if (bound) {
+        sub.status = 'active'
+        await native.expectDelivery(updateEvent(value))
+        expectNativeSubscription('organization', sub)
+      } else {
+        sub.status = 'incomplete_expired'
+        expect((await native.removeTeam()).status).toBe(200)
+      }
+    }
+  )
 
   it('keeps the team until its own outstanding Checkout expires', async () => {
     const { native } = await checkoutFixture('organization')

@@ -280,7 +280,7 @@ function store(read: () => Tables, scope: string) {
           else if (table === 'organization')
             expect(['update', 'no key update', 'share']).toContain(mode)
           else expect(mode).toBe('update')
-          expect(f.held).toBe(true)
+          expect(scope).toBe('transaction')
           f.events.push(table === 'subscription' ? 'read-subscription' : 'read-canonical')
           const result = rows()
           if (
@@ -684,9 +684,12 @@ vi.mock('stripe', async (original) => {
       webhooks = { constructEventAsync: f.verify }
       subscriptions = {
         retrieve: f.retrieve,
-        list: ({ customer }: Row) => {
-          const data = f.stripeSubscriptions.filter((sub) => sub.customer === customer)
-          return Object.assign(Promise.resolve({ data }), {
+        list: ({ customer, status, limit }: Row) => {
+          const data = f.stripeSubscriptions.filter(
+            (sub) =>
+              sub.customer === customer && (!status || status === 'all' || sub.status === status)
+          )
+          return Object.assign(Promise.resolve({ data: data.slice(0, limit) }), {
             [Symbol.asyncIterator]: async function* () {
               yield* data
             },

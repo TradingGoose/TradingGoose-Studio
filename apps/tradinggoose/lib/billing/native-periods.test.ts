@@ -100,12 +100,17 @@ describe('signed native subscription creation', () => {
     const live = structuredClone(sub)
     const item = live.items.data[0]
     item.quantity = 3
+    firstTier().yearlyPriceUsd = '490'
     item.price.id = 'price_yearly'
     item.price.recurring!.interval = 'year'
     f.retrieve.mockResolvedValueOnce(live)
     await native.expectDelivery([value, value])
     expectNativeSubscription('organization', live)
     expect(contract().billingInterval).toBe('year')
+    expect((await (await teamReport()).json()).data).toMatchObject({
+      billingInterval: 'year',
+      seatPriceUsd: 490,
+    })
     expect(contract().metadata.usageSubscription.seats).toBe(3)
     expect(recipients()).toEqual(welcomeRecipients('organization'))
   })
@@ -230,7 +235,14 @@ async function activation(source: Activation, owner: Owner) {
 
 it('keeps receipts and rotated private tier codes out of personal billing', async () => {
   const { native, value, sub } = await creation('user')
-  Object.assign(firstTier(), { isPublic: false, accessCode: 'private-before' })
+  Object.assign(firstTier(), {
+    isPublic: false,
+    accessCode: 'private-before',
+    yearlyPriceUsd: '490',
+  })
+  const item = sub.items.data[0]
+  item.price.id = 'price_yearly'
+  item.price.recurring!.interval = 'year'
   await native.expectDelivery(value)
   firstTier().accessCode = 'private-after'
   renew(sub.items.data[0])
@@ -242,6 +254,11 @@ it('keeps receipts and rotated private tier codes out of personal billing', asyn
   const response = await getBilling(new NextRequest('http://localhost/api/billing?context=user'))
   expect(response.status).toBe(200)
   const payload = await response.json()
+  expect(payload.data).toMatchObject({
+    billingInterval: 'year',
+    basePrice: 490,
+    totalProjected: 490,
+  })
   expect(payload.data.tier).toMatchObject({ id: 'tier_personal', isPublic: false })
   expect(payload.data).not.toHaveProperty('metadata')
   expect(JSON.stringify(payload)).not.toMatch(/accessCode|private-before|private-after/)
@@ -866,6 +883,31 @@ describe('verified invoice payments', () => {
     f.events = []
     return { ...purchase, bill: invoice(purchase.sub) }
   }
+
+  it.each([true, false])(
+    'handles first team invoice events without a prior ledger (failure first %s)',
+    async (failure) => {
+      const { native, value, sub } = await creation('organization')
+      f.tables.organization_billing_ledger = []
+      sub.status = 'incomplete'
+      await native.expectDelivery(value)
+      const bill = invoice(sub, { billing_reason: 'subscription_create' })
+      if (failure) {
+        await native.expectDelivery([failed(bill), failed(bill)])
+        expect(ledger('organization').billingBlocked).toBe(true)
+        expect(f.mail).toHaveBeenCalledOnce()
+      }
+      await native.expectDelivery([voided(bill), voided(bill), failed(bill)])
+      expect(f.tables.organization_billing_ledger).toHaveLength(1)
+      expect(ledger('organization')).toMatchObject({
+        billingBlocked: false,
+        currentPeriodCost: '0',
+      })
+      expect(payments()[0].outcome).toBe('void')
+      expect(contract().metadata.usageSubscription).toBeUndefined()
+      expect(f.mail).toHaveBeenCalledTimes(failure ? 1 : 0)
+    }
+  )
 
   it('clears a void initial invoice after an incomplete Checkout expires', async () => {
     const { native, completed, sub, created } = await checkoutFixture()
@@ -1521,6 +1563,52 @@ it('restores a default before cancellation delivery for a separate paid row', as
 
 vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn(), uploadFile: vi.fn() }))
 
+it.each(['user_012', 'user_234'])(
+  'checks personal admin %s capacity in payer lock order',
+  async (recipient) => {
+    const { userId } = await paidContract('user')
+    const capacity = 1024 ** 3
+    firstTier().storageLimitGb = 1
+    f.tables.workspace = [
+      {
+        id: 'ws',
+        ownerId: userId,
+        billingOwnerType: 'user',
+        billingOwnerUserId: userId,
+        billingOwnerOrganizationId: null,
+      },
+    ]
+    f.tables.permissions = [
+      { userId: recipient, entityType: 'workspace', entityId: 'ws', permissionType: 'admin' },
+    ]
+    f.tables.workspace_file = [{ workspaceId: 'ws', size: 80 }]
+    f.tables.subscription.push(
+      personalSubscription(firstTier(), {
+        id: 'recipient',
+        referenceId: recipient,
+        status: 'active',
+      })
+    )
+    ledger('user').storageUsedBytes = 180
+    f.tables.user_stats.push({ userId: recipient, storageUsedBytes: capacity - 79 })
+    const move = () =>
+      updateWorkspaceBillingOwner({
+        workspaceId: 'ws',
+        workspaceOwnerId: userId,
+        actingUserId: userId,
+        sourceOrganizationId: null,
+        billingOwner: { type: 'user', userId: recipient },
+      })
+    const balances = () => f.tables.user_stats.map((row) => row.storageUsedBytes)
+    await expect(move()).rejects.toThrow('Storage limit exceeded')
+    expect(balances()).toEqual([180, capacity - 79])
+    expect(f.tables.workspace[0].billingOwnerUserId).toBe(userId)
+    f.tables.user_stats[1].storageUsedBytes--
+    await move()
+    expect(balances()).toEqual([100, capacity])
+  }
+)
+
 it.each(['pooled', 'individual'] as const)(
   'keeps other storage intact through %s team transfer, release and deletion',
   async (scope) => {
@@ -1575,7 +1663,11 @@ it.each(['pooled', 'individual'] as const)(
     f.billingEnabled = true
     await change(false)
     expect(balances()).toEqual([80, 100])
+    // A team can always release to the original owner, even if that user is over quota.
+    f.tables.user_stats[0].storageUsedBytes = 1024 ** 3
     await change(true)
+    expect(balances()).toEqual([0, 1024 ** 3 + 80])
+    f.tables.user_stats[0].storageUsedBytes = 180
     await deleteWorkspaceFile('ws', 'file', 'user_123')
     expect(deleteFile).toHaveBeenCalledExactlyOnceWith({ key: 'ws/file', context: 'workspace' })
     expect(f.tables.workspace_file.map((file) => file.id)).toEqual(['other'])
