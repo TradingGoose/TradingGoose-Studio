@@ -1,7 +1,12 @@
 /** @vitest-environment jsdom */
 
 import { act, cloneElement, type ReactNode } from 'react'
-import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from '@tanstack/react-query'
 import { NextIntlClientProvider } from 'next-intl'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -33,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   active: null as string | null,
   billingEnabled: true,
   detail: vi.fn(),
+  list: vi.fn(),
+  setActive: vi.fn(),
   upgrade: vi.fn(),
   create: vi.fn(),
   billed: null as { organizationId: string; workspaces: OrganizationWorkspaceRecord[] } | null,
@@ -52,6 +59,8 @@ vi.mock('@/lib/auth-client', () => ({
     subscription: { billingPortal: mocks.portal },
     organization: {
       getFullOrganization: mocks.detail,
+      list: mocks.list,
+      setActive: mocks.setActive,
       create: mocks.create,
     },
   },
@@ -145,6 +154,11 @@ describe('settings localization', () => {
     mocks.publicTiers = []
     mocks.privateTiers = []
     mocks.detail.mockImplementation(async () => ({ data: mocks.team }))
+    mocks.list.mockImplementation(async () => ({ data: mocks.team ? [mocks.team] : [] }))
+    mocks.setActive.mockImplementation(async ({ organizationId }) => {
+      mocks.active = organizationId
+      return { data: mocks.team }
+    })
     vi.stubGlobal('fetch', async (url: string) =>
       Response.json(url === '/api/billing?context=user' ? teamSnapshot().billingData : { data: [] })
     )
@@ -365,6 +379,43 @@ describe('settings localization', () => {
   }
 
   const withRole = (role: string) => designTeam.members!.map((member) => ({ ...member, role }))
+
+  it.each(['success', 'activation denied', 'team changed'])(
+    'discovers a membership created in another session (%s)',
+    async (outcome) => {
+      const queryKey = organizationKeys.lists()
+      queryClient.setQueryDefaults(queryKey, { retry: false, refetchOnWindowFocus: false })
+      await render('en', <TeamManagement />)
+      const create = getClientMessages('en').workspace.settingsModal.team.createTeamWorkspace
+      expect(button(create)).toBeDefined()
+      mocks.team = designTeam
+      mocks.detail.mockImplementation(async () => ({
+        data: mocks.active
+          ? { ...designTeam, id: outcome === 'team changed' ? 'other' : mocks.active }
+          : null,
+      }))
+      if (outcome === 'activation denied')
+        mocks.setActive.mockResolvedValueOnce({ error: { status: 403 } })
+      await act(async () => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(undefined)
+      })
+      await flush()
+      expect(button(create)).toBeUndefined()
+      if (outcome === 'success') {
+        expect(container).toHaveTextContent(designTeam.name)
+        expect(useOrganizationBilling).toHaveBeenCalledWith(designTeam.id)
+        await act(async () => queryClient.invalidateQueries({ queryKey }))
+      } else {
+        expect(container.querySelector('[role="alert"]')).toBeVisible()
+        expect(useOrganizationBilling).not.toHaveBeenCalled()
+      }
+      expect(mocks.setActive).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ organizationId: designTeam.id })
+      )
+      expect(mocks.create).not.toHaveBeenCalled()
+    }
+  )
 
   it.each(['owner', 'admin', 'member'])(
     'keeps the blocked team warning visible for %s and restricts portal access to owners',

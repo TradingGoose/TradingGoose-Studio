@@ -34,15 +34,33 @@ export function useOrganizations(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: organizationKeys.lists(),
     queryFn: async ({ signal }) => {
+      const fetchOptions = { signal }
+      const readActive = () => client.organization.getFullOrganization({ fetchOptions })
       const [billing, team] = await Promise.all([
         fetch('/api/billing?context=user', { signal }),
-        client.organization.getFullOrganization({ fetchOptions: { signal } }),
+        readActive(),
       ])
       if (!billing.ok || team.error) throw new Error('Failed to fetch organization')
-      return { activeOrganization: team.data, billingData: await billing.json() }
+      let activeOrganization = team.data
+      // Membership is account-wide, but creation activates only the creating session.
+      if (!activeOrganization) {
+        const memberships = await client.organization.list({ fetchOptions })
+        if (memberships.error) throw new Error('Failed to fetch memberships')
+        const organizationId = memberships.data[0]?.id
+        if (organizationId) {
+          const active = await client.organization.setActive({ organizationId, fetchOptions })
+          if (active.error) throw new Error('Failed to activate organization')
+          const details = await readActive()
+          if (details.error || details.data?.id !== organizationId)
+            throw new Error('Failed to fetch organization')
+          activeOrganization = details.data
+        }
+      }
+      return { activeOrganization, billingData: await billing.json() }
     },
     enabled: options?.enabled ?? true,
-    staleTime: 30 * 1000,
+    staleTime: (query) => (query.state.data?.activeOrganization ? 30 * 1000 : 0),
+    refetchOnWindowFocus: (query) => !query.state.data?.activeOrganization,
   })
 }
 
