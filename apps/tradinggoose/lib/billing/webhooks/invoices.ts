@@ -58,14 +58,13 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     : stripeId(invoice?.parent?.subscription_details?.subscription)
   const customer = stripeId(event.data.object.customer)
   const failed = event.type === 'invoice.payment_failed'
-  const evidence = pending ? 'pending' : event.type === 'invoice.voided' ? 'voided' : undefined
+  const voided = event.type === 'invoice.voided'
+  const change = invoice?.billing_reason === 'subscription_update'
+  const evidence = pending ? 'pending' : voided && change ? 'voided' : undefined
   if (!invoiceId || !customer || !parent) return
-  if (evidence) {
-    if (invoice && (invoice.status !== 'void' || invoice.billing_reason !== 'subscription_update'))
-      return
-  } else if (failed) {
+  if (failed) {
     if (!(event.data.object.attempt_count >= 1)) return
-  } else if (invoice?.status !== 'paid') return
+  } else if (!pending && invoice?.status !== (voided ? 'void' : 'paid')) return
 
   const contains = (fields: Record<string, string>) =>
     sql`(${subscription.metadata}->'invoicePayments')::jsonb @> ${JSON.stringify([fields])}::jsonb`
@@ -141,9 +140,12 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
   if (!payment || payment.outcome === 'void') return
   if (payment.outcome === 'paid') return retryPeriodCollection(tx, row, event.id)
   if (evidence && payment.changeEvidence === evidence) return
-  // A paid event can itself be waiting for redelivery after the native binding.
-  if (failed && !payment.outcome && (await client.invoices.retrieve(invoiceId)).status === 'paid')
-    return
+  // A void resolves ordinary debt. Plan changes also need proof the change stayed pending.
+  if (voided && !change && payment.changeEvidence) return
+  if (failed && !payment.outcome) {
+    const { status } = await client.invoices.retrieve(invoiceId)
+    if (status === 'paid' || (status === 'void' && !change)) return
+  }
   if (!failed || !payment.outcome) {
     const payments = (row.metadata.invoicePayments ??= [])
     if (!payments.includes(payment)) payments.push(payment)
@@ -154,7 +156,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
       return
     }
     if (!failed) payment.changeEvidence = undefined
-    payment.outcome = failed ? 'failed' : evidence ? 'void' : 'paid'
+    payment.outcome = failed ? 'failed' : pending || voided ? 'void' : 'paid'
     await savePayments(tx, row.id, row.metadata)
     const team = row.referenceType === 'organization'
     const { table, where } = payerLedger(row.referenceId, team)

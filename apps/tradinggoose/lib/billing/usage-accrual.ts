@@ -277,6 +277,7 @@ export async function accrueUserUsageCost(
 type UsageSettlement = PeriodBalance & {
   subscription: SubscriptionWithTier
   sharedPeriod?: string
+  closesSharedPeriod?: boolean
   closedBy?: string
   memberCosts: Record<string, PeriodBalance>
   billedOverage: string
@@ -384,16 +385,18 @@ async function periodBalances(
 const maximumReported = (balances: UsageSettlement[]) =>
   sql`(select max(amount::numeric) from jsonb_array_elements_text(${JSON.stringify(balances.map((row) => row.billedOverage))}::jsonb) as totals(amount))`
 
-// Each contract retains its own terms and payments. Only the ended spending is shared.
+// Admissions keep their original terms. The last effective contract prices the shared spending.
 async function syncSharedBalance(
   tx: Pick<UsageTransaction, 'update'>,
   rows: Awaited<ReturnType<typeof lockSharedReceipts>>,
-  balance: UsageSettlement
+  balance: UsageSettlement,
+  closing = false
 ) {
   for (const row of rows) {
     const metadata = row.metadata as UsageMetadata
     for (const receipt of Object.values(metadata.usageSettlements ?? {})) {
       if (receipt.sharedPeriod !== balance.sharedPeriod) continue
+      if (closing) receipt.closesSharedPeriod = receipt === balance || undefined
       receipt.currentPeriodCost = balance.currentPeriodCost
       receipt.currentPeriodCopilotCost = balance.currentPeriodCopilotCost
       receipt.memberCosts = balance.memberCosts
@@ -464,7 +467,7 @@ export async function closeUsagePeriod(
         receipt.closedBy = eventId
         await queueOverage(tx, previous)
       }
-      await syncSharedBalance(tx, siblings, receipt)
+      await syncSharedBalance(tx, siblings, receipt, true)
       if (isOnboardingSubscription(previous))
         await decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(previous.referenceId, tx)
       else await resetUsageForSubscription(previous, tx, resumed)
@@ -645,14 +648,17 @@ export async function billOverage(
       const { stripeCustomerId: customer, stripeSubscriptionId } = terms
       const balance = closed ?? (await readPeriodBalance(terms, current ?? row, tx))
       if (!closed) balance.sharedPeriod = (retained ?? row.metadata).sharedPeriod
-      const { subscription: captured } = balance
+      const reported = await periodBalances(tx, balance, row)
+      const captured = closed?.sharedPeriod
+        ? reported.find((r) => r.closesSharedPeriod)?.subscription
+        : balance.subscription
+      if (!captured) throw new Error('Missing closing shared period')
       const individual = team && usesIndividualBillingLedger(captured.tier)
       const costs = individual
         ? Object.values(balance.memberCosts).map((member) => member.currentPeriodCost)
         : [balance.currentPeriodCost]
       const seats = team && !individual ? captured.seats : 1
       if (!seats || seats < 1) throw new Error('Missing native seat quantity')
-      const reported = await periodBalances(tx, balance, row)
       const [due] = await tx.execute<{ cents: string; delta: string; amount: string }>(sql`
           select reported::text as cents, (total - reported)::text as delta, trim_scale(total / 100)::text as amount
           from (select round(${maximumReported(reported)} * 100) as reported,

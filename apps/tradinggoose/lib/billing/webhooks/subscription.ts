@@ -143,10 +143,19 @@ async function reconcileUsage(
     metadata.sharedPeriod = resumed?.sharedPeriod
   }
   if (resumed) delete metadata.usageSettlements![key]
+  // A returning contract or scheduled price change may carry a pre-membership quantity.
+  const planChanged =
+    previous?.id === next.id &&
+    (previous.billingTierId !== next.billingTierId ||
+      previous.billingInterval !== next.billingInterval)
   metadata.usageSubscription = { ...next, metadata: null }
   const changes =
     next.referenceType === 'organization' &&
-    (metadata.pendingSeatSync || (next.id === record.id && isRosterUpdate(event)))
+    (metadata.pendingSeatSync ||
+      resumed ||
+      next.id !== record.id ||
+      planChanged ||
+      isRosterUpdate(event))
       ? await syncOrganizationSeats(delivery, next, metadata, event.id, verified)
       : { metadata }
   await tx.update(subscription).set(changes).where(eq(subscription.id, next.id))
