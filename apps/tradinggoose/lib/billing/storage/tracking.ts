@@ -27,14 +27,10 @@ async function adjust(
   tx: OrganizationTransaction,
   owner: WorkspaceBillingOwner,
   delta: number,
-  transfer = false
+  release = false
 ) {
   if (!delta) return
-  // Keep counters continuous across toggles. A release to a personal owner is always allowed.
-  const check =
-    delta > 0 &&
-    (!transfer || owner.type === 'organization') &&
-    (await isBillingEnabledForRuntime(tx))
+  const check = delta > 0 && !release && (await isBillingEnabledForRuntime(tx))
   // Restoring a personal default may write a subscription. Resolve it before locking stats.
   const personal =
     check && owner.type === 'user' ? await getBillingOwnerSubscription(owner, tx) : null
@@ -101,6 +97,7 @@ export async function transferWorkspaceStorage(
   const order = compareBillingOwnerLocks(source, destination)
   if (!order || !bytes) return
   if (order < 0) await adjust(tx, source, -bytes)
-  await adjust(tx, destination, bytes, true)
+  const release = source.type === 'organization' && destination.type === 'user'
+  await adjust(tx, destination, bytes, release)
   if (order > 0) await adjust(tx, source, -bytes)
 }
