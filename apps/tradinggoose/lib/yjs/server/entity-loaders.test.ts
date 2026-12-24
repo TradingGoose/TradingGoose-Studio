@@ -9,6 +9,12 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@tradinggoose/db', () => ({ db: { select: mocks.select } }))
+vi.mock('@/lib/billing/storage/tracking', () => ({
+  lockStorageWorkspace: async () => {
+    mocks.events.push('workspace')
+    return (bytes: number) => mocks.events.push(`refund:${bytes}`)
+  },
+}))
 vi.mock('@/lib/yjs/server/snapshot-bridge', () => ({
   runYjsDrainFencedTransaction: mocks.fenced,
   refreshEntityListSession: mocks.refresh,
@@ -38,11 +44,13 @@ describe('deleteSavedEntity', () => {
     mocks.fenced.mockImplementation((_target, mutate) =>
       mutate({
         execute: async () => void mocks.events.push('lock'),
-        select: () =>
-          query(() => {
-            mocks.events.push('read')
-            return mocks.members
-          }),
+        select: (fields: { bytes?: unknown }) =>
+          fields?.bytes
+            ? { from: () => ({ where: () => [{ bytes: 80 }] }) }
+            : query(() => {
+                mocks.events.push('read')
+                return mocks.members
+              }),
         delete: () => mutation,
         update: () => ({ set: () => mutation }),
       })
@@ -54,7 +62,7 @@ describe('deleteSavedEntity', () => {
     ...protectedScenarios,
     ['skill', ['skill-1', 'remaining'], true, ['lock', 'read', 'refresh']],
     ['skill', ['remaining'], false, ['lock', 'read']],
-    ['knowledge_base', [], true, ['lock', 'refresh']],
+    ['knowledge_base', [], true, ['workspace', 'lock', 'refund:-80', 'refresh']],
   ] as const)(
     'enforces the locked %s deletion scenario',
     async (entityKind, ids, expected, events) => {

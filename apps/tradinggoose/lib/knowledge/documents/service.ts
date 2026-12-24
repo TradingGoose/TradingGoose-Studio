@@ -10,9 +10,11 @@ import {
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
 import type { EmbeddingScope } from '@/lib/embeddings/utils'
-import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
+import { TAG_SLOTS, type TagSlot } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
+import { getNextAvailableSlot } from '@/lib/knowledge/tags/service'
 import { createLogger } from '@/lib/logs/console/logger'
+import type { OrganizationTransaction } from '@/lib/organization/admission'
 import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
 import {
   checkDocumentAttempt,
@@ -78,21 +80,35 @@ async function getUnreferencedDocumentFileUrls(targets: { fileUrl: string }[]) {
   return fileUrls.filter((fileUrl) => !stillReferenced.has(fileUrl))
 }
 
-async function documentWorkspace(knowledgeBaseId: string) {
-  const [base] = await db
+async function documentWorkspace(knowledgeBaseId: string, tx?: OrganizationTransaction) {
+  const query = (tx ?? db)
     .select({ workspaceId: knowledgeBase.workspaceId })
     .from(knowledgeBase)
     .where(and(eq(knowledgeBase.id, knowledgeBaseId), isNull(knowledgeBase.deletedAt)))
+  const [base] = await (tx ? query.for('share') : query)
   if (!base) throw new Error('Knowledge base not found')
   return base.workspaceId
 }
 
+async function lockDocumentStorage(
+  tx: OrganizationTransaction,
+  workspaceId: string,
+  knowledgeBaseId: string
+) {
+  const track = await lockStorageWorkspace(tx, workspaceId)
+  // Recheck the live base after the workspace wait and hold it against soft deletion.
+  if ((await documentWorkspace(knowledgeBaseId, tx)) !== workspaceId)
+    throw new Error('Knowledge base workspace changed')
+  return track
+}
+
 async function deleteDocumentTargets(targets: DocumentDeletionTarget[]) {
   const targetIds = targets.map((target) => target.id)
-  const workspaceId = await documentWorkspace(targets[0].knowledgeBaseId)
+  const { knowledgeBaseId } = targets[0]
+  const workspaceId = await documentWorkspace(knowledgeBaseId)
   const deletedAt = new Date()
   const deleted = await db.transaction(async (tx) => {
-    const track = await lockStorageWorkspace(tx, workspaceId)
+    const track = await lockDocumentStorage(tx, workspaceId, knowledgeBaseId)
     await tx.delete(embedding).where(inArray(embedding.documentId, targetIds))
     const rows = await tx
       .delete(document)
@@ -135,80 +151,50 @@ export interface DocumentTagData {
  * Process structured document tags and create tag definitions
  */
 async function processDocumentTags(
-  tx: Pick<typeof db, 'select' | 'insert'>,
+  tx: OrganizationTransaction,
   knowledgeBaseId: string,
-  tagData: DocumentTagData[],
-  requestId: string
-): Promise<Record<string, string | null>> {
-  const result: Record<string, string | null> = {}
-
-  const textSlots = getSlotsForFieldType('text')
-  textSlots.forEach((slot) => {
-    result[slot] = null
-  })
-
-  if (!Array.isArray(tagData) || tagData.length === 0) {
-    return result
-  }
-
-  try {
-    const existingDefinitions = await tx
+  tagData: DocumentTagData[]
+) {
+  const result: Record<string, string> = {}
+  const read = () =>
+    tx
       .select()
       .from(knowledgeBaseTagDefinitions)
       .where(eq(knowledgeBaseTagDefinitions.knowledgeBaseId, knowledgeBaseId))
-
-    const existingByName = new Map(existingDefinitions.map((def) => [def.displayName, def]))
-    const existingBySlot = new Map(existingDefinitions.map((def) => [def.tagSlot as string, def]))
-
-    for (const tag of tagData) {
-      if (!tag.tagName?.trim() || !tag.value?.trim()) continue
-
-      const tagName = tag.tagName.trim()
-      const fieldType = tag.fieldType
-      const value = tag.value.trim()
-
-      let targetSlot: string | null = null
-
-      // Check if tag definition already exists
-      const existingDef = existingByName.get(tagName)
-      if (existingDef) {
-        targetSlot = existingDef.tagSlot
-      } else {
-        // Find next available slot using the tags service function
-        const { getNextAvailableSlot } = await import('@/lib/knowledge/tags/service')
-        targetSlot = await getNextAvailableSlot(knowledgeBaseId, fieldType, existingBySlot)
-
-        // Create new tag definition if we have a slot
-        if (targetSlot) {
-          const newDefinition = {
-            id: randomUUID(),
-            knowledgeBaseId,
-            tagSlot: targetSlot as (typeof TAG_SLOT_CONFIG.text.slots)[number],
-            displayName: tagName,
-            fieldType,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          }
-
-          await tx.insert(knowledgeBaseTagDefinitions).values(newDefinition)
-          existingByName.set(tagName, newDefinition)
-          existingBySlot.set(targetSlot, newDefinition)
-
-          logger.info(`[${requestId}] Created tag definition: ${tagName} -> ${targetSlot}`)
-        }
-      }
-
-      // Assign value to the slot
-      if (targetSlot) {
-        result[targetSlot] = value
-      }
+  let definitions = await read()
+  for (const tag of tagData) {
+    if (typeof tag?.tagName !== 'string' || typeof tag.value !== 'string') continue
+    const displayName = tag.tagName.trim()
+    const value = tag.value.trim()
+    if (!displayName || !value) continue
+    const { fieldType } = tag
+    let definition = definitions.find((d) => d.displayName === displayName)
+    while (!definition) {
+      const slot = await getNextAvailableSlot(
+        knowledgeBaseId,
+        fieldType,
+        new Map(definitions.map((d) => [d.tagSlot, d]))
+      )
+      if (!slot) break
+      const [created] = await tx
+        .insert(knowledgeBaseTagDefinitions)
+        .values({
+          id: randomUUID(),
+          knowledgeBaseId,
+          tagSlot: slot as TagSlot,
+          displayName,
+          fieldType,
+        })
+        .onConflictDoNothing()
+        .returning()
+      // Another writer can claim the name or the slot. Read its committed assignment.
+      if (created) definitions.push(created)
+      else definitions = await read()
+      definition = definitions.find((d) => d.displayName === displayName)
     }
-
-    return result
-  } catch (error) {
-    logger.error(`[${requestId}] Error processing document tags:`, error)
-    return result
+    if (definition) result[definition.tagSlot] = value
   }
+  return result
 }
 
 /**
@@ -487,7 +473,7 @@ export async function createDocumentRecords(
   if (!quotaCheck.allowed) throw new Error(quotaCheck.error || 'Storage limit exceeded')
 
   return db.transaction(async (tx) => {
-    const track = await lockStorageWorkspace(tx, workspaceId)
+    const track = await lockDocumentStorage(tx, workspaceId, knowledgeBaseId)
     const now = new Date()
     const documentRecords = []
     const returnData: DocumentData[] = []
@@ -495,66 +481,40 @@ export async function createDocumentRecords(
     for (const docData of documents) {
       const documentId = randomUUID()
 
-      let processedTags: Record<string, string | null> = {
-        tag1: null,
-        tag2: null,
-        tag3: null,
-        tag4: null,
-        tag5: null,
-        tag6: null,
-        tag7: null,
-      }
-
+      let tagData: unknown
       if (docData.documentTagsData) {
         try {
-          const tagData = JSON.parse(docData.documentTagsData)
-          if (Array.isArray(tagData)) {
-            processedTags = await processDocumentTags(tx, knowledgeBaseId, tagData, requestId)
-          }
+          tagData = JSON.parse(docData.documentTagsData)
         } catch (error) {
           logger.warn(`[${requestId}] Failed to parse documentTagsData for bulk document:`, error)
         }
       }
+      const processedTags =
+        Array.isArray(tagData) && tagData.length
+          ? await processDocumentTags(tx, knowledgeBaseId, tagData)
+          : {}
 
-      const newDocument = {
-        id: documentId,
-        knowledgeBaseId,
+      const tags: Partial<Record<TagSlot, string | null>> = {}
+      for (const slot of TAG_SLOTS) tags[slot] = processedTags[slot] || docData[slot] || null
+      const fields = {
         filename: docData.filename,
         fileUrl: docData.fileUrl,
         fileSize: docData.fileSize,
         mimeType: docData.mimeType,
+        uploadedAt: now,
+        ...tags,
+      }
+      documentRecords.push({
+        ...fields,
+        id: documentId,
+        knowledgeBaseId,
         chunkCount: 0,
         tokenCount: 0,
         characterCount: 0,
         processingStatus: 'pending' as const,
         enabled: true,
-        uploadedAt: now,
-        // Use processed tags if available, otherwise fall back to individual tag fields
-        tag1: processedTags.tag1 || docData.tag1 || null,
-        tag2: processedTags.tag2 || docData.tag2 || null,
-        tag3: processedTags.tag3 || docData.tag3 || null,
-        tag4: processedTags.tag4 || docData.tag4 || null,
-        tag5: processedTags.tag5 || docData.tag5 || null,
-        tag6: processedTags.tag6 || docData.tag6 || null,
-        tag7: processedTags.tag7 || docData.tag7 || null,
-      }
-
-      documentRecords.push(newDocument)
-      returnData.push({
-        documentId,
-        filename: docData.filename,
-        fileUrl: docData.fileUrl,
-        fileSize: docData.fileSize,
-        mimeType: docData.mimeType,
-        uploadedAt: now,
-        tag1: newDocument.tag1,
-        tag2: newDocument.tag2,
-        tag3: newDocument.tag3,
-        tag4: newDocument.tag4,
-        tag5: newDocument.tag5,
-        tag6: newDocument.tag6,
-        tag7: newDocument.tag7,
       })
+      returnData.push({ documentId, ...fields })
     }
 
     if (documentRecords.length > 0) {

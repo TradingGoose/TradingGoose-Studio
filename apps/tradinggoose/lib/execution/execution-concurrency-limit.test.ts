@@ -39,7 +39,11 @@ vi.mock('@tradinggoose/db', () => ({
             ids: new PgDialect().sqlToQuery(predicate).params,
             delta: new PgDialect().sqlToQuery(storageUsedBytes).params[0],
           })
-          return { returning: async () => [f.row] }
+          return {
+            returning: async () => [
+              { bytes: f.row.storageUsedBytes + Number(f.writes.at(-1)!.delta) },
+            ],
+          }
         },
       }),
     }),
@@ -255,6 +259,7 @@ it.each(['individual', 'pooled', 'personal'])(
         tier: { ownerType: 'user', usageScope: 'individual' },
       }
     } else f.subscription.tier.usageScope = mode
+    f.subscription.tier.storageLimitGb = 1
     const payer = personal
       ? { table: 'user_stats', ids: ['A'] }
       : { table: 'organization', ids: ['team'] }

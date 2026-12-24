@@ -24,6 +24,7 @@ const drainHarness = vi.hoisted(() => ({
   assets: vi.fn(),
   memories: vi.fn(),
 }))
+const tx = { delete: drainHarness.delete, select: drainHarness.select, update: vi.fn() }
 
 const mockUpdateSet = vi.fn(() => ({
   where: () => ({ returning: mockUpdateWhere }),
@@ -66,8 +67,8 @@ vi.mock('drizzle-orm', async () => {
   const actual = await vi.importActual<typeof import('drizzle-orm')>('drizzle-orm')
   return {
     ...actual,
-    eq: (field: string, value: unknown) => (row: Record<string, unknown>) =>
-      row[field.split('.').at(-1)!] === value,
+    eq: (field: string | { name: string }, value: unknown) => (row: Record<string, unknown>) =>
+      row[typeof field === 'string' ? field.split('.').at(-1)! : field.name] === value,
     ne: (field: string, value: unknown) => (row: Record<string, unknown>) =>
       row[field.split('.').at(-1)!] !== value,
     isNull: (field: string) => (row: Record<string, unknown>) =>
@@ -183,6 +184,7 @@ describe('Workspace by id route', () => {
       let limit = Number.POSITIVE_INFINITY
       const query = {
         from: (table: { id: string }) => {
+          if (fields?.bytes) rows = drainHarness.workspaces.map((row) => ({ ...row, bytes: 80 }))
           if (table.id === 'workspace.id') rows = drainHarness.workspaces
           if (table.id === 'permissions.id') rows = []
           return query
@@ -203,9 +205,12 @@ describe('Workspace by id route', () => {
       }
       return query
     })
+    tx.update.mockReturnValue({
+      set: () => ({ where: () => ({ returning: () => [{ bytes: 0 }] }) }),
+    })
     drainHarness.fenced.mockImplementation(async (_target, mutate) => {
       drainHarness.events.push('fence-begin')
-      const result = await mutate({ delete: drainHarness.delete, select: drainHarness.select })
+      const result = await mutate(tx)
       drainHarness.events.push('fence-commit')
       return result
     })
@@ -217,7 +222,6 @@ describe('Workspace by id route', () => {
     expect(response.status).toBe(200)
     expect(drainHarness.fenced.mock.calls[0]?.[0]).toEqual({ workspaceIds: ['workspace-1'] })
     expect(drainHarness.events).toEqual(['fence-begin', 'fence-commit'])
-    const tx = { delete: drainHarness.delete, select: drainHarness.select }
     expect(drainHarness.lockList.mock.calls).toEqual([
       [tx, 'workflow', 'workspace-1'],
       [tx, 'watchlist', 'workspace-1'],
@@ -235,6 +239,44 @@ describe('Workspace by id route', () => {
     )
     expect(drainHarness.assets).not.toHaveBeenCalled()
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
+  })
+
+  it('refunds the current team before settling the previous personal payer and cascading', async () => {
+    const { PgDialect } = await import('drizzle-orm/pg-core')
+    const { organization } = await import('@tradinggoose/db/schema')
+    Object.assign(drainHarness.workspaces[0], {
+      billingOwnerType: 'organization',
+      billingOwnerOrganizationId: 'team',
+      billingOwnerUserId: null,
+    })
+    drainHarness.logs = [
+      {
+        ...executionLog(),
+        workflowId: 'live',
+        endedAt: new Date(),
+        billingOwner: { type: 'user', userId: 'payer' },
+      },
+    ]
+    tx.update.mockReturnValueOnce({
+      set: ({ storageUsedBytes }: { storageUsedBytes: import('drizzle-orm').SQL }) => {
+        expect(new PgDialect().sqlToQuery(storageUsedBytes).params).toEqual([-80])
+        return {
+          where: (matches: (owner: { id: string }) => boolean) => {
+            expect(matches({ id: 'team' })).toBe(true)
+            expect(matches({ id: 'payer' })).toBe(false)
+            return { returning: () => [{ bytes: 0 }] }
+          },
+        }
+      },
+    })
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(tx.update).toHaveBeenCalledExactlyOnceWith(organization)
+    expect(tx.update.mock.invocationCallOrder[0]).toBeLessThan(
+      drainHarness.settleUsage.mock.invocationCallOrder[0]
+    )
+    expect(drainHarness.settleUsage.mock.invocationCallOrder[0]).toBeLessThan(
+      drainHarness.delete.mock.invocationCallOrder[0]
+    )
   })
 
   it.each([401, 404, 403, 400])('rejects %i before retained recovery', async (status) => {
@@ -266,6 +308,7 @@ describe('Workspace by id route', () => {
     expect((await deleteWorkspace()).status).toBe(status)
     expect(drainHarness.fenced).toHaveBeenCalledOnce()
     expect(drainHarness.lockList).not.toHaveBeenCalled()
+    expect(tx.update).not.toHaveBeenCalled()
     expect(drainHarness.delete).not.toHaveBeenCalled()
   })
 

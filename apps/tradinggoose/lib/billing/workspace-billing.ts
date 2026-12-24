@@ -97,7 +97,7 @@ type ResolveWorkspaceBillingParams = {
   actorUserId?: string | null
 }
 
-async function getBillingOwnerSubscription(
+export async function getBillingOwnerSubscription(
   billingOwner: WorkspaceBillingOwner,
   store: Pick<typeof db, 'insert' | 'select' | 'update'>
 ): Promise<SubscriptionWithTier | null> {

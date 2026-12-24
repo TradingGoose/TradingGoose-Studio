@@ -104,6 +104,7 @@ export async function createKnowledgeBase(
   }
 
   await db.transaction(async (tx) => {
+    await lockStorageWorkspace(tx, data.workspaceId)
     await lockSavedEntityList(tx, 'knowledge_base', data.workspaceId)
     await options?.beforeInsert?.(tx)
     await tx.insert(knowledgeBase).values(newKnowledgeBase)

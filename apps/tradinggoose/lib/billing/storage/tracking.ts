@@ -1,26 +1,14 @@
-/**
- * Storage usage tracking
- * Updates storage_used_bytes for users and organizations
- * Only tracks when billing is enabled
- */
-
-import type { db } from '@tradinggoose/db'
-import {
-  document,
-  knowledgeBase,
-  organization,
-  userStats,
-  workspace,
-  workspaceFile,
-} from '@tradinggoose/db/schema'
+import { document, knowledgeBase, workspace, workspaceFile } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import { billingOwnerColumns } from '@/lib/billing/workspace-billing'
+import { billingOwnerColumns, getBillingOwnerSubscription } from '@/lib/billing/workspace-billing'
 import type { OrganizationTransaction } from '@/lib/organization/admission'
 import {
   serializeWorkspaceBillingOwner,
   type WorkspaceBillingOwner,
+  WorkspaceBillingOwnerUpdateError,
 } from '@/lib/workspaces/billing-owner'
+import { getTierStorageLimitBytes, storageAccount, storageQuotaError } from './limits'
 
 // Transfers take FOR UPDATE before counting the workspace. Hold its payer through the same commit
 // as the file/document write, without serializing unrelated writers on this workspace.
@@ -31,32 +19,41 @@ export async function lockStorageWorkspace(tx: OrganizationTransaction, workspac
     .where(eq(workspace.id, workspaceId))
     .for('key share')
   if (!row) throw new Error('Workspace not found')
-  return async (delta: number) => {
-    if (delta && (await isBillingEnabledForRuntime(tx)))
-      await adjust(tx, serializeWorkspaceBillingOwner(row), delta)
-  }
+  const owner = serializeWorkspaceBillingOwner(row)
+  return (delta: number) => adjust(tx, owner, delta)
 }
 
 async function adjust(
-  store: Pick<typeof db, 'update'>,
-  billingOwner: WorkspaceBillingOwner,
-  delta: number
+  tx: OrganizationTransaction,
+  owner: WorkspaceBillingOwner,
+  delta: number,
+  transfer = false
 ) {
-  // Individual usage is per actor, but a team's storage is always shared.
-  const table = billingOwner.type === 'organization' ? organization : userStats
-  const payer =
-    billingOwner.type === 'organization'
-      ? eq(organization.id, billingOwner.organizationId)
-      : eq(userStats.userId, billingOwner.userId)
-  const [updated] = await store
+  if (!delta) return
+  // Keep counters continuous across toggles. A release to a personal owner is always allowed.
+  const check =
+    delta > 0 &&
+    (!transfer || owner.type === 'organization') &&
+    (await isBillingEnabledForRuntime(tx))
+  // Restoring a personal default may write a subscription. Resolve it before locking stats.
+  const personal =
+    check && owner.type === 'user' ? await getBillingOwnerSubscription(owner, tx) : null
+  const { table, where } = storageAccount(owner)
+  const [updated] = await tx
     .update(table)
     .set({ storageUsedBytes: sql`GREATEST(0, ${table.storageUsedBytes} + ${delta})` })
-    .where(payer)
+    .where(where)
     .returning({ bytes: table.storageUsedBytes })
   if (!updated) throw new Error('Missing storage account')
+  if (check) {
+    const sub = owner.type === 'user' ? personal : await getBillingOwnerSubscription(owner, tx)
+    if (!sub) throw new Error('No active subscription for storage')
+    const error = storageQuotaError(updated.bytes, getTierStorageLimitBytes(sub.tier))
+    if (error) throw new WorkspaceBillingOwnerUpdateError(error)
+  }
 }
 
-// Calculate on UPDATE after acquiring the workspace lock, using the same units as each writer.
+// Count after acquiring the workspace lock, using the same units as each writer.
 export function workspaceStorageBytes(workspaceId: string) {
   const files = sql`select coalesce(sum(${workspaceFile.size}), 0) from ${workspaceFile}
     where ${workspaceFile.workspaceId} = ${workspaceId}`
@@ -67,19 +64,43 @@ export function workspaceStorageBytes(workspaceId: string) {
   return sql`(${files}) + (${documents})`.mapWith(Number)
 }
 
+export async function refundWorkspaceStorage(
+  tx: OrganizationTransaction,
+  workspaceId: string,
+  owner: WorkspaceBillingOwner
+) {
+  const [{ bytes }] = await tx
+    .select({ bytes: workspaceStorageBytes(workspaceId) })
+    .from(workspace)
+    .where(eq(workspace.id, workspaceId))
+  await adjust(tx, owner, -bytes)
+}
+
+// Use the same payer order when workspace deletion also settles historical executions.
+export function compareBillingOwnerLocks(
+  a: WorkspaceBillingOwner | null,
+  b: WorkspaceBillingOwner | null
+) {
+  const key = (owner: WorkspaceBillingOwner | null) =>
+    !owner
+      ? ''
+      : owner.type === 'organization'
+        ? `organization:${owner.organizationId}`
+        : `user:${owner.userId}`
+  const left = key(a)
+  const right = key(b)
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
 export async function transferWorkspaceStorage(
   tx: OrganizationTransaction,
   bytes: number,
   source: WorkspaceBillingOwner,
   destination: WorkspaceBillingOwner
 ) {
-  const key = (owner: WorkspaceBillingOwner) =>
-    owner.type === 'organization' ? `organization:${owner.organizationId}` : `user:${owner.userId}`
-  const from = key(source)
-  const to = key(destination)
-  if (from === to || !bytes || !(await isBillingEnabledForRuntime(tx))) return
-  // Opposite transfers must update the same two payer rows in the same order.
-  const first = from < to
-  await adjust(tx, first ? source : destination, first ? -bytes : bytes)
-  await adjust(tx, first ? destination : source, first ? bytes : -bytes)
+  const order = compareBillingOwnerLocks(source, destination)
+  if (!order || !bytes) return
+  if (order < 0) await adjust(tx, source, -bytes)
+  await adjust(tx, destination, bytes, true)
+  if (order > 0) await adjust(tx, source, -bytes)
 }
