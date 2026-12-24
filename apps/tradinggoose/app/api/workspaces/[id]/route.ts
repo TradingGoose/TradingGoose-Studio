@@ -15,7 +15,11 @@ import { PENDING_EXECUTION_CANCELLATION_ERROR } from '@/lib/execution/pending-ex
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
 import { executionLogger } from '@/lib/logs/execution/logger'
-import { workflowLogComplete } from '@/lib/logs/execution/logging-factory'
+import {
+  type ExecutionBilling,
+  workflowLogComplete,
+  workflowUsageDelta,
+} from '@/lib/logs/execution/logging-factory'
 import type { WorkflowLogWorkflowSummary } from '@/lib/logs/types'
 import { deleteWorkflowMemories } from '@/lib/mastra/workflow-memory'
 import {
@@ -30,7 +34,6 @@ import {
   serializeWorkspaceBillingOwner,
   toWorkspaceApiRecord,
   updateWorkspaceBillingOwner,
-  type WorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
   workspaceBillingOwnerSchema,
 } from '@/lib/workspaces/billing-owner'
@@ -253,7 +256,7 @@ export async function DELETE(
             workspaceId: workflowExecutionLogs.workspaceId,
             executionId: workflowExecutionLogs.executionId,
             files: workflowExecutionLogs.files,
-            billingOwner: sql<WorkspaceBillingOwner | null>`${workflowExecutionLogs.executionData}->'billing'->'context'->'billingOwner'`,
+            billing: sql<ExecutionBilling>`${workflowExecutionLogs.executionData}->'billing'`,
             ready: workflowLogComplete(),
           })
           .from(workflowExecutionLogs)
@@ -267,7 +270,12 @@ export async function DELETE(
           )
         const billingOwner = serializeWorkspaceBillingOwner(current)
         // Lock payers in transfer order, settling each payer's usage before refunding its storage.
-        const settlementOrder = [...logs, { billingOwner }].sort((a, b) =>
+        const outstanding = logs.flatMap(({ executionId, billing }) =>
+          billing.context && workflowUsageDelta(billing)
+            ? [{ executionId, billingOwner: billing.context.billingOwner }]
+            : []
+        )
+        const settlementOrder = [...outstanding, { billingOwner }].sort((a, b) =>
           compareBillingOwnerLocks(a.billingOwner, b.billingOwner)
         )
         for (const entry of settlementOrder) {

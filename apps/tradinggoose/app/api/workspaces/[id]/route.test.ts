@@ -124,7 +124,11 @@ const executionLog = () => ({
     environment: { userId: 'original-actor' },
     pause: { revision: 1 },
     checkpoint: { revision: 1, activeJobId: null },
-    billing: { billable: false },
+    billing: {
+      billable: false,
+      context: { billingOwner: { type: 'user', userId: 'payer' } },
+      quote: { enabled: true, baseCharge: 1, modelMultiplier: 1 },
+    },
   },
 })
 
@@ -177,7 +181,11 @@ describe('Workspace by id route', () => {
       let rows: Record<string, unknown>[] = fields?.ready
         ? drainHarness.logs.map((log) => {
             const attempts = Object.values<object>(log.executionData.billing.nativeUsage ?? {})
-            return { ...log, ready: !!log.endedAt && attempts.every((a) => 'tokens' in a) }
+            return {
+              ...log,
+              billing: log.executionData.billing,
+              ready: !!log.endedAt && attempts.every((a) => 'tokens' in a),
+            }
           })
         : drainHarness.logs
       let predicate = (_row: Record<string, unknown>) => true
@@ -254,7 +262,6 @@ describe('Workspace by id route', () => {
         ...executionLog(),
         workflowId: 'live',
         endedAt: new Date(),
-        billingOwner: { type: 'user', userId: 'payer' },
       },
     ]
     tx.update.mockReturnValueOnce({
@@ -341,6 +348,20 @@ describe('Workspace by id route', () => {
     }
   )
 
+  it('cleans all assets but settles only outstanding usage among 2,000 settled logs', async () => {
+    const log = { ...executionLog(), workflowId: 'live', endedAt: new Date() }
+    const billing = { ...log.executionData.billing, counted: true }
+    drainHarness.logs = Array.from({ length: 2000 }, (_, index) => ({
+      ...log,
+      executionId: String(index),
+      executionData: { billing },
+    }))
+    drainHarness.logs.push(log)
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(drainHarness.settleUsage).toHaveBeenCalledExactlyOnceWith(log.executionId, tx)
+    expect(drainHarness.assets).toHaveBeenCalledTimes(2001)
+  })
+
   it('allows deletion once a failed execution has recorded its last model result', async () => {
     const nativeUsage = { request: { pendingExecutionId: 'execution' } }
     drainHarness.logs = [
@@ -349,7 +370,9 @@ describe('Workspace by id route', () => {
         workflowId: 'workflow',
         level: 'error',
         endedAt: new Date(),
-        executionData: { billing: { nativeUsage } },
+        executionData: {
+          billing: { ...executionLog().executionData.billing, counted: true, nativeUsage },
+        },
       },
     ]
     expect((await deleteWorkspace()).status).toBe(409)
@@ -394,7 +417,7 @@ describe('Workspace by id route', () => {
     expect(drainHarness.settleUsage.mock.invocationCallOrder[0]).toBeLessThan(
       drainHarness.assets.mock.invocationCallOrder[0]
     )
-    expect(drainHarness.assets).toHaveBeenCalledExactlyOnceWith({ ...log, ready: true })
+    expect(drainHarness.assets).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(log))
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
   })
 
@@ -433,7 +456,7 @@ describe('Workspace by id route', () => {
       expect(drainHarness.delete).toHaveBeenCalledTimes(1)
       expect((await deleteWorkspace()).status).toBe(200)
       expect(drainHarness.events).toEqual(['fence-begin', 'fence-begin', 'fence-commit'])
-      expect(drainHarness.assets).toHaveBeenLastCalledWith({ ...log, ready: true })
+      expect(drainHarness.assets).toHaveBeenLastCalledWith(expect.objectContaining(log))
       expect(drainHarness.memories).toHaveBeenCalledWith('workspace-1')
       expect(drainHarness.delete).toHaveBeenCalledTimes(5)
       const cascade = drainHarness.delete.mock.invocationCallOrder.at(-1)!
