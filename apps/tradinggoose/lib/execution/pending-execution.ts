@@ -872,7 +872,7 @@ export async function hasWorkflowSettlementReceipt(
   workload: { id: string; status: string } | { id: string; exitCode: string },
   owner: Pick<PendingExecutionClaim, 'id' | 'executionType'>,
   signal?: AbortSignal
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   if ('status' in workload && workload.status === 'COMPLETED') {
     const run = await runs.retrieve(workload.id)
     return (
@@ -893,15 +893,18 @@ export async function hasWorkflowSettlementReceipt(
       signal,
     }
   )
-  if (response.status === 404) return false
+  if (response.status === 404) return
   if (!response.ok) throw new Error(`Trigger workload result returned HTTP ${response.status}`)
   const result = await response.json()
+  // Trigger's raw result can omit the task name. Both callers have the dispatched child ID.
   if (
     result?.id !== workload.id ||
-    result.taskIdentifier !== backgroundTaskIds[owner.executionType] ||
-    result.ok !== false
+    (result.taskIdentifier !== undefined &&
+      result.taskIdentifier !== backgroundTaskIds[owner.executionType]) ||
+    result.ok !== false ||
+    !result.error
   )
-    return false
+    return
   // Only cancellation reconciliation has an independent terminal status for a thrown value.
   if ('exitCode' in workload) {
     if (result.error?.code !== workload.exitCode) return false
@@ -1106,54 +1109,62 @@ async function reconcileProcessingPendingExecution(
     return false
   }
   if (!run.isCompleted) return false
-  let cancelledWorkflowDurationMs = run.durationMs
+  const cancelled = run.status === 'CANCELED'
+  const workflow = isWorkflowPendingExecution(row)
+  let durationMs = run.durationMs
+  let timedOut = false
   if (
-    run.status === 'CANCELED' &&
-    run.startedAt &&
-    (isWorkflowPendingExecution(row) || typeof row.payload.cancelRequestedAt === 'string')
+    cancelled
+      ? run.startedAt && (workflow || typeof row.payload.cancelRequestedAt === 'string')
+      : workflow && typeof row.payload.firstWorkflowDispatchAttempt === 'string'
   ) {
     const { relatedRuns } = await runs.retrieve(run.id)
     stopSignal?.throwIfAborted()
     const children = relatedRuns.children
-    if (!children) return false
-    const workloads = children.filter(
+    const workloads = children?.filter(
       (child) =>
         child.taskIdentifier === backgroundTaskIds[row.executionType] &&
-        child.triggerFunction === 'triggerAndWait'
+        child.triggerFunction === 'triggerAndWait' &&
+        (cancelled || child.status === 'TIMED_OUT')
     )
-    if (!workloads.length) {
+    if (cancelled && !workloads?.length) {
       const duration = drainedRunDuration(row, run.id)
-      if (children.length || !isWorkflowPendingExecution(row) || duration === undefined)
-        return false
-      cancelledWorkflowDurationMs = duration
+      if (children?.length !== 0 || !workflow || duration === undefined) return false
+      durationMs = duration
     }
-    if (workloads.some((child) => !child.isCompleted)) return false
-    for (const child of workloads) {
+    for (const child of workloads ?? []) {
+      if (!child.isCompleted) return false
       if (child.startedAt) {
-        if (!isWorkflowPendingExecution(row)) return false
+        if (!workflow) return false
         if (child.status === 'CANCELED') {
           // Trigger can finalize cancellation on heartbeat expiry while the workload is still executing.
           const duration = drainedRunDuration(row, child.id)
           if (duration === undefined) return false
-          cancelledWorkflowDurationMs = duration
+          durationMs = duration
         } else if (!(await hasWorkflowSettlementReceipt(child, row, stopSignal))) return false
+        else if (!cancelled) {
+          timedOut = true
+          durationMs = child.durationMs
+        }
       } else if (child.status !== 'CANCELED') return false
     }
   }
-  if (run.status === 'CANCELED' && isWorkflowPendingExecution(row)) {
+  if (cancelled && workflow) {
     stopSignal?.throwIfAborted()
-    await requestCancelledWorkflowSettlement(row.id, row, cancelledWorkflowDurationMs)
+    await requestCancelledWorkflowSettlement(row.id, row, durationMs)
     return releasedPendingExecutionCapacity(capacityOwnerId)
   }
 
   const message =
     run.status === 'EXPIRED'
       ? EXPIRED_ERROR
-      : run.status === 'CANCELED'
+      : cancelled
         ? PENDING_EXECUTION_CANCELLATION_ERROR
         : PENDING_EXECUTION_FAILURE_ERROR
   const { finalizePendingExecutionFailure } = await import('@/background/pending-execution-worker')
-  await finalizePendingExecutionFailure(row, message, run.durationMs)
+  if (timedOut)
+    await finalizePendingExecutionFailure(row, PENDING_EXECUTION_TIME_LIMIT_ERROR, durationMs, true)
+  else await finalizePendingExecutionFailure(row, message, durationMs)
   return releasedPendingExecutionCapacity(capacityOwnerId)
 }
 

@@ -1,7 +1,7 @@
 import { aborted } from 'node:util'
 import { db } from '@tradinggoose/db'
 import { workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
+import { AbortTaskRunError, retry, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
 import { admittedWorkflow, type WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import {
@@ -150,12 +150,27 @@ export async function finalizePendingExecutionRunFailure(
 
   // triggerAndWait reconstructs both application and internal errors with the same name.
   const workflow = isWorkflowPendingExecution(row) && row.billingScopeType !== 'local'
-  const exited =
+  let exited = false
+  if (
     workflow &&
-    !!childRunId &&
+    childRunId &&
     error instanceof Error &&
-    isWorkflowProcessExit(error.name, error.message) &&
-    (await hasWorkflowSettlementReceipt({ id: childRunId, exitCode: error.name }, row))
+    isWorkflowProcessExit(error.name, error.message)
+  ) {
+    // Trigger can clear a failed child's idempotency key. Retry only its result lookup.
+    try {
+      exited = await retry.onThrow(async () => {
+        const verified = await hasWorkflowSettlementReceipt(
+          { id: childRunId, exitCode: error.name },
+          row
+        )
+        if (verified === undefined) throw new Error('Trigger workload result unavailable')
+        return verified
+      }, {})
+    } catch (cause) {
+      throw new AbortTaskRunError(getPendingExecutionFailureMessage(cause))
+    }
+  }
   const timedOut =
     (!workflow || exited) && error instanceof Error && error.name === 'MAX_DURATION_EXCEEDED'
   const message = timedOut

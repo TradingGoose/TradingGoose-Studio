@@ -937,6 +937,45 @@ describe('processing-row reconciliation', () => {
     return read
   }
 
+  it('retires a failed workflow when Trigger omits the optional child list', async () => {
+    const row = createPendingRow({
+      status: 'processing',
+      payload: { firstWorkflowDispatchAttempt: 'supervisor:1' },
+    })
+    selectChain.orderBy.mockResolvedValue([row])
+    runsListMock.mockResolvedValue({ data: [{ ...startedSupervisor, status: 'FAILED' }] })
+    runsRetrieveMock.mockResolvedValue({ relatedRuns: {} })
+    await dispatchNextPendingExecution(userBillingScope)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
+      row,
+      'Workflow execution stopped before it could finish',
+      0
+    )
+  })
+
+  it('retains a timed-out workflow after supervisor retries until its exit is verified', async () => {
+    const row = createPendingRow({
+      status: 'processing',
+      payload: { firstWorkflowDispatchAttempt: 'supervisor:1' },
+    })
+    selectChain.orderBy.mockResolvedValue([row])
+    runsListMock.mockResolvedValue({ data: [{ ...startedSupervisor, status: 'FAILED' }] })
+    runsRetrieveMock.mockResolvedValue({
+      relatedRuns: { children: [{ ...exitedChild, status: 'TIMED_OUT', durationMs: 45000 }] },
+    })
+    mockWorkloadResult(null)
+    await dispatchNextPendingExecution(userBillingScope)
+    expect(finalizePendingExecutionFailureMock).not.toHaveBeenCalled()
+    mockWorkloadResult(exitResult('MAX_DURATION_EXCEEDED'))
+    await dispatchNextPendingExecution(userBillingScope)
+    expect(finalizePendingExecutionFailureMock).toHaveBeenCalledExactlyOnceWith(
+      row,
+      'Workflow execution time limit exceeded',
+      45000,
+      true
+    )
+  })
+
   function deliverSettlement() {
     detachedTriggerMock.mockImplementation(async (_task, payload) =>
       finalizeCancelledPendingWorkflow(

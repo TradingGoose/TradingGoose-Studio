@@ -46,7 +46,8 @@ const mocks = vi.hoisted(() => ({
   scheduleWrite: vi.fn(),
 }))
 
-vi.mock('@trigger.dev/sdk', () => ({
+vi.mock('@trigger.dev/sdk', async (importOriginal) => ({
+  retry: (await importOriginal<typeof import('@trigger.dev/sdk')>()).retry,
   AbortTaskRunError: class AbortTaskRunError extends Error {
     name = 'AbortTaskRunError'
   },
@@ -314,6 +315,7 @@ describe('pending execution worker', () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
 
@@ -552,9 +554,13 @@ describe('pending execution worker', () => {
     expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()
   })
 
-  it.each(['workflow', 'monitor'] as const)(
-    'settles a %s maxDuration timeout',
-    async (executionType) => {
+  it.each([
+    ['workflow', true],
+    ['workflow', false],
+    ['monitor', true],
+  ] as const)(
+    'handles a %s maxDuration timeout (result available %s)',
+    async (executionType, available) => {
       const row = processingRow({
         executionType,
         source: executionType === 'monitor' ? 'monitor:indicator:calculation' : 'workflow_api',
@@ -571,17 +577,37 @@ describe('pending execution worker', () => {
       const read = vi.fn(async (url: URL) => {
         expect(url.pathname).toBe(`/api/v1/runs/${child.id}/result`)
         return Response.json({
-          ...child,
+          id: child.id,
+          taskIdentifier: available ? undefined : 'another-task',
+          ok: false,
           error: { type: 'INTERNAL_ERROR', code: timeoutError.name },
         })
       })
       vi.stubGlobal('fetch', read)
 
-      await expect(runSupervisor(row, 45)).rejects.toThrow('Workflow execution time limit exceeded')
-
-      expect(read).toHaveBeenCalledTimes(executionType === 'workflow' ? 1 : 0)
       if (executionType === 'workflow') {
-        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledWith(row.id, row.id)
+        const sdk = await vi.importActual<typeof import('@trigger.dev/sdk')>('@trigger.dev/sdk')
+        vi.spyOn(sdk.wait, 'until').mockResolvedValue(undefined)
+        read.mockResolvedValueOnce(new Response(null, { status: 404 }))
+        read.mockResolvedValueOnce(Response.json({ ...child, id: 'different-run' }))
+      }
+      const result = expect(runSupervisor(row, 45)).rejects
+      if (!available) {
+        await result.toMatchObject({
+          name: 'AbortTaskRunError',
+          message: 'Trigger workload result unavailable',
+        })
+        expect(mocks.triggerAndWait).toHaveBeenCalledOnce()
+        expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+        expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+        expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
+        return
+      }
+      await result.toThrow('Workflow execution time limit exceeded')
+      expect(mocks.triggerAndWait).toHaveBeenCalledOnce()
+      expect(read).toHaveBeenCalledTimes(executionType === 'workflow' ? 3 : 0)
+      if (executionType === 'workflow') {
+        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledExactlyOnceWith(row.id, row.id)
         expect(mocks.loggingComplete).toHaveBeenCalledWith(
           expect.objectContaining({
             totalDurationMs: 45_000,
