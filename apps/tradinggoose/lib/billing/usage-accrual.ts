@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import {
   idempotencyKey,
@@ -578,7 +577,7 @@ async function confirmOverageInvoice(
   const { id } = invoice
   if (!id) throw new Error('Missing overage invoice ID')
   const line = invoice.lines.data[0]
-  if (invoice.lines.has_more || invoice.lines.data.length > 1 || (line && line.amount <= 0))
+  if (invoice.lines.has_more || invoice.lines.data.length > 1 || (line && line.amount < 0))
     throw new Error('Invalid overage invoice lines')
   if (invoice.status === 'draft') {
     if (line && line.amount > cents) {
@@ -608,13 +607,18 @@ async function confirmOverageInvoice(
   return line.amount
 }
 
-type PendingOverage = { id: string; invoiceId?: string }
+type PendingOverage = { id: string; invoiceKey: string; invoiceId?: string }
 
-// Closing and late accrual commit the same retry record, even while collection is disabled.
+// Persist a stable request key before contacting Stripe. A later debt may start from
+// the same billed amount if the last draft was finalized at zero.
 async function queueOverage(tx: Pick<UsageTransaction, 'insert'>, sub: SubscriptionWithTier) {
   await tx
     .insert(idempotencyKey)
-    .values({ namespace: overageNamespace, key: usagePeriodKey(sub), result: { id: sub.id } })
+    .values({
+      namespace: overageNamespace,
+      key: usagePeriodKey(sub),
+      result: { id: sub.id, invoiceKey: crypto.randomUUID() },
+    })
     .onConflictDoNothing()
 }
 
@@ -672,7 +676,8 @@ export async function billOverage(
           from (select round(${maximumReported(reported)} * 100) as reported,
             round(sum(greatest(0, cost::numeric - ${captured.tier.includedUsageLimitUsd ?? 0}::numeric * ${seats}::numeric)) * 100) as total
             from jsonb_array_elements_text(${JSON.stringify(costs)}::jsonb) as costs(cost)) usage
-          where (total > reported and total - reported >= ${overageThresholdDollars}::numeric * 100) or ${!!closed}`)
+          where (total > reported and total - reported >= ${overageThresholdDollars}::numeric * 100) or ${!!closed}
+            or (total <= reported and ${source === 'cleanup'})`)
       // Below threshold, leave any shared draft pending without switching collection targets.
       if (!due) return
       const namespace = eq(idempotencyKey.namespace, overageNamespace)
@@ -690,41 +695,39 @@ export async function billOverage(
         .delete(idempotencyKey)
         .where(and(namespace, eq(idempotencyKey.key, key)))
         .returning()
-      const invoiceId = (pending?.result as PendingOverage | undefined)?.invoiceId
-      const delta = Number(due.delta)
-      if (!pending && (source === 'cleanup' || target !== sub)) return
-      if (!invoiceId) {
-        if (delta <= 0) return
-        const period = balance.sharedPeriod ?? usagePeriodKey(captured)
-        const invoiceKey = createHash('sha256')
-          .update(`${sub.referenceId}:${period}:${due.cents}`)
-          .digest('hex')
+      const delta = Math.max(0, Number(due.delta))
+      if (!pending) {
+        if (!delta || source === 'cleanup' || target !== sub) return
+        await queueOverage(tx, target)
+        return target
+      }
+      const receipt = pending.result as PendingOverage
+      if (!receipt.invoiceId) {
+        if (!delta) return
         const { id } = await createOverageInvoice(
           client,
           customer,
           stripeSubscriptionId,
-          invoiceKey
+          receipt.invoiceKey
         )
         if (!id) throw new Error('Missing overage invoice ID')
         // Commit the ID before adding an item. Stripe's idempotency key can expire.
         await tx.insert(idempotencyKey).values({
           namespace: overageNamespace,
           key,
-          result: { id: target.id, invoiceId: id },
+          result: { ...receipt, invoiceId: id },
         })
         return target
       }
-      const invoice = await client.invoices.retrieve(invoiceId)
-      // A higher allowance can erase the debt, but not an invoice Stripe already finalized.
-      if (delta <= 0 && invoice.status === 'draft') return
+      const invoice = await client.invoices.retrieve(receipt.invoiceId)
       const issued = await confirmOverageInvoice(client, customer, invoice, delta)
+      if (!issued && !delta) return
       let billed = due.amount
       if (issued !== delta) {
         const [confirmed] = await tx.execute<{ billed: string }>(sql`
           select trim_scale((${due.cents}::numeric + ${issued}::numeric) / 100)::text as billed`)
         billed = confirmed.billed
-        if (pending && issued < delta && target === sub)
-          await tx.insert(idempotencyKey).values({ ...pending, result: { id: sub.id } })
+        if (issued < delta && target === sub) await queueOverage(tx, sub)
       }
       if (closed) {
         closed.billedOverage = billed
