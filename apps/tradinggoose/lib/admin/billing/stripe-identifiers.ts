@@ -42,6 +42,11 @@ export async function parseBillingTierMutation(request: Request, id?: string) {
       const price = await getSubscriptionPrice(stripeClient!, priceId)
       if (price?.recurring?.interval !== interval || price.recurring.interval_count !== 1)
         return `Stripe price ${priceId} must be active, licensed and recur every ${interval}`
+      if (
+        data.ownerType === 'organization' &&
+        (price.transform_quantity || price.billing_scheme !== 'per_unit')
+      )
+        return `Stripe price ${priceId} must charge per member`
       const usd = data.isDefault
         ? 0
         : interval === 'month'

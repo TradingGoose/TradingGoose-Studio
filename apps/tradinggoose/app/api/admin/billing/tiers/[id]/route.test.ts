@@ -61,6 +61,7 @@ const monthly = { interval: 'month', interval_count: 1, usage_type: 'licensed' }
 const yearly = { ...monthly, interval: 'year' }
 const price = {
   active: true,
+  billing_scheme: 'per_unit',
   recurring: monthly,
   product: 'prod_tier',
   currency: 'usd',
@@ -145,6 +146,8 @@ describe('Admin billing tiers', () => {
     ['POST', 'price_monthly', personal, { recurring: null }],
     ['POST', 'price_monthly', personal, { unit_amount: 4900 }],
     ['POST', 'price_monthly', tier, { currency: 'eur' }],
+    ['POST', 'price_monthly', tier, { transform_quantity: { divide_by: 5, round: 'up' } }],
+    ['PATCH', 'price_yearly', tier, { billing_scheme: 'tiered' }],
     ['PATCH', 'price_yearly', tier, { unit_amount: 499 }],
     ['POST', 'price_monthly', tier, { recurring: { ...monthly, usage_type: 'metered' } }],
     ['POST', 'price_monthly', tier, { recurring: yearly }],
