@@ -106,7 +106,7 @@ import {
 import { requireSsoOrganization, requireSsoRegistrationDomains } from '@/lib/sso/management'
 import { ssoOptions } from '@/lib/sso/options'
 import { assertSsoProviderIdAllowed } from '@/lib/sso/provider-id'
-import { stripeClient } from '@/lib/system-services/stripe-runtime'
+import { getStripeWebhookSecret, stripeClient } from '@/lib/system-services/stripe-runtime'
 import { getResolvedSystemSettings } from '@/lib/system-settings/service'
 import {
   organizationProfileImageHooks,
@@ -422,7 +422,7 @@ function getMicrosoftUserInfoFromIdToken(tokens: OAuthTokens, providerId: string
 function stripeCustomerOptions(client: Stripe) {
   return {
     stripeClient: withPortalConfiguration(client),
-    stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET?.trim() ?? '',
+    stripeWebhookSecret: getStripeWebhookSecret() ?? '',
     createCustomerOnSignUp: true,
     organization: { enabled: true as const },
   }
@@ -747,7 +747,7 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
   if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
     return reject(400, 'Personal subscriptions require exactly one seat')
   if (!(await getBillingGateState()).billingEnabled) return reject(409, BILLING_DISABLED_ERROR)
-  if (!env.STRIPE_WEBHOOK_SECRET?.trim()) return reject(503, 'Stripe webhooks are not configured')
+  if (!getStripeWebhookSecret()) return reject(503, 'Stripe webhooks are not configured')
 
   const current = await getActiveSubscriptionForReference(reference)
   if (body.subscriptionId && body.subscriptionId !== current?.stripeSubscriptionId)
