@@ -74,12 +74,7 @@ describe('useSubscriptionUpgrade', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () =>
-        Response.json({ organizations: ['B', 'org-1'].map((id) => ({ id, role: 'owner' })) })
-      )
-    )
+    vi.stubGlobal('fetch', vi.fn())
     mockUpgrade.mockResolvedValue({ data: {}, error: null })
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Number.POSITIVE_INFINITY } },
@@ -97,11 +92,9 @@ describe('useSubscriptionUpgrade', () => {
     window.history.replaceState({}, '', '/')
   })
 
-  it('stops before dispatch when cancelled during authorization', async () => {
-    const controller = new AbortController()
-    const result = upgrade(controller.signal)
-    controller.abort()
-    await result
+  it('stops before dispatch when cancelled or missing a team', async () => {
+    await upgrade(AbortSignal.abort())
+    await expect(handleUpgrade(organizationTarget)).rejects.toThrow('Select the organization')
     expect(mockUpgrade).not.toHaveBeenCalled()
     for (const key of targets) expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false)
   })
@@ -243,15 +236,15 @@ describe('useSubscriptionUpgrade', () => {
   )
 
   it.each(['user', 'organization'] as const)(
-    'opens native %s Checkout with the current workspace as the confirmation return URL',
+    'opens native %s Checkout directly with the current workspace as the confirmation return URL',
     async (ownerType) => {
       const workspaceUrl = `${window.location.origin}/workspace/ws-1/records`
       window.history.replaceState({}, '', workspaceUrl)
       const team = ownerType === 'organization'
       const reads = targets.map((key) => observe(key))
       const referenceId = team ? 'org-1' : 'user-1'
-      const original = globalThis.fetch
-      const checkout = vi.fn(async (init?: RequestInit) => {
+      const checkout = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        expect(String(url)).toContain('/subscription/upgrade')
         const body = JSON.parse(init!.body as string)
         expect(body).toEqual({
           plan: organizationTarget.id,
@@ -268,8 +261,7 @@ describe('useSubscriptionUpgrade', () => {
           redirect: !team,
         })
       })
-      globalThis.fetch = async (url, init) =>
-        String(url).includes('/subscription/upgrade') ? checkout(init) : original(url, init)
+      vi.stubGlobal('fetch', checkout)
       const client = createAuthClient({
         baseURL: window.location.origin,
         plugins: [stripeClient({ subscription: true })],
