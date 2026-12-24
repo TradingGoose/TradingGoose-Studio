@@ -678,14 +678,21 @@ describe('durable native observations', () => {
     expectUserUsage(5.75, 185)
   })
 
-  it.each(['read', 'write'])(
-    'persists the measured output with the failed workflow after a completion %s failure',
-    async (stage) => {
+  it.each(
+    ['read', 'write'].flatMap((stage) => [false, true].map((detached) => ({ stage, detached })))
+  )(
+    'persists the measured output after a completion $stage failure (detached $detached)',
+    async ({ stage, detached }) => {
       state.log.createdAt = new Date(0)
       const owner = { id: 'execution:resume:1', userId: 'actor', context: null }
       await admittedWorkflow.run(owner, async () => {
         const scope = { ...usageScope, model: 'openai/gpt-4.1', billingContext: null }
-        const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
+        const usage = createModelUsageAccounting(scope)
+        const accounting = await usageProcessors(scope, {
+          ...usage,
+          record: (...args) =>
+            detached ? admittedWorkflow.exit(() => usage.record(...args)) : usage.record(...args),
+        })
         const agent = new Agent({
           id: 'measurement',
           name: 'Measurement',

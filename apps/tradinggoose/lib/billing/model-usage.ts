@@ -18,8 +18,10 @@ import type { InferenceFacts } from '@/lib/mastra/result'
 import { type NativeCost, type NativeUsage, resultAccounting } from '@/lib/mastra/usage'
 
 const copilotPurposes = new Set(['copilot', 'title', 'wand'])
+const attemptOwners = Symbol('workflow attempt owners')
 
 export interface ModelUsageScope {
+  [attemptOwners]?: Map<string, NonNullable<ReturnType<typeof admittedWorkflow.getStore>>>
   billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   funding: 'byok' | 'account'
@@ -65,7 +67,8 @@ async function writeWorkflowModelUsage(
 ) {
   const { workflowId, workspaceId, executionId } = scope
   if (copilotPurposes.has(scope.purpose) || !workflowId || !workspaceId || !executionId) return
-  const owner = admittedWorkflow.getStore()
+  // Provider callbacks can finish outside the admitting worker's async context.
+  const owner = completed ? scope[attemptOwners]?.get(attemptId) : admittedWorkflow.getStore()
   const cost: NativeCost = {
     ...(completed?.cost ?? { status: 'unavailable' }),
     ...(scope.funding === 'byok' ? { accountCost: null } : {}),
@@ -118,8 +121,11 @@ async function writeWorkflowModelUsage(
       .where(eq(workflowExecutionLogs.id, execution.id))
     return { cost, needsSettlement: Boolean(execution.endedAt || data.pause) }
   })
-  if (completed) owner?.uncommittedUsage?.delete(attemptId)
   if (!observation) throw new Error('Workflow execution is not accepting model requests')
+  if (completed) {
+    owner?.uncommittedUsage?.delete(attemptId)
+    scope[attemptOwners]?.delete(attemptId)
+  } else if (owner) (scope[attemptOwners] ??= new Map()).set(attemptId, owner)
   // Commit observations before billing: a ledger outage must not erase completed usage.
   if (observation.needsSettlement) {
     const { executionLogger } = await import('@/lib/logs/execution/logger')
