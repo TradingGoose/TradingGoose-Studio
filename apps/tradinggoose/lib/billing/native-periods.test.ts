@@ -33,10 +33,17 @@ import {
 } from '@/lib/execution/pending-execution'
 import { settleFunctionUsage } from '@/lib/function/execution'
 import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency'
-import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
+import {
+  createDocumentRecords,
+  deleteDocument,
+  enqueueDocumentProcessingJobs,
+} from '@/lib/knowledge/documents/service'
 import { executionLogger } from '@/lib/logs/execution/logger'
-import { deleteWorkspaceFile } from '@/lib/uploads/contexts/workspace/workspace-file-manager'
-import { deleteFile } from '@/lib/uploads/core/storage-service'
+import {
+  deleteWorkspaceFile,
+  uploadWorkspaceFile,
+} from '@/lib/uploads/contexts/workspace/workspace-file-manager'
+import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
 import { updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
 import { GET as getBilling } from '@/app/api/billing/route'
 import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
@@ -82,6 +89,34 @@ import {
 } from './native-billing.fixture'
 
 describe('signed native subscription creation', () => {
+  it('retries a failed creation lookup and binds the current seats and interval', async () => {
+    const { native, value, sub } = await creation('organization')
+    f.retrieve.mockRejectedValueOnce(new Error('Lookup failed'))
+    await native.expectDelivery(value, 400)
+    expect(f.tables.subscription).toEqual([])
+    const live = structuredClone(sub)
+    const item = live.items.data[0]
+    item.quantity = 3
+    item.price.id = 'price_yearly'
+    item.price.recurring!.interval = 'year'
+    f.retrieve.mockResolvedValueOnce(live)
+    await native.expectDelivery([value, value])
+    expectNativeSubscription('organization', live)
+    expect(contract().billingInterval).toBe('year')
+    expect(contract().metadata.usageSubscription.seats).toBe(3)
+    expect(recipients()).toEqual(welcomeRecipients('organization'))
+  })
+
+  it.each(owners)('ignores delayed %s creation after deletion arrived first', async (owner) => {
+    const { native, value, sub } = await creation(owner)
+    await native.expectDelivery(deletionEvent(value))
+    const before = structuredClone(f.tables)
+    f.retrieve.mockResolvedValue({ ...sub, status: 'canceled' })
+    await native.expectDelivery([value, value])
+    expect(f.tables).toEqual(before)
+    expect(f.mail).not.toHaveBeenCalled()
+  })
+
   it.each(
     ['month', 'year'].flatMap((interval) =>
       ['pooled', 'individual'].map((scope) => [interval, scope])
@@ -967,7 +1002,15 @@ describe('verified invoice payments', () => {
     expect(ledger('user').billingBlocked).toBe(true)
     const grant = structuredClone(contract().metadata.usageSubscription)
     const late = { ...bill, id: 'in_late' }
+    f.queries = []
     await native.expectDelivery([failed(late), paid(bill)])
+    const searches = f.queries.filter(({ sql }) => sql.includes("->'invoicePayments'"))
+    expect(searches.length).toBeGreaterThan(0)
+    for (const { sql, params } of searches) {
+      expect(sql).toContain('"subscription"."reference_type" =')
+      expect(sql).toContain('"subscription"."reference_id" =')
+      expect(params).toEqual(expect.arrayContaining(['user', 'user_123']))
+    }
     expect(ledger('user').billingBlocked).toBe(true)
     await native.expectDelivery([paid(late), failed(bill)])
     expect(ledger('user').billingBlocked).toBe(false)
@@ -1071,6 +1114,27 @@ describe('verified invoice payments', () => {
     expect(ledger('user').billingBlocked).toBe(false)
     expect(f.mail).toHaveBeenCalledOnce()
     expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(unrelated.id)
+  })
+
+  it('uses delayed pending evidence after a void without restoring an older plan', async () => {
+    const { native, bill, sub, value } = await setup('pooled')
+    const change = { ...bill, billing_reason: 'subscription_update' }
+    const pending = stripeEvent('customer.subscription.updated', {
+      ...structuredClone(sub),
+      latest_invoice: change.id,
+      pending_update: { expires_at: 1_700_001_000 },
+    })
+    await native.expectDelivery([failed(change), voided(change)])
+    expect(ledger('organization').billingBlocked).toBe(true)
+    addTier('next', 'price_next', {})
+    sub.items.data[0].price.id = 'price_next'
+    await native.expectDelivery(updateEvent(value))
+    f.retrieve.mockResolvedValue(sub)
+    await native.expectDelivery([pending, pending])
+    expect(contract().billingTierId).toBe('next')
+    expect(payments()[0].outcome).toBe('void')
+    expect(ledger('organization').billingBlocked).toBe(false)
+    expect(f.mail).toHaveBeenCalledOnce()
   })
 
   it.each([true, false])(
@@ -1355,11 +1419,12 @@ it('restores a default before cancellation delivery for a separate paid row', as
   })
 })
 
-vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn() }))
+vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn(), uploadFile: vi.fn() }))
 
 it.each(['pooled', 'individual'] as const)(
   'keeps other storage intact through %s team transfer, release and deletion',
   async (scope) => {
+    firstTier().storageLimitGb = 1
     await paidContract(scope)
     const bridge = await import('@/lib/yjs/server/snapshot-bridge')
     const drain = vi
@@ -1373,7 +1438,11 @@ it.each(['pooled', 'individual'] as const)(
     ]
     f.tables.organization[0].storageUsedBytes = 80
     f.tables.user_stats[0].storageUsedBytes = 100
-    const personal = addTier('personal', null, { ownerType: 'user', usageScope: 'individual' })
+    const personal = addTier('personal', null, {
+      ownerType: 'user',
+      usageScope: 'individual',
+      storageLimitGb: 1,
+    })
     f.tables.subscription.push(personalSubscription(personal, { id: 'user', status: 'active' }))
     const balances = () => [
       f.tables.organization[0].storageUsedBytes,
@@ -1409,6 +1478,71 @@ it.each(['pooled', 'individual'] as const)(
     expect(deleteFile).toHaveBeenCalledExactlyOnceWith({ key: 'ws/file', context: 'workspace' })
     expect(f.tables.workspace_file.map((file) => file.id)).toEqual(['other'])
     expect(balances()).toEqual([0, 100])
+
+    // A transfer cannot count a visible file before the original payer has been charged.
+    const inserted = createBarrier()
+    const release = createBarrier()
+    f.fileInserted.mockImplementationOnce(() => {
+      inserted.release()
+      return release.promise
+    })
+    const file = (name: string) => ({
+      key: `ws/${name}`,
+      path: `/${name}`,
+      name,
+      type: 'text/plain',
+      size: 80,
+    })
+    const upload = (name: string) =>
+      uploadWorkspaceFile('ws', 'user_123', Buffer.alloc(80), name, 'text/plain')
+    vi.mocked(uploadFile).mockResolvedValueOnce(file('new'))
+    f.events = []
+    const uploading = upload('new')
+    await Promise.race([inserted.promise, uploading])
+    const transfer = change(false)
+    await vi.waitFor(() => expect(f.events).toContain('wait')).finally(release.release)
+    await Promise.all([uploading, transfer])
+    expect(balances()).toEqual([80, 100])
+    expect(f.fileInserted).toHaveBeenCalledWith('transaction')
+    expect(f.events.indexOf('workspace-key share')).toBeGreaterThanOrEqual(0)
+    expect(f.events.indexOf('workspace-key share')).toBeLessThan(f.events.indexOf('wait'))
+
+    // A release during provider I/O must charge the new owner on publication.
+    vi.mocked(uploadFile).mockImplementationOnce(async () => {
+      expect(f.held).toBe(false)
+      await change(true)
+      return file('second')
+    })
+    await upload('second')
+    expect(balances()).toEqual([0, 260])
+    vi.mocked(uploadFile).mockResolvedValueOnce(file('failed'))
+    f.failCommit = true
+    await expect(upload('failed')).rejects.toThrow('Commit failed')
+    expect(balances()).toEqual([0, 260])
+    expect(f.tables.workspace_file.map((row) => row.key)).not.toContain('ws/failed')
+    expect(deleteFile).toHaveBeenLastCalledWith({ key: 'ws/failed', context: 'workspace' })
+    f.failCommit = false
+
+    f.tables.knowledge_base = [{ id: 'kb', workspaceId: 'ws', deletedAt: null }]
+    f.tables.document = []
+    f.tables.embedding = []
+    const doc = {
+      filename: 'text',
+      fileUrl: '/api/files/serve/shared',
+      fileSize: 20,
+      mimeType: 'text/plain',
+    }
+    const [a, b] = await createDocumentRecords([doc, doc], 'kb', 'request', 'user_123')
+    expect(balances()).toEqual([0, 300])
+    await change(false)
+    expect(balances()).toEqual([200, 100])
+    vi.mocked(deleteFile).mockClear()
+    await deleteDocument(a.documentId, 'request')
+    expect(balances()).toEqual([180, 100])
+    expect(deleteFile).not.toHaveBeenCalled()
+    await deleteDocument(b.documentId, 'request')
+    expect(balances()).toEqual([160, 100])
+    expect(deleteFile).toHaveBeenCalledOnce()
   }
 )
 
@@ -1717,6 +1851,32 @@ it('uses the original manual subscription terms for threshold and closing invoic
 function mockPaidInvoice(id: string, amount: number) {
   f.retrieveInvoice.mockResolvedValueOnce({ id, status: 'paid', lines: { data: [{ amount }] } })
 }
+
+it('reduces a pending draft to the current debt before cleanup finalizes it', async () => {
+  f.threshold = 1
+  const { charge, admit } = await paidContract()
+  f.finalize.mockRejectedValueOnce(new Error('Still a draft'))
+  await charge(await admit(), 60)
+  expect(invoiceAmounts()).toEqual([1000])
+  firstTier().includedUsageLimitUsd = '11'
+  f.retrieveInvoice.mockResolvedValue({
+    id: 'in_1',
+    status: 'draft',
+    lines: { data: [{ id: 'il_1', amount: 1000 }] },
+  })
+  f.finalize.mockClear()
+  f.updateLine.mockRejectedValueOnce(new Error('Draft edit failed'))
+  await cleanReceipts()
+  expect(f.finalize).not.toHaveBeenCalled()
+  expect(f.tables.idempotency_key).toHaveLength(1)
+  f.updateLine.mockClear()
+  await cleanReceipts()
+  expect(f.updateLine).toHaveBeenCalledExactlyOnceWith('in_1', 'il_1', { amount: 500 })
+  expect(f.updateLine).toHaveBeenCalledBefore(f.finalize)
+  expect(f.finalize).toHaveBeenCalledOnce()
+  expect(ledger('organization').billedOverageThisPeriod).toBe('5')
+  expect(f.tables.idempotency_key).toEqual([])
+})
 
 it.each(['paid', 'open', 'draft'])(
   'checks a %s invoice when a higher allowance closes the period at zero',
@@ -2504,6 +2664,17 @@ it.each(scopes)(
     expect(f.retrieve).not.toHaveBeenCalled()
   }
 )
+
+it('persists a Function measurement once after a lost insert acknowledgement', async () => {
+  const { userId } = await paidContract()
+  f.failure = 'measurement-ack'
+  const run = await runTimedFunction(2, { userId })
+  expect(run.body.output.result).toBe(42)
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(f.tables.idempotency_key).toHaveLength(1)
+  expect(f.tables.idempotency_key[0].result.accounted).toBe(true)
+  expect(ledger('organization').currentPeriodCost).toBe(2)
+})
 
 it('serializes Function cleanup with the first charge even if its commit acknowledgement is lost', async () => {
   const { userId } = await paidContract()

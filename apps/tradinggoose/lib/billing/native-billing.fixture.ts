@@ -44,10 +44,12 @@ const f = vi.hoisted(() => {
     invoice: vi.fn(),
     listInvoices: vi.fn(),
     updateInvoice: vi.fn(),
+    updateLine: vi.fn(),
     retrieveInvoice: vi.fn(),
     item: vi.fn(),
     finalize: vi.fn(),
     afterLock: vi.fn(),
+    fileInserted: vi.fn(),
     trigger: vi.fn(),
     embed: vi.fn(),
     render: vi.fn(),
@@ -263,8 +265,10 @@ function store(read: () => Tables, scope: string) {
         },
         execute: async () => rows(),
         for: async (mode: string, options?: { noWait?: boolean }) => {
-          if (table === 'workspace') expect(mode).toBe(fields ? 'key share' : 'update')
-          else if (table === 'user') expect(mode).toBe('no key update')
+          if (table === 'workspace') {
+            expect(mode).toBe(fields ? 'key share' : 'update')
+            f.events.push(`workspace-${mode}`)
+          } else if (table === 'user') expect(mode).toBe('no key update')
           else if (table === 'organization')
             expect(['update', 'no key update', 'share']).toContain(mode)
           else expect(mode).toBe('update')
@@ -364,6 +368,11 @@ function store(read: () => Tables, scope: string) {
                 rows[0].bytes = read()
                   .workspace_file.filter((file) => file.workspaceId === params[0])
                   .reduce((sum, file) => sum + file.size, 0)
+                for (const doc of read().document ?? []) {
+                  const base = read().knowledge_base.find((kb) => kb.id === doc.knowledgeBaseId)
+                  if (base && base.workspaceId === params[1] && !base.deletedAt && !doc.deletedAt)
+                    rows[0].bytes += doc.fileSize
+                }
               }
               return rows
             },
@@ -390,7 +399,15 @@ function store(read: () => Tables, scope: string) {
       const name = getTableName(table)
       return {
         values: (row: Row) => ({
-          then: (resolve: () => void) => {
+          then: (resolve: () => void, reject: (error: unknown) => void) => {
+            if (name === 'workspace_file') {
+              read()[name].push(row)
+              return Promise.resolve(f.fileInserted(scope)).then(resolve, reject)
+            }
+            if (name === 'document') {
+              read()[name].push(...(row as Row[]).map((doc) => ({ ...doc, deletedAt: null })))
+              return resolve()
+            }
             if (name === 'embedding') {
               read()[name].push(...(row as Row[]))
               return resolve()
@@ -411,8 +428,9 @@ function store(read: () => Tables, scope: string) {
           onConflictDoNothing: async () => {
             const rows = read()[name]
             if (name === 'idempotency_key') {
-              if (!rows.some((r) => r.namespace === row.namespace && r.key === row.key))
-                rows.push({ ...row, createdAt: new Date() })
+              if (rows.some((r) => r.namespace === row.namespace && r.key === row.key)) return
+              rows.push({ ...JSON.parse(JSON.stringify(row)), createdAt: new Date() })
+              if (f.failure === 'measurement-ack') throw new Error('Lost insert acknowledgement')
               return
             }
             if (name === 'subscription') {
@@ -654,6 +672,7 @@ vi.mock('stripe', async (original) => {
         create: f.invoice,
         list: f.listInvoices,
         update: f.updateInvoice,
+        updateLineItem: f.updateLine,
         retrieve: f.retrieveInvoice,
         finalizeInvoice: f.finalize,
       }

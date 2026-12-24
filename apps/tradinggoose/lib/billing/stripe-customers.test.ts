@@ -10,6 +10,7 @@ import {
   recordModelUsage,
 } from '@/lib/billing/model-usage'
 import { accrueUserUsageCost, billOverage, usagePeriodKey } from '@/lib/billing/usage-accrual'
+import { env } from '@/lib/env'
 import { settleFunctionUsage } from '@/lib/function/execution'
 import { withSubscriptionAdmission } from '@/lib/organization/admission'
 import {
@@ -411,6 +412,7 @@ describe('native subscription lifecycle', () => {
     expect(f.tables.member).toHaveLength(quantity)
     expect(f.updateSubscription).not.toHaveBeenCalled()
     const completed = completion(replacement)
+    f.retrieve.mockClear()
     await native.expectDelivery(completed)
     expect(f.retrieve).toHaveBeenCalledExactlyOnceWith(replacement.id)
     const committed = structuredClone(f.tables)
@@ -508,10 +510,16 @@ describe('native subscription lifecycle', () => {
         const [, params, options] = f.updateSubscription.mock.lastCall!
         item.quantity = params.items[0].quantity
         expect(item.quantity).toBe(expected)
-        const changed = updateEvent(value)
+        const changed = structuredClone(updateEvent(value))
         changed.request = { id: 'req_seat', idempotency_key: options.idempotencyKey }
+        if (expected === 3) {
+          sub.cancel_at_period_end = true
+          await native.expectDelivery(updateEvent(value))
+          f.retrieve.mockResolvedValue(sub)
+        }
         await native.expectDelivery([changed, changed])
       }
+      expect(contract().cancelAtPeriodEnd).toBe(!remove)
       expect(f.updateSubscription).toHaveBeenCalledTimes(2)
       expect(f.updateSubscription.mock.lastCall![1].items).toEqual([{ id: item.id, quantity: 2 }])
       expect(contract().seats).toBe(2)
@@ -657,6 +665,46 @@ describe('native subscription lifecycle', () => {
     expect((await upgrade('organization', undefined, { annual: true })).status).toBe(400)
     expect(f.customerCreate).not.toHaveBeenCalled()
     expect(f.sessions.create).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])(
+    'waits for the live seat price before a second switch (Studio change %s)',
+    async (studio) => {
+      const { native, value, sub } = await paidContract()
+      addTier('other', 'price_next', {})
+      const item = sub.items.data[0]
+      f.stripeSubscriptions = [sub]
+      if (studio) {
+        expect((await native.upgrade('organization', undefined, { annual: true })).status).toBe(200)
+        f.updateSubscription.mockClear()
+      }
+      item.price.id = 'price_yearly'
+      item.price.recurring!.interval = 'year'
+      item.quantity = 2
+      f.currentSubscriptions.set(sub.id, sub)
+      const switchPlan = () => native.upgrade('organization', undefined, { plan: 'other' })
+      expect((await switchPlan()).status).toBe(409)
+      expect(f.updateSubscription).not.toHaveBeenCalled()
+      await native.expectDelivery(updateEvent(value))
+      expect((await switchPlan()).status).toBe(200)
+      expect(f.updateSubscription.mock.lastCall![1].items).toEqual([
+        { id: item.id, price: 'price_next', quantity: 2 },
+      ])
+    }
+  )
+
+  it.each(owners)('rejects %s Checkout without a webhook signing secret', async (owner) => {
+    if (owner === 'user') personalPurchase(true)
+    const native = await nativeFixture(owner === 'user' ? 'user_123' : 'owner-B')
+    const secret = env.STRIPE_WEBHOOK_SECRET
+    try {
+      Object.assign(env, { STRIPE_WEBHOOK_SECRET: ' ' })
+      expect((await native.upgrade(owner)).status).toBe(503)
+      expect(f.sessions.create).not.toHaveBeenCalled()
+      expect(f.customerCreate).not.toHaveBeenCalled()
+    } finally {
+      Object.assign(env, { STRIPE_WEBHOOK_SECRET: secret })
+    }
   })
 
   it.each([
@@ -826,6 +874,7 @@ describe('authenticated native actions', () => {
     'denies new team billing actions for %s',
     async (role) => {
       const { native, sub } = await paidContract()
+      f.retrieve.mockClear()
       if (role === 'departed') f.tables.member.shift()
       else f.tables.member[0].role = role
       expect((await native.upgrade('organization', 5)).status).toBe(403)
