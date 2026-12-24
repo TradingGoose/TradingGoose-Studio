@@ -12,12 +12,12 @@ const state = vi.hoisted(() => ({
   workspaceReads: 0,
   revokeBetweenChecks: false,
   rows: [] as Record<string, unknown>[],
+  pending: [] as Record<string, unknown>[],
   permissions: [] as Record<string, unknown>[],
   workspaces: [] as Record<string, unknown>[],
   injectedFile: null as Record<string, unknown> | null,
   queryError: false,
   sql: [] as { table: string; text: string; params: unknown[]; operation: string }[],
-  deletes: 0,
 }))
 function predicate(table: string, condition: SQL, operation: string) {
   const query = new PgDialect().sqlToQuery(condition)
@@ -43,6 +43,12 @@ function predicate(table: string, condition: SQL, operation: string) {
         row.entityId === query.params[2]
     )
   }
+  if (table === 'idempotency_key') {
+    expect(query.params[0]).toBe('workspace-file-delete')
+    const found = state.pending.filter((row) => row.key === query.params[1])
+    if (operation === 'delete') state.pending = state.pending.filter((row) => !found.includes(row))
+    return found
+  }
   expect(table).toBe('workspace_file')
   expect(query.sql).toContain('"workspace_file"."id" = $1')
   expect(query.sql).toContain('"workspace_file"."workspace_id" = $2')
@@ -51,11 +57,9 @@ function predicate(table: string, condition: SQL, operation: string) {
   const found = state.rows.filter(
     (row) => row.id === query.params[0] && row.workspaceId === query.params[1]
   )
-  if (operation === 'delete') {
-    state.deletes++
-    state.rows = state.rows.filter((row) => !found.includes(row))
-  }
-  return operation === 'select' && state.injectedFile ? [state.injectedFile] : found
+  if (state.injectedFile) return [state.injectedFile]
+  if (operation === 'delete') state.rows = state.rows.filter((row) => !found.includes(row))
+  return found
 }
 vi.mock('@tradinggoose/db', () => ({
   db: {
@@ -77,10 +81,17 @@ vi.mock('@tradinggoose/db', () => ({
         }),
       }),
     }),
+    insert: (table: Parameters<typeof getTableName>[0]) => ({
+      values: (row: Record<string, unknown>) => {
+        expect(getTableName(table)).toBe('idempotency_key')
+        state.pending.push(row)
+      },
+    }),
     delete: (table: Parameters<typeof getTableName>[0]) => ({
-      where: (condition: SQL) => ({
-        returning: async () => predicate(getTableName(table), condition, 'delete'),
-      }),
+      where: (condition: SQL) => {
+        const remove = () => predicate(getTableName(table), condition, 'delete')
+        return getTableName(table) === 'workspace_file' ? { returning: remove } : remove()
+      },
     }),
   },
 }))
@@ -129,7 +140,7 @@ const call = (id = workspaceId, file = fileId) =>
   )
 const noMutation = () => {
   expect(state.providerDelete).not.toHaveBeenCalled()
-  expect(state.deletes).toBe(0)
+  expect(state.pending).toEqual([])
   expect(state.decrement).not.toHaveBeenCalled()
   expect(state.rows).toHaveLength(1)
 }
@@ -140,7 +151,7 @@ beforeEach(() => {
   state.injectedFile = null
   state.queryError = false
   state.sql = []
-  state.deletes = 0
+  state.pending = []
   state.session.mockResolvedValue({ user: { id: actor } })
   state.providerDelete.mockResolvedValue(undefined)
   state.decrement.mockResolvedValue(undefined)
@@ -158,7 +169,7 @@ beforeEach(() => {
 
 describe('canonical workspace-file deletion actual route/helper/guard', () => {
   it.each(['write', 'admin'])(
-    'allows the current %s writer only through the exact row, DELETE purpose and actual provider before scoped row/counter deletion',
+    'refunds the exact file for a current %s writer before calling the provider',
     async (level) => {
       state.permissions = [permission(level)]
       const response = await call()
@@ -169,11 +180,12 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
         token: 'synthetic-token',
       })
       expect(state.sql.filter((query) => query.table === 'workspace_file')).toEqual([
-        expect.objectContaining({ operation: 'select', params: [fileId, workspaceId] }),
         expect.objectContaining({ operation: 'delete', params: [fileId, workspaceId] }),
       ])
       expect(state.rows).toEqual([])
       expect(state.decrement).toHaveBeenCalledExactlyOnceWith(-70)
+      expect(state.decrement).toHaveBeenCalledBefore(state.providerDelete)
+      expect(state.pending).toEqual([])
     }
   )
   it('allows a current workspace owner without manufacturing a permission row', async () => {
@@ -234,10 +246,11 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
         expect((await call()).status).toBe(403)
       }
       expect(state.providerDelete).not.toHaveBeenCalled()
-      expect(state.deletes).toBe(0)
+      expect(state.rows).toHaveLength(mode === 'missing-row' ? 0 : 1)
+      expect(state.pending).toEqual([])
       expect(state.decrement).not.toHaveBeenCalled()
       expect(state.sql.find((query) => query.table === 'workspace_file')).toMatchObject({
-        operation: 'select',
+        operation: 'delete',
         params: [
           mode === 'wrong-file' ? 'other-file' : fileId,
           mode === 'wrong-workspace' ? 'other-workspace' : workspaceId,
@@ -253,7 +266,7 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
       noMutation()
     }
   )
-  it('preserves the canonical row/counter when the actual provider refuses deletion', async () => {
+  it('preserves the storage key and retries without a second refund after provider refusal', async () => {
     state.providerDelete.mockRejectedValueOnce(new Error('Provider refused deletion'))
     const response = await call()
     expect(response.status).toBe(500)
@@ -261,13 +274,25 @@ describe('canonical workspace-file deletion actual route/helper/guard', () => {
       error: expect.stringContaining('Provider refused deletion'),
     })
     expect(state.providerDelete).toHaveBeenCalledOnce()
-    expect(state.deletes).toBe(0)
-    expect(state.decrement).not.toHaveBeenCalled()
-    expect(state.rows).toHaveLength(1)
+    expect(state.rows).toEqual([])
+    expect(state.pending).toEqual([
+      {
+        key: JSON.stringify([workspaceId, fileId]),
+        namespace: 'workspace-file-delete',
+        result: original().key,
+      },
+    ])
+    expect((await call()).status).toBe(200)
+    expect(state.pending).toEqual([])
+    expect(state.providerDelete).toHaveBeenCalledTimes(2)
+    expect(state.providerDelete).toHaveBeenLastCalledWith(original().key, {
+      token: 'synthetic-token',
+    })
+    expect(state.decrement).toHaveBeenCalledExactlyOnceWith(-70)
   })
-  it('refuses a failed real row lookup instead of promoting a caller key or proof', async () => {
+  it('surfaces a failed database deletion without contacting storage', async () => {
     state.queryError = true
-    expect((await call()).status).toBe(403)
+    expect((await call()).status).toBe(500)
     noMutation()
   })
 })
