@@ -91,7 +91,8 @@ vi.mock('@tradinggoose/db', async () => {
   }
   return { ...schema, db }
 })
-vi.mock('@/lib/organization/admission', () => ({
+vi.mock('@/lib/organization/admission', async (original) => ({
+  ...(await original<object>()),
   withOrganizationAdmission: async (
     _target: unknown,
     write: Parameters<typeof db.transaction>[0]
