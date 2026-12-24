@@ -3,7 +3,7 @@ import { member, subscription, user } from '@tradinggoose/db/schema'
 import { and, eq, or, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
-import { lockBillingAccount } from '@/lib/billing/core/subscription'
+import { getOrganizationBillingLedger, lockBillingAccount } from '@/lib/billing/core/subscription'
 import { isEntitled, retrieveSubscription, stripeId } from '@/lib/billing/subscriptions/utils'
 import type { SubscriptionRecord } from '@/lib/billing/tiers'
 import { findSubscriptionTiers } from '@/lib/billing/tiers/persistence'
@@ -159,6 +159,8 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     payment.outcome = failed ? 'failed' : pending || voided ? 'void' : 'paid'
     await savePayments(tx, row.id, row.metadata)
     const team = row.referenceType === 'organization'
+    if (team && !row.metadata.usageSubscription)
+      await getOrganizationBillingLedger(row.referenceId, tx)
     const { table, where } = payerLedger(row.referenceId, team)
     const [unresolved] = failed
       ? []
