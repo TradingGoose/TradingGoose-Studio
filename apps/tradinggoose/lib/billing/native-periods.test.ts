@@ -92,6 +92,35 @@ import {
 } from './native-billing.fixture'
 
 describe('signed native subscription creation', () => {
+  it('updates the matching Stripe ID even when a Dashboard subscription has unrelated metadata', async () => {
+    const { native, sub, value } = await creation('organization')
+    sub.metadata = { subscriptionId: 'external-id' }
+    await native.expectDelivery(value)
+    renew(sub.items.data[0])
+    await native.expectDelivery(updateEvent(value))
+    expectNativeSubscription('organization', sub)
+  })
+
+  it.each([false, true])(
+    'preserves a second paid contract when an update precedes creation (linked %s)',
+    async (linked) => {
+      const { native, value } = await creation('organization')
+      const first = individualContract()
+      await native.expectDelivery([first, value])
+      const rows = structuredClone(f.tables.subscription)
+      const other = event('cus_team', 'sub_other')
+      if (linked)
+        stripeObject(other).metadata = { subscriptionId: rows[0].id, referenceId: 'org_123' }
+      await native.expectDelivery(updateEvent(other))
+      expect(f.tables.subscription).toEqual(rows)
+      if (!linked) await native.expectDelivery([other, deletionEvent(other)])
+      await native.expectDelivery(deletionEvent(value))
+      expect(contract().metadata.usageSubscription.stripeSubscriptionId).toBe(
+        stripeObject(first).id
+      )
+    }
+  )
+
   it('retries a failed creation lookup and binds the current seats and interval', async () => {
     const { native, value, sub } = await creation('organization')
     f.retrieve.mockRejectedValueOnce(new Error('Lookup failed'))
@@ -1477,6 +1506,7 @@ it('shares the remaining onboarding grant across retained workflow and restored 
   const billingContext = await personalContext()
   const check = () => checkServerSideUsageLimits({ userId, billingContext })
   const key = usagePeriodKey(billingContext.subscription!)
+  ledger('user').customUsageLimit = '100'
   await native.expectDelivery(completed)
   ledger('user').currentPeriodCost = '9'
   expect(await check()).toMatchObject({ isExceeded: false, currentUsage: 3, limit: 10 })
@@ -1562,6 +1592,36 @@ it('restores a default before cancellation delivery for a separate paid row', as
 })
 
 vi.mock('@/lib/uploads/core/storage-service', () => ({ deleteFile: vi.fn(), uploadFile: vi.fn() }))
+
+it('commits the refund before storage deletion and retries a failed deletion at cleanup', async () => {
+  await paidContract()
+  const file = { id: 'file', workspaceId: 'ws', key: 'ws/stored', size: 80 }
+  f.tables.workspace_file = [file]
+  f.tables.organization[0].storageUsedBytes = 180
+  const remove = (id = 'ws') => deleteWorkspaceFile(id, file.id, 'owner-B')
+  f.failCommit = true
+  await expect(remove()).rejects.toThrow('Commit failed')
+  expect(deleteFile).not.toHaveBeenCalled()
+  expect(f.tables.workspace_file).toEqual([file])
+  expect(f.tables.organization[0].storageUsedBytes).toBe(180)
+  expect(f.tables.idempotency_key).toEqual([])
+  f.failCommit = false
+  vi.mocked(deleteFile).mockRejectedValueOnce(new Error('Storage unavailable'))
+  await expect(remove()).rejects.toThrow('Storage unavailable')
+  expect(f.tables.workspace_file).toEqual([])
+  expect(f.tables.organization[0].storageUsedBytes).toBe(100)
+  f.tables.workspace.push({ ...f.tables.workspace[0], id: 'other' })
+  await expect(remove('other')).rejects.toMatchObject({ status: 403 })
+  expect(deleteFile).toHaveBeenCalledOnce()
+  f.tables.idempotency_key[0].createdAt = new Date(0)
+  await cleanReceipts()
+  await cleanReceipts()
+  expect(vi.mocked(deleteFile).mock.calls).toEqual(
+    Array(2).fill([{ key: file.key, context: 'workspace' }])
+  )
+  expect(f.tables.organization[0].storageUsedBytes).toBe(100)
+  expect(f.tables.idempotency_key).toEqual([])
+})
 
 it.each(['user_012', 'user_234'])(
   'checks personal admin %s capacity in payer lock order',
@@ -2133,6 +2193,57 @@ function mockPaidInvoice(id: string, amount: number) {
   f.retrieveInvoice.mockResolvedValueOnce({ id, status: 'paid', lines: { data: [{ amount }] } })
 }
 
+it.each(['lookup', 'create'])(
+  'retries a failed live invoice %s without further usage',
+  async (failure) => {
+    f.threshold = 5
+    const { charge, admit } = await paidContract()
+    const context = await admit()
+    await charge(context, 54)
+    expect(f.tables.idempotency_key).toEqual([])
+    const call = failure === 'lookup' ? f.retrieve : f.invoice
+    call.mockRejectedValueOnce(new Error('Interrupted'))
+    await charge(context, 1)
+    expect(f.item).not.toHaveBeenCalled()
+    await cleanReceipts()
+    await cleanReceipts()
+    expect(invoiceAmounts()).toEqual([500])
+    if (failure === 'create') expect(f.invoice.mock.calls[1]).toEqual(f.invoice.mock.calls[0])
+    expect(ledger('organization')).toMatchObject({
+      currentPeriodCost: 55,
+      billedOverageThisPeriod: '5',
+    })
+    expect(f.tables.idempotency_key).toEqual([])
+  }
+)
+
+it('closes an obsolete live draft at zero and uses a fresh key for later debt', async () => {
+  f.threshold = 1
+  const { charge, admit } = await paidContract()
+  const context = await admit()
+  f.finalize.mockRejectedValueOnce(new Error('Still a draft'))
+  await charge(context, 55)
+  firstTier().includedUsageLimitUsd = '11'
+  const invoice = (status: string, amount: number) => ({
+    id: 'in_1',
+    status,
+    lines: { data: [{ id: 'il_1', amount }] },
+  })
+  f.retrieveInvoice.mockResolvedValueOnce(invoice('draft', 500))
+  f.finalize.mockRejectedValueOnce(new Error('Lost acknowledgement'))
+  await cleanReceipts()
+  expect(f.updateLine).toHaveBeenCalledExactlyOnceWith('in_1', 'il_1', { amount: 0 })
+  expect(f.tables.idempotency_key).toHaveLength(1)
+  f.retrieveInvoice.mockResolvedValueOnce(invoice('paid', 0))
+  await cleanReceipts()
+  expect(f.tables.idempotency_key).toEqual([])
+  expect(ledger('organization').billedOverageThisPeriod).toBe('0')
+  await charge(context, 5)
+  expect(f.invoice.mock.calls[1][1]).not.toEqual(f.invoice.mock.calls[0][1])
+  expect(f.finalize.mock.calls.map(([id]) => id)).toEqual(['in_1', 'in_1', 'in_2'])
+  expect(ledger('organization').billedOverageThisPeriod).toBe('5')
+})
+
 it('reduces a pending draft to the current debt before cleanup finalizes it', async () => {
   f.threshold = 1
   const { charge, admit } = await paidContract()
@@ -2185,12 +2296,13 @@ it.each(['paid', 'open', 'draft'])(
     f.retrieveInvoice.mockResolvedValueOnce({
       id: 'in_1',
       status,
-      lines: { data: [{ amount: 500 }] },
+      lines: { data: [{ id: 'il_1', amount: 500 }] },
     })
     await native.expectDelivery([renewal, renewal])
     expect(f.retrieveInvoice).toHaveBeenLastCalledWith('in_1')
-    expect(f.finalize).toHaveBeenCalledOnce()
     const issued = status !== 'draft'
+    expect(f.finalize).toHaveBeenCalledTimes(issued ? 1 : 2)
+    if (!issued) expect(f.updateLine).toHaveBeenCalledExactlyOnceWith('in_1', 'il_1', { amount: 0 })
     expect(contract().metadata.usageSettlements[key].billedOverage).toBe(issued ? '5' : '0')
     await charge(original, 20)
     await cleanReceipts()

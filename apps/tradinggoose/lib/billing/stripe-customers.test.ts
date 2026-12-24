@@ -4,6 +4,7 @@ import './native-billing.fixture'
 import { NextRequest } from 'next/server'
 import { describe, expect, it, vi } from 'vitest'
 import { createProfileAuth } from '@/lib/auth'
+import { getUserUsageLimitInfo, updateUserUsageLimit } from '@/lib/billing/core/usage'
 import {
   assertModelUsageAllowed,
   type ModelUsageScope,
@@ -146,6 +147,27 @@ describe('native subscription lifecycle', () => {
     expectPersonalBalance('3', '7')
   })
 
+  it('allows a new Checkout locale and metadata without invalidating the old URL on invalid input', async () => {
+    const { native } = await checkoutFixture('user', true)
+    const { create, list, expire } = f.sessions
+    list.mockReturnValue([{ ...create.mock.lastCall![0], id: 'cs_old' }])
+    const metadata = Object.fromEntries(Array.from({ length: 46 }, (_, i) => [`tag${i}`, i]))
+    for (const invalid of [
+      { ...metadata, extra: 'x' },
+      { tag: 'x'.repeat(501) },
+      { checkoutKey: 'x'.repeat(501) },
+      { tag: '\ud800' },
+      { 'tag[]': 'x' },
+    ]) {
+      expect((await native.upgrade('user', 1, { metadata: invalid })).status).toBe(400)
+    }
+    expect(expire).not.toHaveBeenCalled()
+    const locale = 'fr-CA'
+    expect((await native.upgrade('user', 1, { locale, metadata })).status).toBe(200)
+    expect(expire).toHaveBeenCalledExactlyOnceWith('cs_old')
+    expect(create.mock.lastCall![0]).toMatchObject({ locale, metadata })
+  })
+
   it.each([
     ['PAYG', { cancelUrl: '/other' }, { cancel_url: 'http://localhost:3000/other' }],
     ['paid', { plan: 'other' }, { line_items: [{ price: 'price_new', quantity: 1 }] }],
@@ -262,20 +284,45 @@ describe('native subscription lifecycle', () => {
       stripeSubscriptionId: sub.id,
       periodStart: new Date(sub.items.data[0].current_period_start * 1000),
     })
-    return { native, sub, completed, original }
+    const scope: ModelUsageScope = {
+      actorUserId: 'user_123',
+      funding: 'account',
+      runId: 'run',
+      model: 'openai/gpt-4.1',
+      purpose: 'copilot',
+    }
+    return { native, sub, completed, original, scope }
   }
+
+  it.each([true, false])(
+    'keeps the grant locked until signed activation (PAYG %s)',
+    async (payg) => {
+      f.threshold = 1
+      const { native, completed, original, scope } = await returnedCheckout(payg)
+      firstTier().canEditUsageLimit = true
+      const edit = () => updateUserUsageLimit('user_123', 100)
+      expect((await edit()).success).toBe(false)
+      Object.assign(ledger('user'), { customUsageLimit: '100', currentPeriodCost: '10' })
+      expect(await getUserUsageLimitInfo('user_123')).toMatchObject({
+        currentLimit: 10,
+        canEdit: false,
+      })
+      await expect(assertModelUsageAllowed(scope)).rejects.toMatchObject({ status: 402 })
+      await native.expectDelivery(completed)
+      expect((await edit()).success).toBe(true)
+      const paid = { ...scope, billingContext: undefined }
+      await assertModelUsageAllowed(paid)
+      await recordModelUsage(paid, {}, { total: 1 })
+      expect(contract().metadata.usageSettlements[original].currentPeriodCost).toBe('10')
+      expect(ledger('user').currentPeriodCost).toBe(1)
+      expect(invoiceAmounts()).toEqual(payg ? [100] : [])
+    }
+  )
 
   it.each([true, false])(
     'charges the open grant after native Checkout return (PAYG %s)',
     async (payg) => {
-      const { native, sub, completed, original } = await returnedCheckout(payg)
-      const scope: ModelUsageScope = {
-        actorUserId: 'user_123',
-        funding: 'account',
-        runId: 'run',
-        model: 'openai/gpt-4.1',
-        purpose: 'copilot',
-      }
+      const { native, sub, completed, original, scope } = await returnedCheckout(payg)
       await assertModelUsageAllowed(scope)
       await recordModelUsage(scope, {}, { total: 1 })
       expect(usagePeriodKey(scope.billingContext!.subscription!)).toBe(original)
@@ -811,9 +858,14 @@ describe('native subscription lifecycle', () => {
   it.each([
     [{ annual: true }, 'price_yearly'],
     [{ plan: 'other' }, 'price_next'],
+    [{ plan: 'other', annual: true }, 'price_next_year'],
   ] as const)('changes a team to %s at the native member quantity', async (change, price) => {
     const { native, sub } = await paidContract()
-    addTier('other', 'price_next', {})
+    addTier('other', 'price_next', {
+      monthlyPriceUsd: null,
+      yearlyPriceUsd: null,
+      stripeYearlyPriceId: 'price_next_year',
+    })
     f.stripeSubscriptions = [sub]
     const { id, quantity } = sub.items.data[0]
     expect(contract().seats).toBe(quantity)

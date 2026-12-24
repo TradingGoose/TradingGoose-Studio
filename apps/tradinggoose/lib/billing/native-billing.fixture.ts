@@ -140,7 +140,7 @@ function matching(table: string, condition: SQL | undefined, tables: Tables) {
     if (!term) throw new Error(`Unsupported mock predicate: ${expression}`)
     const [, column, operator, parameters] = term
     const value = row[camel(column)]
-    if (operator === 'is null') return value === null
+    if (operator === 'is null') return value === null || value === undefined
     if (operator === 'is not null') return value !== null && value !== undefined
     const values = [...parameters.matchAll(/\$(\d+)/g)].map(([, n]) => query.params[Number(n) - 1])
     if (operator === '<=') return value <= new Date(values[0] as string)
@@ -170,7 +170,10 @@ function amounts(statement: SQL) {
       'where (total > reported and total - reported >= $5::numeric * 100) or $6'
     )
     const delta = Math.round(Number(amount) * 100) - cents
-    return (delta > 0 && delta >= e * 100) || params[5] === true
+    expect(sql).toContain('or (total <= reported and $7)')
+    return (delta > 0 && delta >= e * 100) ||
+      params[5] === true ||
+      (delta <= 0 && params[6] === true)
       ? [{ cents: String(cents), delta: String(delta), amount }]
       : []
   }
