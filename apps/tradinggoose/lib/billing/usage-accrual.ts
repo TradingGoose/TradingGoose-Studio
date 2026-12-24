@@ -570,7 +570,10 @@ async function confirmOverageInvoice(
   if (invoice.lines.has_more || invoice.lines.data.length > 1 || (line && line.amount <= 0))
     throw new Error('Invalid overage invoice lines')
   if (invoice.status === 'draft') {
-    if (!line)
+    if (line && line.amount > cents) {
+      // The allowance may have increased while this draft was waiting for collection.
+      await client.invoices.updateLineItem(id, line.id, { amount: cents })
+    } else if (!line)
       await client.invoiceItems.create(
         {
           invoice: id,
@@ -586,10 +589,12 @@ async function confirmOverageInvoice(
       { auto_advance: true },
       { idempotencyKey: `${id}-finalize` }
     )
-  } else if (!line || (invoice.status !== 'open' && invoice.status !== 'paid')) {
+    return Math.min(line?.amount ?? cents, cents)
+  }
+  if (!line || (invoice.status !== 'open' && invoice.status !== 'paid')) {
     throw new Error('Unconfirmed overage invoice')
   }
-  return line?.amount ?? cents
+  return line.amount
 }
 
 type PendingOverage = { id: string; invoiceId?: string }
