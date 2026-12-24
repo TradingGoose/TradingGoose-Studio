@@ -368,6 +368,40 @@ describe('native subscription lifecycle', () => {
     { idempotencyKey: expect.any(String) },
   ]
 
+  it.each([
+    ['pooled', 3],
+    ['individual', 3],
+    ['scheduled', 3],
+    ['pooled', 1],
+    ['individual', 1],
+    ['scheduled', 1],
+  ] as const)('reconciles a %s plan handover with %i members', async (mode, quantity) => {
+    const { native, value, sub } = await creation('organization')
+    const item = sub.items.data[0]
+    item.quantity = 2
+    if (mode === 'individual') firstTier().usageScope = 'individual'
+    await native.expectDelivery(value)
+    const next = event('cus_team', 'sub_next')
+    stripeObject(next).items.data[0].current_period_end++
+    if (mode !== 'scheduled') await native.expectDelivery(next)
+    if (quantity === 3) await addMember()
+    else await removeMember(native.headers, 'mc')
+    f.updateSubscription.mockClear()
+    if (mode === 'scheduled') {
+      addTier('scheduled', 'price_scheduled', {})
+      item.price.id = 'price_scheduled'
+      item.current_period_start = item.current_period_end
+      item.current_period_end += 2_592_000
+    }
+    const change = mode === 'scheduled' ? updateEvent(value) : deletionEvent(next)
+    await native.expectDelivery([change, change])
+    expect(f.updateSubscription.mock.calls).toEqual([seatUpdate(sub.id, item.id, quantity)])
+    expect(contract()).toMatchObject({
+      seats: quantity,
+      metadata: { usageSubscription: { seats: quantity } },
+    })
+  })
+
   function pendingInvitation() {
     const user = f.tables.user[0]
     f.tables.invitation.push({
@@ -695,10 +729,14 @@ describe('native subscription lifecycle', () => {
 
   it.each(owners)('rejects %s Checkout without a webhook signing secret', async (owner) => {
     if (owner === 'user') personalPurchase(true)
+    const { isBillingConfigurationReady } =
+      await vi.importActual<typeof import('@/lib/billing/settings')>('@/lib/billing/settings')
+    expect(await isBillingConfigurationReady()).toBe(owner === 'user')
     const native = await nativeFixture(owner === 'user' ? 'user_123' : 'owner-B')
     const secret = env.STRIPE_WEBHOOK_SECRET
     try {
       Object.assign(env, { STRIPE_WEBHOOK_SECRET: ' ' })
+      expect(await isBillingConfigurationReady()).toBe(false)
       expect((await native.upgrade(owner)).status).toBe(503)
       expect(f.sessions.create).not.toHaveBeenCalled()
       expect(f.customerCreate).not.toHaveBeenCalled()
@@ -901,6 +939,17 @@ describe('authenticated native actions', () => {
     expect((await native.removeTeam()).status).toBe(200)
     expect(f.tables.organization).toHaveLength(0)
   })
+  it('allows completed period-end cancellation even when the schedule flag stays true', async () => {
+    const { native, sub, value } = await creation('organization')
+    sub.cancel_at_period_end = true
+    await native.expectDelivery(value)
+    expect((await native.removeTeam()).status).toBe(409)
+    const ended = deletionEvent(value)
+    await native.expectDelivery(ended)
+    f.stripeSubscriptions = [stripeObject(ended)]
+    expect((await native.removeTeam()).status).toBe(200)
+  })
+
   it('keeps the team until its own outstanding Checkout expires', async () => {
     const { native } = await checkoutFixture('organization')
     const [checkout] = f.sessions.create.mock.lastCall!

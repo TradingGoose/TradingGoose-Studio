@@ -45,8 +45,11 @@ import {
 } from '@/lib/uploads/contexts/workspace/workspace-file-manager'
 import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
 import { updateWorkspaceBillingOwner } from '@/lib/workspaces/billing-owner'
+import { deleteSavedEntity } from '@/lib/yjs/server/entity-loaders'
+import { createMockRequest } from '@/app/api/__test-utils__/utils'
 import { GET as getBilling } from '@/app/api/billing/route'
 import { PUT as profileRoute } from '@/app/api/organizations/[id]/route'
+import { POST as submitReview } from '@/app/api/resume/[workflowId]/[executionId]/route'
 import { PUT as setLimit } from '@/app/api/usage/route'
 import { GET as cleanupKeys } from '@/app/api/webhooks/cleanup/idempotency/route'
 import { executePendingExecution } from '@/background/pending-execution-worker'
@@ -610,6 +613,64 @@ describe('I1–I2 actual native eligibility and activated PAYG', () => {
     }
   )
 
+  it('resumes on the transferred workspace capacity while settling the original canceled team', async () => {
+    const { native, value, admit, charge, userId } = await paidContract()
+    const context = await admit()
+    const identity = { executionId: 'paused', workspaceId: 'ws', workflowId: 'flow' }
+    f.tables.workflow_execution_logs = [
+      {
+        ...identity,
+        id: 'log',
+        endedAt: null,
+        executionData: {
+          environment: { userId },
+          billing: { context },
+          pause: {},
+          checkpoint: {
+            revision: 1,
+            pausePoints: [{ id: 'review', kind: 'human', inputFormat: [] }],
+          },
+        },
+      },
+    ]
+    const tier = addTier('personal', null, {
+      ownerType: 'user',
+      usageScope: 'individual',
+      workflowExecutionTimeLimitSeconds: 45,
+    })
+    f.tables.subscription.push(personalSubscription(tier, { id: 'user', status: 'active' }))
+    Object.assign(f.tables.workspace[0], {
+      ownerId: 'user_123',
+      billingOwnerType: 'user',
+      billingOwnerUserId: 'user_123',
+      billingOwnerOrganizationId: null,
+    })
+    f.tables.workflow = [{ id: 'flow', workspaceId: 'ws', userId }]
+    await native.expectDelivery(deletionEvent(value))
+    f.getSession.mockResolvedValueOnce({ user: { id: 'user_123' } })
+    const review = await submitReview(
+      createMockRequest(
+        'POST',
+        { revision: 1, pausePointId: 'review', input: {} },
+        { 'content-type': 'application/json' }
+      ),
+      { params: Promise.resolve(identity) }
+    )
+    expect(review.status).toBe(200)
+    expect(await review.json()).toMatchObject({ status: 'queued' })
+    expect(f.trigger.mock.lastCall![1]).toMatchObject({
+      billingScopeType: 'user',
+      billingScopeId: 'user_123',
+      executionMaxDuration: 45,
+    })
+    const saved = f.tables.pending_execution[0].payload.billingContext
+    expect(saved.scopeId).toBe('org_123')
+    await charge(saved, 1)
+    expect(
+      contract().metadata.usageSettlements[usagePeriodKey(context.subscription!)].currentPeriodCost
+    ).toBe('1')
+  })
+
   it('provisions the personal default for a queued 429 retry after billing is enabled', async () => {
     const userId = 'user_123'
     personal()
@@ -773,6 +834,12 @@ function renew(item: Stripe.SubscriptionItem) {
   item.current_period_start = item.current_period_end
   item.current_period_end += 2_592_000
 }
+function matchTeamRoster(sub: Stripe.Subscription) {
+  while (f.tables.member.length < sub.items.data[0].quantity!) {
+    const userId = `user-${f.tables.member.length}`
+    f.tables.member.push({ id: userId, userId, organizationId: 'org_123', role: 'member' })
+  }
+}
 const teamReport = () =>
   getBilling(new NextRequest('http://localhost/api/billing?context=organization&id=org_123'))
 describe('verified invoice payments', () => {
@@ -799,6 +866,38 @@ describe('verified invoice payments', () => {
     f.events = []
     return { ...purchase, bill: invoice(purchase.sub) }
   }
+
+  it('clears a void initial invoice after an incomplete Checkout expires', async () => {
+    const { native, completed, sub, created } = await checkoutFixture()
+    sub.status = 'incomplete'
+    const bill = invoice(sub, { billing_reason: 'subscription_create' })
+    await native.expectDelivery([completed, failed(bill)])
+    expect(ledger('user').billingBlocked).toBe(true)
+    sub.status = 'incomplete_expired'
+    await native.expectDelivery([updateEvent(created), voided(bill), failed(bill)])
+    expect(contract().stripeSubscriptionId).toBeNull()
+    expect(ledger('user').billingBlocked).toBe(false)
+    expect(payments()[0].outcome).toBe('void')
+  })
+
+  it('resolves void renewal debt without clearing another failed team invoice', async () => {
+    const { native, sub } = await setup('pooled')
+    const bill = invoice(sub, { billing_reason: 'subscription_cycle' })
+    const replacement = { ...bill, id: 'in_replacement' }
+    await native.expectDelivery([failed(bill), failed(replacement), voided(bill), failed(bill)])
+    expect(ledger('organization').billingBlocked).toBe(true)
+    await native.expectDelivery(paid(replacement))
+    expect(ledger('organization').billingBlocked).toBe(false)
+    expect(payments()[0].outcome).toBe('void')
+  })
+
+  it('ignores a delayed renewal failure when Stripe already voided the invoice', async () => {
+    const { native, bill } = await setup('pooled')
+    f.retrieveInvoice.mockResolvedValueOnce({ ...bill, status: 'void' })
+    await native.expectDelivery(failed({ ...bill, billing_reason: 'subscription_cycle' }))
+    expect(ledger('organization').billingBlocked).toBeFalsy()
+    expect(f.mail).not.toHaveBeenCalled()
+  })
 
   it.each(scopes)(
     'rotates %s once when a paid renewal arrives before its subscription update',
@@ -884,6 +983,7 @@ describe('verified invoice payments', () => {
 
   it('binds a paid cycle to its Customer and retries only collection after a committed price change', async () => {
     const { native, bill, sub, value, admit, charge, limits } = await setup('pooled')
+    matchTeamRoster(sub)
     const old = await admit()
     await charge(old, 55)
     const item = sub.items.data[0]
@@ -1469,8 +1569,10 @@ it.each(['pooled', 'individual'] as const)(
     expect(f.tables.workspace[0].billingOwnerOrganizationId).toBe('org_123')
     f.tables.user_stats = stats
     expect(balances()).toEqual([80, 100])
+    f.billingEnabled = false
     await change(true)
     expect(balances()).toEqual([0, 180])
+    f.billingEnabled = true
     await change(false)
     expect(balances()).toEqual([80, 100])
     await change(true)
@@ -1479,13 +1581,6 @@ it.each(['pooled', 'individual'] as const)(
     expect(f.tables.workspace_file.map((file) => file.id)).toEqual(['other'])
     expect(balances()).toEqual([0, 100])
 
-    // A transfer cannot count a visible file before the original payer has been charged.
-    const inserted = createBarrier()
-    const release = createBarrier()
-    f.fileInserted.mockImplementationOnce(() => {
-      inserted.release()
-      return release.promise
-    })
     const file = (name: string) => ({
       key: `ws/${name}`,
       path: `/${name}`,
@@ -1495,6 +1590,27 @@ it.each(['pooled', 'individual'] as const)(
     })
     const upload = (name: string) =>
       uploadWorkspaceFile('ws', 'user_123', Buffer.alloc(80), name, 'text/plain')
+    // Preflight passes on the personal account. Transfer wins before upload publication.
+    const capacity = 1024 ** 3
+    f.tables.organization[0].storageUsedBytes = capacity
+    vi.mocked(uploadFile).mockImplementationOnce(async () => {
+      await change(false)
+      return file('over')
+    })
+    await expect(upload('over')).rejects.toThrow('Storage limit exceeded')
+    expect(balances()).toEqual([capacity, 100])
+    expect(f.tables.workspace_file.map((row) => row.key)).not.toContain('ws/over')
+    expect(deleteFile).toHaveBeenLastCalledWith({ key: 'ws/over', context: 'workspace' })
+    await change(true)
+    f.tables.organization[0].storageUsedBytes = 0
+
+    // A transfer cannot count a visible file before the original payer has been charged.
+    const inserted = createBarrier()
+    const release = createBarrier()
+    f.fileInserted.mockImplementationOnce(() => {
+      inserted.release()
+      return release.promise
+    })
     vi.mocked(uploadFile).mockResolvedValueOnce(file('new'))
     f.events = []
     const uploading = upload('new')
@@ -1534,6 +1650,11 @@ it.each(['pooled', 'individual'] as const)(
     }
     const [a, b] = await createDocumentRecords([doc, doc], 'kb', 'request', 'user_123')
     expect(balances()).toEqual([0, 300])
+    f.tables.organization[0].storageUsedBytes = capacity - 199
+    await expect(change(false)).rejects.toThrow('Storage limit exceeded')
+    expect(balances()).toEqual([capacity - 199, 300])
+    expect(f.tables.workspace[0].billingOwnerType).toBe('user')
+    f.tables.organization[0].storageUsedBytes = 0
     await change(false)
     expect(balances()).toEqual([200, 100])
     vi.mocked(deleteFile).mockClear()
@@ -1543,8 +1664,76 @@ it.each(['pooled', 'individual'] as const)(
     await deleteDocument(b.documentId, 'request')
     expect(balances()).toEqual([160, 100])
     expect(deleteFile).toHaveBeenCalledOnce()
+    f.billingEnabled = false
+    vi.mocked(uploadFile).mockResolvedValueOnce(file('disabled'))
+    const disabled = await upload('disabled')
+    expect(balances()).toEqual([240, 100])
+    f.billingEnabled = true
+    await deleteWorkspaceFile('ws', disabled.id, 'user_123')
+    expect(balances()).toEqual([160, 100])
   }
 )
+
+it('refunds a knowledge base once and retries competing tag names and slots in the same transaction', async () => {
+  firstTier().storageLimitGb = 1
+  await paidContract()
+  const bridge = await import('@/lib/yjs/server/snapshot-bridge')
+  const drain = vi
+    .spyOn(bridge, 'runYjsDrainFencedTransaction')
+    .mockImplementation((_, run) => db.transaction(run))
+  const refresh = vi.spyOn(bridge, 'refreshEntityListSession').mockResolvedValue(undefined)
+  onTestFinished(() => {
+    drain.mockRestore()
+    refresh.mockRestore()
+  })
+  f.tables.organization[0].storageUsedBytes = 80
+  f.tables.knowledge_base = [{ id: 'kb', workspaceId: 'ws', deletedAt: null }]
+  f.tables.document = [{ id: 'gone', knowledgeBaseId: 'kb', fileSize: 25, deletedAt: new Date() }]
+  f.tables.knowledge_base_tag_definitions = []
+  const doc = {
+    filename: 'text',
+    fileUrl: 'data:text/plain;base64,QUJD',
+    fileSize: 3,
+    mimeType: 'text/plain',
+    documentTagsData: JSON.stringify(
+      ['sector', 'sector', 'region'].map((tagName) => ({
+        tagName,
+        value: tagName,
+        fieldType: 'text',
+      }))
+    ),
+  }
+  f.failure = 'tag-race'
+  await createDocumentRecords([doc, doc], 'kb', 'request', 'member-C')
+  expect(f.tables.knowledge_base_tag_definitions.map((d) => d.displayName)).toEqual([
+    'other',
+    'sector',
+    'region',
+  ])
+  expect(f.tables.document.slice(1)).toEqual(
+    Array(2).fill(expect.objectContaining({ tag1: null, tag2: 'region', tag3: 'sector' }))
+  )
+  expect(f.tables.organization[0].storageUsedBytes).toBe(86)
+  const remove = () => deleteSavedEntity('knowledge_base', 'kb', 'ws')
+  f.failCommit = true
+  await expect(remove()).rejects.toThrow('Commit failed')
+  expect(f.tables.organization[0].storageUsedBytes).toBe(86)
+  f.failCommit = false
+  // Both see the base before starting their transaction. Deletion commits first.
+  const start = createBarrier()
+  f.tail = start.promise
+  const deleting = remove()
+  await vi.waitFor(() => expect(f.tail).not.toBe(start.promise))
+  const afterDelete = f.tail
+  const creating = createDocumentRecords([doc], 'kb', 'request', 'member-C')
+  await vi.waitFor(() => expect(f.tail).not.toBe(afterDelete)).finally(start.release)
+  expect(await deleting).toBe(true)
+  await expect(creating).rejects.toThrow('Knowledge base not found')
+  expect(f.tables.document).toHaveLength(3)
+  expect(await remove()).toBe(false)
+  expect(f.tables.organization[0].storageUsedBytes).toBe(80)
+  expect(refresh).toHaveBeenCalledOnce()
+})
 
 it.each(owners)('writes only finite %s limits', async (owner) => {
   const personal = owner === 'user'
@@ -1882,6 +2071,7 @@ it.each(['paid', 'open', 'draft'])(
   'checks a %s invoice when a higher allowance closes the period at zero',
   async (status) => {
     const { native, value, sub, charge, admit } = await paidContract()
+    matchTeamRoster(sub)
     const original = await admit()
     const key = usagePeriodKey(original.subscription!)
     const pooled = structuredClone(updateEvent(value))
@@ -1920,6 +2110,7 @@ it.each(['paid', 'open', 'draft'])(
 
 it('ignores an older same-scope price and an active update after cancellation', async () => {
   const { native, value, sub, admit, limits } = await paidContract()
+  matchTeamRoster(sub)
   const stale = structuredClone(updateEvent(value))
   addTier('small', 'price_small', { includedUsageLimitUsd: '2' })
   sub.items.data[0].price.id = 'price_small'
@@ -1937,6 +2128,7 @@ it('ignores an older same-scope price and an active update after cancellation', 
 it('only reopens a settled scope on a confirmed same-period return', async () => {
   f.threshold = 0
   const { native, value, sub, charge, admit, limits } = await paidContract()
+  matchTeamRoster(sub)
   const original = await admit()
   await charge(original, 55)
   const prior = structuredClone(updateEvent(value))
@@ -1962,6 +2154,32 @@ it('only reopens a settled scope on a confirmed same-period return', async () =>
   expect(invoiceAmounts()).toEqual([500, 200, 100])
   expect(ledger('organization').billedOverageThisPeriod).toBe('8')
 })
+
+it.each([false, true])(
+  'prices the same shared usage identically when the last dollar is late (%s)',
+  async (late) => {
+    f.threshold = 0
+    const { native, admit, charge } = await paidContract()
+    firstTier().includedUsageLimitUsd = '2'
+    const original = await admit()
+    await charge(original, 5)
+    addTier('larger', 'price_larger', { includedUsageLimitUsd: '10' })
+    const next = event('cus_team', 'sub_next')
+    const item = stripeObject(next).items.data[0]
+    item.price.id = 'price_larger'
+    item.current_period_end++
+    await native.expectDelivery(next)
+    await charge(await admit(), 40)
+    if (!late) await charge(original, 1)
+    renew(item)
+    await native.expectDelivery(updateEvent(next))
+    if (late) await charge(original, 1)
+    expect(invoiceAmounts()).toEqual([])
+    await charge(original, 5)
+    await cleanReceipts()
+    expect(invoiceAmounts()).toEqual([100])
+  }
+)
 
 it.each([false, true])(
   'invoices shared late work once after handover (lost acknowledgement %s)',
@@ -2394,6 +2612,7 @@ it('closes the latest shared period before team deletion and accepts both late c
           [usagePeriodKey(sub)]: {
             subscription: sub,
             sharedPeriod,
+            closesSharedPeriod: i === 1 || undefined,
             ...costs,
             memberCosts: { [userId]: costs },
             billedOverage: i === 0 ? billed : '50',
@@ -2411,12 +2630,10 @@ it('closes the latest shared period before team deletion and accepts both late c
   const originalLocks = ['a', 'a', 'b']
   const currentLocks = ['a', 'b', 'a']
   expect(f.afterLock.mock.calls.map(([row, noWait]) => [row.id, noWait])).toEqual(
-    [originalLocks, originalLocks, originalLocks, currentLocks, currentLocks]
-      .flat()
-      .map((id) => [id, undefined])
+    [originalLocks, originalLocks, currentLocks, currentLocks].flat().map((id) => [id, undefined])
   )
-  checkBalances(63, '52')
-  expect(invoiceAmounts()).toEqual([4500, 500, 200])
+  checkBalances(63, '45')
+  expect(invoiceAmounts()).toEqual([4500, 500])
   expect(f.tables.organization_billing_ledger).toEqual([])
   expect(f.tables.organization_member_billing_ledger).toEqual([])
 })

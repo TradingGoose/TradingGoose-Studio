@@ -211,6 +211,11 @@ function store(read: () => Tables, scope: string) {
         }
         if (f.failure === 'locale' && table === 'settings') throw new Error('Locale query failed')
         let result = matching(table, condition, read())
+        if (table === 'workflow' && fields?.billingOwnerType)
+          result = result.map((row) => ({
+            ...read().workspace.find((w) => w.id === row.workspaceId),
+            ...row,
+          }))
         if (ordered) result.sort((a, b) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1))
         if (joined)
           result = result.map((row) => ({
@@ -228,6 +233,8 @@ function store(read: () => Tables, scope: string) {
           }))
         }
         if (fields?.count instanceof SQL) return [{ count: result.length }]
+        if (table === 'document' && fields?.bytes)
+          return [{ bytes: result.reduce((sum, row) => sum + row.fileSize, 0) }]
         const total =
           fields?.total && result.reduce((n, row) => n + Number(row.currentPeriodCost), 0)
         const project = (row: Row) =>
@@ -268,7 +275,8 @@ function store(read: () => Tables, scope: string) {
           if (table === 'workspace') {
             expect(mode).toBe(fields ? 'key share' : 'update')
             f.events.push(`workspace-${mode}`)
-          } else if (table === 'user') expect(mode).toBe('no key update')
+          } else if (table === 'knowledge_base') expect(mode).toBe('share')
+          else if (table === 'user') expect(mode).toBe('no key update')
           else if (table === 'organization')
             expect(['update', 'no key update', 'share']).toContain(mode)
           else expect(mode).toBe('update')
@@ -356,6 +364,8 @@ function store(read: () => Tables, scope: string) {
           return {
             returning: async (fields?: { bytes?: SQL }) => {
               const rows = structuredClone(write())
+              if (fields?.bytes && ['organization', 'user_stats'].includes(getTableName(value)))
+                return rows.map((row) => ({ bytes: row.storageUsedBytes }))
               if (getTableName(value) === 'workspace' && fields?.bytes) {
                 const { sql, params } = compile(fields.bytes)
                 expect(sql).toContain('sum("workspace_file"."size")')
@@ -397,6 +407,22 @@ function store(read: () => Tables, scope: string) {
     }),
     insert: (table: Parameters<typeof getTableName>[0]) => {
       const name = getTableName(table)
+      if (name === 'knowledge_base_tag_definitions') {
+        const insertTag = (row: Row) => {
+          const rows = read()[name]
+          if (f.failure === 'tag-race' && rows.length < 2) {
+            rows.push(rows.length ? { ...row, tagSlot: 'tag3' } : { ...row, displayName: 'other' })
+            return []
+          }
+          rows.push(row)
+          return [row]
+        }
+        return {
+          values: (row: Row) => ({
+            onConflictDoNothing: () => ({ returning: () => insertTag(row) }),
+          }),
+        }
+      }
       return {
         values: (row: Row) => ({
           then: (resolve: () => void, reject: (error: unknown) => void) => {
