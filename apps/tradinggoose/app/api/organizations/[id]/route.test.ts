@@ -161,11 +161,13 @@ describe('Organization routes', () => {
     expect(checks.map(({ params }) => params)).toEqual([
       ['org-B'],
       ['organization', 'org-B'],
-      ['organization', 'org-B', 'active', 'trialing', true],
+      ['organization', 'org-B', 'active', 'trialing', true, 'canceled', 'incomplete_expired'],
       ['organization', 'org-B'],
     ])
     expect(checks[0].sql).toBe('"organization"."id" = $1')
-    expect(checks[2].sql).toContain('or "subscription"."cancel_at_period_end" =')
+    expect(checks[2].sql).toContain(
+      'or ("subscription"."cancel_at_period_end" = $5 and "subscription"."status" <> $6 and "subscription"."status" <> $7)'
+    )
     expect(checks[3].sql).toContain("->>'usageSubscription' is not null")
     expect(tx.lock.mock.calls).toEqual([['no key update', undefined], ['update']])
     expect(db.select).not.toHaveBeenCalled()

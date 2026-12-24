@@ -1,5 +1,5 @@
 import { member, subscription, workspace } from '@tradinggoose/db'
-import { and, eq, getTableColumns, or } from 'drizzle-orm'
+import { and, eq, getTableColumns, ne, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
@@ -111,7 +111,11 @@ async function hasBlockingOrganizationSubscription(
         or(
           eq(subscription.status, 'active'),
           eq(subscription.status, 'trialing'),
-          eq(subscription.cancelAtPeriodEnd, true)
+          and(
+            eq(subscription.cancelAtPeriodEnd, true),
+            ne(subscription.status, 'canceled'),
+            ne(subscription.status, 'incomplete_expired')
+          )
         )
       )
     )
