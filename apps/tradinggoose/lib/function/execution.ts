@@ -274,7 +274,12 @@ export async function executeFunctionRequest(
             accounted: false,
           }
           // Commit the measurement first so a rolled-back charge can be retried without running code.
-          await db.insert(idempotencyKey).values({ namespace: FUNCTION_NAMESPACE, key, result })
+          const persist = () =>
+            db
+              .insert(idempotencyKey)
+              .values({ namespace: FUNCTION_NAMESPACE, key, result })
+              .onConflictDoNothing()
+          await persist().catch(persist)
           await settleFunctionUsage(key)
         }
       }

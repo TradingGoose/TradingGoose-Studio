@@ -20,7 +20,12 @@ const f = vi.hoisted(() => ({
 }))
 vi.mock('@/lib/logs/console/logger', () => ({ createLogger: () => mockLogger }))
 vi.mock('@tradinggoose/db', () => ({
-  db: { insert: () => ({ values: f.insert }), transaction: f.transaction },
+  db: {
+    insert: () => ({
+      values: (row: unknown) => ({ onConflictDoNothing: async () => f.insert(row) }),
+    }),
+    transaction: f.transaction,
+  },
 }))
 vi.mock('@/lib/auth/hybrid', () => ({ checkInternalAuth: f.auth }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
@@ -205,24 +210,40 @@ describe('Function Execute API Route', () => {
     }
   )
 
-  it('keeps the result without charging when measurement persistence fails', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    f.context.mockResolvedValue(teamContext)
-    vi.stubGlobal('fetch', () => vi.setSystemTime(Date.now() + 500))
-    f.insert.mockRejectedValueOnce(new Error('Insert failed'))
-    const response = await request('POST', 200, {
-      ...workspace,
-      code: 'await fetch("https://example.com/"); return 42',
-    })
-    expect(response.output.result).toBe(42)
-    expect(f.insert).toHaveBeenCalledOnce()
-    expect(f.transaction).not.toHaveBeenCalled()
-    expect(f.accrue).not.toHaveBeenCalled()
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.stringContaining('Failed to record function execution billing'),
-      expect.objectContaining({ error: new Error('Insert failed') })
-    )
-  })
+  it.each([false, true])(
+    'retries the measurement without re-running the Function (persistent failure %s)',
+    async (persistent) => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      f.context.mockResolvedValue(teamContext)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => vi.setSystemTime(Date.now() + 500))
+      )
+      const error = new Error('Insert failed')
+      f.insert.mockRejectedValueOnce(error)
+      if (persistent) f.insert.mockRejectedValue(error)
+      f.accrue.mockResolvedValue({ currentUsageBefore: 0, currentUsageAfter: 3 })
+      const response = await request('POST', 200, {
+        ...workspace,
+        code: 'await fetch("https://example.com/"); return 42',
+      })
+      expect(response.output.result).toBe(42)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect(f.insert).toHaveBeenCalledTimes(2)
+      expect(f.insert.mock.calls[1]).toEqual(f.insert.mock.calls[0])
+      if (!persistent) {
+        expect(f.accrue).toHaveBeenCalledOnce()
+        expect(f.mark).toHaveBeenCalledOnce()
+        return
+      }
+      expect(f.transaction).not.toHaveBeenCalled()
+      expect(f.accrue).not.toHaveBeenCalled()
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        expect.stringContaining('Failed to record function execution billing'),
+        expect.objectContaining({ error: new Error('Insert failed') })
+      )
+    }
+  )
 
   it('falls back locally for a different actor when the warm sandbox is busy', async () => {
     f.service.mockResolvedValue({
