@@ -179,7 +179,11 @@ export async function lockBillingAccount(
       .where(byCustomer ? eq(table.stripeCustomerId, payer) : eq(table.id, payer.referenceId))
       // The plugin already holds the subscription. Let Stripe redeliver if accrual holds the payer.
       .for('no key update', byCustomer ? { noWait: true } : undefined)
-    if (account) return account
+    if (account)
+      return {
+        referenceId: account.id,
+        referenceType: table === organization ? 'organization' : 'user',
+      } as const
   }
 }
 

@@ -93,8 +93,8 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
     billingTierId: tier.id,
     referenceType: tier.ownerType,
     stripeCustomerId,
-    // For invoice-first delivery use only the verified recurring item, never an invoice proration.
-    ...(renewal && {
+    // First binding and invoice-first renewal use the retrieved subscription's current terms.
+    ...((renewal || source === 'creation') && {
       periodStart: timestamp(item.current_period_start),
       periodEnd: timestamp(item.current_period_end),
       seats: item.quantity ?? 1,
@@ -105,8 +105,9 @@ export async function syncSubscriptionBillingTierFromStripeSubscription(
           ? teamPlan(tier, item.price.id === tier.stripeYearlyPriceId).name
           : tier.id,
     }),
-    // Better Auth persists the plan, seats and period on creation, but omits cancellation fields.
     ...(source === 'creation' && {
+      trialStart: timestamp(remote.trial_start),
+      trialEnd: timestamp(remote.trial_end),
       cancelAtPeriodEnd: remote.cancel_at_period_end,
       cancelAt: timestamp(remote.cancel_at),
       canceledAt: timestamp(remote.canceled_at),

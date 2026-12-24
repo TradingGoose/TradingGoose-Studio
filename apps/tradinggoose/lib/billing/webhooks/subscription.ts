@@ -15,7 +15,7 @@ import {
   retrieveSubscription,
   stripeId,
 } from '@/lib/billing/subscriptions/utils'
-import type { SubscriptionWithTier } from '@/lib/billing/tiers'
+import type { BillingReference, SubscriptionWithTier } from '@/lib/billing/tiers'
 import {
   subscriptionTierItem,
   syncSubscriptionBillingTierFromStripeSubscription,
@@ -36,6 +36,13 @@ const logger = createLogger('StripeSubscriptionWebhooks')
 
 // The signed update identifies a roster write even if its local transaction rolled back.
 const seatKey = (id: string) => `members:${id}:`
+
+export function isRosterUpdate(event: Stripe.Event) {
+  return (
+    event.type === 'customer.subscription.updated' &&
+    event.request?.idempotency_key?.startsWith(seatKey(event.data.object.id))
+  )
+}
 
 export async function syncOrganizationSeats(
   { tx, client }: Pick<SubscriptionDelivery, 'tx' | 'client'>,
@@ -139,8 +146,7 @@ async function reconcileUsage(
   metadata.usageSubscription = { ...next, metadata: null }
   const changes =
     next.referenceType === 'organization' &&
-    (metadata.pendingSeatSync ||
-      event.request?.idempotency_key?.startsWith(seatKey(next.stripeSubscriptionId)))
+    (metadata.pendingSeatSync || (next.id === record.id && isRosterUpdate(event)))
       ? await syncOrganizationSeats(delivery, next, metadata, event.id, verified)
       : { metadata }
   await tx.update(subscription).set(changes).where(eq(subscription.id, next.id))
@@ -153,7 +159,7 @@ export type SubscriptionDelivery = {
   pending?: Promise<void>
   send?: () => Promise<void>
   nativeError?: Error
-  stale?: boolean
+  stale?: BillingReference
 }
 
 /** Add Studio's local facts to the row written by the verified native event. */
@@ -210,11 +216,20 @@ export async function handleSubscriptionChange(
       Object.values(metadata.usageSettlements ?? {}).some((receipt) => newer(receipt.subscription))
     ) {
       if (retry) delivery.send = retry
-      delivery.stale = true
+      delivery.stale = native
       return
     }
   }
 
+  if (event.type === 'customer.subscription.created') {
+    // Dashboard creation may be the first binding even after a newer event has arrived.
+    const live = await retrieveSubscription(delivery.client, incoming.id, customer)
+    if (live.status === 'canceled' || live.status === 'incomplete_expired') {
+      delivery.stale = native
+      return
+    }
+    return applySubscriptionSnapshot(native, live, event, delivery)
+  }
   await applySubscriptionSnapshot(native, incoming, event, delivery)
 }
 
@@ -264,7 +279,7 @@ export async function applySubscriptionSnapshot(
       current.current_period_start !== item.current_period_start ||
       current.current_period_end !== item.current_period_end
     ) {
-      delivery.stale = true
+      delivery.stale = native
       return
     }
     verified = live

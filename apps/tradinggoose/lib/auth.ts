@@ -40,7 +40,11 @@ import { getBetterAuthPlansConfig, teamPlan } from '@/lib/billing/plans'
 import { hasPrivateBillingTierAccess } from '@/lib/billing/private-tier-access'
 import { BILLING_DISABLED_ERROR, getBillingGateState } from '@/lib/billing/settings'
 import { withPortalConfiguration } from '@/lib/billing/stripe-portal'
-import { isActiveOrTrialing } from '@/lib/billing/subscriptions/utils'
+import {
+  isActiveOrTrialing,
+  retrieveSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
 import {
   type BillingTierRecord,
   getBillingTierById,
@@ -55,6 +59,7 @@ import {
 import { handleInvoicePayment } from '@/lib/billing/webhooks/invoices'
 import {
   handleSubscriptionChange,
+  isRosterUpdate,
   type SubscriptionDelivery,
   syncOrganizationSeats,
 } from '@/lib/billing/webhooks/subscription'
@@ -90,6 +95,7 @@ import { getOrganizationAccessState } from '@/lib/organization/access'
 import {
   type OrganizationTransaction,
   withOrganizationAdmission,
+  withSubscriptionAdmission,
 } from '@/lib/organization/admission'
 import { validateSlug } from '@/lib/organization/utils'
 import { getRegistrationEligibility, markWaitlistEntrySignedUp } from '@/lib/registration/service'
@@ -535,7 +541,29 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
       if (!delivery) return
       await delivery.pending
       if (delivery.nativeError) throw delivery.nativeError
-      if (delivery.stale) return
+      const { stale, send } = delivery
+      if (stale) {
+        // Discard the obsolete native write, then handle independent evidence on committed state.
+        if (event.type === 'customer.subscription.updated') {
+          const { pending_update, customer } = event.data.object
+          const roster = stale.referenceType === 'organization' && isRosterUpdate(event)
+          if (pending_update || roster)
+            delivery.send = async () => {
+              if (pending_update)
+                await db.transaction((tx) => handleInvoicePayment(event, { tx, client }))
+              if (roster)
+                await withSubscriptionAdmission({ organizationId: stale.referenceId }, (tx) =>
+                  syncTeamRoster(
+                    tx,
+                    { id: stale.referenceId, stripeCustomerId: stripeId(customer) },
+                    event
+                  )
+                )
+              await send?.()
+            }
+        }
+        return
+      }
       // Native redelivery skips existing creations and deletions whose default was restored.
       const deleted = event.type === 'customer.subscription.deleted'
       if (!delivery.pending && (deleted || event.type === 'customer.subscription.created')) {
@@ -719,6 +747,7 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
   if (tier.ownerType === 'user' && body.seats !== undefined && body.seats !== 1)
     return reject(400, 'Personal subscriptions require exactly one seat')
   if (!(await getBillingGateState()).billingEnabled) return reject(409, BILLING_DISABLED_ERROR)
+  if (!env.STRIPE_WEBHOOK_SECRET?.trim()) return reject(503, 'Stripe webhooks are not configured')
 
   const current = await getActiveSubscriptionForReference(reference)
   if (body.subscriptionId && body.subscriptionId !== current?.stripeSubscriptionId)
@@ -730,6 +759,17 @@ async function validateUpgrade(ctx: Parameters<typeof getAuthoritativeSessionFro
     const customer = await billingCustomerId(tier.ownerType, referenceId)
     if (!customer || current.stripeCustomerId !== customer)
       return reject(403, 'Subscription billing customer does not match the billing subject')
+    if (tier.ownerType === 'organization') {
+      // Better Auth maps the existing seat item by local plan name before replacing its Price.
+      const live = await retrieveSubscription(stripeClient!, current.stripeSubscriptionId, customer)
+      const source = teamPlan(current.tier, current.billingInterval === 'year')
+      if (
+        !isActiveOrTrialing(live.status) ||
+        source.name !== current.plan ||
+        !live.items.data.some((item) => item.price.id === source.seatPriceId)
+      )
+        return reject(409, 'Wait for the current subscription change to finish')
+    }
     body.subscriptionId = current.stripeSubscriptionId
   }
   if (tier.ownerType === 'organization') {
@@ -1187,24 +1227,41 @@ export const auth = betterAuth({
   },
 })
 
+async function syncTeamRoster(
+  tx: OrganizationTransaction,
+  organization: OrganizationBillingEvent['organization'],
+  event?: Stripe.CustomerSubscriptionUpdatedEvent
+) {
+  if (!stripeClient || !organization.stripeCustomerId) return
+  const current = await getOrganizationSubscription(organization.id, tx)
+  if (
+    !current?.stripeSubscriptionId ||
+    (event && event.data.object.id !== current.stripeSubscriptionId)
+  )
+    return
+  const { metadata } = await lockUsageSubscription(tx, current.id)
+  if (event && metadata.seatSyncEventId === event.id) return
+  try {
+    if (current.stripeCustomerId !== organization.stripeCustomerId)
+      throw new Error('Seat subscription Customer mismatch')
+    const changes = await syncOrganizationSeats(
+      { tx, client: stripeClient },
+      current,
+      metadata,
+      event?.id
+    )
+    const table = schema.subscription
+    await tx.update(table).set(changes).where(eq(table.id, current.id))
+  } catch (error) {
+    logger.error('Team seat synchronization failed', { organizationId: organization.id, error })
+    throw new APIError('BAD_GATEWAY', { message: 'Could not synchronize team seats' })
+  }
+}
+
 export function createProfileAuth(tx: OrganizationTransaction, leaving = false) {
   // The plugin's automatic member hook picks the first active row, regardless of tier rank.
-  const onMemberChange = async ({ organization }: OrganizationBillingEvent) => {
-    if (!stripeClient || !organization.stripeCustomerId) return
-    const current = await getOrganizationSubscription(organization.id, tx)
-    if (!current?.stripeSubscriptionId) return
-    const { metadata } = await lockUsageSubscription(tx, current.id)
-    try {
-      if (current.stripeCustomerId !== organization.stripeCustomerId)
-        throw new Error('Seat subscription Customer mismatch')
-      const changes = await syncOrganizationSeats({ tx, client: stripeClient }, current, metadata)
-      const table = schema.subscription
-      await tx.update(table).set(changes).where(eq(table.id, current.id))
-    } catch (error) {
-      logger.error('Team seat synchronization failed', { organizationId: organization.id, error })
-      throw new APIError('BAD_GATEWAY', { message: 'Could not synchronize team seats' })
-    }
-  }
+  const onMemberChange = ({ organization }: OrganizationBillingEvent) =>
+    syncTeamRoster(tx, organization)
   return betterAuth({
     ...auth.options,
     database: nativeAuthDatabase(tx),

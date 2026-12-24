@@ -69,15 +69,30 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
 
   const contains = (fields: Record<string, string>) =>
     sql`(${subscription.metadata}->'invoicePayments')::jsonb @> ${JSON.stringify([fields])}::jsonb`
-  // A reused default row retains the original contract in its closed periods.
+  // Resolve the indexed contract first. A restored default still owns its Customer's history.
+  const [bound] = await tx
+    .select({
+      referenceType: subscription.referenceType,
+      referenceId: subscription.referenceId,
+      billingTierId: subscription.billingTierId,
+    })
+    .from(subscription)
+    .where(eq(subscription.stripeSubscriptionId, parent))
+    .limit(1)
+  const account = await lockBillingAccount(tx, bound?.billingTierId ? bound : customer)
+  if (!account) return
   const candidates = await tx
     .select()
     .from(subscription)
     .where(
-      or(
-        eq(subscription.stripeSubscriptionId, parent),
-        retainedStripeSubscription(parent),
-        contains({ invoiceId })
+      and(
+        eq(subscription.referenceType, account.referenceType),
+        eq(subscription.referenceId, account.referenceId),
+        or(
+          eq(subscription.stripeSubscriptionId, parent),
+          retainedStripeSubscription(parent),
+          contains({ invoiceId })
+        )
       )
     )
     .limit(2)
@@ -85,7 +100,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
   const [payer] = candidates
   if (!payer?.billingTierId) {
     // Stripe can send the invoice before Checkout or native creation binds its contract.
-    if (!pending && (await lockBillingAccount(tx, customer))) {
+    if (!pending) {
       const remote = await retrieveSubscription(client, parent, customer)
       if ((await findSubscriptionTiers(remote, tx)).length)
         throw new Error('Waiting for native subscription binding')
@@ -120,7 +135,7 @@ export async function handleInvoicePayment(event: Stripe.Event, delivery: Subscr
     }
   }
 
-  if (!match(payer) || !(await lockBillingAccount(tx, payer))) return
+  if (!match(payer)) return
   const row = await lockUsageSubscription(tx, payer.id)
   const payment = match(row)
   if (!payment || payment.outcome === 'void') return
