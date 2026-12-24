@@ -55,10 +55,10 @@ export function personalCap(
   sub: SubscriptionWithTier | null,
   stats: Pick<typeof userStats.$inferSelect, 'customUsageLimit' | 'grantedOnboardingAllowanceUsd'>
 ) {
-  const base =
-    isOnboardingSubscription(sub) || sub?.tier.isDefault
-      ? stats.grantedOnboardingAllowanceUsd
-      : sub?.tier.includedUsageLimitUsd
+  if (isOnboardingSubscription(sub)) return sql`${stats.grantedOnboardingAllowanceUsd}::numeric`
+  const base = sub?.tier.isDefault
+    ? stats.grantedOnboardingAllowanceUsd
+    : sub?.tier.includedUsageLimitUsd
   return sql`greatest(${base ?? 0}::numeric, ${stats.customUsageLimit ?? 0}::numeric)`
 }
 
@@ -336,7 +336,7 @@ export async function readPersonalUsage(
     getResolvedBillingSettings(),
     admitted?.subscription ?? getPersonalEffectiveSubscription(userId),
   ])
-  const subscription = billingEnabled ? current : null
+  const subscription = billingEnabled ? await resolveUsageSubscription(current, db) : null
   if (billingEnabled && !subscription)
     throw new Error(`No active personal subscription found for billed user ${userId}`)
   // Restoring the default can reset usage and the remaining grant.

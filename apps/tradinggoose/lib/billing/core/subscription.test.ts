@@ -74,8 +74,8 @@ it.each([25, 18, 0])('keeps the default tier from replenishing a $%s grant', (gr
     customUsageLimit: '100',
   })
   expect(new PgDialect().sqlToQuery(cap)).toMatchObject({
-    sql: 'greatest($1::numeric, $2::numeric)',
-    params: [String(minimum), '100'],
+    sql: '$1::numeric',
+    params: [String(minimum)],
   })
 })
 it('keeps optional prices nullable and zero multipliers explicit, and rejects invalid amounts', () => {

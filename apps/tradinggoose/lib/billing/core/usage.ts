@@ -2,7 +2,6 @@ import { db } from '@tradinggoose/db'
 import { member, settings, user, userStats } from '@tradinggoose/db/schema'
 import { eq, type SQL, sql } from 'drizzle-orm'
 import {
-  getPersonalEffectiveSubscription,
   getSubscribedPersonalUsageMinimumLimit,
   readPersonalUsage,
   readUserStats,
@@ -129,12 +128,11 @@ export async function updateUserUsageLimit(
   setBy?: string // For team admin tracking
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const subscription = await getPersonalEffectiveSubscription(userId)
+    const { subscription, stats } = await readPersonalUsage(userId)
 
     if (!canEditUsageLimit(subscription))
       return { success: false, error: 'This billing tier cannot edit usage limits' }
 
-    const stats = await readUserStats(userId)
     const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
       subscription,
       grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,

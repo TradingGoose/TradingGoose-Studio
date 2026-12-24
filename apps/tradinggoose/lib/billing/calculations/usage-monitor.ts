@@ -75,10 +75,7 @@ export async function readUsagePeriod(tx: UsageTransaction, context: WorkspaceBi
         greatest(0, ${stats.grantedOnboardingAllowanceUsd}::numeric - ${isOnboardingSubscription(live ?? null) ? stats.currentPeriodCost : 0}::numeric))`
     const usage = await compareUsage(tx, closed?.currentPeriodCost ?? stats.currentPeriodCost, cap)
     // A restored grant restricts admission, but warnings still use the original period's limit.
-    const allowance =
-      closed?.onboardingAllowanceUsd === undefined
-        ? usage.limit
-        : Math.max(Number(closed.onboardingAllowanceUsd), Number(closed.customUsageLimit))
+    const allowance = Number(closed?.onboardingAllowanceUsd ?? usage.limit)
     return { tier, allowance, stats, usage }
   }
   const { organizationId } = context.billingOwner
