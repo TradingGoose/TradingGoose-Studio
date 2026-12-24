@@ -36,7 +36,8 @@ export async function getSimplifiedBillingSummary(userId: string) {
   try {
     const { subscription, stats, currentUsage, limit, isExceeded, usageWarningThresholdPercent } =
       await readPersonalUsage(userId)
-    const basePrice = getTierBasePrice(subscription?.tier)
+    const billingInterval = subscription?.billingInterval ?? null
+    const basePrice = getTierBasePrice(subscription?.tier, billingInterval)
     const overageAmount = subscription
       ? Math.max(0, currentUsage - getSubscriptionUsageAllowanceUsd(subscription))
       : 0
@@ -53,6 +54,7 @@ export async function getSimplifiedBillingSummary(userId: string) {
       type: 'individual' as const,
       id: subscription?.id ?? null,
       billingBlocked: Boolean(subscription && stats.billingBlocked),
+      billingInterval,
       basePrice,
       currentUsage,
       overageAmount,

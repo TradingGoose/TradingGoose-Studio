@@ -516,6 +516,7 @@ export function Subscription({ onOpenChange }: SubscriptionProps) {
           pending={isPrimaryActionPending}
           failedTier={upgradeError}
           onPurchase={handleUpgradeWithErrorHandling}
+          annual={billingPayload?.billingInterval === 'year'}
           activatePayg={personalPaygUiState.primaryAction === 'activate_payg'}
           isFree={subscription.isFree}
         />

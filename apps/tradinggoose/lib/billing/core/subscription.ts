@@ -280,6 +280,7 @@ export async function ensureDefaultUserSubscription(
     billingTierId: defaultTier.id,
     ...reference,
     stripeSubscriptionId: null,
+    billingInterval: null,
     status: 'active',
     periodStart: grant?.periodStart ?? new Date(),
     periodEnd: null,

@@ -424,6 +424,26 @@ describe('Subscription billing subject', () => {
     expect(container.querySelector('#private-tier-access-code')).not.toBeNull()
   })
 
+  it.each(['month', 'year'])(
+    'keeps the personal %s interval on both cards and the native change',
+    async (billingInterval) => {
+      const annual = billingInterval === 'year'
+      const prices = { monthlyPriceUsd: 49, yearlyPriceUsd: 490 }
+      mocks.personalBilling = {
+        data: { ...personal, billingInterval, tier: { ...personal.tier, ...prices } },
+      }
+      mocks.publicTiers = [tier('next', 'Next tier', 'user', prices)]
+      render()
+      const cards = [...container.querySelectorAll('article')]
+      expect(cards).toHaveLength(2)
+      for (const card of cards) expect(card).toHaveTextContent(annual ? '$490.00/yr' : '$49.00/mo')
+      await act(async () => cards[1].querySelector('button')!.click())
+      expect(mocks.nativeUpgrade).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ plan: 'next', annual })
+      )
+    }
+  )
+
   it.each([true, false])(
     'offers personal tiers with a configured annual Price (%s)',
     async (annual) => {

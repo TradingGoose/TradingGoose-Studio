@@ -149,7 +149,9 @@ export async function getOrganizationBillingData(organizationId: string) {
       subscriptionStatus: active?.status ?? null,
       billingInterval: active?.billingInterval ?? null,
       cancelAtPeriodEnd: active?.cancelAtPeriodEnd ?? false,
-      seatPriceUsd: active ? roundCurrency(getTierBasePrice(active.tier)) : 0,
+      seatPriceUsd: active
+        ? roundCurrency(getTierBasePrice(active.tier, active.billingInterval))
+        : 0,
       totalSeats: active?.seats ?? memberIds.size,
       totalCurrentUsage: roundCurrency(totalCurrentUsage),
       totalUsageLimit,

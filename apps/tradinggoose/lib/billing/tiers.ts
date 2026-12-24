@@ -49,8 +49,11 @@ export function usesIndividualBillingLedger(tier: BillingTierRecord | null | und
   return Boolean(tier && tier.usageScope === 'individual')
 }
 
-export function getTierBasePrice(tier: BillingTierRecord | null | undefined): number {
-  return parseBillingAmount(tier?.monthlyPriceUsd)
+export function getTierBasePrice(
+  tier: BillingTierRecord | null | undefined,
+  interval?: string | null
+): number {
+  return parseBillingAmount(interval === 'year' ? tier?.yearlyPriceUsd : tier?.monthlyPriceUsd)
 }
 
 export function getTierUsageAllowanceUsd(tier: BillingTierRecord | null | undefined): number {
