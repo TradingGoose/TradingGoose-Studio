@@ -166,6 +166,7 @@ async function reconcileUsage(
 export type SubscriptionDelivery = {
   tx: UsageTransaction
   client: Stripe
+  updateTarget?: string
   pending?: Promise<void>
   send?: () => Promise<void>
   nativeError?: Error
@@ -219,6 +220,7 @@ export async function handleSubscriptionChange(
       new Date(period.periodStart) > native.periodStart
     if (
       retry ||
+      (event.type === 'customer.subscription.updated' && delivery.updateTarget !== native.id) ||
       (currentId && currentId !== incoming.id) ||
       (session && (incoming.status === 'canceled' || incoming.status === 'incomplete_expired')) ||
       metadata.seatSyncEventId === event.id ||

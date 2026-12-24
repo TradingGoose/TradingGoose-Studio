@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { toUSVString } from 'node:util'
 import { sso } from '@better-auth/sso'
 import { stripe } from '@better-auth/stripe'
 import { db } from '@tradinggoose/db'
@@ -18,7 +19,7 @@ import type { GenericOAuthConfig } from 'better-auth/plugins/generic-oauth'
 type OAuthTokens = Parameters<NonNullable<GenericOAuthConfig['getUserInfo']>>[0]
 
 import { adminAc, defaultAc, defaultRoles } from 'better-auth/plugins/organization/access'
-import { eq, sql } from 'drizzle-orm'
+import { and, eq, isNull, or, sql } from 'drizzle-orm'
 import { headers } from 'next/headers'
 import type Stripe from 'stripe'
 import {
@@ -429,6 +430,23 @@ function stripeCustomerOptions(client: Stripe) {
   }
 }
 
+// Stripe 18.5 exposes Checkout.SessionCreateParams.Locale only as a type.
+const checkoutLocales = new Set(
+  'auto bg cs da de el en en-GB es es-419 et fi fil fr fr-CA hr hu id it ja ko lt lv ms mt nb nl pl pt pt-BR ro ru sk sl sv th tr vi zh zh-HK zh-TW'.split(
+    ' '
+  )
+)
+
+function validCheckoutMetadata(metadata: Record<string, unknown>) {
+  const fields = Object.entries(metadata)
+  if (fields.length > 50) return false
+  return fields.every(([key, value]) => {
+    if (toUSVString(key) !== key || !/^[^[\]]{1,40}$/u.test(key)) return false
+    if (value === null || typeof value === 'number') return true
+    return typeof value === 'string' && toUSVString(value) === value && [...value].length <= 500
+  })
+}
+
 async function openCheckout(client: Stripe, customer: string, referenceId: string) {
   let open: Stripe.Checkout.Session | undefined
   for await (const session of client.checkout.sessions.list({
@@ -445,13 +463,41 @@ async function openCheckout(client: Stripe, customer: string, referenceId: strin
 
 function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
   const store = delivery?.tx
+  const options = stripeCustomerOptions(client)
+  if (delivery) {
+    // Better Auth can update by Customer when no ID matches. Read the binding after
+    // signature verification, before that write changes the ID seen by the callback.
+    const webhooks: Stripe['webhooks'] = Object.create(client.webhooks)
+    webhooks.constructEventAsync = async (...args) => {
+      const event = await client.webhooks.constructEventAsync(...args)
+      if (event.type === 'customer.subscription.updated') {
+        const { id, metadata } = event.data.object
+        const table = schema.subscription
+        const [row] = await delivery.tx
+          .select({ id: table.id })
+          .from(table)
+          .where(
+            or(
+              eq(table.stripeSubscriptionId, id),
+              metadata.subscriptionId
+                ? and(eq(table.id, metadata.subscriptionId), isNull(table.stripeSubscriptionId))
+                : undefined
+            )
+          )
+          .limit(1)
+        delivery.updateTarget = row?.id
+      }
+      return event
+    }
+    options.stripeClient.webhooks = webhooks
+  }
   // A scheduled cancellation triggers both cancel and update for the same snapshot.
   const initialize =
     delivery &&
     ((input: Parameters<typeof handleSubscriptionChange>[0]) =>
       (delivery.pending ??= handleSubscriptionChange(input, delivery)))
   return stripe({
-    ...stripeCustomerOptions(client),
+    ...options,
     subscription: {
       enabled: true,
       plans: getBetterAuthPlansConfig(store),
@@ -488,13 +534,19 @@ function stripePlugin(client: Stripe, delivery?: SubscriptionDelivery) {
           const { userId, subscriptionId, checkoutKey: key } = session.metadata ?? {}
           if (userId !== user.id || subscriptionId !== id || !key)
             throw new APIError('CONFLICT', { message: 'Another Checkout is already open.' })
-          // Only replace with encodable redirects and options already accepted by Stripe.
           if (key.startsWith(prefix)) checkoutKey = key
+          // Only the Session overrides checkoutKey. Subscription metadata retains the caller's value.
           else if (
-            !successUrl.isWellFormed() ||
-            !cancelUrl.isWellFormed() ||
-            (locale !== undefined && locale !== session.locale) ||
-            Object.entries(metadata ?? {}).some(([k, v]) => session.metadata?.[k] !== v)
+            toUSVString(successUrl) !== successUrl ||
+            toUSVString(cancelUrl) !== cancelUrl ||
+            (locale && !checkoutLocales.has(locale)) ||
+            !validCheckoutMetadata({
+              checkoutKey: key,
+              ...metadata,
+              userId,
+              subscriptionId,
+              referenceId,
+            })
           )
             throw new APIError('BAD_REQUEST', { message: 'Invalid Checkout replacement options.' })
           else replace = session.id
@@ -712,12 +764,6 @@ async function billingCustomerId(ownerType: BillingTierRecord['ownerType'], refe
   return owner?.stripeCustomerId
 }
 
-function canPurchaseTier(userId: string, tier: BillingTierRecord | null) {
-  return (
-    tier?.status === 'active' && (tier.isPublic || hasPrivateBillingTierAccess(userId, tier.id))
-  )
-}
-
 export async function authorizeUpgradeTier(
   userId: string | undefined,
   body: {
@@ -729,7 +775,7 @@ export async function authorizeUpgradeTier(
   if (!userId) return reject(401, 'Unauthorized')
   if (typeof body?.plan !== 'string' || !body.plan) return reject(400, 'Billing tier is required')
   const tier = await getBillingTierById(body.plan)
-  if (!tier || tier.status === 'draft') return reject(403, 'Billing tier is unavailable')
+  if (tier?.status !== 'active') return reject(403, 'Billing tier is unavailable')
   const referenceId = body.referenceId ?? (tier.ownerType === 'user' ? userId : undefined)
   if (
     typeof referenceId !== 'string' ||
@@ -741,7 +787,8 @@ export async function authorizeUpgradeTier(
   const reference = { referenceType: tier.ownerType, referenceId }
   if (!(await authorizeSubscriptionReference(userId, reference)))
     return reject(403, 'Billing subject does not match the tier')
-  if (!(await canPurchaseTier(userId, tier))) return reject(403, 'Billing tier is unavailable')
+  if (!tier.isPublic && !(await hasPrivateBillingTierAccess(userId, tier.id)))
+    return reject(403, 'Billing tier is unavailable')
   return { tier, reference }
 }
 
