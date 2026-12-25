@@ -1,13 +1,11 @@
 import { db } from '@tradinggoose/db'
-import { organization, user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { and, eq, isNull, sql } from 'drizzle-orm'
+import { user as userTable, workflowExecutionLogs } from '@tradinggoose/db/schema'
+import { and, eq, sql } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
-import { getUserUsageLimit, maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
-import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { checkAndBillOverageThreshold } from '@/lib/billing/threshold-billing'
+import { readUsagePeriod } from '@/lib/billing/calculations/usage-monitor'
+import { maybeSendUsageThresholdEmail } from '@/lib/billing/core/usage'
 import {
   getTierDisplayName,
-  getTierUsageAllowanceUsd,
   getTierWorkflowExecutionMultiplier,
   getTierWorkflowModelCostMultiplier,
   isFreeBillingTier,
@@ -18,12 +16,19 @@ import {
   type UsageTransaction,
 } from '@/lib/billing/usage-accrual'
 import {
-  resolveWorkspaceBillingContext,
+  admittedWorkflow,
+  resolveExecutionBillingContext,
+  restoreBillingContext,
   type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { emitWorkflowExecutionCompleted } from '@/lib/logs/events'
-import { calculateCostSummary } from '@/lib/logs/execution/logging-factory'
+import {
+  type ExecutionBilling,
+  executionCost,
+  sameModelAttempt,
+  workflowUsageDelta,
+} from '@/lib/logs/execution/logging-factory'
 import { snapshotService } from '@/lib/logs/execution/snapshot/service'
 import type {
   BlockOutputData,
@@ -34,68 +39,13 @@ import type {
   WorkflowExecutionSnapshot,
   WorkflowState,
 } from '@/lib/logs/types'
-import type { InferenceFacts } from '@/lib/mastra/result'
 import { extractExecutionFiles } from '@/lib/uploads/contexts/execution/execution-file-helpers'
 
 const logger = createLogger('ExecutionLogger')
 
-type ExecutionBilling = {
-  billable?: boolean
-  quote?: { enabled: boolean; baseCharge: number; modelMultiplier: number }
-  accountedCost?: number
-  accountedTokens?: number
-  counted?: boolean
-  nativeUsage?: Record<string, InferenceFacts>
-}
-type UsageReceipt = UsageAccrual & {
+type UsageReceipt = {
   context: WorkspaceBillingContext
-  workflowId: string | null
-  costDelta: number
-}
-
-function executionCost(billing: ExecutionBilling) {
-  const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
-  const quote = billing.quote
-  const baseExecutionCharge = quote?.baseCharge ?? 0
-  const multiplier = quote?.modelMultiplier ?? 1
-  const scale = (value: number | undefined) =>
-    value === undefined ? undefined : value * multiplier
-  const availableTotal = baseExecutionCharge + (summary.availableTotal ?? 0) * multiplier
-  return {
-    total:
-      summary.totalCost === undefined
-        ? undefined
-        : baseExecutionCharge + summary.totalCost * multiplier,
-    availableTotal:
-      summary.availableTotal === undefined && baseExecutionCharge === 0
-        ? undefined
-        : availableTotal,
-    status:
-      summary.status === 'unavailable' && baseExecutionCharge > 0
-        ? ('partial' as const)
-        : summary.status,
-    baseExecutionCharge,
-    modelCost: scale(summary.modelCost),
-    input: scale(summary.totalInputCost),
-    output: scale(summary.totalOutputCost),
-    tokens: {
-      prompt: summary.totalPromptTokens,
-      completion: summary.totalCompletionTokens,
-      total: summary.totalTokens,
-    },
-    models: Object.fromEntries(
-      Object.entries(summary.models).map(([model, cost]) => [
-        model,
-        {
-          ...cost,
-          input: scale(cost.input),
-          output: scale(cost.output),
-          total: scale(cost.total),
-          availableTotal: scale(cost.availableTotal),
-        },
-      ])
-    ),
-  }
+  accrued: UsageAccrual
 }
 
 function readExecutionActorUserId(executionData: Record<string, unknown>): string | null {
@@ -124,6 +74,25 @@ export class ExecutionLogger {
     const { workflowId, executionId, trigger, environment, workflowState, workflowSummary } = params
 
     logger.debug(`Starting workflow execution ${executionId} for workflow ${workflowId}`)
+
+    const context = await resolveExecutionBillingContext({
+      pendingExecutionId: executionId,
+      workspaceId: environment.workspaceId,
+      actorUserId: environment.userId!,
+    })
+    const billing: ExecutionBilling = {
+      billable: params.billable ?? true,
+      context,
+      quote: {
+        enabled: Boolean(context),
+        baseCharge:
+          context && params.billable !== false
+            ? context.rates.workflowExecutionChargeUsd *
+              getTierWorkflowExecutionMultiplier(context.tier)
+            : 0,
+        modelMultiplier: context ? getTierWorkflowModelCostMultiplier(context.tier) : 1,
+      },
+    }
 
     const snapshotResult = await snapshotService.createSnapshotWithDeduplication({
       workflowId,
@@ -167,7 +136,7 @@ export class ExecutionLogger {
           executionData: {
             environment,
             trigger,
-            billing: { billable: params.billable ?? true },
+            billing,
             traceSpans: [],
             finalOutput: {},
             errorMessage: message,
@@ -191,7 +160,7 @@ export class ExecutionLogger {
           executionData: {
             environment,
             trigger,
-            billing: { billable: params.billable ?? true },
+            billing,
           },
         })
         .onConflictDoNothing({
@@ -275,39 +244,61 @@ export class ExecutionLogger {
       eq(workflowExecutionLogs.executionId, executionId),
       eq(workflowExecutionLogs.workspaceId, workspaceId)
     )
-    const [existingLog] = await db
-      .select()
-      .from(workflowExecutionLogs)
-      .where(workflowLogWhere)
-      .limit(1)
-    if (!existingLog) throw new Error(`Workflow log not found for execution ${executionId}`)
-
-    const existingData = existingLog.executionData as Record<string, any>
-    const cost = executionCost(existingData.billing ?? {})
     const executionFiles = extractExecutionFiles(traceSpans, finalOutput, workflowInput)
-    const completedExecutionData = {
-      ...(variables ? { environment: { ...existingData.environment, variables } } : {}),
-      traceSpans,
-      finalOutput,
-      ...(hasResponseBlock ? { hasResponseBlock: true } : {}),
-      ...(failureReason ? { errorMessage: failureReason } : {}),
-      tokenBreakdown: cost.tokens,
-      models: cost.models,
-    }
-
     // Terminal state survives a pricing/ledger outage; settlement retries only accounting.
-    const [updatedLog] = await db
-      .update(workflowExecutionLogs)
-      .set({
-        level: success ? 'info' : 'error',
-        endedAt: new Date(endedAt),
-        totalDurationMs,
-        files: executionFiles.length > 0 ? executionFiles : null,
-        executionData: sql`(coalesce(${workflowExecutionLogs.executionData}, '{}'::jsonb) || ${JSON.stringify(completedExecutionData)}::jsonb || jsonb_build_object('billing', coalesce(${workflowExecutionLogs.executionData}->'billing', '{}'::jsonb) || ${JSON.stringify({ billable })}::jsonb)) - 'checkpoint' - 'pause'`,
-        cost,
-      })
-      .where(and(workflowLogWhere, isNull(workflowExecutionLogs.endedAt)))
-      .returning()
+    const updatedLog = await db.transaction(async (tx) => {
+      const [log] = await tx
+        .select()
+        .from(workflowExecutionLogs)
+        .where(workflowLogWhere)
+        .for('update')
+      if (!log) throw new Error(`Workflow log not found for execution ${executionId}`)
+      if (log.endedAt) return false
+      const { checkpoint, pause, ...data } = log.executionData as Record<string, any>
+      const billing: ExecutionBilling = { ...data.billing }
+      if (!billing.counted) billing.billable = billable
+      const owner = admittedWorkflow.getStore()
+      if (
+        owner?.uncommittedUsage &&
+        billing.nativeUsage &&
+        readExecutionActorUserId(data) === owner.userId
+      ) {
+        for (const [id, result] of owner.uncommittedUsage) {
+          const attempt = billing.nativeUsage[id]
+          if (
+            result.executionId === executionId &&
+            result.workspaceId === workspaceId &&
+            attempt?.pendingExecutionId === owner.id &&
+            !Object.hasOwn(attempt, 'tokens') &&
+            sameModelAttempt(attempt, result.facts)
+          )
+            billing.nativeUsage[id] = result.facts
+        }
+      }
+      const cost = executionCost(billing)
+      await tx
+        .update(workflowExecutionLogs)
+        .set({
+          level: success ? 'info' : 'error',
+          endedAt: new Date(endedAt),
+          totalDurationMs,
+          files: executionFiles.length > 0 ? executionFiles : null,
+          executionData: {
+            ...data,
+            billing,
+            ...(variables ? { environment: { ...data.environment, variables } } : {}),
+            traceSpans,
+            finalOutput,
+            ...(hasResponseBlock ? { hasResponseBlock: true } : {}),
+            ...(failureReason ? { errorMessage: failureReason } : {}),
+            tokenBreakdown: cost.tokens,
+            models: cost.models,
+          },
+          cost,
+        })
+        .where(workflowLogWhere)
+      return true
+    })
 
     let settlementFailure: { error: unknown } | undefined
     try {
@@ -362,43 +353,14 @@ export class ExecutionLogger {
         .for('update')
       if (!row) throw new Error(`Workflow log not found for execution ${executionId}`)
       const data = row.executionData as Record<string, any>
-      const billing: ExecutionBilling = data.billing ?? {}
-      let context: WorkspaceBillingContext | undefined
-      let quote = billing.quote
-      const settings = await getResolvedBillingSettings(tx)
-      if (!quote) {
-        if (settings.billingEnabled) {
-          context = await resolveWorkspaceBillingContext(
-            { workspaceId: row.workspaceId, actorUserId: readExecutionActorUserId(data) },
-            tx
-          )
-        }
-        quote = {
-          enabled: settings.billingEnabled,
-          baseCharge:
-            context && billing.billable !== false
-              ? settings.workflowExecutionChargeUsd *
-                getTierWorkflowExecutionMultiplier(context.tier)
-              : 0,
-          modelMultiplier: context ? getTierWorkflowModelCostMultiplier(context.tier) : 1,
-        }
-      }
-      const cost = executionCost({ ...billing, quote })
-      // Functions settle their own product charges. Only known model amounts and this
-      // workflow's configured execution charge belong to its usage ledger.
-      const charge = cost.baseExecutionCharge + (cost.modelCost ?? 0)
-      const costDelta = Math.max(0, charge - (billing.accountedCost ?? 0))
-      const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
+      const actor = readExecutionActorUserId(data)
+      const billing: ExecutionBilling = data.billing
+      const context = restoreBillingContext(billing.context)
+      const cost = executionCost(billing)
+      const delta = workflowUsageDelta(billing, cost)
       let receipt: UsageReceipt | undefined
-      if (
-        settings.billingEnabled &&
-        quote.enabled &&
-        (costDelta > 0 || tokenDelta > 0 || !billing.counted)
-      ) {
-        context ??= await resolveWorkspaceBillingContext(
-          { workspaceId: row.workspaceId, actorUserId: readExecutionActorUserId(data) },
-          tx
-        )
+      if (context && delta) {
+        const { costDelta, tokenDelta } = delta
         const counters = {
           manual: ['totalManualExecutions', 'total_manual_executions'],
           api: ['totalApiCalls', 'total_api_calls'],
@@ -409,7 +371,7 @@ export class ExecutionLogger {
         const [counter, column] = counters[row.trigger as ExecutionTrigger['type']]
         const accrued = await accrueUserUsageCost(
           {
-            userId: readExecutionActorUserId(data) ?? context.billingUserId,
+            userId: actor ?? context.billingUserId,
             workspaceId: row.workspaceId,
             workflowId: row.workflowId,
             billingContext: context,
@@ -422,16 +384,14 @@ export class ExecutionLogger {
                   }
                 : {}),
             },
-            skipThresholdBilling: true,
             reason: 'workflow_execution',
           },
           tx
         )
-        if (!accrued) throw new Error('Workflow usage billing ledger is missing')
         billing.accountedCost = (billing.accountedCost ?? 0) + costDelta
         billing.accountedTokens = (billing.accountedTokens ?? 0) + tokenDelta
         billing.counted = true
-        receipt = { context, workflowId: row.workflowId, costDelta, ...accrued }
+        if (accrued && costDelta > 0) receipt = { context, accrued }
       }
       await tx
         .update(workflowExecutionLogs)
@@ -439,7 +399,7 @@ export class ExecutionLogger {
           cost,
           executionData: {
             ...data,
-            billing: { ...billing, quote },
+            billing,
             tokenBreakdown: cost.tokens,
             models: cost.models,
           },
@@ -454,38 +414,18 @@ export class ExecutionLogger {
   }
 
   async notifyWorkflowUsage(receipt?: UsageReceipt): Promise<void> {
-    if (!receipt || receipt.costDelta <= 0) return
-    const { context, workflowId, currentUsageBefore, currentUsageAfter } = receipt
-    try {
-      await checkAndBillOverageThreshold({
-        userId: context.actorUserId ?? context.billingUserId,
-        workspaceId: context.workspaceId,
-        workflowId,
-      })
-    } catch (error) {
-      logger.warn('Workflow overage threshold billing failed', { error })
-    }
+    if (!receipt) return
+    const { context, accrued } = receipt
+    await accrued.report?.()
+    const { currentUsageBefore, currentUsageAfter } = accrued
     try {
       const [billingUser] = await db
         .select({ email: userTable.email, name: userTable.name })
         .from(userTable)
         .where(eq(userTable.id, context.billingUserId))
         .limit(1)
-      let limit: number
-      if (context.scopeType === 'organization') {
-        const [org] = await db
-          .select({ orgUsageLimit: organization.orgUsageLimit })
-          .from(organization)
-          .where(eq(organization.id, context.scopeId))
-          .limit(1)
-        const { getBillingTierPricing } = await import('@/lib/billing/core/billing')
-        const { usageAllowance } = getBillingTierPricing(context.subscription)
-        limit = Math.max(Number(org?.orgUsageLimit ?? 0), usageAllowance)
-      } else if (context.scopeType === 'organization_member') {
-        limit = getTierUsageAllowanceUsd(context.subscription?.tier ?? context.tier)
-      } else {
-        limit = await getUserUsageLimit(context.billingUserId)
-      }
+      const { allowance, tier } = await db.transaction((tx) => readUsagePeriod(tx, context))
+      const limit = Number(allowance)
       if (context.scopeType !== 'organization' && !billingUser?.email) return
       await maybeSendUsageThresholdEmail({
         ...(context.scopeType === 'organization'
@@ -496,8 +436,8 @@ export class ExecutionLogger {
               userEmail: billingUser!.email,
               userName: billingUser!.name || undefined,
             }),
-        planName: getTierDisplayName(context.tier),
-        isFreeTier: context.scopeType !== 'organization' && isFreeBillingTier(context.tier),
+        planName: getTierDisplayName(tier),
+        isFreeTier: context.scopeType !== 'organization' && isFreeBillingTier(tier),
         percentBefore: limit > 0 ? Math.min(100, (currentUsageBefore / limit) * 100) : 0,
         percentAfter: limit > 0 ? Math.min(100, (currentUsageAfter / limit) * 100) : 0,
         currentUsageAfter,

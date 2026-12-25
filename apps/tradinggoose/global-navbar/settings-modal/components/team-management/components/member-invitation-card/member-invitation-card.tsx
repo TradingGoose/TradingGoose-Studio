@@ -68,9 +68,7 @@ interface MemberInvitationCardProps {
   onWorkspaceToggle: (workspaceId: string, permission: string) => void
   invitedWorkspaceCount: number | null
   canInviteMembers: boolean
-  inviteUnavailableMessage?: string | null
-  seatLimited: boolean
-  availableSeats?: number
+  billingEnabled: boolean
 }
 
 function ButtonSkeleton() {
@@ -94,73 +92,41 @@ export function MemberInvitationCard({
   onWorkspaceToggle,
   invitedWorkspaceCount,
   canInviteMembers,
-  inviteUnavailableMessage,
-  seatLimited,
-  availableSeats = 0,
+  billingEnabled,
 }: MemberInvitationCardProps) {
   const copy = useTranslations('workspace.settingsModal.team.invitation')
   const selectedCount = selectedWorkspaces.length
-  const hasAvailableSeats = seatLimited ? availableSeats > 0 : true
-  const inviteEnabled = canInviteMembers && hasAvailableSeats
   const [emailError, setEmailError] = useState<string>('')
 
-  // Email validation function using existing lib
-  const validateEmailInput = (email: string) => {
-    if (!email.trim()) {
-      setEmailError('')
+  const handleInviteClick = () => {
+    if (actionsDisabled || !canInviteMembers) return
+    if (!quickValidateEmail(inviteEmail.trim()).isValid) {
+      setEmailError(copy('invalidEmail'))
       return
     }
-
-    const validation = quickValidateEmail(email.trim())
-    if (!validation.isValid) {
-      setEmailError(copy('invalidEmail'))
-    } else {
-      setEmailError('')
-    }
-  }
-
-  const handleEmailChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value
-    setInviteEmail(value)
-    // Clear error when user starts typing again
-    if (emailError) {
-      setEmailError('')
-    }
-  }
-
-  const handleInviteClick = () => {
-    if (actionsDisabled) return
-
-    // Validate email before proceeding
-    if (inviteEmail.trim()) {
-      validateEmailInput(inviteEmail)
-      const validation = quickValidateEmail(inviteEmail.trim())
-      if (!validation.isValid) {
-        return // Don't proceed if validation fails
-      }
-    }
-
-    // If validation passes or email is empty, proceed with original invite
-    onInviteMember()
+    void onInviteMember()
   }
 
   return (
     <div className='space-y-4'>
-      {/* Header - clean like account page */}
       <div>
         <h4 className='font-medium text-sm'>{copy('title')}</h4>
-        <p className='text-muted-foreground text-xs'>{copy('description')}</p>
+        <p className='text-muted-foreground text-xs'>
+          {copy(billingEnabled && canInviteMembers ? 'billedDescription' : 'description')}
+        </p>
       </div>
 
-      {/* Main invitation input - clean layout */}
       <div className='flex items-start gap-3'>
         <div className='flex-1'>
           <div>
             <Input
               placeholder={copy('emailPlaceholder')}
               value={inviteEmail}
-              onChange={handleEmailChange}
-              disabled={actionsDisabled || !inviteEnabled}
+              onChange={(event) => {
+                setInviteEmail(event.target.value)
+                setEmailError('')
+              }}
+              disabled={actionsDisabled || !canInviteMembers}
               className={cn('w-full', emailError && 'border-red-500 focus-visible:ring-red-500')}
             />
             <div className='h-4 pt-1'>
@@ -177,7 +143,7 @@ export function MemberInvitationCard({
               onLoadUserWorkspaces()
             }
           }}
-          disabled={actionsDisabled || !inviteEnabled}
+          disabled={actionsDisabled || !canInviteMembers}
           className='h-9 shrink-0 rounded-sm text-sm'
         >
           {showWorkspaceInvite ? copy('hideWorkspaces') : copy('addWorkspaces')}
@@ -185,23 +151,19 @@ export function MemberInvitationCard({
         <Button
           size='sm'
           onClick={handleInviteClick}
-          disabled={!inviteEmail || actionsDisabled || !inviteEnabled}
+          disabled={!inviteEmail || actionsDisabled || !canInviteMembers}
           focusableWhenDisabled={isInviting}
           aria-busy={isInviting || undefined}
           className='h-9 shrink-0 rounded-sm'
         >
           {isInviting ? <ButtonSkeleton /> : null}
-          {canInviteMembers
-            ? hasAvailableSeats
-              ? copy('invite')
-              : copy('noSeats')
-            : copy('unavailable')}
+          {canInviteMembers ? copy('invite') : copy('unavailable')}
         </Button>
       </div>
 
-      {!canInviteMembers && inviteUnavailableMessage ? (
+      {!canInviteMembers ? (
         <Alert>
-          <AlertDescription>{inviteUnavailableMessage}</AlertDescription>
+          <AlertDescription>{copy('inviteUnavailableMessage')}</AlertDescription>
         </Alert>
       ) : null}
 

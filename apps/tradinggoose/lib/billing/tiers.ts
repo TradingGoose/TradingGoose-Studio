@@ -1,22 +1,16 @@
 import { db } from '@tradinggoose/db'
 import { type subscription, systemBillingTier } from '@tradinggoose/db/schema'
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
 import type { BillingTierSummary } from '@/lib/billing/types'
 import { createLogger } from '@/lib/logs/console/logger'
-
-export {
-  canTierConfigureSso,
-  canTierEditUsageLimit,
-  EMPTY_BILLING_TIER_SUMMARY,
-  getTierLogRetentionDays,
-} from '@/lib/billing/tier-summary'
 
 const logger = createLogger('BillingTiers')
 
 export type BillingTierRecord = typeof systemBillingTier.$inferSelect
 export type SubscriptionRecord = typeof subscription.$inferSelect
-export type BillingReferenceType = SubscriptionRecord['referenceType']
+type BillingReferenceType = SubscriptionRecord['referenceType']
 export type SubscriptionWithTier = SubscriptionRecord & {
   tier: BillingTierRecord
 }
@@ -31,45 +25,16 @@ export interface BillingScope {
   organizationId: string | null
   userId: string | null
 }
-export type OrganizationBillingTierRecord = BillingTierRecord & {
-  ownerType: 'organization'
-}
-type SeatBillingTierRecord = OrganizationBillingTierRecord & {
-  seatMode: 'adjustable'
-}
-export type OrganizationSubscriptionWithTier = SubscriptionWithTier & {
-  tier: OrganizationBillingTierRecord
+type OrganizationSubscriptionWithTier = SubscriptionWithTier & {
+  tier: BillingTierRecord & { ownerType: 'organization' }
 }
 
-type SubscriptionScopeRecord = {
-  referenceType: BillingReferenceType
-  referenceId: string
+type SubscriptionScopeRecord = BillingReference & {
   tier?: BillingTierRecord | null
-}
-
-export function parseBillingAmount(value: string | number | null | undefined): number {
-  if (value === null || value === undefined) {
-    return 0
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) ? Math.max(parsed, 0) : 0
 }
 
 function parseOptionalBillingAmount(value: string | number | null | undefined): number | null {
   return value === null || value === undefined ? null : parseBillingAmount(value)
-}
-
-function parseBillingAmountWithFallback(
-  value: string | number | null | undefined,
-  fallback: number
-): number {
-  if (value === null || value === undefined) {
-    return fallback
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
 }
 
 export function isFreeBillingTier(tier: BillingTierRecord | null | undefined): boolean {
@@ -80,36 +45,15 @@ export function isFreeBillingTier(tier: BillingTierRecord | null | undefined): b
   )
 }
 
-export function isPaidBillingTier(tier: BillingTierRecord | null | undefined): boolean {
-  return Boolean(tier && !isFreeBillingTier(tier))
-}
-
-export function isOrganizationBillingTier(
-  tier: BillingTierRecord | null | undefined
-): tier is OrganizationBillingTierRecord {
-  return tier?.ownerType === 'organization'
-}
-
-function isSeatBillingTier(
-  tier: BillingTierRecord | null | undefined
-): tier is SeatBillingTierRecord {
-  return tier?.ownerType === 'organization' && tier?.seatMode === 'adjustable'
-}
-
-function usesSeatBasedBilling(tier: BillingTierRecord | null | undefined): boolean {
-  return tier?.ownerType === 'organization'
-}
-
 export function usesIndividualBillingLedger(tier: BillingTierRecord | null | undefined): boolean {
   return Boolean(tier && tier.usageScope === 'individual')
 }
 
-export function getTierBasePrice(tier: BillingTierRecord | null | undefined): number {
-  return parseBillingAmount(tier?.monthlyPriceUsd)
-}
-
-export function getTierIncludedUsageLimit(tier: BillingTierRecord | null | undefined): number {
-  return parseBillingAmount(tier?.includedUsageLimitUsd)
+export function getTierBasePrice(
+  tier: BillingTierRecord | null | undefined,
+  interval?: string | null
+): number {
+  return parseBillingAmount(interval === 'year' ? tier?.yearlyPriceUsd : tier?.monthlyPriceUsd)
 }
 
 export function getTierUsageAllowanceUsd(tier: BillingTierRecord | null | undefined): number {
@@ -117,28 +61,13 @@ export function getTierUsageAllowanceUsd(tier: BillingTierRecord | null | undefi
 }
 
 export function getSubscriptionUsageAllowanceUsd(
-  source:
-    | BillingTierRecord
-    | {
-        seats?: number | null
-        tier?: BillingTierRecord | null
-      }
-    | null
-    | undefined
+  subscription: { tier: BillingTierRecord; seats?: number | null } | null
 ): number {
-  const tier: BillingTierRecord | null | undefined =
-    source && 'tier' in source ? source.tier : (source as BillingTierRecord | null | undefined)
-  const seats = source && 'tier' in source ? Math.max(source.seats || 1, 1) : 1
-
-  if (!tier) {
-    return 0
-  }
-
-  if (usesSeatBasedBilling(tier)) {
-    return seats * getTierUsageAllowanceUsd(tier)
-  }
-
-  return getTierUsageAllowanceUsd(tier)
+  const tier = subscription?.tier
+  const allowance = getTierUsageAllowanceUsd(tier)
+  return tier?.ownerType === 'organization'
+    ? Math.max(subscription?.seats ?? 1, 1) * allowance
+    : allowance
 }
 
 export function getTierDisplayName(tier: BillingTierRecord | null | undefined): string {
@@ -175,19 +104,10 @@ export function toBillingTierSummary(
     canEditUsageLimit: tier.canEditUsageLimit,
     canConfigureSso: tier.canConfigureSso,
     logRetentionDays: tier.logRetentionDays ?? null,
-    workflowExecutionMultiplier: parseBillingAmountWithFallback(
-      tier.workflowExecutionMultiplier,
-      1
-    ),
-    workflowModelCostMultiplier: parseBillingAmountWithFallback(
-      tier.workflowModelCostMultiplier,
-      1
-    ),
-    functionExecutionMultiplier: parseBillingAmountWithFallback(
-      tier.functionExecutionMultiplier,
-      1
-    ),
-    copilotCostMultiplier: parseBillingAmountWithFallback(tier.copilotCostMultiplier, 1),
+    workflowExecutionMultiplier: getTierWorkflowExecutionMultiplier(tier),
+    workflowModelCostMultiplier: getTierWorkflowModelCostMultiplier(tier),
+    functionExecutionMultiplier: getTierFunctionExecutionMultiplier(tier),
+    copilotCostMultiplier: getTierCopilotCostMultiplier(tier),
     pricingFeatures: tier.pricingFeatures,
     isPublic: tier.isPublic,
     hasStripeMonthlyPriceId: Boolean(tier.stripeMonthlyPriceId),
@@ -205,33 +125,34 @@ export function getTierRateLimits(tier: BillingTierRecord | null | undefined) {
 export function getTierWorkflowModelCostMultiplier(
   tier: BillingTierRecord | null | undefined
 ): number {
-  return parseBillingAmountWithFallback(tier?.workflowModelCostMultiplier, 1)
+  return parseBillingAmount(tier?.workflowModelCostMultiplier ?? 1)
 }
 
 export function getTierWorkflowExecutionMultiplier(
   tier: BillingTierRecord | null | undefined
 ): number {
-  return parseBillingAmountWithFallback(tier?.workflowExecutionMultiplier, 1)
+  return parseBillingAmount(tier?.workflowExecutionMultiplier ?? 1)
 }
 
 export function getTierFunctionExecutionMultiplier(
   tier: BillingTierRecord | null | undefined
 ): number {
-  return parseBillingAmountWithFallback(tier?.functionExecutionMultiplier, 1)
+  return parseBillingAmount(tier?.functionExecutionMultiplier ?? 1)
 }
 
 export function getTierCopilotCostMultiplier(tier: BillingTierRecord | null | undefined): number {
-  return parseBillingAmountWithFallback(tier?.copilotCostMultiplier, 1)
+  return parseBillingAmount(tier?.copilotCostMultiplier ?? 1)
 }
 
 function getSubscriptionDateValue(value: Date | null | undefined): number {
   return value instanceof Date ? value.getTime() : 0
 }
 
-function compareEffectiveSubscriptions(
-  left: Pick<SubscriptionWithTier, 'tier' | 'periodStart' | 'periodEnd'>,
-  right: Pick<SubscriptionWithTier, 'tier' | 'periodStart' | 'periodEnd'>
-): number {
+type RankedSubscription = Pick<SubscriptionRecord, 'periodStart' | 'periodEnd'> & {
+  tier: Pick<BillingTierRecord, 'usageScope'>
+}
+
+function compareEffectiveSubscriptions(left: RankedSubscription, right: RankedSubscription) {
   const leftOwnerRank = left.tier.usageScope === 'pooled' ? 1 : 0
   const rightOwnerRank = right.tier.usageScope === 'pooled' ? 1 : 0
 
@@ -248,24 +169,25 @@ function compareEffectiveSubscriptions(
   return getSubscriptionDateValue(left.periodStart) - getSubscriptionDateValue(right.periodStart)
 }
 
-export function selectEffectiveSubscription<T extends SubscriptionWithTier>(
-  subscriptions: T[]
-): T | null {
-  return subscriptions.reduce<T | null>((effectiveSubscription, candidate) => {
-    if (!effectiveSubscription) {
-      return candidate
-    }
+export function selectEffectiveSubscription<T extends RankedSubscription>(subscriptions: T[]) {
+  return subscriptions.reduce<T | null>(
+    (current, candidate) =>
+      !current || compareEffectiveSubscriptions(candidate, current) > 0 ? candidate : current,
+    null
+  )
+}
 
-    return compareEffectiveSubscriptions(candidate, effectiveSubscription) > 0
-      ? candidate
-      : effectiveSubscription
-  }, null)
+// The catalog default can move while an existing personal grant is still in use.
+export function isOnboardingSubscription(
+  sub: Pick<SubscriptionWithTier, 'tier' | 'stripeSubscriptionId'> | null
+) {
+  return sub?.tier.ownerType === 'user' && !sub.stripeSubscriptionId
 }
 
 export function isOrganizationSubscription(
   subscriptionRecord: { tier?: BillingTierRecord | null } | null | undefined
 ): subscriptionRecord is OrganizationSubscriptionWithTier {
-  return Boolean(subscriptionRecord?.tier && isOrganizationBillingTier(subscriptionRecord.tier))
+  return subscriptionRecord?.tier?.ownerType === 'organization'
 }
 
 export function getSubscriptionBillingScope(
@@ -299,23 +221,17 @@ export function getSubscriptionBillingScope(
   }
 }
 
-export async function getBillingTierById(id: string): Promise<BillingTierRecord | null> {
-  const rows = await db
+export async function getBillingTierById(
+  id: string,
+  store: Pick<typeof db, 'select'> = db
+): Promise<BillingTierRecord | null> {
+  const rows = await store
     .select()
     .from(systemBillingTier)
     .where(eq(systemBillingTier.id, id))
     .limit(1)
 
   return rows[0] ?? null
-}
-
-export async function requireBillingTierById(id: string): Promise<BillingTierRecord> {
-  const tier = await getBillingTierById(id)
-  if (!tier) {
-    throw new Error(`Billing tier not found: ${id}`)
-  }
-
-  return tier
 }
 
 export async function getDefaultBillingTier(
@@ -358,18 +274,6 @@ export async function getPublicBillingTiers(): Promise<BillingTierRecord[]> {
     .select()
     .from(systemBillingTier)
     .where(and(eq(systemBillingTier.status, 'active'), eq(systemBillingTier.isPublic, true)))
-    .orderBy(asc(systemBillingTier.displayOrder))
-}
-
-export async function getActiveStripeBillingTiers(
-  store: Pick<typeof db, 'select'> = db
-): Promise<BillingTierRecord[]> {
-  return store
-    .select()
-    .from(systemBillingTier)
-    .where(
-      and(eq(systemBillingTier.status, 'active'), isNotNull(systemBillingTier.stripeMonthlyPriceId))
-    )
     .orderBy(asc(systemBillingTier.displayOrder))
 }
 

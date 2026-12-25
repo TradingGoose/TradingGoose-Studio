@@ -1,8 +1,9 @@
 import { db } from '@tradinggoose/db'
 import { systemBillingSettings } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import { getDefaultBillingTier } from '@/lib/billing/tiers'
-import { hasStripeSecretKey } from '@/lib/system-services/stripe-runtime'
+import { getStripeWebhookSecret, hasStripeSecretKey } from '@/lib/system-services/stripe-runtime'
 import { getSystemSettingsRecord, resolveSystemSettingsFlags } from '@/lib/system-settings/service'
 
 type BillingSettingsRecord = typeof systemBillingSettings.$inferSelect
@@ -21,7 +22,7 @@ export const DEFAULT_BILLING_SETTINGS = {
   enterpriseContactUrl: null,
 } as const
 
-export async function getBillingSettings(
+async function getBillingSettings(
   store: Pick<typeof db, 'select'> = db
 ): Promise<BillingSettingsRecord | null> {
   const rows = await store
@@ -33,7 +34,9 @@ export async function getBillingSettings(
 }
 
 export async function isBillingConfigurationReady(): Promise<boolean> {
-  return Boolean(await getDefaultBillingTier())
+  return Boolean(
+    hasStripeSecretKey() && getStripeWebhookSecret() && (await getDefaultBillingTier())
+  )
 }
 
 export async function getResolvedBillingSettings(store: Pick<typeof db, 'select'> = db) {
@@ -43,39 +46,21 @@ export async function getResolvedBillingSettings(store: Pick<typeof db, 'select'
   ])
   const systemFlags = resolveSystemSettingsFlags(systemSettings)
   const stripeConfigured = hasStripeSecretKey()
-  const parsedOverageThreshold = Number.parseFloat(
-    settings?.overageThresholdDollars?.toString() ?? ''
-  )
-  const parsedOnboardingAllowance = Number.parseFloat(
-    settings?.onboardingAllowanceUsd?.toString() ?? ''
-  )
-  const parsedWorkflowExecutionCharge = Number.parseFloat(
-    settings?.workflowExecutionChargeUsd?.toString() ?? ''
-  )
-  const parsedFunctionExecutionCharge = Number.parseFloat(
-    settings?.functionExecutionChargeUsd?.toString() ?? ''
-  )
-
   return {
-    settings,
     billingEnabled: systemFlags.billingEnabled && stripeConfigured,
     stripeConfigured,
-    onboardingAllowanceUsd:
-      Number.isFinite(parsedOnboardingAllowance) && parsedOnboardingAllowance >= 0
-        ? parsedOnboardingAllowance
-        : DEFAULT_BILLING_SETTINGS.onboardingAllowanceUsd,
-    overageThresholdDollars:
-      Number.isFinite(parsedOverageThreshold) && parsedOverageThreshold >= 0
-        ? parsedOverageThreshold
-        : DEFAULT_BILLING_SETTINGS.overageThresholdDollars,
-    workflowExecutionChargeUsd:
-      Number.isFinite(parsedWorkflowExecutionCharge) && parsedWorkflowExecutionCharge >= 0
-        ? parsedWorkflowExecutionCharge
-        : DEFAULT_BILLING_SETTINGS.workflowExecutionChargeUsd,
-    functionExecutionChargeUsd:
-      Number.isFinite(parsedFunctionExecutionCharge) && parsedFunctionExecutionCharge >= 0
-        ? parsedFunctionExecutionCharge
-        : DEFAULT_BILLING_SETTINGS.functionExecutionChargeUsd,
+    onboardingAllowanceUsd: parseBillingAmount(
+      settings?.onboardingAllowanceUsd ?? DEFAULT_BILLING_SETTINGS.onboardingAllowanceUsd
+    ),
+    overageThresholdDollars: parseBillingAmount(
+      settings?.overageThresholdDollars ?? DEFAULT_BILLING_SETTINGS.overageThresholdDollars
+    ),
+    workflowExecutionChargeUsd: parseBillingAmount(
+      settings?.workflowExecutionChargeUsd ?? DEFAULT_BILLING_SETTINGS.workflowExecutionChargeUsd
+    ),
+    functionExecutionChargeUsd: parseBillingAmount(
+      settings?.functionExecutionChargeUsd ?? DEFAULT_BILLING_SETTINGS.functionExecutionChargeUsd
+    ),
     usageWarningThresholdPercent:
       settings?.usageWarningThresholdPercent ??
       DEFAULT_BILLING_SETTINGS.usageWarningThresholdPercent,

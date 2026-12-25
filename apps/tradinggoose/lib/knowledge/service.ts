@@ -7,7 +7,7 @@ import {
   knowledgeBaseTagDefinitions,
 } from '@tradinggoose/db/schema'
 import { and, count, eq, inArray, isNull } from 'drizzle-orm'
-import { checkStorageQuota, incrementStorageUsage } from '@/lib/billing/storage'
+import { checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
 import { ENTITY_KIND_KNOWLEDGE_BASE } from '@/lib/copilot/review-sessions/types'
 import { enqueueDocumentProcessingJobs } from '@/lib/knowledge/documents/service'
 import {
@@ -104,6 +104,7 @@ export async function createKnowledgeBase(
   }
 
   await db.transaction(async (tx) => {
+    await lockStorageWorkspace(tx, data.workspaceId)
     await lockSavedEntityList(tx, 'knowledge_base', data.workspaceId)
     await options?.beforeInsert?.(tx)
     await tx.insert(knowledgeBase).values(newKnowledgeBase)
@@ -178,6 +179,7 @@ export async function copyKnowledgeBaseToWorkspace(
 
   const copiedName = `${sourceKnowledgeBase.name} (Copy)`
   const copyTransaction = db.transaction(async (tx) => {
+    const track = await lockStorageWorkspace(tx, targetWorkspaceId)
     await lockSavedEntityList(tx, 'knowledge_base', targetWorkspaceId)
     await tx.insert(knowledgeBase).values({
       id: newKnowledgeBaseId,
@@ -308,6 +310,7 @@ export async function copyKnowledgeBaseToWorkspace(
         )
       }
     }
+    await track(totalDocumentSize)
   })
 
   try {
@@ -334,14 +337,6 @@ export async function copyKnowledgeBaseToWorkspace(
   }
 
   await refreshEntityListSession('knowledge_base', targetWorkspaceId)
-
-  if (totalDocumentSize > 0) {
-    try {
-      await incrementStorageUsage(userId, totalDocumentSize, targetWorkspaceId)
-    } catch (error) {
-      logger.error(`[${requestId}] Failed to update copied knowledge base storage usage:`, error)
-    }
-  }
 
   if (processingJobs.length > 0) {
     await enqueueDocumentProcessingJobs(processingJobs, requestId, userId)

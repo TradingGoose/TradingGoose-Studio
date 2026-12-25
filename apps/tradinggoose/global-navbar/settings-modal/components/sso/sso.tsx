@@ -130,10 +130,7 @@ export function SSO() {
   const isOwner = userRole === 'owner'
   const isAdmin = userRole === 'admin'
   const organizationAccess = getOrganizationAccessState({
-    billingEnabled:
-      organizationBillingData?.billingEnabled ??
-      organizationsData?.billingData?.data?.billingEnabled ??
-      true,
+    billingEnabled: organizationBillingData?.billingEnabled !== false,
     hasOrganization: Boolean(activeOrganizationId),
     isOrganizationAdmin: isOwner || isAdmin,
     organizationTier: organizationBillingData?.subscriptionTier,

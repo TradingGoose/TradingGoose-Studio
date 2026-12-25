@@ -8,7 +8,14 @@ import { getResolvedBillingSettings } from '@/lib/billing/settings'
 import type { BillingTierRecord } from '@/lib/billing/tiers'
 import { getHiddenEnterprisePlaceholderTier, getPublicBillingTiers } from '@/lib/billing/tiers'
 
-export function toBillingTierDisplay(tier: BillingTierRecord): PublicBillingTierDisplay {
+export function toBillingTierDisplay(
+  tier: Pick<
+    BillingTierRecord,
+    | (keyof PublicBillingTierDisplay & keyof BillingTierRecord)
+    | 'stripeMonthlyPriceId'
+    | 'stripeYearlyPriceId'
+  >
+): PublicBillingTierDisplay {
   return {
     id: tier.id,
     displayName: tier.displayName,
@@ -18,7 +25,9 @@ export function toBillingTierDisplay(tier: BillingTierRecord): PublicBillingTier
     usageScope: tier.usageScope,
     displayOrder: tier.displayOrder,
     monthlyPriceUsd: tier.monthlyPriceUsd === null ? null : Number(tier.monthlyPriceUsd),
-    yearlyPriceUsd: tier.yearlyPriceUsd === null ? null : Number(tier.yearlyPriceUsd),
+    hasStripeMonthlyPriceId: Boolean(tier.stripeMonthlyPriceId),
+    yearlyPriceUsd:
+      tier.stripeYearlyPriceId && tier.yearlyPriceUsd !== null ? Number(tier.yearlyPriceUsd) : null,
     seatCount: tier.seatCount ?? null,
     seatMaximum: tier.seatMaximum ?? null,
     canEditUsageLimit: tier.canEditUsageLimit,

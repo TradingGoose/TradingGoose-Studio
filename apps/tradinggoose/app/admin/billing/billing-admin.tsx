@@ -18,7 +18,7 @@ import {
 } from '@/components/ui'
 import type { AdminBillingSettingsMutationInput } from '@/lib/admin/billing/settings-mutations'
 import type { AdminBillingTierMutationInput } from '@/lib/admin/billing/tier-mutations'
-import type { AdminBillingTierSnapshot } from '@/lib/admin/billing/types'
+import type { AdminBillingSnapshot, AdminBillingTierSnapshot } from '@/lib/admin/billing/types'
 import { ADMIN_META_BADGE_CLASSNAME } from '@/app/admin/badge-styles'
 import { AdminPageShell } from '@/app/admin/page-shell'
 import {
@@ -51,36 +51,6 @@ import {
   type TierEditorSectionState,
   type TierFormDefaults,
 } from './tier-editor'
-
-type BillingSettingsFormDefaults = {
-  onboardingAllowanceUsd: string
-  overageThresholdDollars: string
-  workflowExecutionChargeUsd: string
-  functionExecutionChargeUsd: string
-  usageWarningThresholdPercent: string
-  freeTierUpgradeThresholdPercent: string
-  enterpriseContactUrl: string
-}
-
-function createBillingSettingsFormDefaults(snapshot: {
-  onboardingAllowanceUsd: string
-  overageThresholdDollars: string
-  workflowExecutionChargeUsd: string
-  functionExecutionChargeUsd: string
-  usageWarningThresholdPercent: number
-  freeTierUpgradeThresholdPercent: number
-  enterpriseContactUrl: string | null
-}): BillingSettingsFormDefaults {
-  return {
-    onboardingAllowanceUsd: snapshot.onboardingAllowanceUsd,
-    overageThresholdDollars: snapshot.overageThresholdDollars,
-    workflowExecutionChargeUsd: snapshot.workflowExecutionChargeUsd,
-    functionExecutionChargeUsd: snapshot.functionExecutionChargeUsd,
-    usageWarningThresholdPercent: snapshot.usageWarningThresholdPercent.toString(),
-    freeTierUpgradeThresholdPercent: snapshot.freeTierUpgradeThresholdPercent.toString(),
-    enterpriseContactUrl: snapshot.enterpriseContactUrl ?? '',
-  }
-}
 
 function readRequiredText(formData: FormData, key: string) {
   return String(formData.get(key) ?? '').trim()
@@ -116,10 +86,6 @@ function readOptionalInteger(formData: FormData, key: string) {
   }
 
   return value
-}
-
-function readBoolean(formData: FormData, key: string) {
-  return formData.get(key) === 'on'
 }
 
 function buildBillingSettingsMutationInput(formData: FormData): AdminBillingSettingsMutationInput {
@@ -237,12 +203,6 @@ function BillingTierOverviewCard({
                 ? copy.usageScopes.pooledUsage
                 : copy.usageScopes.individualUsage}
             </span>
-            <span>•</span>
-            <span>
-              {tier.seatMode === 'adjustable'
-                ? copy.seatModes.adjustableSeats
-                : copy.seatModes.fixedSeats}
-            </span>
           </div>
           <div className='flex flex-wrap items-center gap-2'>
             <span>{formatTierRecurringPrice(locale, copy, tier)}</span>
@@ -278,21 +238,10 @@ function BillingTierOverviewCard({
 
 function BillingSettingsCard({
   copy,
-  locale,
   snapshot,
 }: {
   copy: AdminBillingCopy
-  locale: LocaleCode | string
-  snapshot: {
-    billingEnabled: boolean
-    onboardingAllowanceUsd: string
-    overageThresholdDollars: string
-    workflowExecutionChargeUsd: string
-    functionExecutionChargeUsd: string
-    usageWarningThresholdPercent: number
-    freeTierUpgradeThresholdPercent: number
-    enterpriseContactUrl: string | null
-  }
+  snapshot: AdminBillingSnapshot
 }) {
   const queryClient = useQueryClient()
   const updateSettings = useMutation({
@@ -307,7 +256,6 @@ function BillingSettingsCard({
   })
   const [error, setError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
-  const defaults = createBillingSettingsFormDefaults(snapshot)
 
   useEffect(() => {
     if (!message) {
@@ -355,68 +303,32 @@ function BillingSettingsCard({
                 </p>
               </div>
               <div className='grid gap-4 md:grid-cols-2 lg:grid-cols-4'>
-                <FieldShell
-                  id='onboardingAllowanceUsd'
-                  label={copy.settings.thresholds.onboardingAllowance}
-                  hint={copy.settings.thresholds.onboardingAllowanceHint}
-                  optionalLabel={copy.editor.optional}
-                  defaultBlankHint={copy.editor.defaultBlankHint}
-                >
-                  <Input
-                    id='onboardingAllowanceUsd'
-                    name='onboardingAllowanceUsd'
-                    aria-labelledby='onboardingAllowanceUsd-label'
-                    type='number'
-                    step='0.01'
-                    defaultValue={defaults.onboardingAllowanceUsd}
-                  />
-                </FieldShell>
-                <FieldShell
-                  id='overageThresholdDollars'
-                  label={copy.settings.thresholds.overageThreshold}
-                  hint={copy.settings.thresholds.overageThresholdHint}
-                  optionalLabel={copy.editor.optional}
-                  defaultBlankHint={copy.editor.defaultBlankHint}
-                >
-                  <Input
-                    id='overageThresholdDollars'
-                    name='overageThresholdDollars'
-                    aria-labelledby='overageThresholdDollars-label'
-                    type='number'
-                    step='0.01'
-                    defaultValue={defaults.overageThresholdDollars}
-                  />
-                </FieldShell>
-                <FieldShell
-                  id='usageWarningThresholdPercent'
-                  label={copy.settings.thresholds.usageWarning}
-                  hint={copy.settings.thresholds.usageWarningHint}
-                  optionalLabel={copy.editor.optional}
-                  defaultBlankHint={copy.editor.defaultBlankHint}
-                >
-                  <Input
-                    id='usageWarningThresholdPercent'
-                    name='usageWarningThresholdPercent'
-                    aria-labelledby='usageWarningThresholdPercent-label'
-                    type='number'
-                    defaultValue={defaults.usageWarningThresholdPercent}
-                  />
-                </FieldShell>
-                <FieldShell
-                  id='freeTierUpgradeThresholdPercent'
-                  label={copy.settings.thresholds.freeTierUpgrade}
-                  hint={copy.settings.thresholds.freeTierUpgradeHint}
-                  optionalLabel={copy.editor.optional}
-                  defaultBlankHint={copy.editor.defaultBlankHint}
-                >
-                  <Input
-                    id='freeTierUpgradeThresholdPercent'
-                    name='freeTierUpgradeThresholdPercent'
-                    aria-labelledby='freeTierUpgradeThresholdPercent-label'
-                    type='number'
-                    defaultValue={defaults.freeTierUpgradeThresholdPercent}
-                  />
-                </FieldShell>
+                {(
+                  [
+                    ['onboardingAllowanceUsd', 'onboardingAllowance', '0.01'],
+                    ['overageThresholdDollars', 'overageThreshold', '0.01'],
+                    ['usageWarningThresholdPercent', 'usageWarning', '1'],
+                    ['freeTierUpgradeThresholdPercent', 'freeTierUpgrade', '1'],
+                  ] as const
+                ).map(([id, label, step]) => (
+                  <FieldShell
+                    key={id}
+                    id={id}
+                    label={copy.settings.thresholds[label]}
+                    hint={copy.settings.thresholds[`${label}Hint`]}
+                    optionalLabel={copy.editor.optional}
+                    defaultBlankHint={copy.editor.defaultBlankHint}
+                  >
+                    <Input
+                      id={id}
+                      name={id}
+                      aria-labelledby={`${id}-label`}
+                      type='number'
+                      step={step}
+                      defaultValue={snapshot[id]}
+                    />
+                  </FieldShell>
+                ))}
               </div>
             </div>
 
@@ -442,7 +354,7 @@ function BillingSettingsCard({
                       aria-labelledby='workflowExecutionChargeUsd-label'
                       type='number'
                       step='0.0001'
-                      defaultValue={defaults.workflowExecutionChargeUsd}
+                      defaultValue={snapshot.workflowExecutionChargeUsd}
                     />
                   </FieldShell>
                   <FieldShell
@@ -458,7 +370,7 @@ function BillingSettingsCard({
                       aria-labelledby='functionExecutionChargeUsd-label'
                       type='number'
                       step='0.0001'
-                      defaultValue={defaults.functionExecutionChargeUsd}
+                      defaultValue={snapshot.functionExecutionChargeUsd}
                     />
                   </FieldShell>
                 </div>
@@ -484,7 +396,7 @@ function BillingSettingsCard({
                     id='enterpriseContactUrl'
                     name='enterpriseContactUrl'
                     aria-labelledby='enterpriseContactUrl-label'
-                    defaultValue={defaults.enterpriseContactUrl}
+                    defaultValue={snapshot.enterpriseContactUrl ?? ''}
                   />
                 </FieldShell>
                 <p className='text-muted-foreground text-xs leading-relaxed'>
@@ -630,7 +542,7 @@ export function AdminBilling() {
 
         {snapshot ? (
           <>
-            <BillingSettingsCard copy={copy} locale={locale} snapshot={snapshot} />
+            <BillingSettingsCard copy={copy} snapshot={snapshot} />
 
             <div className='space-y-1'>
               <h2 className='font-medium text-sm'>{copy.overview.currentTiersTitle}</h2>

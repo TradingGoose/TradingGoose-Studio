@@ -1,621 +1,245 @@
 import { db } from '@tradinggoose/db'
-import {
-  member,
-  organizationBillingLedger,
-  organizationMemberBillingLedger,
-  user,
-  userStats,
-} from '@tradinggoose/db/schema'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { member, subscription, user } from '@tradinggoose/db/schema'
+import { and, eq, or, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { getEmailSubject, renderPaymentFailedEmail } from '@/components/emails/render-email'
-import { calculateSubscriptionOverage } from '@/lib/billing/core/billing'
-import { getOrganizationBillingLedger } from '@/lib/billing/core/organization'
-import { getSubscriptionByStripeSubscriptionId } from '@/lib/billing/core/subscription'
-import { requireStripeClient } from '@/lib/billing/stripe-client'
+import { getOrganizationBillingLedger, lockBillingAccount } from '@/lib/billing/core/subscription'
 import {
-  type BillingTierRecord,
-  isOrganizationSubscription,
-  usesIndividualBillingLedger,
-} from '@/lib/billing/tiers'
+  isEntitled,
+  isTerminalSubscription,
+  retrieveSubscription,
+  stripeId,
+} from '@/lib/billing/subscriptions/utils'
+import type { SubscriptionRecord } from '@/lib/billing/tiers'
+import { findSubscriptionTiers } from '@/lib/billing/tiers/persistence'
+import {
+  type InvoicePayment,
+  lockUsageSubscription,
+  payerLedger,
+  retainedStripeSubscription,
+  retryPeriodCollection,
+  type UsageMetadata,
+  type UsageTransaction,
+} from '@/lib/billing/usage-accrual'
+import {
+  applySubscriptionSnapshot,
+  type SubscriptionDelivery,
+} from '@/lib/billing/webhooks/subscription'
 import { resolveEmailLocale } from '@/lib/email/locale'
-import { sendEmail } from '@/lib/email/mailer'
-import { quickValidateEmail } from '@/lib/email/validation'
+import { resolveEmailClients, sendEmail } from '@/lib/email/mailer'
+import { getFromEmailAddress } from '@/lib/email/utils'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('StripeInvoiceWebhooks')
 
-const OVERAGE_INVOICE_TYPES = new Set<string>([
-  'overage_billing',
-  'overage_threshold_billing',
-  'overage_threshold_billing_org',
-  'final_overage_billing',
-])
-
-function parseDecimal(value: string | number | null | undefined): number {
-  if (value === null || value === undefined) return 0
-  return Number.parseFloat(value.toString())
+async function savePayments(tx: UsageTransaction, id: string, metadata: UsageMetadata) {
+  const [saved] = await tx
+    .update(subscription)
+    .set({ metadata })
+    .where(eq(subscription.id, id))
+    .returning({ id: subscription.id })
+  if (!saved) throw new Error('Invoice outcome was not saved')
 }
 
-type SubscriptionUsageScope = {
-  referenceId: string
-  tier?: BillingTierRecord | null
-}
-
-/**
- * Get payment method details from Stripe invoice
- */
-async function getPaymentMethodDetails(
-  invoice: Stripe.Invoice
-): Promise<{ lastFourDigits?: string; failureReason?: string }> {
-  let lastFourDigits: string | undefined
-  let failureReason: string | undefined
-
-  // Try to get last 4 digits from payment method
-  try {
-    const stripe = requireStripeClient()
-
-    // Try to get from default payment method
-    if (invoice.default_payment_method && typeof invoice.default_payment_method === 'string') {
-      const paymentMethod = await stripe.paymentMethods.retrieve(invoice.default_payment_method)
-      if (paymentMethod.card?.last4) {
-        lastFourDigits = paymentMethod.card.last4
-      }
-    }
-
-    // If no default payment method, try getting from customer's default
-    if (!lastFourDigits && invoice.customer && typeof invoice.customer === 'string') {
-      const customer = await stripe.customers.retrieve(invoice.customer)
-      if (customer && !('deleted' in customer)) {
-        const defaultPm = customer.invoice_settings?.default_payment_method
-        if (defaultPm && typeof defaultPm === 'string') {
-          const paymentMethod = await stripe.paymentMethods.retrieve(defaultPm)
-          if (paymentMethod.card?.last4) {
-            lastFourDigits = paymentMethod.card.last4
-          }
-        }
-      }
-    }
-  } catch (error) {
-    logger.warn('Failed to retrieve payment method details', { error, invoiceId: invoice.id })
+export async function handleInvoicePayment(event: Stripe.Event, delivery: SubscriptionDelivery) {
+  const { tx, client } = delivery
+  if (
+    event.type !== 'invoice.payment_failed' &&
+    event.type !== 'invoice.paid' &&
+    event.type !== 'invoice.payment_succeeded' &&
+    event.type !== 'invoice.voided' &&
+    event.type !== 'customer.subscription.updated'
+  )
+    return
+  const pending = event.type === 'customer.subscription.updated'
+  if (pending) {
+    const { status, pending_update } = event.data.object
+    if (!pending_update?.expires_at || !isEntitled(status)) return
   }
+  const invoice = pending ? undefined : event.data.object
+  const invoiceId = stripeId(pending ? event.data.object.latest_invoice : invoice)
+  const parent = pending
+    ? event.data.object.id
+    : stripeId(invoice?.parent?.subscription_details?.subscription)
+  const customer = stripeId(event.data.object.customer)
+  const failed = event.type === 'invoice.payment_failed'
+  const voided = event.type === 'invoice.voided'
+  const change = invoice?.billing_reason === 'subscription_update'
+  const evidence = pending ? 'pending' : voided && change ? 'voided' : undefined
+  if (!invoiceId || !customer || !parent) return
+  if (failed) {
+    if (!(event.data.object.attempt_count >= 1)) return
+  } else if (!pending && invoice?.status !== (voided ? 'void' : 'paid')) return
 
-  // Get failure message - check multiple sources
-  if (invoice.last_finalization_error?.message) {
-    failureReason = invoice.last_finalization_error.message
-  }
-
-  // If not found, check the payments array (requires expand: ['payments'])
-  if (!failureReason && invoice.payments?.data) {
-    const defaultPayment = invoice.payments.data.find((p) => p.is_default)
-    const payment = defaultPayment || invoice.payments.data[0]
-
-    if (payment?.payment) {
-      try {
-        const stripe = requireStripeClient()
-
-        if (payment.payment.type === 'payment_intent' && payment.payment.payment_intent) {
-          const piId =
-            typeof payment.payment.payment_intent === 'string'
-              ? payment.payment.payment_intent
-              : payment.payment.payment_intent.id
-
-          const paymentIntent = await stripe.paymentIntents.retrieve(piId)
-          if (paymentIntent.last_payment_error?.message) {
-            failureReason = paymentIntent.last_payment_error.message
-          }
-        } else if (payment.payment.type === 'charge' && payment.payment.charge) {
-          const chargeId =
-            typeof payment.payment.charge === 'string'
-              ? payment.payment.charge
-              : payment.payment.charge.id
-
-          const charge = await stripe.charges.retrieve(chargeId)
-          if (charge.failure_message) {
-            failureReason = charge.failure_message
-          }
-        }
-      } catch (error) {
-        logger.warn('Failed to retrieve payment details for failure reason', {
-          error,
-          invoiceId: invoice.id,
-        })
-      }
-    }
-  }
-
-  return { lastFourDigits, failureReason }
-}
-
-/**
- * Send payment failure notification emails to affected users
- */
-async function sendPaymentFailureEmails(
-  sub: SubscriptionUsageScope,
-  invoice: Stripe.Invoice
-): Promise<void> {
-  try {
-    const paymentUrl = invoice.hosted_invoice_url
-    if (!paymentUrl) {
-      logger.warn('Failed invoice has no hosted payment URL', { invoiceId: invoice.id })
-      return
-    }
-    const amountDue = invoice.amount_due / 100 // Convert cents to dollars
-    const { lastFourDigits, failureReason } = await getPaymentMethodDetails(invoice)
-
-    // Get users to notify
-    let usersToNotify: Array<{ id: string; email: string; name: string | null }> = []
-
-    if (isOrganizationSubscription(sub)) {
-      // For organization-scoped tiers, notify owners
-      const members = await db
-        .select({
-          userId: member.userId,
-          role: member.role,
-        })
-        .from(member)
-        .where(eq(member.organizationId, sub.referenceId))
-
-      const ownerIds = members.filter((m) => m.role === 'owner').map((m) => m.userId)
-
-      if (ownerIds.length > 0) {
-        const users = await db
-          .select({ id: user.id, email: user.email, name: user.name })
-          .from(user)
-          .where(inArray(user.id, ownerIds))
-
-        usersToNotify = users.filter((u) => u.email && quickValidateEmail(u.email).isValid)
-      }
-    } else {
-      // For individual plans, notify the user
-      const users = await db
-        .select({ id: user.id, email: user.email, name: user.name })
-        .from(user)
-        .where(eq(user.id, sub.referenceId))
-        .limit(1)
-
-      if (users.length > 0) {
-        usersToNotify = users.filter((u) => u.email && quickValidateEmail(u.email).isValid)
-      }
-    }
-
-    // Send emails to all affected users
-    for (const userToNotify of usersToNotify) {
-      try {
-        const locale = await resolveEmailLocale({
-          userId: userToNotify.id,
-          email: userToNotify.email,
-        })
-        const emailHtml = await renderPaymentFailedEmail({
-          userName: userToNotify.name || undefined,
-          amountDue,
-          lastFourDigits,
-          paymentUrl,
-          failureReason,
-          locale,
-        })
-
-        await sendEmail({
-          to: userToNotify.email,
-          subject: getEmailSubject('payment-failed', locale),
-          html: emailHtml,
-          emailType: 'transactional',
-        })
-
-        logger.info('Payment failure email sent', {
-          email: userToNotify.email,
-          invoiceId: invoice.id,
-        })
-      } catch (emailError) {
-        logger.error('Failed to send payment failure email', {
-          error: emailError,
-          email: userToNotify.email,
-        })
-      }
-    }
-  } catch (error) {
-    logger.error('Failed to send payment failure emails', { error })
-  }
-}
-
-/**
- * Get total billed overage for a subscription, handling organization vs individual billing scopes.
- * Organization subscriptions sum billed overage from the owner-tracked pooled record.
- * Individual subscriptions read the requesting user's billed overage directly.
- */
-export async function getBilledOverageForSubscription(sub: {
-  referenceId: string
-  tier?: BillingTierRecord | null
-}): Promise<number> {
-  if (isOrganizationSubscription(sub)) {
-    const billingLedger = await getOrganizationBillingLedger(sub.referenceId)
-    return billingLedger ? billingLedger.billedOverageThisPeriod : 0
-  }
-
-  const userStatsRecords = await db
-    .select({ billedOverageThisPeriod: userStats.billedOverageThisPeriod })
-    .from(userStats)
-    .where(eq(userStats.userId, sub.referenceId))
+  const contains = (fields: Record<string, string>) =>
+    sql`(${subscription.metadata}->'invoicePayments')::jsonb @> ${JSON.stringify([fields])}::jsonb`
+  // Resolve the indexed contract first. A restored default still owns its Customer's history.
+  const [bound] = await tx
+    .select({
+      referenceType: subscription.referenceType,
+      referenceId: subscription.referenceId,
+      billingTierId: subscription.billingTierId,
+    })
+    .from(subscription)
+    .where(eq(subscription.stripeSubscriptionId, parent))
     .limit(1)
-
-  return userStatsRecords.length > 0 ? parseDecimal(userStatsRecords[0].billedOverageThisPeriod) : 0
-}
-
-export async function resetUsageForSubscription(
-  sub: SubscriptionUsageScope,
-  dbClient: Pick<typeof db, 'select' | 'update'> = db
-) {
-  if (isOrganizationSubscription(sub)) {
-    const ledgerRows = await dbClient
-      .select({ organizationId: organizationBillingLedger.organizationId })
-      .from(organizationBillingLedger)
-      .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-      .limit(1)
-    if (ledgerRows.length === 0) {
-      return
-    }
-
-    await dbClient
-      .update(organizationBillingLedger)
-      .set({
-        lastPeriodCost: sql`${organizationBillingLedger.currentPeriodCost}`,
-        lastPeriodCopilotCost: sql`${organizationBillingLedger.currentPeriodCopilotCost}`,
-        currentPeriodCost: '0',
-        currentPeriodCopilotCost: '0',
-        billedOverageThisPeriod: '0',
-        updatedAt: new Date(),
-      })
-      .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-
-    if (sub.tier && usesIndividualBillingLedger(sub.tier)) {
-      await dbClient
-        .update(organizationMemberBillingLedger)
-        .set({
-          lastPeriodCost: sql`${organizationMemberBillingLedger.currentPeriodCost}`,
-          lastPeriodCopilotCost: sql`${organizationMemberBillingLedger.currentPeriodCopilotCost}`,
-          currentPeriodCost: '0',
-          currentPeriodCopilotCost: '0',
-          updatedAt: new Date(),
-        })
-        .where(eq(organizationMemberBillingLedger.organizationId, sub.referenceId))
-    }
-  } else {
-    const currentStats = await dbClient
-      .select({
-        current: userStats.currentPeriodCost,
-        currentCopilot: userStats.currentPeriodCopilotCost,
-      })
-      .from(userStats)
-      .where(eq(userStats.userId, sub.referenceId))
-      .limit(1)
-    if (currentStats.length > 0) {
-      const current = Number.parseFloat(currentStats[0].current?.toString() || '0')
-      const currentCopilot = currentStats[0].currentCopilot || '0'
-
-      await dbClient
-        .update(userStats)
-        .set({
-          lastPeriodCost: current.toString(),
-          lastPeriodCopilotCost: currentCopilot,
-          currentPeriodCost: '0',
-          currentPeriodCopilotCost: '0',
-          billedOverageThisPeriod: '0', // Clear threshold billing tracker at period end
-        })
-        .where(eq(userStats.userId, sub.referenceId))
-    }
-  }
-}
-
-/**
- * Handle invoice payment succeeded webhook
- * We unblock any previously blocked users for this subscription.
- */
-export async function handleInvoicePaymentSucceeded(event: Stripe.Event) {
-  try {
-    const invoice = event.data.object as Stripe.Invoice
-
-    const subscription = invoice.parent?.subscription_details?.subscription
-    const stripeSubscriptionId = typeof subscription === 'string' ? subscription : subscription?.id
-    if (!stripeSubscriptionId) {
-      logger.info('No subscription found on invoice; skipping payment succeeded handler', {
-        invoiceId: invoice.id,
-      })
-      return
-    }
-    const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-    if (!sub) return
-
-    // Only reset usage here if the tenant was previously blocked; otherwise invoice.created already reset it
-    let wasBlocked = false
-    if (isOrganizationSubscription(sub)) {
-      const billingLedger = await getOrganizationBillingLedger(sub.referenceId)
-      wasBlocked = Boolean(billingLedger?.billingBlocked)
-    } else {
-      const row = await db
-        .select({ blocked: userStats.billingBlocked })
-        .from(userStats)
-        .where(eq(userStats.userId, sub.referenceId))
-        .limit(1)
-      wasBlocked = row.length > 0 ? !!row[0].blocked : false
-    }
-
-    if (isOrganizationSubscription(sub)) {
-      await db
-        .update(organizationBillingLedger)
-        .set({ billingBlocked: false, updatedAt: new Date() })
-        .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-    } else {
-      await db
-        .update(userStats)
-        .set({ billingBlocked: false })
-        .where(eq(userStats.userId, sub.referenceId))
-    }
-
-    if (wasBlocked) {
-      await resetUsageForSubscription(sub)
-    }
-  } catch (error) {
-    logger.error('Failed to handle invoice payment succeeded', { eventId: event.id, error })
-    throw error
-  }
-}
-
-/**
- * Handle invoice payment failed webhook
- * This is triggered when a user's payment fails for any invoice (subscription or overage)
- */
-export async function handleInvoicePaymentFailed(event: Stripe.Event) {
-  try {
-    const invoice = event.data.object as Stripe.Invoice
-
-    const invoiceType = invoice.metadata?.type
-    const isOverageInvoice = !!(invoiceType && OVERAGE_INVOICE_TYPES.has(invoiceType))
-    let stripeSubscriptionId: string | undefined
-
-    if (isOverageInvoice) {
-      // Overage invoices store subscription ID in metadata
-      stripeSubscriptionId = invoice.metadata?.subscriptionId as string | undefined
-    } else {
-      // Regular subscription invoices have it in parent.subscription_details
-      const subscription = invoice.parent?.subscription_details?.subscription
-      stripeSubscriptionId = typeof subscription === 'string' ? subscription : subscription?.id
-    }
-
-    if (!stripeSubscriptionId) {
-      logger.info('No subscription found on invoice; skipping payment failed handler', {
-        invoiceId: invoice.id,
-        isOverageInvoice,
-      })
-      return
-    }
-
-    // Extract and validate customer ID
-    const customerId = invoice.customer
-    if (!customerId || typeof customerId !== 'string') {
-      logger.error('Invalid customer ID on invoice', {
-        invoiceId: invoice.id,
-        customer: invoice.customer,
-      })
-      return
-    }
-
-    const failedAmount = invoice.amount_due / 100 // Convert from cents to dollars
-    const billingPeriod = invoice.metadata?.billingPeriod || 'unknown'
-    const attemptCount = invoice.attempt_count ?? 1
-
-    logger.warn('Invoice payment failed', {
-      invoiceId: invoice.id,
-      customerId,
-      failedAmount,
-      billingPeriod,
-      attemptCount,
-      customerEmail: invoice.customer_email,
-      hostedInvoiceUrl: invoice.hosted_invoice_url,
-      isOverageInvoice,
-      invoiceType: isOverageInvoice ? 'overage' : 'subscription',
-    })
-
-    // Block users after first payment failure
-    if (attemptCount >= 1) {
-      logger.error('Payment failure - blocking users', {
-        invoiceId: invoice.id,
-        customerId,
-        attemptCount,
-        isOverageInvoice,
-        stripeSubscriptionId,
-      })
-
-      const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-
-      if (sub) {
-        if (isOrganizationSubscription(sub)) {
-          await db
-            .update(organizationBillingLedger)
-            .set({ billingBlocked: true, updatedAt: new Date() })
-            .where(eq(organizationBillingLedger.organizationId, sub.referenceId))
-          logger.info('Blocked organization billing ledger due to payment failure', {
-            organizationId: sub.referenceId,
-            billingBlocked: true,
-            isOverageInvoice,
-          })
-        } else {
-          await db
-            .update(userStats)
-            .set({ billingBlocked: true })
-            .where(eq(userStats.userId, sub.referenceId))
-          logger.info('Blocked user due to payment failure', {
-            userId: sub.referenceId,
-            isOverageInvoice,
-          })
-        }
-
-        // Send payment failure notification emails
-        // Only send on FIRST failure (attempt_count === 1), not on Stripe's automatic retries
-        // This prevents spamming users with duplicate emails every 3-5-7 days
-        if (attemptCount === 1) {
-          await sendPaymentFailureEmails(sub, invoice)
-        } else {
-          logger.info('Skipping payment failure email on retry attempt', {
-            invoiceId: invoice.id,
-            attemptCount,
-            customerId,
-          })
-        }
-      } else {
-        logger.warn('Subscription not found in database for failed payment', {
-          stripeSubscriptionId,
-          invoiceId: invoice.id,
-        })
-      }
-    }
-  } catch (error) {
-    logger.error('Failed to handle invoice payment failed', {
-      eventId: event.id,
-      error,
-    })
-    throw error // Re-throw to signal webhook failure
-  }
-}
-
-/**
- * Handle base invoice finalized → create a separate overage-only invoice
- */
-export async function handleInvoiceFinalized(event: Stripe.Event) {
-  try {
-    const invoice = event.data.object as Stripe.Invoice
-    // Only run for subscription renewal invoices (cycle boundary)
-    const subscription = invoice.parent?.subscription_details?.subscription
-    const stripeSubscriptionId = typeof subscription === 'string' ? subscription : subscription?.id
-    if (!stripeSubscriptionId) {
-      logger.info('No subscription found on invoice; skipping finalized handler', {
-        invoiceId: invoice.id,
-      })
-      return
-    }
-    if (invoice.billing_reason && invoice.billing_reason !== 'subscription_cycle') return
-
-    const sub = await getSubscriptionByStripeSubscriptionId(stripeSubscriptionId)
-    if (!sub) return
-
-    const stripe = requireStripeClient()
-    const periodEnd =
-      invoice.lines?.data?.[0]?.period?.end || invoice.period_end || Math.floor(Date.now() / 1000)
-    const billingPeriod = new Date(periodEnd * 1000).toISOString().slice(0, 7)
-
-    // Compute remaining automated overage before resetting usage
-    const totalOverage = await calculateSubscriptionOverage(sub)
-
-    // Get already-billed overage from threshold billing
-    const billedOverage = await getBilledOverageForSubscription(sub)
-
-    // Only bill the remaining unbilled overage
-    const remainingOverage = Math.max(0, totalOverage - billedOverage)
-
-    logger.info('Invoice finalized overage calculation', {
-      subscriptionId: sub.id,
-      totalOverage,
-      billedOverage,
-      remainingOverage,
-      billingPeriod,
-    })
-
-    if (remainingOverage > 0) {
-      const customerId = String(invoice.customer)
-      const cents = Math.round(remainingOverage * 100)
-      const itemIdemKey = `overage-item:${customerId}:${stripeSubscriptionId}:${billingPeriod}`
-      const invoiceIdemKey = `overage-invoice:${customerId}:${stripeSubscriptionId}:${billingPeriod}`
-
-      // Inherit billing settings from the Stripe subscription/customer for autopay
-      const getPaymentMethodId = (
-        pm: string | Stripe.PaymentMethod | null | undefined
-      ): string | undefined => (typeof pm === 'string' ? pm : pm?.id)
-
-      let collectionMethod: 'charge_automatically' | 'send_invoice' = 'charge_automatically'
-      let defaultPaymentMethod: string | undefined
-      try {
-        const stripeSub = await stripe.subscriptions.retrieve(stripeSubscriptionId)
-        if (stripeSub.collection_method === 'send_invoice') {
-          collectionMethod = 'send_invoice'
-        }
-        const subDpm = getPaymentMethodId(stripeSub.default_payment_method)
-        if (subDpm) {
-          defaultPaymentMethod = subDpm
-        } else if (collectionMethod === 'charge_automatically') {
-          const custObj = await stripe.customers.retrieve(customerId)
-          if (custObj && !('deleted' in custObj)) {
-            const cust = custObj as Stripe.Customer
-            const custDpm = getPaymentMethodId(cust.invoice_settings?.default_payment_method)
-            if (custDpm) defaultPaymentMethod = custDpm
-          }
-        }
-      } catch (e) {
-        logger.error('Failed to retrieve subscription or customer', { error: e })
-      }
-
-      // Create a draft invoice first so we can attach the item directly
-      const overageInvoice = await stripe.invoices.create(
-        {
-          customer: customerId,
-          collection_method: collectionMethod,
-          auto_advance: false,
-          ...(defaultPaymentMethod ? { default_payment_method: defaultPaymentMethod } : {}),
-          metadata: {
-            type: 'overage_billing',
-            billingPeriod,
-            subscriptionId: stripeSubscriptionId,
-          },
-        },
-        { idempotencyKey: invoiceIdemKey }
+  const account = await lockBillingAccount(tx, bound?.billingTierId ? bound : customer)
+  if (!account) return
+  const candidates = await tx
+    .select()
+    .from(subscription)
+    .where(
+      and(
+        eq(subscription.referenceType, account.referenceType),
+        eq(subscription.referenceId, account.referenceId),
+        or(
+          eq(subscription.stripeSubscriptionId, parent),
+          retainedStripeSubscription(parent),
+          contains({ invoiceId })
+        )
       )
-
-      // Attach the item to this invoice
-      await stripe.invoiceItems.create(
-        {
-          customer: customerId,
-          invoice: overageInvoice.id,
-          amount: cents,
-          currency: 'usd',
-          description: `Usage Based Overage – ${billingPeriod}`,
-          metadata: {
-            type: 'overage_billing',
-            billingPeriod,
-            subscriptionId: stripeSubscriptionId,
-          },
-        },
-        { idempotencyKey: itemIdemKey }
-      )
-
-      // Finalize to trigger autopay (if charge_automatically and a PM is present)
-      const draftId = overageInvoice.id
-      if (typeof draftId !== 'string' || draftId.length === 0) {
-        logger.error('Stripe created overage invoice without id; aborting finalize')
-      } else {
-        const finalized = await stripe.invoices.finalizeInvoice(draftId)
-        // Some manual invoices may remain open after finalize; ensure we pay immediately when possible
-        if (collectionMethod === 'charge_automatically' && finalized.status === 'open') {
-          try {
-            const payId = finalized.id
-            if (typeof payId !== 'string' || payId.length === 0) {
-              logger.error('Finalized invoice missing id')
-              throw new Error('Finalized invoice missing id')
-            }
-            await stripe.invoices.pay(payId, {
-              payment_method: defaultPaymentMethod,
-            })
-          } catch (payError) {
-            logger.error('Failed to auto-pay overage invoice', {
-              error: payError,
-              invoiceId: finalized.id,
-            })
-          }
-        }
-      }
+    )
+    .limit(2)
+  if (candidates.length > 1) return
+  const [payer] = candidates
+  if (!payer?.billingTierId) {
+    // Stripe can send the invoice before Checkout or native creation binds its contract.
+    if (!pending) {
+      const remote = await retrieveSubscription(client, parent, customer)
+      if (isTerminalSubscription(remote.status)) return
+      if ((await findSubscriptionTiers(remote, tx)).length)
+        throw new Error('Waiting for native subscription binding')
     }
+    return
+  }
 
-    // Finally, reset usage for this subscription after overage handling
-    await resetUsageForSubscription(sub)
-  } catch (error) {
-    logger.error('Failed to handle invoice finalized', { error })
-    throw error
+  const match = (row: SubscriptionRecord): InvoicePayment | undefined => {
+    if (row.referenceType !== payer.referenceType || row.referenceId !== payer.referenceId) return
+    const metadata = (row.metadata ?? {}) as UsageMetadata
+    const payments = metadata.invoicePayments ?? []
+    const known = payments.find((p) => p.invoiceId === invoiceId)
+    if (known)
+      return known.stripeCustomerId === customer && known.stripeSubscriptionId === parent
+        ? known
+        : undefined
+    const contracts = [
+      row,
+      ...Object.values(metadata.usageSettlements ?? {}).map((r) => r.subscription),
+    ]
+    if (
+      contracts.some(
+        (sub) =>
+          sub.id === row.id &&
+          sub.referenceType === row.referenceType &&
+          sub.referenceId === row.referenceId &&
+          sub.stripeCustomerId === customer &&
+          sub.stripeSubscriptionId === parent
+      )
+    ) {
+      return { stripeCustomerId: customer, stripeSubscriptionId: parent, invoiceId }
+    }
+  }
+
+  if (!match(payer)) return
+  const row = await lockUsageSubscription(tx, payer.id)
+  const payment = match(row)
+  if (!payment || payment.outcome === 'void') return
+  if (payment.outcome === 'paid') return retryPeriodCollection(tx, row, event.id)
+  if (evidence && payment.changeEvidence === evidence) return
+  // A void resolves ordinary debt. Plan changes also need proof the change stayed pending.
+  if (voided && !change && payment.changeEvidence) return
+  if (failed && !payment.outcome) {
+    const { status } = await client.invoices.retrieve(invoiceId)
+    if (status === 'paid' || (status === 'void' && !change)) return
+  }
+  if (!failed || !payment.outcome) {
+    const payments = (row.metadata.invoicePayments ??= [])
+    if (!payments.includes(payment)) payments.push(payment)
+    // Stripe can deliver the pending snapshot and its invoice void in either order.
+    if (evidence && !payment.changeEvidence) {
+      payment.changeEvidence = evidence
+      await savePayments(tx, row.id, row.metadata)
+      return
+    }
+    if (!failed) payment.changeEvidence = undefined
+    payment.outcome = failed ? 'failed' : pending || voided ? 'void' : 'paid'
+    await savePayments(tx, row.id, row.metadata)
+    const team = row.referenceType === 'organization'
+    if (team && !row.metadata.usageSubscription)
+      await getOrganizationBillingLedger(row.referenceId, tx)
+    const { table, where } = payerLedger(row.referenceId, team)
+    const [unresolved] = failed
+      ? []
+      : await tx
+          .select({ id: subscription.id })
+          .from(subscription)
+          .where(
+            and(
+              eq(subscription.referenceType, row.referenceType),
+              eq(subscription.referenceId, row.referenceId),
+              contains({ outcome: 'failed' })
+            )
+          )
+          .limit(1)
+    const billingBlocked = failed || Boolean(unresolved)
+    const [updated] = await tx
+      .update(table)
+      .set({ billingBlocked, ...(team && { updatedAt: new Date() }) })
+      .where(where)
+      .returning({ billingBlocked: table.billingBlocked })
+    if (!updated) throw new Error('Invoice payment ledger was not updated')
+  }
+
+  // A paid cycle can arrive before its subscription update. Only advance an established contract.
+  if (
+    payment.outcome === 'paid' &&
+    invoice?.billing_reason === 'subscription_cycle' &&
+    row.stripeSubscriptionId === parent &&
+    row.stripeCustomerId === customer &&
+    row.metadata.usageSubscription?.stripeSubscriptionId === parent
+  ) {
+    const remote = await retrieveSubscription(client, parent, customer)
+    if (remote.status === 'active') await applySubscriptionSnapshot(row, remote, event, delivery)
+  }
+
+  if (!failed || invoice?.attempt_count !== 1 || payment.noticeAttempted) return
+  return async () => {
+    // Prepare DB-backed mail settings before locking the invoice across dispatch.
+    const [clients, from] = await Promise.all([resolveEmailClients(), getFromEmailAddress()])
+    await db.transaction(async (noticeTx) => {
+      const locked = await lockUsageSubscription(noticeTx, payer.id)
+      const current = match(locked)
+      if (current?.outcome !== 'failed' || current.noticeAttempted) return
+      const fields = { id: user.id, name: user.name, email: user.email }
+      const recipients =
+        payer.referenceType === 'organization'
+          ? await noticeTx
+              .select(fields)
+              .from(member)
+              .innerJoin(user, eq(user.id, member.userId))
+              .where(and(eq(member.organizationId, payer.referenceId), eq(member.role, 'owner')))
+          : await noticeTx.select(fields).from(user).where(eq(user.id, payer.referenceId))
+      for (const recipient of recipients) {
+        const locale = await resolveEmailLocale(
+          { userId: recipient.id, email: recipient.email },
+          noticeTx
+        )
+        const html = await renderPaymentFailedEmail({
+          locale,
+          userName: recipient.name,
+          amountDue: invoice.amount_due / 100,
+          paymentUrl: invoice.hosted_invoice_url,
+        })
+        const subject = getEmailSubject('payment-failed', locale)
+        const result = await sendEmail(
+          { to: recipient.email, from, html, subject, emailType: 'transactional' },
+          clients
+        )
+        if (!result.success)
+          logger.error('Payment failure notice failed', { invoiceId, message: result.message })
+        current.noticeAttempted = true
+      }
+      if (current.noticeAttempted) await savePayments(noticeTx, locked.id, locked.metadata)
+    })
   }
 }

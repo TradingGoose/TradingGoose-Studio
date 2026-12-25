@@ -1,113 +1,103 @@
-/**
- * Storage usage tracking
- * Updates storage_used_bytes for users and organizations
- * Only tracks when billing is enabled
- */
-
-import { db } from '@tradinggoose/db'
-import { organization, userStats } from '@tradinggoose/db/schema'
+import { document, knowledgeBase, workspace, workspaceFile } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import { isBillingEnabledForRuntime } from '@/lib/billing/settings'
-import { isOrganizationSubscription } from '@/lib/billing/tiers'
-import { resolveWorkspaceBillingContext } from '@/lib/billing/workspace-billing'
-import { createLogger } from '@/lib/logs/console/logger'
+import { billingOwnerColumns, getBillingOwnerSubscription } from '@/lib/billing/workspace-billing'
+import type { OrganizationTransaction } from '@/lib/organization/admission'
+import {
+  serializeWorkspaceBillingOwner,
+  type WorkspaceBillingOwner,
+  WorkspaceBillingOwnerUpdateError,
+} from '@/lib/workspaces/billing-owner'
+import { getTierStorageLimitBytes, storageAccount, storageQuotaError } from './limits'
 
-const logger = createLogger('StorageTracking')
+// Transfers take FOR UPDATE before counting the workspace. Hold its payer through the same commit
+// as the file/document write, without serializing unrelated writers on this workspace.
+export async function lockStorageWorkspace(tx: OrganizationTransaction, workspaceId: string) {
+  const [row] = await tx
+    .select(billingOwnerColumns())
+    .from(workspace)
+    .where(eq(workspace.id, workspaceId))
+    .for('key share')
+  if (!row) throw new Error('Workspace not found')
+  const owner = serializeWorkspaceBillingOwner(row)
+  return (delta: number) => adjust(tx, owner, delta)
+}
 
-/**
- * Increment storage usage after successful file upload
- * Only tracks if billing is enabled
- */
-export async function incrementStorageUsage(
-  userId: string,
-  bytes: number,
-  workspaceId?: string | null
-): Promise<void> {
-  if (!(await isBillingEnabledForRuntime())) {
-    logger.debug('Billing disabled, skipping storage increment')
-    return
-  }
-
-  try {
-    const billingContext = await resolveWorkspaceBillingContext({
-      workspaceId,
-      actorUserId: userId,
-    })
-
-    if (isOrganizationSubscription(billingContext.subscription)) {
-      // Update organization storage
-      await db
-        .update(organization)
-        .set({
-          storageUsedBytes: sql`${organization.storageUsedBytes} + ${bytes}`,
-        })
-        .where(eq(organization.id, billingContext.scopeId))
-
-      logger.info(`Incremented org storage: ${bytes} bytes for org ${billingContext.scopeId}`)
-    } else {
-      // Update user stats storage
-      await db
-        .update(userStats)
-        .set({
-          storageUsedBytes: sql`${userStats.storageUsedBytes} + ${bytes}`,
-        })
-        .where(eq(userStats.userId, billingContext.billingUserId))
-
-      logger.info(
-        `Incremented user storage: ${bytes} bytes for user ${billingContext.billingUserId}`
-      )
-    }
-  } catch (error) {
-    logger.error('Error incrementing storage usage:', error)
-    throw error
+async function adjust(
+  tx: OrganizationTransaction,
+  owner: WorkspaceBillingOwner,
+  delta: number,
+  release = false
+) {
+  if (!delta) return
+  const check = delta > 0 && !release && (await isBillingEnabledForRuntime(tx))
+  // Restoring a personal default may write a subscription. Resolve it before locking stats.
+  const personal =
+    check && owner.type === 'user' ? await getBillingOwnerSubscription(owner, tx) : null
+  const { table, where } = storageAccount(owner)
+  const [updated] = await tx
+    .update(table)
+    .set({ storageUsedBytes: sql`GREATEST(0, ${table.storageUsedBytes} + ${delta})` })
+    .where(where)
+    .returning({ bytes: table.storageUsedBytes })
+  if (!updated) throw new Error('Missing storage account')
+  if (check) {
+    const sub = owner.type === 'user' ? personal : await getBillingOwnerSubscription(owner, tx)
+    if (!sub) throw new Error('No active subscription for storage')
+    const error = storageQuotaError(updated.bytes, getTierStorageLimitBytes(sub.tier))
+    if (error) throw new WorkspaceBillingOwnerUpdateError(error)
   }
 }
 
-/**
- * Decrement storage usage after file deletion
- * Only tracks if billing is enabled
- */
-export async function decrementStorageUsage(
-  userId: string,
+// Count after acquiring the workspace lock, using the same units as each writer.
+export function workspaceStorageBytes(workspaceId: string) {
+  const files = sql`select coalesce(sum(${workspaceFile.size}), 0) from ${workspaceFile}
+    where ${workspaceFile.workspaceId} = ${workspaceId}`
+  const documents = sql`select coalesce(sum(${document.fileSize}), 0) from ${document}
+    join ${knowledgeBase} on ${knowledgeBase.id} = ${document.knowledgeBaseId}
+    where ${knowledgeBase.workspaceId} = ${workspaceId}
+      and ${knowledgeBase.deletedAt} is null and ${document.deletedAt} is null`
+  return sql`(${files}) + (${documents})`.mapWith(Number)
+}
+
+export async function refundWorkspaceStorage(
+  tx: OrganizationTransaction,
+  workspaceId: string,
+  owner: WorkspaceBillingOwner
+) {
+  const [{ bytes }] = await tx
+    .select({ bytes: workspaceStorageBytes(workspaceId) })
+    .from(workspace)
+    .where(eq(workspace.id, workspaceId))
+  await adjust(tx, owner, -bytes)
+}
+
+// Use the same payer order when workspace deletion also settles historical executions.
+export function compareBillingOwnerLocks(
+  a: WorkspaceBillingOwner | null,
+  b: WorkspaceBillingOwner | null
+) {
+  const key = (owner: WorkspaceBillingOwner | null) =>
+    !owner
+      ? ''
+      : owner.type === 'organization'
+        ? `organization:${owner.organizationId}`
+        : `user:${owner.userId}`
+  const left = key(a)
+  const right = key(b)
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+export async function transferWorkspaceStorage(
+  tx: OrganizationTransaction,
   bytes: number,
-  workspaceId?: string | null
-): Promise<void> {
-  if (!(await isBillingEnabledForRuntime())) {
-    logger.debug('Billing disabled, skipping storage decrement')
-    return
-  }
-
-  try {
-    const billingContext = await resolveWorkspaceBillingContext({
-      workspaceId,
-      actorUserId: userId,
-    })
-
-    if (isOrganizationSubscription(billingContext.subscription)) {
-      // Update organization storage
-      await db
-        .update(organization)
-        .set({
-          storageUsedBytes: sql`GREATEST(0, ${organization.storageUsedBytes} - ${bytes})`,
-        })
-        .where(eq(organization.id, billingContext.scopeId))
-
-      logger.info(`Decremented org storage: ${bytes} bytes for org ${billingContext.scopeId}`)
-    } else {
-      // Update user stats storage
-      await db
-        .update(userStats)
-        .set({
-          storageUsedBytes: sql`GREATEST(0, ${userStats.storageUsedBytes} - ${bytes})`,
-        })
-        .where(eq(userStats.userId, billingContext.billingUserId))
-
-      logger.info(
-        `Decremented user storage: ${bytes} bytes for user ${billingContext.billingUserId}`
-      )
-    }
-  } catch (error) {
-    logger.error('Error decrementing storage usage:', error)
-    throw error
-  }
+  source: WorkspaceBillingOwner,
+  destination: WorkspaceBillingOwner
+) {
+  const order = compareBillingOwnerLocks(source, destination)
+  if (!order || !bytes) return
+  if (order < 0) await adjust(tx, source, -bytes)
+  const release = source.type === 'organization' && destination.type === 'user'
+  await adjust(tx, destination, bytes, release)
+  if (order > 0) await adjust(tx, source, -bytes)
 }

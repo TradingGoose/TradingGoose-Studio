@@ -1,15 +1,11 @@
 'use client'
 
-export async function openBillingPortal(): Promise<void> {
-  const response = await fetch('/api/billing/portal', {
-    method: 'POST',
+import { client } from '@/lib/auth-client'
+
+export async function openBillingPortal() {
+  const { error } = await client.subscription.billingPortal({
+    customerType: 'user',
+    returnUrl: window.location.href,
   })
-
-  const data = await response.json()
-
-  if (!response.ok || !data?.url) {
-    throw new Error(data?.error || 'Failed to start billing portal')
-  }
-
-  window.location.href = data.url
+  if (error) throw new Error(error.message)
 }

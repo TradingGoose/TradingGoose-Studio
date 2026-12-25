@@ -91,7 +91,8 @@ vi.mock('@tradinggoose/db', async () => {
   }
   return { ...schema, db }
 })
-vi.mock('@/lib/organization/admission', () => ({
+vi.mock('@/lib/organization/admission', async (original) => ({
+  ...(await original<object>()),
   withOrganizationAdmission: async (
     _target: unknown,
     write: Parameters<typeof db.transaction>[0]
@@ -213,9 +214,15 @@ it.each(['account', 'team'])(
 
 it.each(
   ['account', 'team'].flatMap((owner) =>
-    ['saved', 'unchanged', 'save-failed', 'commit-failed', 'shared', 'cleanup-failed'].map(
-      (outcome) => ({ owner, outcome })
-    )
+    [
+      'saved',
+      'unchanged',
+      'same-key',
+      'save-failed',
+      'commit-failed',
+      'shared',
+      'cleanup-failed',
+    ].map((outcome) => ({ owner, outcome }))
   )
 )(
   '$owner replacement cleans only an unreferenced image after success: $outcome',
@@ -229,13 +236,19 @@ it.each(
       f.rows.push(shared)
     }
     if (outcome === 'unchanged') f.newImage = previous
+    if (outcome === 'same-key') {
+      f.newImage = `http://localhost:3000${previous}&v=2`
+      if (owner === 'team') f.rows.push([])
+      f.rows.push([{ image: f.newImage }])
+    }
     f.failSave = outcome === 'save-failed'
     f.failCommit = outcome === 'commit-failed'
     if (outcome === 'cleanup-failed') f.remove.mockRejectedValueOnce(new Error('Cleanup failed'))
     const save = await profileEditor(owner)
     const editedAt = new Date()
     vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(editedAt)
-    const response = await save(f.newImage, await uploadReceipt())
+    const receipt = outcome === 'same-key' ? undefined : await uploadReceipt()
+    const response = await save(f.newImage, receipt)
     expect(response.status).toBe(f.failSave || f.failCommit ? 500 : 200)
     if (owner === 'account') expect(f.lock).toHaveBeenCalledWith('no key update')
     else {

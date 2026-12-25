@@ -1,18 +1,17 @@
 import { db } from '@tradinggoose/db'
 import { member, settings, user, userStats } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { eq, type SQL, sql } from 'drizzle-orm'
 import {
-  getConfiguredPersonalUsageLimit,
-  getEffectiveSubscription,
   getSubscribedPersonalUsageMinimumLimit,
+  readPersonalUsage,
+  readUserStats,
 } from '@/lib/billing/core/subscription'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { canEditUsageLimit } from '@/lib/billing/subscriptions/utils'
+import { canEditUsageLimit, parseBillingAmount } from '@/lib/billing/subscriptions/utils'
 import {
   getPrimaryPublicUserUpgradeTier,
   getTierBasePrice,
   getTierUsageAllowanceUsd,
-  type SubscriptionWithTier,
   toBillingTierSummary,
 } from '@/lib/billing/tiers'
 import type { UsageData, UsageLimitInfo } from '@/lib/billing/types'
@@ -21,119 +20,65 @@ import { getBaseUrl } from '@/lib/urls/utils'
 
 const logger = createLogger('UsageManagement')
 
-function parseNonNegativeBillingAmount(value: string | number | null | undefined): number | null {
-  if (value === null || value === undefined) {
-    return null
-  }
-
-  const parsed = Number.parseFloat(value.toString())
-  return Number.isFinite(parsed) ? Math.max(parsed, 0) : null
-}
-
-/**
- * Handle new user setup when they join the platform.
- * Creates the billing usage row for a newly provisioned user.
- */
-export async function handleNewUser(userId: string): Promise<void> {
-  try {
-    const { onboardingAllowanceUsd } = await getResolvedBillingSettings()
-
-    await db
-      .insert(userStats)
-      .values({
-        id: crypto.randomUUID(),
-        userId,
-        grantedOnboardingAllowanceUsd: onboardingAllowanceUsd.toString(),
-        customUsageLimit: onboardingAllowanceUsd.toString(),
-      })
-      .onConflictDoNothing({
-        target: userStats.userId,
-      })
-
-    logger.info('User stats record created for new user', {
+export async function handleNewUser(userId: string, tx: Pick<typeof db, 'select' | 'insert'>) {
+  const { onboardingAllowanceUsd } = await getResolvedBillingSettings(tx)
+  await tx
+    .insert(userStats)
+    .values({
+      id: crypto.randomUUID(),
       userId,
-      onboardingAllowanceUsd,
+      grantedOnboardingAllowanceUsd: onboardingAllowanceUsd.toString(),
+      customUsageLimit: onboardingAllowanceUsd.toString(),
     })
-  } catch (error) {
-    logger.error('Failed to create user stats record for new user', {
-      userId,
-      error,
-    })
-    throw error
-  }
+    .onConflictDoNothing({ target: userStats.userId })
 }
 
 export async function decrementGrantedOnboardingAllowanceByCurrentPeriodUsage(
   userId: string,
-  dbClient: Pick<typeof db, 'select' | 'update'> = db
-): Promise<void> {
-  const statsRecords = await dbClient
-    .select({
-      currentPeriodCost: userStats.currentPeriodCost,
-      currentPeriodCopilotCost: userStats.currentPeriodCopilotCost,
-      grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd,
-    })
-    .from(userStats)
-    .where(eq(userStats.userId, userId))
-    .limit(1)
-
-  if (statsRecords.length === 0) {
-    return
-  }
-
-  const grantedAllowance =
-    parseNonNegativeBillingAmount(statsRecords[0].grantedOnboardingAllowanceUsd) ?? 0
-  const currentPeriodCost = parseNonNegativeBillingAmount(statsRecords[0].currentPeriodCost) ?? 0
-  const currentPeriodCopilotCost = statsRecords[0].currentPeriodCopilotCost?.toString() ?? '0'
-  const currentPeriodCopilotCostValue = parseNonNegativeBillingAmount(currentPeriodCopilotCost) ?? 0
-  const hasCurrentPeriodUsage = currentPeriodCost > 0 || currentPeriodCopilotCostValue > 0
-
-  if (!hasCurrentPeriodUsage) {
-    return
-  }
-
-  const remainingAllowance = Math.max(grantedAllowance - currentPeriodCost, 0)
-  const nextValues: {
-    billedOverageThisPeriod: string
-    grantedOnboardingAllowanceUsd: string
-    lastPeriodCopilotCost?: string
-    lastPeriodCost?: string
-    currentPeriodCopilotCost: string
+  dbClient: Pick<typeof db, 'select' | 'update'> = db,
+  resumed?: {
     currentPeriodCost: string
-  } = {
-    billedOverageThisPeriod: '0',
-    grantedOnboardingAllowanceUsd: remainingAllowance.toString(),
-    currentPeriodCopilotCost: '0',
-    currentPeriodCost: '0',
+    currentPeriodCopilotCost: string
+    billedOverageThisPeriod: string | SQL
+    customUsageLimit?: string
   }
+): Promise<void> {
+  const stats = await readUserStats(userId, dbClient)
 
-  nextValues.lastPeriodCopilotCost = currentPeriodCopilotCost
-  nextValues.lastPeriodCost = currentPeriodCost.toString()
-
-  await dbClient.update(userStats).set(nextValues).where(eq(userStats.userId, userId))
+  const spent =
+    parseBillingAmount(stats.currentPeriodCost) ||
+    parseBillingAmount(stats.currentPeriodCopilotCost)
+  if (!spent && !resumed) return
+  parseBillingAmount(stats.grantedOnboardingAllowanceUsd)
+  const remaining = sql`greatest(0, ${userStats.grantedOnboardingAllowanceUsd} - ${userStats.currentPeriodCost})`
+  await dbClient
+    .update(userStats)
+    .set({
+      grantedOnboardingAllowanceUsd: remaining,
+      ...(spent && {
+        lastPeriodCopilotCost: stats.currentPeriodCopilotCost,
+        lastPeriodCost: stats.currentPeriodCost,
+      }),
+      ...(resumed ?? {
+        billedOverageThisPeriod: '0',
+        currentPeriodCopilotCost: '0',
+        currentPeriodCost: '0',
+      }),
+    })
+    .where(eq(userStats.userId, userId))
 }
 
 export async function resetUserDefaultUsageToOnboardingAllowanceBalance(
   userId: string,
   dbClient: Pick<typeof db, 'select' | 'update'> = db
 ): Promise<void> {
-  const statsRecords = await dbClient
-    .select({ grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd })
-    .from(userStats)
-    .where(eq(userStats.userId, userId))
-    .limit(1)
-
-  if (statsRecords.length === 0) {
-    return
-  }
-
-  const grantedAllowance =
-    parseNonNegativeBillingAmount(statsRecords[0].grantedOnboardingAllowanceUsd) ?? 0
+  const stats = await readUserStats(userId, dbClient)
+  parseBillingAmount(stats.grantedOnboardingAllowanceUsd)
 
   await dbClient
     .update(userStats)
     .set({
-      customUsageLimit: grantedAllowance.toString(),
+      customUsageLimit: stats.grantedOnboardingAllowanceUsd,
       customUsageLimitUpdatedAt: new Date(),
       // Spent credit is already deducted from the stored grant.
       currentPeriodCost: '0',
@@ -143,141 +88,37 @@ export async function resetUserDefaultUsageToOnboardingAllowanceBalance(
     .where(eq(userStats.userId, userId))
 }
 
-/**
- * Get comprehensive usage data for a user
- */
 export async function getUserUsageData(
   userId: string,
-  admitted?: {
-    subscription: SubscriptionWithTier
-    currentUsage?: number
-    onboardingAllowanceUsd?: number
-  }
+  admitted?: Parameters<typeof readPersonalUsage>[1]
 ): Promise<UsageData> {
-  try {
-    const [{ billingEnabled, usageWarningThresholdPercent }, userStatsData, subscription] =
-      await Promise.all([
-        getResolvedBillingSettings(),
-        db.select().from(userStats).where(eq(userStats.userId, userId)).limit(1),
-        admitted?.subscription ?? getEffectiveSubscription(userId),
-      ])
-
-    if (userStatsData.length === 0) {
-      logger.warn('User stats not found, initializing defaults', { userId })
-      await handleNewUser(userId)
-      const seeded = await db.select().from(userStats).where(eq(userStats.userId, userId)).limit(1)
-      if (seeded.length === 0) {
-        throw new Error(`Failed to initialize user stats for userId: ${userId}`)
-      }
-      userStatsData.push(seeded[0])
-    }
-
-    const stats = userStatsData[0]
-    if (!billingEnabled) {
-      return {
-        currentUsage: Number(stats.totalCost),
-        limit: Number.MAX_SAFE_INTEGER,
-        percentUsed: 0,
-        isWarning: false,
-        isExceeded: false,
-        billingPeriodStart: null,
-        billingPeriodEnd: null,
-        lastPeriodCost: Number.parseFloat(stats.lastPeriodCost?.toString() ?? '0'),
-      }
-    }
-
-    if (!subscription) {
-      throw new Error(`No active personal subscription found for billed user ${userId}`)
-    }
-
-    const currentUsage = admitted?.currentUsage ?? Number(stats.currentPeriodCost)
-    const lastPeriodCost = Number.parseFloat(stats.lastPeriodCost?.toString() ?? '0')
-    const limit =
-      admitted?.onboardingAllowanceUsd ??
-      getConfiguredPersonalUsageLimit(
-        stats.customUsageLimit,
-        getSubscribedPersonalUsageMinimumLimit({
-          subscription,
-          grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
-        })
-      )
-
-    const percentUsed = limit > 0 ? Math.min((currentUsage / limit) * 100, 100) : 0
-    const isWarning = percentUsed >= usageWarningThresholdPercent
-    const isExceeded = currentUsage >= limit
-
-    // Derive billing period dates from subscription (source of truth).
-    // For free users or missing dates, expose nulls.
-    const billingPeriodStart = subscription?.periodStart ?? null
-    const billingPeriodEnd = subscription?.periodEnd ?? null
-
-    return {
-      currentUsage,
-      limit,
-      percentUsed,
-      isWarning,
-      isExceeded,
-      billingPeriodStart,
-      billingPeriodEnd,
-      lastPeriodCost,
-    }
-  } catch (error) {
-    logger.error('Failed to get user usage data', { userId, error })
-    throw error
+  const { subscription, stats, currentUsage, limit, isExceeded, usageWarningThresholdPercent } =
+    await readPersonalUsage(userId, admitted)
+  const percentUsed = subscription && limit > 0 ? Math.min((currentUsage / limit) * 100, 100) : 0
+  return {
+    billingBlocked: Boolean(subscription && stats.billingBlocked),
+    currentUsage,
+    limit,
+    percentUsed,
+    isExceeded,
+    isWarning: Boolean(subscription && percentUsed >= usageWarningThresholdPercent),
+    billingPeriodStart: subscription?.periodStart ?? null,
+    billingPeriodEnd: subscription?.periodEnd ?? null,
+    lastPeriodCost: parseBillingAmount(stats.lastPeriodCost),
   }
 }
 
-/**
- * Get usage limit information for a user
- */
 export async function getUserUsageLimitInfo(userId: string): Promise<UsageLimitInfo> {
-  try {
-    const [{ billingEnabled }, subscription, userStatsRecord] = await Promise.all([
-      getResolvedBillingSettings(),
-      getEffectiveSubscription(userId),
-      db.select().from(userStats).where(eq(userStats.userId, userId)).limit(1),
-    ])
-
-    if (userStatsRecord.length === 0) {
-      throw new Error(`User stats not found for userId: ${userId}`)
-    }
-
-    const stats = userStatsRecord[0]
-    if (!billingEnabled) {
-      return {
-        currentLimit: Number.MAX_SAFE_INTEGER,
-        canEdit: false,
-        minimumLimit: 0,
-        tier: toBillingTierSummary(null),
-        updatedAt: stats.customUsageLimitUpdatedAt,
-      }
-    }
-
-    if (!subscription) {
-      throw new Error(`No active personal subscription found for billed user ${userId}`)
-    }
-
-    const minimumLimitForTier = getSubscribedPersonalUsageMinimumLimit({
+  const { subscription, stats, limit } = await readPersonalUsage(userId)
+  return {
+    currentLimit: limit,
+    minimumLimit: getSubscribedPersonalUsageMinimumLimit({
       subscription,
       grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
-    })
-    const currentLimit = getConfiguredPersonalUsageLimit(
-      stats.customUsageLimit,
-      minimumLimitForTier
-    )
-    const minimumLimit = minimumLimitForTier
-    const canEdit = canEditUsageLimit(subscription)
-
-    return {
-      currentLimit,
-      canEdit,
-      minimumLimit,
-      tier: toBillingTierSummary(subscription.tier),
-      updatedAt: stats.customUsageLimitUpdatedAt,
-    }
-  } catch (error) {
-    logger.error('Failed to get usage limit info', { userId, error })
-    throw error
+    }),
+    canEdit: canEditUsageLimit(subscription),
+    tier: toBillingTierSummary(subscription?.tier ?? null),
+    updatedAt: stats.customUsageLimitUpdatedAt,
   }
 }
 
@@ -287,34 +128,16 @@ export async function updateUserUsageLimit(
   setBy?: string // For team admin tracking
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const subscription = await getEffectiveSubscription(userId)
+    const { subscription, stats } = await readPersonalUsage(userId)
 
-    if (!canEditUsageLimit(subscription)) {
-      return {
-        success: false,
-        error: 'This billing tier cannot edit usage limits',
-      }
-    }
-
-    const userStatsRecord = await db
-      .select()
-      .from(userStats)
-      .where(eq(userStats.userId, userId))
-      .limit(1)
+    if (!canEditUsageLimit(subscription))
+      return { success: false, error: 'This billing tier cannot edit usage limits' }
 
     const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
       subscription,
-      grantedOnboardingAllowanceUsd: userStatsRecord[0]?.grantedOnboardingAllowanceUsd,
+      grantedOnboardingAllowanceUsd: stats.grantedOnboardingAllowanceUsd,
     })
 
-    logger.info('Applying tier minimum validation', {
-      userId,
-      newLimit,
-      minimumLimit,
-      billingTier: subscription?.tier?.displayName,
-    })
-
-    // Validate new limit is not below minimum
     if (newLimit < minimumLimit) {
       return {
         success: false,
@@ -322,25 +145,18 @@ export async function updateUserUsageLimit(
       }
     }
 
-    // Get current usage to validate against
-
-    if (userStatsRecord.length > 0) {
-      const currentUsage = Number(userStatsRecord[0].currentPeriodCost)
-
-      // Validate new limit is not below current usage
-      if (newLimit < currentUsage) {
-        return {
-          success: false,
-          error: `Usage limit cannot be below current usage of $${currentUsage.toFixed(2)}`,
-        }
+    const currentUsage = Number(stats.currentPeriodCost)
+    if (newLimit < currentUsage) {
+      return {
+        success: false,
+        error: `Usage limit cannot be below current usage of $${currentUsage.toFixed(2)}`,
       }
     }
 
-    // Update the usage limit
     await db
       .update(userStats)
       .set({
-        customUsageLimit: newLimit.toString(),
+        customUsageLimit: parseBillingAmount(newLimit).toString(),
         customUsageLimitUpdatedAt: new Date(),
       })
       .where(eq(userStats.userId, userId))
@@ -358,45 +174,6 @@ export async function updateUserUsageLimit(
     logger.error('Failed to update usage limit', { userId, newLimit, error })
     return { success: false, error: 'Failed to update usage limit' }
   }
-}
-
-/**
- * Get the configured personal usage limit for execution billing.
- */
-export async function getUserUsageLimit(userId: string): Promise<number> {
-  const [{ billingEnabled }, subscription, userStatsQuery] = await Promise.all([
-    getResolvedBillingSettings(),
-    getEffectiveSubscription(userId),
-    db
-      .select({
-        customUsageLimit: userStats.customUsageLimit,
-        grantedOnboardingAllowanceUsd: userStats.grantedOnboardingAllowanceUsd,
-      })
-      .from(userStats)
-      .where(eq(userStats.userId, userId))
-      .limit(1),
-  ])
-
-  if (!billingEnabled) {
-    return Number.MAX_SAFE_INTEGER
-  }
-
-  if (userStatsQuery.length === 0) {
-    throw new Error(
-      `No user stats record found for userId: ${userId}. User must be properly initialized before execution.`
-    )
-  }
-
-  if (!subscription) {
-    throw new Error(`No active personal subscription found for billed user ${userId}`)
-  }
-
-  const minimumLimit = getSubscribedPersonalUsageMinimumLimit({
-    subscription,
-    grantedOnboardingAllowanceUsd: userStatsQuery[0].grantedOnboardingAllowanceUsd,
-  })
-
-  return getConfiguredPersonalUsageLimit(userStatsQuery[0].customUsageLimit, minimumLimit)
 }
 
 /**

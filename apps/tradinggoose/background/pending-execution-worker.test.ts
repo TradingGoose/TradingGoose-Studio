@@ -1,13 +1,23 @@
 /**
  * @vitest-environment node
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  createErrorTaskError,
+  internalErrorFromUnexpectedExit,
+  parseError,
+  UnexpectedExitError,
+} from '@trigger.dev/core/v3'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { admittedWorkflow, resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import type { PendingExecutionClaim } from '@/lib/execution/pending-execution'
+import { LoggingSession } from '@/lib/logs/execution/logging-session'
 
 const mocks = vi.hoisted(() => ({
   authorize: vi.fn(),
   cancelPendingWorkflowExecution: vi.fn(),
   executeBackgroundExecution: vi.fn(),
+  blueprint: vi.fn(),
+  webhookInput: vi.fn(),
   failDocumentAttempt: vi.fn(),
   getProcessingPendingExecution: vi.fn(),
   prepareWorkflowDispatch: vi.fn(),
@@ -16,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   listChildPendingWorkflowExecutions: vi.fn(),
   settlePendingExecutionOwner: vi.fn(),
   logLimit: vi.fn(),
+  closeFailedWorkflowAttempts: vi.fn(),
   loggerError: vi.fn(),
   loggingComplete: vi.fn(),
   completeWorkflowExecution: vi.fn(),
@@ -35,7 +46,8 @@ const mocks = vi.hoisted(() => ({
   scheduleWrite: vi.fn(),
 }))
 
-vi.mock('@trigger.dev/sdk', () => ({
+vi.mock('@trigger.dev/sdk', async (importOriginal) => ({
+  retry: (await importOriginal<typeof import('@trigger.dev/sdk')>()).retry,
   AbortTaskRunError: class AbortTaskRunError extends Error {
     name = 'AbortTaskRunError'
   },
@@ -81,6 +93,7 @@ vi.mock('@/lib/permissions/utils', () => ({
 vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/execution/pending-execution')>()),
   getProcessingPendingExecution: mocks.getProcessingPendingExecution,
+  closeFailedWorkflowAttempts: mocks.closeFailedWorkflowAttempts,
   prepareWorkflowDispatch: mocks.prepareWorkflowDispatch,
   requestCancelledWorkflowSettlement: mocks.requestCancelledWorkflowSettlement,
   isWorkflowPendingExecution: mocks.isWorkflowPendingExecution,
@@ -92,7 +105,14 @@ vi.mock('@/lib/execution/pending-execution', async (importOriginal) => ({
 vi.mock('@/lib/logs/events', () => ({ emitWorkflowExecutionCompleted: mocks.emit }))
 
 vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ error: mocks.loggerError }),
+  createLogger: () => ({ info: vi.fn(), error: mocks.loggerError }),
+}))
+vi.mock('@/lib/workflows/execution-runner', () => ({
+  loadWorkflowExecutionBlueprint: mocks.blueprint,
+}))
+vi.mock('@/lib/webhooks/utils', () => ({
+  formatWebhookInput: mocks.webhookInput,
+  AirtableStageIntegrityError: class extends Error {},
 }))
 
 vi.mock('@/lib/logs/execution/logging-session', () => ({
@@ -215,9 +235,10 @@ const runSupervisor = (row: PendingExecutionClaim, executionMaxDuration?: number
   })
 
 describe('pending execution worker', () => {
-  it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
-    'O2 acknowledges a cancelled %s supervisor before child dispatch while its owner read is held',
-    async (executionType) => {
+  it.each(['workflow', 'schedule', 'webhook', 'monitor', 'failed read'] as const)(
+    'O2 acknowledges a cancelled supervisor before child dispatch (%s)',
+    async (scenario) => {
+      const executionType = scenario === 'failed read' ? 'workflow' : scenario
       const row = processingRow({
         executionType,
         source: executionType === 'monitor' ? 'monitor:portfolio' : executionType,
@@ -225,8 +246,10 @@ describe('pending execution worker', () => {
       const payload = supervisorPayload(row)
       const controller = new AbortController()
       let release!: (value: typeof row) => void
-      const held = new Promise<typeof row>((resolve) => {
+      let fail!: (error: Error) => void
+      const held = new Promise<typeof row>((resolve, reject) => {
         release = resolve
+        fail = reject
       })
       const read = vi.fn(() => held)
       mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
@@ -234,6 +257,7 @@ describe('pending execution worker', () => {
       try {
         await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
         expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
+        if (scenario === 'failed read') fail(new Error('Preparation connection lost'))
         controller.abort()
         const hook = supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise })
         await vi.waitFor(() =>
@@ -246,7 +270,12 @@ describe('pending execution worker', () => {
           )
         )
         await hook
-        await expect(runPromise).resolves.toMatchObject({ skipped: 'cancelled_before_dispatch' })
+        await expect(runPromise).resolves.toEqual({
+          success: true,
+          skipped: 'cancelled_before_dispatch',
+          attempt: 'stopped-supervisor:1',
+        })
+        expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
       } finally {
         release(row)
         await runPromise
@@ -275,54 +304,19 @@ describe('pending execution worker', () => {
     expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
   })
 
-  it('acknowledges cancellation when its initial dispatch preparation rejects', async () => {
-    const row = processingRow()
-    const payload = supervisorPayload(row)
-    const controller = new AbortController()
-    let rejectRead!: (error: Error) => void
-    const read = vi.fn(
-      () =>
-        new Promise<never>((_, reject) => {
-          rejectRead = reject
-        })
-    )
-    mocks.prepareWorkflowDispatch.mockImplementationOnce(read)
-    const runPromise = supervisor.run(payload, { ctx: supervisorCtx, signal: controller.signal })
-    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
-    rejectRead(new Error('Preparation connection lost'))
-    controller.abort()
-    await Promise.all([
-      supervisor.onCancel({ payload, ctx: supervisorCtx, runPromise }),
-      expect(runPromise).resolves.toEqual({
-        success: true,
-        skipped: 'cancelled_before_dispatch',
-        attempt: 'stopped-supervisor:1',
-      }),
-    ])
-    expect(mocks.requestCancelledWorkflowSettlement).toHaveBeenCalledExactlyOnceWith(
-      row.id,
-      payload,
-      expect.any(Number),
-      supervisorCtx.run.id,
-      'stopped-supervisor:1'
-    )
-    expect(mocks.triggerAndWait).not.toHaveBeenCalled()
-    expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
-  })
-
   it('preserves an initial dispatch preparation failure for retry without cancellation', async () => {
     const row = processingRow()
-    const payload = supervisorPayload(row)
     const error = new Error('Preparation connection lost')
     mocks.prepareWorkflowDispatch.mockRejectedValueOnce(error)
-    const runPromise = supervisor.run(payload, {
-      ctx: supervisorCtx,
-      signal: new AbortController().signal,
-    })
-    await expect(runPromise).rejects.toBe(error)
+    await expect(runSupervisor(row)).rejects.toBe(error)
     expect(mocks.triggerAndWait).not.toHaveBeenCalled()
     expect(mocks.requestCancelledWorkflowSettlement).not.toHaveBeenCalled()
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   beforeEach(() => {
@@ -375,6 +369,54 @@ describe('pending execution worker', () => {
     expect(mocks.settlePendingExecutionOwner).toHaveBeenCalledWith(row, { wake: false })
     expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['skipped', 'replacement'],
+    ['failed', 'replacement'],
+    ['skipped', null],
+    ['failed', null],
+  ])(
+    'keeps the admitted payer on %s webhook logs after transfer/release to %s',
+    async (branch, billingOwnerOrganizationId) => {
+      const { executeBackgroundExecution } =
+        await vi.importActual<typeof import('./execution-job')>('./execution-job')
+      mocks.executeBackgroundExecution.mockImplementationOnce(executeBackgroundExecution)
+      const billingContext = {
+        actorUserId: 'user-1',
+        billingOwner: { type: 'organization', organizationId: 'original' },
+      }
+      const row = processingRow({ executionType: 'webhook' })
+      Object.assign(row.payload, {
+        provider: 'airtable',
+        webhookId: 'hook',
+        blockId: 'block',
+        billingContext,
+      })
+      mocks.getProcessingPendingExecution.mockResolvedValueOnce(row)
+      mocks.blueprint.mockResolvedValueOnce({
+        workflowContext: { workspaceId: row.workspaceId, billingOwnerOrganizationId },
+        workflowData: { blocks: {} },
+      })
+      mocks.logLimit.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'hook' }])
+      if (branch === 'skipped') mocks.webhookInput.mockResolvedValueOnce({ input: null })
+      else mocks.webhookInput.mockRejectedValueOnce(new Error('Unauthorized'))
+      mocks.loggingStart.mockImplementationOnce(({ userId }) =>
+        resolveExecutionBillingContext({
+          actorUserId: userId,
+          pendingExecutionId: vi.mocked(LoggingSession).mock.calls[0][1],
+        })
+      )
+      await runExecution(row.id, 'webhook')
+      expect(mocks.loggingStart).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ userId: row.userId, workspaceId: row.workspaceId })
+      )
+      await expect(mocks.loggingStart.mock.results[0].value).resolves.toEqual(billingContext)
+      expect(mocks.loggingComplete).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ success: branch === 'skipped' })
+      )
+      expect(admittedWorkflow.getStore()).toBeUndefined()
+    }
+  )
 
   it.each(['workflow', 'schedule', 'webhook', 'monitor'] as const)(
     'O2 retains an aborted %s for the cancellation hook to retire and wake its scope',
@@ -457,21 +499,18 @@ describe('pending execution worker', () => {
     expect(pendingExecutionTask).toMatchObject({ retry: { maxAttempts: 10 } })
   })
 
-  it('reuses the same child run when the supervisor retries before completion', async () => {
+  it.each([undefined, 45])('retries the same child with duration %s', async (duration) => {
     const row = processingRow()
     mocks.getProcessingPendingExecution.mockResolvedValue(row)
-    mocks.triggerAndWait
-      .mockRejectedValueOnce(new Error('Trigger wait interrupted'))
-      .mockResolvedValueOnce({
-        ok: true,
-        id: 'run-background-execution',
-        taskIdentifier: 'workflow-execution',
-        output: { success: true, pendingExecutionId: row.id },
-      })
+    mocks.triggerAndWait.mockRejectedValueOnce(new Error('Trigger wait interrupted'))
 
-    await expect(runSupervisor(row)).rejects.toThrow('Trigger wait interrupted')
-    await expect(runSupervisor(row)).resolves.toMatchObject({ success: true })
+    await expect(runSupervisor(row, duration)).rejects.toThrow('Trigger wait interrupted')
+    await expect(runSupervisor(row, duration)).resolves.toEqual({
+      success: true,
+      pendingExecutionId: row.id,
+    })
 
+    expect(pendingExecutionTask).toMatchObject({ maxDuration: 2_147_483_647 })
     expect(mocks.triggerAndWait.mock.calls[1]).toEqual(mocks.triggerAndWait.mock.calls[0])
     expect(mocks.triggerAndWait).toHaveBeenCalledWith(
       'workflow-execution',
@@ -481,7 +520,7 @@ describe('pending execution worker', () => {
         billingScopeType: row.billingScopeType,
         source: row.source,
       },
-      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: 2_147_483_647 }
+      { idempotencyKey: `workflow-execution:${row.id}`, maxDuration: duration ?? 2_147_483_647 }
     )
     expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
   })
@@ -515,32 +554,13 @@ describe('pending execution worker', () => {
     expect(mocks.executeBackgroundExecution).not.toHaveBeenCalled()
   })
 
-  it('runs the supervisor without a deadline and applies the tier duration only to the child', async () => {
-    mocks.getProcessingPendingExecution.mockResolvedValueOnce(processingRow())
-
-    await expect(runSupervisor(processingRow(), 45)).resolves.toEqual({
-      success: true,
-      pendingExecutionId: 'pending-workflow-1',
-    })
-
-    expect(pendingExecutionTask).toMatchObject({
-      maxDuration: 2_147_483_647,
-    })
-    expect(mocks.triggerAndWait).toHaveBeenCalledWith(
-      'workflow-execution',
-      {
-        pendingExecutionId: 'pending-workflow-1',
-        billingScopeId: 'scope-1',
-        billingScopeType: 'user',
-        source: 'workflow_api',
-      },
-      { idempotencyKey: 'workflow-execution:pending-workflow-1', maxDuration: 45 }
-    )
-  })
-
-  it.each(['workflow', 'monitor'] as const)(
-    'settles a %s maxDuration timeout',
-    async (executionType) => {
+  it.each([
+    ['workflow', true],
+    ['workflow', false],
+    ['monitor', true],
+  ] as const)(
+    'handles a %s maxDuration timeout (result available %s)',
+    async (executionType, available) => {
       const row = processingRow({
         executionType,
         source: executionType === 'monitor' ? 'monitor:indicator:calculation' : 'workflow_api',
@@ -548,16 +568,46 @@ describe('pending execution worker', () => {
       const timeoutError = new Error('Task exceeded its maxDuration')
       timeoutError.name = 'MAX_DURATION_EXCEEDED'
       mocks.getProcessingPendingExecution.mockResolvedValue(row)
-      mocks.triggerAndWait.mockResolvedValueOnce({
+      const child = {
         ok: false,
         id: 'run-background-execution',
-        taskIdentifier: 'workflow-execution',
-        error: timeoutError,
+        taskIdentifier: `${executionType}-execution`,
+      }
+      mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error: timeoutError })
+      const read = vi.fn(async (url: URL) => {
+        expect(url.pathname).toBe(`/api/v1/runs/${child.id}/result`)
+        return Response.json({
+          id: child.id,
+          taskIdentifier: available ? undefined : 'another-task',
+          ok: false,
+          error: { type: 'INTERNAL_ERROR', code: timeoutError.name },
+        })
       })
-
-      await expect(runSupervisor(row, 45)).rejects.toThrow('Workflow execution time limit exceeded')
+      vi.stubGlobal('fetch', read)
 
       if (executionType === 'workflow') {
+        const sdk = await vi.importActual<typeof import('@trigger.dev/sdk')>('@trigger.dev/sdk')
+        vi.spyOn(sdk.wait, 'until').mockResolvedValue(undefined)
+        read.mockResolvedValueOnce(new Response(null, { status: 404 }))
+        read.mockResolvedValueOnce(Response.json({ ...child, id: 'different-run' }))
+      }
+      const result = expect(runSupervisor(row, 45)).rejects
+      if (!available) {
+        await result.toMatchObject({
+          name: 'AbortTaskRunError',
+          message: 'Trigger workload result unavailable',
+        })
+        expect(mocks.triggerAndWait).toHaveBeenCalledOnce()
+        expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+        expect(mocks.settlePendingExecutionOwner).not.toHaveBeenCalled()
+        expect(mocks.wakePendingExecution).not.toHaveBeenCalled()
+        return
+      }
+      await result.toThrow('Workflow execution time limit exceeded')
+      expect(mocks.triggerAndWait).toHaveBeenCalledOnce()
+      expect(read).toHaveBeenCalledTimes(executionType === 'workflow' ? 3 : 0)
+      if (executionType === 'workflow') {
+        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledExactlyOnceWith(row.id, row.id)
         expect(mocks.loggingComplete).toHaveBeenCalledWith(
           expect.objectContaining({
             totalDurationMs: 45_000,
@@ -577,6 +627,68 @@ describe('pending execution worker', () => {
       expect(mocks.wakePendingExecution).toHaveBeenCalledOnce()
     }
   )
+
+  const oom = internalErrorFromUnexpectedExit(new UnexpectedExitError(137, null, ''))
+  it.each([
+    ['confirmed exit', oom, true],
+    ['stall', { ...oom, message: 'Task stalled' }, false],
+    ['application error', parseError(createErrorTaskError(oom)), false],
+    ['custom object', parseError({ name: oom.code, message: oom.message }), false],
+  ] as const)(
+    'checks the raw OOM result before closing the exact resume attempt (%s)',
+    async (_, raw, exited) => {
+      const row = processingRow({
+        id: 'original:resume:1',
+        payload: { resumeExecutionId: 'original' },
+      })
+      mocks.getProcessingPendingExecution.mockResolvedValue(row)
+      const child = { ok: false, id: 'run-child', taskIdentifier: 'workflow-execution' }
+      mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error: createErrorTaskError(oom) })
+      const read = vi.fn(async () => Response.json({ ...child, error: raw }))
+      vi.stubGlobal('fetch', read)
+      await expect(runSupervisor(row)).rejects.toThrow(
+        'Process exited with code 137 after signal null.'
+      )
+      expect(read).toHaveBeenCalledOnce()
+      if (exited)
+        expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledExactlyOnceWith(
+          'original',
+          row.id
+        )
+      else expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    'TASK_PROCESS_OOM_KILLED',
+    'TASK_PROCESS_EXITED_WITH_NON_ZERO_CODE',
+    'TASK_PROCESS_SIGTERM',
+  ])('leaves observations open without proof of exit (%s)', async (name) => {
+    const row = processingRow()
+    const error = Object.assign(new Error('Process exited with code -1 after signal null.'), {
+      name,
+    })
+    mocks.getProcessingPendingExecution.mockResolvedValue(row)
+    const child = { ok: false, id: 'run-child', taskIdentifier: 'workflow-execution' }
+    mocks.triggerAndWait.mockResolvedValueOnce({ ...child, error })
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ ...child, error: { type: 'INTERNAL_ERROR', code: 'MAX_DURATION_EXCEEDED' } })
+    )
+    await expect(runSupervisor(row)).rejects.toThrow(error.message)
+    expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    expect(mocks.loggingComplete).toHaveBeenCalledOnce()
+  })
+
+  it('does not infer worker exit from local failure', async () => {
+    await finalizePendingExecutionFailure(
+      processingRow({ billingScopeType: 'local' }),
+      'Failed',
+      10,
+      true
+    )
+    expect(mocks.closeFailedWorkflowAttempts).not.toHaveBeenCalled()
+    expect(mocks.loggingComplete).toHaveBeenCalledOnce()
+  })
 
   it('leaves bounded child failures for the supervisor to finalize', async () => {
     const row = processingRow()
@@ -797,7 +909,11 @@ describe('pending execution worker', () => {
           },
         },
       })
-      await finalizePendingExecutionFailure(row, message, durationMs)
+      await finalizePendingExecutionFailure(row, message, durationMs, true)
+      expect(mocks.closeFailedWorkflowAttempts).toHaveBeenCalledWith('original', row.id)
+      expect(
+        (await import('@/lib/logs/execution/logging-session')).LoggingSession
+      ).toHaveBeenCalledWith('workflow-1', 'original', 'manual', expect.any(String), 'original-log')
       expect(mocks.loggingStart).not.toHaveBeenCalled()
       expect(mocks.loggingComplete).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -853,15 +969,25 @@ describe('pending execution worker', () => {
   )
 
   it('records pre-start cancellation without billing through the same log finalizer', async () => {
+    const billingContext = {
+      actorUserId: 'user-1',
+      billingOwner: { type: 'organization', organizationId: 'original' },
+    }
     const row = processingRow({
       payload: {
+        billingContext,
         triggerType: 'api-endpoint',
         executionTarget: 'live',
         workflowData: { blocks: {}, edges: [], loops: {}, parallels: {} },
         metadata: { parentExecutionId: 'parent', source: 'workflow_block' },
       },
     })
+    mocks.loggingStart.mockImplementationOnce(({ userId }) =>
+      resolveExecutionBillingContext({ actorUserId: userId, pendingExecutionId: row.id })
+    )
     await terminalizeWorkflowExecution(row, 0, 'Workflow execution was cancelled', false)
+    await expect(mocks.loggingStart.mock.results[0].value).resolves.toEqual(billingContext)
+    expect(admittedWorkflow.getStore()).toBeUndefined()
     expect(mocks.loggingStart).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: row.userId,

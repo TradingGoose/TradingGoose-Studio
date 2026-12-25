@@ -1,12 +1,8 @@
-import {
-  keepPreviousData,
-  mutationOptions,
-  type QueryClient,
-  useQuery,
-} from '@tanstack/react-query'
+import { mutationOptions, type QueryClient, useQuery } from '@tanstack/react-query'
 import { client } from '@/lib/auth-client'
 import { createLogger } from '@/lib/logs/console/logger'
 import { getOrganizationAccessState } from '@/lib/organization/access'
+import { usePublicBillingCatalog } from '@/hooks/queries/public-billing-catalog'
 import { workspaceKeys } from '@/hooks/queries/workspace'
 import { refreshWorkspaceAccess } from '@/hooks/use-workspace-permissions'
 import type { LocaleCode } from '@/i18n/utils'
@@ -19,8 +15,6 @@ export const organizationKeys = {
   details: () => [...organizationKeys.all, 'detail'] as const,
   detail: (id: string) => [...organizationKeys.details(), id] as const,
   billing: (id: string) => [...organizationKeys.detail(id), 'billing'] as const,
-  members: (id: string) => [...organizationKeys.detail(id), 'members'] as const,
-  memberUsage: (id: string) => [...organizationKeys.detail(id), 'member-usage'] as const,
   workspaces: (id: string) => [...organizationKeys.detail(id), 'workspaces'] as const,
   availableWorkspaces: (id: string) => [...organizationKeys.workspaces(id), 'available'] as const,
 }
@@ -37,47 +31,39 @@ export interface OrganizationWorkspaceRecord {
   billingOwner: OrganizationWorkspaceBillingOwner
 }
 
-async function fetchOrganizations() {
-  const [billingResponse, orgsResponse, activeOrgResponse] = await Promise.all([
-    fetch('/api/billing?context=user').then((r) => r.json()),
-    client.organization.list(),
-    client.organization.getFullOrganization(),
-  ])
-
-  return {
-    organizations: orgsResponse.data || [],
-    activeOrganization: activeOrgResponse.data,
-    billingData: billingResponse,
-  }
-}
-
 export function useOrganizations(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: organizationKeys.lists(),
-    queryFn: fetchOrganizations,
+    queryFn: async ({ signal }) => {
+      const fetchOptions = { signal }
+      const readActive = () => client.organization.getFullOrganization({ fetchOptions })
+      const team = await readActive()
+      if (team.error) throw new Error('Failed to fetch organization')
+      let activeOrganization = team.data
+      // Membership is account-wide, but creation activates only the creating session.
+      if (!activeOrganization) {
+        const memberships = await client.organization.list({ fetchOptions })
+        if (memberships.error) throw new Error('Failed to fetch memberships')
+        const organizationId = memberships.data[0]?.id
+        if (organizationId) {
+          const active = await client.organization.setActive({ organizationId, fetchOptions })
+          if (active.error) throw new Error('Failed to activate organization')
+          const details = await readActive()
+          if (details.error || details.data?.id !== organizationId)
+            throw new Error('Failed to fetch organization')
+          activeOrganization = details.data
+        }
+      }
+      return { activeOrganization }
+    },
     enabled: options?.enabled ?? true,
-    staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
+    staleTime: (query) => (query.state.data?.activeOrganization ? 30 * 1000 : 0),
+    refetchOnWindowFocus: (query) => !query.state.data?.activeOrganization,
   })
 }
 
-async function fetchOrganization() {
-  const response = await client.organization.getFullOrganization()
-  return response.data
-}
-
-export function useOrganization(orgId: string) {
-  return useQuery({
-    queryKey: organizationKeys.detail(orgId),
-    queryFn: fetchOrganization,
-    enabled: !!orgId,
-    staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
-  })
-}
-
-async function fetchOrganizationBilling(orgId: string) {
-  const response = await fetch(`/api/billing?context=organization&id=${orgId}`)
+async function fetchOrganizationBilling(orgId: string, signal: AbortSignal) {
+  const response = await fetch(`/api/billing?context=organization&id=${orgId}`, { signal })
 
   if (!response.ok) {
     throw new Error('Failed to fetch organization billing data')
@@ -94,17 +80,17 @@ async function fetchOrganizationBilling(orgId: string) {
 
 export function useOrganizationBilling(orgId: string) {
   return useQuery({
-    queryKey: organizationKeys.billing(orgId),
-    queryFn: () => fetchOrganizationBilling(orgId),
     enabled: !!orgId,
+    queryKey: organizationKeys.billing(orgId),
+    queryFn: ({ signal }) => fetchOrganizationBilling(orgId, signal),
     retry: false,
     staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
   })
 }
 
 export function useCurrentOrganizationAccessState(options?: { enabled?: boolean }) {
   const { data: organizationsData } = useOrganizations(options)
+  const { data: catalog } = usePublicBillingCatalog()
   const activeOrganizationId = organizationsData?.activeOrganization?.id ?? ''
   const { data: organizationBillingData } = useOrganizationBilling(activeOrganizationId)
   const activeOrganizationBilling =
@@ -112,14 +98,14 @@ export function useCurrentOrganizationAccessState(options?: { enabled?: boolean 
       ? organizationBillingData
       : null
   const organizationRole = activeOrganizationBilling?.userRole
-  const billingEnabled = organizationsData
-    ? (organizationsData.billingData?.data?.billingEnabled ?? true)
-    : false
+  const billingEnabled = catalog?.billingEnabled === true
 
   return {
     billingEnabled,
     ...getOrganizationAccessState({
-      billingEnabled,
+      billingEnabled: activeOrganizationId
+        ? activeOrganizationBilling?.billingEnabled !== false
+        : Boolean(organizationsData) && billingEnabled,
       hasOrganization: Boolean(activeOrganizationId),
       isOrganizationAdmin: organizationRole === 'owner' || organizationRole === 'admin',
       organizationTier: activeOrganizationBilling?.subscriptionTier,
@@ -129,10 +115,11 @@ export function useCurrentOrganizationAccessState(options?: { enabled?: boolean 
 
 async function fetchOrganizationWorkspaces(
   orgId: string,
-  options?: { available?: boolean }
-): Promise<OrganizationWorkspaceRecord[]> {
-  const query = options?.available ? '?available=true' : ''
-  const response = await fetch(`/api/organizations/${orgId}/workspaces${query}`)
+  signal: AbortSignal,
+  available = false
+): Promise<{ organizationId: string; workspaces: OrganizationWorkspaceRecord[] }> {
+  const query = available ? '?available=true' : ''
+  const response = await fetch(`/api/organizations/${orgId}/workspaces${query}`, { signal })
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
@@ -140,55 +127,27 @@ async function fetchOrganizationWorkspaces(
   }
 
   const payload = await response.json()
-  return payload?.data?.workspaces ?? []
+  return { organizationId: orgId, workspaces: payload?.data?.workspaces ?? [] }
 }
 
 export function useOrganizationBillingWorkspaces(orgId: string, enabled = true) {
   return useQuery({
     queryKey: organizationKeys.workspaces(orgId),
-    queryFn: () => fetchOrganizationWorkspaces(orgId),
+    queryFn: ({ signal }) => fetchOrganizationWorkspaces(orgId, signal),
     enabled: Boolean(orgId) && enabled,
     staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
   })
 }
 
 export function useAvailableOrganizationBillingWorkspaces(orgId: string, enabled = true) {
   return useQuery({
     queryKey: organizationKeys.availableWorkspaces(orgId),
-    queryFn: () => fetchOrganizationWorkspaces(orgId, { available: true }),
+    queryFn: ({ signal }) => fetchOrganizationWorkspaces(orgId, signal, true),
     enabled: Boolean(orgId) && enabled,
     staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
   })
 }
 
-async function fetchOrganizationMembers(orgId: string) {
-  const response = await fetch(`/api/organizations/${orgId}/members?include=usage`)
-
-  if (response.status === 404) {
-    return { members: [] }
-  }
-
-  if (!response.ok) {
-    throw new Error('Failed to fetch organization members')
-  }
-  return response.json()
-}
-
-export function useOrganizationMembers(orgId: string) {
-  return useQuery({
-    queryKey: organizationKeys.memberUsage(orgId),
-    queryFn: () => fetchOrganizationMembers(orgId),
-    enabled: !!orgId,
-    staleTime: 30 * 1000,
-    placeholderData: keepPreviousData,
-  })
-}
-
-/**
- * Update organization usage limit mutation with optimistic updates
- */
 interface UpdateOrganizationUsageLimitParams {
   organizationId: string
   limit: number
@@ -203,7 +162,6 @@ interface InviteMemberParams {
 interface RemoveMemberParams {
   memberId: string
   orgId: string
-  shouldReduceSeats?: boolean
 }
 
 interface CancelInvitationParams {
@@ -211,19 +169,14 @@ interface CancelInvitationParams {
   orgId: string
 }
 
-interface UpdateSeatsParams {
-  orgId: string
-  seats: number
-}
-
-interface CreateOrganizationParams {
-  name: string
-  slug?: string
-}
-
 interface OrganizationWorkspaceParams {
   organizationId: string
   workspaceId: string
+}
+
+async function refreshTeam(queryClient: QueryClient) {
+  await queryClient.cancelQueries({ queryKey: organizationKeys.all })
+  return queryClient.invalidateQueries({ queryKey: organizationKeys.all })
 }
 
 function refreshBillingOwner(
@@ -256,43 +209,6 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onMutate: async ({ organizationId, limit }) => {
-        await queryClient.cancelQueries({ queryKey: organizationKeys.billing(organizationId) })
-
-        const previousBillingData = queryClient.getQueryData(
-          organizationKeys.billing(organizationId)
-        )
-
-        queryClient.setQueryData(organizationKeys.billing(organizationId), (old: any) => {
-          if (!old) return old
-          const currentUsage = old.data?.currentUsage || old.data?.usage?.current || 0
-          const newPercentUsed = limit > 0 ? (currentUsage / limit) * 100 : 0
-
-          return {
-            ...old,
-            data: {
-              ...old.data,
-              totalUsageLimit: limit,
-              usage: {
-                ...old.data?.usage,
-                limit,
-                percentUsed: newPercentUsed,
-              },
-              percentUsed: newPercentUsed,
-            },
-          }
-        })
-
-        return { previousBillingData, organizationId }
-      },
-      onError: (_err, _variables, context) => {
-        if (context?.previousBillingData && context?.organizationId) {
-          queryClient.setQueryData(
-            organizationKeys.billing(context.organizationId),
-            context.previousBillingData
-          )
-        }
-      },
       onSettled: (_data, _error, variables) =>
         queryClient.invalidateQueries({
           queryKey: organizationKeys.billing(variables.organizationId),
@@ -320,24 +236,16 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) => {
-        queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.billing(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.memberUsage(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
-      },
+      onSuccess: () => refreshTeam(queryClient),
     })
   },
 
   removeMember(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ memberId, orgId, shouldReduceSeats }: RemoveMemberParams) => {
-        const response = await fetch(
-          `/api/organizations/${orgId}/members/${memberId}?shouldReduceSeats=${shouldReduceSeats}`,
-          {
-            method: 'DELETE',
-          }
-        )
+      mutationFn: async ({ memberId, orgId }: RemoveMemberParams) => {
+        const response = await fetch(`/api/organizations/${orgId}/members/${memberId}`, {
+          method: 'DELETE',
+        })
 
         if (!response.ok) {
           const error = await response.json()
@@ -347,11 +255,12 @@ export const organizationMutationOptions = {
         return response.json()
       },
       onSuccess: (data, { orgId, memberId }) => {
-        const { workspaceIds } = data.data
+        const { workspaceIds, removedBy } = data.data
         refreshWorkspaceAccess(workspaceIds, memberId)
+        const detail = { queryKey: organizationKeys.detail(orgId) }
+        if (removedBy === memberId) queryClient.removeQueries(detail)
         return Promise.all([
-          queryClient.invalidateQueries({ queryKey: organizationKeys.detail(orgId) }),
-          queryClient.invalidateQueries({ queryKey: organizationKeys.lists() }),
+          refreshTeam(queryClient),
           ...workspaceIds.map((id: string) =>
             queryClient.invalidateQueries({ queryKey: workspaceKeys.detail(id) })
           ),
@@ -378,63 +287,18 @@ export const organizationMutationOptions = {
 
         return response.json()
       },
-      onSuccess: (_data, variables) => {
-        // Invalidate related queries
-        queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
-      },
-    })
-  },
-
-  updateSeats(queryClient: QueryClient) {
-    return mutationOptions({
-      mutationFn: async ({ seats, orgId }: UpdateSeatsParams) => {
-        const response = await fetch(`/api/organizations/${orgId}/seats`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ seats }),
-        })
-
-        if (!response.ok) {
-          const error = await response.json()
-          throw new Error(error.error || 'Failed to update seats')
-        }
-
-        return response.json()
-      },
-      onSuccess: (_data, variables) => {
-        queryClient.invalidateQueries({ queryKey: organizationKeys.detail(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.billing(variables.orgId) })
-        queryClient.invalidateQueries({ queryKey: organizationKeys.lists() })
-      },
+      onSuccess: () => refreshTeam(queryClient),
     })
   },
 
   createOrganization(queryClient: QueryClient) {
     return mutationOptions({
-      mutationFn: async ({ name, slug }: CreateOrganizationParams) => {
-        const result = await client.organization.create({
-          name,
-          slug: slug || name.toLowerCase().replace(/\s+/g, '-'),
-        })
-
-        if (result.error) {
-          throw new Error(result.error.message || 'Failed to create organization')
-        }
-
-        if (!result.data?.id) {
-          throw new Error('Failed to create organization')
-        }
-
-        await client.organization.setActive({
-          organizationId: result.data.id,
-        })
-
-        return { success: true, organizationId: result.data.id }
+      mutationFn: async (team: { name: string; slug: string }) => {
+        const { data, error } = await client.organization.create(team)
+        if (!data || error) throw new Error(error?.message || 'Failed to create organization')
+        return data
       },
-      onSuccess: () => {
-        queryClient.invalidateQueries({ queryKey: organizationKeys.all })
-      },
+      onSuccess: () => refreshTeam(queryClient),
     })
   },
 

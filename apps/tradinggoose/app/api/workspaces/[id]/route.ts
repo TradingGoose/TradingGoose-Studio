@@ -6,23 +6,32 @@ import {
   workflowExecutionLogs,
   workspace,
 } from '@tradinggoose/db'
-import { and, eq, isNull } from 'drizzle-orm'
+import { and, eq, isNull, ne, sql } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { getSession } from '@/lib/auth'
+import { compareBillingOwnerLocks, refundWorkspaceStorage } from '@/lib/billing/storage/tracking'
 import { PENDING_EXECUTION_CANCELLATION_ERROR } from '@/lib/execution/pending-execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { deleteExecutionLogAssets } from '@/lib/logs/execution/cleanup'
 import { executionLogger } from '@/lib/logs/execution/logger'
+import {
+  type ExecutionBilling,
+  workflowLogComplete,
+  workflowUsageDelta,
+} from '@/lib/logs/execution/logging-factory'
 import type { WorkflowLogWorkflowSummary } from '@/lib/logs/types'
 import { deleteWorkflowMemories } from '@/lib/mastra/workflow-memory'
 import {
+  buildWorkspaceAccessScope,
   checkWorkspaceAccess,
   getUserEntityPermissions,
   getWorkspaceById,
+  getWorkspacePermission,
 } from '@/lib/permissions/utils'
 import type { WorkflowCheckpointLogData } from '@/lib/workflows/human-in-the-loop/types'
 import {
+  serializeWorkspaceBillingOwner,
   toWorkspaceApiRecord,
   updateWorkspaceBillingOwner,
   WorkspaceBillingOwnerUpdateError,
@@ -158,20 +167,15 @@ export async function DELETE(
   }
 
   const workspaceId = id
-  const existingWorkspace = await getWorkspaceById(workspaceId)
-  if (!existingWorkspace) {
-    return NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
-  }
-
-  const userPermission = await getUserEntityPermissions(session.user.id, 'workspace', workspaceId)
-  if (userPermission !== 'admin') {
-    return NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
-  }
-
-  const userWorkspaces = await getUserWorkspaces({ userId: session.user.id })
-  if (userWorkspaces.length <= 1) {
-    return NextResponse.json({ error: 'Cannot delete your last workspace' }, { status: 400 })
-  }
+  const userId = session.user.id
+  const missing = () => NextResponse.json({ error: 'Workspace not found' }, { status: 404 })
+  const denied = () => NextResponse.json({ error: 'Insufficient permissions' }, { status: 403 })
+  const last = () =>
+    NextResponse.json({ error: 'Cannot delete your last workspace' }, { status: 400 })
+  if (!(await getWorkspaceById(workspaceId))) return missing()
+  if ((await getUserEntityPermissions(userId, 'workspace', workspaceId)) !== 'admin')
+    return denied()
+  if ((await getUserWorkspaces({ userId })).length <= 1) return last()
 
   try {
     logger.info(`Deleting workspace ${workspaceId} for user ${session.user.id}`)
@@ -211,39 +215,77 @@ export async function DELETE(
       )
     }
 
-    const deleted = await runYjsDrainFencedTransaction(
+    const reports: (() => Promise<void>)[] = []
+    const response = await runYjsDrainFencedTransaction(
       { workspaceIds: [workspaceId] },
       async (tx) => {
         // The parent lock closes admission through the execution log's workspace foreign key.
-        await tx
-          .select({ id: workspace.id })
+        const [current] = await tx
+          .select()
           .from(workspace)
           .where(eq(workspace.id, workspaceId))
           .for('update')
-        const active = await tx
-          .select({ id: workflowExecutionLogs.id })
-          .from(workflowExecutionLogs)
-          .where(
-            and(
-              eq(workflowExecutionLogs.workspaceId, workspaceId),
-              isNull(workflowExecutionLogs.endedAt)
-            )
-          )
+        if (!current) return missing()
+        // Demotions hold retained grants FOR SHARE. Lock every grant we delete before any payer.
+        const grants = and(
+          eq(permissions.entityType, 'workspace'),
+          eq(permissions.entityId, current.id)
+        )
+        await tx
+          .select({ id: permissions.id })
+          .from(permissions)
+          .where(grants)
+          .orderBy(permissions.id)
+          .for('update')
+        if ((await getWorkspacePermission(current, userId, tx)) !== 'admin') return denied()
+        const scope = buildWorkspaceAccessScope(userId, workspace.id)
+        const [other] = await tx
+          .select({ id: workspace.id })
+          .from(workspace)
+          .leftJoin(permissions, scope.permissionJoin)
+          .where(and(ne(workspace.id, workspaceId), scope.accessFilter))
           .limit(1)
-        if (active.length) return false
+        if (!other) return last()
+        for (const entityKind of SAVED_ENTITY_LIST_LOCK_KINDS) {
+          await lockSavedEntityList(tx, entityKind, workspaceId)
+        }
+        // Standalone settlement locks its log before its payer.
         const logs = await tx
           .select({
             id: workflowExecutionLogs.id,
             workspaceId: workflowExecutionLogs.workspaceId,
             executionId: workflowExecutionLogs.executionId,
             files: workflowExecutionLogs.files,
+            billing: sql<ExecutionBilling>`${workflowExecutionLogs.executionData}->'billing'`,
+            ready: workflowLogComplete(),
           })
           .from(workflowExecutionLogs)
           .where(eq(workflowExecutionLogs.workspaceId, workspaceId))
-        for (const log of logs)
-          await executionLogger.settleWorkflowExecutionUsage(log.executionId, tx)
-        for (const entityKind of SAVED_ENTITY_LIST_LOCK_KINDS) {
-          await lockSavedEntityList(tx, entityKind, workspaceId)
+          .orderBy(workflowExecutionLogs.id)
+          .for('update')
+        if (logs.some((log) => !log.ready))
+          return NextResponse.json(
+            { error: 'Wait for workflows and model requests to finish before deletion' },
+            { status: 409 }
+          )
+        const billingOwner = serializeWorkspaceBillingOwner(current)
+        // Lock payers in transfer order, settling each payer's usage before refunding its storage.
+        const outstanding = logs.flatMap(({ executionId, billing }) =>
+          billing.context && workflowUsageDelta(billing)
+            ? [{ executionId, billingOwner: billing.context.billingOwner }]
+            : []
+        )
+        const settlementOrder = [...outstanding, { billingOwner }].sort((a, b) =>
+          compareBillingOwnerLocks(a.billingOwner, b.billingOwner)
+        )
+        for (const entry of settlementOrder) {
+          if ('executionId' in entry) {
+            const receipt = await executionLogger.settleWorkflowExecutionUsage(
+              entry.executionId,
+              tx
+            )
+            if (receipt?.accrued?.report) reports.push(receipt.accrued.report)
+          } else await refundWorkspaceStorage(tx, workspaceId, billingOwner)
         }
 
         // Delete live workflow definitions first. Durable execution logs and snapshots
@@ -254,22 +296,18 @@ export async function DELETE(
 
         await tx.delete(knowledgeBase).where(eq(knowledgeBase.workspaceId, workspaceId))
 
-        await tx
-          .delete(permissions)
-          .where(
-            and(eq(permissions.entityType, 'workspace'), eq(permissions.entityId, workspaceId))
-          )
+        await tx.delete(permissions).where(grants)
 
-        await tx.delete(workspace).where(eq(workspace.id, workspaceId))
-        return true
+        const [removed] = await tx
+          .delete(workspace)
+          .where(eq(workspace.id, workspaceId))
+          .returning({ id: workspace.id })
+        if (removed?.id !== workspaceId) throw new Error('Workspace deletion failed')
+        return NextResponse.json({ success: true })
       }
     )
-    if (!deleted)
-      return NextResponse.json(
-        { error: 'Stop active workflow executions before deleting the workspace' },
-        { status: 409 }
-      )
-    return NextResponse.json({ success: true })
+    for (const report of reports) await report()
+    return response
   } catch (error) {
     const realtimeResponse = createSavedEntityErrorResponse(error)
     if (realtimeResponse) return realtimeResponse

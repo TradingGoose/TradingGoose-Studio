@@ -131,9 +131,12 @@ export async function addVerifiedUserEmailToAudience(user: VerifiedUserEmail): P
   }
 }
 
-export async function sendEmail(options: EmailOptions): Promise<SendEmailResult> {
+export async function sendEmail(
+  options: EmailOptions,
+  preparedClients?: EmailClients
+): Promise<SendEmailResult> {
   try {
-    const clients = await resolveEmailClients()
+    const clients = preparedClients ?? (await resolveEmailClients())
 
     // Check if user has unsubscribed (skip for critical transactional emails)
     if (options.emailType !== 'transactional') {
@@ -429,7 +432,7 @@ async function sendBatchWithResend(
   }
 }
 
-async function resolveEmailClients(): Promise<EmailClients> {
+export async function resolveEmailClients(): Promise<EmailClients> {
   const [resendConfig, azureConfig] = await Promise.all([
     resolveResendServiceConfig(),
     resolveAzureCommunicationEmailServiceConfig(),

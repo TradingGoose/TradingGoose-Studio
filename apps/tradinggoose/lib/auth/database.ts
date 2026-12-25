@@ -1,14 +1,15 @@
-import { hasRequestState, tryGetCurrentAuthEndpointContext } from '@better-auth/core/context'
+import { hasRequestState, runWithAdapter } from '@better-auth/core/context'
 import { db } from '@tradinggoose/db'
 import * as schema from '@tradinggoose/db/schema'
 import type { BetterAuthOptions, DBAdapter } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { APIError } from 'better-auth/api'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
-import { validateSeatAvailability } from '@/lib/billing/validation/seat-management'
+import { handleNewUser } from '@/lib/billing/core/usage'
+import { readMembershipReservations } from '@/lib/billing/validation/seat-management'
 import {
   type OrganizationTransaction,
-  withOrganizationAdmission,
+  withSubscriptionAdmission,
 } from '@/lib/organization/admission'
 import { requireOrganizationSsoEnabled } from '@/lib/sso/management'
 import { ssoAdmission } from '@/lib/sso/options'
@@ -18,14 +19,30 @@ export const nativeAuthDatabase = (store: typeof db | OrganizationTransaction) =
 
 export function authDatabase(options: BetterAuthOptions): DBAdapter {
   const adapter = bindEmailChangeUpdate(nativeAuthDatabase(db)(options))
-  return {
+  const database: DBAdapter = {
     ...adapter,
+    // Password and OAuth signup call create on the transaction's adapter.
+    transaction: (run) =>
+      adapter.transaction((tx) =>
+        run({
+          ...tx,
+          create: (input) => (input.model === 'user' ? database.create(input) : tx.create(input)),
+        })
+      ),
     async create<T extends Record<string, unknown>, R = T>(
       input: Parameters<DBAdapter['create']>[0]
     ): Promise<R> {
+      if (input.model === 'user') {
+        return db.transaction(async (tx) => {
+          const writer = nativeAuthDatabase(tx)(options)
+          const user = await writer.create<typeof input.data, R & { id: string }>(input)
+          await handleNewUser(user.id, tx)
+          return user
+        })
+      }
       if (input.model !== 'member') return adapter.create(input)
       const { userId, organizationId } = input.data
-      return withOrganizationAdmission({ userId, organizationId }, async (tx) => {
+      return withSubscriptionAdmission({ userId, organizationId }, async (tx) => {
         const writer = nativeAuthDatabase(tx)(options)
         const where = [{ field: 'userId', value: userId }]
         const sameOrganization = await writer.findOne<R>({
@@ -39,37 +56,22 @@ export function authDatabase(options: BetterAuthOptions): DBAdapter {
         }
 
         const source = (await hasRequestState()) ? await ssoAdmission.get() : null
-        const provisioning =
-          source && source.organizationId === organizationId && source.userId === userId
-            ? source
-            : null
-        if (
-          provisioning &&
-          (await writer.findOne({
-            model: 'invitation',
-            where: [
-              { field: 'organizationId', value: organizationId },
-              { field: 'email', value: provisioning.email.toLowerCase() },
-              { field: 'status', value: 'pending' },
-              { field: 'expiresAt', value: new Date(), operator: 'gt' },
-            ],
-          }))
-        ) {
+        if (!source || source.organizationId !== organizationId || source.userId !== userId)
+          return writer.create(input)
+        const { pendingEmails, remaining } = await readMembershipReservations(organizationId, tx)
+        if (pendingEmails.has(source.email.toLowerCase())) {
           throw new APIError('CONFLICT', { message: 'Accept your pending organization invitation' })
         }
-        const creatingOrganization =
-          tryGetCurrentAuthEndpointContext()?.path === '/organization/create'
-        const checkSeats = provisioning
-          ? (await requireOrganizationSsoEnabled(organizationId, tx)).billingEnabled
-          : !creatingOrganization
-        if (checkSeats) {
-          const seats = await validateSeatAvailability(organizationId, 1, tx)
-          if (!seats.canInvite) {
-            throw new APIError('FORBIDDEN', { message: seats.reason ?? 'No available seats' })
-          }
-        }
-        return writer.create(input)
+        await requireOrganizationSsoEnabled(organizationId, tx)
+        if (remaining < 1)
+          throw new APIError('FORBIDDEN', { message: 'No unreserved organization seats remain' })
+        // SSO creates through the adapter. Bind the native member hook to this admission transaction.
+        const { createProfileAuth } = await import('@/lib/auth')
+        return runWithAdapter(writer as Parameters<typeof runWithAdapter>[0], () =>
+          createProfileAuth(tx).api.addMember({ body: { organizationId, userId, role: 'member' } })
+        ) as Promise<R>
       })
     },
   }
+  return database
 }

@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
 import {
   customTools,
+  document,
   knowledgeBase,
   layoutMaps,
   mcpServers,
@@ -127,22 +128,10 @@ export async function deleteSavedEntity(
   if ((await resolveEntityWorkspaceId(entityKind, entityId)) !== workspaceId) return false
 
   const deleted = await runYjsDrainFencedTransaction({ sessionIds: [entityId] }, async (tx) => {
-    await lockSavedEntityList(tx, entityKind, workspaceId)
-    if (entityKind !== 'knowledge_base') {
-      const members = await readEntityListMembersFromDb(entityKind, workspaceId, null, tx)
-      if (!members.some((member) => member.id === entityId)) return false
-      if (members.length === 1)
-        throw new SavedEntityPersistenceError(409, 'Cannot delete the final saved item')
-    }
-
-    if (entityKind === 'watchlist') {
-      const [row] = await tx
-        .delete(watchlistTable)
-        .where(rootWatchlistCondition(workspaceId, entityId))
-        .returning({ id: watchlistTable.id })
-      return Boolean(row)
-    }
     if (entityKind === 'knowledge_base') {
+      const { lockStorageWorkspace } = await import('@/lib/billing/storage/tracking')
+      const track = await lockStorageWorkspace(tx, workspaceId)
+      await lockSavedEntityList(tx, entityKind, workspaceId)
       const now = new Date()
       const [row] = await tx
         .update(knowledgeBase)
@@ -154,6 +143,26 @@ export async function deleteSavedEntity(
           ])
         )
         .returning({ id: knowledgeBase.id })
+      if (!row) return false
+      const [{ bytes }] = await tx
+        .select({ bytes: sql`coalesce(sum(${document.fileSize}), 0)`.mapWith(Number) })
+        .from(document)
+        .where(and(eq(document.knowledgeBaseId, entityId), isNull(document.deletedAt)))
+      await track(-bytes)
+      return true
+    }
+
+    await lockSavedEntityList(tx, entityKind, workspaceId)
+    const members = await readEntityListMembersFromDb(entityKind, workspaceId, null, tx)
+    if (!members.some((member) => member.id === entityId)) return false
+    if (members.length === 1)
+      throw new SavedEntityPersistenceError(409, 'Cannot delete the final saved item')
+
+    if (entityKind === 'watchlist') {
+      const [row] = await tx
+        .delete(watchlistTable)
+        .where(rootWatchlistCondition(workspaceId, entityId))
+        .returning({ id: watchlistTable.id })
       return Boolean(row)
     }
     const { table } = ENTITY_TABLES[entityKind]

@@ -10,6 +10,7 @@ import type { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { TriggerExecutionBusyError, upsertSystemSettings } from '@/lib/system-settings/service'
+import { runYjsRevocationTransaction } from '@/lib/yjs/server/revocation-fence'
 import {
   failDocumentAttempt,
   failLockedDocument,
@@ -39,6 +40,9 @@ vi.mock('@tradinggoose/db', () => ({
   db: { transaction, select: () => ({ from: () => ({ where: remoteRows }) }) },
 }))
 
+const access = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/permissions/utils', () => ({ getWorkspacePermission: access }))
+
 const selection = {
   from: vi.fn().mockReturnThis(),
   innerJoin: vi.fn().mockReturnThis(),
@@ -52,7 +56,12 @@ const mutation = {
   where: vi.fn().mockReturnThis(),
   returning: vi.fn(),
 }
-const tx = { select: () => selection, update: vi.fn(() => mutation), delete: vi.fn(() => mutation) }
+const tx = {
+  execute: vi.fn().mockResolvedValue([]),
+  select: () => selection,
+  update: vi.fn(() => mutation),
+  delete: vi.fn(() => mutation),
+}
 const payload = {
   documentId: 'doc',
   knowledgeBaseId: 'kb',
@@ -68,6 +77,7 @@ const doc = { id: payload.documentId, processingStatus: 'processing' }
 const dialect = new PgDialect()
 beforeEach(() => {
   vi.clearAllMocks()
+  access.mockResolvedValue('write')
   remoteRows.mockReset().mockResolvedValue([])
   remoteRecovery.mockReset().mockResolvedValue(0)
   cached.mockReset().mockResolvedValue(null)
@@ -201,19 +211,31 @@ it('exposes the failed document owner read, shares its cooldown and retries afte
 })
 
 it.each([
-  ['local', 'nonce'],
-  ['trigger', undefined],
+  ['local', 'batch', 'nonce'],
+  ['trigger', 'batch', undefined],
+  ['local', 'complete', 'nonce'],
+  ['trigger', 'complete', undefined],
 ] as const)(
-  'requires the %s owner and retires it after its final write',
-  async (_mode, localDocumentNonce) => {
-    selection.for.mockResolvedValueOnce([marker]).mockResolvedValueOnce([doc])
+  'waits for revocation before the %s %s write and retires only on completion',
+  async (_mode, stage, localDocumentNonce) => {
+    let release!: () => void
+    const wait = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    tx.execute.mockReturnValueOnce(wait.then(() => []))
+    selection.for
+      .mockResolvedValueOnce([{ id: 'space' }])
+      .mockResolvedValueOnce([marker])
+      .mockResolvedValueOnce([doc])
     const write = vi.fn(async () => {
       expect(tx.delete).not.toHaveBeenCalled()
     })
-    await expect(
-      writeDocumentAttempt({ id, localDocumentNonce }, payload, 'complete', write)
-    ).resolves.toBe(true)
-    const owner = dialect.sqlToQuery(selection.where.mock.calls[0][0] as SQL)
+    const result = writeDocumentAttempt({ id, localDocumentNonce }, payload, stage, write)
+    expect(selection.from).not.toHaveBeenCalled()
+    expect(access).not.toHaveBeenCalled()
+    release()
+    await expect(result).resolves.toBe(true)
+    const owner = dialect.sqlToQuery(selection.where.mock.calls[1][0] as SQL)
     expect(owner.sql).toContain('"pending_execution"."id" = $4')
     expect(owner.params).toContain(id)
     expect(owner.params).toContain('local')
@@ -224,9 +246,12 @@ it.each([
     } else {
       expect(owner.sql).toContain('<>')
     }
-    expect(selection.for.mock.calls).toEqual([['update'], ['update']])
+    expect(dialect.sqlToQuery(tx.execute.mock.calls[0][0]).params).toContain('workspace:space')
+    expect(tx.execute).toHaveBeenCalledBefore(selection.for)
+    expect(selection.for).toHaveBeenCalledBefore(access)
+    expect(selection.for.mock.calls).toEqual([['share', { of: workspace }], ['update'], ['update']])
     expect(write).toHaveBeenCalledExactlyOnceWith(tx, doc)
-    expect(tx.delete).toHaveBeenCalledExactlyOnceWith(pendingExecution)
+    expect(tx.delete.mock.calls).toEqual(stage === 'complete' ? [[pendingExecution]] : [])
   }
 )
 
@@ -355,15 +380,20 @@ it.each([
     transaction.mockImplementation(async (run) => {
       const draft = structuredClone(visible)
       const result = await run({
+        execute: tx.execute,
         select: () => ({
           from: (table: unknown) => {
             if (table === workspace) {
+              let retry = false
               const parent = {
-                innerJoin: () => parent,
+                innerJoin: () => {
+                  retry = true
+                  return parent
+                },
                 where: () => parent,
                 limit: () => parent,
                 for: (lock: string, options: { of: unknown }) => {
-                  expect(lock).toBe('key share')
+                  expect(lock).toBe(retry ? 'key share' : 'share')
                   expect(options.of).toBe(workspace)
                   return [{ id: 'space' }]
                 },
@@ -498,5 +528,52 @@ it.each([
       )
     ).resolves.toBe(true)
     expect(write).toHaveBeenCalledOnce()
+  }
+)
+
+it('holds the team revocation fence while waiting for the attempt row', async () => {
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  selection.for
+    .mockResolvedValueOnce([{ id: 'space' }])
+    .mockReturnValueOnce(wait.then(() => [marker]))
+    .mockResolvedValueOnce([doc])
+  const writer = writeDocumentAttempt({ id }, payload, 'batch', vi.fn())
+  await vi.waitFor(() => expect(selection.from).toHaveBeenCalledWith(pendingExecution))
+  const shared = dialect.sqlToQuery(tx.execute.mock.calls[0][0])
+  expect(shared.sql).toContain('pg_advisory_xact_lock_shared')
+  const execute = vi.fn(async (statement: SQL) => {
+    const request = dialect.sqlToQuery(statement)
+    if (!request.sql.includes('pg_advisory_xact_lock(')) return
+    expect(request.params).toEqual(shared.params)
+    await writer
+  })
+  transaction.mockImplementationOnce((run) => run({ execute }))
+  const drain = vi.fn()
+  const revoke = runYjsRevocationTransaction({ workspaceIds: ['space'] }, drain, vi.fn())
+  await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2))
+  expect(drain).not.toHaveBeenCalled()
+  release()
+  await revoke
+  expect(drain).toHaveBeenCalledOnce()
+})
+
+it.each(['prepare', 'batch', 'complete'] as const)(
+  'refuses %s after actual write-access loss before touching an attempt',
+  async (stage) => {
+    selection.for.mockResolvedValueOnce([{ id: 'space' }])
+    tx.execute.mockImplementationOnce(async () => {
+      access.mockResolvedValueOnce('read')
+      return []
+    })
+    const write = vi.fn()
+    await expect(writeDocumentAttempt({ id }, payload, stage, write)).rejects.toThrow(
+      'current workspace write access'
+    )
+    expect(selection.from).toHaveBeenCalledExactlyOnceWith(workspace)
+    expect(write).not.toHaveBeenCalled()
+    expect(tx.delete).not.toHaveBeenCalled()
   }
 )

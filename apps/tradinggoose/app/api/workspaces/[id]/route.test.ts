@@ -1,33 +1,13 @@
-/**
- * @vitest-environment node
- */
-
+/** @vitest-environment node */
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { z } from 'zod'
+import { jsonRoute } from '@/app/api/__test-utils__/utils'
 
-const {
-  mockGetSession,
-  mockGetUserEntityPermissions,
-  mockGetWorkspaceById,
-  mockUpdateWorkspaceBillingOwner,
-  mockToWorkspaceApiRecord,
-  mockUpdateWhere,
-  mockLogger,
-} = vi.hoisted(() => ({
-  mockGetSession: vi.fn(),
-  mockGetUserEntityPermissions: vi.fn(),
-  mockGetWorkspaceById: vi.fn(),
-  mockUpdateWorkspaceBillingOwner: vi.fn(),
-  mockToWorkspaceApiRecord: vi.fn((workspace) => workspace),
-  mockUpdateWhere: vi.fn(),
-  mockLogger: {
-    debug: vi.fn(),
-    error: vi.fn(),
-    info: vi.fn(),
-    warn: vi.fn(),
-  },
-}))
+const mockGetSession = vi.fn()
+const mockGetUserEntityPermissions = vi.fn()
+const mockGetWorkspaceById = vi.fn()
+const mockUpdateWorkspaceBillingOwner = vi.fn()
+const mockUpdateWhere = vi.fn()
 const drainHarness = vi.hoisted(() => ({
   events: [] as string[],
   select: vi.fn(),
@@ -35,11 +15,16 @@ const drainHarness = vi.hoisted(() => ({
   fenced: vi.fn(),
   lockList: vi.fn(),
   logs: [] as Record<string, any>[],
+  workspaces: [] as Record<string, unknown>[],
+  userWorkspaces: vi.fn(),
+  permission: vi.fn(),
+  returning: vi.fn(),
   terminalize: vi.fn(),
   settleUsage: vi.fn(),
   assets: vi.fn(),
   memories: vi.fn(),
 }))
+const tx = { delete: drainHarness.delete, select: drainHarness.select, update: vi.fn() }
 
 const mockUpdateSet = vi.fn(() => ({
   where: () => ({ returning: mockUpdateWhere }),
@@ -47,28 +32,26 @@ const mockUpdateSet = vi.fn(() => ({
 vi.mock('@tradinggoose/db', () => ({
   db: {
     select: drainHarness.select,
-    update: vi.fn(() => ({
-      set: mockUpdateSet,
-    })),
+    update: () => ({ set: mockUpdateSet }),
   },
   knowledgeBase: {},
-  permissions: {},
+  permissions: {
+    id: 'permissions.id',
+    entityId: 'permissions.entityId',
+    entityType: 'permissions.entityType',
+  },
   workflowExecutionLogs: {
     id: 'logs.id',
     workspaceId: 'logs.workspaceId',
     executionId: 'logs.executionId',
     workflowId: 'logs.workflowId',
-    endedAt: 'logs.endedAt',
-    workflowSummary: 'logs.workflowSummary',
     executionData: 'logs.executionData',
   },
   workflow: {
     id: 'workflow.id',
     workspaceId: 'workflow.workspaceId',
   },
-  workspace: {
-    id: 'workspace.id',
-  },
+  workspace: { id: 'workspace.id' },
 }))
 
 vi.mock('@/lib/logs/execution/cleanup', () => ({ deleteExecutionLogAssets: drainHarness.assets }))
@@ -84,8 +67,10 @@ vi.mock('drizzle-orm', async () => {
   const actual = await vi.importActual<typeof import('drizzle-orm')>('drizzle-orm')
   return {
     ...actual,
-    eq: (field: string, value: unknown) => (row: Record<string, unknown>) =>
-      row[field.split('.').at(-1)!] === value,
+    eq: (field: string | { name: string }, value: unknown) => (row: Record<string, unknown>) =>
+      row[typeof field === 'string' ? field.split('.').at(-1)! : field.name] === value,
+    ne: (field: string, value: unknown) => (row: Record<string, unknown>) =>
+      row[field.split('.').at(-1)!] !== value,
     isNull: (field: string) => (row: Record<string, unknown>) =>
       row[field.split('.').at(-1)!] === null,
     and:
@@ -95,47 +80,26 @@ vi.mock('drizzle-orm', async () => {
   }
 })
 
-vi.mock('@/lib/auth', () => ({
-  getSession: (...args: unknown[]) => mockGetSession(...args),
-}))
+vi.mock('@/lib/auth', () => ({ getSession: mockGetSession }))
 
 vi.mock('@/lib/permissions/utils', () => ({
   checkWorkspaceAccess: vi.fn(),
-  getUserEntityPermissions: (...args: unknown[]) => mockGetUserEntityPermissions(...args),
-  getWorkspaceById: (...args: unknown[]) => mockGetWorkspaceById(...args),
+  buildWorkspaceAccessScope: () => ({
+    accessFilter: (row: { accessible: boolean }) => row.accessible,
+  }),
+  getWorkspacePermission: drainHarness.permission,
+  getUserEntityPermissions: mockGetUserEntityPermissions,
+  getWorkspaceById: mockGetWorkspaceById,
 }))
 
-vi.mock('@/lib/workspaces/billing-owner', () => {
-  class WorkspaceBillingOwnerUpdateError extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'WorkspaceBillingOwnerUpdateError'
-    }
-  }
-
-  return {
-    WorkspaceBillingOwnerUpdateError,
-    workspaceBillingOwnerSchema: z.discriminatedUnion('type', [
-      z.object({
-        type: z.literal('user'),
-        userId: z.string().trim().min(1),
-      }),
-      z.object({
-        type: z.literal('organization'),
-        organizationId: z.string().trim().min(1),
-      }),
-    ]),
-    updateWorkspaceBillingOwner: (...args: unknown[]) => mockUpdateWorkspaceBillingOwner(...args),
-    toWorkspaceApiRecord: (workspace: unknown) => mockToWorkspaceApiRecord(workspace),
-  }
-})
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: vi.fn(() => mockLogger),
+vi.mock('@/lib/workspaces/billing-owner', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/workspaces/billing-owner')>()),
+  updateWorkspaceBillingOwner: mockUpdateWorkspaceBillingOwner,
+  toWorkspaceApiRecord: (workspace: unknown) => workspace,
 }))
 
 vi.mock('@/lib/workspaces/service', () => ({
-  getUserWorkspaces: vi.fn().mockResolvedValue([{ id: 'workspace-1' }, { id: 'workspace-2' }]),
+  getUserWorkspaces: drainHarness.userWorkspaces,
 }))
 
 vi.mock('@/lib/yjs/server/entity-loaders', () => ({
@@ -160,9 +124,18 @@ const executionLog = () => ({
     environment: { userId: 'original-actor' },
     pause: { revision: 1 },
     checkpoint: { revision: 1, activeJobId: null },
-    billing: { billable: false },
+    billing: {
+      billable: false,
+      context: { billingOwner: { type: 'user', userId: 'payer' } },
+      quote: { enabled: true, baseCharge: 1, modelMultiplier: 1 },
+    },
   },
 })
+
+async function update(method: 'PATCH' | 'PUT', status: number, body: unknown) {
+  const { PATCH, PUT } = await import('./route')
+  return jsonRoute({ PATCH, PUT }, { id: 'workspace-1' })(method, status, body)
+}
 
 async function deleteWorkspace() {
   const { DELETE } = await import('./route')
@@ -176,33 +149,56 @@ describe('Workspace by id route', () => {
     vi.resetModules()
     vi.clearAllMocks()
 
-    mockGetSession.mockResolvedValue({
-      user: { id: 'user-1' },
-    })
+    mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
     mockGetUserEntityPermissions.mockResolvedValue('admin')
     mockGetWorkspaceById.mockResolvedValue({ id: 'workspace-1', ownerId: 'user-1' })
     mockUpdateWorkspaceBillingOwner.mockReset()
     mockUpdateWhere.mockReset()
-    mockUpdateSet.mockClear()
     drainHarness.events.length = 0
     drainHarness.logs = []
+    drainHarness.workspaces = [
+      {
+        id: 'workspace-1',
+        ownerId: 'user-1',
+        billingOwnerType: 'user',
+        billingOwnerUserId: 'payer',
+        accessible: true,
+      },
+      { id: 'workspace-2', accessible: true },
+    ]
+    drainHarness.userWorkspaces.mockResolvedValue([{ id: 'workspace-1' }, { id: 'workspace-2' }])
+    drainHarness.permission.mockResolvedValue('admin')
     drainHarness.settleUsage.mockReset().mockResolvedValue(undefined)
     drainHarness.terminalize.mockReset().mockImplementation(async ({ id }) => {
       drainHarness.logs.find((log) => log.executionId === id)!.endedAt = new Date()
     })
     drainHarness.assets.mockReset().mockResolvedValue(undefined)
     drainHarness.memories.mockReset().mockResolvedValue(undefined)
-    drainHarness.delete.mockReturnValue({ where: vi.fn() })
+    drainHarness.returning.mockResolvedValue([{ id: 'workspace-1' }])
+    drainHarness.delete.mockReturnValue({ where: () => ({ returning: drainHarness.returning }) })
     drainHarness.lockList.mockResolvedValue(undefined)
-    drainHarness.select.mockImplementation(() => {
-      let rows = drainHarness.logs
+    drainHarness.select.mockImplementation((fields) => {
+      let rows: Record<string, unknown>[] = fields?.ready
+        ? drainHarness.logs.map((log) => {
+            const attempts = Object.values<object>(log.executionData.billing.nativeUsage ?? {})
+            return {
+              ...log,
+              billing: log.executionData.billing,
+              ready: !!log.endedAt && attempts.every((a) => 'tokens' in a),
+            }
+          })
+        : drainHarness.logs
       let predicate = (_row: Record<string, unknown>) => true
       let limit = Number.POSITIVE_INFINITY
       const query = {
         from: (table: { id: string }) => {
-          if (table.id === 'workspace.id') rows = [{ id: 'workspace-1' }]
+          if (fields?.bytes) rows = drainHarness.workspaces.map((row) => ({ ...row, bytes: 80 }))
+          if (table.id === 'workspace.id') rows = drainHarness.workspaces
+          if (table.id === 'permissions.id') rows = []
           return query
         },
+        leftJoin: () => query,
+        orderBy: () => query,
         where: (value: typeof predicate) => {
           predicate = value
           return query
@@ -217,9 +213,12 @@ describe('Workspace by id route', () => {
       }
       return query
     })
+    tx.update.mockReturnValue({
+      set: () => ({ where: () => ({ returning: () => [{ bytes: 0 }] }) }),
+    })
     drainHarness.fenced.mockImplementation(async (_target, mutate) => {
       drainHarness.events.push('fence-begin')
-      const result = await mutate({ delete: drainHarness.delete, select: drainHarness.select })
+      const result = await mutate(tx)
       drainHarness.events.push('fence-commit')
       return result
     })
@@ -231,17 +230,99 @@ describe('Workspace by id route', () => {
     expect(response.status).toBe(200)
     expect(drainHarness.fenced.mock.calls[0]?.[0]).toEqual({ workspaceIds: ['workspace-1'] })
     expect(drainHarness.events).toEqual(['fence-begin', 'fence-commit'])
-    expect(drainHarness.lockList).toHaveBeenCalledTimes(2)
+    expect(drainHarness.lockList.mock.calls).toEqual([
+      [tx, 'workflow', 'workspace-1'],
+      [tx, 'watchlist', 'workspace-1'],
+    ])
+    expect(drainHarness.lockList.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+      drainHarness.select.mock.invocationCallOrder.at(-1)!
+    )
+    expect(drainHarness.select.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+      drainHarness.delete.mock.invocationCallOrder[0]
+    )
+    expect(drainHarness.permission).toHaveBeenCalledExactlyOnceWith(
+      drainHarness.workspaces[0],
+      'user-1',
+      tx
+    )
+    expect(drainHarness.assets).not.toHaveBeenCalled()
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
   })
 
-  it('requires workspace admin before recovering retained executions', async () => {
+  it('refunds the current team before settling the previous personal payer and cascading', async () => {
+    const { PgDialect } = await import('drizzle-orm/pg-core')
+    const { organization } = await import('@tradinggoose/db/schema')
+    Object.assign(drainHarness.workspaces[0], {
+      billingOwnerType: 'organization',
+      billingOwnerOrganizationId: 'team',
+      billingOwnerUserId: null,
+    })
+    drainHarness.logs = [
+      {
+        ...executionLog(),
+        workflowId: 'live',
+        endedAt: new Date(),
+      },
+    ]
+    tx.update.mockReturnValueOnce({
+      set: ({ storageUsedBytes }: { storageUsedBytes: import('drizzle-orm').SQL }) => {
+        expect(new PgDialect().sqlToQuery(storageUsedBytes).params).toEqual([-80])
+        return {
+          where: (matches: (owner: { id: string }) => boolean) => {
+            expect(matches({ id: 'team' })).toBe(true)
+            expect(matches({ id: 'payer' })).toBe(false)
+            return { returning: () => [{ bytes: 0 }] }
+          },
+        }
+      },
+    })
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(tx.update).toHaveBeenCalledExactlyOnceWith(organization)
+    expect(tx.update.mock.invocationCallOrder[0]).toBeLessThan(
+      drainHarness.settleUsage.mock.invocationCallOrder[0]
+    )
+    expect(drainHarness.settleUsage.mock.invocationCallOrder[0]).toBeLessThan(
+      drainHarness.delete.mock.invocationCallOrder[0]
+    )
+  })
+
+  it.each([401, 404, 403, 400])('rejects %i before retained recovery', async (status) => {
     drainHarness.logs = [executionLog()]
-    mockGetUserEntityPermissions.mockResolvedValue('write')
-    const response = await deleteWorkspace()
-    expect(response.status).toBe(403)
+    if (status === 401) mockGetSession.mockResolvedValueOnce(null)
+    if (status === 404) mockGetWorkspaceById.mockResolvedValueOnce(null)
+    if (status === 403) mockGetUserEntityPermissions.mockResolvedValueOnce('write')
+    if (status === 400) drainHarness.userWorkspaces.mockResolvedValueOnce([{ id: 'workspace-1' }])
+    expect((await deleteWorkspace()).status).toBe(status)
     expect(drainHarness.terminalize).not.toHaveBeenCalled()
     expect(drainHarness.fenced).not.toHaveBeenCalled()
+  })
+
+  it.each([404, 403, 400, 503])('rechecks deletion inside the fence (%i)', async (status) => {
+    if (status === 404) drainHarness.workspaces[0] = { id: 'other' }
+    if (status === 403) {
+      Object.assign(drainHarness.workspaces[0], {
+        billingOwnerType: 'organization',
+        billingOwnerOrganizationId: 'team',
+        billingOwnerUserId: null,
+      })
+      drainHarness.permission.mockResolvedValueOnce('write')
+    }
+    if (status === 400) drainHarness.workspaces[1].accessible = false
+    if (status === 503) {
+      const { SavedEntityRealtimeRequiredError } = await import('@/lib/yjs/entity-state')
+      drainHarness.fenced.mockRejectedValueOnce(new SavedEntityRealtimeRequiredError())
+    }
+    expect((await deleteWorkspace()).status).toBe(status)
+    expect(drainHarness.fenced).toHaveBeenCalledOnce()
+    expect(drainHarness.lockList).not.toHaveBeenCalled()
+    expect(tx.update).not.toHaveBeenCalled()
+    expect(drainHarness.delete).not.toHaveBeenCalled()
+  })
+
+  it.each([null, 'other'])('refuses to commit an unexpected deleted ID %s', async (id) => {
+    drainHarness.returning.mockResolvedValueOnce(id ? [{ id }] : [])
+    expect((await deleteWorkspace()).status).toBe(500)
+    expect(drainHarness.events).toEqual(['fence-begin'])
   })
 
   it.each([false, true])(
@@ -266,6 +347,42 @@ describe('Workspace by id route', () => {
       expect(drainHarness.terminalize).not.toHaveBeenCalled()
     }
   )
+
+  it('cleans all assets but settles only outstanding usage among 2,000 settled logs', async () => {
+    const log = { ...executionLog(), workflowId: 'live', endedAt: new Date() }
+    const billing = { ...log.executionData.billing, counted: true }
+    drainHarness.logs = Array.from({ length: 2000 }, (_, index) => ({
+      ...log,
+      executionId: String(index),
+      executionData: { billing },
+    }))
+    drainHarness.logs.push(log)
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(drainHarness.settleUsage).toHaveBeenCalledExactlyOnceWith(log.executionId, tx)
+    expect(drainHarness.assets).toHaveBeenCalledTimes(2001)
+  })
+
+  it('allows deletion once a failed execution has recorded its last model result', async () => {
+    const nativeUsage = { request: { pendingExecutionId: 'execution' } }
+    drainHarness.logs = [
+      {
+        ...executionLog(),
+        workflowId: 'workflow',
+        level: 'error',
+        endedAt: new Date(),
+        executionData: {
+          billing: { ...executionLog().executionData.billing, counted: true, nativeUsage },
+        },
+      },
+    ]
+    expect((await deleteWorkspace()).status).toBe(409)
+    expect(drainHarness.delete).not.toHaveBeenCalled()
+    expect(drainHarness.assets).not.toHaveBeenCalled()
+    Object.assign(nativeUsage.request, { tokens: { total: 5 } })
+    expect((await deleteWorkspace()).status).toBe(200)
+    expect(drainHarness.settleUsage).toHaveBeenCalledOnce()
+    expect(drainHarness.assets).toHaveBeenCalledOnce()
+  })
 
   it('finishes a deleted workflow pause under its original actor before workspace deletion', async () => {
     const log = executionLog()
@@ -300,6 +417,7 @@ describe('Workspace by id route', () => {
     expect(drainHarness.settleUsage.mock.invocationCallOrder[0]).toBeLessThan(
       drainHarness.assets.mock.invocationCallOrder[0]
     )
+    expect(drainHarness.assets).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(log))
     expect(drainHarness.delete).toHaveBeenCalledTimes(4)
   })
 
@@ -338,7 +456,7 @@ describe('Workspace by id route', () => {
       expect(drainHarness.delete).toHaveBeenCalledTimes(1)
       expect((await deleteWorkspace()).status).toBe(200)
       expect(drainHarness.events).toEqual(['fence-begin', 'fence-begin', 'fence-commit'])
-      expect(drainHarness.assets).toHaveBeenLastCalledWith(log)
+      expect(drainHarness.assets).toHaveBeenLastCalledWith(expect.objectContaining(log))
       expect(drainHarness.memories).toHaveBeenCalledWith('workspace-1')
       expect(drainHarness.delete).toHaveBeenCalledTimes(5)
       const cascade = drainHarness.delete.mock.invocationCallOrder.at(-1)!
@@ -348,81 +466,43 @@ describe('Workspace by id route', () => {
   )
 
   it('returns 500 when the workspace update fails unexpectedly', async () => {
-    mockGetWorkspaceById.mockResolvedValue({
-      id: 'workspace-1',
-      ownerId: 'owner-1',
-    })
     mockUpdateWhere.mockRejectedValue(new Error('database offline'))
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new NextRequest('http://localhost/api/workspaces/workspace-1', {
-        method: 'PATCH',
-        body: JSON.stringify({ name: 'Updated workspace' }),
-      }),
-      { params: Promise.resolve({ id: 'workspace-1' }) }
-    )
-
-    expect(response.status).toBe(500)
-    expect(await response.json()).toEqual({ error: 'Failed to update workspace' })
+    expect(await update('PATCH', 500, { name: 'Updated workspace' })).toEqual({
+      error: 'Failed to update workspace',
+    })
   })
 
-  it('passes release and edits to the same authority change and returns the remaining grant', async () => {
-    mockGetWorkspaceById.mockResolvedValue({
-      ownerId: 'original',
-      billingOwnerOrganizationId: 'team',
-    })
-    mockGetUserEntityPermissions.mockResolvedValueOnce('admin').mockResolvedValueOnce('read')
-    mockUpdateWorkspaceBillingOwner.mockResolvedValue({ id: 'workspace-1', name: 'Returned' })
-    const { PATCH } = await import('./route')
-    const billingOwner = { type: 'user', userId: 'original' }
-    const result = await PATCH(
-      new NextRequest('http://localhost/workspace', {
-        method: 'PATCH',
-        body: JSON.stringify({ billingOwner, name: 'Returned' }),
-      }),
-      { params: Promise.resolve({ id: 'workspace-1' }) }
-    )
-    expect(mockUpdateWorkspaceBillingOwner).toHaveBeenCalledExactlyOnceWith({
-      actingUserId: 'user-1',
-      workspaceId: 'workspace-1',
-      workspaceOwnerId: 'original',
-      sourceOrganizationId: 'team',
-      billingOwner,
-      updates: { name: 'Returned' },
-    })
-    expect(mockUpdateSet).not.toHaveBeenCalled()
-    expect(await result.json()).toMatchObject({ workspace: { permissions: 'read' } })
-  })
+  it.each(['PATCH', 'PUT'] as const)(
+    '%s passes release and edits to the same authority change and returns the remaining grant',
+    async (method) => {
+      mockGetWorkspaceById.mockResolvedValue({
+        ownerId: 'original',
+        billingOwnerOrganizationId: 'team',
+      })
+      mockGetUserEntityPermissions.mockResolvedValueOnce('admin').mockResolvedValueOnce('read')
+      mockUpdateWorkspaceBillingOwner.mockResolvedValue({ id: 'workspace-1', name: 'Returned' })
+      const billingOwner = { type: 'user', userId: 'original' }
+      const result = await update(method, 200, { billingOwner, name: 'Returned' })
+      expect(mockUpdateWorkspaceBillingOwner).toHaveBeenCalledExactlyOnceWith({
+        actingUserId: 'user-1',
+        workspaceId: 'workspace-1',
+        workspaceOwnerId: 'original',
+        sourceOrganizationId: 'team',
+        billingOwner,
+        updates: { name: 'Returned' },
+      })
+      expect(mockUpdateSet).not.toHaveBeenCalled()
+      expect(result).toMatchObject({ workspace: { permissions: 'read' } })
+    }
+  )
 
   it('keeps billing owner validation errors as 400 responses', async () => {
     const { WorkspaceBillingOwnerUpdateError } = await import('@/lib/workspaces/billing-owner')
 
-    mockGetWorkspaceById.mockResolvedValue({
-      id: 'workspace-1',
-      ownerId: 'owner-1',
-    })
-    mockUpdateWorkspaceBillingOwner.mockRejectedValue(
-      new WorkspaceBillingOwnerUpdateError('Workspace billing owner user must have admin access')
-    )
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new NextRequest('http://localhost/api/workspaces/workspace-1', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          billingOwner: {
-            type: 'user',
-            userId: 'user-2',
-          },
-        }),
-      }),
-      { params: Promise.resolve({ id: 'workspace-1' }) }
-    )
-
-    expect(response.status).toBe(400)
-    expect(await response.json()).toEqual({
-      error: 'Workspace billing owner user must have admin access',
-    })
+    const error = 'Workspace billing owner user must have admin access'
+    mockUpdateWorkspaceBillingOwner.mockRejectedValue(new WorkspaceBillingOwnerUpdateError(error))
+    expect(
+      await update('PATCH', 400, { billingOwner: { type: 'user', userId: 'user-2' } })
+    ).toEqual({ error })
   })
 })

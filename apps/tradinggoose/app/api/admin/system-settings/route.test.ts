@@ -6,7 +6,6 @@ import { DEFAULT_COPILOT_SETTINGS } from '@/lib/copilot/settings'
 import { ADMIN_ERROR_CODES } from '@/app/admin/constants'
 
 const {
-  mockBackfillDefaultUserSubscriptions,
   mockGetSystemAdminAccess,
   mockClaimFirstSystemAdmin,
   mockGetBillingGateState,
@@ -14,10 +13,8 @@ const {
   mockIsBillingConfigurationReady,
   mockIsTriggerConfigurationReady,
   mockUpsertSystemSettings,
-  mockLogger,
   MockTriggerExecutionBusyError,
 } = vi.hoisted(() => ({
-  mockBackfillDefaultUserSubscriptions: vi.fn(),
   mockGetSystemAdminAccess: vi.fn(),
   mockClaimFirstSystemAdmin: vi.fn(),
   mockGetBillingGateState: vi.fn(),
@@ -25,12 +22,6 @@ const {
   mockIsBillingConfigurationReady: vi.fn(),
   mockIsTriggerConfigurationReady: vi.fn(),
   mockUpsertSystemSettings: vi.fn(),
-  mockLogger: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  },
   MockTriggerExecutionBusyError: class TriggerExecutionBusyError extends Error {
     code = 'trigger_execution_busy' as const
 
@@ -46,10 +37,6 @@ vi.mock('@/lib/admin/access', () => ({
   getSystemAdminAccess: mockGetSystemAdminAccess,
 }))
 
-vi.mock('@/lib/billing/core/subscription', () => ({
-  backfillDefaultUserSubscriptions: mockBackfillDefaultUserSubscriptions,
-}))
-
 vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: mockGetBillingGateState,
   isBillingConfigurationReady: mockIsBillingConfigurationReady,
@@ -57,10 +44,6 @@ vi.mock('@/lib/billing/settings', () => ({
 
 vi.mock('@/lib/trigger/settings', () => ({
   isTriggerConfigurationReady: mockIsTriggerConfigurationReady,
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => mockLogger,
 }))
 
 vi.mock('@/lib/system-settings/service', () => ({
@@ -109,7 +92,6 @@ describe('/api/admin/system-settings route', () => {
       fromEmailAddress: 'TradingGoose <noreply@tradinggoose.ai>',
       copilot: DEFAULT_COPILOT_SETTINGS,
     })
-    mockBackfillDefaultUserSubscriptions.mockResolvedValue(3)
   })
 
   it('claims bootstrap ownership before returning the system settings snapshot', async () => {
@@ -155,87 +137,27 @@ describe('/api/admin/system-settings route', () => {
     expect(mockIsTriggerConfigurationReady).not.toHaveBeenCalled()
   })
 
-  it('backfills default subscriptions only after enabling billing is saved', async () => {
-    mockGetResolvedSystemSettings.mockResolvedValueOnce({
-      settings: null,
-      registrationMode: 'open',
-      billingEnabled: false,
-      triggerDevEnabled: false,
-      allowPromotionCodes: false,
-      emailDomain: 'tradinggoose.ai',
-      fromEmailAddress: 'TradingGoose <noreply@tradinggoose.ai>',
-    })
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/system-settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          registrationMode: 'open',
-          billingEnabled: true,
-          triggerDevEnabled: false,
-          allowPromotionCodes: false,
-        }),
-      }) as any
-    )
-    const payload = await response.json()
-
-    expect(response.status).toBe(200)
-    expect(payload).toMatchObject({
-      billingEnabled: true,
-      billingReady: true,
-      stripeConfigured: true,
-      triggerDevEnabled: true,
-      triggerReady: true,
-    })
-    expect(mockBackfillDefaultUserSubscriptions).toHaveBeenCalledTimes(1)
-    expect(mockUpsertSystemSettings.mock.invocationCallOrder[0]).toBeLessThan(
-      mockBackfillDefaultUserSubscriptions.mock.invocationCallOrder[0]
-    )
-    expect(mockUpsertSystemSettings).toHaveBeenCalledWith({
-      registrationMode: 'open',
-      billingEnabled: true,
-      triggerDevEnabled: false,
-      allowPromotionCodes: false,
-    })
-  })
-
-  it('does not backfill subscriptions when disabling billing', async () => {
-    mockGetResolvedSystemSettings.mockResolvedValueOnce({
-      settings: null,
-      registrationMode: 'open',
-      billingEnabled: true,
-      triggerDevEnabled: true,
-      allowPromotionCodes: false,
-      emailDomain: 'tradinggoose.ai',
-      fromEmailAddress: 'TradingGoose <noreply@tradinggoose.ai>',
-    })
-    mockUpsertSystemSettings.mockResolvedValueOnce({
-      settings: null,
-      registrationMode: 'open',
-      billingEnabled: false,
-      triggerDevEnabled: false,
-      allowPromotionCodes: false,
-      emailDomain: 'tradinggoose.ai',
-      fromEmailAddress: 'TradingGoose <noreply@tradinggoose.ai>',
-    })
-
-    const { PATCH } = await import('./route')
-    const response = await PATCH(
-      new Request('http://localhost/api/admin/system-settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          registrationMode: 'open',
-          billingEnabled: false,
-          triggerDevEnabled: false,
-          allowPromotionCodes: false,
-        }),
-      }) as any
-    )
-
-    expect(response.status).toBe(200)
-    expect(mockBackfillDefaultUserSubscriptions).not.toHaveBeenCalled()
-  })
+  it.each([true, false])(
+    'saves billingEnabled=%s when billing is ready',
+    async (billingEnabled) => {
+      mockGetResolvedSystemSettings.mockResolvedValueOnce({ billingEnabled: !billingEnabled })
+      mockUpsertSystemSettings.mockResolvedValueOnce({ billingEnabled })
+      const { PATCH } = await import('./route')
+      const response = await PATCH(
+        new Request('http://localhost/api/admin/system-settings', {
+          method: 'PATCH',
+          body: JSON.stringify({ billingEnabled }),
+        }) as any
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({
+        billingEnabled,
+        billingReady: true,
+        stripeConfigured: true,
+      })
+      expect(mockUpsertSystemSettings).toHaveBeenCalledExactlyOnceWith({ billingEnabled })
+    }
+  )
 
   it('rejects enabling billing before billing configuration is ready', async () => {
     mockGetResolvedSystemSettings.mockResolvedValueOnce({
@@ -265,11 +187,10 @@ describe('/api/admin/system-settings route', () => {
 
     expect(response.status).toBe(409)
     expect(payload).toMatchObject({
-      error: 'Billing cannot be enabled until an active public default user tier is configured.',
+      error: 'Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.',
       code: ADMIN_ERROR_CODES.BILLING_NOT_READY,
     })
     expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
-    expect(mockBackfillDefaultUserSubscriptions).not.toHaveBeenCalled()
   })
 
   it('serializes billing as disabled when Stripe is not configured', async () => {
@@ -325,7 +246,6 @@ describe('/api/admin/system-settings route', () => {
       code: ADMIN_ERROR_CODES.BILLING_NOT_CONFIGURED,
     })
     expect(mockUpsertSystemSettings).not.toHaveBeenCalled()
-    expect(mockBackfillDefaultUserSubscriptions).not.toHaveBeenCalled()
   })
 
   it('rejects enabling Trigger.dev before trigger configuration is ready', async () => {
@@ -432,7 +352,6 @@ describe('/api/admin/system-settings route', () => {
     expect(mockUpsertSystemSettings).toHaveBeenCalledWith({
       emailDomain: 'support.tradinggoose.ai',
     })
-    expect(mockBackfillDefaultUserSubscriptions).not.toHaveBeenCalled()
   })
 
   it.each(['deepseek', 'mistral'])(

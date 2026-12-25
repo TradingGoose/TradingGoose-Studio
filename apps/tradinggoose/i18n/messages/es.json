@@ -1859,6 +1859,7 @@
         "delete": "Eliminar"
       },
       "deleteDialog": {
+        "failed": "No se pudo confirmar la eliminación del archivo. Inténtalo de nuevo.",
         "title": "¿Eliminar archivo?",
         "descriptionWithName": "Eliminar \"{name}\" lo eliminará permanentemente de este espacio de trabajo.",
         "description": "Eliminar este archivo lo eliminará permanentemente de este espacio de trabajo.",
@@ -2050,11 +2051,7 @@
         "seatsText": "{count, plural, one {# plaza} other {# plazas}}",
         "descriptions": {
           "manage": "Abra el Portal de Facturación de Stripe para cancelar, restaurar o actualizar su suscripción.",
-          "usageNotifications": "Envíeme un correo electrónico cuando el uso alcance el umbral de advertencia de facturación.",
-          "customPlan": "Contacte a su equipo de cuenta para cambios de nivel de facturación y límites de uso.",
-          "nonOwnerOrganizationView": "Contacte al propietario de la organización para gestionar la facturación.",
-          "otherBillingOwner": "La facturación de este espacio de trabajo está gestionada por otro administrador.",
-          "organizationBillingUnavailable": "No puede acceder a esta organización de facturación. Asigne la facturación a un administrador apto del espacio de trabajo."
+          "usageNotifications": "Envíeme un correo electrónico cuando el uso alcance el umbral de advertencia de facturación."
         },
         "notifications": {
           "pending": "Guardando la preferencia de notificaciones de uso…",
@@ -2086,8 +2083,6 @@
           "changeTo": "Cambiar a {name}"
         },
         "badges": {
-          "resolvePayment": "Resolver pago",
-          "addPaymentMethod": "Agregar método de pago",
           "activatePayg": "Activar PAYG",
           "increaseLimit": "Aumentar límite",
           "manageBilling": "Gestionar facturación"
@@ -2095,19 +2090,18 @@
         "errors": {
           "openBillingPortal": "Error al abrir el portal de facturación",
           "unknown": "Ocurrió un error desconocido",
-          "selectOrganization": "Selecciona una organización para gestionar la facturación.",
-          "activatePayg": "Error al activar PAYG",
           "loadBillingData": "Error al cargar los datos de facturación."
         },
         "usageHeader": {
           "paymentRequired": "Pago requerido",
-          "paymentFailed": "El pago ha fallado. Actualiza tu método de pago.",
           "resolvePayment": "Resolver el pago",
           "limitExceeded": "Se ha superado el límite de uso. Auméntalo para continuar.",
           "percentUsed": "Has utilizado el {percent}% de tu límite.",
           "nearingLimit": "El uso se acerca al límite configurado."
         },
         "periods": {
+          "monthlyPerMember": "por miembro al mes",
+          "yearlyPerMember": "por miembro al año",
           "monthly": "/mes",
           "yearly": "/año"
         },
@@ -2116,62 +2110,18 @@
         }
       },
       "team": {
-        "error": "Error",
         "defaultTeamName": "Equipo de {name}",
-        "billingHowWorksSeatCost": "Tu equipo paga un mínimo de {amount}/mes por {seats, plural, one {# plaza con licencia} other {# plazas con licencia}}.",
-        "billingHowWorksUsageTracked": "El uso se mide respecto a la asignación incluida activa de este nivel.",
-        "billingHowWorksIncreaseLimit": "El propietario de la organización puede aumentar el límite de uso cuando sea necesario.",
-        "billingHowWorksOverage": "El uso que supere el coste mínimo de las plazas se factura como exceso al final del período de facturación.",
-        "howBillingWorks": "Cómo funciona la facturación de este equipo",
-        "usageNoteBody": "Los usuarios solo pueden pertenecer a una organización a la vez. Deben abandonar su organización actual antes de unirse a otra.",
-        "teamId": "ID del equipo:",
-        "created": "Creado:",
-        "yourRole": "Tu rol:",
-        "upgradeToCreateTeam": "Actualizar para crear un equipo",
-        "upgradeToCreateTeamDescription": "Actualiza a un plan de organización para crear un espacio de trabajo en equipo.",
-        "openSubscriptionSettings": "Abrir configuración de suscripción",
-        "createYourTeamWorkspace": "Crear tu espacio de trabajo en equipo",
-        "createYourTeamWorkspaceDescription": "Crea una organización para colaborar con tu equipo.",
-        "teamName": "Nombre del equipo",
-        "teamNamePlaceholder": "Mi equipo",
-        "teamUrl": "URL del equipo",
-        "teamSlugPlaceholder": "mi-equipo",
-        "createTeamWorkspace": "Crear espacio de trabajo en equipo",
-        "setUpTeamSubscription": "Configurar suscripción de equipo",
-        "seats": "Asientos",
-        "pricePerSeat": "({price}/mes cada uno)",
-        "used": "{count} usado",
-        "total": "{count} en total",
-        "removeSeat": "Eliminar asiento",
-        "addSeat": "Agregar asiento",
-        "seat": "asiento",
-        "numberOfSeats": "Número de asientos",
-        "yourTeamWillHave": "Tu equipo tendrá {count, plural, one {# plaza} other {# plazas}} con un total de {cost} en créditos de inferencia al mes.",
-        "minimumSeatsNoMax": "Mínimo {minimum} asientos. No hay límite máximo de asientos para este plan.",
-        "chooseBetweenSeats": "Elige entre {minimum} y {maximum} asientos para este plan.",
-        "teamExceedsSeatMaximum": "Este plan admite un máximo de {maximum} asientos. Tu equipo ya utiliza {used}.",
-        "currentSeats": "Asientos actuales:",
-        "newSeats": "Asientos nuevos:",
-        "monthlyCostChange": "Cambio de costo mensual:",
-        "loading": "Cargando...",
-        "reactivateSubscription": "Para actualizar los asientos, ve a Suscripción > Administrar > Mantener suscripción para reactivar",
+        "teamName": "Nombre visible del equipo",
+        "billingDisabled": "La facturación está desactivada.",
         "leaveOrganization": "Salir de la organización",
         "removeTeamMember": "Eliminar miembro del equipo",
         "leaveOrganizationDescription": "¿Estás seguro de que quieres salir de esta organización? Perderás el acceso a todos los recursos del equipo.",
         "removeMemberDescription": "¿Estás seguro de que quieres eliminar a {name} del equipo?",
-        "alsoReduceSeatCount": "Reducir también el número de asientos en mi suscripción",
-        "reduceSeatCountDescription": "Si se selecciona, el número de asientos de tu equipo se reducirá en 1, lo que disminuirá tu facturación mensual.",
         "thisActionCannotBeUndone": "Esta acción no se puede deshacer.",
         "cancel": "Cancelar",
         "remove": "Eliminar",
-        "inviteUnavailableMessage": "Se requiere una suscripción activa de organización antes de poder invitar miembros al equipo.",
         "yourself": "tú mismo",
         "thisMember": "este miembro",
-        "addSeats": {
-          "title": "Agregar asientos de equipo",
-          "description": "Cada plaza cuesta {price}/mes e incluye {price} en créditos de inferencia mensuales. Ajusta el número de plazas con licencia de tu equipo.",
-          "confirm": "Actualizar asientos"
-        },
         "billing": {
           "title": "Facturación de espacios de trabajo",
           "description": "Elige qué espacios de trabajo se facturan a esta organización y cuáles a su propietario.",
@@ -2208,7 +2158,8 @@
           "hideWorkspaces": "Ocultar espacios de trabajo",
           "addWorkspaces": "Agregar espacios de trabajo",
           "invite": "Invitar",
-          "noSeats": "No hay plazas disponibles",
+          "billedDescription": "Cada nuevo miembro añade una plaza facturada al aceptar la invitación. Las invitaciones pendientes son gratuitas.",
+          "inviteUnavailableMessage": "Se requiere una suscripción activa de organización antes de poder invitar miembros al equipo.",
           "unavailable": "Invitación no disponible",
           "workspaceAccess": "Acceso al espacio de trabajo",
           "optional": "Opcional",
@@ -2237,21 +2188,31 @@
         },
         "creating": "Creando…",
         "removing": "Eliminando…",
-        "removingSeat": "Eliminando plaza…",
         "updating": "Actualizando…",
         "plans": {
           "title": "Planes de organización",
-          "description": "Consulta los niveles actuales y disponibles para la organización.",
-          "current": "Actual",
-          "empty": "No hay planes de organización disponibles actualmente.",
-          "monthly": "/mes",
-          "yearly": "/año"
+          "empty": "No hay planes de organización disponibles actualmente."
         },
         "errors": {
           "actionFailed": "La acción de la organización ha fallado. Inténtalo de nuevo.",
-          "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo.",
-          "loadOrganizationBilling": "No se ha podido cargar la facturación de la organización. Inténtalo de nuevo antes de seleccionar un plan."
-        }
+          "nameRequired": "Escribe un nombre para el equipo.",
+          "invalidSlug": "Usa solo letras minúsculas, números, guiones y guiones bajos en el slug del equipo.",
+          "loadFailed": "No se han podido cargar los datos de la organización. Inténtalo de nuevo."
+        },
+        "manageBilling": "Administrar facturación del equipo",
+        "teamNamePlaceholder": "Mi equipo",
+        "teamSlugPlaceholder": "mi-equipo",
+        "teamId": "ID del equipo:",
+        "created": "Creado:",
+        "yourRole": "Tu rol:",
+        "error": "Error",
+        "upgradeToCreateTeam": "Actualizar para crear un equipo",
+        "upgradeToCreateTeamDescription": "Actualiza a un plan de organización para crear un espacio de trabajo en equipo.",
+        "openSubscriptionSettings": "Abrir configuración de suscripción",
+        "createYourTeamWorkspace": "Crear tu espacio de trabajo en equipo",
+        "createYourTeamWorkspaceDescription": "Crea una organización para colaborar con tu equipo.",
+        "teamUrl": "URL del equipo",
+        "createTeamWorkspace": "Crear espacio de trabajo en equipo"
       },
       "sso": {
         "providerStatus": "Proveedor de inicio de sesión único",
@@ -22912,7 +22873,7 @@
         "registrationMode": "Modo de registro",
         "billingEnabled": "Facturación habilitada",
         "billingEnabledHint": "Activa los flujos de facturación de pago en toda la plataforma.",
-        "billingEnabledLocked": "Requiere un nivel público predeterminado activo para habilitar la facturación.",
+        "billingEnabledLocked": "La facturación requiere STRIPE_WEBHOOK_SECRET y un nivel de usuario predeterminado, público y activo.",
         "allowPromotionCodes": "Permitir códigos promocionales",
         "allowPromotionCodesHint": "Controla si se permiten códigos promocionales durante el pago.",
         "triggerDevEnabled": "Trigger.dev habilitado",
@@ -22939,7 +22900,7 @@
         "helper": "Déjalo en blanco para usar el remitente predeterminado construido a partir del dominio de correo."
       },
       "alerts": {
-        "billingDisabledUntilTier": "La facturación permanecerá deshabilitada hasta que exista un nivel público predeterminado activo. Puedes dejar el nivel predeterminado en borrador mientras lo editas, luego activarlo y volver a habilitar la facturación aquí."
+        "billingDisabledUntilTier": "Configura el secreto de firma del webhook de Stripe y activa un nivel de usuario predeterminado y público antes de habilitar la facturación."
       },
       "errors": {
         "load": "No se pudo cargar la configuración del sistema.",
@@ -22948,7 +22909,7 @@
         "forbidden": "Prohibido.",
         "invalidRequest": "Datos de solicitud no válidos.",
         "billingNotConfigured": "La facturación no se puede habilitar hasta que STRIPE_SECRET_KEY esté configurada.",
-        "billingNotReady": "La facturación no se puede habilitar hasta que se configure un nivel público predeterminado activo.",
+        "billingNotReady": "La facturación requiere STRIPE_WEBHOOK_SECRET y un nivel de usuario predeterminado, público y activo.",
         "triggerNotReady": "Trigger.dev no se puede habilitar hasta que TRIGGER_PROJECT_ID y TRIGGER_SECRET_KEY estén configurados.",
         "unknown": "Algo salió mal."
       }
@@ -23141,13 +23102,6 @@
         "pooledUsage": "Uso compartido",
         "usageLabel": "Uso {scope}"
       },
-      "seatModes": {
-        "fixed": "Fijo",
-        "adjustable": "Ajustable",
-        "fixedSeats": "Asientos fijos",
-        "adjustableSeats": "Asientos ajustables",
-        "seatBillingLabel": "Facturación de asientos {mode}"
-      },
       "commerce": {
         "custom": "Personalizado",
         "freeTier": "Nivel gratuito",
@@ -23166,13 +23120,7 @@
         "workflowExecutionLabel": "{value}x ejecución de flujo",
         "workflowModelsLabel": "{value}x modelos de flujo",
         "functionRuntimeLabel": "{value}x tiempo de ejecución de funciones",
-        "copilotLabel": "{value}x copiloto",
-        "seatCountUnset": "Cantidad de asientos sin definir",
-        "fixedSeatsCount": "{count} asientos fijos",
-        "baseSeatsCount": "{count} asientos base",
-        "maxSeatsCount": "{count} asientos máximos",
-        "noSelfServeSeatChanges": "Sin cambios de asientos en autoservicio",
-        "unlimitedSeats": "Asientos ilimitados"
+        "copilotLabel": "{value}x copiloto"
       },
       "overview": {
         "searchPlaceholder": "Buscar niveles...",
@@ -23272,7 +23220,6 @@
           "general": "Información general",
           "pricing": "Precios y pago",
           "access": "Modelo de acceso",
-          "seats": "Asientos",
           "limits": "Capacidad y límites",
           "metering": "Medición"
         },
@@ -23320,11 +23267,9 @@
         },
         "access": {
           "ownerType": "Tipo de propietario",
-          "ownerTypeHint": "Elige usuario u organización.",
+          "ownerTypeHint": "El precio del equipo se aplica por miembro. Los asientos se ajustan automáticamente al añadir o quitar miembros.",
           "usageScope": "Alcance de uso",
           "usageScopeHint": "Registra el uso por cuenta o compartido.",
-          "seatMode": "Modo de asientos",
-          "seatModeHint": "Usa una cantidad fija de asientos o permite cambios.",
           "canEditUsageLimit": "Puede editar el límite de uso",
           "canEditUsageLimitHint": "Permite cambios en el límite de uso.",
           "canConfigureSso": "Puede configurar SSO",
@@ -23333,18 +23278,11 @@
           "accessCodeHint": "Use un código de acceso que distinga mayúsculas de minúsculas.",
           "accessCodeBlank": "Déjelo en blanco para desactivar nuevas concesiones hasta configurar otro código."
         },
-        "seats": {
-          "seatCount": "Cantidad de asientos",
-          "seatCountHint": "Asientos licenciados o asientos iniciales.",
-          "seatMaximum": "Máximo de asientos",
-          "seatMaximumHint": "Límite para niveles ajustables.",
-          "seatMaximumBlank": "Déjalo en blanco para no tener límite."
-        },
         "limits": {
           "allowanceTitle": "Asignación y retención",
           "allowanceDescription": "Configura uso, almacenamiento y retención de registros.",
           "includedUsage": "Uso incluido USD",
-          "includedUsageHint": "Uso mensual incluido.",
+          "includedUsageHint": "Uso incluido por período de facturación. Para equipos, indica el importe por miembro.",
           "includedUsageBlank": "Déjalo en blanco mientras está en borrador.",
           "storageLimit": "Límite de almacenamiento GB",
           "storageLimitHint": "Límite de almacenamiento en GB.",
@@ -23390,12 +23328,9 @@
           "noPricingBullets": "Sin puntos de precios",
           "pricingBullets": "{count} puntos de precios",
           "defaultTierMustBePublic": "el nivel predeterminado debe ser público",
-          "defaultTierMustBePublicPlan": "el nivel predeterminado debe ser un plan público de usuario con uso individual y asientos fijos",
+          "defaultTierMustBePublicPlan": "el nivel predeterminado debe ser un plan público de usuario con uso individual",
           "userTiersIndividualUsage": "los niveles de usuario deben usar uso individual",
-          "userTiersFixedSeats": "los niveles de usuario no pueden usar asientos ajustables",
           "userTiersNoSso": "los niveles de usuario no pueden configurar SSO",
-          "orgSeatCountRequired": "los niveles de organización deben configurar una cantidad de asientos",
-          "fixedOrgNoSeatCap": "los niveles fijos de organización no pueden configurar un máximo de asientos",
           "monthlyStripePrice": "precio mensual de Stripe",
           "yearlyStripePrice": "precio anual de Stripe",
           "freeTiersNoRecurring": "los niveles gratuitos no pueden definir precios recurrentes",
@@ -23413,8 +23348,6 @@
           "fixedUsageCap": "Límite de uso fijo",
           "ssoOn": "SSO activado",
           "ssoOff": "SSO desactivado",
-          "userTiersNoOrgSeats": "Los niveles de usuario no gestionan asientos de organización",
-          "seatMaxAboveCount": "el máximo de asientos debe permanecer por encima de la cantidad de asientos",
           "noLimitsConfigured": "No hay límites configurados de uso incluido, almacenamiento, concurrencia, tasa o retención",
           "limitsConfigured": "{count}/{total} límites configurados",
           "usingBasePricingOnly": "Usando solo el precio base de la plataforma"
@@ -23462,7 +23395,6 @@
       "batch-invitation": "Te invitaron a unirte a {organizationName} y a espacios de trabajo en {brandName}",
       "workspace-invitation": "Te invitaron a unirte a {workspaceName} en {brandName}",
       "help-confirmation": "Recibimos tu solicitud",
-      "enterprise-subscription": "La facturación de tu organización ya está activa en {brandName}",
       "plan-welcome": "Tu nivel {planName} ya está activo en {brandName}",
       "usage-threshold": "Te acercas a tu presupuesto mensual en {brandName}",
       "free-tier-upgrade": "Tu nivel actual se acerca a su uso incluido en {brandName}",
@@ -23563,19 +23495,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Facturación de organización activada",
-        "welcome": "Bienvenido, {userName}.",
-        "body": "El nivel de facturación de tu organización ya está activo en {brandName}. Ahora tienes más capacidad, controles avanzados y acceso para toda la organización.",
-        "cta": "Acceder a tu cuenta",
-        "nextStepsTitle": "Siguientes pasos",
-        "nextSteps": [
-          "- Invita compañeros a tu organización",
-          "- Configura permisos para espacios de trabajo",
-          "- Empieza a crear flujos con los nuevos límites"
-        ],
-        "help": "¿Necesitas ayuda para empezar? Responde a este correo y nuestro equipo te asistirá."
-      },
       "planWelcome": {
         "preview": "{brandName}: tu nivel {planName} está activo",
         "title": "Nivel {planName} activado",
@@ -23613,16 +23532,10 @@
       "paymentFailed": {
         "title": "No pudimos procesar tu pago.",
         "greeting": "Hola {userName},",
-        "greetingFallback": "there",
-        "body": "Tu cuenta de {brandName} fue bloqueada temporalmente para evitar interrupciones del servicio y cargos inesperados. Para restaurar el acceso de inmediato, actualiza tu método de pago.",
+        "body": "Las nuevas ejecuciones están en pausa hasta que se resuelvan las facturas pendientes de esta cuenta de {brandName}. Revisa las facturas en la configuración de facturación.",
         "detailsTitle": "Detalles del pago",
         "amountDue": "Importe pendiente: {amount}",
-        "paymentMethod": "Método de pago: **** {lastFourDigits}",
-        "reason": "Motivo: {reason}",
-        "cta": "Actualizar método de pago",
-        "nextSteps": "Tus flujos y automatizaciones están pausados. Actualiza tu método de pago para restaurar el servicio de inmediato. Stripe reintentará el cargo automáticamente cuando el pago se actualice.",
-        "help": "Las causas comunes incluyen tarjetas vencidas, fondos insuficientes o datos de facturación incorrectos. Si el problema continúa, contacta a soporte.",
-        "sentLine": "Enviado el {date}. Esta es una notificación transaccional crítica."
+        "cta": "Revisar factura"
       }
     },
     "careers": {

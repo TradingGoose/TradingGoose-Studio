@@ -17,6 +17,7 @@ function buildTier(overrides: Partial<PublicBillingTierDisplay>): PublicBillingT
     usageScope: 'individual',
     displayOrder: 0,
     monthlyPriceUsd: 0,
+    hasStripeMonthlyPriceId: true,
     yearlyPriceUsd: null,
     seatCount: null,
     seatMaximum: null,
@@ -30,21 +31,9 @@ function buildTier(overrides: Partial<PublicBillingTierDisplay>): PublicBillingT
 function toSummary(tier: PublicBillingTierDisplay): BillingTierSummary {
   return {
     ...EMPTY_BILLING_TIER_SUMMARY,
-    id: tier.id,
-    displayName: tier.displayName,
+    ...tier,
     status: 'active',
-    ownerType: tier.ownerType,
-    usageScope: tier.usageScope,
-    seatMode: tier.seatMode,
-    displayOrder: tier.displayOrder,
-    monthlyPriceUsd: tier.monthlyPriceUsd,
-    yearlyPriceUsd: tier.yearlyPriceUsd,
-    seatCount: tier.seatCount,
-    seatMaximum: tier.seatMaximum,
-    canEditUsageLimit: tier.canEditUsageLimit,
-    pricingFeatures: tier.pricingFeatures,
     isPublic: true,
-    hasStripeMonthlyPriceId: (tier.monthlyPriceUsd ?? 0) > 0,
   }
 }
 

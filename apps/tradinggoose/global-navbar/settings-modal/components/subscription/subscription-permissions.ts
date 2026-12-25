@@ -8,6 +8,7 @@ import type { BillingTierSummary } from '@/lib/subscription/types'
 export interface SubscriptionState {
   isFree: boolean
   isPaid: boolean
+  stripeSubscriptionId?: string | null
   tier: BillingTierSummary
 }
 
@@ -56,6 +57,10 @@ function getCurrentTier(
   subscription: SubscriptionState,
   publicTiers: PublicBillingTierDisplay[]
 ): PublicBillingTierDisplay | null {
+  // The onboarding grant can outlive the public default that issued it.
+  if (subscription.isFree && !subscription.stripeSubscriptionId)
+    return publicTiers.find((tier) => tier.isDefault) ?? null
+
   const matchedTier = subscription.tier.id
     ? publicTiers.find((tier) => tier.id === subscription.tier.id)
     : null
@@ -72,11 +77,7 @@ function getCurrentTier(
     }
   }
 
-  if (!subscription.isFree) {
-    return null
-  }
-
-  return publicTiers.find((tier) => tier.isDefault) ?? null
+  return null
 }
 
 export function getSubscriptionSurfaceState({

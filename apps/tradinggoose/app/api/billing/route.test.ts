@@ -1,4 +1,4 @@
-import { member, user, userStats } from '@tradinggoose/db/schema'
+import type { RemoteCallback } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -6,29 +6,9 @@ const mockGetSession = vi.fn()
 const mockGetBillingGateState = vi.fn()
 const mockGetSimplifiedBillingSummary = vi.fn()
 const mockGetOrganizationBillingData = vi.fn()
-const mockRequireStripeClient = vi.fn()
-const mockStripeCustomersRetrieve = vi.fn()
-const mockStripeSubscriptionsRetrieve = vi.fn()
-
-let memberRows: Array<{ role: string }> = []
-let userStatsRows: Array<{ blocked: boolean }> = []
-let userRows: Array<{ stripeCustomerId: string | null }> = []
-
-vi.mock('@tradinggoose/db', () => ({
-  db: {
-    select: () => ({
-      from: (table: unknown) => ({
-        where: () => ({
-          limit: () => {
-            if (table === member) return memberRows
-            if (table === userStats) return userStatsRows
-            if (table === user) return userRows
-            throw new Error('Unexpected billing lookup')
-          },
-        }),
-      }),
-    }),
-  },
+const query = vi.fn<RemoteCallback>()
+vi.mock('@tradinggoose/db', async () => ({
+  db: (await import('drizzle-orm/pg-proxy')).drizzle(query),
 }))
 vi.mock('@/lib/auth', () => ({
   getSession: mockGetSession,
@@ -46,20 +26,19 @@ vi.mock('@/lib/billing/settings', () => ({
   getBillingGateState: mockGetBillingGateState,
 }))
 
-vi.mock('@/lib/billing/stripe-client', () => ({
-  requireStripeClient: mockRequireStripeClient,
-}))
-
 async function billing(context: 'user' | 'organization', status = 200) {
   const { GET } = await import('./route')
-  const query = context === 'user' ? 'context=user' : 'context=organization&id=org-1'
-  const response = await GET(new NextRequest(`http://localhost:3000/api/billing?${query}`))
+  const url = new URL('http://localhost:3000/api/billing')
+  url.searchParams.set('context', context)
+  if (context === 'organization') url.searchParams.set('id', 'org-1')
+  const response = await GET(new NextRequest(url))
   expect(response.status).toBe(status)
   return response.json()
 }
 describe('/api/billing route', () => {
   const personalSummary = {
     id: 'sub_user_1',
+    billingBlocked: false,
     type: 'individual',
     isPaid: false,
     status: null,
@@ -71,7 +50,6 @@ describe('/api/billing route', () => {
       displayName: 'Free',
       ownerType: 'user',
       usageScope: 'individual',
-      seatMode: 'fixed',
       monthlyPriceUsd: 0,
       yearlyPriceUsd: 0,
     },
@@ -90,17 +68,7 @@ describe('/api/billing route', () => {
   beforeEach(() => {
     vi.clearAllMocks()
 
-    memberRows = []
-    userStatsRows = []
-    userRows = [{ stripeCustomerId: null }]
-    mockRequireStripeClient.mockReturnValue({
-      customers: {
-        retrieve: mockStripeCustomersRetrieve,
-      },
-      subscriptions: { retrieve: mockStripeSubscriptionsRetrieve },
-    })
-    mockStripeCustomersRetrieve.mockReset()
-    mockStripeSubscriptionsRetrieve.mockReset()
+    query.mockResolvedValue({ rows: [] })
     mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
 
     mockGetBillingGateState.mockResolvedValue({
@@ -111,103 +79,42 @@ describe('/api/billing route', () => {
     mockGetSimplifiedBillingSummary.mockResolvedValue(personalSummary)
   })
 
-  it.each([
-    ['subscription', 'pm_subscription', null, 'cus_123', true],
-    ['expanded subscription', { id: 'pm_subscription' }, null, 'cus_123', true],
-    ['customer fallback', null, 'pm_customer', 'cus_123', true],
-    ['Customer after lookup failure', null, 'pm_customer', new Error('Missing subscription'), true],
-    ['missing', null, null, 'cus_123', false],
-    ['unrelated Customer', 'pm_foreign', null, 'cus_other', false],
-  ])(
-    'N8 personal payment state uses %s',
-    async (_name, subscriptionMethod, customerMethod, subscriptionCustomer, expected) => {
-      userRows = [{ stripeCustomerId: 'cus_123' }]
-      mockGetSimplifiedBillingSummary.mockResolvedValue({
-        stripeSubscriptionId: 'sub_personal',
-        tier: { hasStripeMonthlyPriceId: true },
-      })
-      if (subscriptionCustomer instanceof Error)
-        mockStripeSubscriptionsRetrieve.mockRejectedValueOnce(subscriptionCustomer)
-      else
-        mockStripeSubscriptionsRetrieve.mockResolvedValue({
-          customer: subscriptionCustomer,
-          default_payment_method: subscriptionMethod,
-        })
-      mockStripeCustomersRetrieve.mockResolvedValue({
-        id: 'cus_123',
-        invoice_settings: { default_payment_method: customerMethod },
-      })
-      expect((await billing('user')).data.hasPaymentMethodOnFile).toBe(expected)
-      expect(mockGetSimplifiedBillingSummary).toHaveBeenCalledWith('user-1')
-      expect(mockStripeSubscriptionsRetrieve).toHaveBeenCalledWith('sub_personal')
-      if (subscriptionCustomer === 'cus_123' && subscriptionMethod)
-        expect(mockStripeCustomersRetrieve).not.toHaveBeenCalled()
-      else expect(mockStripeCustomersRetrieve).toHaveBeenCalledWith('cus_123')
-    }
-  )
-
   it('returns the personal billing summary for context=user even when the session is org-active', async () => {
     mockGetSession.mockResolvedValue(activeTeamSession)
-    userStatsRows = [{ blocked: true }]
 
     const payload = await billing('user')
     expect(payload.context).toBe('user')
     expect(payload.userRole).toBeUndefined()
     expect(payload.data.tier.ownerType).toBe('user')
     expect(payload.data.usage.limit).toBe(25)
-    expect(payload.data.billingBlocked).toBe(true)
-    expect(payload.data.hasPaymentMethodOnFile).toBe(false)
+    expect(payload.data).toEqual({ ...personalSummary, billingEnabled: true })
     expect(payload.data.organizationId).toBeUndefined()
     expect(mockGetSimplifiedBillingSummary).toHaveBeenCalledWith('user-1')
     expect(mockGetOrganizationBillingData).not.toHaveBeenCalled()
   })
 
-  it('reports personal card-on-file state from the Stripe customer default payment method', async () => {
-    mockGetSession.mockResolvedValue(activeTeamSession)
-    userRows = [{ stripeCustomerId: 'cus_123' }]
-    mockGetSimplifiedBillingSummary.mockResolvedValue({
-      ...personalSummary,
-      tier: {
-        ...personalSummary.tier,
-        id: 'tier_payg',
-        displayName: 'Pay As You Go',
-        hasStripeMonthlyPriceId: true,
-      },
-    })
-    mockStripeCustomersRetrieve.mockResolvedValue({
-      id: 'cus_123',
-      invoice_settings: {
-        default_payment_method: 'pm_123',
-      },
-    })
-
-    const payload = await billing('user')
-    expect(payload.data.hasPaymentMethodOnFile).toBe(true)
-    expect(mockStripeCustomersRetrieve).toHaveBeenCalledWith('cus_123')
-  })
-
   it('keeps explicit organization billing access restricted to organization members', async () => {
     mockGetSession.mockResolvedValue(activeTeamSession)
-    memberRows = []
-
     const payload = await billing('organization', 403)
+    const [sql, params] = query.mock.calls[0]
+    expect(sql).toContain(
+      'from "member" where ("member"."organization_id" = $1 and "member"."user_id" = $2)'
+    )
+    expect(params).toEqual(['org-1', 'user-1', 1])
     expect(payload.error).toBe('Access denied - not a member of this organization')
+    expect(mockGetOrganizationBillingData).not.toHaveBeenCalled()
   })
 
   it('returns an explicit unsubscribed projection for an authorized organization', async () => {
     mockGetSession.mockResolvedValue({ user: { id: 'user-1' } })
-    memberRows = [{ role: 'owner' }]
+    query.mockResolvedValue({ rows: [['owner']] })
     mockGetOrganizationBillingData.mockResolvedValue({
       organizationId: 'org-1',
       organizationName: 'Acme',
       subscriptionTier: null,
       subscriptionStatus: null,
       seatPriceUsd: 0,
-      seatCount: null,
-      seatMaximum: null,
-      seatMode: null,
       totalSeats: 1,
-      usedSeats: 1,
       totalCurrentUsage: 0,
       totalUsageLimit: 0,
       warningThresholdPercent: 0,
@@ -215,7 +122,6 @@ describe('/api/billing route', () => {
       averageUsagePerMember: 0,
       billingPeriodStart: null,
       billingPeriodEnd: null,
-      billingBlocked: false,
       members: [],
     })
 
@@ -232,7 +138,7 @@ describe('/api/billing route', () => {
   it.each(['member', 'owner', 'admin'])(
     'limits individual billing details to the roster for ordinary members (viewer: %s)',
     async (role) => {
-      memberRows = [{ role }]
+      query.mockResolvedValue({ rows: [[role]] })
       const roster = [
         { userId: 'user-1', role, currentUsage: 8 },
         { userId: 'peer', role: 'member', currentUsage: 4 },
@@ -248,6 +154,7 @@ describe('/api/billing route', () => {
       }))
       mockGetOrganizationBillingData.mockResolvedValue({
         organizationId: 'org-1',
+        billingBlocked: true,
         subscriptionTier: { usageScope: 'individual' },
         totalCurrentUsage: 16,
         totalUsageLimit: 90,
@@ -256,7 +163,11 @@ describe('/api/billing route', () => {
 
       const { data, userRole } = await billing('organization')
       expect(userRole).toBe(role)
-      expect(data).toMatchObject({ totalCurrentUsage: 16, totalUsageLimit: 90 })
+      expect(data).toMatchObject({
+        billingBlocked: true,
+        totalCurrentUsage: 16,
+        totalUsageLimit: 90,
+      })
       expect(data.members.slice(0, 2)).toMatchObject(roster)
       expect(data.members.slice(2)).toEqual(
         role === 'member'
@@ -268,7 +179,7 @@ describe('/api/billing route', () => {
 
   it('returns organization-shaped billing data only for explicit organization context', async () => {
     mockGetSession.mockResolvedValue(activeTeamSession)
-    memberRows = [{ role: 'admin' }]
+    query.mockResolvedValue({ rows: [['admin']] })
     mockGetOrganizationBillingData.mockResolvedValue({
       organizationId: 'org-1',
       organizationName: 'Acme',
@@ -278,21 +189,16 @@ describe('/api/billing route', () => {
         status: 'archived',
         ownerType: 'organization',
         usageScope: 'pooled',
-        seatMode: 'adjustable',
         monthlyPriceUsd: 20,
-        seatCount: 3,
-        seatMaximum: 10,
         canEditUsageLimit: true,
         canConfigureSso: true,
         hasStripeMonthlyPriceId: true,
       },
       subscriptionStatus: 'active',
+      billingInterval: 'year',
+      cancelAtPeriodEnd: false,
       seatPriceUsd: 20,
-      seatCount: 3,
-      seatMaximum: 10,
-      seatMode: 'adjustable',
       totalSeats: 3,
-      usedSeats: 2,
       totalCurrentUsage: 12,
       totalUsageLimit: 90,
       warningThresholdPercent: 80,
@@ -300,7 +206,6 @@ describe('/api/billing route', () => {
       averageUsagePerMember: 6,
       billingPeriodStart: new Date('2026-04-01T00:00:00.000Z'),
       billingPeriodEnd: new Date('2026-05-01T00:00:00.000Z'),
-      billingBlocked: false,
       members: [
         {
           userId: 'user-1',
@@ -320,6 +225,7 @@ describe('/api/billing route', () => {
     const payload = await billing('organization')
     expect(payload.context).toBe('organization')
     expect(payload.userRole).toBe('admin')
+    expect(payload.data).toMatchObject({ billingInterval: 'year', cancelAtPeriodEnd: false })
     expect(payload.data.organizationId).toBe('org-1')
     expect(payload.data.subscriptionTier.ownerType).toBe('organization')
     expect(payload.data.subscriptionTier.status).toBe('archived')
@@ -327,13 +233,12 @@ describe('/api/billing route', () => {
     expect(payload.data.minimumUsageLimit).toBe(90)
     expect(payload.data.members[0].joinedAt).toBe('2026-04-01T00:00:00.000Z')
     expect(payload.data.members).toHaveLength(1)
-    expect(payload.data.usedSeats).toBe(2)
     expect(payload.data.totalSeats).toBe(3)
   })
 
   it('returns organization billing with billing disabled reflected in the payload', async () => {
     mockGetSession.mockResolvedValue(activeTeamSession)
-    memberRows = [{ role: 'admin' }]
+    query.mockResolvedValue({ rows: [['admin']] })
     mockGetBillingGateState.mockResolvedValueOnce({
       billingEnabled: false,
       stripeConfigured: false,
@@ -344,11 +249,7 @@ describe('/api/billing route', () => {
       subscriptionTier: null,
       subscriptionStatus: null,
       seatPriceUsd: null,
-      seatCount: 0,
-      seatMaximum: null,
-      seatMode: 'fixed',
       totalSeats: 0,
-      usedSeats: 0,
       totalCurrentUsage: 0,
       totalUsageLimit: Number.MAX_SAFE_INTEGER,
       warningThresholdPercent: 80,
@@ -356,7 +257,6 @@ describe('/api/billing route', () => {
       averageUsagePerMember: 0,
       billingPeriodStart: null,
       billingPeriodEnd: null,
-      billingBlocked: false,
       members: [],
     })
 

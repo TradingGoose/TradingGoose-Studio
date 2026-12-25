@@ -8,10 +8,13 @@ import {
   pendingExecution,
 } from '@tradinggoose/db/schema'
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
 import type { EmbeddingScope } from '@/lib/embeddings/utils'
-import { getSlotsForFieldType, type TAG_SLOT_CONFIG } from '@/lib/knowledge/consts'
+import { TAG_SLOTS, type TagSlot } from '@/lib/knowledge/consts'
 import { processDocument } from '@/lib/knowledge/documents/document-processor'
+import { getNextAvailableSlot } from '@/lib/knowledge/tags/service'
 import { createLogger } from '@/lib/logs/console/logger'
+import type { OrganizationTransaction } from '@/lib/organization/admission'
 import { checkKnowledgeBaseAccess } from '@/app/api/knowledge/utils'
 import {
   checkDocumentAttempt,
@@ -31,12 +34,13 @@ const LARGE_DOC_CONFIG = {
   MAX_CHUNKS_PER_DOCUMENT: 100000, // Maximum chunks allowed per document
 }
 
-type DocumentProcessingRequestPayload = Omit<DocumentProcessingPayload, 'userId' | 'workspaceId'>
+type DocumentProcessingRequestPayload = Omit<
+  DocumentProcessingPayload,
+  'userId' | 'workspaceId' | 'billingContext'
+>
 type DocumentDeletionTarget = {
   id: string
   knowledgeBaseId: string
-  fileUrl: string
-  fileSize: number
 }
 
 async function deleteQueuedDocumentExecutions(documentIds: string[]) {
@@ -54,7 +58,7 @@ async function deleteQueuedDocumentExecutions(documentIds: string[]) {
   )
 }
 
-async function getUnreferencedDocumentFileUrls(targets: DocumentDeletionTarget[]) {
+async function getUnreferencedDocumentFileUrls(targets: { fileUrl: string }[]) {
   const fileUrls = [
     ...new Set(
       targets
@@ -76,67 +80,49 @@ async function getUnreferencedDocumentFileUrls(targets: DocumentDeletionTarget[]
   return fileUrls.filter((fileUrl) => !stillReferenced.has(fileUrl))
 }
 
-async function decrementStorageUsageForDeletedDocuments(
-  targets: DocumentDeletionTarget[],
-  requestId: string
-) {
-  const sizesByKnowledgeBaseId = new Map<string, number>()
-
-  for (const target of targets) {
-    sizesByKnowledgeBaseId.set(
-      target.knowledgeBaseId,
-      (sizesByKnowledgeBaseId.get(target.knowledgeBaseId) ?? 0) + target.fileSize
-    )
-  }
-
-  for (const [knowledgeBaseId, totalSize] of sizesByKnowledgeBaseId) {
-    if (totalSize <= 0) continue
-
-    const [kb] = await db
-      .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
-      .from(knowledgeBase)
-      .where(eq(knowledgeBase.id, knowledgeBaseId))
-      .limit(1)
-
-    if (!kb) continue
-
-    try {
-      const { decrementStorageUsage } = await import('@/lib/billing/storage')
-      await decrementStorageUsage(kb.userId, totalSize, kb.workspaceId)
-      logger.info(`[${requestId}] Updated knowledge base owner storage usage for -${totalSize}`)
-    } catch (error) {
-      logger.error(`[${requestId}] Failed to update knowledge base owner storage usage:`, error)
-    }
-  }
+async function documentWorkspace(knowledgeBaseId: string, tx?: OrganizationTransaction) {
+  const query = (tx ?? db)
+    .select({ workspaceId: knowledgeBase.workspaceId })
+    .from(knowledgeBase)
+    .where(and(eq(knowledgeBase.id, knowledgeBaseId), isNull(knowledgeBase.deletedAt)))
+  const [base] = await (tx ? query.for('share') : query)
+  if (!base) throw new Error('Knowledge base not found')
+  return base.workspaceId
 }
 
-async function deleteDocumentTargets(targets: DocumentDeletionTarget[], requestId: string) {
+async function lockDocumentStorage(
+  tx: OrganizationTransaction,
+  workspaceId: string,
+  knowledgeBaseId: string
+) {
+  const track = await lockStorageWorkspace(tx, workspaceId)
+  // Recheck the live base after the workspace wait and hold it against soft deletion.
+  if ((await documentWorkspace(knowledgeBaseId, tx)) !== workspaceId)
+    throw new Error('Knowledge base workspace changed')
+  return track
+}
+
+async function deleteDocumentTargets(targets: DocumentDeletionTarget[]) {
   const targetIds = targets.map((target) => target.id)
+  const { knowledgeBaseId } = targets[0]
+  const workspaceId = await documentWorkspace(knowledgeBaseId)
   const deletedAt = new Date()
-
-  const result = await db.transaction(async (tx) => {
+  const deleted = await db.transaction(async (tx) => {
+    const track = await lockDocumentStorage(tx, workspaceId, knowledgeBaseId)
     await tx.delete(embedding).where(inArray(embedding.documentId, targetIds))
-
-    return tx
+    const rows = await tx
       .delete(document)
       .where(and(inArray(document.id, targetIds), isNull(document.deletedAt)))
-      .returning({ id: document.id })
-  })
-
-  const deletedIds = new Set(result.map((row) => row.id))
-  const deletedTargets = targets.filter((target) => deletedIds.has(target.id))
-  const fileUrlsToDelete = await getUnreferencedDocumentFileUrls(deletedTargets)
-  const storageUsageTargets = fileUrlsToDelete.flatMap((fileUrl) => {
-    const target = deletedTargets.find((target) => target.fileUrl === fileUrl)
-    return target ? [target] : []
+      .returning({ id: document.id, fileUrl: document.fileUrl, fileSize: document.fileSize })
+    // Transfers count each live document. Only physical cleanup depends on other references.
+    await track(-rows.reduce((sum, row) => sum + row.fileSize, 0))
+    return rows
   })
 
   const { deleteKnowledgeDocumentFiles } = await import('@/lib/knowledge/documents/storage')
-  await deleteKnowledgeDocumentFiles(fileUrlsToDelete)
-  await deleteQueuedDocumentExecutions([...deletedIds])
-  await decrementStorageUsageForDeletedDocuments(storageUsageTargets, requestId)
-
-  return result.map((row) => ({ ...row, deletedAt }))
+  await deleteKnowledgeDocumentFiles(await getUnreferencedDocumentFileUrls(deleted))
+  await deleteQueuedDocumentExecutions(deleted.map(({ id }) => id))
+  return deleted.map(({ id }) => ({ id, deletedAt }))
 }
 
 export interface DocumentData {
@@ -164,79 +150,51 @@ export interface DocumentTagData {
 /**
  * Process structured document tags and create tag definitions
  */
-export async function processDocumentTags(
+async function processDocumentTags(
+  tx: OrganizationTransaction,
   knowledgeBaseId: string,
-  tagData: DocumentTagData[],
-  requestId: string
-): Promise<Record<string, string | null>> {
-  const result: Record<string, string | null> = {}
-
-  const textSlots = getSlotsForFieldType('text')
-  textSlots.forEach((slot) => {
-    result[slot] = null
-  })
-
-  if (!Array.isArray(tagData) || tagData.length === 0) {
-    return result
-  }
-
-  try {
-    const existingDefinitions = await db
+  tagData: DocumentTagData[]
+) {
+  const result: Record<string, string> = {}
+  const read = () =>
+    tx
       .select()
       .from(knowledgeBaseTagDefinitions)
       .where(eq(knowledgeBaseTagDefinitions.knowledgeBaseId, knowledgeBaseId))
-
-    const existingByName = new Map(existingDefinitions.map((def) => [def.displayName, def]))
-    const existingBySlot = new Map(existingDefinitions.map((def) => [def.tagSlot as string, def]))
-
-    for (const tag of tagData) {
-      if (!tag.tagName?.trim() || !tag.value?.trim()) continue
-
-      const tagName = tag.tagName.trim()
-      const fieldType = tag.fieldType
-      const value = tag.value.trim()
-
-      let targetSlot: string | null = null
-
-      // Check if tag definition already exists
-      const existingDef = existingByName.get(tagName)
-      if (existingDef) {
-        targetSlot = existingDef.tagSlot
-      } else {
-        // Find next available slot using the tags service function
-        const { getNextAvailableSlot } = await import('@/lib/knowledge/tags/service')
-        targetSlot = await getNextAvailableSlot(knowledgeBaseId, fieldType, existingBySlot)
-
-        // Create new tag definition if we have a slot
-        if (targetSlot) {
-          const newDefinition = {
-            id: randomUUID(),
-            knowledgeBaseId,
-            tagSlot: targetSlot as (typeof TAG_SLOT_CONFIG.text.slots)[number],
-            displayName: tagName,
-            fieldType,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          }
-
-          await db.insert(knowledgeBaseTagDefinitions).values(newDefinition)
-          existingBySlot.set(targetSlot, newDefinition)
-
-          logger.info(`[${requestId}] Created tag definition: ${tagName} -> ${targetSlot}`)
-        }
-      }
-
-      // Assign value to the slot
-      if (targetSlot) {
-        result[targetSlot] = value
-      }
+  let definitions = await read()
+  for (const tag of tagData) {
+    if (typeof tag?.tagName !== 'string' || typeof tag.value !== 'string') continue
+    const displayName = tag.tagName.trim()
+    const value = tag.value.trim()
+    if (!displayName || !value) continue
+    const { fieldType } = tag
+    let definition = definitions.find((d) => d.displayName === displayName)
+    while (!definition) {
+      const slot = await getNextAvailableSlot(
+        knowledgeBaseId,
+        fieldType,
+        new Map(definitions.map((d) => [d.tagSlot, d]))
+      )
+      if (!slot) break
+      const [created] = await tx
+        .insert(knowledgeBaseTagDefinitions)
+        .values({
+          id: randomUUID(),
+          knowledgeBaseId,
+          tagSlot: slot as TagSlot,
+          displayName,
+          fieldType,
+        })
+        .onConflictDoNothing()
+        .returning()
+      // Another writer can claim the name or the slot. Read its committed assignment.
+      if (created) definitions.push(created)
+      else definitions = await read()
+      definition = definitions.find((d) => d.displayName === displayName)
     }
-
-    return result
-  } catch (error) {
-    logger.error(`[${requestId}] Error processing document tags:`, error)
-    return result
+    if (definition) result[definition.tagSlot] = value
   }
+  return result
 }
 
 /**
@@ -250,6 +208,7 @@ export async function processDocumentAsync(
   const { knowledgeBaseId, documentId, docData, processingOptions } = payload
   const scope: EmbeddingScope = {
     actorUserId: payload.userId,
+    billingContext: payload.billingContext,
     workspaceId: payload.workspaceId,
     signal,
     beforeRequest: () => checkDocumentAttempt(attempt),
@@ -506,33 +465,15 @@ export async function createDocumentRecords(
   }>,
   knowledgeBaseId: string,
   requestId: string,
-  userId?: string
+  userId: string
 ): Promise<DocumentData[]> {
-  // Check storage limits before creating documents
-  if (userId) {
-    const totalSize = documents.reduce((sum, doc) => sum + doc.fileSize, 0)
+  const workspaceId = await documentWorkspace(knowledgeBaseId)
+  const totalSize = documents.reduce((sum, doc) => sum + doc.fileSize, 0)
+  const quotaCheck = await checkStorageQuota(userId, totalSize, workspaceId)
+  if (!quotaCheck.allowed) throw new Error(quotaCheck.error || 'Storage limit exceeded')
 
-    // Get knowledge base owner
-    const kb = await db
-      .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
-      .from(knowledgeBase)
-      .where(eq(knowledgeBase.id, knowledgeBaseId))
-      .limit(1)
-
-    if (kb.length === 0) {
-      throw new Error('Knowledge base not found')
-    }
-
-    // Always meter the knowledge base owner
-    const { checkStorageQuota } = await import('@/lib/billing/storage')
-    const quotaCheck = await checkStorageQuota(kb[0].userId, totalSize, kb[0].workspaceId)
-
-    if (!quotaCheck.allowed) {
-      throw new Error(quotaCheck.error || 'Storage limit exceeded')
-    }
-  }
-
-  return await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
+    const track = await lockDocumentStorage(tx, workspaceId, knowledgeBaseId)
     const now = new Date()
     const documentRecords = []
     const returnData: DocumentData[] = []
@@ -540,66 +481,40 @@ export async function createDocumentRecords(
     for (const docData of documents) {
       const documentId = randomUUID()
 
-      let processedTags: Record<string, string | null> = {
-        tag1: null,
-        tag2: null,
-        tag3: null,
-        tag4: null,
-        tag5: null,
-        tag6: null,
-        tag7: null,
-      }
-
+      let tagData: unknown
       if (docData.documentTagsData) {
         try {
-          const tagData = JSON.parse(docData.documentTagsData)
-          if (Array.isArray(tagData)) {
-            processedTags = await processDocumentTags(knowledgeBaseId, tagData, requestId)
-          }
+          tagData = JSON.parse(docData.documentTagsData)
         } catch (error) {
           logger.warn(`[${requestId}] Failed to parse documentTagsData for bulk document:`, error)
         }
       }
+      const processedTags =
+        Array.isArray(tagData) && tagData.length
+          ? await processDocumentTags(tx, knowledgeBaseId, tagData)
+          : {}
 
-      const newDocument = {
-        id: documentId,
-        knowledgeBaseId,
+      const tags: Partial<Record<TagSlot, string | null>> = {}
+      for (const slot of TAG_SLOTS) tags[slot] = processedTags[slot] || docData[slot] || null
+      const fields = {
         filename: docData.filename,
         fileUrl: docData.fileUrl,
         fileSize: docData.fileSize,
         mimeType: docData.mimeType,
+        uploadedAt: now,
+        ...tags,
+      }
+      documentRecords.push({
+        ...fields,
+        id: documentId,
+        knowledgeBaseId,
         chunkCount: 0,
         tokenCount: 0,
         characterCount: 0,
         processingStatus: 'pending' as const,
         enabled: true,
-        uploadedAt: now,
-        // Use processed tags if available, otherwise fall back to individual tag fields
-        tag1: processedTags.tag1 || docData.tag1 || null,
-        tag2: processedTags.tag2 || docData.tag2 || null,
-        tag3: processedTags.tag3 || docData.tag3 || null,
-        tag4: processedTags.tag4 || docData.tag4 || null,
-        tag5: processedTags.tag5 || docData.tag5 || null,
-        tag6: processedTags.tag6 || docData.tag6 || null,
-        tag7: processedTags.tag7 || docData.tag7 || null,
-      }
-
-      documentRecords.push(newDocument)
-      returnData.push({
-        documentId,
-        filename: docData.filename,
-        fileUrl: docData.fileUrl,
-        fileSize: docData.fileSize,
-        mimeType: docData.mimeType,
-        uploadedAt: now,
-        tag1: newDocument.tag1,
-        tag2: newDocument.tag2,
-        tag3: newDocument.tag3,
-        tag4: newDocument.tag4,
-        tag5: newDocument.tag5,
-        tag6: newDocument.tag6,
-        tag7: newDocument.tag7,
       })
+      returnData.push({ documentId, ...fields })
     }
 
     if (documentRecords.length > 0) {
@@ -608,33 +523,7 @@ export async function createDocumentRecords(
         `[${requestId}] Bulk created ${documentRecords.length} document records in knowledge base ${knowledgeBaseId}`
       )
 
-      // Increment storage usage tracking
-      if (userId) {
-        const totalSize = documents.reduce((sum, doc) => sum + doc.fileSize, 0)
-
-        // Get knowledge base owner
-        const kb = await db
-          .select({ userId: knowledgeBase.userId, workspaceId: knowledgeBase.workspaceId })
-          .from(knowledgeBase)
-          .where(eq(knowledgeBase.id, knowledgeBaseId))
-          .limit(1)
-
-        if (kb.length > 0) {
-          // Always meter the knowledge base owner
-          try {
-            const { incrementStorageUsage } = await import('@/lib/billing/storage')
-            await incrementStorageUsage(kb[0].userId, totalSize, kb[0].workspaceId)
-            logger.info(
-              `[${requestId}] Updated knowledge base owner storage usage for ${totalSize} bytes`
-            )
-          } catch (error) {
-            logger.error(
-              `[${requestId}] Failed to update knowledge base owner storage usage:`,
-              error
-            )
-          }
-        }
-      }
+      await track(totalSize)
     }
 
     return returnData
@@ -843,8 +732,6 @@ export async function bulkDocumentOperation(
       id: document.id,
       knowledgeBaseId: document.knowledgeBaseId,
       enabled: document.enabled,
-      fileUrl: document.fileUrl,
-      fileSize: document.fileSize,
     })
     .from(document)
     .where(
@@ -872,7 +759,7 @@ export async function bulkDocumentOperation(
   }>
 
   if (operation === 'delete') {
-    updateResult = await deleteDocumentTargets(documentsToUpdate, requestId)
+    updateResult = await deleteDocumentTargets(documentsToUpdate)
   } else {
     // Handle bulk enable/disable
     const enabled = operation === 'enable'
@@ -1108,8 +995,6 @@ export async function deleteDocument(
     .select({
       id: document.id,
       knowledgeBaseId: document.knowledgeBaseId,
-      fileUrl: document.fileUrl,
-      fileSize: document.fileSize,
     })
     .from(document)
     .where(and(eq(document.id, documentId), isNull(document.deletedAt)))
@@ -1119,7 +1004,7 @@ export async function deleteDocument(
     throw new Error(`Document ${documentId} not found`)
   }
 
-  await deleteDocumentTargets([documentToDelete], requestId)
+  await deleteDocumentTargets([documentToDelete])
 
   logger.info(`[${requestId}] Document deleted: ${documentId}`)
 

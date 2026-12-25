@@ -1,17 +1,21 @@
 import { aborted } from 'node:util'
 import { db } from '@tradinggoose/db'
 import { workflowExecutionLogs } from '@tradinggoose/db/schema'
-import { AbortTaskRunError, timeout, wait } from '@trigger.dev/sdk'
+import { AbortTaskRunError, retry, timeout, wait } from '@trigger.dev/sdk'
 import { and, eq } from 'drizzle-orm'
+import { admittedWorkflow, type WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import {
   type BackgroundExecutionTaskPayload,
   waitForBackgroundExecution,
 } from '@/lib/execution/background-execution'
 import {
+  closeFailedWorkflowAttempts,
   finalizeCancelledPendingWorkflow,
   finishTriggerDocumentRecovery,
   getProcessingPendingExecution,
+  hasWorkflowSettlementReceipt,
   isWorkflowPendingExecution,
+  isWorkflowProcessExit,
   listChildPendingWorkflowExecutions,
   PENDING_EXECUTION_CANCELLATION_ERROR,
   PENDING_EXECUTION_FAILURE_ERROR,
@@ -78,6 +82,14 @@ function getWorkflowState(row: Pick<PendingExecutionClaim, 'payload'>): Workflow
   }
 }
 
+function workflowAdmission(row: Pick<PendingExecutionClaim, 'userId' | 'payload'>, id: string) {
+  return {
+    id,
+    userId: row.userId,
+    context: row.payload.billingContext as WorkspaceBillingContext | null,
+  }
+}
+
 export async function executePendingExecutionRun(
   payload: Exclude<BackgroundExecutionTaskPayload, { executionType: 'copilot' }>,
   signal?: AbortSignal,
@@ -94,13 +106,17 @@ export async function executePendingExecutionRun(
   if (!(await recoverPendingExecutionCheckpoint(row))) {
     if (typeof row.payload.cancelRequestedAt === 'string' && isWorkflowPendingExecution(row))
       throw new Error(PENDING_EXECUTION_CANCELLATION_ERROR)
-    if (
-      row.executionType === 'document' &&
-      ((row.billingScopeType === 'local') !== Boolean(localDocumentNonce) ||
-        row.payload.localDocumentNonce !== localDocumentNonce)
-    )
-      throw new Error('Document execution owner differs')
-    await executeBackgroundExecution(row, signal, localDocumentNonce)
+    const dispatch = () => executeBackgroundExecution(row, signal, localDocumentNonce)
+    if (row.executionType === 'document') {
+      if (
+        (row.billingScopeType === 'local') !== Boolean(localDocumentNonce) ||
+        row.payload.localDocumentNonce !== localDocumentNonce
+      )
+        throw new Error('Document execution owner differs')
+      await dispatch()
+    } else {
+      await admittedWorkflow.run(workflowAdmission(row, row.id), dispatch)
+    }
     if (isWorkflowPendingExecution(row)) {
       const { reconcileWorkflowCheckpointChildren } = await import(
         '@/lib/workflows/human-in-the-loop/service'
@@ -116,12 +132,7 @@ export async function executePendingExecutionRun(
   return { success: true, pendingExecutionId: row.id }
 }
 
-function isMaxDurationError(error: unknown) {
-  return error instanceof Error && error.name === 'MAX_DURATION_EXCEEDED'
-}
-
 function getPendingExecutionFailureMessage(error: unknown) {
-  if (isMaxDurationError(error)) return PENDING_EXECUTION_TIME_LIMIT_ERROR
   if (isRecord(error) && typeof error.message === 'string' && error.message.length > 0) {
     return error.message
   }
@@ -131,14 +142,42 @@ function getPendingExecutionFailureMessage(error: unknown) {
 export async function finalizePendingExecutionRunFailure(
   payload: Pick<PendingExecutionTaskPayload, 'pendingExecutionId' | 'executionMaxDuration'>,
   error: unknown,
-  startedAt: number
+  startedAt: number,
+  childRunId?: string
 ) {
   const row = await getProcessingPendingExecution(payload.pendingExecutionId)
   if (!row) return
 
-  const message = getPendingExecutionFailureMessage(error)
+  // triggerAndWait reconstructs both application and internal errors with the same name.
+  const workflow = isWorkflowPendingExecution(row) && row.billingScopeType !== 'local'
+  let exited = false
+  if (
+    workflow &&
+    childRunId &&
+    error instanceof Error &&
+    isWorkflowProcessExit(error.name, error.message)
+  ) {
+    // Trigger can clear a failed child's idempotency key. Retry only its result lookup.
+    try {
+      exited = await retry.onThrow(async () => {
+        const verified = await hasWorkflowSettlementReceipt(
+          { id: childRunId, exitCode: error.name },
+          row
+        )
+        if (verified === undefined) throw new Error('Trigger workload result unavailable')
+        return verified
+      }, {})
+    } catch (cause) {
+      throw new AbortTaskRunError(getPendingExecutionFailureMessage(cause))
+    }
+  }
+  const timedOut =
+    (!workflow || exited) && error instanceof Error && error.name === 'MAX_DURATION_EXCEEDED'
+  const message = timedOut
+    ? PENDING_EXECUTION_TIME_LIMIT_ERROR
+    : getPendingExecutionFailureMessage(error)
   const durationMs =
-    isMaxDurationError(error) &&
+    timedOut &&
     payload.executionMaxDuration !== undefined &&
     payload.executionMaxDuration !== timeout.None
       ? payload.executionMaxDuration * 1_000
@@ -149,7 +188,8 @@ export async function finalizePendingExecutionRunFailure(
     workflowId: row.workflowId,
     error,
   })
-  if ((await finalizePendingExecutionFailure(row, message, durationMs)) === true) return undefined
+  if ((await finalizePendingExecutionFailure(row, message, durationMs, exited)) === true)
+    return undefined
   return message
 }
 
@@ -220,7 +260,7 @@ export async function executePendingExecution(
 
   const failureMessage = result.ok
     ? undefined
-    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt)
+    : await finalizePendingExecutionRunFailure(payload, result.error, startedAt, result.id)
   await wakePendingExecutionUntilSuccessful(payload)
   if (failureMessage) throw new AbortTaskRunError(failureMessage)
   return result.ok ? result.output : { success: true, skipped: 'not_processing' as const }
@@ -312,13 +352,16 @@ export async function terminalizeWorkflowExecution(
   if (!existingLog) {
     const triggerData = isRecord(row.payload.triggerData) ? row.payload.triggerData : undefined
     const metadata = isRecord(row.payload.metadata) ? row.payload.metadata : undefined
-    await loggingSession.start({
+    const start = {
       userId: row.userId,
       workspaceId: row.workspaceId,
       workflowState: getWorkflowState(row),
       billable,
       triggerData: metadata ? { ...(triggerData ?? {}), queuedExecution: metadata } : triggerData,
-    })
+    }
+    await admittedWorkflow.run(workflowAdmission(row, executionId), () =>
+      loggingSession.start(start)
+    )
   }
 
   await loggingSession.complete({
@@ -415,7 +458,8 @@ async function recoverPendingExecutionCheckpoint(row: PendingExecutionClaim) {
 export async function finalizePendingExecutionFailure(
   row: PendingExecutionClaim,
   message: string,
-  durationMs: number
+  durationMs: number,
+  workflowDrained = false
 ) {
   if (row.executionType === 'document') {
     const { failDocumentAttempt } = await import('@/lib/knowledge/documents/claim')
@@ -423,6 +467,10 @@ export async function finalizePendingExecutionFailure(
       ? ('retired' as const)
       : undefined
   }
+  const executionId =
+    typeof row.payload.resumeExecutionId === 'string' ? row.payload.resumeExecutionId : row.id
+  if (workflowDrained && row.billingScopeType !== 'local' && isWorkflowPendingExecution(row))
+    await closeFailedWorkflowAttempts(executionId, row.id)
   if (await recoverPendingExecutionCheckpoint(row)) {
     await settlePendingExecutionOwner(row, { wake: false })
     return true
@@ -430,9 +478,7 @@ export async function finalizePendingExecutionFailure(
 
   if (isWorkflowPendingExecution(row)) {
     await terminalizeWorkflowExecution(row, durationMs, message)
-    await cancelPendingExecutionDescendants(
-      typeof row.payload.resumeExecutionId === 'string' ? row.payload.resumeExecutionId : row.id
-    )
+    await cancelPendingExecutionDescendants(executionId)
   }
   await settlePendingExecutionOwner(row, { wake: false })
 }
