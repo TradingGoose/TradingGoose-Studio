@@ -126,9 +126,6 @@ vi.mock('@/tools/utils', () => ({ getTool: vi.fn() }))
 vi.mock('@/executor/handlers/agent/skills-resolver', () => ({
   resolveSkillMetadata: vi.fn(async () => []),
 }))
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
-}))
 
 const usage = { inputTokens: 2, outputTokens: 3, totalTokens: 5 }
 const schema = {
@@ -1868,9 +1865,57 @@ describe('native forced sequence failures and completion accounting', () => {
   })
 })
 
-describe('native history for repeated workflow Agents', () => {
+describe('native history for workflow Agents', () => {
   const flatten = (spans: TraceSpan[]): TraceSpan[] =>
     spans.flatMap((span) => [span, ...flatten(span.children ?? [])])
+
+  it.each(['account', 'byok'])(
+    'keeps %s history on the Agent when a Condition forwards its answer',
+    async (funding) => {
+      const workflow = createMinimalWorkflow()
+      const agent = workflow.blocks[1]
+      agent.metadata!.id = 'agent'
+      const apiKey = funding === 'byok' ? 'caller-key' : undefined
+      agent.config.params = { model: 'openai/gpt-5', apiKey, userPrompt: 'Reply' }
+      const conditions = [
+        { id: 'reply', title: 'if', value: 'context.content === "Native response"' },
+      ]
+      workflow.blocks.push(
+        {
+          ...agent,
+          id: 'condition',
+          metadata: { id: 'condition' },
+          inputs: { conditions: 'json' },
+          config: { tool: 'condition', params: { conditions } },
+        },
+        {
+          ...agent,
+          id: 'response',
+          metadata: { id: 'response' },
+          config: { tool: 'response', params: {} },
+        }
+      )
+      workflow.connections.push(
+        { source: agent.id, target: 'condition' },
+        { source: 'condition', target: 'response', sourceHandle: 'condition-reply' }
+      )
+      const scope = context()
+      const result = await new Executor({ workflow, contextExtensions: scope }).execute(
+        scope.workflowId,
+        'trigger'
+      )
+      expect(result.success, result.error).toBe(true)
+      expect(state.finance).toHaveBeenCalledWith(expect.objectContaining({ funding }))
+      const spans = flatten(buildTraceSpans(result).traceSpans)
+      expect(spans.find((span) => span.type === 'agent')?.inference?.history).toBeDefined()
+      const condition = spans.find((span) => span.type === 'condition')
+      expect(condition?.output).toMatchObject({
+        content: 'Native response',
+        selectedOption: 'reply',
+      })
+      expect(condition?.inference).toBeUndefined()
+    }
+  )
 
   it.each([
     ['parallel', false],
