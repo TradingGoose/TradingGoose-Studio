@@ -1879,8 +1879,8 @@ export class Executor {
       if (
         rawOutput &&
         typeof rawOutput === 'object' &&
-        !getInferenceFacts(rawOutput) &&
         'stream' in rawOutput &&
+        rawOutput.stream instanceof ReadableStream &&
         'execution' in rawOutput
       ) {
         const streamingExec = rawOutput as StreamingExecution

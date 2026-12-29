@@ -1865,6 +1865,33 @@ describe('native forced sequence failures and completion accounting', () => {
   })
 })
 
+function createAgentConditionWorkflow(value: string) {
+  const workflow = createMinimalWorkflow()
+  const agent = workflow.blocks[1]
+  agent.metadata!.id = 'agent'
+  const conditions = [{ id: 'reply', title: 'if', value }]
+  workflow.blocks.push(
+    {
+      ...agent,
+      id: 'condition',
+      metadata: { id: 'condition' },
+      inputs: { conditions: 'json' },
+      config: { tool: 'condition', params: { conditions } },
+    },
+    {
+      ...agent,
+      id: 'response',
+      metadata: { id: 'response' },
+      config: { tool: 'response', params: {} },
+    }
+  )
+  workflow.connections.push(
+    { source: agent.id, target: 'condition' },
+    { source: 'condition', target: 'response', sourceHandle: 'condition-reply' }
+  )
+  return workflow
+}
+
 describe('native history for workflow Agents', () => {
   const flatten = (spans: TraceSpan[]): TraceSpan[] =>
     spans.flatMap((span) => [span, ...flatten(span.children ?? [])])
@@ -1872,33 +1899,9 @@ describe('native history for workflow Agents', () => {
   it.each(['account', 'byok'])(
     'keeps %s history on the Agent when a Condition forwards its answer',
     async (funding) => {
-      const workflow = createMinimalWorkflow()
-      const agent = workflow.blocks[1]
-      agent.metadata!.id = 'agent'
+      const workflow = createAgentConditionWorkflow('context.content === "Native response"')
       const apiKey = funding === 'byok' ? 'caller-key' : undefined
-      agent.config.params = { model: 'openai/gpt-5', apiKey, userPrompt: 'Reply' }
-      const conditions = [
-        { id: 'reply', title: 'if', value: 'context.content === "Native response"' },
-      ]
-      workflow.blocks.push(
-        {
-          ...agent,
-          id: 'condition',
-          metadata: { id: 'condition' },
-          inputs: { conditions: 'json' },
-          config: { tool: 'condition', params: { conditions } },
-        },
-        {
-          ...agent,
-          id: 'response',
-          metadata: { id: 'response' },
-          config: { tool: 'response', params: {} },
-        }
-      )
-      workflow.connections.push(
-        { source: agent.id, target: 'condition' },
-        { source: 'condition', target: 'response', sourceHandle: 'condition-reply' }
-      )
+      workflow.blocks[1].config.params = { model: 'openai/gpt-5', apiKey, userPrompt: 'Reply' }
       const scope = context()
       const result = await new Executor({ workflow, contextExtensions: scope }).execute(
         scope.workflowId,
@@ -2266,7 +2269,7 @@ it('propagates a failed inference tool callback to the native loop', async () =>
 })
 
 it.each([false, true])(
-  'keeps structured error/stream/execution and accounting roots through actual executor (stream=%s)',
+  'keeps structured error/stream/execution and accounting fields through a Condition (stream=%s)',
   async (stream) => {
     const business = {
       model: 'Corolla',
@@ -2282,8 +2285,7 @@ it.each([false, true])(
       execution: { success: false },
     }
     state.model = fixture(JSON.stringify(business))
-    const workflow = createMinimalWorkflow()
-    workflow.blocks[1].metadata!.id = 'agent'
+    const workflow = createAgentConditionWorkflow('context.stream === "ordinary data"')
     workflow.blocks[1].config = {
       tool: 'llm_chat',
       params: {
@@ -2335,7 +2337,7 @@ it.each([false, true])(
       },
     })
     const result = await executor.execute('workflow-1', 'trigger')
-    expect(result.success).toBe(true)
+    expect(result.success, result.error).toBe(true)
     const log = result.logs!.find(({ blockId }) => blockId === 'block1')!
     expect(log.success).toBe(true)
     expect(JSON.parse(JSON.stringify(log.output))).toEqual(business)
@@ -2344,6 +2346,9 @@ it.each([false, true])(
       tokens: { total: 5 },
       cost: { status: 'unavailable' },
     })
+    const condition = result.logs!.find(({ blockId }) => blockId === 'condition')
+    expect(condition?.output).toMatchObject({ ...business, selectedOption: 'reply' })
+    expect(condition?.inference).toBeUndefined()
   }
 )
 
