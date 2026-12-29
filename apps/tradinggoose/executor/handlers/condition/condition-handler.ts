@@ -1,9 +1,8 @@
 import { createLogger } from '@/lib/logs/console/logger'
-import type { BlockOutput } from '@/blocks/types'
 import { BlockType } from '@/executor/consts'
 import type { PathTracker } from '@/executor/path/path'
 import type { InputResolver } from '@/executor/resolver/resolver'
-import type { BlockHandler, ExecutionContext } from '@/executor/types'
+import type { BlockHandler, ExecutionContext, NormalizedBlockOutput } from '@/executor/types'
 import type { SerializedBlock } from '@/serializer/types'
 
 const logger = createLogger('ConditionBlockHandler')
@@ -80,7 +79,7 @@ export class ConditionBlockHandler implements BlockHandler {
     block: SerializedBlock,
     inputs: Record<string, any>,
     context: ExecutionContext
-  ): Promise<BlockOutput> {
+  ): Promise<NormalizedBlockOutput> {
     logger.info(`Executing condition block: ${block.id}`, {
       // Log raw inputs before parsing
       rawConditionsInput: inputs.conditions,
@@ -106,11 +105,10 @@ export class ConditionBlockHandler implements BlockHandler {
       (conn) => conn.target === block.id
     )?.source
 
-    const sourceOutput = sourceBlockId ? context.blockStates.get(sourceBlockId)?.output : undefined
-
-    const evalContext = {
-      ...(typeof sourceOutput === 'object' && sourceOutput !== null ? sourceOutput : {}),
-    }
+    const source = sourceBlockId ? context.blockStates.get(sourceBlockId)?.output : undefined
+    // Object spread would also forward the source block's private inference symbol.
+    const sourceOutput = Object.fromEntries(Object.entries(source ?? {}))
+    const evalContext = { ...sourceOutput }
     logger.info('Base eval context:', JSON.stringify(evalContext, null, 2))
 
     // Get outgoing connections
@@ -180,7 +178,7 @@ export class ConditionBlockHandler implements BlockHandler {
           selectedCondition = elseCondition
         } else {
           return {
-            ...((sourceOutput as any) || {}),
+            ...sourceOutput,
             conditionResult: false,
             selectedPath: null,
             selectedOption: null,
@@ -188,7 +186,7 @@ export class ConditionBlockHandler implements BlockHandler {
         }
       } else {
         return {
-          ...((sourceOutput as any) || {}),
+          ...sourceOutput,
           conditionResult: false,
           selectedPath: null,
           selectedOption: null,
@@ -213,7 +211,7 @@ export class ConditionBlockHandler implements BlockHandler {
 
     // Return output, preserving source output structure if possible
     return {
-      ...((sourceOutput as any) || {}), // Keep original fields if they exist
+      ...sourceOutput,
       conditionResult: true, // Indicate a path was successfully chosen
       selectedPath: {
         blockId: targetBlock.id,

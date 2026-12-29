@@ -1,6 +1,6 @@
 import type { TraceSpan } from '@/lib/logs/types'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
-import { isWorkflowBlockType } from '@/executor/consts'
+import { BlockType, isWorkflowBlockType } from '@/executor/consts'
 import {
   type NativeHistoryMessage,
   type NativeMessageScope,
@@ -46,7 +46,7 @@ export async function attachAgentHistory<T extends ExecutionLog>(
   const visit = async (span: TraceSpan): Promise<TraceSpan> => {
     // A child workflow owns its own execution log and native conversation scope.
     if (span.blockId && isWorkflowBlockType(span.type)) return span
-    const history = span.inference?.history
+    const history = span.type === BlockType.AGENT ? span.inference?.history : undefined
     let agentHistory: NativeHistoryMessage[] | undefined
     let systemMessages: unknown
     if (history) {

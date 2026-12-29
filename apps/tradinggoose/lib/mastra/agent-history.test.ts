@@ -18,7 +18,7 @@ const log = () => ({
   executionId: 'execution',
   executionData: {
     traceSpans: [
-      { id: 'block', blockId: 'block', inference: { history }, input: {}, children: [] },
+      { id: 'block', type: 'agent', blockId: 'block', inference: { history }, input: {} },
     ],
   },
 })
@@ -57,13 +57,23 @@ beforeEach(async () => {
     hasMore: false,
   })
 })
-it('returns the official persisted messages and selected instructions for authorized details', async () => {
-  const result = await attachAgentHistory(log(), 'actor')
+it('loads messages and instructions only for the Agent when a saved Condition copied its history', async () => {
+  const row = log()
+  row.executionData.traceSpans.push({
+    ...row.executionData.traceSpans[0],
+    id: 'branch',
+    type: 'condition',
+    blockId: 'condition',
+  })
+  const result = await attachAgentHistory(row, 'actor')
   expect(result.executionData.traceSpans[0]).toMatchObject({
     agentHistory: [{ id: 'message', parts: [{ type: 'text', text: 'Exact reply' }] }],
     input: { systemMessages: [{ role: 'system', content: 'Policy' }] },
   })
   expect(fixture.access).toHaveBeenCalledTimes(2)
+  expect(fixture.thread).toHaveBeenCalledOnce()
+  expect(result.executionData.traceSpans[1]).not.toHaveProperty('agentHistory')
+  expect(result.executionData.traceSpans[1].input).toEqual({})
 })
 it('rejects cross-execution native references before reading any messages', async () => {
   const row = log()
