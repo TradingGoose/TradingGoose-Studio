@@ -5,77 +5,8 @@ import { type BetterAuthOptions, betterAuth } from 'better-auth'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { getAuthTables } from 'better-auth/db'
 import { testUtils } from 'better-auth/plugins'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { bindEmailChangeUpdate } from '@/lib/auth/email-change'
-
-it('checks out the selected organization seats using the user Stripe customer', async () => {
-  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
-  const { auth: appAuth } = await import('@/lib/auth')
-  customer.create.mockResolvedValue({ id: 'customer-1' })
-  checkoutCreate.mockResolvedValue({
-    id: 'checkout-1',
-    url: 'https://checkout.stripe.test/session',
-  })
-
-  const auth = betterAuth({
-    ...appAuth.options,
-    database: undefined,
-    secret: 'test-secret-that-is-long-enough-for-better-auth',
-    plugins: [...appAuth.options.plugins, testUtils()],
-  })
-  const context = await auth.$context
-  const testUser = context.test.createUser({ id: 'user-1' })
-  await context.test.saveUser(testUser)
-  const { headers } = await context.test.login({ userId: testUser.id })
-
-  await expect(
-    auth.api.upgradeSubscription({
-      headers,
-      body: {
-        plan: 'team',
-        referenceId: 'organization-1',
-        seats: 7,
-        successUrl: '/billing/success',
-        cancelUrl: '/billing',
-        disableRedirect: true,
-      },
-    })
-  ).resolves.toMatchObject({
-    url: 'https://checkout.stripe.test/session',
-    redirect: false,
-  })
-
-  await expect(
-    context.adapter.findOne({
-      model: 'user',
-      where: [{ field: 'id', value: testUser.id }],
-    })
-  ).resolves.toMatchObject({ stripeCustomerId: 'customer-1' })
-  await expect(
-    context.adapter.findOne({
-      model: 'subscription',
-      where: [{ field: 'referenceId', value: 'organization-1' }],
-    })
-  ).resolves.toMatchObject({
-    referenceId: 'organization-1',
-    stripeCustomerId: 'customer-1',
-    seats: 7,
-  })
-  expect(customer.create).toHaveBeenCalledWith(
-    expect.objectContaining({
-      metadata: expect.objectContaining({ customerType: 'user', userId: testUser.id }),
-    })
-  )
-  expect(checkoutCreate).toHaveBeenCalledWith(
-    expect.objectContaining({
-      customer: 'customer-1',
-      client_reference_id: 'organization-1',
-      line_items: [{ price: 'price-team', quantity: 7 }],
-      allow_promotion_codes: true,
-    }),
-    undefined
-  )
-})
 
 const accountMail = vi.hoisted(() =>
   vi.fn(async (_message: { to: string; text: string; subject: string }) => ({ success: true }))
@@ -86,46 +17,36 @@ const customer = vi.hoisted(() => ({
   retrieve: vi.fn(),
   update: vi.fn(),
 }))
-const checkoutCreate = vi.hoisted(() => vi.fn())
-
-vi.mock('@/lib/billing/authorization', () => ({
-  authorizeSubscriptionReference: (_userId: string, { referenceId }: { referenceId: string }) =>
-    referenceId === 'organization-1',
-}))
-vi.mock('@/lib/billing/plans', () => ({
-  getBetterAuthPlansConfig: () => [{ name: 'team', priceId: 'price-team' }],
-}))
-vi.mock('@/lib/system-settings/service', () => ({
-  getResolvedSystemSettings: () => ({ allowPromotionCodes: true }),
-}))
-
 vi.mock('@/lib/email/mailer', () => ({
   sendEmail: accountMail,
   addVerifiedUserEmailToAudience: vi.fn(),
 }))
 vi.mock('@/lib/email/locale', () => ({ resolveEmailLocale: vi.fn().mockResolvedValue('en') }))
-vi.mock('@/lib/system-services/stripe-runtime', () => ({
-  createStripeClientProxy: () => ({
-    customers: customer,
-    subscriptions: { list: vi.fn().mockResolvedValue({ data: [] }) },
-    checkout: { sessions: { create: checkoutCreate } },
-  }),
-  hasStripeSecretKey: () => false,
-  getStripeServiceConfig: () => ({}),
+vi.mock('stripe', () => ({
+  default: class {
+    customers = customer
+  },
 }))
 vi.mock('@/lib/registration/service', () => ({
   getRegistrationEligibility: () => ({ allowed: true }),
   markWaitlistEntrySignedUp: vi.fn(),
 }))
 vi.mock('@/lib/workspaces/service', () => ({ createDefaultWorkspaceForUser: vi.fn() }))
-vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
-vi.mock('@/lib/billing/settings', () => ({
-  getBillingGateState: () => ({ billingEnabled: false }),
+const getBillingGateState = vi.hoisted(() => vi.fn(() => ({ billingEnabled: false })))
+const ensureDefaultUserSubscription = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/billing/settings', () => ({ getBillingGateState }))
+vi.mock('@/lib/billing/core/subscription', async (original) => ({
+  ...(await original<object>()),
+  ensureDefaultUserSubscription,
 }))
 vi.mock('@/lib/env', async (original) => ({
   ...(await original<typeof import('@/lib/env')>()),
   env: process.env,
 }))
+
+beforeEach(() => {
+  vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_signup')
+})
 
 afterEach(() => {
   vi.doUnmock('@/lib/auth')
@@ -142,6 +63,14 @@ function cookies(response: Response) {
 
 async function accountVerificationFixture(verifySignup: boolean) {
   vi.resetModules()
+  const emails = new Map<string, string>()
+  customer.create.mockImplementation(async ({ email, metadata }) => {
+    const id = `cus_${metadata.userId}`
+    emails.set(id, email)
+    return { id, email }
+  })
+  customer.retrieve.mockImplementation(async (id) => ({ id, email: emails.get(id) }))
+  customer.update.mockImplementation(async (id, { email }) => emails.set(id, email))
   vi.stubEnv('EMAIL_VERIFICATION_ENABLED', String(verifySignup))
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost:3000')
   vi.stubEnv('BETTER_AUTH_SECRET', 'disposable-auth-handler-fixture-at-least-32-characters')
@@ -215,9 +144,36 @@ it('requires a valid username before creating a password user', async () => {
     expect(await adapter.findMany({ model })).toHaveLength(0)
   }
   expect(accountMail).not.toHaveBeenCalled()
-  expect((await post('/sign-up/email', { ...signup, username: 'Owner_Name' })).status).toBe(200)
-  expect(await adapter.findMany({ model: 'user' })).toMatchObject([{ username: 'owner_name' }])
+  expect(customer.create).not.toHaveBeenCalled()
 })
+
+it.each([true, false])(
+  'links the native signup Customer with Studio billing %s',
+  async (billingEnabled) => {
+    const { post, adapter } = await accountVerificationFixture(true)
+    getBillingGateState.mockReturnValueOnce({ billingEnabled })
+    const email = 'old@example.com'
+    const response = await post('/sign-up/email', {
+      name: 'Owner',
+      username: 'Owner_Name',
+      email,
+      password: 'owner-password',
+    })
+    expect(response.status).toBe(200)
+    const { user } = await response.json()
+    expect(customer.create).toHaveBeenCalledExactlyOnceWith({
+      email,
+      name: 'Owner',
+      metadata: { userId: user.id, customerType: 'user' },
+    })
+    expect(await adapter.findMany({ model: 'user' })).toMatchObject([
+      { id: user.id, username: 'owner_name', stripeCustomerId: `cus_${user.id}` },
+    ])
+    if (billingEnabled)
+      expect(ensureDefaultUserSubscription).toHaveBeenCalledExactlyOnceWith(user.id)
+    else expect(ensureDefaultUserSubscription).not.toHaveBeenCalled()
+  }
+)
 
 it('requires a fresh current-mailbox link after failed target delivery', async () => {
   const { post, adapter } = await accountVerificationFixture(false)
@@ -273,9 +229,7 @@ it('rejects pending and in-flight confirmations after another mailbox change', a
   })
   const { user } = await signup.json()
   const cookie = cookies(signup)
-  customer.retrieve.mockResolvedValue({ id: 'cus_owner', email })
   const where = [{ field: 'id', value: user.id }]
-  await adapter.update({ model: 'user', where, update: { stripeCustomerId: 'cus_owner' } })
   async function challenge(currentEmail: string, newEmail: string) {
     expect((await post('/request-email-change-link', { accountId: user.id }, cookie)).status).toBe(
       204
@@ -318,7 +272,9 @@ it('rejects pending and in-flight confirmations after another mailbox change', a
     id: user.id,
     email: winner.newEmail,
   })
-  expect(customer.update).toHaveBeenCalledExactlyOnceWith('cus_owner', { email: winner.newEmail })
+  expect(customer.update).toHaveBeenCalledExactlyOnceWith(`cus_${user.id}`, {
+    email: winner.newEmail,
+  })
   expect((await confirm(await challenge(winner.newEmail, pending.newEmail))).status).toBe(200)
 })
 
@@ -591,16 +547,10 @@ it.each([true, false])(
     expect(cookie).toBeTruthy()
     expect(
       await (
-        await auth.handler(new Request(origin + '/api/auth/get-session', { headers: { cookie } }))
+        await auth.handler(new Request(`${origin}/api/auth/get-session`, { headers: { cookie } }))
       ).json()
     ).toMatchObject({ user: { id: user.id, email: original } })
 
-    customer.retrieve.mockResolvedValue({ id: 'cus_personal', email: original })
-    await adapter.update({
-      model: 'user',
-      where: byId,
-      update: { stripeCustomerId: 'cus_personal' },
-    })
     accountMail.mockClear()
     expect(
       (
@@ -676,8 +626,7 @@ it.each([true, false])(
       emailVerified: true,
       name: user.name,
     })
-    expect(customer.update).toHaveBeenCalledTimes(1)
-    expect(customer.update).toHaveBeenCalledWith('cus_personal', { email: newEmail })
+    expect(customer.update).toHaveBeenCalledExactlyOnceWith(`cus_${user.id}`, { email: newEmail })
     expect((await post('/sign-out', {}, cookie)).status).toBe(200)
     const signIn = await post('/sign-in/email', { email: newEmail, password })
     expect(signIn.status).toBe(200)

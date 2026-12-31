@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { publishAbortRequest } from '@mastra/core/agent/durable'
 import type { MastraDBMessage } from '@mastra/core/agent/message-list'
 import { runs } from '@trigger.dev/sdk'
+import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import {
   COPILOT_CONTEXT_PART,
   type CopilotRequest,
@@ -661,6 +662,8 @@ async function dispatchCopilotCommand(
     if (request.command === 'message') await assertCopilotThreadReady(scope, threadId)
     else await assertCopilotRunActive(runId)
     await ownership.run(async () => {
+      const billingContext =
+        request.command === 'message' ? await resolveExecutionBillingContext(scope) : null
       const [store, memory] = await Promise.all([getNativeMemoryStore(), getAgentMemory()])
       const thread =
         request.command === 'message' && !request.threadId
@@ -733,7 +736,7 @@ async function dispatchCopilotCommand(
         await store.saveMessages({ messages: [message] })
         if (following.length) await store.deleteMessages(following.map((item) => item.id))
       }
-      await claimCopilotAdmission(run, request)
+      await claimCopilotAdmission(run, request, billingContext)
     })
     signal?.throwIfAborted()
     const triggerRunId = await dispatchBackgroundExecution(

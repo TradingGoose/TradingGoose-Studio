@@ -7,6 +7,7 @@ import {
   type ModelUsageScope,
   recordModelUsage,
 } from '@/lib/billing/model-usage'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 import { resolveConfiguredModel } from '@/lib/mastra/connections'
 import { calculateNativeCost } from '@/lib/mastra/pricing'
@@ -31,6 +32,7 @@ export interface EmbeddingResult extends EmbeddingAccounting {
 }
 
 export interface EmbeddingScope {
+  billingContext?: WorkspaceBillingContext | null
   actorUserId: string
   /** Request-local credential. */
   apiKey?: string
@@ -98,6 +100,7 @@ export async function generateEmbeddings(
   try {
     const usageScope: ModelUsageScope = {
       actorUserId: scope.actorUserId,
+      billingContext: scope.billingContext,
       workspaceId: scope.workspaceId,
       workflowId: scope.workflowId,
       executionId: scope.executionId,
@@ -116,11 +119,20 @@ export async function generateEmbeddings(
         const values = batch.slice(index, index + size)
         await assertModelUsageAllowed(usageScope)
         const attemptId = `${usageScope.runId}:embedding:${invocationId}:${batchCount}`
-        await beginWorkflowModelUsage(usageScope, attemptId)
-        await scope.beforeRequest?.()
-        scope.signal?.throwIfAborted()
-        awaitingUsage = true
-        const result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
+        const owned = await beginWorkflowModelUsage(usageScope, attemptId)
+        let result
+        try {
+          await scope.beforeRequest?.()
+          scope.signal?.throwIfAborted()
+          awaitingUsage = true
+          result = await embedMany({ model: embedder, values, abortSignal: scope.signal })
+        } catch (error) {
+          if (owned)
+            await recordModelUsage(usageScope, {}, { status: 'unavailable' }, attemptId).catch(
+              (cause) => logger.error('Failed to close embedding attempt', { attemptId, cause })
+            )
+          throw error
+        }
         const tokens = Number.isFinite(result.usage.tokens) ? result.usage.tokens : undefined
         batchCount += 1
         if (tokens !== undefined) {

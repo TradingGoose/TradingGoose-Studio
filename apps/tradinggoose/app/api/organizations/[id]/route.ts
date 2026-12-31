@@ -3,6 +3,8 @@ import { isAPIError } from 'better-auth/api'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { createProfileAuth, getSession } from '@/lib/auth'
+import { lockBillingAccount, selectUsageOwner } from '@/lib/billing/core/subscription'
+import { billOverage, closeUsagePeriod, type UsageMetadata } from '@/lib/billing/usage-accrual'
 import {
   getOrganizationSeatAnalytics,
   getOrganizationSeatInfo,
@@ -165,7 +167,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
       if (logo !== undefined) updateData.logo = logo === '' ? null : logo
 
       const { updatedOrg, previousLogo } = await withOrganizationAdmission(
-        { organizationId },
+        { organizationId, ...(updateData.slug && { slug: updateData.slug }) },
         async (tx) => {
           const [previous] =
             logo !== undefined
@@ -230,7 +232,7 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
  * Delete an organization when it no longer owns any billing responsibilities.
  */
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -242,6 +244,7 @@ export async function DELETE(
 
     const { id: organizationId } = await params
 
+    let current: UsageMetadata['usageSubscription']
     const response = await withOrganizationAdmission({ organizationId }, async (tx) => {
       const memberEntry = await tx
         .select()
@@ -260,6 +263,8 @@ export async function DELETE(
         return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
       }
 
+      const payer = { referenceType: 'organization', referenceId: organizationId } as const
+      await lockBillingAccount(tx, payer)
       try {
         await assertOrganizationCanBeDeleted(organizationId, tx)
       } catch (error) {
@@ -269,25 +274,30 @@ export async function DELETE(
         throw error
       }
 
-      const deleted = await tx
-        .delete(organization)
-        .where(eq(organization.id, organizationId))
-        .returning()
+      // Native deletion cascades the payer and member ledgers.
+      const [owner] = await selectUsageOwner(payer, tx).for('update')
+      current = (owner?.metadata as UsageMetadata | undefined)?.usageSubscription
+      if (current) await closeUsagePeriod(current, tx)
 
-      if (deleted.length === 0) {
-        return NextResponse.json({ error: 'Organization not found' }, { status: 404 })
-      }
+      await createProfileAuth(tx).api.deleteOrganization({
+        headers: request.headers,
+        body: { organizationId },
+      })
 
       return NextResponse.json({ success: true })
     })
-    if (response.ok)
+    if (response.ok) {
+      if (current) await billOverage(current)
       logger.info('Organization deleted', {
         organizationId,
         deletedBy: session.user.id,
       })
+    }
 
     return response
   } catch (error) {
+    if (isAPIError(error))
+      return NextResponse.json({ error: error.message }, { status: error.statusCode })
     logger.error('Failed to delete organization', {
       organizationId: (await params).id,
       error,

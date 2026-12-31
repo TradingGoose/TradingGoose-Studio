@@ -6,39 +6,43 @@ export type OrganizationTransaction = Parameters<
   Parameters<typeof organizationAdmissionDb.transaction>[0]
 >[0]
 
-// Separate lock namespaces keep the user-then-organization order across all admission paths.
+export const ORGANIZATION_MEMBERSHIP_LIMIT = 50
+
+// Creation and profile edits must claim the same slug before Better Auth checks availability.
 const USER_MEMBERSHIP_LOCK = 1_910_620_201
-const ORGANIZATION_SEAT_LOCK = 1_910_620_202
+const ORGANIZATION_ADMISSION_LOCK = 1_910_620_202
+const ORGANIZATION_SLUG_LOCK = 1_910_620_204
 
-let activeSeatUpdates = 0
-const waitingSeatUpdates: Array<() => void> = []
+let activeWrites = 0
+const waitingWrites: Array<() => void> = []
 
-export async function withSeatUpdate<T>(
-  organizationId: string,
-  update: (tx: OrganizationTransaction) => Promise<T>
+export async function withSubscriptionAdmission<T>(
+  target: { userId?: string; organizationId?: string },
+  write: (tx: OrganizationTransaction) => Promise<T>
 ) {
-  // Keep admission capacity available while seat changes wait on Stripe.
-  if (activeSeatUpdates >= organizationAdmissionDb.$client.options.max - 2) {
-    await new Promise<void>((resolve) => waitingSeatUpdates.push(resolve))
+  // Reserve two admission connections while Checkout and membership changes wait on Stripe.
+  if (activeWrites >= organizationAdmissionDb.$client.options.max - 2) {
+    await new Promise<void>((resolve) => waitingWrites.push(resolve))
   } else {
-    activeSeatUpdates++
+    activeWrites++
   }
   try {
-    return await withOrganizationAdmission({ organizationId }, update)
+    return await withOrganizationAdmission(target, write)
   } finally {
-    const next = waitingSeatUpdates.shift()
+    const next = waitingWrites.shift()
     if (next) next()
-    else activeSeatUpdates--
+    else activeWrites--
   }
 }
 
 export async function withOrganizationAdmission<T>(
-  target: { userId?: string; organizationId?: string },
+  target: { userId?: string; organizationId?: string; slug?: string },
   admit: (tx: OrganizationTransaction) => Promise<T>
 ) {
   const locks = [
     [USER_MEMBERSHIP_LOCK, target.userId],
-    [ORGANIZATION_SEAT_LOCK, target.organizationId],
+    [ORGANIZATION_ADMISSION_LOCK, target.organizationId],
+    [ORGANIZATION_SLUG_LOCK, target.slug],
   ] as const
   for (;;) {
     const result = await organizationAdmissionDb.transaction(async (tx) => {

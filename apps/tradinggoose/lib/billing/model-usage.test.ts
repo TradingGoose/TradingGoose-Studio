@@ -18,11 +18,12 @@ import { projectNativeMessage } from '@/lib/mastra/messages'
 import { createModelUsageAccounting } from '@/lib/mastra/request'
 import type { NativeCost } from '@/lib/mastra/usage'
 import { usageProcessors } from '@/lib/mastra/usage-processors'
+import { executeDocumentProcessingJob } from '@/background/knowledge-processing'
 import {
   assertModelUsageAllowed,
   beginWorkflowModelUsage,
+  recordModelUsage as completeModelUsage,
   type ModelUsageScope,
-  recordModelUsage,
 } from './model-usage'
 import type { BillingTierRecord } from './tiers'
 import type { WorkspaceBillingContext } from './workspace-billing'
@@ -33,7 +34,6 @@ const fixture = vi.hoisted(() => ({
   workspace: vi.fn(),
   workflow: vi.fn(),
   transaction: vi.fn(),
-  threshold: vi.fn(),
   execution: vi.fn(),
   personalUsage: vi.fn(),
   organizationLedger: vi.fn(),
@@ -45,15 +45,27 @@ vi.mock('@tradinggoose/db', () => ({
   db: {
     transaction: fixture.transaction,
     select: () => ({
-      from: (table: unknown) => ({
-        where: (query: SQL) => ({
-          limit: () =>
-            table === userStats ? [{ billingBlocked: false }] : fixture.execution(query),
-        }),
+      from: () => ({
+        where: (query: SQL) => ({ limit: () => fixture.execution(query) }),
       }),
     }),
   },
 }))
+vi.mock('@/app/api/knowledge/utils', () => ({
+  checkKnowledgeBaseAccess: async () => ({
+    hasAccess: true,
+    knowledgeBase: { workspaceId: 'workspace' },
+  }),
+}))
+vi.mock('@/lib/knowledge/documents/document-processor', () => ({
+  processDocument: async () => ({ chunks: [{ text: 'hello' }] }),
+}))
+vi.mock('@/lib/knowledge/documents/claim', async (original) => ({
+  ...(await original<object>()),
+  checkDocumentAttempt: vi.fn(),
+  writeDocumentAttempt: async () => true,
+}))
+
 vi.mock('@/lib/billing/settings', () => ({
   isBillingEnabledForRuntime: fixture.enabled,
   getResolvedBillingSettings: async () => ({
@@ -62,20 +74,28 @@ vi.mock('@/lib/billing/settings', () => ({
   }),
 }))
 vi.mock('@/lib/billing/core/usage', () => ({ getUserUsageData: fixture.personalUsage }))
-vi.mock('@/lib/billing/core/organization', () => ({
-  getOrganizationBillingLedger: fixture.organizationLedger,
-  getOrganizationMemberBillingLedger: fixture.memberLedger,
-}))
 vi.mock('@/lib/billing/calculations/usage-monitor', () => ({
   checkServerSideUsageLimits: fixture.limits,
 }))
-vi.mock('@/lib/billing/workspace-billing', () => ({
+vi.mock('@/lib/billing/workspace-billing', async (original) => ({
+  ...(await original<object>()),
+  restoreBillingContext: (context: unknown) => context,
+  resolveExecutionBillingContext: async (scope: ModelUsageScope) => {
+    if (!(await fixture.enabled())) return null
+    return scope.workflowId
+      ? fixture.workflow({ workflowId: scope.workflowId, actorUserId: scope.actorUserId })
+      : fixture.workspace({ workspaceId: scope.workspaceId, actorUserId: scope.actorUserId })
+  },
   resolveWorkspaceBillingContext: fixture.workspace,
   resolveWorkflowBillingContext: fixture.workflow,
 }))
-vi.mock('@/lib/billing/threshold-billing', () => ({
-  checkAndBillOverageThreshold: fixture.threshold,
-}))
+async function recordModelUsage(
+  scope: ModelUsageScope,
+  ...args: Parameters<typeof completeModelUsage> extends [unknown, ...infer Rest] ? Rest : never
+) {
+  if (scope.billingContext === undefined) await assertModelUsageAllowed(scope)
+  return completeModelUsage(scope, ...args)
+}
 
 const scope: ModelUsageScope = {
   actorUserId: 'actor',
@@ -84,6 +104,12 @@ const scope: ModelUsageScope = {
   runId: 'run',
   purpose: 'copilot',
   model: 'openai/gpt-4.1',
+}
+const workflowScope = {
+  ...scope,
+  workflowId: 'workflow',
+  executionId: 'execution',
+  purpose: 'workflow-agent',
 }
 const usage = { inputTokens: 12, outputTokens: 3, totalTokens: 15 }
 const cost = { total: 1.25, currency: 'USD', status: 'reported' as const }
@@ -95,6 +121,17 @@ const unknownCosts: NativeCost[] = [
 ]
 const dialect = new PgDialect()
 const parameters = (value: SQL) => dialect.sqlToQuery(value).params
+function expectCopilotCost(amount: number | undefined) {
+  expect(fixture.writes).toHaveLength(1)
+  const { values } = fixture.writes[0]
+  for (const key of [
+    'totalCost',
+    'currentPeriodCost',
+    'totalCopilotCost',
+    'currentPeriodCopilotCost',
+  ])
+    expect(parameters(values[key])).toEqual([amount])
+}
 const context = (overrides: Partial<WorkspaceBillingContext> = {}): WorkspaceBillingContext => ({
   workspaceId: 'workspace',
   actorUserId: 'actor',
@@ -104,24 +141,27 @@ const context = (overrides: Partial<WorkspaceBillingContext> = {}): WorkspaceBil
   tier: { copilotCostMultiplier: '3', includedUsageLimitUsd: '100' } as BillingTierRecord,
   scopeId: 'owner',
   scopeType: 'user',
+  rates: { workflowExecutionChargeUsd: 0.25, functionExecutionChargeUsd: 0.01 },
   ...overrides,
 })
 
 beforeEach(() => {
   vi.clearAllMocks()
+  scope.billingContext = undefined
   fixture.writes.length = 0
   fixture.executionData = {}
   fixture.enabled.mockResolvedValue(true)
   fixture.limits.mockResolvedValue({ isExceeded: false })
   fixture.workspace.mockResolvedValue(context())
   fixture.workflow.mockResolvedValue(context())
-  fixture.threshold.mockResolvedValue(undefined)
   fixture.execution.mockReset().mockResolvedValue([])
   fixture.personalUsage.mockReset()
   fixture.organizationLedger.mockReset()
   fixture.memberLedger.mockReset()
   fixture.transaction.mockImplementation(async (operation) =>
     operation({
+      execute: async () => [{ cap: '100', exceeded: false }],
+      insert: () => ({ values: () => ({ onConflictDoNothing: async () => {} }) }),
       select: () => ({
         from: (table: unknown) => ({
           where: (query: SQL) => {
@@ -132,7 +172,21 @@ beforeEach(() => {
                     executionData: fixture.executionData,
                   }))
                 : [{ currentPeriodCost: '0' }]
-            return { for: rows, limit: () => ({ for: rows }) }
+            return {
+              for: rows,
+              limit: () => ({ for: rows }),
+              then(resolve: (value: unknown) => void) {
+                if (table === organizationBillingLedger)
+                  return fixture
+                    .organizationLedger(...parameters(query))
+                    .then((row: unknown) => resolve([row]))
+                if (table === organizationMemberBillingLedger)
+                  return fixture
+                    .memberLedger(...parameters(query))
+                    .then((row: unknown) => resolve([row]))
+                resolve([{ cap: '100' }])
+              },
+            }
           },
         }),
       }),
@@ -156,7 +210,11 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals())
 
-async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stream') {
+async function nativeGeneration(
+  scope: ModelUsageScope,
+  mode: 'generate' | 'stream',
+  observed = usage
+) {
   const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
   const contact = vi.fn()
   const model = new MastraLanguageModelV2Mock({
@@ -164,7 +222,7 @@ async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stre
       contact()
       return {
         content: [{ type: 'text', text: 'Completed answer' }],
-        usage,
+        usage: observed,
         finishReason: 'stop',
         warnings: [],
       }
@@ -177,7 +235,7 @@ async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stre
             controller.enqueue({ type: 'text-start', id: 'answer' })
             controller.enqueue({ type: 'text-delta', id: 'answer', delta: 'Completed answer' })
             controller.enqueue({ type: 'text-end', id: 'answer' })
-            controller.enqueue({ type: 'finish', usage, finishReason: 'stop' })
+            controller.enqueue({ type: 'finish', usage: observed, finishReason: 'stop' })
             controller.close()
           },
         }),
@@ -208,7 +266,7 @@ async function nativeGeneration(scope: ModelUsageScope, mode: 'generate' | 'stre
 }
 
 it.each(
-  (['generate', 'stream'] as const).flatMap((mode) =>
+  (['generate', 'stream', 'embedding'] as const).flatMap((mode) =>
     (['account', 'byok'] as const).flatMap((funding) =>
       ['ended', 'missing'].map((execution) => ({ mode, funding, execution }))
     )
@@ -216,24 +274,28 @@ it.each(
 )(
   'refuses $mode before provider contact for $execution workflow ownership ($funding)',
   async ({ mode, funding, execution }) => {
+    const message = 'Workflow execution is not accepting model requests'
     fixture.execution.mockResolvedValue(
       execution === 'ended' ? [{ id: 'ended-log', endedAt: new Date() }] : []
     )
-    const request = await nativeGeneration(
-      {
-        ...scope,
-        purpose: 'workflow-agent',
-        workflowId: 'workflow',
-        executionId: 'execution',
-        funding,
-      },
-      mode
-    )
-    await expect(request.run()).rejects.toThrow(
-      'Workflow execution is not accepting model requests'
-    )
-    expect(request.contact).not.toHaveBeenCalled()
-    expect(request.accounting.getUsage()).toEqual({})
+    if (mode === 'embedding') {
+      const fetch = nativeEmbeddingTransport()
+      const apiKey = funding === 'byok' ? 'fixture-user-key' : undefined
+      await expect(
+        generateEmbeddings(['hello'], { ...workflowScope, apiKey })
+      ).rejects.toMatchObject({
+        message,
+        tokens: {},
+        completedEmbeddings: [],
+        embeddingUsage: { batches: 0, status: 'unavailable' },
+      })
+      expect(fetch).not.toHaveBeenCalled()
+    } else {
+      const request = await nativeGeneration({ ...workflowScope, funding }, mode)
+      await expect(request.run()).rejects.toThrow(message)
+      expect(request.contact).not.toHaveBeenCalled()
+      expect(request.accounting.getUsage()).toEqual({})
+    }
     expect(fixture.executionData).toEqual({})
     expect(fixture.writes).toHaveLength(0)
   }
@@ -245,10 +307,7 @@ it.each(
   )
 )('preserves ordinary $purpose $mode with contextual workflow IDs', async ({ mode, purpose }) => {
   fixture.execution.mockResolvedValue([{ id: 'ended-log', endedAt: new Date() }])
-  const request = await nativeGeneration(
-    { ...scope, purpose, workflowId: 'workflow', executionId: 'execution' },
-    mode
-  )
+  const request = await nativeGeneration({ ...workflowScope, purpose }, mode)
   expect((await request.run()).text).toBe('Completed answer')
   expect(request.contact).toHaveBeenCalledOnce()
   expect(request.accounting.getUsage()).toEqual(usage)
@@ -271,34 +330,57 @@ function nativeEmbeddingTransport() {
   return fetch
 }
 
-it.each(
-  (['account', 'byok'] as const).flatMap((funding) =>
-    ['ended', 'missing'].map((execution) => ({ funding, execution }))
-  )
-)(
-  'refuses native embedding contact for $execution workflow ownership ($funding)',
-  async ({ funding, execution }) => {
-    fixture.execution.mockResolvedValue(
-      execution === 'ended' ? [{ id: 'ended-log', endedAt: new Date() }] : []
-    )
+it.each(['abort', 'rejection', 'cleanup failure'])(
+  'tries to close an owned embedding and preserves the original error on %s',
+  async (phase) => {
     const fetch = nativeEmbeddingTransport()
+    fetch.mockResolvedValueOnce(Response.json({ error: { message: 'rejected' } }, { status: 401 }))
+    fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
+    if (phase === 'cleanup failure')
+      fixture.execution.mockRejectedValueOnce(new Error('cleanup failed'))
+    else fixture.execution.mockResolvedValueOnce([{ id: 'log' }])
+    const controller = new AbortController()
+    const aborted = phase === 'abort'
     await expect(
       generateEmbeddings(['hello'], {
-        actorUserId: scope.actorUserId,
-        workspaceId: 'workspace',
-        workflowId: 'workflow',
-        executionId: 'execution',
-        ...(funding === 'byok' ? { apiKey: 'fixture-user-key' } : {}),
+        ...workflowScope,
+        signal: controller.signal,
+        beforeRequest: async () => {
+          if (aborted) controller.abort(new Error('aborted'))
+        },
       })
-    ).rejects.toMatchObject({
-      message: 'Workflow execution is not accepting model requests',
-      tokens: {},
-      completedEmbeddings: [],
-      embeddingUsage: { batches: 0, status: 'unavailable' },
-    })
-    expect(fetch).not.toHaveBeenCalled()
-    expect(fixture.executionData).toEqual({})
+    ).rejects.toThrow(aborted ? 'aborted' : 'rejected')
+    expect(fetch).toHaveBeenCalledTimes(aborted ? 0 : 1)
+    expect(fixture.execution).toHaveBeenCalledTimes(2)
+    if (phase !== 'cleanup failure')
+      expect(Object.values(fixture.executionData.billing.nativeUsage)).toEqual([
+        expect.objectContaining({ tokens: {}, cost: { status: 'unavailable' } }),
+      ])
     expect(fixture.writes).toHaveLength(0)
+  }
+)
+
+it.each(['cancel', 'error'])(
+  'preserves measured embedding usage when accounting ends in %s',
+  async (phase) => {
+    const controller = new AbortController()
+    const fetch = nativeEmbeddingTransport()
+    fixture.execution.mockResolvedValue([{ id: 'log' }])
+    const transaction = fixture.transaction.getMockImplementation()!
+    fixture.transaction
+      .mockImplementationOnce(transaction)
+      .mockImplementationOnce(async (write) => {
+        const completed = await transaction(write)
+        if (phase === 'error') throw new Error('accounting failed')
+        controller.abort(new Error('cancelled'))
+        return completed
+      })
+    const run = generateEmbeddings(['hello'], { ...workflowScope, signal: controller.signal })
+    await expect(run).rejects.toThrow(phase === 'cancel' ? 'cancelled' : 'accounting failed')
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(Object.values(fixture.executionData.billing.nativeUsage)).toMatchObject([
+      { tokens: { total: 3 } },
+    ])
   }
 )
 
@@ -335,70 +417,25 @@ it.each(['copilot', 'title', 'wand'])(
       actorUserId: 'actor',
     })
     expect(fixture.enabled).toHaveBeenCalledOnce()
-    expect(fixture.writes).toHaveLength(1)
+    expectCopilotCost(3.75)
     const write = fixture.writes[0]
     expect(write.table).toBe(userStats)
     expect(parameters(write.where)).toEqual(['owner'])
-    for (const key of [
-      'totalCost',
-      'currentPeriodCost',
-      'totalCopilotCost',
-      'currentPeriodCopilotCost',
-    ])
-      expect(parameters(write.values[key])).toEqual([3.75])
     expect(parameters(write.values.totalTokensUsed)).toEqual([15])
     expect(parameters(write.values.totalCopilotTokens)).toEqual([15])
-    expect(fixture.threshold).toHaveBeenCalledExactlyOnceWith({
-      userId: 'actor',
-      workspaceId: 'workspace',
-      workflowId: undefined,
-    })
   }
 )
 
-it.each(['organization', 'organization_member'] as const)(
-  'updates the canonical %s ledgers without charging the actor personal ledger',
-  async (scopeType) => {
-    fixture.workspace.mockResolvedValue(
-      context({
-        billingOwner: { type: 'organization', organizationId: 'org' },
-        billingUserId: 'member',
-        scopeType,
-        scopeId: 'org',
-      })
-    )
-    await recordModelUsage(scope, usage, cost)
-    expect(fixture.writes.map((write) => write.table)).toEqual(
-      scopeType === 'organization'
-        ? [organizationBillingLedger]
-        : [organizationBillingLedger, organizationMemberBillingLedger]
-    )
-    expect(parameters(fixture.writes[0].where)).toEqual(['org'])
-    if (scopeType === 'organization_member')
-      expect(parameters(fixture.writes[1].where)).toEqual(['org', 'member'])
-    for (const write of fixture.writes)
-      expect(parameters(write.values.currentPeriodCopilotCost)).toEqual([3.75])
-  }
-)
-
-it('resolves a workflow tier once and passes its existing billing context through accrual', async () => {
-  await recordModelUsage({ ...scope, workflowId: 'workflow' }, usage, cost)
-  expect(fixture.workflow).toHaveBeenCalledExactlyOnceWith({
-    workflowId: 'workflow',
-    actorUserId: 'actor',
-  })
-  expect(fixture.workspace).not.toHaveBeenCalled()
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([3.75])
-})
-
-it('resolves personal usage through the existing workspace billing resolver', async () => {
-  fixture.workspace.mockResolvedValue(context({ workspaceId: null, billingUserId: 'actor' }))
-  await recordModelUsage({ ...scope, workspaceId: null }, usage, cost)
-  expect(fixture.workspace).toHaveBeenCalledExactlyOnceWith({
-    workspaceId: null,
-    actorUserId: 'actor',
-  })
-  expect(parameters(fixture.writes[0].where)).toEqual(['actor'])
+it('settles a repeated attempt after commit without repeating its cost or counters', async () => {
+  const claimUsage = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+  const record = () => recordModelUsage({ ...scope, claimUsage }, usage, cost, 'run:attempt')
+  await record()
+  expect(await record()).toEqual({ ...cost, total: 3.75 })
+  expectCopilotCost(3.75)
+  expect(parameters(fixture.writes[0].values.totalCopilotTokens)).toEqual([15])
+  expect(dialect.sqlToQuery(fixture.writes[0].values.totalCopilotCalls).sql).toBe(
+    'total_copilot_calls + 1'
+  )
 })
 
 it('charges workflow-scoped requests without a verified settlement execution', async () => {
@@ -418,12 +455,7 @@ it('charges workflow-scoped requests without a verified settlement execution', a
 
 it('persists owned attempts for the workflow, workspace and authenticated actor before deferring settlement', async () => {
   fixture.execution.mockResolvedValue([{ id: 'active-log' }])
-  const ownedScope = {
-    ...scope,
-    purpose: 'workflow-provider',
-    workflowId: 'workflow',
-    executionId: 'execution',
-  }
+  const ownedScope = { ...workflowScope, purpose: 'workflow-provider' }
   expect(await beginWorkflowModelUsage(ownedScope, 'attempt')).toBe(true)
   const reportedCost = await recordModelUsage(ownedScope, usage, cost, 'attempt')
   expect(reportedCost).toEqual(cost)
@@ -440,18 +472,19 @@ it('persists owned attempts for the workflow, workspace and authenticated actor 
     tokens: { prompt: 12, completion: 3, total: 15 },
   })
   expect(fixture.writes).toHaveLength(0)
-  expect(fixture.workflow).not.toHaveBeenCalled()
+  expect(fixture.workflow).toHaveBeenCalledOnce()
 })
 
-it('accrues model usage when no matching active execution exists', async () => {
-  await recordModelUsage(
-    { ...scope, purpose: 'workflow-provider', workflowId: 'workflow', executionId: 'execution' },
-    usage,
-    cost
+it.each(['log', 'attempt'])('never charges directly if the owned %s disappears', async (lost) => {
+  fixture.execution.mockResolvedValue([{ id: 'active-log' }])
+  const owned = { ...workflowScope, billingContext: context() }
+  await beginWorkflowModelUsage(owned, 'attempt')
+  if (lost === 'log') fixture.execution.mockResolvedValue([])
+  else fixture.executionData = {}
+  await expect(recordModelUsage(owned, usage, cost, 'attempt')).rejects.toThrow(
+    'Workflow execution is not accepting model requests'
   )
-  expect(fixture.execution).toHaveBeenCalledOnce()
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([1.25])
-  expect(parameters(fixture.writes[0].values.totalTokensUsed)).toEqual([15])
+  expect(fixture.writes).toHaveLength(0)
 })
 
 it.each([{ total: 0, status: 'reported' as const }, { total: 0 }, { total: 1.25 }])(
@@ -482,7 +515,6 @@ it.each(
     expect(dialect.sqlToQuery(write.values.totalCopilotCalls).sql).toBe('total_copilot_calls + 1')
     expect(write.values).not.toHaveProperty('totalCopilotCost')
     expect(write.values).not.toHaveProperty('currentPeriodCopilotCost')
-    expect(fixture.threshold).not.toHaveBeenCalled()
   }
 )
 
@@ -492,7 +524,7 @@ it.each(unknownCosts)(
     await expect(
       recordModelUsage({ ...scope, purpose: 'workflow-provider' }, usage, unknownCost)
     ).rejects.toThrow('Model cost is unavailable')
-    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fixture.writes).toEqual([])
     expect(fixture.transaction).not.toHaveBeenCalled()
   }
 )
@@ -508,31 +540,15 @@ it.each([
     await expect(recordModelUsage(scope, usage, invalidCost)).rejects.toThrow(
       'Model cost is unavailable'
     )
-    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fixture.writes).toEqual([])
     expect(fixture.transaction).not.toHaveBeenCalled()
   }
 )
 
 it('completes successful native inference for a new unpriced Copilot model with billing enabled', async () => {
   const nativeScope = { ...scope, model: 'openai/new-unpriced-model' }
-  const accounting = await usageProcessors(nativeScope, createModelUsageAccounting(nativeScope))
-  const agent = new Agent({
-    id: 'unpriced-copilot-test',
-    name: 'Unpriced Copilot test',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'Completed answer' }],
-        usage,
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
-  })
-
-  const response = await agent.generate('hello', { runId: scope.runId, maxSteps: 1 })
+  const { accounting, run } = await nativeGeneration(nativeScope, 'generate')
+  const response = await run()
 
   expect(response.text).toBe('Completed answer')
   await expect(accounting.verifyComplete()).resolves.toBeUndefined()
@@ -550,23 +566,6 @@ it('skips billing admission and accrual when billing is disabled', async () => {
   expect(fixture.workspace).not.toHaveBeenCalled()
   expect(fixture.limits).not.toHaveBeenCalled()
   expect(fixture.transaction).not.toHaveBeenCalled()
-})
-
-it('reports the same scaled components as the final account charge', async () => {
-  expect(
-    await recordModelUsage(scope, usage, {
-      input: 0.75,
-      output: 0.5,
-      total: 1.25,
-      currency: 'USD',
-    })
-  ).toEqual({
-    input: 2.25,
-    output: 1.5,
-    total: 3.75,
-    currency: 'USD',
-  })
-  expect(parameters(fixture.writes[0].values.currentPeriodCost)).toEqual([3.75])
 })
 
 it('uses the existing model-tier multiplier for direct account-funded model work', async () => {
@@ -595,25 +594,8 @@ it('reports BYOK standard costs without checking or debiting the Studio model ba
 
 it('persists native dollar reports using the same Studio-tier amount as account usage', async () => {
   const observed = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 }
-  const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
-  const agent = new Agent({
-    id: 'account-priced-native-report',
-    name: 'Account priced native report',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'Completed answer' }],
-        usage: observed,
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
-  })
-
-  const response = await agent.generate('hello', { runId: scope.runId, maxSteps: 1 })
-  await accounting.verifyComplete()
+  const { accounting, run } = await nativeGeneration(scope, 'generate', observed)
+  const response = await run()
   const report = accounting.getCost()
   expect(report).toMatchObject({
     input: expect.closeTo(0.006, 12),
@@ -623,38 +605,18 @@ it('persists native dollar reports using the same Studio-tier amount as account 
   })
   const assistant = response.messages.find((message) => message.role === 'assistant')!
   expect(projectNativeMessage(assistant).cost).toEqual(report)
-  expect(fixture.writes).toHaveLength(1)
-  for (const field of [
-    'totalCost',
-    'currentPeriodCost',
-    'totalCopilotCost',
-    'currentPeriodCopilotCost',
-  ]) {
-    expect(parameters(fixture.writes[0].values[field])).toEqual([report.total])
-  }
+  expectCopilotCost(report.total)
 })
 
 it('persists standard BYOK prices through native generation when the Studio balance is exhausted', async () => {
   fixture.limits.mockResolvedValue({ isExceeded: true, message: 'Allowance exhausted' })
   const nativeScope = { ...scope, funding: 'byok' as const }
-  const accounting = await usageProcessors(nativeScope, createModelUsageAccounting(nativeScope))
-  const agent = new Agent({
-    id: 'byok-priced-native-report',
-    name: 'BYOK priced native report',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => ({
-        content: [{ type: 'text', text: 'BYOK answer' }],
-        usage: { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 },
-        finishReason: 'stop',
-        warnings: [],
-      }),
-    }),
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
+  const { accounting, run } = await nativeGeneration(nativeScope, 'generate', {
+    inputTokens: 1000,
+    outputTokens: 100,
+    totalTokens: 1100,
   })
-  const response = await agent.generate('hello', { runId: nativeScope.runId, maxSteps: 1 })
-  await accounting.verifyComplete()
+  const response = await run()
   const report = accounting.getCost()
   expect(report).toMatchObject({ total: 0.0028, accountCost: null })
   const assistant = response.messages.find((message) => message.role === 'assistant')!
@@ -672,13 +634,13 @@ it('does not claim an account charge when its required ledger is missing', async
   )
   await expect(recordModelUsage(scope, usage, cost)).rejects.toThrow('billing ledger is missing')
   expect(fixture.writes).toEqual([])
-  expect(fixture.threshold).not.toHaveBeenCalled()
 })
 
 it('rejects usage-limit exhaustion for the resolved scope before model admission', async () => {
   fixture.limits.mockResolvedValue({ isExceeded: true, message: 'Allowance exhausted' })
   await expect(assertModelUsageAllowed(scope)).rejects.toMatchObject({ status: 402 })
   expect(fixture.limits).toHaveBeenCalledExactlyOnceWith({
+    billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
     userId: 'owner',
     workspaceId: 'workspace',
     workflowId: undefined,
@@ -691,9 +653,75 @@ describe('native inference admission through the existing usage monitor', () => 
       './calculations/usage-monitor'
     )
     fixture.limits.mockImplementation(monitor.checkServerSideUsageLimits)
-    fixture.personalUsage.mockResolvedValue({ currentUsage: 0, limit: 100, percentUsed: 0 })
+    fixture.personalUsage.mockResolvedValue({ currentUsage: 0, limit: 100, isExceeded: false })
     fixture.organizationLedger.mockResolvedValue({ currentPeriodCost: 0, billingBlocked: false })
     fixture.memberLedger.mockResolvedValue({ currentPeriodCost: 0 })
+  })
+
+  it.each(['organization', 'organization_member'] as const)(
+    'refuses %s inference before provider contact when team billing is blocked',
+    async (scopeType) => {
+      fixture.workspace.mockResolvedValue(
+        context({
+          billingUserId: 'actor',
+          billingOwner: { type: 'organization', organizationId: 'org' },
+          scopeId: 'org',
+          scopeType,
+        })
+      )
+      fixture.organizationLedger.mockResolvedValue({ currentPeriodCost: 4, billingBlocked: true })
+      const native = await nativeGeneration(scope, 'stream')
+      await expect(native.run()).rejects.toThrow()
+      await expect(native.accounting.verifyComplete()).rejects.toMatchObject({
+        status: 402,
+        message: expect.stringContaining('payment method'),
+      })
+      expect(native.contact).not.toHaveBeenCalled()
+      expect(fixture.writes).toHaveLength(0)
+    }
+  )
+
+  it('charges a local document to its admitted payer and enforces spending before another embedding', async () => {
+    const fetch = nativeEmbeddingTransport()
+    const billingContext = context()
+    fixture.execution.mockResolvedValue([{ embeddingModel: 'openai/text-embedding-3-small' }])
+    const run = (documentId: string) =>
+      executeDocumentProcessingJob(
+        {
+          id: `document_processing:${documentId}:req`,
+          payload: {
+            documentId,
+            knowledgeBaseId: 'kb',
+            requestId: 'req',
+            workspaceId: 'workspace',
+            userId: 'actor',
+            billingContext,
+            docData: {
+              filename: 'a.txt',
+              fileUrl: 'data:text/plain,hello',
+              fileSize: 5,
+              mimeType: 'text/plain',
+            },
+            processingOptions: { chunkSize: 512, minCharactersPerChunk: 1, chunkOverlap: 0 },
+          },
+        },
+        undefined,
+        'local-nonce'
+      )
+    await run('first')
+    const [write] = fixture.writes
+    expect(write.table).toBe(userStats)
+    expect(parameters(write.where)).toEqual(['owner'])
+    expect(parameters(write.values.currentPeriodCost)[0]).toBeGreaterThan(0)
+    expect(parameters(write.values.totalTokensUsed)).toEqual([3])
+    fixture.personalUsage.mockResolvedValueOnce({ currentUsage: 100, limit: 100, isExceeded: true })
+    await expect(run('second')).rejects.toMatchObject({ status: 402 })
+    expect(fixture.limits).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'owner', billingContext })
+    )
+    expect(fixture.workspace).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledOnce()
+    expect(fixture.writes).toHaveLength(1)
   })
 
   it.each([
@@ -703,7 +731,7 @@ describe('native inference admission through the existing usage monitor', () => 
     fixture.personalUsage.mockImplementation(async (userId: string) => ({
       currentUsage: userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage,
       limit: 100,
-      percentUsed: userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage,
+      isExceeded: (userId === 'owner' ? scenario.ownerUsage : scenario.collaboratorUsage) >= 100,
     }))
     if (scenario.exceeded) {
       const native = await nativeGeneration(scope, 'stream')
@@ -715,11 +743,6 @@ describe('native inference admission through the existing usage monitor', () => 
       await assertModelUsageAllowed(scope)
       await recordModelUsage(scope, usage, cost)
       expect(parameters(fixture.writes[0].where)).toEqual(['owner'])
-      expect(fixture.threshold).toHaveBeenCalledWith({
-        userId: 'actor',
-        workspaceId: 'workspace',
-        workflowId: undefined,
-      })
     }
     expect(fixture.personalUsage).toHaveBeenCalledExactlyOnceWith('owner')
     expect(fixture.workspace).toHaveBeenCalledWith({
@@ -770,6 +793,7 @@ describe('native inference admission through the existing usage monitor', () => 
         expect(parameters(fixture.writes[0].where)).toEqual([billing.billingUserId])
       }
       expect(fixture.limits).toHaveBeenCalledExactlyOnceWith({
+        billingContext: expect.objectContaining({ billingUserId: expect.any(String) }),
         userId: billing.billingUserId,
         workspaceId: request.workspaceId,
         workflowId: request.workflowId,

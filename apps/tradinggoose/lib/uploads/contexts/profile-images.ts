@@ -65,9 +65,9 @@ async function assertProfileImageUpload(
 ) {
   const key = profileKey(image)
   if (!key || image === previous) return
-  const receipt = await verifyUploadToken(headers?.get('x-profile-upload') ?? '', {
-    allowExpired: true,
-  })
+  const token = headers?.get('x-profile-upload')
+  if (!token && key === profileKey(previous)) return
+  const receipt = await verifyUploadToken(token ?? '', { allowExpired: true })
   if (
     !tx ||
     !receipt ||

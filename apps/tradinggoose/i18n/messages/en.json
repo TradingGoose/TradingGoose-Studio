@@ -1859,6 +1859,7 @@
         "delete": "Delete"
       },
       "deleteDialog": {
+        "failed": "Couldn’t confirm file deletion. Try again.",
         "title": "Delete file?",
         "descriptionWithName": "Deleting \"{name}\" will permanently remove it from this workspace.",
         "description": "Deleting this file will permanently remove it from this workspace.",
@@ -2050,11 +2051,7 @@
         "seatsText": "{count, plural, one {# seat} other {# seats}}",
         "descriptions": {
           "manage": "Open Stripe Billing Portal to cancel, restore, or update your subscription.",
-          "usageNotifications": "Email me when usage reaches the billing warning threshold",
-          "customPlan": "Contact your account team for billing tier and usage limit changes",
-          "nonOwnerOrganizationView": "Contact the organization owner to manage billing.",
-          "otherBillingOwner": "This workspace's billing is managed by another workspace administrator.",
-          "organizationBillingUnavailable": "You cannot access this billing organization. Assign billing to an eligible workspace administrator below."
+          "usageNotifications": "Email me when usage reaches the billing warning threshold"
         },
         "notifications": {
           "pending": "Saving usage notification preference…",
@@ -2086,8 +2083,6 @@
           "changeTo": "Change to {name}"
         },
         "badges": {
-          "resolvePayment": "Resolve Payment",
-          "addPaymentMethod": "Add Payment Method",
           "activatePayg": "Activate PAYG",
           "increaseLimit": "Increase Limit",
           "manageBilling": "Manage Billing"
@@ -2095,19 +2090,18 @@
         "errors": {
           "openBillingPortal": "Failed to open billing portal",
           "unknown": "Unknown error occurred",
-          "selectOrganization": "Select an organization to manage billing.",
-          "activatePayg": "Failed to activate PAYG",
           "loadBillingData": "Failed to load billing data."
         },
         "usageHeader": {
           "paymentRequired": "Payment required",
-          "paymentFailed": "Payment failed. Please update your payment method.",
           "resolvePayment": "Resolve payment",
           "limitExceeded": "Usage limit exceeded. Increase your limit to continue.",
           "percentUsed": "{percent}% of your limit used.",
           "nearingLimit": "Usage is nearing your configured limit."
         },
         "periods": {
+          "monthlyPerMember": "per member / mo",
+          "yearlyPerMember": "per member / yr",
           "monthly": "/mo",
           "yearly": "/yr"
         },
@@ -2116,62 +2110,18 @@
         }
       },
       "team": {
-        "error": "Error",
         "defaultTeamName": "{name}'s Team",
-        "billingHowWorksSeatCost": "Your team is billed a minimum of {amount}/month for {seats, plural, one {# licensed seat} other {# licensed seats}}.",
-        "billingHowWorksUsageTracked": "Usage is tracked against the active included allowance for this tier.",
-        "billingHowWorksIncreaseLimit": "The organization owner can increase the usage limit when needed.",
-        "billingHowWorksOverage": "Any usage beyond the minimum seat cost is billed as overage at the end of the billing period.",
-        "howBillingWorks": "How this team billing works",
-        "usageNoteBody": "Users can only be part of one organization at a time. They must leave their current organization before joining another.",
-        "teamId": "Team ID:",
-        "created": "Created:",
-        "yourRole": "Your Role:",
-        "upgradeToCreateTeam": "Upgrade To Create a Team",
-        "upgradeToCreateTeamDescription": "Upgrade to an organization tier to create a team workspace.",
-        "openSubscriptionSettings": "Open Subscription Settings",
-        "createYourTeamWorkspace": "Create Your Team Workspace",
-        "createYourTeamWorkspaceDescription": "Create an organization to collaborate with your team.",
-        "teamName": "Team Name",
-        "teamNamePlaceholder": "My Team",
-        "teamUrl": "Team URL",
-        "teamSlugPlaceholder": "my-team",
-        "createTeamWorkspace": "Create Team Workspace",
-        "setUpTeamSubscription": "Set Up Team Subscription",
-        "seats": "Seats",
-        "pricePerSeat": "({price}/month each)",
-        "used": "{count} used",
-        "total": "{count} total",
-        "removeSeat": "Remove Seat",
-        "addSeat": "Add Seat",
-        "seat": "seat",
-        "numberOfSeats": "Number of seats",
-        "yourTeamWillHave": "Your team will have {count, plural, one {# seat} other {# seats}} with a total of {cost} inference credits per month.",
-        "minimumSeatsNoMax": "Minimum {minimum} seats. No maximum seat cap applies to this tier.",
-        "chooseBetweenSeats": "Choose between {minimum} and {maximum} seats for this tier.",
-        "teamExceedsSeatMaximum": "This plan supports up to {maximum} seats. Your team already uses {used}.",
-        "currentSeats": "Current seats:",
-        "newSeats": "New seats:",
-        "monthlyCostChange": "Monthly cost change:",
-        "loading": "Loading...",
-        "reactivateSubscription": "To update seats, go to Subscription > Manage > Keep Subscription to reactivate",
+        "teamName": "Team display name",
+        "billingDisabled": "Billing is disabled.",
         "leaveOrganization": "Leave Organization",
         "removeTeamMember": "Remove Team Member",
         "leaveOrganizationDescription": "Are you sure you want to leave this organization? You will lose access to all team resources.",
         "removeMemberDescription": "Are you sure you want to remove {name} from the team?",
-        "alsoReduceSeatCount": "Also reduce seat count in my subscription",
-        "reduceSeatCountDescription": "If selected, your team seat count will be reduced by 1, lowering your monthly billing.",
         "thisActionCannotBeUndone": "This action cannot be undone.",
         "cancel": "Cancel",
         "remove": "Remove",
-        "inviteUnavailableMessage": "An active organization subscription is required before you can invite team members.",
         "yourself": "yourself",
         "thisMember": "this member",
-        "addSeats": {
-          "title": "Add Team Seats",
-          "description": "Each seat costs {price}/month and provides {price} in monthly inference credits. Adjust the number of licensed seats for your team.",
-          "confirm": "Update Seats"
-        },
         "billing": {
           "title": "Workspace Billing",
           "description": "Choose which workspaces are billed to this organization and which stay with their owner.",
@@ -2208,7 +2158,8 @@
           "hideWorkspaces": "Hide workspaces",
           "addWorkspaces": "Add workspaces",
           "invite": "Invite",
-          "noSeats": "No seats available",
+          "billedDescription": "Each new member adds a billed seat when they accept. Pending invitations are free.",
+          "inviteUnavailableMessage": "An active organization subscription is required before you can invite team members.",
           "unavailable": "Invite unavailable",
           "workspaceAccess": "Workspace access",
           "optional": "Optional",
@@ -2237,21 +2188,31 @@
         },
         "creating": "Creating…",
         "removing": "Removing…",
-        "removingSeat": "Removing seat…",
         "updating": "Updating…",
         "plans": {
           "title": "Organization plans",
-          "description": "Review the current and available organization tiers.",
-          "current": "Current",
-          "empty": "No organization plans are currently available.",
-          "monthly": "/mo",
-          "yearly": "/yr"
+          "empty": "No organization plans are currently available."
         },
         "errors": {
           "actionFailed": "The organization action failed. Please try again.",
-          "loadFailed": "Failed to load organization data. Please try again.",
-          "loadOrganizationBilling": "Failed to load organization billing. Try again before selecting a plan."
-        }
+          "nameRequired": "Enter a team name.",
+          "invalidSlug": "Use only lowercase letters, numbers, hyphens and underscores in the team slug.",
+          "loadFailed": "Failed to load organization data. Please try again."
+        },
+        "manageBilling": "Manage team billing",
+        "teamNamePlaceholder": "My Team",
+        "teamSlugPlaceholder": "my-team",
+        "teamId": "Team ID:",
+        "created": "Created:",
+        "yourRole": "Your Role:",
+        "error": "Error",
+        "upgradeToCreateTeam": "Upgrade To Create a Team",
+        "upgradeToCreateTeamDescription": "Upgrade to an organization tier to create a team workspace.",
+        "openSubscriptionSettings": "Open Subscription Settings",
+        "createYourTeamWorkspace": "Create Your Team Workspace",
+        "createYourTeamWorkspaceDescription": "Create an organization to collaborate with your team.",
+        "teamUrl": "Team URL",
+        "createTeamWorkspace": "Create Team Workspace"
       },
       "sso": {
         "providerStatus": "Single Sign-On Provider",
@@ -22912,7 +22873,7 @@
         "registrationMode": "Registration mode",
         "billingEnabled": "Billing enabled",
         "billingEnabledHint": "Turns paid billing flows on across the platform.",
-        "billingEnabledLocked": "Requires an active public default user tier before billing can be enabled.",
+        "billingEnabledLocked": "Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.",
         "allowPromotionCodes": "Allow promotion codes",
         "allowPromotionCodesHint": "Controls whether promo codes are allowed during checkout.",
         "triggerDevEnabled": "Trigger.dev enabled",
@@ -22939,7 +22900,7 @@
         "helper": "Leave blank to use the default sender built from the email domain."
       },
       "alerts": {
-        "billingDisabledUntilTier": "Billing stays disabled until an active public default user tier exists. You can keep the default tier in draft while editing, then activate it and turn billing back on here."
+        "billingDisabledUntilTier": "Set the Stripe webhook signing secret and activate a public default user tier before enabling billing."
       },
       "errors": {
         "load": "Failed to load system settings.",
@@ -22948,7 +22909,7 @@
         "forbidden": "Forbidden.",
         "invalidRequest": "Invalid request data.",
         "billingNotConfigured": "Billing cannot be enabled until STRIPE_SECRET_KEY is configured.",
-        "billingNotReady": "Billing cannot be enabled until an active public default user tier is configured.",
+        "billingNotReady": "Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.",
         "triggerNotReady": "Trigger.dev cannot be enabled until TRIGGER_PROJECT_ID and TRIGGER_SECRET_KEY are configured.",
         "unknown": "Something went wrong."
       }
@@ -23141,13 +23102,6 @@
         "pooledUsage": "Pooled usage",
         "usageLabel": "{scope} usage"
       },
-      "seatModes": {
-        "fixed": "Fixed",
-        "adjustable": "Adjustable",
-        "fixedSeats": "Fixed seats",
-        "adjustableSeats": "Adjustable seats",
-        "seatBillingLabel": "{mode} seat billing"
-      },
       "commerce": {
         "custom": "Custom",
         "freeTier": "Free tier",
@@ -23166,13 +23120,7 @@
         "workflowExecutionLabel": "{value}x workflow execution",
         "workflowModelsLabel": "{value}x workflow models",
         "functionRuntimeLabel": "{value}x function runtime",
-        "copilotLabel": "{value}x copilot",
-        "seatCountUnset": "Seat count unset",
-        "fixedSeatsCount": "{count} fixed seats",
-        "baseSeatsCount": "{count} base seats",
-        "maxSeatsCount": "{count} max seats",
-        "noSelfServeSeatChanges": "No self-serve seat changes",
-        "unlimitedSeats": "Unlimited seats"
+        "copilotLabel": "{value}x copilot"
       },
       "overview": {
         "searchPlaceholder": "Search tiers...",
@@ -23272,7 +23220,6 @@
           "general": "General Info",
           "pricing": "Pricing And Checkout",
           "access": "Access Model",
-          "seats": "Seats",
           "limits": "Capacity And Limits",
           "metering": "Metering"
         },
@@ -23320,11 +23267,9 @@
         },
         "access": {
           "ownerType": "Owner Type",
-          "ownerTypeHint": "Choose user or organization.",
+          "ownerTypeHint": "Team prices apply per member. Seats update automatically as members join or leave.",
           "usageScope": "Usage Scope",
           "usageScopeHint": "Track usage per account or pooled.",
-          "seatMode": "Seat Mode",
-          "seatModeHint": "Use a fixed seat count or let it change.",
           "canEditUsageLimit": "Can edit usage limit",
           "canEditUsageLimitHint": "Allow usage limit changes.",
           "canConfigureSso": "Can configure SSO",
@@ -23333,18 +23278,11 @@
           "accessCodeHint": "Use a case-sensitive access code.",
           "accessCodeBlank": "Leave blank to disable future grants until a new code is set."
         },
-        "seats": {
-          "seatCount": "Seat Count",
-          "seatCountHint": "Licensed seats or starting seats.",
-          "seatMaximum": "Maximum Seats",
-          "seatMaximumHint": "Seat cap for adjustable tiers.",
-          "seatMaximumBlank": "Leave blank for no cap."
-        },
         "limits": {
           "allowanceTitle": "Allowance And Retention",
           "allowanceDescription": "Set usage, storage, and log retention.",
           "includedUsage": "Included Usage USD",
-          "includedUsageHint": "Monthly included usage.",
+          "includedUsageHint": "Included usage per billing period. For teams, enter the amount per member.",
           "includedUsageBlank": "Leave blank while drafting.",
           "storageLimit": "Storage Limit GB",
           "storageLimitHint": "Storage limit in GB.",
@@ -23390,12 +23328,9 @@
           "noPricingBullets": "No pricing bullets",
           "pricingBullets": "{count} pricing bullets",
           "defaultTierMustBePublic": "default tier must be public",
-          "defaultTierMustBePublicPlan": "default tier must be a public user plan with individual usage and fixed seats",
+          "defaultTierMustBePublicPlan": "default tier must be a public user plan with individual usage",
           "userTiersIndividualUsage": "User tiers must use individual usage",
-          "userTiersFixedSeats": "User tiers cannot use adjustable seats",
           "userTiersNoSso": "User tiers cannot configure SSO",
-          "orgSeatCountRequired": "organization tiers must configure a seat count",
-          "fixedOrgNoSeatCap": "fixed organization tiers cannot configure a maximum seat cap",
           "monthlyStripePrice": "monthly Stripe price",
           "yearlyStripePrice": "yearly Stripe price",
           "freeTiersNoRecurring": "free tiers cannot set recurring prices",
@@ -23413,8 +23348,6 @@
           "fixedUsageCap": "Fixed usage cap",
           "ssoOn": "SSO on",
           "ssoOff": "SSO off",
-          "userTiersNoOrgSeats": "User tiers do not manage organization seats",
-          "seatMaxAboveCount": "seat maximum must stay above seat count",
           "noLimitsConfigured": "No included usage, storage, concurrency, rate, or retention limits configured",
           "limitsConfigured": "{count}/{total} limits configured",
           "usingBasePricingOnly": "Using base platform pricing only"
@@ -23462,7 +23395,6 @@
       "batch-invitation": "You've been invited to join {organizationName} and workspaces on {brandName}",
       "workspace-invitation": "You've been invited to join {workspaceName} on {brandName}",
       "help-confirmation": "Your request has been received",
-      "enterprise-subscription": "Your organization billing is now active on {brandName}",
       "plan-welcome": "Your {planName} tier is now active on {brandName}",
       "usage-threshold": "You're nearing your monthly budget on {brandName}",
       "free-tier-upgrade": "Your current tier is nearing its included usage on {brandName}",
@@ -23563,19 +23495,6 @@
       }
     },
     "billing": {
-      "enterprise": {
-        "title": "Organization billing activated",
-        "welcome": "Welcome aboard, {userName}.",
-        "body": "Your organization billing tier is live on {brandName}. You now have expanded capacity, advanced controls, and organization-wide access.",
-        "cta": "Access Your Account",
-        "nextStepsTitle": "Next steps",
-        "nextSteps": [
-          "- Invite teammates to your organization",
-          "- Configure permissions for workspaces",
-          "- Start building workflows with the new limits"
-        ],
-        "help": "Need help getting started? Reply to this email and our team will assist you."
-      },
       "planWelcome": {
         "preview": "{brandName}: your {planName} tier is active",
         "title": "{planName} tier activated",
@@ -23613,16 +23532,10 @@
       "paymentFailed": {
         "title": "We were unable to process your payment.",
         "greeting": "Hi {userName},",
-        "greetingFallback": "there",
-        "body": "Your {brandName} account has been temporarily blocked to prevent service interruptions and unexpected charges. To restore access immediately, please update your payment method.",
+        "body": "New work is paused until the outstanding invoices for this {brandName} account are resolved. Review your invoices in billing settings.",
         "detailsTitle": "Payment Details",
         "amountDue": "Amount due: {amount}",
-        "paymentMethod": "Payment method: **** {lastFourDigits}",
-        "reason": "Reason: {reason}",
-        "cta": "Update Payment Method",
-        "nextSteps": "Your workflows and automations are currently paused. Update your payment method to restore service immediately. Stripe will automatically retry the charge once payment is updated.",
-        "help": "Common reasons for payment failures include expired cards, insufficient funds, or incorrect billing information. If you continue to experience issues, contact support.",
-        "sentLine": "Sent on {date}. This is a critical transactional notification."
+        "cta": "Review invoice"
       }
     },
     "careers": {

@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui'
+import type { BillingStatus } from '@/lib/subscription/types'
 import { calculateFilledPills, USAGE_PILL_COUNT } from '@/lib/subscription/usage-visualization'
 import { cn } from '@/lib/utils'
 import { formatLocalizedNumber, formatUsd } from '@/i18n/formatters'
@@ -21,9 +22,8 @@ interface UsageHeaderProps {
   limit: number
   progressValue?: number
   seatsText?: string
-  isBlocked?: boolean
   onResolvePayment?: () => void
-  status?: 'ok' | 'warning' | 'exceeded' | 'blocked'
+  status?: BillingStatus
   percentUsed?: number
 }
 
@@ -38,7 +38,6 @@ export function UsageHeader({
   limit,
   progressValue,
   seatsText,
-  isBlocked,
   onResolvePayment,
   status,
   percentUsed,
@@ -74,20 +73,14 @@ export function UsageHeader({
             ) : null}
           </div>
           <div className='flex items-center gap-[4px] text-xs tabular-nums'>
-            {isBlocked ? (
-              <span className='text-[12px] text-muted-foreground'>{copy('paymentRequired')}</span>
-            ) : (
-              <>
-                <span className='text-[12px] text-muted-foreground tabular-nums'>
-                  {formatUsd(locale, current, { minimumFractionDigits: 2 })}
-                </span>
-                <span className='text-[12px] text-muted-foreground'>/</span>
-                {rightContent ?? (
-                  <span className='text-[12px] text-muted-foreground tabular-nums'>
-                    {formatUsd(locale, limit)}
-                  </span>
-                )}
-              </>
+            <span className='text-[12px] text-muted-foreground tabular-nums'>
+              {formatUsd(locale, current, { minimumFractionDigits: 2 })}
+            </span>
+            <span className='text-[12px] text-muted-foreground'>/</span>
+            {rightContent ?? (
+              <span className='text-[12px] text-muted-foreground tabular-nums'>
+                {formatUsd(locale, limit)}
+              </span>
             )}
           </div>
         </div>
@@ -108,28 +101,26 @@ export function UsageHeader({
           })}
         </div>
 
-        {isBlocked && (
-          <div className='flex items-center justify-between rounded-md bg-destructive/10 px-2 py-1'>
-            <span className='text-destructive text-xs'>{copy('paymentFailed')}</span>
-            {onResolvePayment && (
-              <button
-                type='button'
-                className='font-medium text-destructive text-xs underline underline-offset-2'
-                onClick={onResolvePayment}
-              >
-                {copy('resolvePayment')}
-              </button>
-            )}
-          </div>
+        {onResolvePayment && (
+          <button
+            type='button'
+            className='font-medium text-destructive text-xs underline underline-offset-2'
+            onClick={(event) => {
+              event.stopPropagation()
+              onResolvePayment()
+            }}
+          >
+            {copy('resolvePayment')}
+          </button>
         )}
 
-        {!isBlocked && status === 'exceeded' && (
+        {status === 'exceeded' && (
           <div className='rounded-sm bg-amber-900/10 px-2 py-1'>
             <span className='text-amber-600 text-xs'>{copy('limitExceeded')}</span>
           </div>
         )}
 
-        {!isBlocked && status === 'warning' && (
+        {status === 'warning' && (
           <div className='rounded-sm bg-yellow-900/10 px-2 py-1'>
             <span className='text-xs text-yellow-600'>
               {typeof percentUsed === 'number'

@@ -242,12 +242,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         return result
       }
     )
-    const {
-      validEmails: emailsToInvite,
-      existingMembers,
-      pendingInvitations,
-      validationResult: seatValidation,
-    } = validation
+    const { validEmails: emailsToInvite, existingMembers, pendingInvitations, reason } = validation
     if (!emailsToInvite.length) {
       return NextResponse.json(
         {
@@ -257,20 +252,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         { status: 400 }
       )
     }
-    if (!seatValidation.canInvite) {
-      return NextResponse.json(
-        {
-          error: seatValidation.reason,
-          seatInfo: {
-            currentSeats: seatValidation.currentSeats,
-            maxSeats: seatValidation.maxSeats,
-            availableSeats: seatValidation.availableSeats,
-            seatsRequested: emailsToInvite.length,
-          },
-        },
-        { status: 400 }
-      )
-    }
+    if (reason) return NextResponse.json({ error: reason }, { status: 400 })
 
     const inviter = await db
       .select({ name: user.name })
@@ -375,11 +357,6 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           (email: string) => !quickValidateEmail(email.trim().toLowerCase()).isValid
         ),
         workspaceInvitations: isBatch ? validWorkspaceInvitations.length : 0,
-        seatInfo: {
-          seatsUsed: seatValidation.currentSeats + invitationsToCreate.length,
-          maxSeats: seatValidation.maxSeats,
-          availableSeats: seatValidation.availableSeats - invitationsToCreate.length,
-        },
       },
     })
   } catch (error) {

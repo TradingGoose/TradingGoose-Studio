@@ -2,8 +2,13 @@ import { createHash } from 'node:crypto'
 import { db } from '@tradinggoose/db'
 import { verification } from '@tradinggoose/db/schema'
 import { and, eq, sql } from 'drizzle-orm'
+import {
+  restoreBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
 import type { CopilotRequest } from '@/lib/copilot/native/contract'
 import { CopilotRunCancelled, NativeTargetError } from '@/lib/copilot/native/errors'
+import { nativeAdmissionId } from '@/lib/copilot/native/identity'
 import { stableStringifyJsonValue } from '@/lib/json/stable'
 import { assertCopilotAcceptingWork } from './lifecycle'
 import { type CopilotRun, copilotThreadOwnerId, readCopilotJob } from './ownership'
@@ -39,8 +44,17 @@ type ScopedRun = Pick<CopilotRun, 'runId' | 'threadId' | 'scope'>
 type EffectPhase = 'execute' | 'review' | 'browser'
 
 const runOwner = (run: ScopedRun) => copilotThreadOwnerId(run.scope, run.threadId)
-const effectReceiptId = (run: ScopedRun, toolCallId: string, phase: EffectPhase) =>
-  receiptId('effect', [run.runId, toolCallId, phase])
+const effectReceiptId = (run: ScopedRun, id: string, phase: EffectPhase | 'usage') =>
+  receiptId('effect', [run.runId, id, phase])
+
+// A completed call remains billable after Stop. Claim it in the ledger transaction.
+export function claimCopilotUsage(
+  run: ScopedRun,
+  attemptId: string,
+  tx: Pick<typeof db, 'insert'>
+) {
+  return insertReceipt(effectReceiptId(run, attemptId, 'usage'), runOwner(run), 'true', tx)
+}
 
 export async function readCopilotAdmission(
   run: ScopedRun,
@@ -49,26 +63,53 @@ export async function readCopilotAdmission(
   const [receipt] = await db
     .select({ identifier: verification.identifier, value: verification.value })
     .from(verification)
-    .where(eq(verification.id, receiptId('admission', [run.scope, request.requestId])))
+    .where(
+      eq(verification.id, receiptId('admission', nativeAdmissionId(run.scope, request.requestId)))
+    )
     .limit(1)
   if (!receipt) return false
-  if (receipt.identifier !== runOwner(run) || receipt.value !== receiptId('request', request))
+  if (
+    receipt.identifier !== runOwner(run) ||
+    JSON.parse(receipt.value).request !== receiptId('request', request)
+  )
     throw new NativeTargetError('This Copilot request ID already belongs to another command', 409)
   return true
 }
 
 export async function claimCopilotAdmission(
   run: ScopedRun,
-  request: CopilotRequest & { requestId: string }
+  request: CopilotRequest & { requestId: string },
+  billingContext: WorkspaceBillingContext | null
 ) {
   if (
     !(await insertReceipt(
-      receiptId('admission', [run.scope, request.requestId]),
+      receiptId('admission', nativeAdmissionId(run.scope, request.requestId)),
       runOwner(run),
-      receiptId('request', request)
+      JSON.stringify({
+        request: receiptId('request', request),
+        ...(request.command === 'message' ? { model: request.model, billingContext } : {}),
+      })
     ))
   )
     throw new NativeTargetError('This Copilot request was already admitted', 409)
+}
+
+/** Admission survives native snapshot cleanup and a successor conversation turn. */
+export async function readCopilotBillingContext(run: ScopedRun & { model: string }) {
+  const [receipt] = await db
+    .select({ identifier: verification.identifier, value: verification.value })
+    .from(verification)
+    .where(eq(verification.id, receiptId('admission', run.runId)))
+    .limit(1)
+  if (!receipt || receipt.identifier !== runOwner(run))
+    throw new NativeTargetError('Copilot billing admission is unavailable', 403)
+  const admitted = JSON.parse(receipt.value) as {
+    model: string
+    billingContext: WorkspaceBillingContext | null
+  }
+  if (admitted.model !== run.model || admitted.billingContext === undefined)
+    throw new NativeTargetError('Copilot billing admission does not match this run', 403)
+  return restoreBillingContext(admitted.billingContext)
 }
 
 export async function cancelCopilotRun(

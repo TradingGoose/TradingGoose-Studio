@@ -1,582 +1,505 @@
-/**
- * @vitest-environment node
- */
+/** @vitest-environment node */
 
+import '../native-billing.fixture'
+
+import { db } from '@tradinggoose/db'
+import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { checkInternalAuth } from '@/lib/auth/hybrid'
+import { verifyInternalTokenDetailed } from '@/lib/auth/internal-token'
+import { checkServerSideUsageLimits } from '@/lib/billing/calculations/usage-monitor'
+import { getOrganizationBillingData } from '@/lib/billing/core/organization'
+import { beginWorkflowModelUsage, recordModelUsage } from '@/lib/billing/model-usage'
+import {
+  type BillingTierRecord,
+  getSubscriptionBillingScope,
+  type SubscriptionWithTier,
+} from '@/lib/billing/tiers'
+import { accrueUserUsageCost, closeUsagePeriod } from '@/lib/billing/usage-accrual'
+import {
+  resolveExecutionBillingContext,
+  type WorkspaceBillingContext,
+} from '@/lib/billing/workspace-billing'
+import { cleanupExpiredIdempotencyKeys } from '@/lib/idempotency'
+import { executionLogger } from '@/lib/logs/execution/logger'
+import { dispatchWorkflowPauseNotifications } from '@/lib/workflows/human-in-the-loop/notifications'
+import { POST as functionPost } from '@/app/api/function/execute/route'
+import { createMockContext } from '@/executor/__test-utils__/executor-mocks'
+import { saveExecutionContext } from '@/executor/checkpoint'
+import { FunctionBlockHandler } from '@/executor/handlers/function/function-handler'
+import { event, f, ledger, stripeObject, usageCosts } from '../native-billing.fixture'
 
-const {
-  mockAnd,
-  mockCalculateSubscriptionOverage,
-  mockDb,
-  mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage,
-  mockEnsureDefaultUserSubscription,
-  mockEq,
-  mockGetBilledOverageForSubscription,
-  mockGetSubscriptionByStripeSubscriptionId,
-  mockIsPaidBillingTier,
-  mockNe,
-  mockRequireStripeClient,
-  mockResetUsageForSubscription,
-  mockResetUserDefaultUsageToOnboardingAllowanceBalance,
-  mockSyncSubscriptionBillingTierFromStripeSubscription,
-} = vi.hoisted(() => ({
-  mockAnd: vi.fn(),
-  mockCalculateSubscriptionOverage: vi.fn(),
-  mockDb: {
-    select: vi.fn(),
-    transaction: vi.fn(),
-    update: vi.fn(),
-  },
-  mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage: vi.fn(),
-  mockEnsureDefaultUserSubscription: vi.fn(),
-  mockEq: vi.fn((field: unknown, value: unknown) => ({ field, value })),
-  mockGetBilledOverageForSubscription: vi.fn(),
-  mockGetSubscriptionByStripeSubscriptionId: vi.fn(),
-  mockIsPaidBillingTier: vi.fn(),
-  mockNe: vi.fn((field: unknown, value: unknown) => ({ field, value })),
-  mockRequireStripeClient: vi.fn(),
-  mockResetUsageForSubscription: vi.fn(),
-  mockResetUserDefaultUsageToOnboardingAllowanceBalance: vi.fn(),
-  mockSyncSubscriptionBillingTierFromStripeSubscription: vi.fn(),
-}))
-
-let otherActiveSubscriptions: Array<Record<string, unknown>> = []
-let updateCalls: Array<Record<string, unknown>> = []
-
-vi.mock('@tradinggoose/db', () => ({
-  db: mockDb,
-}))
-
-vi.mock('@tradinggoose/db/schema', () => ({
-  subscription: {
-    referenceType: 'subscription.referenceType',
-    referenceId: 'subscription.referenceId',
-    stripeSubscriptionId: 'subscription.stripeSubscriptionId',
-    status: 'subscription.status',
-    id: 'subscription.id',
-  },
-}))
-
-vi.mock('drizzle-orm', () => ({
-  and: mockAnd,
-  eq: mockEq,
-  ne: mockNe,
-}))
-
-vi.mock('@/lib/billing/core/usage', () => ({
-  decrementGrantedOnboardingAllowanceByCurrentPeriodUsage:
-    mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage,
-  resetUserDefaultUsageToOnboardingAllowanceBalance:
-    mockResetUserDefaultUsageToOnboardingAllowanceBalance,
-}))
-
-vi.mock('@/lib/billing/core/subscription', () => ({
-  ensureDefaultUserSubscription: mockEnsureDefaultUserSubscription,
-  getSubscriptionByStripeSubscriptionId: mockGetSubscriptionByStripeSubscriptionId,
-}))
-
-vi.mock('@/lib/billing/tiers', () => ({
-  isPaidBillingTier: mockIsPaidBillingTier,
-}))
-
-vi.mock('@/lib/billing/tiers/persistence', () => ({
-  syncSubscriptionBillingTierFromStripeSubscription:
-    mockSyncSubscriptionBillingTierFromStripeSubscription,
-}))
-
-vi.mock('@/lib/billing/webhooks/invoices', () => ({
-  getBilledOverageForSubscription: mockGetBilledOverageForSubscription,
-  resetUsageForSubscription: mockResetUsageForSubscription,
-}))
-
-vi.mock('@/lib/billing/core/billing', () => ({
-  calculateSubscriptionOverage: mockCalculateSubscriptionOverage,
-}))
-
-vi.mock('@/lib/billing/stripe-client', () => ({
-  requireStripeClient: mockRequireStripeClient,
-}))
-
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({
-    error: vi.fn(),
-    info: vi.fn(),
-    warn: vi.fn(),
+const runtime = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/yjs/server/bootstrap-review-target', () => ({
+  readSavedEntityFieldsForExecution: async () => ({
+    codeText: 'return 1',
+    schemaText: JSON.stringify({
+      type: 'function',
+      function: { parameters: { type: 'object', properties: {} } },
+    }),
   }),
 }))
-
-function createSelectQueryMock(result: unknown, terminal: 'where' | 'limit' = 'where') {
-  const query = {
-    from: vi.fn(() => query),
-    where: vi.fn(() => (terminal === 'where' ? Promise.resolve(result) : query)),
-    limit: vi.fn(() => Promise.resolve(result)),
-  }
-
-  return query
+vi.mock('@/lib/redis', () => ({ getRedisClient: () => null, getRedisStorageMode: () => 'local' }))
+vi.mock('@/lib/yjs/server/entity-loaders', () => ({
+  readEntityListMembersFromDb: async () => [{ id: 'notify', name: 'Notify' }],
+}))
+vi.mock('@/lib/auth/hybrid', () => ({
+  AuthType: { API_KEY: 'api_key', INTERNAL_JWT: 'internal_jwt' },
+  checkInternalAuth: vi.fn(async () => ({ success: true, userId: 'actor' })),
+}))
+vi.mock('@/lib/billing', () => ({
+  checkServerSideUsageLimits: async () => ({ isExceeded: false }),
+}))
+vi.mock('@/lib/indicators/default/runtime', () => ({ DEFAULT_INDICATOR_RUNTIME_ENTRIES: [] }))
+vi.mock('@/app/api/function/code-resolution', () => ({
+  resolveCodeVariables: (code: string) => ({ resolvedCode: code, contextVariables: {} }),
+}))
+vi.mock('@/app/api/function/typescript-utils', () => ({
+  findFunctionPineDisallowedReason: async () => null,
+  transpileTypeScriptCode: async (code: string) => code,
+  extractJavaScriptImports: (remainingCode: string) => ({
+    remainingCode,
+    imports: '',
+    importLineCount: 0,
+  }),
+}))
+vi.mock('@/app/api/function/e2b-execution', () => ({ executeFunctionWithRuntimeGate: runtime }))
+vi.mock('@/app/api/monitors/reconcile', () => ({ notifyMonitorsReconcile: async () => {} }))
+const tier = {
+  id: 'payg',
+  ownerType: 'user',
+  usageScope: 'individual',
+  displayName: 'PAYG',
+  stripeMonthlyPriceId: 'price_tier',
+  includedUsageLimitUsd: '5',
+} as BillingTierRecord
+const original = () => {
+  const sub = {
+    id: 'local',
+    referenceType: 'user',
+    referenceId: 'actor',
+    stripeSubscriptionId: 'sub_old',
+    stripeCustomerId: 'cus',
+    status: 'active',
+    seats: null,
+    periodStart: new Date('2026-01-01'),
+    periodEnd: new Date('2026-02-01'),
+    metadata: null,
+    tier,
+  } as SubscriptionWithTier
+  return { ...sub, metadata: { usageSubscription: sub } }
 }
+const close = () =>
+  db.transaction((tx) => closeUsagePeriod(f.tables.subscription[0].metadata.usageSubscription, tx))
+const receipt = () => Object.values(f.tables.subscription[0].metadata.usageSettlements)[0] as any
+const actorContext = () =>
+  ({
+    subscription: original(),
+    workspaceId: null,
+    rates: { workflowExecutionChargeUsd: 0, functionExecutionChargeUsd: 0 },
+    tier,
+    billingOwner: { type: 'user', userId: 'actor' },
+    billingUserId: 'actor',
+    actorUserId: 'actor',
+    scopeType: 'user',
+    scopeId: 'actor',
+  }) as const
 
-function createUpdateQueryMock() {
-  const query = {
-    set: vi.fn((values: Record<string, unknown>) => {
-      updateCalls.push(values)
-      return query
-    }),
-    where: vi.fn(() => Promise.resolve()),
-  }
+const charge = (billingContext: WorkspaceBillingContext, cost: number) =>
+  accrueUserUsageCost({ userId: 'actor', billingContext, cost, reason: 'late' })
 
-  return query
+const savedOutput = {
+  success: true,
+  result: { completed: 1 },
+  stdout: 'saved output',
+  executionTime: 2000,
+  userCodeStartLine: 3,
 }
-
-function createDeletedStripeSubscription(
-  overrides: Partial<{
-    id: string
-    metadata: Record<string, string>
-    priceId: string
-  }> = {}
-) {
-  return {
-    id: overrides.id ?? 'sub_stripe_123',
-    cancel_at_period_end: true,
-    metadata: overrides.metadata ?? {
-      referenceId: 'user-1',
-      subscriptionId: 'metadata_is_not_identity',
-      userId: 'user-1',
-    },
-    items: {
-      data: [
-        {
-          current_period_start: 1778910924,
-          current_period_end: 1781589324,
-          price: {
-            id: overrides.priceId ?? 'price_payg',
-            recurring: {},
-          },
-        },
-      ],
-    },
-  }
-}
-
-function createDeletedSubscriptionEvent(stripeSubscription = createDeletedStripeSubscription()) {
-  return {
-    id: 'evt_deleted',
-    data: {
-      object: stripeSubscription,
-    },
-  }
-}
-
-function createDefaultSubscription(
-  overrides: Partial<{
-    id: string
-    billingTierId: string | null
-    metadata: Record<string, unknown>
-    referenceId: string
-    referenceType: 'user' | 'organization'
-    status: string
-    stripeSubscriptionId: string | null
-    tier: Record<string, unknown>
-  }> = {}
-) {
-  return {
-    id: overrides.id ?? 'sub_default_user-1',
-    billingTierId: overrides.billingTierId ?? 'tier_default',
-    referenceType: overrides.referenceType ?? 'user',
-    referenceId: overrides.referenceId ?? 'user-1',
-    status: overrides.status ?? 'active',
-    stripeSubscriptionId: overrides.stripeSubscriptionId ?? null,
-    metadata: overrides.metadata ?? { source: 'default-tier' },
-    tier: overrides.tier ?? {
-      id: 'tier_default',
-      isDefault: true,
-      displayName: 'Pay As You Go',
-    },
-  }
-}
-
-describe('handleSubscriptionCreated', () => {
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-
-    updateCalls = []
-    otherActiveSubscriptions = []
-    mockDb.select.mockImplementation(() => createSelectQueryMock(otherActiveSubscriptions))
-    mockDb.transaction.mockImplementation(async (callback) => callback(mockDb))
-    mockDb.update.mockImplementation(() => createUpdateQueryMock())
-    mockCalculateSubscriptionOverage.mockResolvedValue(0)
-    mockGetBilledOverageForSubscription.mockResolvedValue(0)
-    mockRequireStripeClient.mockReturnValue({})
-    mockIsPaidBillingTier.mockReturnValue(false)
-  })
-
-  it('consumes onboarding allowance inline for a personal free/default -> subscribed transition', async () => {
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-  })
-
-  it('does not consume onboarding allowance for organization subscriptions', async () => {
-    mockIsPaidBillingTier.mockReturnValue(true)
-
-    const { handleSubscriptionCreated } = await import('./subscription')
-
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'organization',
-      referenceId: 'org-1',
-      status: 'active',
-      tier: {
-        displayName: 'Team',
-      } as any,
-    })
-
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).toHaveBeenCalledWith(
+beforeEach(() => {
+  f.currentSubscriptions.set('sub_old', stripeObject(event('cus', 'sub_old')))
+  runtime.mockReset().mockResolvedValue(savedOutput)
+  f.tables = {
+    subscription: [original()],
+    system_billing_tier: [tier],
+    user_stats: [
       {
-        referenceId: 'org-1',
-        tier: expect.objectContaining({ displayName: 'Team' }),
+        userId: 'actor',
+        ...usageCosts('13', '0'),
+        totalCost: '13',
+        totalCopilotCost: '0',
+        totalCopilotCalls: 0,
+        totalCopilotTokens: 0,
+        totalTokensUsed: 0,
+        billedOverageThisPeriod: '0',
+        grantedOnboardingAllowanceUsd: '7',
       },
-      mockDb
-    )
+    ],
+    organization_billing_ledger: [],
+    organization_member_billing_ledger: [],
+    workflow_execution_logs: [],
+    idempotency_key: [],
+    workspace: [{ id: 'workspace', billingOwnerType: 'user' }],
+    permissions: [
+      { userId: 'actor', entityType: 'workspace', entityId: 'workspace', permissionType: 'write' },
+    ],
+    workflow: [],
+    organization: [{ id: 'team', stripeCustomerId: 'cus', orgUsageLimit: null }],
+  }
+})
+function teamContext(usageScope = 'pooled', balance = '1'): any {
+  const sub = original()
+  Object.assign(sub, {
+    referenceType: 'organization',
+    referenceId: 'team',
+    seats: 1,
+    tier: { ...tier, ownerType: 'organization', usageScope },
   })
+  sub.metadata.usageSubscription = { ...sub, metadata: null }
+  f.tables.subscription = [sub]
+  f.tables.system_billing_tier = [sub.tier]
+  f.tables.organization_billing_ledger.push({
+    organizationId: 'team',
+    ...usageCosts(balance, '0'),
+    totalCost: balance,
+    billedOverageThisPeriod: '0',
+  })
+  const { scopeId, scopeType } = getSubscriptionBillingScope('actor', sub)
+  return {
+    subscription: structuredClone(sub),
+    tier: sub.tier,
+    billingOwner: { type: 'organization', organizationId: 'team' },
+    billingUserId: 'actor',
+    actorUserId: 'actor',
+    scopeId,
+    scopeType,
+  }
+}
 
-  it('does nothing when the user was not previously on the free/default path', async () => {
-    otherActiveSubscriptions = [{ id: 'sub_existing' }]
+describe.each(['personal', 'pooled', 'individual'])('%s spending limits', (scope) => {
+  it.each([false, true])(
+    'checks the current payer block and still records admitted usage (retained=%s)',
+    async (retained) => {
+      const personal = scope === 'personal'
+      const billingContext = personal ? actorContext() : teamContext(scope, '4')
+      const payer = () => ledger(personal ? 'user' : 'organization')
+      payer().currentPeriodCost = '4'
+      if (scope === 'individual') {
+        f.tables.organization_member_billing_ledger.push({ ...payer(), userId: 'actor' })
+        payer().currentPeriodCost = '9'
+      }
+      if (retained) await close()
+      const check = () => checkServerSideUsageLimits({ billingContext, userId: 'actor' })
+      if (!personal) f.tables.user_stats[0].billingBlocked = true
+      await expect(check()).resolves.toMatchObject({ limit: 5, currentUsage: 4, isExceeded: false })
+      if (!personal) f.tables.user_stats[0].billingBlocked = false
+      payer().billingBlocked = true
+      await expect(check()).resolves.toMatchObject({ limit: 0, currentUsage: 4, isExceeded: true })
+      await charge(billingContext, 1)
+      await expect(check()).resolves.toMatchObject({ limit: 0, currentUsage: 5, isExceeded: true })
+      payer().billingBlocked = false
+      await expect(check()).resolves.toMatchObject({ limit: 5, currentUsage: 5, isExceeded: true })
 
-    const { handleSubscriptionCreated } = await import('./subscription')
+      f.billingEnabled = false
+      const unlimited = { limit: Number.MAX_SAFE_INTEGER, isExceeded: false }
+      await expect(check()).resolves.toEqual({ ...unlimited, currentUsage: personal ? 14 : 5 })
+      payer().billingBlocked = true
+      await expect(charge(billingContext, 2)).resolves.toMatchObject({
+        currentUsageBefore: 5,
+        currentUsageAfter: 7,
+      })
+      await expect(check()).resolves.toEqual({ ...unlimited, currentUsage: personal ? 16 : 7 })
+      if (retained) expect(Number(payer().currentPeriodCost)).toBe(0)
+      if (!personal) expect(f.tables.user_stats[0].totalCost).toBe('13')
 
-    await handleSubscriptionCreated({
-      id: 'sub_1',
-      referenceType: 'user',
-      referenceId: 'user-1',
-      status: 'active',
-      tier: {
-        displayName: 'Pay As You Go',
-      } as any,
+      f.billingEnabled = true
+      await expect(check()).resolves.toMatchObject({ limit: 0, currentUsage: 7, isExceeded: true })
+      payer().billingBlocked = false
+      await expect(check()).resolves.toMatchObject({ limit: 5, currentUsage: 7, isExceeded: true })
+    }
+  )
+})
+
+it('ignores payment blocks when billing is disabled', async () => {
+  f.billingEnabled = false
+  f.tables.user_stats[0].billingBlocked = true
+  for (const billingContext of [undefined, null, actorContext()]) {
+    await expect(
+      checkServerSideUsageLimits({ userId: 'actor', billingContext })
+    ).resolves.toMatchObject({
+      currentUsage: billingContext ? 13 : 0,
+      limit: Number.MAX_SAFE_INTEGER,
+      isExceeded: false,
     })
+  }
+})
 
-    expect(mockDecrementGrantedOnboardingAllowanceByCurrentPeriodUsage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
+it('reports team usage when billing is disabled even after team deletion', async () => {
+  const billingContext = teamContext()
+  f.tables.organization_billing_ledger[0].billingBlocked = true
+  f.billingEnabled = false
+  const check = () => checkServerSideUsageLimits({ userId: 'actor', billingContext })
+  const expected = { currentUsage: 1, limit: Number.MAX_SAFE_INTEGER, isExceeded: false }
+  await expect(check()).resolves.toMatchObject(expected)
+  await close()
+  f.tables.organization = []
+  f.tables.organization_billing_ledger = []
+  await expect(check()).resolves.toMatchObject(expected)
+})
+
+it('records measured overage without recording a payment', async () => {
+  const billingContext = teamContext('pooled', '55')
+  Object.assign(f.tables.subscription[0], { seats: 10, billingTierId: tier.id })
+  const [payer] = f.tables.organization_billing_ledger
+  Object.assign(payer, { billedOverageThisPeriod: '3', billingBlocked: true })
+  await charge(billingContext, 1)
+  await expect(
+    checkServerSideUsageLimits({ billingContext, userId: 'actor' })
+  ).resolves.toMatchObject({
+    currentUsage: 56,
+    limit: 0,
+    isExceeded: true,
+  })
+  const report = await getOrganizationBillingData('team')
+  expect(report).toMatchObject({
+    totalCurrentUsage: 56,
+    totalUsageLimit: 50,
+    billedOverageThisPeriod: 3,
+    billingBlocked: true,
   })
 })
 
-describe('handleStripeSubscriptionDeleted', () => {
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
+it.each([0, 2])('records late team cost %s only in the original period', async (cost) => {
+  const context = teamContext()
+  await close()
+  await charge(context, cost)
+  expect(receipt()).toMatchObject({ currentPeriodCost: String(1 + cost), billedOverage: '0' })
+  expect(Number(f.tables.organization_billing_ledger[0].currentPeriodCost)).toBe(0)
+})
 
-    updateCalls = []
-    mockDb.select.mockImplementation(() => createSelectQueryMock([], 'limit'))
-    mockDb.transaction.mockImplementation(async (callback) => callback(mockDb))
-    mockDb.update.mockImplementation(() => createUpdateQueryMock())
-    mockCalculateSubscriptionOverage.mockResolvedValue(0)
-    mockGetBilledOverageForSubscription.mockResolvedValue(0)
-    mockGetSubscriptionByStripeSubscriptionId.mockResolvedValue(null)
-    mockRequireStripeClient.mockReturnValue({})
-    mockSyncSubscriptionBillingTierFromStripeSubscription.mockResolvedValue(undefined)
-    mockResetUserDefaultUsageToOnboardingAllowanceBalance.mockResolvedValue(undefined)
-    mockResetUsageForSubscription.mockResolvedValue(undefined)
+const memberBalance = (userId: string, cost: string) => ({
+  organizationId: 'team',
+  userId,
+  ...usageCosts(cost, '0'),
+})
+
+it('settles individual team actors without inventing seats or personal charges', async () => {
+  teamContext('individual', '18')
+  f.tables.organization_member_billing_ledger.push(
+    memberBalance('guest', '13'),
+    memberBalance('former', '5')
+  )
+  await close()
+  expect(receipt().memberCosts).toMatchObject({
+    guest: { currentPeriodCost: '13' },
+    former: { currentPeriodCost: '5' },
   })
-
-  it('settles a deleted Stripe PAYG subscription by Stripe subscription id before restoring default PAYG', async () => {
-    const stripeBackedSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
-    })
-    const defaultSubscription = createDefaultSubscription()
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(stripeBackedSubscription)
-      .mockResolvedValueOnce(stripeBackedSubscription)
-    mockEnsureDefaultUserSubscription.mockResolvedValue(defaultSubscription)
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-
-    expect(mockGetSubscriptionByStripeSubscriptionId).toHaveBeenCalledWith('sub_stripe_123')
-    expect(mockEq).not.toHaveBeenCalledWith('subscription.id', 'metadata_is_not_identity')
-    expect(mockSyncSubscriptionBillingTierFromStripeSubscription).toHaveBeenCalledWith({
-      subscriptionId: 'sub_default_user-1',
-      stripeSubscription: expect.objectContaining({ id: 'sub_stripe_123' }),
-    })
-    expect(mockCalculateSubscriptionOverage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'sub_default_user-1',
-        referenceId: 'user-1',
-        status: 'canceled',
-        stripeSubscriptionId: 'sub_stripe_123',
-      })
-    )
-    expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledWith('user-1', mockDb)
-    expect(mockResetUserDefaultUsageToOnboardingAllowanceBalance).toHaveBeenCalledWith(
-      'user-1',
-      mockDb
-    )
-    expect(mockDb.update.mock.invocationCallOrder[0]).toBeLessThan(
-      mockCalculateSubscriptionOverage.mock.invocationCallOrder[0]
-    )
-    expect(mockCalculateSubscriptionOverage.mock.invocationCallOrder[0]).toBeLessThan(
-      mockEnsureDefaultUserSubscription.mock.invocationCallOrder[0]
-    )
-    expect(updateCalls).toContainEqual(
-      expect.objectContaining({
-        status: 'canceled',
-        stripeSubscriptionId: 'sub_stripe_123',
-      })
-    )
+  expect(f.tables.user_stats[0].currentPeriodCost).toBe('13')
+})
+function workflowLog(context: unknown, baseCharge: number) {
+  const quote = { enabled: true, baseCharge, modelMultiplier: 1 }
+  const billing = { context, counted: true, quote }
+  f.tables.workflow_execution_logs.push({
+    id: 'parent',
+    executionId: 'parent',
+    trigger: 'manual',
+    endedAt: null,
+    workflowId: 'wf',
+    workspaceId: 'ws',
+    executionData: { environment: { userId: 'actor' }, billing },
   })
+  f.tables.workflow.push({ id: 'wf', workspaceId: 'ws', workspacePermission: 'admin' })
+}
 
-  it('skips deleted Stripe subscription events without a local subscription row', async () => {
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-
-    expect(mockSyncSubscriptionBillingTierFromStripeSubscription).not.toHaveBeenCalled()
-    expect(mockCalculateSubscriptionOverage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-    expect(mockEnsureDefaultUserSubscription).not.toHaveBeenCalled()
-    expect(mockResetUserDefaultUsageToOnboardingAllowanceBalance).not.toHaveBeenCalled()
-    expect(updateCalls).toEqual([])
-  })
-
-  it('settles against the signed event tier when the persisted tier is stale', async () => {
-    const staleSubscription = createDefaultSubscription({
-      id: 'sub_org',
-      billingTierId: 'tier_old',
-      referenceType: 'organization',
-      referenceId: 'org-1',
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
-      tier: {
-        id: 'tier_old',
-        isDefault: false,
-        ownerType: 'organization',
-        displayName: 'Old Team',
-      },
+it.each(['pooled', 'individual'])(
+  'settles a late %s measurement once after team deletion',
+  async (scope) => {
+    const context = teamContext(scope, '4')
+    if (scope === 'individual')
+      f.tables.organization_member_billing_ledger.push(memberBalance('other', '4'))
+    workflowLog(context, 0)
+    const request = {
+      actorUserId: 'actor',
+      workspaceId: 'ws',
+      workflowId: 'wf',
+      executionId: 'parent',
+      runId: 'attempt',
+      model: 'model',
+      funding: 'account',
+      purpose: 'workflow',
+    } as const
+    await beginWorkflowModelUsage(request, request.runId)
+    await close()
+    f.tables.organization = []
+    f.tables.organization_billing_ledger = []
+    f.tables.organization_member_billing_ledger = []
+    f.tables.workflow_execution_logs[0].endedAt = new Date()
+    f.invoice.mockRejectedValueOnce(new Error('Invoice not created'))
+    const complete = () => recordModelUsage(request, { totalTokens: 12 }, { total: 7 })
+    await complete()
+    await complete()
+    expect(receipt()).toMatchObject({ currentPeriodCost: '11', billedOverage: '0' })
+    if (scope === 'individual') expect(receipt().memberCosts.actor.currentPeriodCost).toBe('7')
+    expect(f.tables.workflow_execution_logs[0].executionData.billing).toMatchObject({
+      accountedCost: 7,
+      accountedTokens: 12,
     })
-    const eventTierSubscription = createDefaultSubscription({
-      ...staleSubscription,
-      billingTierId: 'tier_new',
-      tier: {
-        id: 'tier_new',
-        isDefault: false,
-        ownerType: 'organization',
-        displayName: 'New Team',
-      },
-    })
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(staleSubscription)
-      .mockResolvedValueOnce(eventTierSubscription)
-
-    const stripeSubscription = createDeletedStripeSubscription({
-      metadata: {
-        referenceType: 'organization',
-        referenceId: 'org-1',
-      },
-      priceId: 'price_new',
-    })
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent(stripeSubscription) as any)
-
-    expect(mockSyncSubscriptionBillingTierFromStripeSubscription).toHaveBeenCalledWith({
-      subscriptionId: 'sub_org',
-      stripeSubscription,
-    })
-    expect(mockCalculateSubscriptionOverage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        billingTierId: 'tier_new',
-        tier: expect.objectContaining({ id: 'tier_new' }),
-      })
+    await cleanupExpiredIdempotencyKeys()
+    const overage = scope === 'pooled' ? 6 : 2
+    expect(receipt().billedOverage).toBe(String(overage))
+    expect(f.item).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ amount: overage * 100 }),
+      expect.anything()
     )
-    expect(mockResetUsageForSubscription).toHaveBeenCalledWith(
-      expect.objectContaining({
-        billingTierId: 'tier_new',
-        tier: expect.objectContaining({ id: 'tier_new' }),
-      })
+    expect(f.tables.organization_billing_ledger).toEqual([])
+    expect(f.tables.organization_member_billing_ledger).toEqual([])
+    expect(f.tables.user_stats[0].totalCost).toBe('13')
+  }
+)
+
+it('cannot switch the admitted personal payer or Customer before recording', async () => {
+  const context = actorContext()
+  for (const billingContext of [
+    { ...context, billingUserId: 'other' },
+    { ...context, subscription: { ...context.subscription, referenceId: 'other' } },
+    { ...context, subscription: { ...context.subscription, referenceType: 'organization' } },
+    { ...context, subscription: { ...context.subscription, stripeCustomerId: 'other' } },
+  ] satisfies WorkspaceBillingContext[])
+    await expect(charge(billingContext, 7)).rejects.toThrow(
+      /Invalid admitted billing owner|no settlement receipt/
     )
-  })
+  expect(f.tables.user_stats[0].totalCost).toBe('13')
+})
 
-  it('rejects when a matched subscription disappears during deletion settlement', async () => {
-    const stripeBackedSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
+it('rejects a missing live ledger and a mismatched retained Customer', async () => {
+  const billingContext = teamContext()
+  await close()
+  f.tables.organization_billing_ledger = []
+  await expect(charge(billingContext, 7)).rejects.toThrow('billing ledger is missing')
+  f.tables.organization = []
+  billingContext.subscription.stripeCustomerId = 'other'
+  await expect(charge(billingContext, 7)).rejects.toThrow('no settlement receipt')
+  expect(receipt().currentPeriodCost).toBe('1')
+})
+
+it('rejects another actor before a Function can use the captured parent quote', async () => {
+  workflowLog(actorContext(), 0.25)
+  await expect(
+    resolveExecutionBillingContext({
+      workspaceId: 'ws',
+      executionId: 'parent',
+      actorUserId: 'other',
     })
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(stripeBackedSubscription)
-      .mockResolvedValueOnce(null)
+  ).rejects.toThrow('Workflow billing receipt not found')
+})
 
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
+it('does not dispatch a Function block if the parent identity cannot be signed', async () => {
+  const ctx = {
+    ...createMockContext({ workflowId: 'wf', workspaceId: 'ws' }),
+    userId: 'actor',
+    executionId: 'parent',
+  }
+  const transport = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('unexpected dispatch'))
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
+  vi.stubEnv('INTERNAL_API_SECRET', '')
+  try {
     await expect(
-      handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-    ).rejects.toThrow(
-      'Local subscription disappeared while settling deleted Stripe subscription sub_stripe_123'
-    )
+      new FunctionBlockHandler().execute(ctx.workflow.blocks[1], { code: 'return 1' }, ctx)
+    ).rejects.toThrow('INTERNAL_API_SECRET')
+    expect(transport).not.toHaveBeenCalled()
+    expect(runtime).not.toHaveBeenCalled()
+  } finally {
+    transport.mockRestore()
+    vi.unstubAllEnvs()
+  }
+})
 
-    expect(mockSyncSubscriptionBillingTierFromStripeSubscription).toHaveBeenCalled()
-    expect(updateCalls).toContainEqual(
-      expect.objectContaining({
-        status: 'canceled',
-        stripeSubscriptionId: 'sub_stripe_123',
-      })
-    )
-    expect(mockCalculateSubscriptionOverage).not.toHaveBeenCalled()
-    expect(mockEnsureDefaultUserSubscription).not.toHaveBeenCalled()
-  })
-
-  it('restores default entitlement even when settlement fails, then rethrows', async () => {
-    const stripeBackedSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
+it.each([undefined, 'approval-2'])(
+  'bills a signed Function block or approval tool separately from its parent and model (%s)',
+  async (currentVirtualBlockId) => {
+    const ctx = {
+      ...createMockContext({ workflowId: 'wf', workspaceId: 'ws', currentVirtualBlockId }),
+      userId: 'actor',
+      executionId: 'parent',
+    }
+    const block = ctx.workflow.blocks[1]
+    ctx.workflow.loops.loop = { id: 'loop', nodes: [block.id], iterations: 3 }
+    ctx.loopIterations.set('loop', 2)
+    const context = {
+      ...actorContext(),
+      workspaceId: 'ws',
+      rates: { functionExecutionChargeUsd: 0.1 },
+    }
+    workflowLog(context, 0.25)
+    const billing = f.tables.workflow_execution_logs[0].executionData.billing
+    billing.nativeUsage = {
+      measured: { tokens: { total: 2 }, cost: { total: 2, status: 'reported' } },
+    }
+    f.tables.member = [{ organizationId: 'team', userId: 'actor', role: 'admin' }]
+    f.tables.workspace.push({
+      id: 'ws',
+      billingOwnerType: 'organization',
+      billingOwnerOrganizationId: 'team',
     })
-    const defaultSubscription = createDefaultSubscription()
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(stripeBackedSubscription)
-      .mockResolvedValueOnce(stripeBackedSubscription)
-    mockEnsureDefaultUserSubscription.mockResolvedValue(defaultSubscription)
-    mockCalculateSubscriptionOverage.mockRejectedValue(new Error('Stripe invoice failed'))
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await expect(
-      handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-    ).rejects.toThrow('Stripe invoice failed')
-
-    // Leaving the user with no entitled subscription is what breaks every billing read -
-    // a failed final invoice must not cost them their default tier.
-    expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledWith('user-1', mockDb)
-  })
-
-  it('skips final settlement when the billing tier sync fails, but still restores entitlement', async () => {
-    const stripeBackedSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
+    const auth = await vi.importActual<typeof import('@/lib/auth/hybrid')>('@/lib/auth/hybrid')
+    vi.mocked(checkInternalAuth).mockImplementationOnce(auth.checkInternalAuth)
+    vi.stubEnv('NEXT_PUBLIC_APP_URL', 'http://localhost')
+    vi.stubEnv('INTERNAL_API_SECRET', 'test-function-block-signature-secret')
+    let request!: NextRequest
+    let response!: Response
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      request = new NextRequest(new Request(input, init))
+      response = await functionPost(new NextRequest(request.clone()))
+      return response.clone()
     })
-    const defaultSubscription = createDefaultSubscription()
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(stripeBackedSubscription)
-      .mockResolvedValueOnce(stripeBackedSubscription)
-    mockEnsureDefaultUserSubscription.mockResolvedValue(defaultSubscription)
-    mockSyncSubscriptionBillingTierFromStripeSubscription.mockRejectedValue(
-      new Error('Stripe subscription sub_stripe_123 matched 0 billing tiers')
-    )
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await expect(
-      handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-    ).rejects.toThrow('matched 0 billing tiers')
-
-    // Overage is priced off the tier the sync writes, and the final invoice is created under a
-    // fixed idempotency key - billing against an unverified tier would be locked in for good.
-    expect(mockCalculateSubscriptionOverage).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).not.toHaveBeenCalled()
-    // Entitlement still has to come back; that never depended on settlement.
-    expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledWith('user-1', mockDb)
-  })
-
-  it('does not reset onboarding usage when another personal subscription remains entitled', async () => {
-    const canceledSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
-    })
-    const replacementSubscription = createDefaultSubscription({
-      id: 'sub_replacement',
-      stripeSubscriptionId: 'sub_stripe_replacement',
-      tier: {
-        id: 'tier_pro',
-        isDefault: false,
-        displayName: 'Pro',
-      },
-    })
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(canceledSubscription)
-      .mockResolvedValueOnce(canceledSubscription)
-    mockEnsureDefaultUserSubscription.mockResolvedValue(replacementSubscription)
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-
-    expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledWith('user-1', mockDb)
-    expect(mockResetUserDefaultUsageToOnboardingAllowanceBalance).not.toHaveBeenCalled()
-    expect(mockCalculateSubscriptionOverage.mock.invocationCallOrder[0]).toBeLessThan(
-      mockEnsureDefaultUserSubscription.mock.invocationCallOrder[0]
-    )
-  })
-
-  it('keeps the Stripe id on the restored row when settlement could not complete', async () => {
-    const stripeBackedSubscription = createDefaultSubscription({
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
-    })
-    const defaultSubscription = createDefaultSubscription()
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(stripeBackedSubscription)
-      .mockResolvedValueOnce(stripeBackedSubscription)
-    mockEnsureDefaultUserSubscription.mockResolvedValue(defaultSubscription)
-    mockSyncSubscriptionBillingTierFromStripeSubscription.mockRejectedValue(
-      new Error('Billing tier could not be resolved')
-    )
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await expect(
-      handleStripeSubscriptionDeleted(createDeletedSubscriptionEvent() as any)
-    ).rejects.toThrow('Billing tier could not be resolved')
-
-    // Without this the retry cannot resolve the row and the final overage is lost for good,
-    // even though the usage ledger was already reset.
-    expect(mockEnsureDefaultUserSubscription).toHaveBeenCalledWith('user-1', mockDb)
-    expect(updateCalls).toContainEqual({ stripeSubscriptionId: 'sub_stripe_123' })
-    expect(mockCalculateSubscriptionOverage).not.toHaveBeenCalled()
-  })
-
-  it('settles the canceled organization subscription without restoring a personal default', async () => {
-    const organizationSubscription = createDefaultSubscription({
-      id: 'sub_org',
-      referenceType: 'organization',
-      referenceId: 'org-1',
-      status: 'canceled',
-      stripeSubscriptionId: 'sub_stripe_123',
-      tier: {
-        id: 'tier_team',
-        isDefault: false,
-        ownerType: 'organization',
-        displayName: 'Team',
-      },
-    })
-    mockGetSubscriptionByStripeSubscriptionId
-      .mockResolvedValueOnce(organizationSubscription)
-      .mockResolvedValueOnce(organizationSubscription)
-
-    const { handleStripeSubscriptionDeleted } = await import('./subscription')
-    await handleStripeSubscriptionDeleted(
-      createDeletedSubscriptionEvent(
-        createDeletedStripeSubscription({
-          metadata: {
-            referenceType: 'organization',
-            referenceId: 'org-1',
+    try {
+      if (currentVirtualBlockId?.includes('approval')) {
+        await dispatchWorkflowPauseNotifications(
+          {
+            workflow: ctx.workflow,
+            context: saveExecutionContext(ctx),
+            currentBlockStates: {},
+            iteration: 2,
+            finalOutput: {},
           },
-        })
-      ) as any
-    )
-
-    expect(mockEnsureDefaultUserSubscription).not.toHaveBeenCalled()
-    expect(mockGetSubscriptionByStripeSubscriptionId).toHaveBeenCalledWith('sub_stripe_123')
-    expect(mockResetUserDefaultUsageToOnboardingAllowanceBalance).not.toHaveBeenCalled()
-    expect(mockResetUsageForSubscription).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'sub_org',
-        referenceType: 'organization',
-        referenceId: 'org-1',
-        status: 'canceled',
+          [
+            {
+              id: currentVirtualBlockId,
+              blockId: block.id,
+              blockName: 'Approval',
+              kind: 'human',
+              displayData: {},
+              inputFormat: [],
+              notification: [{ toolId: 'custom_notify' }],
+            },
+          ]
+        )
+      } else await new FunctionBlockHandler().execute(block, { code: 'return 1' }, ctx)
+      expect(request.nextUrl.pathname).toBe('/api/function/execute')
+      const token = await verifyInternalTokenDetailed(
+        request.headers.get('authorization')!.slice(7)
+      )
+      expect(token.workflowExecution).toMatchObject({
+        parentWorkflowId: 'wf',
+        parentExecutionId: 'parent',
+        parentBlockId: currentVirtualBlockId ?? 'block1:loop:2',
       })
-    )
-  })
-})
+      const result = await response.json()
+      expect(result).toMatchObject({
+        success: true,
+        output: { result: { completed: 1 }, stdout: 'saved output' },
+      })
+      expect(runtime).toHaveBeenCalledOnce()
+      expect(f.tables.user_stats[0].totalCost).toBeCloseTo(13.2)
+      await executionLogger.settleWorkflowExecutionUsage(ctx.executionId)
+      await executionLogger.settleWorkflowExecutionUsage(ctx.executionId)
+      expect(f.tables.user_stats[0].totalCost).toBeCloseTo(15.45)
+      expect(f.tables.user_stats[0].totalTokensUsed).toBe(2)
+      expect(f.tables.organization_billing_ledger).toEqual([])
+    } finally {
+      transport.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  }
+)

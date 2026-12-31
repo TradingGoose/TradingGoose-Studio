@@ -272,7 +272,10 @@ export function AdminSystemSettingsSection() {
                             : copy.accessControls.billingEnabledLocked
                         }
                         checked={settings.billingEnabled}
-                        disabled={updateMutation.isPending || !settings.billingReady}
+                        disabled={
+                          updateMutation.isPending ||
+                          (!settings.billingReady && !settings.billingEnabled)
+                        }
                         onCheckedChange={(checked) => updateField('billingEnabled', checked)}
                       />
                       <SettingSwitch

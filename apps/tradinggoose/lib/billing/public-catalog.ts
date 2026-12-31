@@ -9,6 +9,7 @@ export interface PublicBillingTierDisplay {
   usageScope: 'individual' | 'pooled'
   displayOrder: number
   monthlyPriceUsd: number | null
+  hasStripeMonthlyPriceId: boolean
   yearlyPriceUsd: number | null
   seatCount: number | null
   seatMaximum: number | null
@@ -89,7 +90,7 @@ export function formatBillingPriceLabel(tier: {
 }): string {
   const price = getPrimaryRecurringPrice(tier)
 
-  return `$${price.value.toFixed(0)}`
+  return `$${price.value.toFixed(Number.isInteger(price.value) ? 0 : 2)}`
 }
 
 export function formatBillingPricePeriod(tier: {

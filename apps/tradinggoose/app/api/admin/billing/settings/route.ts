@@ -1,6 +1,5 @@
 import { db } from '@tradinggoose/db'
 import { systemBillingSettings } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
 import { NextResponse } from 'next/server'
 import { requireAdminBillingUserId } from '@/lib/admin/billing/authorization'
 import { adminBillingSettingsMutationSchema } from '@/lib/admin/billing/settings-mutations'
@@ -12,10 +11,6 @@ import {
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('AdminBillingSettingsAPI')
-
-function toDecimalString(value: number) {
-  return value.toString()
-}
 
 export const dynamic = 'force-dynamic'
 
@@ -37,34 +32,18 @@ export async function PATCH(request: Request) {
     }
 
     const values = {
-      onboardingAllowanceUsd: toDecimalString(parsed.data.onboardingAllowanceUsd),
-      overageThresholdDollars: toDecimalString(parsed.data.overageThresholdDollars),
-      workflowExecutionChargeUsd: toDecimalString(parsed.data.workflowExecutionChargeUsd),
-      functionExecutionChargeUsd: toDecimalString(parsed.data.functionExecutionChargeUsd),
-      usageWarningThresholdPercent: parsed.data.usageWarningThresholdPercent,
-      freeTierUpgradeThresholdPercent: parsed.data.freeTierUpgradeThresholdPercent,
-      enterpriseContactUrl: parsed.data.enterpriseContactUrl,
+      ...parsed.data,
+      onboardingAllowanceUsd: parsed.data.onboardingAllowanceUsd.toString(),
+      overageThresholdDollars: parsed.data.overageThresholdDollars.toString(),
+      workflowExecutionChargeUsd: parsed.data.workflowExecutionChargeUsd.toString(),
+      functionExecutionChargeUsd: parsed.data.functionExecutionChargeUsd.toString(),
       updatedByUserId: userId,
       updatedAt: new Date(),
     }
-
-    const existing = await db
-      .select({ id: systemBillingSettings.id })
-      .from(systemBillingSettings)
-      .where(eq(systemBillingSettings.id, GLOBAL_BILLING_SETTINGS_ID))
-      .limit(1)
-
-    if (existing.length > 0) {
-      await db
-        .update(systemBillingSettings)
-        .set(values)
-        .where(eq(systemBillingSettings.id, GLOBAL_BILLING_SETTINGS_ID))
-    } else {
-      await db.insert(systemBillingSettings).values({
-        id: GLOBAL_BILLING_SETTINGS_ID,
-        ...values,
-      })
-    }
+    await db
+      .insert(systemBillingSettings)
+      .values({ id: GLOBAL_BILLING_SETTINGS_ID, ...values })
+      .onConflictDoUpdate({ target: systemBillingSettings.id, set: values })
 
     return NextResponse.json({ success: true }, { status: 200 })
   } catch (error) {

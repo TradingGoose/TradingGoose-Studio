@@ -7,15 +7,18 @@ import {
   workspace,
 } from '@tradinggoose/db/schema'
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import type {
   PendingExecutionClaim,
   PendingExecutionTransaction,
 } from '@/lib/execution/pending-execution'
+import { lockWorkspaceWriteAccess } from '@/lib/yjs/server/revocation-fence'
 
 const READ_RECOVERY_INTERVAL_SECONDS = 30
 const readRecoveries = new Map<string, Promise<number>>()
 
 export type DocumentProcessingPayload = {
+  billingContext?: WorkspaceBillingContext | null
   knowledgeBaseId: string
   documentId: string
   userId: string
@@ -115,7 +118,7 @@ async function retireMarker(tx: PendingExecutionTransaction, id: string) {
   if (!retired) throw new Error('Document attempt retirement failed')
 }
 
-// All processing writes lock the queue marker first and keep both locks through commit.
+// Match authority changes and deletion: workspace, attempt, then document.
 export async function writeDocumentAttempt(
   attempt: DocumentAttempt,
   payload: DocumentProcessingPayload,
@@ -123,6 +126,8 @@ export async function writeDocumentAttempt(
   write: (tx: PendingExecutionTransaction, doc: typeof document.$inferSelect) => Promise<void>
 ) {
   return db.transaction(async (tx) => {
+    if (!(await lockWorkspaceWriteAccess(tx, payload)))
+      throw new Error('Document processing requires current workspace write access')
     const [row] = await tx
       .select()
       .from(pendingExecution)

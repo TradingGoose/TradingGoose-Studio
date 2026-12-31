@@ -9,6 +9,7 @@ import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { memoryAdapter } from 'better-auth/adapters/memory'
 import { organization } from 'better-auth/plugins'
+import { drizzle } from 'drizzle-orm/pg-proxy'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -21,7 +22,7 @@ const {
   mockIsOrganizationOwnerOrAdmin,
   mockGetOrganizationSubscription,
   mockGetBillingGateState,
-  mockValidateSeatAvailability,
+  profileAuth,
   mockLogger,
 } = vi.hoisted(() => ({
   mockGetSession: vi.fn(),
@@ -29,7 +30,7 @@ const {
   mockIsOrganizationOwnerOrAdmin: vi.fn(),
   mockGetOrganizationSubscription: vi.fn(),
   mockGetBillingGateState: vi.fn(),
-  mockValidateSeatAvailability: vi.fn(),
+  profileAuth: vi.fn(),
   mockLogger: {
     error: vi.fn(),
     info: vi.fn(),
@@ -38,11 +39,23 @@ const {
 }))
 
 vi.mock('better-auth/adapters/drizzle', () => ({ drizzleAdapter: vi.fn() }))
-vi.mock('@/lib/organization/admission', () => ({
-  withOrganizationAdmission: (_target: unknown, callback: (tx: object) => unknown) => callback({}),
+vi.mock('@tradinggoose/db', async () => ({
+  ...(await import('@tradinggoose/db/schema')),
+  db: { transaction: (write: (tx: object) => unknown) => write({}) },
+}))
+vi.mock('@/lib/billing/core/usage', () => ({ handleNewUser: vi.fn() }))
+vi.mock('@/lib/organization/admission', async (original) => ({
+  ...(await original<typeof import('@/lib/organization/admission')>()),
+  withSubscriptionAdmission: (_target: unknown, callback: (tx: object) => unknown) =>
+    callback(
+      drizzle(async (sql) => ({
+        rows: sql.includes('from "member"') ? [['owner@example.com']] : [],
+      }))
+    ),
 }))
 
 vi.mock('@/lib/auth', () => ({
+  createProfileAuth: profileAuth,
   auth: {
     api: {
       registerSSOProvider: (...args: unknown[]) => mockRegisterSSOProvider(...args),
@@ -53,10 +66,6 @@ vi.mock('@/lib/auth', () => ({
 
 vi.mock('@/lib/billing/core/organization', () => ({
   isOrganizationOwnerOrAdmin: (...args: unknown[]) => mockIsOrganizationOwnerOrAdmin(...args),
-}))
-
-vi.mock('@/lib/billing/validation/seat-management', () => ({
-  validateSeatAvailability: mockValidateSeatAvailability,
 }))
 
 vi.mock('@/lib/billing/core/billing', () => ({
@@ -641,10 +650,7 @@ describe('SSO register route', () => {
     mockRegisterSSOProvider.mockImplementation((options) => auth.api.registerSSOProvider(options))
     mockGetBillingGateState.mockResolvedValue({ billingEnabled: false })
     mockGetOrganizationSubscription.mockResolvedValue({ tier: null })
-    mockValidateSeatAvailability.mockResolvedValue({
-      canInvite: false,
-      reason: 'No active subscription found',
-    })
+    profileAuth.mockReturnValue(betterAuth({ ...auth.options, database: memory }))
 
     const { privateKey, publicKey } = await generateKeyPair('RS256')
     const jwk = await exportJWK(publicKey)
@@ -719,7 +725,7 @@ describe('SSO register route', () => {
       await verifyDomain()
       await complete()
       expect(mockGetOrganizationSubscription).not.toHaveBeenCalled()
-      expect(mockValidateSeatAvailability).not.toHaveBeenCalled()
+      expect(profileAuth).toHaveBeenCalledOnce()
       expect(
         await adapter.findOne({ model: 'member', where: [{ field: 'userId', value: user.id }] })
       ).toMatchObject({

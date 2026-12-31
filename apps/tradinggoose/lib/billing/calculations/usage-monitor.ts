@@ -1,116 +1,99 @@
 import { db } from '@tradinggoose/db'
-import { organization, userStats } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { organizationBillingLedger, organizationMemberBillingLedger } from '@tradinggoose/db/schema'
+import { eq, sql } from 'drizzle-orm'
 import {
-  getOrganizationBillingLedger,
-  getOrganizationMemberBillingLedger,
-} from '@/lib/billing/core/organization'
+  compareUsage,
+  lockBillingAccount,
+  personalCap,
+  readUserStats,
+} from '@/lib/billing/core/subscription'
 import { getUserUsageData } from '@/lib/billing/core/usage'
 import { getResolvedBillingSettings } from '@/lib/billing/settings'
-import { getSubscriptionUsageAllowanceUsd, getTierUsageAllowanceUsd } from '@/lib/billing/tiers'
+import { requireBillingLedger } from '@/lib/billing/subscriptions/utils'
+import { isOnboardingSubscription } from '@/lib/billing/tiers'
+import {
+  isUsagePeriodLive,
+  lockUsageSubscription,
+  memberWhere,
+  readPooledUsageLimit,
+  readUsageTier,
+  type UsageTransaction,
+  usagePeriodKey,
+} from '@/lib/billing/usage-accrual'
 import {
   resolveWorkflowBillingContext,
   resolveWorkspaceBillingContext,
+  type WorkspaceBillingContext,
 } from '@/lib/billing/workspace-billing'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('UsageMonitor')
 
-interface UsageData {
-  percentUsed: number
-  isWarning: boolean
-  isExceeded: boolean
-  currentUsage: number
-  limit: number
-  billingBlocked: boolean
+function unlimitedUsage(currentUsage: number) {
+  return { isExceeded: false, currentUsage, limit: Number.MAX_SAFE_INTEGER }
 }
 
-async function getUsageMonitorStatus(
-  userId: string,
-  usageWarningThresholdPercent: number
-): Promise<UsageData> {
-  try {
-    const [usageData, statsRows] = await Promise.all([
-      getUserUsageData(userId),
-      db
-        .select({ billingBlocked: userStats.billingBlocked })
-        .from(userStats)
-        .where(eq(userStats.userId, userId))
-        .limit(1),
-    ])
-    const limit = usageData.limit
-    const currentUsage = usageData.currentUsage
-    const percentUsed = usageData.percentUsed
-    const billingBlocked = statsRows[0]?.billingBlocked ?? false
-
-    if (billingBlocked) {
-      logger.warn('Personal billing is blocked; rejecting execution', {
-        userId,
-        currentUsage,
-      })
-
-      return {
-        percentUsed: 100,
-        isWarning: false,
-        isExceeded: true,
-        currentUsage,
-        limit: 0,
-        billingBlocked: true,
-      }
-    }
-
-    const isWarning = percentUsed >= usageWarningThresholdPercent && percentUsed < 100
-    const isExceeded = currentUsage >= limit
-
-    logger.info('Final usage statistics', {
-      userId,
-      currentUsage,
-      limit,
-      percentUsed,
-      isWarning,
-      isExceeded,
-      billingBlocked,
-    })
-
+function usageStatus(
+  { currentUsage, limit, isExceeded }: Awaited<ReturnType<typeof compareUsage>>,
+  billingBlocked = false
+) {
+  if (billingBlocked) {
     return {
-      percentUsed,
-      isWarning,
-      isExceeded,
+      isExceeded: true,
       currentUsage,
-      limit,
-      billingBlocked,
+      limit: 0,
+      message: 'Billing issue detected. Please update your payment method to continue.',
     }
-  } catch (error) {
-    logger.error('Error checking usage status', {
-      error: error instanceof Error ? { message: error.message, stack: error.stack } : error,
-      userId,
-    })
-
-    // Block execution if we can't determine usage status
-    logger.error('Cannot determine usage status - blocking execution', {
-      userId,
-      error: error instanceof Error ? error.message : String(error),
-    })
-
-    return {
-      percentUsed: 100,
-      isWarning: false,
-      isExceeded: true, // Block execution when we can't determine status
-      currentUsage: 0,
-      limit: 0, // Zero limit forces blocking
-      billingBlocked: false,
-    }
+  }
+  return {
+    isExceeded,
+    currentUsage,
+    limit,
+    message: isExceeded
+      ? `Usage limit exceeded: ${currentUsage.toFixed(2)}$ used of ${limit.toFixed(2)}$ limit. Please upgrade your billing tier to continue.`
+      : undefined,
   }
 }
 
-/**
- * Server-side function to check if a user has exceeded their usage limits
- * For use in API routes, webhooks, and scheduled executions
- *
- * @param userId The ID of the user to check
- * @returns An object containing the exceeded status and usage details
- */
+// Rotation locks the subscription before resetting the live balances.
+export async function readUsagePeriod(tx: UsageTransaction, context: WorkspaceBillingContext) {
+  const sub = context.subscription
+  const record = sub && (await lockUsageSubscription(tx, sub.id))
+  const retained = sub && record?.metadata.usageSettlements?.[usagePeriodKey(sub)]
+  const closed = (await isUsagePeriodLive(tx, retained)) ? undefined : retained
+  const live = record?.metadata.usageSubscription
+  const tier = retained?.subscription.tier ?? (live ? await readUsageTier(live, tx) : context.tier)
+  if (context.billingOwner.type === 'user') {
+    const stats = await readUserStats(context.billingUserId, tx)
+    const cap =
+      closed?.onboardingAllowanceUsd === undefined
+        ? personalCap(
+            sub && { ...sub, tier },
+            retained ? { ...stats, customUsageLimit: retained.customUsageLimit! } : stats
+          )
+        : sql`least(${closed.onboardingAllowanceUsd}::numeric, ${closed.currentPeriodCost}::numeric +
+        greatest(0, ${stats.grantedOnboardingAllowanceUsd}::numeric - ${isOnboardingSubscription(live ?? null) ? stats.currentPeriodCost : 0}::numeric))`
+    const usage = await compareUsage(tx, closed?.currentPeriodCost ?? stats.currentPeriodCost, cap)
+    // A restored grant restricts admission, but warnings still use the original period's limit.
+    const allowance = Number(closed?.onboardingAllowanceUsd ?? usage.limit)
+    return { tier, allowance, stats, usage }
+  }
+  const { organizationId } = context.billingOwner
+  if (context.scopeType === 'organization_member')
+    return { closed, tier, organizationId, allowance: tier.includedUsageLimitUsd ?? '0' }
+
+  const allowance = closed
+    ? closed.pooledUsageLimit
+    : await readPooledUsageLimit(tx, organizationId, {
+        tier,
+        seats: retained ? retained.subscription.seats : (record?.seats ?? null),
+      })
+  if (allowance === undefined) throw new Error('Missing closed pooled usage limit')
+  return { closed, tier, organizationId, allowance }
+}
+
 export async function checkServerSideUsageLimits(params: {
+  billingContext?: WorkspaceBillingContext | null
   userId: string
   workspaceId?: string | null
   workflowId?: string | null
@@ -123,146 +106,56 @@ export async function checkServerSideUsageLimits(params: {
   const { userId, workspaceId = null, workflowId = null } = params
 
   try {
-    const { billingEnabled, usageWarningThresholdPercent } = await getResolvedBillingSettings()
+    const { billingEnabled } = await getResolvedBillingSettings()
 
-    if (!billingEnabled) {
-      return {
-        isExceeded: false,
-        currentUsage: 0,
-        limit: Number.MAX_SAFE_INTEGER,
-      }
+    if (params.billingContext === null || (!params.billingContext && !billingEnabled))
+      return unlimitedUsage(0)
+
+    const billingContext =
+      params.billingContext ??
+      (workflowId
+        ? await resolveWorkflowBillingContext({ workflowId, actorUserId: userId })
+        : workspaceId
+          ? await resolveWorkspaceBillingContext({ workspaceId, actorUserId: userId })
+          : null)
+
+    const payer = billingContext?.billingUserId ?? userId
+    const sub = billingContext?.subscription
+    const owner = billingContext?.billingOwner
+    if (!billingContext || (!sub && owner?.type !== 'organization')) {
+      const usage = await getUserUsageData(payer)
+      return usageStatus(usage, usage.billingBlocked)
     }
 
-    logger.info('Server-side checking usage limits for user', {
-      userId,
-      workspaceId,
-      workflowId,
+    return await db.transaction(async (tx) => {
+      // The shared ledger can rotate under a different subscription on the same account.
+      if (sub) await lockBillingAccount(tx, sub)
+      if (!billingEnabled && owner?.type === 'user')
+        return unlimitedUsage(Number((await readUserStats(payer, tx)).totalCost))
+      const period = await readUsagePeriod(tx, billingContext)
+      if (period.stats) return usageStatus(period.usage, period.stats.billingBlocked)
+      const { closed, allowance, organizationId: id } = period
+
+      const needsLedger = billingEnabled || !closed
+      const [ledger] = needsLedger
+        ? await tx
+            .select()
+            .from(organizationBillingLedger)
+            .where(eq(organizationBillingLedger.organizationId, id))
+        : []
+      if (needsLedger) requireBillingLedger(ledger, 'team usage')
+      let currentUsage = closed?.currentPeriodCost ?? ledger.currentPeriodCost
+      if (billingContext.scopeType === 'organization_member') {
+        const [member] = closed
+          ? []
+          : await tx.select().from(organizationMemberBillingLedger).where(memberWhere(id, payer))
+        const balance = closed ? closed.memberCosts[payer] : member
+        currentUsage = balance?.currentPeriodCost ?? '0'
+      }
+      if (!billingEnabled) return unlimitedUsage(Number(currentUsage))
+      return usageStatus(await compareUsage(tx, currentUsage, allowance), ledger.billingBlocked)
     })
-
-    const billingContext = workflowId
-      ? await resolveWorkflowBillingContext({ workflowId, actorUserId: userId })
-      : workspaceId
-        ? await resolveWorkspaceBillingContext({
-            workspaceId,
-            actorUserId: userId,
-          })
-        : null
-
-    if (billingContext?.scopeType === 'organization' && billingContext.scopeId) {
-      const [billingLedger, orgRows] = await Promise.all([
-        getOrganizationBillingLedger(billingContext.scopeId),
-        db
-          .select({ orgUsageLimit: organization.orgUsageLimit })
-          .from(organization)
-          .where(eq(organization.id, billingContext.scopeId))
-          .limit(1),
-      ])
-
-      const currentUsage = billingLedger?.currentPeriodCost ?? 0
-      const minimumLimit = getSubscriptionUsageAllowanceUsd(
-        billingContext.subscription ?? billingContext.tier
-      )
-      const configuredLimit =
-        orgRows.length > 0 && orgRows[0].orgUsageLimit
-          ? Number.parseFloat(orgRows[0].orgUsageLimit)
-          : null
-      const limit =
-        configuredLimit !== null ? Math.max(configuredLimit, minimumLimit) : minimumLimit
-
-      if (billingLedger?.billingBlocked) {
-        return {
-          isExceeded: true,
-          currentUsage,
-          limit: 0,
-          message: 'Billing issue detected. Please update your payment method to continue.',
-        }
-      }
-
-      const percentUsed = limit > 0 ? Math.min((currentUsage / limit) * 100, 100) : 0
-      const isWarning = percentUsed >= usageWarningThresholdPercent && percentUsed < 100
-      const isExceeded = currentUsage >= limit
-
-      logger.info('Final organization usage statistics', {
-        userId,
-        workspaceId,
-        workflowId,
-        currentUsage,
-        limit,
-        percentUsed,
-        isWarning,
-        isExceeded,
-      })
-
-      return {
-        isExceeded,
-        currentUsage,
-        limit,
-        message: isExceeded
-          ? `Usage limit exceeded: ${currentUsage?.toFixed(2) || 0}$ used of ${limit?.toFixed(2) || 0}$ limit. Please upgrade your billing tier to continue.`
-          : undefined,
-      }
-    }
-
-    if (
-      billingContext?.scopeType === 'organization_member' &&
-      billingContext.billingOwner.type === 'organization'
-    ) {
-      const organizationId = billingContext.billingOwner.organizationId
-      const [billingLedger, memberLedger] = await Promise.all([
-        getOrganizationBillingLedger(organizationId),
-        getOrganizationMemberBillingLedger(organizationId, billingContext.billingUserId),
-      ])
-
-      const currentUsage = memberLedger?.currentPeriodCost ?? 0
-      const limit = getTierUsageAllowanceUsd(
-        billingContext.subscription?.tier ?? billingContext.tier
-      )
-
-      if (billingLedger?.billingBlocked) {
-        return {
-          isExceeded: true,
-          currentUsage,
-          limit: 0,
-          message: 'Billing issue detected. Please update your payment method to continue.',
-        }
-      }
-
-      return {
-        isExceeded: currentUsage >= limit,
-        currentUsage,
-        limit,
-        message:
-          currentUsage >= limit
-            ? `Usage limit exceeded: ${currentUsage?.toFixed(2) || 0}$ used of ${limit?.toFixed(2) || 0}$ limit. Please upgrade your billing tier to continue.`
-            : undefined,
-      }
-    }
-
-    const usageData = await getUsageMonitorStatus(userId, usageWarningThresholdPercent)
-
-    if (usageData.billingBlocked) {
-      return {
-        isExceeded: true,
-        currentUsage: usageData.currentUsage,
-        limit: 0,
-        message: 'Billing issue detected. Please update your payment method to continue.',
-      }
-    }
-
-    return {
-      isExceeded: usageData.isExceeded,
-      currentUsage: usageData.currentUsage,
-      limit: usageData.limit,
-      message: usageData.isExceeded
-        ? `Usage limit exceeded: ${usageData.currentUsage?.toFixed(2) || 0}$ used of ${usageData.limit?.toFixed(2) || 0}$ limit. Please upgrade your billing tier to continue.`
-        : undefined,
-    }
   } catch (error) {
-    logger.error('Error in server-side usage limit check', {
-      error: error instanceof Error ? { message: error.message, stack: error.stack } : error,
-      userId,
-    })
-
     logger.error('Cannot determine usage limits - blocking execution', {
       userId,
       error: error instanceof Error ? error.message : String(error),
@@ -273,7 +166,8 @@ export async function checkServerSideUsageLimits(params: {
       currentUsage: 0,
       limit: 0, // Zero limit forces blocking
       message:
-        error instanceof Error && error.message.includes('No user stats record found')
+        error instanceof Error &&
+        error.message.includes('billing ledger is missing for personal usage')
           ? 'User account not properly initialized. Please contact support.'
           : 'Unable to determine usage limits. Execution blocked for security. Please contact support.',
     }

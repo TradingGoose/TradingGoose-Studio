@@ -8,15 +8,16 @@ import {
   UsageLimit,
   type UsageLimitRef,
 } from '@/global-navbar/settings-modal/components/subscription/components'
+import { needsPaymentResolution } from '@/global-navbar/settings-modal/components/subscription/payg-ui'
 import { useOrganizationBilling } from '@/hooks/queries/organization'
 import { formatUsd } from '@/i18n/formatters'
 
 interface TeamUsageProps {
   organizationId: string
-  isOrganizationOwner: boolean
+  viewerRole: string
 }
 
-export function TeamUsage({ organizationId, isOrganizationOwner }: TeamUsageProps) {
+export function TeamUsage({ organizationId, viewerRole }: TeamUsageProps) {
   const copy = useTranslations('workspace.settingsModal.subscription')
   const locale = useLocale()
   const {
@@ -64,6 +65,8 @@ export function TeamUsage({ organizationId, isOrganizationOwner }: TeamUsageProp
   }
 
   const {
+    billingBlocked,
+    subscriptionStatus,
     totalCurrentUsage: currentUsage,
     totalUsageLimit: currentCap,
     minimumUsageLimit,
@@ -77,14 +80,20 @@ export function TeamUsage({ organizationId, isOrganizationOwner }: TeamUsageProp
 
   const title =
     organizationBillingPayload.subscriptionTier?.displayName || copy('titles.organizationUsage')
-  const canEditUsageLimit = canTierEditUsageLimit(organizationBillingPayload.subscriptionTier)
+  const resolvePayment = needsPaymentResolution(billingBlocked, subscriptionStatus)
+  const canEditUsageLimit =
+    viewerRole === 'owner' &&
+    organizationBillingPayload.userRole === 'owner' &&
+    !resolvePayment &&
+    organizationBillingPayload.subscriptionTier?.usageScope === 'pooled' &&
+    canTierEditUsageLimit(organizationBillingPayload.subscriptionTier)
 
   return (
     <>
       <UsageHeader
         title={title}
         gradientTitle
-        showBadge={!!(isOrganizationOwner && organizationId && canEditUsageLimit)}
+        showBadge={canEditUsageLimit}
         badgeText={canEditUsageLimit ? copy('titles.increaseLimit') : undefined}
         onBadgeClick={() => {
           if (canEditUsageLimit) usageLimitRef.current?.startEdit()
@@ -92,29 +101,34 @@ export function TeamUsage({ organizationId, isOrganizationOwner }: TeamUsageProp
         seatsText={copy('seatsText', { count: totalSeats })}
         current={currentUsage}
         limit={currentCap}
-        isBlocked={Boolean(organizationBillingPayload?.billingBlocked)}
-        status={status}
+        status={currentCap > 0 && !resolvePayment ? status : undefined}
         percentUsed={percentUsed}
         rightContent={
-          isOrganizationOwner && organizationId && canEditUsageLimit ? (
+          canEditUsageLimit ? (
             <UsageLimit
               ref={usageLimitRef}
               currentLimit={currentCap}
               currentUsage={currentUsage}
-              canEdit={isOrganizationOwner && canEditUsageLimit}
+              canEdit
               minimumLimit={minimumUsageLimit}
               context='organization'
               organizationId={organizationId}
             />
           ) : (
             <span className='text-muted-foreground text-xs tabular-nums'>
-              {formatUsd(locale, currentCap, { maximumFractionDigits: 0 })}
+              {formatUsd(locale, currentCap, { maximumFractionDigits: resolvePayment ? 2 : 0 })}
             </span>
           )
         }
         progressValue={percentUsed}
       />
+      {resolvePayment && (
+        <p role='alert' className='text-destructive text-sm'>
+          {copy('usageHeader.paymentRequired')}
+        </p>
+      )}
       {organizationBillingPayload.subscriptionTier?.usageScope === 'individual' &&
+        ['owner', 'admin'].includes(viewerRole) &&
         ['owner', 'admin'].includes(organizationBillingPayload.userRole) && (
           <dl aria-label={copy('titles.organizationUsage')} className='space-y-3'>
             {organizationBillingPayload.members.map((actor: MemberUsageData) => (

@@ -3,6 +3,7 @@ import { workflow as workflowTable } from '@tradinggoose/db/schema'
 import { eq } from 'drizzle-orm'
 import { v4 as uuidv4 } from 'uuid'
 import { checkServerSideUsageLimits } from '@/lib/billing'
+import { resolveExecutionBillingContext } from '@/lib/billing/workspace-billing'
 import { getPersonalAndWorkspaceEnv } from '@/lib/environment/utils'
 import { createLogger } from '@/lib/logs/console/logger'
 import { LoggingSession } from '@/lib/logs/execution/logging-session'
@@ -339,6 +340,12 @@ export async function runPreparedWorkflowExecution(params: {
     params.resume?.snapshot.workflowLogId
   )
 
+  const billingContext = await resolveExecutionBillingContext({
+    executionId: params.resume ? executionId : undefined,
+    pendingExecutionId: params.contextExtensions?.pendingExecutionId,
+    workspaceId,
+    actorUserId: params.actorUserId,
+  })
   // Workflow logs are the durable terminal state for queued and non-stream executions.
   const workflowLogId =
     params.resume?.snapshot.workflowLogId ??
@@ -370,6 +377,7 @@ export async function runPreparedWorkflowExecution(params: {
       userId: params.actorUserId,
       workflowId: params.blueprint.workflowId,
       workspaceId,
+      billingContext,
     })
 
     if (usageCheck.isExceeded) {

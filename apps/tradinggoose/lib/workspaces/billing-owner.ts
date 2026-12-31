@@ -1,5 +1,5 @@
 import { member, subscription, workspace } from '@tradinggoose/db'
-import { and, eq, or } from 'drizzle-orm'
+import { and, eq, getTableColumns, ne, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { getOrganizationSubscription } from '@/lib/billing/core/billing'
 import { isOrganizationSubscription } from '@/lib/billing/tiers'
@@ -25,7 +25,7 @@ export const workspaceBillingOwnerSchema = z.discriminatedUnion('type', [
   }),
 ])
 
-type WorkspaceBillingOwnerInput = z.infer<typeof workspaceBillingOwnerSchema>
+export type WorkspaceBillingOwner = z.infer<typeof workspaceBillingOwnerSchema>
 
 export class WorkspaceBillingOwnerUpdateError extends Error {
   constructor(message: string) {
@@ -33,16 +33,6 @@ export class WorkspaceBillingOwnerUpdateError extends Error {
     this.name = 'WorkspaceBillingOwnerUpdateError'
   }
 }
-
-export type WorkspaceBillingOwner =
-  | {
-      type: 'user'
-      userId: string
-    }
-  | {
-      type: 'organization'
-      organizationId: string
-    }
 
 export type WorkspacePermissionUpdate = {
   userId: string
@@ -121,7 +111,11 @@ async function hasBlockingOrganizationSubscription(
         or(
           eq(subscription.status, 'active'),
           eq(subscription.status, 'trialing'),
-          eq(subscription.cancelAtPeriodEnd, true)
+          and(
+            eq(subscription.cancelAtPeriodEnd, true),
+            ne(subscription.status, 'canceled'),
+            ne(subscription.status, 'incomplete_expired')
+          )
         )
       )
     )
@@ -188,7 +182,7 @@ export async function updateWorkspaceBillingOwner(args: {
   workspaceId: string
   workspaceOwnerId: string
   sourceOrganizationId: string | null
-  billingOwner: WorkspaceBillingOwnerInput
+  billingOwner: WorkspaceBillingOwner
   updates?: { name?: string; allowPersonalApiKeys?: boolean }
 }) {
   const { actingUserId, workspaceId, workspaceOwnerId, sourceOrganizationId, billingOwner } = args
@@ -252,7 +246,10 @@ export async function updateWorkspaceBillingOwner(args: {
           )
       }
 
-      const [updated] = await tx
+      const { transferWorkspaceStorage, workspaceStorageBytes } = await import(
+        '@/lib/billing/storage/tracking'
+      )
+      const [{ bytes, ...updated }] = await tx
         .update(workspace)
         .set({
           ...args.updates,
@@ -263,7 +260,13 @@ export async function updateWorkspaceBillingOwner(args: {
           updatedAt: new Date(),
         })
         .where(eq(workspace.id, workspaceId))
-        .returning()
+        .returning({ ...getTableColumns(workspace), bytes: workspaceStorageBytes(workspaceId) })
+      await transferWorkspaceStorage(
+        tx,
+        bytes,
+        serializeWorkspaceBillingOwner(current),
+        billingOwner
+      )
       return updated
     }
     if (!organizationId) return mutate()

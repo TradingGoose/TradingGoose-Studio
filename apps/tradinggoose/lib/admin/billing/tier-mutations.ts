@@ -21,15 +21,12 @@ export const adminBillingTierMutationSchema = z.object({
   status: z.enum(['draft', 'active', 'archived']),
   ownerType: z.enum(['user', 'organization']),
   usageScope: z.enum(['individual', 'pooled']),
-  seatMode: z.enum(['fixed', 'adjustable']),
   monthlyPriceUsd: nullableNumberSchema,
   yearlyPriceUsd: nullableNumberSchema,
   includedUsageLimitUsd: nullableNumberSchema,
   storageLimitGb: nullableIntegerSchema,
   concurrencyLimit: nullableIntegerSchema,
   workflowExecutionTimeLimitSeconds: nullableExecutionTimeLimitSchema,
-  seatCount: nullableIntegerSchema,
-  seatMaximum: nullableIntegerSchema,
   stripeMonthlyPriceId: nullableTrimmedStringSchema,
   stripeYearlyPriceId: nullableTrimmedStringSchema,
   stripeProductId: nullableTrimmedStringSchema,
@@ -64,8 +61,12 @@ export function toBillingTierMutationValues(
 ) {
   const toDecimalString = (value: number | null) => (value === null ? null : value.toString())
 
+  const organization = input.ownerType === 'organization'
   return {
     ...input,
+    seatMode: organization ? ('adjustable' as const) : ('fixed' as const),
+    seatCount: organization ? 1 : null,
+    seatMaximum: null,
     monthlyPriceUsd: toDecimalString(input.monthlyPriceUsd),
     yearlyPriceUsd: toDecimalString(input.yearlyPriceUsd),
     includedUsageLimitUsd: toDecimalString(input.includedUsageLimitUsd),
@@ -107,12 +108,8 @@ export function validateAdminBillingTierInput(
       return 'The default tier must be visible in the public catalog'
     }
 
-    if (
-      input.ownerType !== 'user' ||
-      input.usageScope !== 'individual' ||
-      input.seatMode !== 'fixed'
-    ) {
-      return 'The default tier must be a public user tier with individual usage and fixed seats'
+    if (input.ownerType !== 'user' || input.usageScope !== 'individual') {
+      return 'The default tier must be a public user tier with individual usage'
     }
 
     if (hasPositiveNumber(input.monthlyPriceUsd) || hasPositiveNumber(input.yearlyPriceUsd)) {
@@ -125,22 +122,8 @@ export function validateAdminBillingTierInput(
       return 'User tiers must use individual usage'
     }
 
-    if (input.seatMode !== 'fixed') {
-      return 'User tiers cannot use adjustable seats'
-    }
-
-    if (input.seatCount !== null || input.seatMaximum !== null) {
-      return 'User tiers cannot configure organization seat counts'
-    }
-
     if (input.canConfigureSso) {
       return 'User tiers cannot configure SSO'
-    }
-  }
-
-  if (input.ownerType === 'organization') {
-    if (input.seatCount === null) {
-      return 'Organization tiers must configure a seat count'
     }
   }
 
@@ -176,56 +159,6 @@ export function validateAdminBillingTierInput(
 
   if (input.isPublic && hasPositiveNumber(input.yearlyPriceUsd) && !input.stripeYearlyPriceId) {
     return 'Public tiers with a recurring yearly price must configure a Stripe yearly price ID'
-  }
-
-  if (input.seatMode === 'fixed' && input.seatMaximum !== null) {
-    return 'Seat maximum is only used for adjustable organization tiers'
-  }
-
-  if (
-    input.seatMode === 'fixed' &&
-    input.ownerType !== 'organization' &&
-    input.seatCount !== null
-  ) {
-    return 'Seat count is only used for organization tiers'
-  }
-
-  if (input.seatMode === 'adjustable' && input.ownerType !== 'organization') {
-    return 'Adjustable seats are only supported for organization tiers'
-  }
-
-  if (input.seatMode === 'adjustable' && input.seatCount === null) {
-    return 'Adjustable organization tiers must configure a base seat count'
-  }
-
-  if (
-    input.seatCount !== null &&
-    input.seatMaximum !== null &&
-    input.seatMaximum < input.seatCount
-  ) {
-    return 'Seat maximum cannot be less than the configured seat count'
-  }
-
-  if (
-    input.ownerType === 'organization' &&
-    input.seatMode === 'fixed' &&
-    input.seatCount === null
-  ) {
-    return 'Fixed organization tiers must configure a seat count'
-  }
-
-  if (
-    input.ownerType === 'organization' &&
-    input.seatMode === 'adjustable' &&
-    input.seatCount === null
-  ) {
-    return 'Adjustable organization tiers must configure a seat count'
-  }
-
-  if (input.ownerType !== 'organization') {
-    if (input.seatCount !== null || input.seatMaximum !== null) {
-      return 'Seat count and seat maximum are only used for organization tiers'
-    }
   }
 
   return null

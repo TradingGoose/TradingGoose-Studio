@@ -12,9 +12,9 @@ import {
 } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { openBillingPortal } from '@/lib/billing/billing-portal'
-import { createLogger } from '@/lib/logs/console/logger'
 import { getBillingStatus, getSubscriptionStatus, getUsage } from '@/lib/subscription/helpers'
 import { UsageHeader } from '@/global-navbar/settings-modal/components/shared/usage-header'
+import { needsPaymentResolution } from '@/global-navbar/settings-modal/components/subscription/payg-ui'
 import { useSubscriptionData } from '@/hooks/queries/subscription'
 import { Link } from '@/i18n/navigation'
 import { type LocaleCode, localizeDocsUrl } from '@/i18n/utils'
@@ -130,20 +130,19 @@ function UsageHeaderSkeleton() {
 
 export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsageIndicatorProps) {
   const { state } = useSidebar()
-  const logger = createLogger('SidebarUsageIndicator')
+  const copy = useTranslations('workspace.userMenu')
   const {
     data: subscriptionData,
     isLoading: isSubscriptionLoading,
     isError: isSubscriptionError,
   } = useSubscriptionData()
-  const billingPayload = (subscriptionData as any)?.data ?? subscriptionData
+  const billingPayload = subscriptionData?.data
   const billingEnabled = billingPayload?.billingEnabled ?? true
   const subscription = getSubscriptionStatus(billingPayload)
   const usage = getUsage(billingPayload)
   const billingStatus = getBillingStatus(billingPayload)
+  const resolvePayment = needsPaymentResolution(billingStatus === 'blocked', subscription.status)
   const percentUsed = Math.max(0, Math.min(Math.round(usage.percentUsed ?? 0), 100))
-  const normalizedBillingStatus: 'ok' | 'warning' | 'exceeded' | 'blocked' =
-    billingStatus === 'unknown' ? 'ok' : billingStatus
   const safeCurrentUsage = Number.isFinite(usage.current) ? Number(usage.current) : 0
   const safeUsageLimit = Number.isFinite(usage.limit) ? Number(usage.limit) : 0
   const seatsText = subscription.seats ? `${subscription.seats} seats` : undefined
@@ -162,14 +161,8 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
     }
   }
 
-  const handleResolvePayment = async () => {
-    try {
-      await openBillingPortal()
-    } catch (error) {
-      logger.error('Failed to open billing portal from sidebar usage indicator', { error })
-      alert(error instanceof Error ? error.message : 'Failed to open billing portal')
-    }
-  }
+  const handleResolvePayment = () =>
+    openBillingPortal().catch((error) => alert(error.message || copy('billingPortalFailed')))
 
   if (state === 'collapsed' || !billingEnabled || !shouldShowUsageHeader) return null
 
@@ -180,6 +173,7 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
       className='w-full'
       onClick={handleOpenSubscriptionSettings}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault()
           handleOpenSubscriptionSettings()
@@ -196,11 +190,8 @@ export function SidebarUsageIndicator({ onOpenSubscriptionSettings }: SidebarUsa
           seatsText={seatsText}
           current={safeCurrentUsage}
           limit={safeUsageLimit}
-          isBlocked={normalizedBillingStatus === 'blocked'}
-          onResolvePayment={
-            normalizedBillingStatus === 'blocked' ? handleResolvePayment : undefined
-          }
-          status={normalizedBillingStatus}
+          onResolvePayment={resolvePayment ? handleResolvePayment : undefined}
+          status={resolvePayment ? undefined : billingStatus}
           percentUsed={percentUsed}
           progressValue={percentUsed}
         />

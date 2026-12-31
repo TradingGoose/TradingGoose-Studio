@@ -1,8 +1,9 @@
 import { db } from '@tradinggoose/db'
 import { subscription } from '@tradinggoose/db/schema'
 import { count, inArray } from 'drizzle-orm'
-import { DEFAULT_BILLING_SETTINGS, getResolvedBillingSettings } from '@/lib/billing/settings'
-import { type BillingTierRecord, getAllBillingTiers, parseBillingAmount } from '@/lib/billing/tiers'
+import { getResolvedBillingSettings } from '@/lib/billing/settings'
+import { parseBillingAmount } from '@/lib/billing/subscriptions/utils'
+import { type BillingTierRecord, getAllBillingTiers } from '@/lib/billing/tiers'
 import type { AdminBillingSnapshot, AdminBillingTierSnapshot } from './types'
 
 function toTierSnapshot(tier: BillingTierRecord): AdminBillingTierSnapshot {
@@ -14,7 +15,6 @@ function toTierSnapshot(tier: BillingTierRecord): AdminBillingTierSnapshot {
     status: tier.status,
     ownerType: tier.ownerType,
     usageScope: tier.usageScope,
-    seatMode: tier.seatMode === 'adjustable' ? 'adjustable' : 'fixed',
     monthlyPriceUsd:
       tier.monthlyPriceUsd === null ? null : parseBillingAmount(tier.monthlyPriceUsd),
     yearlyPriceUsd: tier.yearlyPriceUsd === null ? null : parseBillingAmount(tier.yearlyPriceUsd),
@@ -23,8 +23,6 @@ function toTierSnapshot(tier: BillingTierRecord): AdminBillingTierSnapshot {
     storageLimitGb: tier.storageLimitGb,
     concurrencyLimit: tier.concurrencyLimit,
     workflowExecutionTimeLimitSeconds: tier.workflowExecutionTimeLimitSeconds,
-    seatCount: tier.seatCount,
-    seatMaximum: tier.seatMaximum,
     stripeMonthlyPriceId: tier.stripeMonthlyPriceId,
     stripeYearlyPriceId: tier.stripeYearlyPriceId,
     stripeProductId: tier.stripeProductId,
@@ -102,8 +100,7 @@ export async function getAdminBillingSnapshot(): Promise<AdminBillingSnapshot> {
     functionExecutionChargeUsd: settings.functionExecutionChargeUsd.toString(),
     usageWarningThresholdPercent: settings.usageWarningThresholdPercent,
     freeTierUpgradeThresholdPercent: settings.freeTierUpgradeThresholdPercent,
-    enterpriseContactUrl:
-      settings.enterpriseContactUrl ?? DEFAULT_BILLING_SETTINGS.enterpriseContactUrl,
+    enterpriseContactUrl: settings.enterpriseContactUrl,
     currentTiers,
   }
 }

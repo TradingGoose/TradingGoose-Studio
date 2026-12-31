@@ -36,7 +36,9 @@ import {
   assertCopilotRunActive,
   cancelCopilotRun,
   claimCopilotEffect,
+  claimCopilotUsage,
   readCopilotAdmission,
+  readCopilotBillingContext,
   readCopilotCancellation,
 } from './receipts'
 import {
@@ -53,16 +55,16 @@ import {
 } from './worker-contract'
 
 type WorkerContext = CopilotJob | CopilotWorkerIdentity
+
 const scopeOf = ({ actorUserId, workspaceId }: CopilotWorkerIdentity): Scope => ({
   actorUserId,
   workspaceId,
 })
 
-function workerUsage(
-  { actorUserId, workspaceId, model, runId }: CopilotWorkerIdentity,
-  signal?: AbortSignal
-) {
+async function workerUsage(identity: CopilotWorkerIdentity, signal?: AbortSignal) {
+  const { actorUserId, workspaceId, model, runId, threadId } = identity
   if (!model) throw new NativeTargetError('The admitted model is required', 403)
+  const run = { scope: scopeOf(identity), threadId, runId, model }
   return createModelUsageAccounting({
     actorUserId,
     workspaceId: workspaceId ?? undefined,
@@ -70,6 +72,8 @@ function workerUsage(
     runId,
     purpose: 'copilot',
     funding: 'account',
+    billingContext: await readCopilotBillingContext(run),
+    claimUsage: (tx, attemptId) => claimCopilotUsage(run, attemptId, tx),
     signal,
   })
 }
@@ -483,7 +487,8 @@ export async function handleCopilotWorkerOperation(
     const attemptId = z.string().min(1).parse(fields.attemptId)
     if (!attemptId.startsWith(`${identity.runId}:`))
       throw new NativeTargetError('Model attempt belongs to another run', 403)
-    return workerUsage(identity).record(
+    const accounting = await workerUsage(identity)
+    return accounting.record(
       z.record(z.string(), z.unknown()).parse(fields.usage),
       fields.providerMetadata as Record<string, unknown> | undefined,
       attemptId
@@ -519,10 +524,9 @@ export async function handleCopilotWorkerOperation(
     return ownStudioTool(identity, CopilotWorkerToolInputSchema.parse(fields), signal)
   }
   if (operation === 'usage.allow') {
-    const usage = workerUsage(identity, signal)
     await authorizeNativeConversationScope(scope.actorUserId, scope.workspaceId)
     assertCopilotAcceptingWork()
-    await usage.assertAllowed()
+    await (await workerUsage(identity, signal)).assertAllowed()
     assertCopilotAcceptingWork()
   }
 }

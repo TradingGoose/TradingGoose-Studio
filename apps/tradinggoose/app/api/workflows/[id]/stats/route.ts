@@ -2,7 +2,6 @@ import { db } from '@tradinggoose/db'
 import { userStats, workflow } from '@tradinggoose/db/schema'
 import { eq, sql } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
-import { handleNewUser } from '@/lib/billing/core/usage'
 import { createLogger } from '@/lib/logs/console/logger'
 
 const logger = createLogger('WorkflowStatsAPI')
@@ -43,23 +42,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     try {
-      const userStatsRecords = await db
-        .select()
-        .from(userStats)
+      await db
+        .update(userStats)
+        .set({ lastActive: sql`now()` })
         .where(eq(userStats.userId, workflowRecord.userId))
-
-      if (userStatsRecords.length === 0) {
-        await handleNewUser(workflowRecord.userId)
-      } else {
-        await db
-          .update(userStats)
-          .set({
-            lastActive: sql`now()`,
-          })
-          .where(eq(userStats.userId, workflowRecord.userId))
-      }
     } catch (error) {
-      logger.error(`Error ensuring userStats for userId ${workflowRecord.userId}:`, error)
+      logger.error(`Error updating last activity for userId ${workflowRecord.userId}:`, error)
       // Don't rethrow - we want to continue even if this fails
     }
 

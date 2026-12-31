@@ -1,51 +1,25 @@
-/** @vitest-environment node */
+import type { SQL } from 'drizzle-orm'
+import { PgDialect } from 'drizzle-orm/pg-core'
 import { expect, it, vi } from 'vitest'
-import {
-  validateBillingTierStripeCatalog,
-  validateBillingTierStripeMutation,
-} from './stripe-identifiers'
+import { validateBillingTierStripeMutation } from './stripe-identifiers'
 
-const { getActiveTiers, getTierById } = vi.hoisted(() => ({
-  getActiveTiers: vi.fn(),
-  getTierById: vi.fn(),
-}))
-
-vi.mock('@/lib/billing/stripe-client', () => ({ requireStripeClient: () => ({}) }))
-vi.mock('@/lib/billing/stripe-portal', () => ({ buildPlanChangePortalCatalog: vi.fn() }))
-vi.mock('@/lib/billing/tiers', () => ({
-  getActiveStripeBillingTiers: getActiveTiers,
-  getBillingTierById: getTierById,
-}))
-
-const tier = (id: string) => ({
-  id,
-  stripeMonthlyPriceId: `price_${id}`,
-  stripeYearlyPriceId: null,
-  stripeProductId: null,
-})
-
-it.each([
-  ['creation', null],
-  ['activation', { status: 'draft' }],
-])('rejects concurrent catalog changes during %s', async (_operation, existingTier) => {
-  vi.clearAllMocks()
-  getTierById.mockResolvedValue(existingTier)
-  getActiveTiers
-    .mockResolvedValueOnce([tier('existing')])
-    .mockResolvedValueOnce([tier('existing'), tier('concurrent')])
+it('locks local tier identifiers and checks prices across both billing intervals', async () => {
+  const limit = vi
+    .fn()
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: 'other' }])
+  const where = vi.fn((_: SQL) => ({ limit }))
+  const tx = { execute: vi.fn(), select: () => ({ from: () => ({ where }) }) }
   const input = {
-    id: 'candidate',
-    status: 'active',
-    stripeMonthlyPriceId: 'price_candidate',
-    stripeYearlyPriceId: null,
-    stripeProductId: null,
-  } as any
-  const revision = await validateBillingTierStripeCatalog(input)
-  const tx = { execute: vi.fn(), select: vi.fn() }
-
-  await expect(validateBillingTierStripeMutation(tx as any, input, revision)).rejects.toThrow(
-    'Billing tier catalog changed; retry the request'
+    id: 'new',
+    stripeMonthlyPriceId: 'price_m',
+    stripeYearlyPriceId: 'price_y',
+    stripeProductId: 'prod_a',
+  }
+  await expect(validateBillingTierStripeMutation(tx as any, input as any)).rejects.toThrow(
+    'Stripe product and price IDs must be unique'
   )
-  expect(tx.execute).toHaveBeenCalledOnce()
-  expect(tx.select).not.toHaveBeenCalled()
+  expect(tx.execute).toHaveBeenCalledBefore(where)
+  const { params } = new PgDialect().sqlToQuery(where.mock.lastCall![0])
+  expect(params).toEqual(['new', 'price_m', 'price_y', 'price_m', 'price_y', 'prod_a'])
 })

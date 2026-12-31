@@ -1,143 +1,91 @@
-/**
- * @vitest-environment node
- */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+/** @vitest-environment node */
+import { db } from '@tradinggoose/db'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { syncSubscriptionBillingTierFromStripeSubscription } from './persistence'
 
-const { and, eq, inArray, or, select, update } = vi.hoisted(() => ({
-  and: vi.fn((...conditions: unknown[]) => ({ and: conditions })),
-  eq: vi.fn((field: unknown, value: unknown) => ({ field, value })),
-  inArray: vi.fn((field: unknown, values: unknown[]) => ({ field, values })),
-  or: vi.fn((...conditions: unknown[]) => ({ or: conditions })),
-  select: vi.fn(),
-  update: vi.fn(),
-}))
-
-vi.mock('@tradinggoose/db', () => ({ db: { select, update } }))
-vi.mock('@tradinggoose/db/schema', () => ({
-  subscription: { id: 'subscription.id' },
-  organization: { id: 'organization.id' },
-  user: { id: 'user.id' },
-  systemBillingTier: {
-    id: 'tier.id',
-    displayName: 'tier.displayName',
-    ownerType: 'tier.ownerType',
-    status: 'tier.status',
-    stripeMonthlyPriceId: 'tier.stripeMonthlyPriceId',
-    stripeYearlyPriceId: 'tier.stripeYearlyPriceId',
+const f = vi.hoisted(() => ({ rows: [] as any[][], select: vi.fn(), set: vi.fn() }))
+vi.mock('@tradinggoose/db', () => ({
+  db: {
+    select: f.select,
+    update: () => ({ set: f.set }),
   },
 }))
-vi.mock('drizzle-orm', () => ({
-  and,
-  eq,
-  inArray,
-  or,
-}))
-vi.mock('@/lib/logs/console/logger', () => ({
-  createLogger: () => ({ error: vi.fn(), info: vi.fn() }),
-}))
-
-function stripeSubscription(priceId: string, recurring = true) {
-  return {
-    id: 'sub_stripe',
-    customer: 'customer_signed',
-    items: { data: [{ price: { id: priceId, recurring: recurring ? {} : null } }] },
-  } as never
+const tier = {
+  id: 'tier_team',
+  displayName: 'Team',
+  ownerType: 'organization',
+  stripeMonthlyPriceId: 'price_monthly',
+  stripeYearlyPriceId: 'price_yearly',
 }
-
-describe('syncSubscriptionBillingTierFromStripeSubscription', () => {
-  const tier = {
-    id: 'tier_team',
-    displayName: 'Team',
-    ownerType: 'organization',
-    stripeMonthlyPriceId: 'price_monthly',
-    stripeYearlyPriceId: 'price_yearly',
+const item = (id: string, recurring = true) => ({ price: { id, recurring: recurring ? {} : null } })
+const value = (items = [item('price_yearly')]) => ({
+  id: 'sub_stripe',
+  customer: 'customer_signed',
+  items: { data: items },
+})
+beforeEach(() => {
+  vi.clearAllMocks()
+  f.rows = [[tier], [{ stripeCustomerId: 'customer_signed' }]]
+  f.select.mockImplementation(() => ({
+    from: () => ({ where: () => ({ limit: async () => f.rows.shift() ?? [] }) }),
+  }))
+  f.set.mockReturnValue({ where: async () => {} })
+})
+const record = {
+  id: 'sub_local',
+  periodEnd: null,
+  referenceId: 'org_team',
+  referenceType: 'organization',
+  stripeSubscriptionId: 'sub_stripe',
+  stripeCustomerId: 'cus_previous',
+} as const
+const sync = (remote = value(), source: 'creation' | 'update' | 'deletion' = 'update') =>
+  syncSubscriptionBillingTierFromStripeSubscription(record, remote as never, db, source)
+it.each([
+  ['creation', record.stripeCustomerId],
+  ['update', record.stripeCustomerId],
+  ['deletion', 'customer_signed'],
+] as const)('rejects the wrong team Customer for %s', async (source, customer) => {
+  await expect(sync({ ...value(), customer }, source)).rejects.toThrow('Customer')
+  expect(f.set).not.toHaveBeenCalled()
+})
+it('uses the signed recurring price and canonical Customer', async () => {
+  await expect(sync()).resolves.toMatchObject({ tier })
+  expect(f.set).toHaveBeenCalledWith({
+    billingTierId: 'tier_team',
+    referenceType: 'organization',
+    stripeCustomerId: 'customer_signed',
+  })
+})
+it.each(['creation', 'update'] as const)('requires a live organization for %s', async (source) => {
+  f.rows[1] = []
+  await expect(sync(value(), source)).rejects.toThrow('does not reference an organization')
+  expect(f.set).not.toHaveBeenCalled()
+})
+it.each(['subscription', 'owner type'])('rejects a different %s on cancellation', async (field) => {
+  const remote = value()
+  if (field === 'subscription') remote.id = 'sub_other'
+  else {
+    remote.customer = record.stripeCustomerId
+    f.rows[0] = [{ ...tier, ownerType: 'user' }]
   }
-  const set = vi.fn()
-  let selectResults: unknown[][]
-
-  beforeEach(() => {
-    vi.clearAllMocks()
-    selectResults = [[tier], [{ referenceId: 'org_team' }], [{ id: 'org_team' }]]
-    select.mockImplementation(() => ({
-      from: () => ({
-        where: () => ({ limit: vi.fn().mockResolvedValue(selectResults.shift() ?? []) }),
-      }),
-    }))
-    set.mockReturnValue({ where: vi.fn().mockResolvedValue(undefined) })
-    update.mockReturnValue({ set })
-  })
-
-  it('resolves the tier from the signed recurring Stripe price', async () => {
-    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
-
-    await syncSubscriptionBillingTierFromStripeSubscription({
-      subscriptionId: 'sub_local',
-      stripeSubscription: stripeSubscription('price_yearly'),
-    })
-
-    expect(inArray).toHaveBeenCalledWith('tier.status', ['active', 'archived'])
-    expect(inArray).toHaveBeenCalledWith('tier.stripeMonthlyPriceId', ['price_yearly'])
-    expect(inArray).toHaveBeenCalledWith('tier.stripeYearlyPriceId', ['price_yearly'])
-    expect(set).toHaveBeenCalledWith({
-      billingTierId: 'tier_team',
-      referenceType: 'organization',
-      stripeCustomerId: 'customer_signed',
-    })
-  })
-
-  it('rejects a signed recurring price that matches no tier', async () => {
-    selectResults = [[]]
-    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
-
-    await expect(
-      syncSubscriptionBillingTierFromStripeSubscription({
-        subscriptionId: 'sub_local',
-        stripeSubscription: stripeSubscription('price_other'),
-      })
-    ).rejects.toThrow('matched 0 billing tiers')
-
-    expect(update).not.toHaveBeenCalled()
-  })
-
-  it('rejects a signed recurring price that matches multiple tiers', async () => {
-    selectResults = [[tier, { ...tier, id: 'tier_other' }]]
-    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
-
-    await expect(
-      syncSubscriptionBillingTierFromStripeSubscription({
-        subscriptionId: 'sub_local',
-        stripeSubscription: stripeSubscription('price_monthly'),
-      })
-    ).rejects.toThrow('matched 2 billing tiers')
-
-    expect(update).not.toHaveBeenCalled()
-  })
-
-  it('rejects a Stripe subscription without a recurring price', async () => {
-    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
-
-    await expect(
-      syncSubscriptionBillingTierFromStripeSubscription({
-        subscriptionId: 'sub_local',
-        stripeSubscription: stripeSubscription('price_one_time', false),
-      })
-    ).rejects.toThrow('has no recurring price')
-
-    expect(select).not.toHaveBeenCalled()
-    expect(update).not.toHaveBeenCalled()
-  })
-
-  it('rejects an organization tier attached to a non-organization reference', async () => {
-    selectResults[2] = []
-    const { syncSubscriptionBillingTierFromStripeSubscription } = await import('./persistence')
-
-    await expect(
-      syncSubscriptionBillingTierFromStripeSubscription({
-        subscriptionId: 'sub_local',
-        stripeSubscription: stripeSubscription('price_monthly'),
-      })
-    ).rejects.toThrow('does not reference an organization')
-
-    expect(update).not.toHaveBeenCalled()
-  })
+  await expect(sync(remote, 'deletion')).rejects.toThrow('original subscription')
+  expect(f.set).not.toHaveBeenCalled()
+})
+it.each([
+  ['unmapped', 'matched 0 billing tiers'],
+  ['ambiguous', 'matched 2 billing tiers'],
+  ['one-time', 'has no recurring price'],
+  ['multi-item', 'one tier price item'],
+])('rejects %s subscription shape without persistence', async (kind, error) => {
+  if (kind === 'unmapped') f.rows[0] = []
+  if (kind === 'ambiguous') f.rows[0].push({ ...tier, id: 'tier_other' })
+  const input =
+    kind === 'one-time'
+      ? value([item('price_monthly', false)])
+      : kind === 'multi-item'
+        ? value([item('price_monthly'), item('price_yearly')])
+        : value()
+  await expect(sync(input)).rejects.toThrow(error)
+  expect(f.set).not.toHaveBeenCalled()
 })

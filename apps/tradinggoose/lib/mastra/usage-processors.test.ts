@@ -34,7 +34,26 @@ const scope = {
   purpose: 'copilot',
   model: 'openai/gpt-4.1',
 }
+const workflow = {
+  ...scope,
+  purpose: 'workflow',
+  workspaceId: 'ws',
+  workflowId: 'wf',
+  executionId: 'exec',
+}
 const usage = { inputTokens: 2, outputTokens: 3, totalTokens: 5 }
+const firstAttempt = expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
+const lookupCall = (toolCallId: string) =>
+  ({ type: 'tool-call', toolCallId, toolName: 'lookup', input: '{}' }) as const
+const tools = (execute: () => Promise<unknown>, requireApproval = false) => ({
+  lookup: createTool({
+    id: 'lookup',
+    description: 'Lookup',
+    inputSchema: z.object({}),
+    execute,
+    requireApproval,
+  }),
+})
 type NativeStreamPart = Awaited<
   ReturnType<MastraLanguageModelV2Mock['doStream']>
 >['stream'] extends ReadableStream<infer Part>
@@ -82,16 +101,8 @@ it('admits and bills each native attempt once', async () => {
   const accounting = await generate()
   await accounting.verifyComplete()
   expect(billing.admit).toHaveBeenCalledExactlyOnceWith(scope)
-  expect(billing.begin).toHaveBeenCalledExactlyOnceWith(
-    scope,
-    expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
-  )
-  expect(billing.record).toHaveBeenCalledExactlyOnceWith(
-    scope,
-    usage,
-    accounting.getCost(),
-    expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
-  )
+  expect(billing.begin).toHaveBeenCalledExactlyOnceWith(scope, firstAttempt)
+  expect(billing.record.mock.calls).toEqual([[scope, usage, accounting.getCost(), firstAttempt]])
   expect(billing.admit.mock.invocationCallOrder[0]).toBeLessThan(
     billing.contact.mock.invocationCallOrder[0]
   )
@@ -124,10 +135,7 @@ it('separates provider invocations that reuse the same run label', async () => {
   await first.verifyComplete()
   await second.verifyComplete()
   const ids = billing.begin.mock.calls.map((call) => call[1])
-  expect(ids).toEqual([
-    expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/),
-    expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/),
-  ])
+  expect(ids).toEqual([firstAttempt, firstAttempt])
   expect(new Set(ids).size).toBe(2)
   expect(billing.record.mock.calls.map((call) => call[3])).toEqual(ids)
   expect(billing.begin.mock.calls.every(([selected]) => selected.runId === scope.runId)).toBe(true)
@@ -135,16 +143,15 @@ it('separates provider invocations that reuse the same run label', async () => {
 })
 
 it.each([
-  ['account', 1],
-  ['byok', 1],
-  ['account', 0],
+  ['account', 1, true],
+  ['byok', 1, true],
+  ['account', 0, false],
 ] as const)(
-  'retains native recovered request usage and unknown attempts (%s, %i cached reads)',
-  async (funding, cachedInputTokens) => {
-    const accounting = await usageProcessors(
-      { ...scope, funding },
-      createModelUsageAccounting({ ...scope, funding })
-    )
+  'retains recovered usage and closes only owned attempts (%s, %i cached reads, owned=%s)',
+  async (funding, cachedInputTokens, owned) => {
+    billing.begin.mockResolvedValue(owned)
+    const request = { ...(owned ? workflow : scope), funding }
+    const accounting = await usageProcessors(request, createModelUsageAccounting(request))
     const storage = new InMemoryStore()
     const memory = new Memory({ storage })
     const threadId = `native-recovery:${funding}`
@@ -203,7 +210,7 @@ it.each([
     await accounting.verifyComplete()
     expect(billing.contact).toHaveBeenCalledTimes(2)
     expect(billing.begin.mock.calls.map((call) => call[1])).toEqual([
-      expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/),
+      firstAttempt,
       expect.stringMatching(/^run:[0-9a-f-]{36}:0:1$/),
     ])
     expect(accounting.getUsage()).toEqual(recoveredUsage)
@@ -213,8 +220,13 @@ it.each([
       availableTotal,
       ...(funding === 'byok' ? { accountCost: null } : {}),
     })
-    expect(billing.record).toHaveBeenCalledOnce()
-    expect(billing.record.mock.calls[0][0]).toMatchObject({ funding })
+    const [first, retry] = billing.begin.mock.calls.map((call) => call[1])
+    expect(billing.record.mock.calls.map((call) => call[3])).toEqual(
+      owned ? [first, retry] : [retry]
+    )
+    if (owned)
+      expect(billing.record).toHaveBeenCalledWith(request, {}, { status: 'unavailable' }, first)
+    expect(billing.record.mock.calls.at(-1)?.[0]).toMatchObject({ funding })
     const persisted = await (await storage.getStore('memory'))!.listMessages({
       threadId,
       resourceId: scope.actorUserId,
@@ -268,26 +280,13 @@ it.each(['complete', 'suspend', 'abort'] as const)(
               { type: 'text-start', id: 'commentary' },
               { type: 'text-delta', id: 'commentary', delta: 'Looking up' },
               { type: 'text-end', id: 'commentary' },
-              {
-                type: 'tool-call',
-                toolCallId: 'functions.lookup:0',
-                toolName: 'lookup',
-                input: '{}',
-              },
+              lookupCall('functions.lookup:0'),
               { type: 'finish', usage, finishReason: 'tool-calls' },
             ],
           }),
         }),
       }),
-      tools: {
-        lookup: createTool({
-          id: 'lookup',
-          description: 'Lookup',
-          inputSchema: z.object({}),
-          requireApproval: outcome === 'suspend',
-          execute,
-        }),
-      },
+      tools: tools(execute, outcome === 'suspend'),
       inputProcessors: accounting.inputProcessors,
       outputProcessors: [{ ...accounting.outputProcessors[0], processOutputStep: step }],
     })
@@ -422,79 +421,77 @@ it.each([
       nativeScope,
       expect.objectContaining({ inputTokens: 1000, outputTokens: 100, totalTokens: 1100 }),
       cost,
-      expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
+      firstAttempt
     )
   }
 )
 
-it.each(['generate', 'stream'] as const)(
-  'blocks tool execution after failed billing in %s',
-  async (mode) => {
-    const failure = new Error('Usage write failed')
-    billing.record.mockRejectedValue(failure)
-    const accounting = await usageProcessors(scope, createModelUsageAccounting(scope))
-    const execute = vi.fn(async () => ({ success: true }))
-    const agent = new Agent({
-      id: 'usage-tool-test',
-      name: 'Usage tool test',
-      instructions: '',
-      model: new MastraLanguageModelV2Mock({
-        doGenerate: async () => ({
-          content: [{ type: 'tool-call', toolCallId: 'effect', toolName: 'effect', input: '{}' }],
-          usage,
-          finishReason: 'tool-calls',
-          warnings: [],
-        }),
-        doStream: async () => ({
+function toolAgent(mode: 'generate' | 'stream', reported: typeof usage, contact: () => void) {
+  const execute = vi.fn(async () => ({ success: true }))
+  const call = lookupCall('lookup')
+  const agent = new Agent({
+    id: 'usage-tool-test',
+    name: 'Usage tool test',
+    instructions: '',
+    model: new MastraLanguageModelV2Mock({
+      doGenerate: async () => {
+        contact()
+        return { content: [call], usage: reported, finishReason: 'tool-calls', warnings: [] }
+      },
+      doStream: async () => {
+        contact()
+        return {
           stream: simulateReadableStream({
             chunks: [
               { type: 'stream-start', warnings: [] },
-              { type: 'tool-call', toolCallId: 'effect', toolName: 'effect', input: '{}' },
-              { type: 'finish', usage, finishReason: 'tool-calls' },
+              call,
+              { type: 'finish', usage: reported, finishReason: 'tool-calls' },
             ],
           }),
-        }),
-      }),
-      tools: {
-        effect: createTool({
-          id: 'effect',
-          description: 'Effect',
-          inputSchema: z.object({}),
-          execute,
-        }),
+        }
       },
-    })
-    const options = {
-      runId: scope.runId,
-      maxSteps: 2,
-      inputProcessors: accounting.inputProcessors,
-      outputProcessors: accounting.outputProcessors,
-    }
-    try {
-      if (mode === 'generate') await agent.generate('Run the effect', options)
-      else await (await agent.stream('Run the effect', options)).getFullOutput()
-    } catch {
-      // Either native failure representation must stop execution before tool dispatch.
-    }
+    }),
+    tools: tools(execute),
+  })
+  async function run(
+    accounting: Awaited<ReturnType<typeof usageProcessors>>,
+    runId: string,
+    abortSignal?: AbortSignal
+  ) {
+    const { inputProcessors, outputProcessors } = accounting
+    const options = { runId, maxSteps: 2, abortSignal, inputProcessors, outputProcessors }
+    if (mode === 'generate') await agent.generate('Look up', options)
+    else await (await agent.stream('Look up', options)).getFullOutput()
+  }
+  return { run, execute }
+}
+
+it.each(
+  (['generate', 'stream'] as const).flatMap((mode) =>
+    [true, false].map((owned) => ({ mode, owned }))
+  )
+)(
+  'blocks tools and retries only the owned measurement after a failed write in $mode (owned=$owned)',
+  async ({ mode, owned }) => {
+    const request = owned ? workflow : scope
+    const failure = new Error('Usage write failed')
+    billing.begin.mockResolvedValue(owned)
+    billing.record.mockRejectedValueOnce(failure)
+    const accounting = await usageProcessors(request, createModelUsageAccounting(request))
+    const { run, execute } = toolAgent(mode, usage, billing.contact)
+    await Promise.allSettled([run(accounting, request.runId)])
     await expect(accounting.verifyComplete()).rejects.toBe(failure)
     expect(accounting.getUsage()).toEqual(usage)
-    expect(billing.record).toHaveBeenCalledOnce()
+    expect(billing.contact).toHaveBeenCalledOnce()
+    const attemptId = billing.begin.mock.calls[0][1]
+    const measurement = [request, usage, expect.objectContaining({ currency: 'USD' }), attemptId]
+    expect(billing.record.mock.calls).toEqual(owned ? [measurement, measurement] : [measurement])
+    if (owned) expect(accounting.getCost().total).toBeCloseTo(0.000028)
     expect(execute).not.toHaveBeenCalled()
 
-    // The same valid tool call runs when its centralized accounting succeeds.
-    billing.record.mockImplementation(async (_scope, _usage, cost) => cost)
-    const allowed = await usageProcessors(
-      { ...scope, runId: `${scope.runId}-allowed` },
-      createModelUsageAccounting({ ...scope, runId: `${scope.runId}-allowed` })
-    )
-    const allowedOptions = {
-      ...options,
-      runId: `${scope.runId}-allowed`,
-      inputProcessors: allowed.inputProcessors,
-      outputProcessors: allowed.outputProcessors,
-    }
-    if (mode === 'generate') await agent.generate('Run the effect', allowedOptions)
-    else await (await agent.stream('Run the effect', allowedOptions)).getFullOutput()
+    const next = { ...request, runId: `${request.runId}-allowed` }
+    const allowed = await usageProcessors(next, createModelUsageAccounting(next))
+    await run(allowed, next.runId)
     await allowed.verifyComplete()
     expect(execute).toHaveBeenCalled()
   }
@@ -519,12 +516,9 @@ it.each([
     const reply = accounting.outcome.value.messages.find((message) => message.role === 'assistant')!
     expect(projectNativeMessage(reply).usage).toEqual({ ...reported, cacheStatus })
     expect(accounting.getCost().total).toBeCloseTo(cost)
-    expect(billing.record).toHaveBeenCalledExactlyOnceWith(
-      scope,
-      reported,
-      accounting.getCost(),
-      expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
-    )
+    expect(billing.record.mock.calls).toEqual([
+      [scope, reported, accounting.getCost(), firstAttempt],
+    ])
   }
 )
 
@@ -561,19 +555,13 @@ it.each([
           const index = step++
           const last = index === reports.length - 1
           const id = String(index)
-          const toolCall: NativeStreamPart = {
-            type: 'tool-call',
-            toolCallId: id,
-            toolName: 'lookup',
-            input: '{}',
-          }
           return {
             stream: simulateReadableStream<NativeStreamPart>({
               chunks: [
                 { type: 'text-start', id },
                 { type: 'text-delta', id, delta: last ? 'Answer' : 'Looking up' },
                 { type: 'text-end', id },
-                ...(last ? [] : [toolCall]),
+                ...(last ? [] : [lookupCall(id)]),
                 {
                   type: 'finish',
                   finishReason: last ? 'stop' : 'tool-calls',
@@ -584,14 +572,7 @@ it.each([
           }
         },
       }),
-      tools: {
-        lookup: createTool({
-          id: 'lookup',
-          description: 'Lookup',
-          inputSchema: z.object({}),
-          execute: lookup,
-        }),
-      },
+      tools: tools(lookup),
       inputProcessors: accounting.inputProcessors,
       outputProcessors: accounting.outputProcessors,
     })
@@ -658,12 +639,9 @@ it.each(['content-filter', 'error'] as const)(
       expect(() => assertNativeCompletion(outcome.value)).toThrow('did not complete successfully')
     }
     expect(accounting.getUsage()).toEqual(reported)
-    expect(billing.record).toHaveBeenCalledExactlyOnceWith(
-      scope,
-      reported,
-      accounting.getCost(),
-      expect.stringMatching(/^run:[0-9a-f-]{36}:0:0$/)
-    )
+    expect(billing.record.mock.calls).toEqual([
+      [scope, reported, accounting.getCost(), firstAttempt],
+    ])
     expect(accounting.getCost().total).toBeCloseTo(0.000048)
     expect(billing.contact).toHaveBeenCalledOnce()
   }
@@ -690,6 +668,7 @@ it.each(
     outcome === 'timeout' ? 'TimeoutError' : 'AbortError'
   )
   const reported = { inputTokens: 1000, outputTokens: 100, totalTokens: 1100 }
+  billing.begin.mockResolvedValue(true)
   if (outcome === 'before-contact')
     billing.admit.mockImplementation(async () => {
       if (billing.contact.mock.calls.length) {
@@ -709,10 +688,8 @@ it.each(
       return cost
     })
   if (outcome === 'pre-abort') abort.abort(failure)
-  const accounting = await usageProcessors(
-    outcome === 'timeout' ? scope : { ...scope, signal: abort.signal },
-    createModelUsageAccounting(outcome === 'timeout' ? scope : { ...scope, signal: abort.signal })
-  )
+  const request = outcome === 'timeout' ? workflow : { ...workflow, signal: abort.signal }
+  const accounting = await usageProcessors(request, createModelUsageAccounting(request))
   const contact = () => {
     billing.contact()
     if (billing.contact.mock.calls.length > 1) {
@@ -721,58 +698,10 @@ it.each(
       throw failure
     }
   }
-  const agent = new Agent({
-    id: 'interrupted-usage',
-    name: 'Interrupted usage',
-    instructions: '',
-    model: new MastraLanguageModelV2Mock({
-      doGenerate: async () => {
-        contact()
-        return {
-          content: [{ type: 'tool-call', toolCallId: 'lookup', toolName: 'lookup', input: '{}' }],
-          usage: reported,
-          finishReason: 'tool-calls',
-          warnings: [],
-        }
-      },
-      doStream: async () => {
-        contact()
-        return {
-          stream: simulateReadableStream({
-            chunks: [
-              { type: 'stream-start', warnings: [] },
-              { type: 'tool-call', toolCallId: 'lookup', toolName: 'lookup', input: '{}' },
-              { type: 'finish', usage: reported, finishReason: 'tool-calls' },
-            ],
-          }),
-        }
-      },
-    }),
-    tools: {
-      lookup: createTool({
-        id: 'lookup',
-        description: 'Lookup',
-        inputSchema: z.object({}),
-        execute: async () => ({ success: true }),
-      }),
-    },
-  })
-  const options = {
-    runId: scope.runId,
-    maxSteps: 2,
-    abortSignal: abort.signal,
-    inputProcessors: accounting.inputProcessors,
-    outputProcessors: accounting.outputProcessors,
-  }
-  let nativeError: unknown
-  try {
-    if (mode === 'generate') await agent.generate('Look up', options)
-    else await (await agent.stream('Look up', options)).getFullOutput()
-  } catch (error) {
-    nativeError = error
-  }
+  const { run } = toolAgent(mode, reported, contact)
+  const [result] = await Promise.allSettled([run(accounting, request.runId, abort.signal)])
   if (outcome === 'error') {
-    expect(nativeError).toMatchObject({ message: 'Provider failed' })
+    expect(result).toMatchObject({ status: 'rejected', reason: { message: 'Provider failed' } })
     await accounting.verifyComplete()
   } else
     await expect(accounting.verifyComplete()).rejects.toThrow(
@@ -781,9 +710,14 @@ it.each(
   const incomplete = ['abort', 'timeout', 'error'].includes(outcome)
   expect(billing.contact).toHaveBeenCalledTimes(outcome === 'pre-abort' ? 0 : incomplete ? 2 : 1)
   expect(accounting.getUsage()).toEqual(outcome === 'pre-abort' ? {} : reported)
-  expect(billing.record).toHaveBeenCalledTimes(
-    outcome === 'pre-abort' ? 0 : outcome === 'error' ? 2 : 1
-  )
+  expect(billing.record).toHaveBeenCalledTimes(billing.contact.mock.calls.length)
+  if (incomplete)
+    expect(billing.record).toHaveBeenLastCalledWith(
+      request,
+      expect.any(Object),
+      { status: 'unavailable' },
+      billing.begin.mock.calls[1][1]
+    )
   if (outcome === 'pre-abort') expect(accounting.getCost()).toEqual({ status: 'unavailable' })
   else if (incomplete) {
     expect(accounting.getCost()).toMatchObject({ status: 'partial', currency: 'USD' })

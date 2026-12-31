@@ -54,6 +54,9 @@ const f = vi.hoisted(() => ({
 }))
 vi.mock('@tradinggoose/db', () => ({
   db: {
+    transaction(run: (tx: unknown) => unknown) {
+      return run(this)
+    },
     insert: () => ({
       values: async (row: unknown) => {
         f.rows.push(row)
@@ -92,7 +95,7 @@ vi.mock('@/lib/auth/hybrid', () => ({ checkHybridAuth: f.hybrid }))
 vi.mock('@/lib/permissions/utils', () => ({ checkWorkspaceAccess: f.access }))
 vi.mock('@/lib/billing/storage', () => ({
   checkStorageQuota: async () => ({ allowed: true }),
-  incrementStorageUsage: vi.fn(),
+  lockStorageWorkspace: async () => vi.fn(),
 }))
 vi.mock('@/lib/env', () => ({
   env: { INTERNAL_API_SECRET: 'b3-test-only-secret' },

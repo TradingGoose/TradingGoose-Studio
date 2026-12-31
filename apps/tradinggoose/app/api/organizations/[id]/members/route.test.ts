@@ -1,340 +1,198 @@
-/**
- * @vitest-environment node
- */
+/** @vitest-environment node */
+import type { RemoteCallback } from 'drizzle-orm/pg-proxy'
 import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EMPTY_BILLING_TIER_SUMMARY } from '@/lib/billing/tier-summary'
+import { GET } from './route'
 
-function createSelectChain(result: any) {
-  const limitedChain: any = {
-    limit: vi.fn(() => Promise.resolve(result)),
-  }
-  const chain: any = {
-    from: vi.fn(() => chain),
-    innerJoin: vi.fn(() => chain),
-    leftJoin: vi.fn(() => chain),
-    where: vi.fn(() => limitedChain),
-  }
+const f = vi.hoisted(() => ({
+  session: vi.fn(),
+  query: vi.fn<RemoteCallback>(),
+  billing: vi.fn(),
+  personal: vi.fn(),
+}))
+vi.mock('@tradinggoose/db', async () => ({
+  db: (await import('drizzle-orm/pg-proxy')).drizzle(f.query),
+}))
+vi.mock('@/lib/auth', () => ({ getSession: f.session }))
+vi.mock('@/lib/billing/core/organization', () => ({ getOrganizationBillingData: f.billing }))
+vi.mock('@/lib/billing/core/usage', () => ({ getUserUsageData: f.personal }))
+vi.mock('@/lib/billing/validation/seat-management', () => ({
+  reserveOrganizationInvitations: vi.fn(),
+}))
+vi.mock('@/components/emails/render-email', () => ({}))
+vi.mock('@/lib/email/mailer', () => ({}))
 
-  return chain
+const joined = '2026-01-01T00:00:00.000Z'
+const personal = {
+  currentPeriodCost: '91.25',
+  customUsageLimit: '92',
+  customUsageLimitUpdatedAt: new Date('2024-01-01'),
+  billingPeriodStart: new Date('2024-02-01'),
+  billingPeriodEnd: new Date('2024-03-01'),
+}
+const teams = {
+  A: {
+    cost: '12.25',
+    totalCurrentUsage: 42.5,
+    totalUsageLimit: 60,
+    billingPeriodStart: new Date('2026-04-01'),
+    billingPeriodEnd: new Date('2026-05-01'),
+  },
+  B: {
+    cost: '23.75',
+    totalCurrentUsage: 70,
+    totalUsageLimit: 80,
+    billingPeriodStart: null,
+    billingPeriodEnd: new Date('2026-12-01'),
+  },
+  undated: {
+    cost: '6',
+    totalCurrentUsage: 6,
+    totalUsageLimit: 10,
+    billingPeriodStart: null,
+    billingPeriodEnd: null,
+  },
+}
+function roster(organizationId: string) {
+  return ['actor', 'zero', 'missing'].map((userId) => ({
+    id: `membership-${userId}`,
+    userId,
+    organizationId,
+    role: 'member',
+    createdAt: joined,
+    userName: userId,
+    userEmail: `${userId}@example.com`,
+  }))
 }
 
-describe('Organization members GET route', () => {
-  let adminMembershipRows: any[] = []
-  let memberRows: any[] = []
-  const selectMock = vi.fn((selection?: Record<string, unknown>) => {
-    if (selection && 'userName' in selection) {
-      const chain: any = {
-        from: vi.fn(() => chain),
-        innerJoin: vi.fn(() => chain),
-        leftJoin: vi.fn(() => chain),
-        where: vi.fn(() => Promise.resolve(memberRows)),
-      }
+beforeEach(() => {
+  vi.resetAllMocks()
+  f.session.mockReturnValue({ user: { id: 'viewer' } })
+  f.personal.mockReturnValue(personal)
+})
+afterEach(() => {
+  expect(f.personal).not.toHaveBeenCalled()
+  expect(f.query.mock.calls.map(([sql]) => sql).join(' ')).not.toContain('user_stats')
+})
 
-      return chain
+async function get(
+  role: string | null,
+  scope?: 'individual' | 'pooled' | 'inactive' | 'disabled',
+  id: keyof typeof teams = 'A'
+) {
+  const { cost, ...team } = teams[id]
+  const individual = scope === 'individual'
+  const active = individual || scope === 'pooled'
+  f.billing.mockReturnValue({
+    ...team,
+    subscriptionTier: active ? { usageScope: scope } : null,
+    subscriptionStatus: active ? 'past_due' : null,
+    ...(!active && { billingPeriodStart: null, billingPeriodEnd: null }),
+    ...(scope === 'disabled' && { totalUsageLimit: Number.MAX_SAFE_INTEGER }),
+    members: roster(id).map((row) => ({
+      ...row,
+      currentUsage: 0,
+      lastActive: new Date('2025-03-01'),
+    })),
+  })
+  f.query.mockImplementation(async (sql, params) => {
+    if (!sql.includes('join "user"')) {
+      expect(sql).toContain('where ("member"."organization_id" = $1 and "member"."user_id" = $2)')
+      expect(params).toEqual([id, 'viewer', 1])
+      return { rows: role ? [[role]] : [] }
     }
-
-    return createSelectChain(adminMembershipRows)
-  })
-
-  beforeEach(() => {
-    vi.resetModules()
-    vi.clearAllMocks()
-    adminMembershipRows = []
-    memberRows = []
-
-    vi.doMock('@tradinggoose/db', () => ({
-      db: {
-        select: selectMock,
-      },
-    }))
-
-    vi.doMock('@tradinggoose/db/schema', () => ({
-      invitation: {},
-      member: {
-        id: 'member.id',
-        userId: 'member.userId',
-        organizationId: 'member.organizationId',
-        role: 'member.role',
-        createdAt: 'member.createdAt',
-      },
-      organization: {
-        id: 'organization.id',
-        name: 'organization.name',
-      },
-      user: {
-        id: 'user.id',
-        name: 'user.name',
-        email: 'user.email',
-      },
-      userStats: {
-        currentPeriodCost: 'userStats.currentPeriodCost',
-        customUsageLimit: 'userStats.customUsageLimit',
-        customUsageLimitUpdatedAt: 'userStats.customUsageLimitUpdatedAt',
-      },
-    }))
-
-    vi.doMock('@/lib/auth', () => ({
-      getSession: vi.fn().mockResolvedValue({
-        user: {
-          id: 'user-1',
-          email: 'owner@example.com',
-        },
+    expect(params).toEqual([id])
+    expect(sql).toContain('where "member"."organization_id" = $1')
+    if (individual && role !== 'member') {
+      expect(sql).toContain(
+        'left join "organization_member_billing_ledger" on ("organization_member_billing_ledger"."organization_id" = "member"."organization_id" and "organization_member_billing_ledger"."user_id" = "member"."user_id")'
+      )
+    } else expect(sql).not.toContain('organization_member_billing_ledger')
+    const columns = sql.slice(7, sql.indexOf(' from ')).replaceAll('"', '').split(', ')
+    const costs: Record<string, string> = { actor: cost, zero: '0' }
+    return {
+      rows: roster(id).map((row) => {
+        const values: Record<string, unknown> = {
+          'member.id': row.id,
+          'member.user_id': row.userId,
+          'member.organization_id': id,
+          'member.role': row.role,
+          'member.created_at': new Date(row.createdAt),
+          'user.display_name': row.userName,
+          'user.email': row.userEmail,
+          'organization_member_billing_ledger.current_period_cost': costs[row.userId] ?? null,
+          'user_stats.current_period_cost': personal.currentPeriodCost,
+          'user_stats.custom_usage_limit': personal.customUsageLimit,
+          'user_stats.custom_usage_limit_updated_at': personal.customUsageLimitUpdatedAt,
+        }
+        return columns.map((column) => values[column])
       }),
-    }))
+    }
+  })
+  const url = `http://localhost/api/organizations/${id}/members${scope ? '?include=usage' : ''}`
+  return GET(new NextRequest(url), { params: Promise.resolve({ id }) })
+}
 
-    vi.doMock('@/components/emails/render-email', () => ({
-      getEmailSubject: vi.fn(),
-      renderInvitationEmail: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/billing/core/organization', () => ({
-      getOrganizationBillingData: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/billing/core/usage', () => ({
-      getUserUsageData: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/billing/validation/seat-management', () => ({
-      validateSeatAvailability: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/email/mailer', () => ({
-      sendEmail: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/email/validation', () => ({
-      quickValidateEmail: vi.fn(),
-    }))
-
-    vi.doMock('@/lib/logs/console/logger', () => ({
-      createLogger: vi.fn(() => ({
-        debug: vi.fn(),
-        error: vi.fn(),
-        info: vi.fn(),
-        warn: vi.fn(),
+describe.each(['owner', 'admin'])('%s selected team usage', (userRole) => {
+  it.each([
+    ['A', 'individual'],
+    ['B', 'individual'],
+    ['undated', 'individual'],
+    ['A', 'pooled'],
+    ['B', 'pooled'],
+  ] as const)('shows only team %s %s charges and available dates', async (id, usageScope) => {
+    const { cost, totalCurrentUsage, billingPeriodStart, billingPeriodEnd } = teams[id]
+    const response = await get(userRole, usageScope, id)
+    expect(response.status).toBe(200)
+    expect(f.billing).toHaveBeenCalledExactlyOnceWith(id)
+    expect(f.query).toHaveBeenCalledTimes(2)
+    expect(await response.json()).toEqual({
+      success: true,
+      total: 3,
+      userRole,
+      hasAdminAccess: true,
+      usageScope,
+      ...(usageScope === 'pooled' && { sharedCurrentPeriodCost: totalCurrentUsage }),
+      data: roster(id).map((row) => ({
+        ...row,
+        ...(billingPeriodStart && { billingPeriodStart: billingPeriodStart.toISOString() }),
+        ...(billingPeriodEnd && { billingPeriodEnd: billingPeriodEnd.toISOString() }),
+        ...(usageScope === 'individual' &&
+          row.userId !== 'missing' && {
+            currentPeriodCost: row.userId === 'zero' ? 0 : Number(cost),
+          }),
       })),
-    }))
-
-    vi.doMock('@/lib/urls/utils', () => ({
-      getBaseUrl: vi.fn(),
-    }))
-  })
-
-  afterEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it('returns pooled organization usage as shared billing instead of stale user stats', async () => {
-    const { getOrganizationBillingData } = await import('@/lib/billing/core/organization')
-
-    vi.mocked(getOrganizationBillingData).mockResolvedValue({
-      organizationId: 'org-1',
-      organizationName: 'Org',
-      subscriptionTier: {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'tier-org',
-        displayName: 'Org',
-        ownerType: 'organization',
-        usageScope: 'pooled',
-        seatMode: 'fixed',
-        monthlyPriceUsd: 20,
-        seatCount: 1,
-        seatMaximum: null,
-        canEditUsageLimit: true,
-        canConfigureSso: true,
-      },
-      subscriptionStatus: 'active',
-      seatPriceUsd: 20,
-      seatCount: 1,
-      seatMaximum: null,
-      seatMode: 'fixed',
-      totalSeats: 3,
-      usedSeats: 2,
-      totalCurrentUsage: 42.5,
-      totalUsageLimit: 60,
-      warningThresholdPercent: 80,
-      minimumUsageLimit: 60,
-      averageUsagePerMember: 21.25,
-      billingPeriodStart: new Date('2026-04-01T00:00:00.000Z'),
-      billingPeriodEnd: new Date('2026-05-01T00:00:00.000Z'),
-      currentPeriodCost: 42.5,
-      lastPeriodCost: 0,
-      billedOverageThisPeriod: 0,
-      currentPeriodCopilotCost: 0,
-      lastPeriodCopilotCost: 0,
-      totalCost: 42.5,
-      totalCopilotCost: 0,
-      billingBlocked: false,
-      members: [
-        {
-          userId: 'member-1',
-          userName: 'Member One',
-          userEmail: 'member1@example.com',
-          currentUsage: 0,
-          usageLimit: 0,
-          percentUsed: 0,
-          isOverLimit: false,
-          role: 'member',
-          joinedAt: new Date('2026-04-01T00:00:00.000Z'),
-          lastActive: null,
-        },
-      ],
-    })
-
-    adminMembershipRows = [{ id: 'membership-1', role: 'owner' }]
-    memberRows = [
-      {
-        id: 'membership-1',
-        userId: 'member-1',
-        organizationId: 'org-1',
-        role: 'member',
-        createdAt: new Date('2026-04-01T00:00:00.000Z'),
-        userName: 'Member One',
-        userEmail: 'member1@example.com',
-        currentPeriodCost: '9.99',
-        customUsageLimit: null,
-        customUsageLimitUpdatedAt: null,
-      },
-    ]
-
-    const { GET } = await import('./route')
-    const response = await GET(
-      new NextRequest('http://localhost/api/organizations/org-1/members?include=usage'),
-      { params: Promise.resolve({ id: 'org-1' }) }
-    )
-
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({
-      success: true,
-      data: [
-        {
-          id: 'membership-1',
-          userId: 'member-1',
-          organizationId: 'org-1',
-          role: 'member',
-          createdAt: '2026-04-01T00:00:00.000Z',
-          userName: 'Member One',
-          userEmail: 'member1@example.com',
-          currentPeriodCost: null,
-          customUsageLimit: null,
-          customUsageLimitUpdatedAt: null,
-          billingPeriodStart: '2026-04-01T00:00:00.000Z',
-          billingPeriodEnd: '2026-05-01T00:00:00.000Z',
-        },
-      ],
-      total: 1,
-      userRole: 'owner',
-      hasAdminAccess: true,
-      usageScope: 'pooled',
-      sharedCurrentPeriodCost: 42.5,
     })
   })
+})
 
-  it('returns individual organization member usage from the member ledger summary', async () => {
-    const { getOrganizationBillingData } = await import('@/lib/billing/core/organization')
-
-    vi.mocked(getOrganizationBillingData).mockResolvedValue({
-      organizationId: 'org-1',
-      organizationName: 'Org',
-      subscriptionTier: {
-        ...EMPTY_BILLING_TIER_SUMMARY,
-        id: 'tier-org',
-        displayName: 'Org',
-        ownerType: 'organization',
-        usageScope: 'individual',
-        seatMode: 'adjustable',
-        monthlyPriceUsd: 20,
-        seatCount: 1,
-        seatMaximum: 10,
-        canEditUsageLimit: true,
-        canConfigureSso: true,
-      },
-      subscriptionStatus: 'active',
-      seatPriceUsd: 20,
-      seatCount: 1,
-      seatMaximum: 10,
-      seatMode: 'adjustable',
-      totalSeats: 3,
-      usedSeats: 2,
-      totalCurrentUsage: 18.75,
-      totalUsageLimit: 60,
-      warningThresholdPercent: 80,
-      minimumUsageLimit: 60,
-      averageUsagePerMember: 9.37,
-      billingPeriodStart: new Date('2026-04-01T00:00:00.000Z'),
-      billingPeriodEnd: new Date('2026-05-01T00:00:00.000Z'),
-      currentPeriodCost: 18.75,
-      lastPeriodCost: 0,
-      billedOverageThisPeriod: 0,
-      currentPeriodCopilotCost: 0,
-      lastPeriodCopilotCost: 0,
-      totalCost: 18.75,
-      totalCopilotCost: 0,
-      billingBlocked: false,
-      members: [
-        {
-          userId: 'member-1',
-          userName: 'Member One',
-          userEmail: 'member1@example.com',
-          currentUsage: 12.25,
-          usageLimit: 20,
-          percentUsed: 61.25,
-          isOverLimit: false,
-          role: 'member',
-          joinedAt: new Date('2026-04-01T00:00:00.000Z'),
-          lastActive: null,
-        },
-      ],
-    })
-
-    adminMembershipRows = [{ id: 'membership-1', role: 'owner' }]
-    memberRows = [
-      {
-        id: 'membership-1',
-        userId: 'member-1',
-        organizationId: 'org-1',
-        role: 'member',
-        createdAt: new Date('2026-04-01T00:00:00.000Z'),
-        userName: 'Member One',
-        userEmail: 'member1@example.com',
-        currentPeriodCost: '0',
-        customUsageLimit: null,
-        customUsageLimitUpdatedAt: null,
-      },
-    ]
-
-    const { GET } = await import('./route')
-    const response = await GET(
-      new NextRequest('http://localhost/api/organizations/org-1/members?include=usage'),
-      { params: Promise.resolve({ id: 'org-1' }) }
-    )
-
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({
-      success: true,
-      data: [
-        {
-          id: 'membership-1',
-          userId: 'member-1',
-          organizationId: 'org-1',
-          role: 'member',
-          createdAt: '2026-04-01T00:00:00.000Z',
-          userName: 'Member One',
-          userEmail: 'member1@example.com',
-          currentPeriodCost: 12.25,
-          customUsageLimit: null,
-          customUsageLimitUpdatedAt: null,
-          billingPeriodStart: '2026-04-01T00:00:00.000Z',
-          billingPeriodEnd: '2026-05-01T00:00:00.000Z',
-        },
-      ],
-      total: 1,
-      userRole: 'owner',
-      hasAdminAccess: true,
-      usageScope: 'individual',
-      sharedCurrentPeriodCost: null,
-    })
+it.each([
+  ['owner', undefined],
+  ['admin', undefined],
+  ['member', undefined],
+  ['member', 'individual'],
+  ['owner', 'inactive'],
+  ['admin', 'inactive'],
+  ['owner', 'disabled'],
+  ['admin', 'disabled'],
+] as const)('keeps the %s roster private for %s requests', async (userRole, scope) => {
+  const response = await get(userRole, scope)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({
+    success: true,
+    data: roster('A'),
+    total: 3,
+    userRole,
+    hasAdminAccess: userRole !== 'member',
   })
+  expect(f.billing).toHaveBeenCalledTimes(scope && userRole !== 'member' ? 1 : 0)
+})
+
+it('rejects anonymous and nonmember usage requests before reading the roster or billing', async () => {
+  f.session.mockReturnValueOnce(null)
+  expect((await get(null, 'individual')).status).toBe(401)
+  expect(f.query).not.toHaveBeenCalled()
+  expect((await get(null, 'individual')).status).toBe(403)
+  expect(f.query).toHaveBeenCalledOnce()
+  expect(f.billing).not.toHaveBeenCalled()
 })

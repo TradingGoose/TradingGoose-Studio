@@ -1,11 +1,15 @@
 import { db } from '@tradinggoose/db'
-import { member, organization, user, userStats } from '@tradinggoose/db/schema'
+import {
+  member,
+  organization,
+  organizationMemberBillingLedger,
+  user,
+} from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
 import { type NextRequest, NextResponse } from 'next/server'
 import { getEmailSubject, renderInvitationEmail } from '@/components/emails/render-email'
 import { getSession } from '@/lib/auth'
 import { getOrganizationBillingData } from '@/lib/billing/core/organization'
-import { getUserUsageData } from '@/lib/billing/core/usage'
 import { reserveOrganizationInvitations } from '@/lib/billing/validation/seat-management'
 import { resolveEmailLocale } from '@/lib/email/locale'
 import { sendEmail } from '@/lib/email/mailer'
@@ -33,25 +37,27 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const url = new URL(request.url)
     const includeUsage = url.searchParams.get('include') === 'usage'
 
-    // Verify user has access to this organization
-    const memberEntry = await db
-      .select()
+    const [membership] = await db
+      .select({ role: member.role })
       .from(member)
       .where(and(eq(member.organizationId, organizationId), eq(member.userId, session.user.id)))
       .limit(1)
 
-    if (memberEntry.length === 0) {
+    if (!membership) {
       return NextResponse.json(
         { error: 'Forbidden - Not a member of this organization' },
         { status: 403 }
       )
     }
 
-    const userRole = memberEntry[0].role
+    const userRole = membership.role
     const hasAdminAccess = ['owner', 'admin'].includes(userRole)
-
-    // Get organization members
-    const query = db
+    const billing =
+      includeUsage && hasAdminAccess ? await getOrganizationBillingData(organizationId) : null
+    const usageScope = billing?.subscriptionTier?.usageScope
+    const individual = usageScope === 'individual'
+    const ledger = organizationMemberBillingLedger
+    const roster = db
       .select({
         id: member.id,
         userId: member.userId,
@@ -60,93 +66,35 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         createdAt: member.createdAt,
         userName: user.name,
         userEmail: user.email,
+        ...(individual && { currentPeriodCost: ledger.currentPeriodCost }),
       })
       .from(member)
       .innerJoin(user, eq(member.userId, user.id))
       .where(eq(member.organizationId, organizationId))
 
-    // Include usage data if requested and user has admin access
-    if (includeUsage && hasAdminAccess) {
-      const base = await db
-        .select({
-          id: member.id,
-          userId: member.userId,
-          organizationId: member.organizationId,
-          role: member.role,
-          createdAt: member.createdAt,
-          userName: user.name,
-          userEmail: user.email,
-          currentPeriodCost: userStats.currentPeriodCost,
-          customUsageLimit: userStats.customUsageLimit,
-          customUsageLimitUpdatedAt: userStats.customUsageLimitUpdatedAt,
-        })
-        .from(member)
-        .innerJoin(user, eq(member.userId, user.id))
-        .leftJoin(userStats, eq(user.id, userStats.userId))
-        .where(eq(member.organizationId, organizationId))
-
-      const organizationBillingData = await getOrganizationBillingData(organizationId)
-
-      if (organizationBillingData?.subscriptionTier) {
-        const usageScope = organizationBillingData.subscriptionTier.usageScope
-        const memberUsageByUserId = new Map(
-          organizationBillingData.members.map((organizationMember) => [
-            organizationMember.userId,
-            organizationMember.currentUsage,
-          ])
+    const rows = await (individual
+      ? roster.leftJoin(
+          ledger,
+          and(eq(ledger.organizationId, member.organizationId), eq(ledger.userId, member.userId))
         )
-        const billingPeriodStart = organizationBillingData.billingPeriodStart
-        const billingPeriodEnd = organizationBillingData.billingPeriodEnd
-        const sharedCurrentPeriodCost =
-          usageScope === 'pooled' ? organizationBillingData.totalCurrentUsage : null
-
-        const membersWithUsage = base.map((row) => ({
-          ...row,
-          currentPeriodCost:
-            usageScope === 'individual' ? (memberUsageByUserId.get(row.userId) ?? 0) : null,
-          billingPeriodStart,
-          billingPeriodEnd,
+      : roster)
+    const data = usageScope
+      ? rows.map(({ currentPeriodCost, ...profile }) => ({
+          ...profile,
+          currentPeriodCost: currentPeriodCost == null ? undefined : Number(currentPeriodCost),
+          billingPeriodStart: billing?.billingPeriodStart ?? undefined,
+          billingPeriodEnd: billing?.billingPeriodEnd ?? undefined,
         }))
-
-        return NextResponse.json({
-          success: true,
-          data: membersWithUsage,
-          total: membersWithUsage.length,
-          userRole,
-          hasAdminAccess,
-          usageScope,
-          sharedCurrentPeriodCost,
-        })
-      }
-
-      const membersWithUsage = await Promise.all(
-        base.map(async (row) => {
-          const usage = await getUserUsageData(row.userId)
-          return {
-            ...row,
-            billingPeriodStart: usage.billingPeriodStart,
-            billingPeriodEnd: usage.billingPeriodEnd,
-          }
-        })
-      )
-
-      return NextResponse.json({
-        success: true,
-        data: membersWithUsage,
-        total: membersWithUsage.length,
-        userRole,
-        hasAdminAccess,
-      })
-    }
-
-    const members = await query
+      : rows
 
     return NextResponse.json({
       success: true,
-      data: members,
-      total: members.length,
+      data,
+      total: data.length,
       userRole,
       hasAdminAccess,
+      usageScope,
+      sharedCurrentPeriodCost: usageScope === 'pooled' ? billing?.totalCurrentUsage : undefined,
     })
   } catch (error) {
     logger.error('Failed to get organization members', {
@@ -182,10 +130,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
 
     const normalizedEmail = email.trim().toLowerCase()
-    const validation = quickValidateEmail(normalizedEmail)
-    if (!validation.isValid) {
+    const validity = quickValidateEmail(normalizedEmail)
+    if (!validity.isValid) {
       return NextResponse.json(
-        { error: validation.reason || 'Invalid email format' },
+        { error: validity.reason || 'Invalid email format' },
         { status: 400 }
       )
     }
@@ -207,37 +155,27 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ error: 'Forbidden - Admin access required' }, { status: 403 })
     }
 
-    const { validation: seats, invitations } = await withOrganizationAdmission(
-      { organizationId },
-      (tx) =>
-        reserveOrganizationInvitations(tx, {
-          organizationId,
-          inviterId: session.user.id,
-          emails: [normalizedEmail],
-          role,
-        })
+    const { validation, invitations } = await withOrganizationAdmission({ organizationId }, (tx) =>
+      reserveOrganizationInvitations(tx, {
+        organizationId,
+        inviterId: session.user.id,
+        emails: [normalizedEmail],
+        role,
+      })
     )
-    if (seats.existingMembers.length) {
+    if (validation.existingMembers.length) {
       return NextResponse.json(
         { error: 'User is already a member of this organization' },
         { status: 400 }
       )
     }
-    if (seats.pendingInvitations.length) {
+    if (validation.pendingInvitations.length) {
       return NextResponse.json(
         { error: 'Pending invitation already exists for this email' },
         { status: 400 }
       )
     }
-    if (!invitations.length) {
-      return NextResponse.json(
-        {
-          error: `Cannot invite member. Using ${seats.validationResult.currentSeats} of ${seats.validationResult.maxSeats} seats.`,
-          details: seats.validationResult,
-        },
-        { status: 400 }
-      )
-    }
+    if (validation.reason) return NextResponse.json({ error: validation.reason }, { status: 400 })
     const [{ id: invitationId, expiresAt }] = invitations
 
     const organizationEntry = await db

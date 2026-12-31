@@ -4,13 +4,10 @@
  */
 
 import { db } from '@tradinggoose/db'
-import { workspaceFile } from '@tradinggoose/db/schema'
+import { idempotencyKey, workspaceFile } from '@tradinggoose/db/schema'
 import { and, eq } from 'drizzle-orm'
-import {
-  checkStorageQuota,
-  decrementStorageUsage,
-  incrementStorageUsage,
-} from '@/lib/billing/storage'
+import { checkStorageQuota, lockStorageWorkspace } from '@/lib/billing/storage'
+import { fileDeletionNamespace } from '@/lib/idempotency/cleanup'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
 import { deleteFile, uploadFile } from '@/lib/uploads/core/storage-service'
@@ -88,23 +85,30 @@ export async function uploadWorkspaceFile(
 
     logger.info(`Upload returned key: ${uploadResult.key}`)
 
-    await db.insert(workspaceFile).values({
-      id: fileId,
-      workspaceId,
-      name: fileName,
-      key: uploadResult.key, // This is what actually got stored in S3
-      size: fileBuffer.length,
-      type: contentType,
-      uploadedBy: userId,
-      uploadedAt: new Date(),
-    })
-
-    logger.info(`Successfully uploaded workspace file: ${fileName} with key: ${uploadResult.key}`)
-
     try {
-      await incrementStorageUsage(userId, fileBuffer.length, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
+      await db.transaction(async (tx) => {
+        const track = await lockStorageWorkspace(tx, workspaceId)
+        await tx.insert(workspaceFile).values({
+          id: fileId,
+          workspaceId,
+          name: fileName,
+          key: uploadResult.key,
+          size: fileBuffer.length,
+          type: contentType,
+          uploadedBy: userId,
+          uploadedAt: new Date(),
+        })
+        await track(fileBuffer.length)
+      })
+    } catch (error) {
+      // A lost commit acknowledgement must not remove a published file.
+      const [stored] = await db
+        .select({ id: workspaceFile.id })
+        .from(workspaceFile)
+        .where(eq(workspaceFile.key, uploadResult.key))
+        .limit(1)
+      if (!stored) await deleteFile({ key: uploadResult.key, context: 'workspace' })
+      throw error
     }
 
     const { getServePathPrefix } = await import('@/lib/uploads')
@@ -203,9 +207,17 @@ export async function getWorkspaceFile(
   }
 }
 
-/**
- * Delete a workspace file (both from storage and database)
- */
+const fileDeletion = (key: string) =>
+  and(eq(idempotencyKey.namespace, fileDeletionNamespace), eq(idempotencyKey.key, key))
+
+export async function finishWorkspaceFileDeletion({
+  key,
+  result,
+}: Pick<typeof idempotencyKey.$inferSelect, 'key' | 'result'>) {
+  await deleteFile({ key: result as string, context: 'workspace' })
+  await db.delete(idempotencyKey).where(fileDeletion(key))
+}
+
 export async function deleteWorkspaceFile(
   workspaceId: string,
   fileId: string,
@@ -213,33 +225,31 @@ export async function deleteWorkspaceFile(
 ): Promise<void> {
   if (!actorUserId || !(await checkWorkspaceAccess(workspaceId, actorUserId)).canWrite)
     throw new StorageAccessError()
-  logger.info(`Deleting workspace file: ${fileId}`)
-
-  try {
-    const fileRecord = await getWorkspaceFile(workspaceId, fileId)
-    if (!fileRecord || fileRecord.workspaceId !== workspaceId || fileRecord.id !== fileId)
-      throw new StorageAccessError()
-
-    await deleteFile({ key: fileRecord.key, context: 'workspace' })
-
-    await db
+  const key = JSON.stringify([workspaceId, fileId])
+  const receipt = await db.transaction(async (tx) => {
+    const track = await lockStorageWorkspace(tx, workspaceId)
+    const [deleted] = await tx
       .delete(workspaceFile)
       .where(and(eq(workspaceFile.id, fileId), eq(workspaceFile.workspaceId, workspaceId)))
-
-    try {
-      await decrementStorageUsage(fileRecord.uploadedBy, fileRecord.size, workspaceId)
-    } catch (storageError) {
-      logger.error(`Failed to update storage tracking:`, storageError)
+      .returning({
+        id: workspaceFile.id,
+        workspaceId: workspaceFile.workspaceId,
+        size: workspaceFile.size,
+        key: workspaceFile.key,
+      })
+    if (!deleted) {
+      const [pending] = await tx.select().from(idempotencyKey).where(fileDeletion(key))
+      if (!pending) throw new StorageAccessError()
+      return pending
     }
-
-    logger.info(`Successfully deleted workspace file: ${fileRecord.name}`)
-  } catch (error) {
-    logger.error(`Failed to delete workspace file ${fileId}:`, error)
-    if (error instanceof StorageAccessError) throw error
-    throw new Error(
-      `Failed to delete file: ${error instanceof Error ? error.message : 'Unknown error'}`
-    )
-  }
+    if (deleted.workspaceId !== workspaceId || deleted.id !== fileId) throw new StorageAccessError()
+    await track(-deleted.size)
+    // Keep the authoritative object key through commit and any provider retry.
+    const pending = { key, namespace: fileDeletionNamespace, result: deleted.key }
+    await tx.insert(idempotencyKey).values(pending)
+    return pending
+  })
+  await finishWorkspaceFileDeletion(receipt)
 }
 
 /** A file's stored row owns its workspace; request contexts and URL locators grant no access. */

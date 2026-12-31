@@ -1,11 +1,18 @@
-import { getResolvableStripeBillingTiers, getTierUsageAllowanceUsd } from '@/lib/billing/tiers'
+import type { StripePlan } from '@better-auth/stripe'
+import {
+  type BillingTierRecord,
+  getResolvableStripeBillingTiers,
+  getTierUsageAllowanceUsd,
+} from '@/lib/billing/tiers'
 
-interface BillingPlan {
-  name: string
-  priceId: string
-  annualDiscountPriceId?: string
-  limits: {
-    cost: number
+// Better Auth uses seatPriceId to set the Checkout quantity from the team roster.
+export function teamPlan(tier: BillingTierRecord, annual = false) {
+  const priceId = (annual ? tier.stripeYearlyPriceId : tier.stripeMonthlyPriceId)!
+  return {
+    name: annual ? `${tier.id}:year` : tier.id,
+    priceId,
+    seatPriceId: priceId,
+    limits: { cost: getTierUsageAllowanceUsd(tier) },
   }
 }
 
@@ -13,25 +20,26 @@ const NEXT_BUILD_PHASE = 'phase-production-build'
 
 export function getBetterAuthPlansConfig(
   store?: Parameters<typeof getResolvableStripeBillingTiers>[0]
-): BillingPlan[] | typeof getPlans {
+) {
   return process.env.NEXT_PHASE === NEXT_BUILD_PHASE ? [] : store ? () => getPlans(store) : getPlans
 }
 
-/**
- * Keep archived Stripe-backed tiers resolvable for in-flight Checkout sessions and webhooks.
- * New checkout starts are rejected by the auth route before Better Auth handles them.
- */
-export async function getPlans(
-  store?: Parameters<typeof getResolvableStripeBillingTiers>[0]
-): Promise<BillingPlan[]> {
+// Native webhooks and in-flight Checkout sessions can still reference archived prices.
+export async function getPlans(store?: Parameters<typeof getResolvableStripeBillingTiers>[0]) {
   const tiers = await getResolvableStripeBillingTiers(store)
-
-  return tiers.map((tier) => ({
-    name: tier.id,
-    priceId: tier.stripeMonthlyPriceId || '',
-    annualDiscountPriceId: tier.stripeYearlyPriceId || undefined,
-    limits: {
-      cost: getTierUsageAllowanceUsd(tier),
-    },
-  }))
+  const plans = []
+  for (const tier of tiers) {
+    if (tier.ownerType === 'organization') {
+      plans.push(teamPlan(tier))
+      if (tier.stripeYearlyPriceId) plans.push(teamPlan(tier, true))
+      continue
+    }
+    plans.push({
+      name: tier.id,
+      priceId: tier.stripeMonthlyPriceId!,
+      annualDiscountPriceId: tier.stripeYearlyPriceId ?? undefined,
+      limits: { cost: getTierUsageAllowanceUsd(tier) },
+    })
+  }
+  return plans satisfies StripePlan[]
 }

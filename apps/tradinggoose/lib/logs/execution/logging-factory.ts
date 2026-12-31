@@ -1,6 +1,7 @@
 import { db } from '@tradinggoose/db'
-import { workflow, workflowFolder } from '@tradinggoose/db/schema'
-import { eq } from 'drizzle-orm'
+import { workflow, workflowExecutionLogs, workflowFolder } from '@tradinggoose/db/schema'
+import { eq, isNotNull, sql } from 'drizzle-orm'
+import type { WorkspaceBillingContext } from '@/lib/billing/workspace-billing'
 import type { ExecutionEnvironment, ExecutionTrigger } from '@/lib/logs/types'
 import type { InferenceFacts } from '@/lib/mastra/result'
 import { resultAccounting, sumNativeCosts, sumNativeUsage } from '@/lib/mastra/usage'
@@ -136,4 +137,84 @@ export function calculateCostSummary(usage: readonly InferenceFacts[]) {
       [...modelComponents].map(([name, facts]) => [name, summarize(facts)])
     ),
   }
+}
+
+export type ExecutionBilling = {
+  context: WorkspaceBillingContext | null
+  billable?: boolean
+  quote?: { enabled: boolean; baseCharge: number; modelMultiplier: number }
+  accountedCost?: number
+  accountedTokens?: number
+  counted?: boolean
+  nativeUsage?: Record<string, InferenceFacts & { pendingExecutionId?: string }>
+}
+
+export function sameModelAttempt(admitted: InferenceFacts, result: InferenceFacts) {
+  return (
+    admitted.model === result.model &&
+    (admitted.cost?.accountCost === null) === (result.cost?.accountCost === null)
+  )
+}
+
+export function executionCost(billing: ExecutionBilling) {
+  const summary = calculateCostSummary(Object.values(billing.nativeUsage ?? {}))
+  const quote = billing.quote
+  const baseExecutionCharge = billing.billable === false ? 0 : (quote?.baseCharge ?? 0)
+  const multiplier = quote?.modelMultiplier ?? 1
+  const scale = (value: number | undefined) =>
+    value === undefined ? undefined : value * multiplier
+  const availableTotal = baseExecutionCharge + (summary.availableTotal ?? 0) * multiplier
+  return {
+    total:
+      summary.totalCost === undefined
+        ? undefined
+        : baseExecutionCharge + summary.totalCost * multiplier,
+    availableTotal:
+      summary.availableTotal === undefined && baseExecutionCharge === 0
+        ? undefined
+        : availableTotal,
+    status:
+      summary.status === 'unavailable' && baseExecutionCharge > 0
+        ? ('partial' as const)
+        : summary.status,
+    baseExecutionCharge,
+    modelCost: scale(summary.modelCost),
+    input: scale(summary.totalInputCost),
+    output: scale(summary.totalOutputCost),
+    tokens: {
+      prompt: summary.totalPromptTokens,
+      completion: summary.totalCompletionTokens,
+      total: summary.totalTokens,
+    },
+    models: Object.fromEntries(
+      Object.entries(summary.models).map(([model, cost]) => [
+        model,
+        {
+          ...cost,
+          input: scale(cost.input),
+          output: scale(cost.output),
+          total: scale(cost.total),
+          availableTotal: scale(cost.availableTotal),
+        },
+      ])
+    ),
+  }
+}
+
+// Completion writes a tokens object even when the model reported no usage.
+export function workflowLogComplete() {
+  return sql<boolean>`${isNotNull(workflowExecutionLogs.endedAt)} AND NOT EXISTS (
+    SELECT 1 FROM jsonb_each(${workflowExecutionLogs.executionData}->'billing'->'nativeUsage') AS attempt
+    WHERE NOT (attempt.value ? 'tokens')
+  )`
+}
+
+export function workflowUsageDelta(billing: ExecutionBilling, cost = executionCost(billing)) {
+  if (!billing.context || !billing.quote?.enabled) return
+  // Functions settle their own product charges. Only known model amounts and this
+  // workflow's configured execution charge belong to its usage ledger.
+  const charge = cost.baseExecutionCharge + (cost.modelCost ?? 0)
+  const costDelta = Math.max(0, charge - (billing.accountedCost ?? 0))
+  const tokenDelta = Math.max(0, (cost.tokens.total ?? 0) - (billing.accountedTokens ?? 0))
+  if (costDelta > 0 || tokenDelta > 0 || !billing.counted) return { costDelta, tokenDelta }
 }

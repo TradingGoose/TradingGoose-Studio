@@ -5,7 +5,6 @@ import {
   type AdminSystemSettingsMutationInput,
   adminSystemSettingsMutationSchema,
 } from '@/lib/admin/system-settings/mutations'
-import { backfillDefaultUserSubscriptions } from '@/lib/billing/core/subscription'
 import { getBillingGateState, isBillingConfigurationReady } from '@/lib/billing/settings'
 import { getAvailableCopilotModel } from '@/lib/copilot/settings.server'
 import { createLogger } from '@/lib/logs/console/logger'
@@ -181,8 +180,7 @@ export async function PATCH(request: NextRequest) {
     if (isEnablingBilling && !billingReady) {
       return NextResponse.json(
         {
-          error:
-            'Billing cannot be enabled until an active public default user tier is configured.',
+          error: 'Billing requires STRIPE_WEBHOOK_SECRET and an active public default user tier.',
           code: ADMIN_ERROR_CODES.BILLING_NOT_READY,
         },
         { status: 409, headers: NO_STORE_HEADERS }
@@ -206,10 +204,6 @@ export async function PATCH(request: NextRequest) {
     }
 
     const snapshot = await upsertSystemSettings(payload)
-
-    if (isEnablingBilling) {
-      await backfillDefaultUserSubscriptions()
-    }
 
     return NextResponse.json(
       serializeSnapshot(snapshot, billingGate.stripeConfigured, billingReady, triggerReady),

@@ -14,7 +14,7 @@ export default async function LoginPage({
   searchParams,
 }: {
   searchParams?: Promise<{ reauth?: string; callbackUrl?: string }>
-} = {}) {
+}) {
   const query = await searchParams
   const isReauth = query?.reauth === '1'
   const [locale, session] = await Promise.all([

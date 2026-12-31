@@ -3,7 +3,6 @@ import { checkInternalAuth } from '@/lib/auth/hybrid'
 import { executeFunctionRequest } from '@/lib/function/execution'
 import { createLogger } from '@/lib/logs/console/logger'
 import { checkWorkspaceAccess } from '@/lib/permissions/utils'
-import { generateRequestId } from '@/lib/utils'
 import { readWorkflowById } from '@/lib/workflows/utils'
 
 export const dynamic = 'force-dynamic'
@@ -13,82 +12,64 @@ export const maxDuration = 210
 const logger = createLogger('FunctionExecuteAPI')
 
 export async function POST(req: NextRequest) {
-  const requestId = generateRequestId()
   const startTime = Date.now()
-  const buildOutput = (result: unknown, executionTime: number, outputStdout = '') => ({
-    result,
-    stdout: outputStdout,
-    executionTime,
-  })
-  const respondFailure = (
-    error: string,
-    executionTime: number,
-    status = 500,
-    outputStdout = '',
-    debug?: Record<string, unknown>
-  ) =>
+  const respondFailure = (error: string, status: number) =>
     NextResponse.json(
       {
         success: false,
         error,
-        output: buildOutput(null, executionTime, outputStdout),
-        ...(debug ? { debug } : {}),
+        output: { result: null, stdout: '', executionTime: Date.now() - startTime },
       },
       { status }
     )
 
   try {
     const auth = await checkInternalAuth(req)
-    if (!auth.success || !auth.userId) {
-      return respondFailure('Unauthorized', Date.now() - startTime, 401)
-    }
+    if (!auth.success || !auth.userId) return respondFailure('Unauthorized', 401)
 
     const body = await req.json()
     const workflowId = typeof body.workflowId === 'string' ? body.workflowId.trim() : ''
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : ''
 
     if (!workflowId && !workspaceId) {
-      return respondFailure(
-        'Function execution requires workflow or workspace context',
-        Date.now() - startTime,
-        400
-      )
+      return respondFailure('Function execution requires workflow or workspace context', 400)
     }
     if (workflowId && workspaceId) {
       return respondFailure(
         'Function execution accepts either workflow or workspace context, not both',
-        Date.now() - startTime,
         400
       )
     }
 
-    const workflow = workflowId ? await readWorkflowById(workflowId) : null
-    if (workflowId && !workflow?.workspaceId) {
-      return respondFailure('Workflow not found', Date.now() - startTime, 404)
-    }
-
-    const executionWorkspaceId = workflow?.workspaceId ?? workspaceId
-    const access = await checkWorkspaceAccess(executionWorkspaceId, auth.userId)
-    if (!access.canWrite) {
-      return respondFailure('Access denied', Date.now() - startTime, 403)
-    }
-
-    const result = await executeFunctionRequest({
+    const parent =
+      workflowId && auth.internalWorkflowExecution?.parentWorkflowId === workflowId
+        ? auth.internalWorkflowExecution
+        : undefined
+    const payload = {
       ...body,
-      workflowId: workflow?.id,
-      workspaceId: executionWorkspaceId,
+      workflowId: workflowId || undefined,
+      executionId: parent?.parentExecutionId,
+      workspaceId,
       userId: auth.userId,
-      requestId,
-    })
+    }
+    if (workflowId) {
+      const workflow = await readWorkflowById(workflowId)
+      if (!workflow?.workspaceId) return respondFailure('Workflow not found', 404)
+      payload.workspaceId = workflow.workspaceId
+    }
+    const access = await checkWorkspaceAccess(payload.workspaceId, auth.userId)
+    if (!access.canWrite) return respondFailure('Access denied', 403)
+
+    const result = await executeFunctionRequest(payload)
 
     return NextResponse.json(result.body, { status: result.statusCode })
   } catch (error: any) {
-    logger.error(`[${requestId}] Function execution failed`, {
+    logger.error('Function execution failed', {
       error: error.message || 'Unknown error',
       stack: error.stack,
       executionTime: Date.now() - startTime,
     })
 
-    return respondFailure(error.message || 'Function execution failed', Date.now() - startTime, 500)
+    return respondFailure(error.message || 'Function execution failed', error.status ?? 500)
   }
 }
